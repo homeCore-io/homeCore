@@ -2947,6 +2947,9 @@ fn actions_reference_device(actions: &[Action], device_id: &str, devices: &[Devi
                 .any(|d| rule_resolver::reference_points_to_device(d, device_id, devices)),
             Action::WaitForEvent {
                 device_id: Some(d), ..
+            }
+            | Action::PlayFromRotation {
+                device_id: Some(d), ..
             } => rule_resolver::reference_points_to_device(d, device_id, devices),
             Action::Parallel { actions: inner } => {
                 actions_reference_device(inner, device_id, devices)
@@ -3828,7 +3831,30 @@ pub async fn repoint_automations(
         );
     };
     match crate::rule_file_store::repoint_device_refs(&rfs.dir, from, to, &devices) {
-        Ok(changed) => (StatusCode::OK, Json(json!({ "changed": changed }))),
+        Ok(changed) => {
+            // Rotations for the old device play on the new one too: left
+            // alone, every rule playing them found its device gone.
+            let mut rotations_moved = Vec::new();
+            match s.store.list_rotations().await {
+                Ok(list) => {
+                    for mut r in list.into_iter().filter(|r| r.device_id == from) {
+                        r.device_id = to.to_string();
+                        match hc_core::rotations::save(&s.store, &r, true).await {
+                            Ok(true) => rotations_moved.push(r.name),
+                            Ok(false) => {}
+                            Err(e) => {
+                                tracing::warn!(rotation = %r.name, "repoint: rotation not moved: {e}")
+                            }
+                        }
+                    }
+                }
+                Err(e) => tracing::warn!("repoint: rotations not read: {e}"),
+            }
+            (
+                StatusCode::OK,
+                Json(json!({ "changed": changed, "rotations": rotations_moved })),
+            )
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string() })),
