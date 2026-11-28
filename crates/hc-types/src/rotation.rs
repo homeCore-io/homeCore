@@ -251,16 +251,38 @@ pub fn pick(
     // Held: within the period it was chosen for, or skipped to by hand.
     if !force && (state.held || (period.is_some() && state.period == period)) {
         if let Some(c) = state.current {
-            // Still for now: night came, and a day-only choice gives way.
             if usable(c) {
                 state.held = false;
                 state.period = period;
                 return Some(c);
             }
+            // Still offered but not for now (night came, and this is a day
+            // choice): another stands in, and the rotation stays where it
+            // is, so the period's choice is back when it's for now. Moving
+            // on for the stand-in cycled a week's rotation twice a day.
+            if offered(&rotation.choices[c]) {
+                let mut scratch = state.clone();
+                return next_usable(rotation, &mut scratch, &usable, rand);
+            }
         }
     }
 
-    let chosen = if rotation.order == RotationOrder::Random {
+    let i = next_usable(rotation, state, &usable, rand)?;
+    state.current = Some(i);
+    state.period = period;
+    state.held = force;
+    Some(i)
+}
+
+/// The next choice by `order` that is `usable`, moving `state` along.
+fn next_usable(
+    rotation: &Rotation,
+    state: &mut RotationState,
+    usable: &dyn Fn(usize) -> bool,
+    rand: &mut dyn FnMut(usize) -> usize,
+) -> Option<usize> {
+    let n = rotation.choices.len();
+    if rotation.order == RotationOrder::Random {
         // From those that can play now, not the same twice running unless
         // it's the only one. Drawing blind and skipping could miss the one
         // that can play, or never pick it when it played last.
@@ -293,12 +315,7 @@ pub fn pick(
             }
         }
         found
-    };
-    let i = chosen?;
-    state.current = Some(i);
-    state.period = period;
-    state.held = force;
-    Some(i)
+    }
 }
 
 fn next_index(
@@ -663,6 +680,53 @@ mod tests {
             None
         );
         assert!(s.missing.is_empty());
+    }
+
+    #[test]
+    fn the_period_s_choice_is_back_after_one_stood_in() {
+        // Every week, in turn: p0 and p2 by day, p1 and p3 by night.
+        let week = RotationAdvance::Every {
+            n: 1,
+            unit: PeriodUnit::Week,
+        };
+        let r = rotation(4, RotationOrder::InTurn, week);
+        let mut s = RotationState::default();
+        let mut rand = counter();
+        let this_week = Some("w1:1".to_string());
+        let n = |c: &RotationChoice| {
+            c.command["playlist"].as_str().unwrap()[1..]
+                .parse::<usize>()
+                .unwrap()
+        };
+        let by_day = |c: &RotationChoice| n(c) % 2 == 0;
+        let by_night = |c: &RotationChoice| n(c) % 2 == 1;
+        let play = |s: &mut RotationState,
+                    when: &dyn Fn(&RotationChoice) -> bool,
+                    rand: &mut dyn FnMut(usize) -> usize| {
+            pick(&r, s, this_week.clone(), false, when, &all, rand)
+        };
+        assert_eq!(play(&mut s, &by_day, &mut rand), Some(0));
+        // Night: p1 stands in, and the week stays on p0.
+        assert_eq!(play(&mut s, &by_night, &mut rand), Some(1));
+        assert_eq!(s.current, Some(0));
+        // Day and night again, all week: the same two, not on round the list.
+        for _ in 0..3 {
+            assert_eq!(play(&mut s, &by_day, &mut rand), Some(0));
+            assert_eq!(play(&mut s, &by_night, &mut rand), Some(1));
+        }
+        // A new week moves on.
+        assert_eq!(
+            pick(
+                &r,
+                &mut s,
+                Some("w1:2".into()),
+                false,
+                &by_day,
+                &all,
+                &mut rand
+            ),
+            Some(2)
+        );
     }
 
     #[test]

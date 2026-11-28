@@ -199,8 +199,8 @@ pub async fn create_rotation(
         order: body.order,
         advance: body.advance,
     };
-    match rotations::save(&s.store, &r).await {
-        Ok(()) => (
+    match rotations::save(&s.store, &r, false).await {
+        Ok(_) => (
             StatusCode::CREATED,
             Json(shown(&s, &r, &RotationState::default()).await),
         )
@@ -209,8 +209,9 @@ pub async fn create_rotation(
     }
 }
 
-/// `PUT /rotations/{id}`. Changing its choices, order or device starts it afresh;
-/// a new name or pace keeps its place.
+/// `PUT /rotations/{id}`. Changing what its choices send, its order or its
+/// device starts it afresh; a new name, pace, label or "only when" keeps its
+/// place.
 pub async fn update_rotation(
     State(s): State<AppState>,
     _: AutomationsWrite,
@@ -233,8 +234,11 @@ pub async fn update_rotation(
         order: body.order,
         advance: body.advance,
     };
-    if let Err(e) = rotations::save(&s.store, &r).await {
-        return failed(e);
+    match rotations::save(&s.store, &r, true).await {
+        Ok(true) => {}
+        // Deleted while this was on its way.
+        Ok(false) => return err(StatusCode::NOT_FOUND, "rotation not found"),
+        Err(e) => return failed(e),
     }
     let state = s.store.rotation_state(id).await.unwrap_or_default();
     (StatusCode::OK, Json(shown(&s, &r, &state).await)).into_response()
@@ -345,7 +349,7 @@ pub async fn advance_rotation(
         )
             .into_response(),
         Ok(Outcome::NoRotation) => err(StatusCode::NOT_FOUND, "rotation not found"),
-        Ok(Outcome::BadDevice { why, .. }) => err(StatusCode::CONFLICT, why),
+        Ok(Outcome::BadDevice { why, .. }) => err(StatusCode::UNPROCESSABLE_ENTITY, why),
         Ok(Outcome::NothingForNow { rotation }) => err(
             StatusCode::CONFLICT,
             format!("none of {}’s choices is for now", rotation.name),

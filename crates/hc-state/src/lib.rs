@@ -734,6 +734,7 @@ impl StateStore {
         rotation: &hc_types::rotation::Rotation,
         before: &hc_types::rotation::RotationState,
         state: &hc_types::rotation::RotationState,
+        current_name: Option<String>,
     ) -> Result<()> {
         let store = Arc::clone(&self.rotations);
         let (id, st) = (rotation.id, state.clone());
@@ -743,10 +744,12 @@ impl StateStore {
                 timestamp: chrono::Utc::now(),
                 rotation_id: rotation.id,
                 current: state.current,
-                current_name: state
-                    .current
-                    .and_then(|i| rotation.choices.get(i))
-                    .map(|c| c.name()),
+                current_name: current_name.clone().or_else(|| {
+                    state
+                        .current
+                        .and_then(|i| rotation.choices.get(i))
+                        .map(|c| c.name())
+                }),
                 missing: state.missing.clone(),
             });
         }

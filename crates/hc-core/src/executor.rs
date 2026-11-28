@@ -738,8 +738,6 @@ async fn execute_one(
     result
 }
 
-/// `RoomOn` / `RoomOff`: the room's lights through [`crate::room_lights`],
-/// each command sent as this rule's.
 /// Play a rotation's choice for now (or, `skip`, only move it on).
 async fn run_rotation(
     ctx: &Arc<ExecutorContext>,
@@ -793,7 +791,9 @@ async fn run_rotation(
                 .await;
                 if let Err(e) = sent {
                     // It didn't play: the rotation stays where it was.
-                    crate::rotations::undo(store, &c).await?;
+                    if let Err(u) = crate::rotations::undo(store, &c).await {
+                        warn!(rule = %ctx.rule_name, rotation = %c.rotation.name, "action: rotation — couldn't put it back: {u}");
+                    }
                     return Err(e);
                 }
             }
@@ -802,6 +802,8 @@ async fn run_rotation(
     Ok(())
 }
 
+/// `RoomOn` / `RoomOff`: the room's lights through [`crate::room_lights`],
+/// each command sent as this rule's.
 async fn run_room_lights(ctx: &Arc<ExecutorContext>, name: &str, on: bool) -> Result<()> {
     let step = if on { "RoomOn" } else { "RoomOff" };
     let Some(store) = ctx.state.as_ref() else {

@@ -226,7 +226,9 @@ pub enum Event {
         timestamp: DateTime<Utc>,
         scene_id: uuid::Uuid,
     },
-    /// A rotation was created or edited, as `GET /rotations/{id}` shows it.
+    /// A rotation was created or edited: the rotation as saved, without the
+    /// `now` that `GET /rotations/{id}` adds. What plays comes with
+    /// `RotationAdvanced`, or from fetching it.
     RotationChanged {
         timestamp: DateTime<Utc>,
         rotation: crate::rotation::Rotation,

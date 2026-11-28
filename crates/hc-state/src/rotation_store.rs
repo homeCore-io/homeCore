@@ -49,8 +49,8 @@ impl RotationStore {
         }
     }
 
-    /// Save a rotation. When its choices changed, where it was means nothing
-    /// for the new list, so its state starts again.
+    /// Save a rotation. When what its choices send, its order or its device changed,
+    /// where it was means nothing for the new list, so its state starts again.
     pub fn put(&self, rotation: &Rotation) -> Result<()> {
         let key = rotation.id.to_string();
         let json = serde_json::to_string(rotation)?;
@@ -60,7 +60,12 @@ impl RotationStore {
             let changed_choices = match table.get(key.as_str())? {
                 Some(old) => serde_json::from_str::<Rotation>(old.value())
                     .map(|old| {
-                        old.choices != rotation.choices
+                        // What each choice sends: a new label or "only
+                        // when" leaves it where it was.
+                        !old.choices
+                            .iter()
+                            .map(|c| &c.command)
+                            .eq(rotation.choices.iter().map(|c| &c.command))
                             || old.order != rotation.order
                             // Another device: what it lacks is another matter.
                             || old.device_id != rotation.device_id

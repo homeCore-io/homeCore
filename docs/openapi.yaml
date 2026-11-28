@@ -1525,15 +1525,20 @@ paths:
                   description: The device to name instead; it must exist
       responses:
         "200":
-          description: The rules changed, by name
+          description: The rules changed, and the rotations moved to `to`, by name
           content:
             application/json:
               schema:
                 type: object
-                required: [changed]
+                required: [changed, rotations]
                 properties:
                   changed:
                     type: array
+                    items:
+                      type: string
+                  rotations:
+                    type: array
+                    description: Rotations for `from`, now for `to` (homeCore 0.1.130)
                     items:
                       type: string
         "400":
@@ -1908,8 +1913,10 @@ paths:
       operationId: updateRotation
       summary: Replace a rotation
       description: |
-        Needs `automations:write`. New choices, order or device start it
-        afresh; a new name or pace keeps its place.
+        Needs `automations:write`. A change to what its choices send, its
+        order or its device starts it afresh; a new name, pace, label or
+        "only when" keeps its place, and a new pace holds the choice it is on
+        for the rest of the new pace's period.
       tags: [rotations]
       security:
         - bearerAuth: []
@@ -1955,7 +1962,10 @@ paths:
         As the `PlayFromRotation` step does: the next choice, or the one this
         period already has, sent to the rotation's device (or `device_id`).
         A choice the device no longer offers (a deleted playlist, a removed
-        preset) is skipped and listed in `missing`. Needs `devices:command`.
+        preset) is skipped and listed in `missing`. A choice not for now (its
+        times, days or modes) is passed over; within a period another stands
+        in, and the period's choice is back when it is for now. Needs
+        `devices:command`.
       tags: [rotations]
       security:
         - bearerAuth: []
@@ -1989,7 +1999,14 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: The device offers none of its choices any more
+          description: |
+            Nothing played: none of its choices is for now, or of those that
+            are, the device offers none any more (listed in `missing`)
+        "422":
+          description: |
+            The device can't take it: gone from homeCore, or another plugin's
+        "500":
+          description: The command couldn't be sent; the rotation is left where it was
 
   /rotations/{id}/advance:
     post:
@@ -1997,7 +2014,9 @@ paths:
       summary: Move a rotation on without playing
       description: |
         "Skip this one": the next use plays the new choice, which holds for the
-        rest of the period. Needs `devices:command`.
+        rest of the period. It moves to the next choice for now if there is
+        one, else to the next at all, and needs no device, since it sends
+        nothing. Needs `devices:command`.
       tags: [rotations]
       security:
         - bearerAuth: []
@@ -2010,6 +2029,7 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [current, current_name, missing]
                 properties:
                   current: { type: integer }
                   current_name: { type: string }

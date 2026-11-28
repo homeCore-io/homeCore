@@ -79,12 +79,23 @@ pub async fn choose(
     // one of that plugin's, and either must still exist. A command sent to
     // a device that's gone, or that speaks another plugin's commands, went
     // nowhere or did something else.
-    let Some(target) = store.get_device(&device_id).await? else {
-        let why = format!("there is no device “{device_id}” any more");
-        return Ok(Outcome::BadDevice { rotation, why });
-    };
-    if device_id != rotation.device_id {
-        if let Some(own) = store.get_device(&rotation.device_id).await? {
+    // A skip sends nothing, so needs no device to send to.
+    let own = store.get_device(&rotation.device_id).await?;
+    if !force {
+        let Some(target) = store.get_device(&device_id).await? else {
+            let why = format!("there is no device “{device_id}” any more");
+            return Ok(Outcome::BadDevice { rotation, why });
+        };
+        if device_id != rotation.device_id {
+            // Played elsewhere, its own device must be there to say which
+            // plugin's commands these are.
+            let Some(own) = own.as_ref() else {
+                let why = format!(
+                    "{}’s own device “{}” is gone, so it can’t tell what “{device_id}” takes",
+                    rotation.name, rotation.device_id
+                );
+                return Ok(Outcome::BadDevice { rotation, why });
+            };
             if own.plugin_id != target.plugin_id {
                 let why = format!(
                     "“{device_id}” is {}’s, and {} is for {}’s devices",
@@ -94,8 +105,11 @@ pub async fn choose(
             }
         }
     }
-    let attrs = target.attributes;
-    let schema = store.get_device_schema(&device_id).await?;
+    // What is missing, as its own device lists them: the rotation is
+    // shared, and played on another device (a WLED controller with presets
+    // of its own) it flagged choices missing that its own device has.
+    let attrs = own.map(|d| d.attributes).unwrap_or_default();
+    let schema = store.get_device_schema(&rotation.device_id).await?;
 
     let now = hc_time::now_local();
     let for_now = for_now(store, &rotation, &now).await?;
@@ -120,15 +134,35 @@ pub async fn choose(
         };
         let offered = |c: &RotationChoice| offered_by(c, &attrs, schema.as_ref());
         let mut rand = |n: usize| (Uuid::new_v4().as_u128() % n.max(1) as u128) as usize;
-        let chosen = pick(
-            &rotation, &mut state, period, force, &allowed, &offered, &mut rand,
+        let mut chosen = pick(
+            &rotation,
+            &mut state,
+            period.clone(),
+            force,
+            &allowed,
+            &offered,
+            &mut rand,
         );
+        // A skip lands on one for now if it can, else on the next at all:
+        // skipping a night-only rotation by day did nothing.
+        if chosen.is_none() && force {
+            state = before.clone();
+            chosen = pick(
+                &rotation,
+                &mut state,
+                period,
+                force,
+                &|_| true,
+                &offered,
+                &mut rand,
+            );
+        }
         (chosen, for_now.iter().any(|&b| b))
     };
     if chosen.is_some() && !force {
         state.last_played = Some(chrono::Utc::now());
     }
-    store.put_rotation_state(&rotation, &before, &state).await?;
+    put_state(store, &rotation, &before, &state).await?;
 
     let Some(index) = chosen else {
         return Ok(if any_for_now {
@@ -160,18 +194,53 @@ pub async fn undo(store: &StateStore, chosen: &Chosen) -> Result<()> {
     let _turn = TURN.lock().await;
     let now = store.rotation_state(chosen.rotation.id).await?;
     if now == chosen.after {
-        store
-            .put_rotation_state(&chosen.rotation, &chosen.after, &chosen.before)
-            .await?;
+        put_state(store, &chosen.rotation, &chosen.after, &chosen.before).await?;
     }
     Ok(())
 }
 
+/// Save where a rotation is, its `rotation_advanced` naming what plays as
+/// `GET /rotations` does (a WLED preset's name, not its number).
+async fn put_state(
+    store: &StateStore,
+    rotation: &Rotation,
+    before: &hc_types::rotation::RotationState,
+    state: &hc_types::rotation::RotationState,
+) -> Result<()> {
+    let name = match state.current {
+        Some(i) => names(store, rotation).await?.get(i).cloned(),
+        None => None,
+    };
+    store
+        .put_rotation_state(rotation, before, state, name)
+        .await
+}
+
 /// Save a rotation, waiting for any play in progress: one that read the old
 /// rotation would otherwise write its old place back over the fresh one.
-pub async fn save(store: &StateStore, rotation: &Rotation) -> Result<()> {
+/// `existing`: only if it is there still, so a change sent as it was
+/// deleted doesn't bring it back; false when it wasn't.
+pub async fn save(store: &StateStore, rotation: &Rotation, existing: bool) -> Result<bool> {
     let _turn = TURN.lock().await;
-    store.upsert_rotation(rotation).await
+    let old = store.get_rotation(rotation.id).await?;
+    if existing && old.is_none() {
+        return Ok(false);
+    }
+    store.upsert_rotation(rotation).await?;
+    // A new pace keeps its place: the choice now stays for the rest of this
+    // period of the new pace, rather than moving on at once because the
+    // period it was chosen in was the old pace's.
+    if old.is_some_and(|o| o.advance != rotation.advance) {
+        let before = store.rotation_state(rotation.id).await?;
+        if before.current.is_some() {
+            let mut state = before.clone();
+            state.period = period_now(&rotation.advance, &hc_time::now_local());
+            store
+                .put_rotation_state(rotation, &before, &state, None)
+                .await?;
+        }
+    }
+    Ok(true)
 }
 
 /// Delete a rotation, waiting for any play in progress.
@@ -527,6 +596,66 @@ mod tests {
         assert_eq!(second.index, 1);
         undo(&store, &second).await.unwrap();
         assert_eq!(play().await.index, 1);
+    }
+
+    /// A skip moves on when none is for now, and with its device gone; a
+    /// new pace keeps its place; a change to a deleted one is refused.
+    #[tokio::test]
+    async fn a_skip_moves_on_whatever_is_for_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            dir.path().join("s.redb").to_str().unwrap(),
+            dir.path().join("h.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        // Only while a mode that is off is on: never for now. No device.
+        let mut r = Rotation {
+            id: Uuid::new_v4(),
+            name: "Party".into(),
+            device_id: "lamp".into(),
+            choices: (0..3)
+                .map(|i| RotationChoice {
+                    only_when: Some(hc_types::rotation::ChoiceWhen {
+                        modes: vec!["mode_party".into()],
+                        ..Default::default()
+                    }),
+                    ..choice(json!({ "action": "apply_preset", "preset_id": i }))
+                })
+                .collect(),
+            order: hc_types::rotation::RotationOrder::InTurn,
+            advance: RotationAdvance::Every {
+                n: 1,
+                unit: hc_types::rotation::PeriodUnit::Day,
+            },
+        };
+        assert!(save(&store, &r, false).await.unwrap());
+        let skip = || async {
+            match choose(&store, r.id, None, true).await.unwrap() {
+                Outcome::Chosen(c) => c.index,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(skip().await, 0);
+        assert_eq!(skip().await, 1);
+        assert!(matches!(
+            choose(&store, r.id, None, false).await.unwrap(),
+            Outcome::BadDevice { .. }
+        ));
+
+        // Every day → every week: still on what it was on.
+        r.advance = RotationAdvance::Every {
+            n: 1,
+            unit: hc_types::rotation::PeriodUnit::Week,
+        };
+        assert!(save(&store, &r, true).await.unwrap());
+        let st = store.rotation_state(r.id).await.unwrap();
+        assert_eq!(st.current, Some(1));
+        assert!(st.period.as_deref().is_some_and(|p| p.starts_with("w1:")));
+
+        assert!(delete(&store, r.id).await.unwrap());
+        assert!(!save(&store, &r, true).await.unwrap());
+        assert!(store.get_rotation(r.id).await.unwrap().is_none());
     }
 
     #[test]
