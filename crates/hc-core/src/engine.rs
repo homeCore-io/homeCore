@@ -597,7 +597,8 @@ impl RuleEngine {
                                 .unwrap_or(0) as usize;
                             let trigger = rule.all_triggers().nth(index).unwrap_or(&rule.trigger);
                             let held = payload.get("available").and_then(|v| v.as_bool());
-                            if still_matches_for_duration(trigger, &self.device_cache)
+                            let changed = payload.get("device_id").and_then(|v| v.as_str());
+                            if still_matches_for_duration(trigger, &self.device_cache, changed)
                                 && availability_held(&self.state, trigger, held).await
                             {
                                 let tctx = TriggerContext {
@@ -678,9 +679,16 @@ impl RuleEngine {
                     Event::DeviceAvailabilityChanged { available, .. } => Some(*available),
                     _ => None,
                 };
+                // The device that changed: of several a trigger names, the one
+                // whose state must still hold. Reading only the first, a rule
+                // on two doors "open for 5 minutes" checked the wrong door.
+                let changed = match event {
+                    Event::DeviceStateChanged { device_id, .. } => Some(device_id.clone()),
+                    _ => None,
+                };
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(dur_secs)).await;
-                    if still_matches_for_duration(&trigger, &cache)
+                    if still_matches_for_duration(&trigger, &cache, changed.as_deref())
                         && availability_held(&state, &trigger, held).await
                     {
                         let _ = bus.publish(Event::Custom {
@@ -690,6 +698,7 @@ impl RuleEngine {
                                 "rule_id": rule_id,
                                 "trigger_index": index,
                                 "available": held,
+                                "device_id": changed,
                             }),
                         });
                     } else {
@@ -2208,16 +2217,23 @@ fn trigger_for_duration(trigger: &Trigger) -> Option<u64> {
 fn still_matches_for_duration(
     trigger: &Trigger,
     device_cache: &DashMap<String, HashMap<String, JsonValue>>,
+    changed: Option<&str>,
 ) -> bool {
     match trigger {
         Trigger::DeviceStateChanged {
             device_id,
+            device_ids,
             attribute,
             to,
             not_to,
             ..
         } => {
-            let Some(attrs) = device_cache.get(device_id.as_str()) else {
+            // The device that changed, when it is one this trigger names.
+            let device = match changed {
+                Some(c) if c == device_id || device_ids.iter().any(|d| d == c) => c,
+                _ => device_id.as_str(),
+            };
+            let Some(attrs) = device_cache.get(device) else {
                 return false;
             };
             let Some(attr) = attribute else {
@@ -2847,6 +2863,47 @@ mod tests {
     use chrono::Utc;
     use hc_types::device::{DeviceChange, DeviceChangeKind};
     use serde_json::json;
+
+    /// "Either door open for 5 minutes" checks the door that opened when the
+    /// 5 minutes are up. It read only the first door named, so the second
+    /// door held open never fired, and the first one open fired for it.
+    #[test]
+    fn a_duration_rechecks_the_device_that_changed() {
+        let trigger: Trigger = serde_json::from_value(json!({ "DeviceStateChanged": {
+            "device_id": "front_door",
+            "device_ids": ["front_door", "back_door"],
+            "attribute": "open",
+            "to": true,
+            "for_duration_secs": 300
+        }}))
+        .unwrap();
+        let cache: DashMap<String, HashMap<String, JsonValue>> = DashMap::new();
+        cache.insert(
+            "front_door".into(),
+            HashMap::from([("open".into(), json!(false))]),
+        );
+        cache.insert(
+            "back_door".into(),
+            HashMap::from([("open".into(), json!(true))]),
+        );
+        assert!(still_matches_for_duration(
+            &trigger,
+            &cache,
+            Some("back_door")
+        ));
+        assert!(!still_matches_for_duration(
+            &trigger,
+            &cache,
+            Some("front_door")
+        ));
+        // A device the trigger doesn't name is never the one checked.
+        assert!(!still_matches_for_duration(
+            &trigger,
+            &cache,
+            Some("garage")
+        ));
+        assert!(!still_matches_for_duration(&trigger, &cache, None));
+    }
 
     /// "Offline for 5 minutes" fires only if the device is still offline when
     /// the 5 minutes are up. It used to fire whatever happened in between.

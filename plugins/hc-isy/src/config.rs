@@ -225,6 +225,9 @@ impl Default for HomecoreConfig {
     }
 }
 
+fn default_username() -> String {
+    "admin".into()
+}
 fn default_broker_host() -> String {
     "127.0.0.1".into()
 }
@@ -250,8 +253,9 @@ pub struct IsyConfig {
     #[serde(default = "default_isy_port")]
     pub port: u16,
 
-    /// ISY administrator username (usually "admin").
-    #[serde(default)]
+    /// ISY administrator username: "admin" unless changed, as the settings
+    /// form offers it. Left out of the file, it read as empty.
+    #[serde(default = "default_username")]
     pub username: String,
 
     /// ISY administrator password.
@@ -270,7 +274,7 @@ impl Default for IsyConfig {
         Self {
             host: String::new(),
             port: default_isy_port(),
-            username: String::new(),
+            username: default_username(),
             password: String::new(),
             tls: false,
         }

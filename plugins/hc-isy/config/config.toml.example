@@ -43,7 +43,7 @@ port = 80
 # in the ISY Admin Console (Java Web Start application).
 # Replace with the credentials from your ISY — do not ship a unit
 # running the factory default admin/admin password.
-username = ""
+username = "admin"
 password = ""
 
 # Set to true to use HTTPS/WSS.  The ISY typically uses a self-signed
