@@ -120,6 +120,21 @@ pub fn spawn_per_device(rt: crate::runtime::Runtime) {
                                     dev.hc_id.clone(),
                                     (std::time::Instant::now(), chrono::Utc::now().to_rfc3339()),
                                 );
+                                // It came back with its power-on preset, often
+                                // lit. Say so now: its WebSocket may still be
+                                // the dead one from before the restart.
+                                if let Ok((st, info)) = crate::wled::WledClient::new(&dev.host)
+                                    .get_state_info()
+                                    .await
+                                {
+                                    let _ = rt
+                                        .publisher
+                                        .publish_state_partial(
+                                            &dev.hc_id,
+                                            &crate::state::attributes(&st, info.as_ref()),
+                                        )
+                                        .await;
+                                }
                             }
                         }
                         last_uptime = uptime;
