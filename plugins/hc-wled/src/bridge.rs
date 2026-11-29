@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio::time::interval;
@@ -391,6 +391,65 @@ async fn startup_device(rt: &Runtime, dev: &DeviceConfig) -> bool {
     }
 }
 
+/// How often an open WebSocket is pinged. WLED answers a ping with a pong.
+const WS_PING_EVERY: Duration = Duration::from_secs(30);
+/// Nothing at all heard for this long, pongs included: the connection is dead.
+const WS_SILENT_AFTER: Duration = Duration::from_secs(75);
+
+/// Keeps an open WebSocket honest: pings it, and notices when it goes quiet.
+///
+/// A controller that loses power or restarts never closes the socket: the
+/// connection is left half-open and a plain read waits for ever, so the state
+/// homeCore shows freezes at whatever it was before. So it is pinged every
+/// `ping_every`, and nothing at all heard for `silent_after` (pongs count)
+/// ends it.
+struct Live {
+    ping: tokio::time::Interval,
+    heard: tokio::time::Instant,
+    silent_after: Duration,
+}
+
+impl Live {
+    fn new(ping_every: Duration, silent_after: Duration) -> Self {
+        let start = tokio::time::Instant::now();
+        Self {
+            ping: tokio::time::interval_at(start + ping_every, ping_every),
+            heard: start,
+            silent_after,
+        }
+    }
+
+    /// The next text frame, or why the connection ended: `"closed"` or
+    /// `"silent"`.
+    async fn next_text<S>(&mut self, ws: &mut S) -> Result<String, &'static str>
+    where
+        S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+            + futures_util::Sink<Message>
+            + Unpin,
+    {
+        loop {
+            tokio::select! {
+                msg = ws.next() => {
+                    self.heard = tokio::time::Instant::now();
+                    match msg {
+                        Some(Ok(Message::Text(text))) => return Ok(text.to_string()),
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Err("closed"),
+                        _ => {}
+                    }
+                }
+                _ = self.ping.tick() => {
+                    if self.heard.elapsed() >= self.silent_after {
+                        return Err("silent");
+                    }
+                    if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        return Err("closed");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Drive state updates via WLED's WebSocket (`ws://{host}/ws`). Falls back to
 /// polling while it can't connect, and reconnects.
 async fn run_websocket(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
@@ -406,23 +465,21 @@ async fn run_websocket(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
                     .publisher
                     .publish_state_partial(&dev.hc_id, &json!({ "connection": "push" }))
                     .await;
-                while let Some(msg) = ws.next().await {
-                    match msg {
-                        Ok(Message::Text(text)) => {
-                            if let Some((st, info)) = state::from_ws(&text) {
-                                let attrs = state::attributes(&st, info.as_ref());
-                                if let Err(e) =
-                                    rt.publisher.publish_state_partial(&dev.hc_id, &attrs).await
-                                {
-                                    warn!(hc_id = %dev.hc_id, error = %e, "Failed to publish WS state");
-                                }
-                            }
+                let mut live = Live::new(WS_PING_EVERY, WS_SILENT_AFTER);
+                let why = loop {
+                    let text = match live.next_text(&mut ws).await {
+                        Ok(t) => t,
+                        Err(why) => break why,
+                    };
+                    if let Some((st, info)) = state::from_ws(&text) {
+                        let attrs = state::attributes(&st, info.as_ref());
+                        if let Err(e) = rt.publisher.publish_state_partial(&dev.hc_id, &attrs).await
+                        {
+                            warn!(hc_id = %dev.hc_id, error = %e, "Failed to publish WS state");
                         }
-                        Ok(Message::Close(_)) | Err(_) => break,
-                        _ => {}
                     }
-                }
-                warn!(hc_id = %dev.hc_id, "WebSocket closed; reconnecting");
+                };
+                warn!(hc_id = %dev.hc_id, why, "WebSocket lost; reconnecting");
                 // Not unavailable yet: a poll says whether it is really gone.
                 if client.get_state().await.is_err() {
                     let _ = rt.publisher.set_available(&dev.hc_id, false).await;
@@ -486,5 +543,92 @@ async fn run_poller(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    /// A controller at a local address: `serve` gets each accepted socket.
+    async fn controller<F, Fut>(serve: F) -> String
+    where
+        F: FnOnce(tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> Fut
+            + Send
+            + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            serve(ws).await;
+        });
+        format!("ws://{addr}/ws")
+    }
+
+    const PING: Duration = Duration::from_millis(50);
+    const SILENT: Duration = Duration::from_millis(200);
+
+    #[tokio::test]
+    async fn a_controller_that_goes_quiet_without_closing_is_given_up_on() {
+        // Like a controller that lost power: one state, then nothing, and the
+        // socket never closed. It never reads, so it never answers a ping.
+        let url = controller(|mut ws| async move {
+            ws.send(Message::Text("{\"state\":{\"on\":true}}".into()))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(ws);
+        })
+        .await;
+        let (mut ws, _) = connect_async(&url).await.unwrap();
+        let mut got = Vec::new();
+        let why = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut live = Live::new(PING, SILENT);
+            loop {
+                match live.next_text(&mut ws).await {
+                    Ok(t) => got.push(t),
+                    Err(why) => break why,
+                }
+            }
+        })
+        .await
+        .expect("it should give up on a silent controller");
+        assert_eq!(why, "silent");
+        assert_eq!(got.len(), 1, "the state it did send is still read");
+    }
+
+    #[tokio::test]
+    async fn a_controller_that_answers_pings_stays_connected() {
+        // Reading is what answers a ping with a pong.
+        let url = controller(|mut ws| async move { while ws.next().await.is_some() {} }).await;
+        let (mut ws, _) = connect_async(&url).await.unwrap();
+        let ran = tokio::time::timeout(SILENT * 4, async {
+            let mut live = Live::new(PING, SILENT);
+            while live.next_text(&mut ws).await.is_ok() {}
+            live.next_text(&mut ws).await.unwrap_err()
+        })
+        .await;
+        assert!(ran.is_err(), "still connected, got {ran:?}");
+    }
+
+    #[tokio::test]
+    async fn a_controller_that_closes_is_seen_closing() {
+        let url = controller(|mut ws| async move {
+            let _ = ws.close(None).await;
+        })
+        .await;
+        let (mut ws, _) = connect_async(&url).await.unwrap();
+        let why = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut live = Live::new(PING, SILENT);
+            while live.next_text(&mut ws).await.is_ok() {}
+            live.next_text(&mut ws).await.unwrap_err()
+        })
+        .await
+        .unwrap();
+        assert_eq!(why, "closed");
     }
 }
