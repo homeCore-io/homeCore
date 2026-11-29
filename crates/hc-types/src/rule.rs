@@ -118,8 +118,8 @@ pub struct Rule {
     /// meaningful names to multi-device triggers or to make conditions more
     /// readable:
     ///
-    /// ```toml
-    /// trigger_label = "motion_hallway"
+    /// ```ron
+    /// trigger_label: Some("motion_hallway"),
     /// ```
     /// ```rhai
     /// if trigger_label() == "motion_hallway" { ... }
@@ -282,10 +282,8 @@ pub enum Trigger {
     /// If `name` is `Some`, only fires when that specific variable changes.
     /// If `name` is `None`, fires on any hub variable change.
     ///
-    /// ```toml
-    /// [trigger]
-    /// type = "hub_variable_changed"
-    /// name = "alarm_state"   # optional — omit to watch all hub vars
+    /// ```ron
+    /// trigger: HubVariableChanged(name: Some("alarm_state")),  // leave name out to watch every variable
     /// ```
     HubVariableChanged {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -296,11 +294,11 @@ pub enum Trigger {
     /// Matches the `mode_changed` internal event emitted by `ModeManager`
     /// whenever any mode device's `on` attribute changes.
     ///
-    /// ```toml
-    /// [trigger]
-    /// type    = "mode_changed"
-    /// mode_id = "mode_night"  # optional — omit to fire on any mode change
-    /// to      = true          # optional — only fire when turning on
+    /// ```ron
+    /// trigger: ModeChanged(
+    ///     mode_id: Some("mode_night"),  // leave out to fire on any mode
+    ///     to: Some(true),               // leave out to fire on and off
+    /// ),
     /// ```
     ModeChanged {
         /// Mode device ID (e.g. `"mode_night"`).  `None` matches any mode.
@@ -318,12 +316,12 @@ pub enum Trigger {
     /// a rule fires when any event's start time falls in the current minute
     /// window after applying `offset_minutes`.
     ///
-    /// ```toml
-    /// [trigger]
-    /// type = "calendar_event"
-    /// calendar_id    = "us_holidays"   # optional — stem of .ics filename
-    /// title_contains = "Holiday"       # optional — case-insensitive substring
-    /// offset_minutes = -30             # optional — fire 30 min before start
+    /// ```ron
+    /// trigger: CalendarEvent(
+    ///     calendar_id: Some("us_holidays"),  // optional: the .ics file's name
+    ///     title_contains: Some("Holiday"),   // optional: any case
+    ///     offset_minutes: -30,               // 30 minutes before it starts
+    /// ),
     /// ```
     CalendarEvent {
         /// Stem of the `.ics` filename to match (e.g. `"us_holidays"` for
@@ -489,12 +487,8 @@ pub enum Condition {
     },
     /// Passes when a hub variable satisfies the comparison.
     ///
-    /// ```toml
-    /// [[conditions]]
-    /// type  = "hub_variable"
-    /// name  = "alarm_state"
-    /// op    = "eq"
-    /// value = "armed"
+    /// ```ron
+    /// HubVariable(name: "alarm_state", op: Eq, value: "armed")
     /// ```
     HubVariable {
         name: String,
@@ -505,11 +499,8 @@ pub enum Condition {
     ///
     /// Reads the mode device's `on` attribute from the device cache.
     ///
-    /// ```toml
-    /// [[conditions]]
-    /// type    = "mode_is"
-    /// mode_id = "mode_night"
-    /// on      = true
+    /// ```ron
+    /// ModeIs(mode_id: "mode_night", on: true)
     /// ```
     ModeIs {
         /// Mode device ID (e.g. `"mode_night"`).
@@ -519,11 +510,11 @@ pub enum Condition {
     },
     /// Passes when a calendar event is currently active (start ≤ now < end).
     ///
-    /// ```toml
-    /// [[conditions]]
-    /// type           = "calendar_active"
-    /// calendar_id    = "us_holidays"   # optional — stem of .ics filename
-    /// title_contains = "Holiday"       # optional — case-insensitive substring
+    /// ```ron
+    /// CalendarActive(
+    ///     calendar_id: Some("us_holidays"),  // optional: the .ics file's name
+    ///     title_contains: Some("Holiday"),   // optional: any case
+    /// )
     /// ```
     CalendarActive {
         /// Stem of the `.ics` filename to match.  `None` matches any calendar.
@@ -852,22 +843,15 @@ pub enum Action {
     /// matches, `default_state` is applied (when set). Useful for "set this
     /// device differently depending on which named mode the system is in".
     ///
-    /// ```toml
-    /// [[actions]]
-    /// type      = "set_device_state_per_mode"
-    /// device_id = "light_desk"
-    ///
-    /// [[actions.modes]]
-    /// mode  = "mode_night"
-    /// state = { brightness = 30, on = true }
-    ///
-    /// [[actions.modes]]
-    /// mode  = "mode_away"
-    /// state = { on = false }
-    ///
-    /// [actions.default_state]
-    /// brightness = 200
-    /// on         = true
+    /// ```ron
+    /// SetDeviceStatePerMode(
+    ///     device_id: "light_desk",
+    ///     modes: [
+    ///         (mode: "mode_night", state: {"on": true, "brightness_pct": 12}),
+    ///         (mode: "mode_away", state: {"on": false}),
+    ///     ],
+    ///     default_state: Some({"on": true, "brightness_pct": 80}),
+    /// )
     /// ```
     SetDeviceStatePerMode {
         #[serde(alias = "device")]
@@ -884,22 +868,15 @@ pub enum Action {
     /// `{ "host": "…", "reachable": true/false, "rtt_ms": … }` so other rules
     /// can react.
     ///
-    /// ```toml
-    /// [[actions]]
-    /// type           = "ping_host"
-    /// host           = "192.168.1.1"
-    /// count          = 3          # optional — default 1
-    /// timeout_ms     = 3000       # optional — default 3000
-    /// response_event = "router_ping"  # optional
-    ///
-    /// [[actions.then_actions]]
-    /// type    = "log_message"
-    /// message = "Router is up"
-    ///
-    /// [[actions.else_actions]]
-    /// type    = "notify"
-    /// channel = "telegram"
-    /// message = "Router unreachable!"
+    /// ```ron
+    /// PingHost(
+    ///     host: "192.168.1.1",
+    ///     count: Some(3),                  // default 1
+    ///     timeout_ms: Some(3000),          // default 3000
+    ///     response_event: Some("router_ping"),
+    ///     then_actions: [LogMessage(message: "Router is up")],
+    ///     else_actions: [Notify(channel: "telegram", message: "Router unreachable!")],
+    /// )
     /// ```
     PingHost {
         host: String,
@@ -925,11 +902,8 @@ pub enum Action {
     /// replaced or the engine restarts).  Use `RestoreDeviceState` to replay
     /// the saved state back to the devices.
     ///
-    /// ```toml
-    /// [[actions]]
-    /// type       = "capture_device_state"
-    /// key        = "pre_movie"
-    /// device_ids = ["light_living", "light_hall"]
+    /// ```ron
+    /// CaptureDeviceState(key: "pre_movie", device_ids: ["light_living", "light_hall"])
     /// ```
     CaptureDeviceState {
         /// Rule-local name for this snapshot.
@@ -940,10 +914,8 @@ pub enum Action {
     },
     /// Publish the device states previously saved by `CaptureDeviceState`.
     ///
-    /// ```toml
-    /// [[actions]]
-    /// type = "restore_device_state"
-    /// key  = "pre_movie"
+    /// ```ron
+    /// RestoreDeviceState(key: "pre_movie")
     /// ```
     RestoreDeviceState { key: String },
     /// Delay for a duration that depends on the currently active mode.
@@ -952,18 +924,14 @@ pub enum Action {
     /// is set, that duration is used instead.  A duration of `0` skips the
     /// delay entirely (useful for "in Away mode, don't wait").
     ///
-    /// ```toml
-    /// [[actions]]
-    /// type         = "delay_per_mode"
-    /// default_secs = 60
-    ///
-    /// [[actions.modes]]
-    /// mode         = "mode_night"
-    /// duration_secs = 300
-    ///
-    /// [[actions.modes]]
-    /// mode         = "mode_away"
-    /// duration_secs = 0   # skip delay when away
+    /// ```ron
+    /// DelayPerMode(
+    ///     modes: [
+    ///         (mode: "mode_night", duration_secs: 300),
+    ///         (mode: "mode_away", duration_secs: 0),  // no wait when away
+    ///     ],
+    ///     default_secs: Some(60),
+    /// )
     /// ```
     DelayPerMode {
         modes: Vec<ModeDelayEntry>,
@@ -977,11 +945,8 @@ pub enum Action {
     /// with `Trigger::HubVariableChanged` can react to.  Variables are
     /// session-only (reset on engine restart).
     ///
-    /// ```toml
-    /// [[actions]]
-    /// type  = "set_hub_variable"
-    /// name  = "alarm_state"
-    /// value = "armed"
+    /// ```ron
+    /// SetHubVariable(name: "alarm_state", value: "armed")
     /// ```
     SetHubVariable {
         name: String,
@@ -994,16 +959,11 @@ pub enum Action {
     /// The first matching mode entry wins; if no mode matches and
     /// `default_scene_id` is set, that scene is activated.
     ///
-    /// ```toml
-    /// [[actions]]
-    /// type = "activate_scene_per_mode"
-    ///
-    /// [[actions.modes]]
-    /// mode     = "mode_night"
-    /// scene_id = "11111111-0000-0000-0000-000000000001"
-    ///
-    /// [actions.default_scene_id]
-    /// scene_id = "22222222-0000-0000-0000-000000000002"
+    /// ```ron
+    /// ActivateScenePerMode(
+    ///     modes: [(mode: "mode_night", scene_id: "11111111-0000-0000-0000-000000000001")],
+    ///     default_scene_id: Some("22222222-0000-0000-0000-000000000002"),
+    /// )
     /// ```
     ActivateScenePerMode {
         modes: Vec<ModeSceneEntry>,
@@ -1017,16 +977,13 @@ pub enum Action {
     /// `duration_secs` seconds.  Non-numeric target fields (e.g. `on = true`)
     /// are included unchanged on every step.
     ///
-    /// ```toml
-    /// [[actions]]
-    /// type          = "fade_device"
-    /// device_id     = "light_living"
-    /// duration_secs = 30
-    /// steps         = 30          # optional — default = duration_secs (1/sec)
-    ///
-    /// [actions.target]
-    /// on         = true
-    /// brightness = 255
+    /// ```ron
+    /// FadeDevice(
+    ///     device_id: "light_living",
+    ///     target: {"on": true, "brightness_pct": 100},
+    ///     duration_secs: 30,
+    ///     steps: Some(30),  // default: one a second
+    /// )
     /// ```
     FadeDevice {
         #[serde(alias = "device")]
@@ -1047,11 +1004,8 @@ pub enum Action {
     /// topic.  The `ModeManager` handles the command and fires a
     /// `mode_changed` event that other rules can react to.
     ///
-    /// ```toml
-    /// [[actions]]
-    /// type    = "set_mode"
-    /// mode_id = "mode_away"
-    /// command = "on"
+    /// ```ron
+    /// SetMode(mode_id: "mode_away", command: On)
     /// ```
     SetMode {
         /// Mode device ID (e.g. `"mode_away"`).

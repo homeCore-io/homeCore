@@ -244,10 +244,11 @@ fn auth() -> Section {
         )
         .field(
             Field::list("auth.whitelist", "text")
-                .label("IP whitelist (CIDR)")
+                .label("Addresses signed in as Admin")
                 .help(
                     "DEPRECATED — prefer the admin socket below. Every address \
-                     listed bypasses sign-in entirely and is treated as Admin.",
+                     listed bypasses sign-in entirely and is treated as Admin. \
+                     Single addresses only (127.0.0.1, ::1): a range is skipped.",
                 ),
         )
 }

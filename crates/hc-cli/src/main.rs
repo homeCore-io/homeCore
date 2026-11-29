@@ -226,7 +226,7 @@ enum ApiKeyCommand {
         /// Human-readable label.
         #[arg(long)]
         label: String,
-        /// Comma-separated scopes (e.g. `devices:read,rules:read`).
+        /// Comma-separated scopes (e.g. `devices:read,automations:read`).
         #[arg(long)]
         scopes: String,
         /// Lifetime in days. Omit for no expiry.

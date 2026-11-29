@@ -1,6 +1,6 @@
 //! Who changed what (A6): an audit record for every change made through the
 //! API to how the house works — rules, devices, rooms, scenes, helpers, modes,
-//! alert rules and plugins.
+//! alert rules, plugins, rotations, and devices over MQTT with their logins.
 //!
 //! The audit used to hold only sign-ins, accounts and keys: a person asking
 //! "who turned the porch rule off?" found nothing. Rather than an `emit` call in
@@ -100,6 +100,25 @@ pub fn change_of(method: &Method, route: &str) -> Option<Change> {
         ("PUT", "/scenes/{id}") => c("scene.updated", "scene"),
         ("DELETE", "/scenes/{id}") => c("scene.deleted", "scene"),
         ("POST", "/scenes/import") => c("scene.imported", "scene"),
+        // Rotations. Playing one is a use, like a scene; skipping one changes
+        // what plays next.
+        ("POST", "/rotations") => c("rotation.created", "rotation"),
+        ("PUT", "/rotations/{id}") => c("rotation.updated", "rotation"),
+        ("DELETE", "/rotations/{id}") => c("rotation.deleted", "rotation"),
+        ("POST", "/rotations/{id}/advance") => c("rotation.advanced", "rotation"),
+        // Devices over MQTT: the ecosystem profiles and device logins. A
+        // login's password is never recorded, only that it was reset.
+        ("PATCH", "/mqtt/profiles/{name}/devices") => c("mqtt.devices_set", "mqtt_profile"),
+        ("POST", "/mqtt/files/{file}/shipped") => c("mqtt.file_reset", "mqtt_file"),
+        ("PUT", "/mqtt/files/{file}") => c("mqtt.file_saved", "mqtt_file"),
+        ("DELETE", "/mqtt/files/{file}") => c("mqtt.file_deleted", "mqtt_file"),
+        ("POST", "/mqtt/catalog") => c("mqtt.profile_added", "mqtt_file"),
+        ("POST", "/mqtt/reload") => c("mqtt.reloaded", "mqtt"),
+        ("POST", "/mqtt/on") => c("mqtt.turned_on", "mqtt"),
+        ("POST", "/mqtt/off") => c("mqtt.turned_off", "mqtt"),
+        ("POST", "/mqtt/logins") => c("mqtt_login.created", "mqtt_login"),
+        ("DELETE", "/mqtt/logins/{user}") => c("mqtt_login.deleted", "mqtt_login"),
+        ("POST", "/mqtt/logins/{user}/password") => c("mqtt_login.password_reset", "mqtt_login"),
         // Alert rules
         ("POST", "/alert-rules") => c("alert_rule.created", "alert_rule"),
         ("PUT", "/alert-rules/{id}") => c("alert_rule.updated", "alert_rule"),
@@ -186,6 +205,15 @@ async fn name_of(s: &AppState, kind: &str, id: &str) -> Option<String> {
         "scene" => {
             let uuid = Uuid::parse_str(id).ok()?;
             s.store.get_scene(uuid).await.ok().flatten().map(|x| x.name)
+        }
+        "rotation" => {
+            let uuid = Uuid::parse_str(id).ok()?;
+            s.store
+                .get_rotation(uuid)
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.name)
         }
         "plugin" => {
             let plugins = s.plugins.read().await;
@@ -311,7 +339,7 @@ pub async fn record(State(s): State<AppState>, req: Request, next: Next) -> Resp
     };
 
     let target = id.clone().or_else(|| {
-        ["id", "device_id", "installed"]
+        ["id", "device_id", "installed", "user"]
             .iter()
             .find_map(|k| made.get(*k).and_then(Value::as_str))
             .map(str::to_string)
@@ -364,6 +392,18 @@ mod tests {
         assert_eq!(at(Method::GET, "/api/v1/automations/{id}"), None);
         assert_eq!(at(Method::PATCH, "/api/v1/devices/{id}/state"), None);
         assert_eq!(at(Method::POST, "/api/v1/scenes/{id}/activate"), None);
+        // Playing a rotation is a use; skipping one, and every change to
+        // devices over MQTT, is recorded.
+        assert_eq!(at(Method::POST, "/api/v1/rotations/{id}/play"), None);
+        assert_eq!(
+            at(Method::POST, "/api/v1/rotations/{id}/advance"),
+            Some("rotation.advanced")
+        );
+        assert_eq!(
+            at(Method::POST, "/api/v1/mqtt/logins/{user}/password"),
+            Some("mqtt_login.password_reset")
+        );
+        assert_eq!(at(Method::POST, "/api/v1/mqtt/try"), None);
         assert_eq!(at(Method::POST, "/api/v1/automations/{id}/test"), None);
         // Handlers that record their own aren't recorded twice.
         assert_eq!(at(Method::DELETE, "/api/v1/plugins/{id}"), None);
