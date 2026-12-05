@@ -105,7 +105,7 @@ pub struct LoggingHandle {
     _rules_file_guard: Option<tracing_appender::non_blocking::WorkerGuard>,
 }
 
-type DynLayer = Box<dyn tracing_subscriber::Layer<Registry> + Send + Sync>;
+pub type DynLayer = Box<dyn tracing_subscriber::Layer<Registry> + Send + Sync>;
 
 /// Type-erased trait for reloading an EnvFilter at runtime.
 trait FilterReloader: Send + Sync {
@@ -133,6 +133,9 @@ where
 pub struct LogLevelHandle {
     inner: std::sync::Arc<dyn FilterReloader>,
     current: std::sync::Arc<std::sync::Mutex<String>>,
+    /// Directives always added to whatever level is set: what the `extra`
+    /// layers watch for must reach them, whatever the log shows.
+    keep: &'static str,
 }
 
 impl LogLevelHandle {
@@ -151,6 +154,7 @@ impl LogLevelHandle {
         Self {
             inner: std::sync::Arc::new(handle),
             current: std::sync::Arc::new(std::sync::Mutex::new(initial_directives.into())),
+            keep: "",
         }
     }
 
@@ -161,7 +165,7 @@ impl LogLevelHandle {
     /// - Targeted: `"hc_core=debug,info"`, `"hc_api=trace,warn"`
     /// - Same syntax as `RUST_LOG`
     pub fn set_level(&self, directives: &str) -> Result<(), String> {
-        let new_filter: tracing_subscriber::EnvFilter = directives
+        let new_filter: tracing_subscriber::EnvFilter = with_kept(directives, self.keep)
             .parse()
             .map_err(|e| format!("invalid log filter directive: {e}"))?;
         self.inner.reload(new_filter)?;
@@ -185,8 +189,19 @@ pub fn init_with_broadcast(
     config: &LoggingConfig,
     ring_capacity: usize,
 ) -> Result<(LoggingHandle, LogSender, LogRing, LogLevelHandle)> {
+    init_with_broadcast_and(config, ring_capacity, Vec::new())
+}
+
+/// [`init_with_broadcast`], plus `extra` layers that watch the log for
+/// something rather than write it anywhere (the broker's knocked-off clients).
+/// They see what the global level lets through, like every other layer.
+pub fn init_with_broadcast_and(
+    config: &LoggingConfig,
+    ring_capacity: usize,
+    extra: Vec<DynLayer>,
+) -> Result<(LoggingHandle, LogSender, LogRing, LogLevelHandle)> {
     let (broadcast_layer, tx, ring) = BroadcastLayer::new(ring_capacity);
-    let (handle, level_handle) = init_inner(config, Some(broadcast_layer))?;
+    let (handle, level_handle) = init_inner(config, Some(broadcast_layer), extra)?;
     Ok((handle, tx, ring, level_handle))
 }
 
@@ -195,13 +210,14 @@ pub fn init_with_broadcast(
 /// Call this exactly once, early in `main()`, before spawning any tasks.
 /// If the global subscriber is already set this returns an error.
 pub fn init(config: &LoggingConfig) -> Result<LoggingHandle> {
-    let (handle, _level_handle) = init_inner(config, None)?;
+    let (handle, _level_handle) = init_inner(config, None, Vec::new())?;
     Ok(handle)
 }
 
 fn init_inner(
     config: &LoggingConfig,
     broadcast: Option<BroadcastLayer>,
+    extra: Vec<DynLayer>,
 ) -> Result<(LoggingHandle, LogLevelHandle)> {
     let mut layers: Vec<DynLayer> = Vec::new();
     let mut file_guard: Option<tracing_appender::non_blocking::WorkerGuard> = None;
@@ -214,8 +230,11 @@ fn init_inner(
     // A top-level EnvFilter wrapped in a reload::Layer so the log level can
     // be changed at runtime via the returned LogLevelHandle.  Per-layer
     // filters still apply on top — this acts as a global minimum-level gate.
+    // What the extra layers watch is let through whatever the level, or a
+    // quieter log would blind them.
+    let keep = if extra.is_empty() { "" } else { WATCHED };
     let initial_directives = build_filter_string(config, None);
-    let global_filter: tracing_subscriber::EnvFilter = initial_directives
+    let global_filter: tracing_subscriber::EnvFilter = with_kept(&initial_directives, keep)
         .parse()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let (reload_layer, reload_handle) = tracing_subscriber::reload::Layer::new(global_filter);
@@ -296,6 +315,7 @@ fn init_inner(
     if let Some(bl) = broadcast {
         layers.push(bl.boxed());
     }
+    layers.extend(extra);
 
     // Compose: Registry → reload filter (global gate) → per-layer outputs.
     // The reload layer wraps all output layers so that changing the global
@@ -309,6 +329,7 @@ fn init_inner(
     let level_handle = LogLevelHandle {
         inner: std::sync::Arc::new(reload_handle),
         current: std::sync::Arc::new(std::sync::Mutex::new(initial_directives)),
+        keep,
     };
 
     Ok((
@@ -395,4 +416,35 @@ fn build_file_layer(
     };
 
     Ok((layer, guard))
+}
+
+/// What the broker's knocked-off watcher needs: rumqttd's connect span (info)
+/// and its "Duplicate client_id" line (error), from its router.
+const WATCHED: &str = "rumqttd::router::routing=info";
+
+/// `directives`, with `keep` added last so it wins.
+fn with_kept(directives: &str, keep: &str) -> String {
+    match (directives.trim(), keep) {
+        (d, "") => d.to_string(),
+        ("", k) => k.to_string(),
+        (d, k) => format!("{d},{k}"),
+    }
+}
+
+#[cfg(test)]
+mod kept_tests {
+    use super::*;
+
+    #[test]
+    fn what_is_watched_survives_any_level() {
+        assert_eq!(
+            with_kept("warn", WATCHED),
+            "warn,rumqttd::router::routing=info"
+        );
+        assert_eq!(
+            with_kept("rumqttd=off", WATCHED),
+            "rumqttd=off,rumqttd::router::routing=info"
+        );
+        assert_eq!(with_kept("info", ""), "info");
+    }
 }

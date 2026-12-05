@@ -4944,10 +4944,10 @@ paths:
                             properties:
                               status:
                                 type: string
-                                enum: [ok, error, skipped]
+                                enum: [ok, error, skipped, warning]
                               message:
                                 type: string
-                                description: "`error` only"
+                                description: "`error`, and `warning`: done, but what it sent may not arrive (it went to a device whose plugin is failing; see `PluginHealth`). Added in core 0.1.132."
                           duration_ms:
                             type: integer
                             description: Elapsed milliseconds for this action, including nested work
@@ -11082,6 +11082,56 @@ components:
           type: string
           description: What to do about it. Omitted when there is nothing useful to say.
 
+    PluginHealth:
+      type: object
+      description: |
+        Whether a plugin can do its job, as homeCore works it out rather than
+        as the plugin reports it. `status` says the process is alive; health
+        says whether it works. Problems homeCore finds itself (`source:
+        homecore`): `not_running` (core runs it and it has been down a
+        minute), `knocked_off` (the broker keeps dropping it because
+        something else connected under its id: 3 or more times in 5
+        minutes). The plugin's own `warning` and `error` notices are
+        repeated here as `degraded` and `failing` (`source: plugin`).
+
+        A failing plugin raises an alert (`plugin_health:{plugin}:{code}`),
+        except `not_running`, which has its own (`offline:{plugin}`), and a
+        notice the plugin already raises an alert for. A rule step that
+        sends to its devices is recorded as `warning`. A plugin core runs
+        that keeps being knocked off is restarted once an hour at most.
+
+        Added in core 0.1.132.
+      required: [state, problems]
+      properties:
+        state:
+          type: string
+          enum: [ok, degraded, failing]
+        problems:
+          type: array
+          items:
+            type: object
+            required: [code, state, message, source]
+            properties:
+              code:
+                type: string
+                example: knocked_off
+              state:
+                type: string
+                enum: [degraded, failing]
+              message:
+                type: string
+              remedy:
+                type: string
+              source:
+                type: string
+                enum: [homecore, plugin]
+              count:
+                type: integer
+                description: "`knocked_off` only: how many times in the last 5 minutes."
+              since:
+                type: string
+                format: date-time
+
     PluginRecord:
       type: object
       description: |
@@ -11136,6 +11186,8 @@ components:
           description: Empty for plugins built against an SDK predating notices.
           items:
             $ref: "#/components/schemas/PluginNotice"
+        health:
+          $ref: "#/components/schemas/PluginHealth"
         capabilities:
           type: object
           additionalProperties: true
@@ -11273,6 +11325,8 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/PluginNotice"
+        health:
+          $ref: "#/components/schemas/PluginHealth"
 
     MatterNode:
       type: object

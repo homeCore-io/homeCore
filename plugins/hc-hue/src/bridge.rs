@@ -266,12 +266,12 @@ impl Bridge {
                 self.notices.clear("bridge_unreachable");
             }
             Err(e) => {
-                warn!(bridge = %target.bridge_id, error = %e, "Hue bridge refresh failed");
+                warn!(bridge = %target.bridge_id, error = %format!("{e:#}"), "Hue bridge refresh failed");
                 self.notices.raise(
                     PluginNotice::error(
                         notice,
                         format!(
-                            "Cannot reach the Hue bridge {} at {} — {e}. Its lights stay \
+                            "Cannot reach the Hue bridge {} at {} — {e:#}. Its lights stay \
                              listed but will not respond or report state.",
                             target.name, target.host
                         ),

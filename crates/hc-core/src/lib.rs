@@ -21,6 +21,7 @@ pub mod glue;
 pub mod household;
 pub mod mode_manager;
 pub mod pictures;
+pub mod plugin_health;
 pub mod profiles;
 pub mod room_lights;
 pub mod rooms;

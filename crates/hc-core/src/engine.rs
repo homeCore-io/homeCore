@@ -1098,6 +1098,7 @@ impl RuleEngine {
             judge: Some(self.judge_for(rule, trigger_alert_id(&trigger_ctx))),
             alerts: self.alerts.clone(),
             current_alert: Default::default(),
+            warnings: Default::default(),
         });
 
         in_flight.fetch_add(1, Ordering::SeqCst);

@@ -51,6 +51,11 @@ use uuid::Uuid;
 #[serde(rename_all = "snake_case", tag = "status")]
 pub enum ActionOutcome {
     Ok,
+    /// Done, but what it sent may not arrive: it went to a device whose
+    /// plugin is failing. `message` says which and why.
+    Warning {
+        message: String,
+    },
     Error {
         message: String,
     },
@@ -244,6 +249,13 @@ async fn publish_device_command(
         Some(ph) => ph.publish(&topic, serde_json::to_vec(&payload)?).await?,
         None => warn!(device_id, "device command dropped — no publish handle"),
     }
+    if let Some(why) = unwell_plugin(ctx, device_id).await {
+        warn!(device_id, why = %why, "device command sent to a failing plugin");
+        let mut w = ctx.warnings.lock().unwrap();
+        if !w.contains(&why) {
+            w.push(why);
+        }
+    }
 
     // Emit DeviceCommandSent event for troubleshooting visibility.
     if let Some(ref bus) = ctx.event_bus {
@@ -259,6 +271,20 @@ async fn publish_device_command(
     }
 
     Ok(())
+}
+
+/// Why a command to `device_id` may not arrive: its plugin is failing (see
+/// [`crate::plugin_health`]). `None` when it is well, or can't be told.
+async fn unwell_plugin(ctx: &ExecutorContext, device_id: &str) -> Option<String> {
+    let alerts = ctx.alerts.as_ref()?;
+    let device = ctx.state.as_ref()?.get_device(device_id).await.ok()??;
+    let health = alerts.plugin_health(&device.plugin_id);
+    let problem = health.failing()?;
+    Some(format!(
+        "sent, but {} can't act on it: {}",
+        crate::alerts::plugin_name(&device.plugin_id),
+        problem.message
+    ))
 }
 
 /// Shared HTTP client — initialised once, reused for every `CallService` action.
@@ -351,6 +377,9 @@ pub struct ExecutorContext {
     /// step that names no alert acts on this one, else on the alert that
     /// started the rule.
     pub current_alert: Arc<Mutex<Option<hc_types::alert::Alert>>>,
+    /// What the step running now sent that may not arrive: a command to a
+    /// device whose plugin is failing. Taken when the step's trace is written.
+    pub warnings: Arc<Mutex<Vec<String>>>,
 }
 
 impl ExecutorContext {
@@ -381,6 +410,7 @@ impl ExecutorContext {
             judge: None,
             alerts: None,
             current_alert: Default::default(),
+            warnings: Default::default(),
         })
     }
 }
@@ -704,7 +734,11 @@ async fn execute_one(
     // Record trace for top-level actions (call_depth 0, excluding RunRuleActions
     // sub-calls which set call_depth > 0 and pass a ctx with trace = None).
     if let Some(ref trace_buf) = ctx.trace {
+        let warned = std::mem::take(&mut *ctx.warnings.lock().unwrap());
         let outcome = match &result {
+            Ok(()) if !warned.is_empty() => ActionOutcome::Warning {
+                message: warned.join("; "),
+            },
             Ok(()) => ActionOutcome::Ok,
             Err(e) => ActionOutcome::Error {
                 message: e.to_string(),
@@ -1492,6 +1526,7 @@ fn run_single_action(
                             judge: ctx.judge.clone(),
                             alerts: ctx.alerts.clone(),
                             current_alert: Default::default(),
+                            warnings: ctx.warnings.clone(),
                         });
                         let sub_snapshot = snapshot_from_cache(&ctx.device_cache);
                         // Use execute_actions so per-action enabled flags are respected.
@@ -2823,7 +2858,7 @@ mod alert_step_tests {
 mod tests {
     use super::*;
 
-    fn empty_snapshot() -> Arc<HashMap<String, JsonValue>> {
+    pub(super) fn empty_snapshot() -> Arc<HashMap<String, JsonValue>> {
         Arc::new(HashMap::new())
     }
 
@@ -2923,7 +2958,7 @@ mod tests {
         assert!(!if_passes(&ask("off"), &snap, Some(&judge)).await.unwrap());
     }
 
-    fn ra(action: Action) -> RuleAction {
+    pub(super) fn ra(action: Action) -> RuleAction {
         RuleAction {
             enabled: true,
             action,
@@ -3611,5 +3646,72 @@ mod room_step_tests {
         }
         // Nothing saved yet, so every light in the room comes on.
         assert_eq!(commands, vec!["ceiling", "lamp"]);
+    }
+}
+
+#[cfg(test)]
+mod unwell_plugin_tests {
+    use super::tests::{empty_snapshot, ra};
+    use super::*;
+    use hc_types::device::DeviceState;
+
+    /// A rule's step that sends to a device whose plugin keeps being knocked
+    /// off the broker says so in its history, rather than "done".
+    #[tokio::test]
+    async fn a_command_to_a_failing_plugins_device_is_a_warning_not_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            dir.path().join("state.redb").to_str().unwrap(),
+            dir.path().join("history.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        for (id, plugin) in [("lamp", "plugin.hue"), ("keypad", "plugin.lutron")] {
+            store
+                .upsert_device(&DeviceState::new(id, id, plugin))
+                .await
+                .unwrap();
+        }
+        let alerts = crate::alerts::AlertsHandle::new();
+        let now = chrono::Utc::now();
+        alerts.set_knocked(std::collections::BTreeMap::from([(
+            "plugin.hue".to_string(),
+            crate::plugin_health::Knocked {
+                count: 150,
+                first: now - chrono::Duration::minutes(5),
+                last: now,
+            },
+        )]));
+        let trace = Arc::new(Mutex::new(Vec::new()));
+        let mut ctx = Arc::try_unwrap(ExecutorContext::for_test()).ok().unwrap();
+        ctx.state = Some(store.clone());
+        ctx.alerts = Some(alerts);
+        ctx.trace = Some(Arc::clone(&trace));
+
+        let set = |id: &str| {
+            ra(Action::SetDeviceState {
+                device_id: id.into(),
+                state: serde_json::json!({"on": true}),
+                track_event_value: false,
+            })
+        };
+        execute_actions(
+            vec![set("lamp"), set("keypad")],
+            Arc::new(ctx),
+            empty_snapshot(),
+        )
+        .await
+        .unwrap();
+
+        let trace = trace.lock().unwrap();
+        match &trace[0].outcome {
+            ActionOutcome::Warning { message } => {
+                assert!(
+                    message.starts_with("sent, but Hue can't act on it: Keeps being knocked off")
+                )
+            }
+            other => panic!("expected a warning, got {other:?}"),
+        }
+        assert!(matches!(trace[1].outcome, ActionOutcome::Ok));
     }
 }

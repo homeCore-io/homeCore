@@ -1,0 +1,389 @@
+//! Whether a plugin can do its job, worked out by core from everything it
+//! knows rather than taken from the plugin's word.
+//!
+//! A plugin's status says whether its process is alive. That is not health:
+//! hc-hue ran for days heartbeating "active" while another connection under
+//! its id knocked it off the broker every two seconds, so its lights took no
+//! commands and the plugin's own error about its bridge raised no alert.
+//! Health puts together:
+//!
+//! - **not running**: core runs it, and it has been down a minute or more;
+//! - **knocked off**: the broker keeps dropping it because something else
+//!   connected under its id (see `hc_broker::knocked`);
+//! - **what it says**: its own notices, an error one meaning it can't work.
+//!
+//! The answer is shown with the plugin, raised as alerts (the ones that mean
+//! it can't work), and checked when a rule sends its devices a command.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Duration, Utc};
+use hc_types::alert::{Alert, AlertKind};
+use hc_types::event::AlertSeverity;
+use hc_types::plugin_notice::{NoticeLevel, PluginNotice};
+use serde::{Deserialize, Serialize};
+
+use crate::alerts::{Down, PluginAlerts, PLUGIN_DOWN_AFTER};
+
+/// How far back knock-offs count.
+pub const KNOCKED_WINDOW: Duration = Duration::minutes(5);
+/// How many in [`KNOCKED_WINDOW`] mean a fight rather than a reconnect.
+pub const KNOCKED_AT: usize = 3;
+
+/// One id's knock-offs within [`KNOCKED_WINDOW`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Knocked {
+    pub count: usize,
+    pub first: DateTime<Utc>,
+    pub last: DateTime<Utc>,
+}
+
+/// How well a plugin is doing, worst first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthState {
+    /// It can't do its job, or not reliably.
+    Failing,
+    /// Some of what it does is unavailable.
+    Degraded,
+    Ok,
+}
+
+/// One thing wrong with a plugin.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HealthProblem {
+    /// `not_running`, `knocked_off`, or the code of the plugin's own notice.
+    pub code: String,
+    pub state: HealthState,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remedy: Option<String>,
+    /// Who found it: `homecore`, or `plugin` for the plugin's own notice.
+    pub source: String,
+    /// For `knocked_off`: how many times in the last [`KNOCKED_WINDOW`]. Kept
+    /// out of `message` so the alert's words don't change every pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<DateTime<Utc>>,
+}
+
+/// A plugin's health: the worst of its problems.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginHealth {
+    pub state: HealthState,
+    pub problems: Vec<HealthProblem>,
+}
+
+impl PluginHealth {
+    pub fn ok() -> Self {
+        Self {
+            state: HealthState::Ok,
+            problems: Vec::new(),
+        }
+    }
+
+    /// The first problem that makes it failing, for saying why in one line.
+    pub fn failing(&self) -> Option<&HealthProblem> {
+        self.problems
+            .iter()
+            .find(|p| p.state == HealthState::Failing)
+    }
+}
+
+pub const NOT_RUNNING: &str = "not_running";
+pub const KNOCKED_OFF: &str = "knocked_off";
+
+/// `plugin_id`'s health from what core holds about plugins.
+pub fn health(plugin_id: &str, plugins: &PluginAlerts, now: DateTime<Utc>) -> PluginHealth {
+    let mut problems = Vec::new();
+    if let Some(p) = not_running(plugins.down.get(plugin_id), now) {
+        problems.push(p);
+    }
+    if let Some(p) = knocked_off(plugins.knocked.get(plugin_id), now) {
+        problems.push(p);
+    }
+    for n in plugins.notices.get(plugin_id).into_iter().flatten() {
+        if let Some(p) = from_notice(n) {
+            problems.push(p);
+        }
+    }
+    let state = problems
+        .iter()
+        .map(|p| p.state)
+        .min()
+        .unwrap_or(HealthState::Ok);
+    PluginHealth { state, problems }
+}
+
+/// Every plugin core knows anything wrong about, with its health.
+pub fn all_unwell(plugins: &PluginAlerts, now: DateTime<Utc>) -> BTreeMap<String, PluginHealth> {
+    let ids = plugins
+        .down
+        .keys()
+        .chain(plugins.knocked.keys())
+        .chain(plugins.notices.keys());
+    ids.filter_map(|id| {
+        let h = health(id, plugins, now);
+        (h.state != HealthState::Ok).then(|| (id.clone(), h))
+    })
+    .collect()
+}
+
+fn not_running(down: Option<&Down>, now: DateTime<Utc>) -> Option<HealthProblem> {
+    let d = down?;
+    let long = (now - d.since)
+        .to_std()
+        .is_ok_and(|e| e >= PLUGIN_DOWN_AFTER);
+    long.then(|| HealthProblem {
+        code: NOT_RUNNING.into(),
+        state: HealthState::Failing,
+        message: if d.status == "not_responding" {
+            "Started, but hasn't connected to homeCore. homeCore keeps restarting it.".into()
+        } else {
+            "Keeps stopping. homeCore keeps restarting it.".into()
+        },
+        remedy: Some("Its log says why.".into()),
+        source: "homecore".into(),
+        count: None,
+        since: Some(d.since),
+    })
+}
+
+fn knocked_off(k: Option<&Knocked>, now: DateTime<Utc>) -> Option<HealthProblem> {
+    let k = k?;
+    let recent = now - k.last <= KNOCKED_WINDOW;
+    (recent && k.count >= KNOCKED_AT).then(|| HealthProblem {
+        code: KNOCKED_OFF.into(),
+        state: HealthState::Failing,
+        message: "Keeps being knocked off homeCore: something else keeps connecting under \
+                  its id. Commands to its devices are mostly lost."
+            .into(),
+        remedy: Some(
+            "Another copy of this plugin, or something else using its id, is connected to \
+             homeCore's broker. Find it and stop it. If homeCore runs this plugin, it restarts \
+             it once in case the other connection is its own."
+                .into(),
+        ),
+        source: "homecore".into(),
+        count: Some(k.count),
+        since: Some(k.first),
+    })
+}
+
+fn from_notice(n: &PluginNotice) -> Option<HealthProblem> {
+    let state = match n.level {
+        NoticeLevel::Error => HealthState::Failing,
+        NoticeLevel::Warning => HealthState::Degraded,
+        NoticeLevel::Info => return None,
+    };
+    Some(HealthProblem {
+        code: n.code.clone(),
+        state,
+        message: n.message.clone(),
+        remedy: n.remedy.clone(),
+        source: "plugin".into(),
+        count: None,
+        since: None,
+    })
+}
+
+/// The alerts health calls for: a plugin being knocked off, and a plugin
+/// saying it can't work (an error notice) that hasn't raised an alert of its
+/// own for it. Not running has its own alert already (`offline:`).
+pub fn alerts(
+    plugins: &PluginAlerts,
+    active: &BTreeMap<String, Alert>,
+    now: DateTime<Utc>,
+) -> BTreeMap<String, Alert> {
+    let mut out = BTreeMap::new();
+    for (plugin_id, h) in all_unwell(plugins, now) {
+        for p in h
+            .problems
+            .iter()
+            .filter(|p| p.state == HealthState::Failing)
+        {
+            if p.code == NOT_RUNNING || says_so_itself(plugins, &plugin_id, &p.code) {
+                continue;
+            }
+            let id = format!("plugin_health:{plugin_id}:{}", p.code);
+            let name = crate::alerts::plugin_name(&plugin_id);
+            let alert = Alert {
+                raised_at: active
+                    .get(&id)
+                    .map_or(p.since.unwrap_or(now), |a| a.raised_at),
+                id: id.clone(),
+                kind: AlertKind::Plugin,
+                device_id: plugin_id.clone(),
+                rule_id: None,
+                message: format!("{name}: {}", p.message),
+                reason: p.remedy.clone().unwrap_or_default(),
+                severity: AlertSeverity::Error,
+                acknowledged: None,
+                plugin_id: Some(plugin_id.clone()),
+                topic: Some(p.code.clone()),
+                key: None,
+                action: None,
+                device_plugin_id: Some(plugin_id.clone()),
+            };
+            out.insert(id, alert);
+        }
+    }
+    out
+}
+
+/// Whether the plugin already raised an alert for what this notice says:
+/// one of its alert topics begins the notice's code (hc-hue's
+/// `bridge_unreachable` alert, for its `bridge_unreachable_<bridge>` notice).
+fn says_so_itself(plugins: &PluginAlerts, plugin_id: &str, code: &str) -> bool {
+    plugins
+        .reported
+        .values()
+        .filter(|r| r.plugin_id == plugin_id)
+        .flat_map(|r| &r.alerts)
+        .any(|a| code.starts_with(a.topic.as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alerts::Reported;
+    use hc_types::alert::PluginAlert;
+
+    fn knocked(n: usize, now: DateTime<Utc>) -> Knocked {
+        Knocked {
+            count: n,
+            first: now - Duration::seconds(2 * n as i64),
+            last: now,
+        }
+    }
+
+    #[test]
+    fn nothing_known_is_ok() {
+        let h = health("plugin.hue", &PluginAlerts::default(), Utc::now());
+        assert_eq!(h, PluginHealth::ok());
+    }
+
+    #[test]
+    fn being_knocked_off_again_and_again_is_failing() {
+        let now = Utc::now();
+        let mut p = PluginAlerts::default();
+        p.knocked.insert("plugin.hue".into(), knocked(150, now));
+        let h = health("plugin.hue", &p, now);
+        assert_eq!(h.state, HealthState::Failing);
+        assert_eq!(h.problems[0].code, KNOCKED_OFF);
+        assert_eq!(h.problems[0].count, Some(150));
+    }
+
+    #[test]
+    fn a_knock_or_two_is_a_reconnect_not_a_fight() {
+        let now = Utc::now();
+        let mut p = PluginAlerts::default();
+        p.knocked.insert("plugin.hue".into(), knocked(2, now));
+        assert_eq!(health("plugin.hue", &p, now).state, HealthState::Ok);
+    }
+
+    #[test]
+    fn a_fight_that_ended_is_over() {
+        let now = Utc::now();
+        let mut p = PluginAlerts::default();
+        p.knocked.insert(
+            "plugin.hue".into(),
+            knocked(150, now - Duration::minutes(6)),
+        );
+        assert_eq!(health("plugin.hue", &p, now).state, HealthState::Ok);
+    }
+
+    #[test]
+    fn the_plugins_own_words_count_by_level() {
+        let now = Utc::now();
+        let mut p = PluginAlerts::default();
+        p.notices.insert(
+            "plugin.hue".into(),
+            vec![
+                PluginNotice::warning("no_rooms", "No rooms"),
+                PluginNotice::info("mode", "Live updates off"),
+            ],
+        );
+        let h = health("plugin.hue", &p, now);
+        assert_eq!(h.state, HealthState::Degraded);
+        assert_eq!(h.problems.len(), 1);
+
+        p.notices
+            .get_mut("plugin.hue")
+            .unwrap()
+            .push(PluginNotice::error(
+                "bridge_unreachable_x",
+                "Cannot reach the bridge",
+            ));
+        assert_eq!(health("plugin.hue", &p, now).state, HealthState::Failing);
+    }
+
+    #[test]
+    fn being_knocked_off_and_an_error_notice_are_alerts() {
+        let now = Utc::now();
+        let mut p = PluginAlerts::default();
+        p.knocked.insert("plugin.hue".into(), knocked(150, now));
+        p.notices.insert(
+            "plugin.hue".into(),
+            vec![
+                PluginNotice::error("bridge_unreachable_x", "Cannot reach the bridge"),
+                PluginNotice::warning("no_rooms", "No rooms"),
+            ],
+        );
+        let a = alerts(&p, &BTreeMap::new(), now);
+        let ids: Vec<_> = a.keys().cloned().collect();
+        assert_eq!(
+            ids,
+            [
+                "plugin_health:plugin.hue:bridge_unreachable_x",
+                "plugin_health:plugin.hue:knocked_off"
+            ]
+        );
+        assert_eq!(a.values().next().unwrap().severity, AlertSeverity::Error);
+    }
+
+    #[test]
+    fn a_notice_the_plugin_already_alerts_on_is_not_said_twice() {
+        let now = Utc::now();
+        let mut p = PluginAlerts::default();
+        p.notices.insert(
+            "plugin.hue".into(),
+            vec![PluginNotice::error(
+                "bridge_unreachable_x",
+                "Cannot reach the bridge",
+            )],
+        );
+        p.reported.insert(
+            "hue_x_bridge".into(),
+            Reported {
+                plugin_id: "plugin.hue".into(),
+                alerts: vec![PluginAlert {
+                    topic: "bridge_unreachable".into(),
+                    key: None,
+                    reason: String::new(),
+                    message: None,
+                    severity: None,
+                    action: None,
+                    since: None,
+                }],
+            },
+        );
+        assert!(alerts(&p, &BTreeMap::new(), now).is_empty());
+    }
+
+    #[test]
+    fn not_running_shows_in_health_but_keeps_its_own_alert() {
+        let now = Utc::now();
+        let mut p = PluginAlerts::default();
+        p.down.insert(
+            "plugin.hue".into(),
+            Down {
+                since: now - Duration::minutes(5),
+                status: "offline".into(),
+            },
+        );
+        assert_eq!(health("plugin.hue", &p, now).problems[0].code, NOT_RUNNING);
+        assert!(alerts(&p, &BTreeMap::new(), now).is_empty());
+    }
+}
