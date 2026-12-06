@@ -259,6 +259,10 @@ pub struct AlertsSection {
     /// battery is `[battery]`'s, and a time rule names its own.
     #[serde(default)]
     pub notify_channel: Option<String>,
+    /// Minutes with no word from any of a plugin's devices, while homeCore
+    /// sent them commands, before the plugin counts as `silent`. Unset: 30.
+    #[serde(default)]
+    pub plugin_silent_after_mins: Option<u32>,
 }
 
 /// `[battery]` section of homecore.toml — drives the battery watcher.

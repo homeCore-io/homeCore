@@ -17,6 +17,7 @@ hc-types   = { path = "../hc-types", features = ["schema"] }
 hc-config  = { path = "../hc-config", features = ["descriptor"] }
 hc-notify  = { path = "../hc-notify" }
 hc-state   = { path = "../hc-state" }
+hc-broker  = { path = "../hc-broker" }
 hc-core    = { version = "0.1.0", path = "../hc-core" }
 hc-time    = { path = "../hc-time" }
 tower-http = { version = "0.7", features = ["cors", "trace"] }

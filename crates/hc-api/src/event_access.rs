@@ -503,6 +503,7 @@ pub(crate) mod tests {
                     uptime_secs: None,
                     device_count: None,
                     notices: vec![],
+                    instance: Default::default(),
                 },
             ),
             // The app reloads plugin screens on these, and GET /plugins/ui

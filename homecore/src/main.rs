@@ -465,11 +465,20 @@ async fn main() -> Result<()> {
     // Who the broker knocks off because something else connected under
     // their id: read from its log, so the watcher is part of logging.
     let knocked_off = hc_broker::KnockedOff::new();
+    // Who is connected to the broker and from where, also read from its log,
+    // and the logins it refuses. Core's own client is never refused.
+    let broker_watch = hc_broker::BrokerWatch {
+        deny: hc_broker::DenyList::protecting(["internal.core"]),
+        ..Default::default()
+    };
     let (_logging_handle, log_tx, log_ring, log_level_handle) =
         hc_logging::init_with_broadcast_and(
             &config.logging,
             config.logging.stream.ring_buffer_size,
-            vec![Box::new(knocked_off.layer())],
+            vec![
+                Box::new(knocked_off.layer()),
+                Box::new(broker_watch.connections.layer()),
+            ],
         )?;
 
     info!(base = %base_dir.display(), config = %config_path.display(), "homeCore starting");
@@ -518,6 +527,7 @@ async fn main() -> Result<()> {
                     .is_some_and(|l| l.accepts_as(client_id, user, pass))
             })
         })),
+        watch: broker_watch.clone(),
         tls_port: config.broker.tls_port,
         cert_path: config.broker.cert_path.clone(),
         key_path: config.broker.key_path.clone(),
@@ -782,6 +792,19 @@ async fn main() -> Result<()> {
         knocked_off.clone(),
         alerts.clone(),
         plugin_commands.clone(),
+        shutdown_rx.clone(),
+    );
+    plugin_health_watch::spawn_silence(
+        store.clone(),
+        internal_bus.clone(),
+        alerts.clone(),
+        config
+            .alerts
+            .plugin_silent_after_mins
+            .filter(|m| *m > 0)
+            .map_or(hc_core::plugin_silence::SILENT_AFTER, |m| {
+                chrono::Duration::minutes(i64::from(m))
+            }),
         shutdown_rx.clone(),
     );
     // Temperatures converted to °C as they arrive; the vocabulary check reports them.
@@ -1342,6 +1365,7 @@ async fn main() -> Result<()> {
     .with_group_store(group_store, groups)
     .with_battery_config(battery_tx)
     .with_alerts(alerts)
+    .with_broker_if(external_broker.is_none(), broker_watch, knocked_off.clone())
     .with_unit_conversions(unit_conversions)
     .with_homecore_config_path(config_path.clone())
     // Inject the binary crate's CARGO_PKG_VERSION so /health,

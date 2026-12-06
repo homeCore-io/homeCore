@@ -563,6 +563,7 @@ impl StateBridge {
                     uptime_secs: hb["uptime_secs"].as_u64(),
                     device_count: hb["device_count"].as_u64().map(|n| n as u32),
                     notices,
+                    instance: hc_types::plugin_instance::PluginInstance::from_heartbeat(&hb),
                 });
             }
             return Ok(());
