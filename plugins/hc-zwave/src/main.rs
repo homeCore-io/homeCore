@@ -175,13 +175,18 @@ async fn try_start(
 
     // Start the SDK event loop FIRST so the MQTT eventloop is pumping while
     // we register devices.
+    // A command that cannot be queued is counted (heartbeat
+    // `dropped_commands`) and logged, not lost in silence.
+    let dropped = client.dropped_commands();
     tokio::spawn(async move {
         if let Err(e) = client
             .run_managed(
                 move |device_id, payload| {
                     // Handed straight to the bridge, which sends it now or
                     // says it couldn't — never later.
-                    let _ = cmd_tx.try_send((device_id, payload));
+                    if let Err(e) = cmd_tx.try_send((device_id.clone(), payload)) {
+                        dropped.record(&device_id, &e.to_string());
+                    }
                 },
                 mgmt,
             )

@@ -199,11 +199,16 @@ async fn try_start(
     // (register, schema, subscribe, availability); with the loop not yet
     // draining, the 16th device would block `publish().await` forever.
     let cmd_tx_clone = cmd_tx.clone();
+    // A command that cannot be queued is counted (heartbeat
+    // `dropped_commands`) and logged, not lost in silence.
+    let dropped = client.dropped_commands();
     tokio::spawn(async move {
         if let Err(e) = client
             .run_managed(
                 move |device_id, payload| {
-                    let _ = cmd_tx_clone.try_send((device_id, payload));
+                    if let Err(e) = cmd_tx_clone.try_send((device_id.clone(), payload)) {
+                        dropped.record(&device_id, &e.to_string());
+                    }
                 },
                 mgmt,
             )
