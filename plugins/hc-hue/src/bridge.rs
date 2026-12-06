@@ -22,6 +22,10 @@ use plugin_sdk_rs::{DevicePublisher, PluginNotices};
 /// last one; one asked for meanwhile runs when it is up, not never.
 const FALLBACK_REFRESH_COOLDOWN_SECS: u64 = 3;
 
+/// An event stream down this long, on a bridge that answers requests, raises
+/// a warning.
+const STREAM_DOWN_WARN_AFTER: Duration = Duration::from_secs(5 * 60);
+
 /// Prefix shared by every device_id this plugin publishes
 /// (`hue_{bridge_id}_{kind}_{rid}` — see `BridgeTarget` in `hue::models`).
 const HUE_DEVICE_ID_PREFIX: &str = "hue_";
@@ -165,6 +169,17 @@ pub struct Bridge {
     /// Bridges whose event stream asked for a refresh while one was too
     /// recent: they are read once the cooldown is up.
     refresh_owed: std::collections::HashSet<String>,
+    /// Bridge id → the error from its last refresh, or `None` when it
+    /// answered. Decides whether an unreachable bridge is a warning (another
+    /// still answers) or an error (none does).
+    reachability: HashMap<String, Option<String>>,
+    /// Bridge id → when a refresh last succeeded, for `diagnostics`.
+    last_good_refresh: HashMap<String, chrono::DateTime<chrono::Utc>>,
+    /// Bridge id → since when its event stream has been down (or never up).
+    stream_down_since: HashMap<String, Instant>,
+    /// The heartbeat's `diagnostics`: per-bridge reachability, last good
+    /// refresh and event-stream state.
+    diagnostics: plugin_sdk_rs::PluginDiagnostics,
 }
 
 impl Bridge {
@@ -178,6 +193,7 @@ impl Bridge {
         new_bridge_tx: mpsc::Sender<BridgeTarget>,
     ) -> Self {
         let apis = bridges.into_iter().map(HueApiClient::new).collect();
+        let diagnostics = publisher.diagnostics();
         let sync_cfg = SyncConfig {
             compact_motion_facets: cfg.hue.compact_motion_facets,
             publish_grouped_lights: cfg.hue.publish_grouped_lights,
@@ -200,7 +216,147 @@ impl Bridge {
             live: HashMap::new(),
             new_bridge_tx,
             refresh_owed: Default::default(),
+            reachability: HashMap::new(),
+            last_good_refresh: HashMap::new(),
+            stream_down_since: HashMap::new(),
+            diagnostics,
         }
+    }
+
+    fn unreachable_notice_code(bridge_id: &str) -> String {
+        format!("bridge_unreachable_{}", bridge_id.to_ascii_lowercase())
+    }
+
+    fn stream_notice_code(bridge_id: &str) -> String {
+        format!("event_stream_down_{}", bridge_id.to_ascii_lowercase())
+    }
+
+    /// One notice per bridge that did not answer its last refresh. A warning
+    /// while another bridge still answers — part of the house still works —
+    /// and an error when none does.
+    fn update_reachability_notices(&self) {
+        let any_reachable = self.reachability.values().any(Option::is_none);
+        for api in &self.apis {
+            let target = api.target();
+            let code = Self::unreachable_notice_code(&target.bridge_id);
+            match self.reachability.get(&target.bridge_id) {
+                Some(Some(error)) => {
+                    let message = format!(
+                        "Cannot reach the Hue bridge {} at {} — {error}. Its lights stay \
+                         listed but will not respond or report state.",
+                        target.name, target.host
+                    );
+                    let notice = if any_reachable {
+                        PluginNotice::warning(code, message)
+                    } else {
+                        PluginNotice::error(code, message)
+                    };
+                    self.notices.raise(notice.with_remedy(
+                        "Check the bridge is powered and on the network. If its address has \
+                         changed, correct it on this page; if it was factory reset, add it \
+                         again — the stored app key will no longer be accepted.",
+                    ));
+                }
+                _ => self.notices.clear(&code),
+            }
+        }
+    }
+
+    /// The event stream is how a bridge reports changes as they happen.
+    /// Down for more than [`STREAM_DOWN_WARN_AFTER`] — on a bridge that does
+    /// answer requests — is worth a warning: changes made in the Hue app or by
+    /// a switch only show up at the next resync.
+    fn update_stream_notices(&self, now: Instant) {
+        for api in &self.apis {
+            let target = api.target();
+            let code = Self::stream_notice_code(&target.bridge_id);
+            let reachable = matches!(self.reachability.get(&target.bridge_id), Some(None));
+            let down_for = self
+                .stream_down_since
+                .get(&target.bridge_id)
+                .map(|since| now.saturating_duration_since(*since));
+            match down_for {
+                Some(d) if reachable && d >= STREAM_DOWN_WARN_AFTER => {
+                    self.notices.raise(
+                        PluginNotice::warning(
+                            code,
+                            format!(
+                                "The Hue bridge {} answers, but its event stream has been down \
+                                 for {} minutes. Changes made in the Hue app or with a switch \
+                                 show up only at the next resync.",
+                                target.name,
+                                d.as_secs() / 60
+                            ),
+                        )
+                        .with_remedy(
+                            "Usually it comes back by itself. If it does not, restart the \
+                             bridge (unplug it for ten seconds), then this plugin.",
+                        ),
+                    );
+                }
+                _ => self.notices.clear(&code),
+            }
+        }
+    }
+
+    /// The event stream of `bridge_id` went up or down.
+    fn note_stream(&mut self, bridge_id: &str, live: bool, now: Instant) {
+        if live {
+            self.stream_down_since.remove(bridge_id);
+        } else {
+            self.stream_down_since
+                .entry(bridge_id.to_string())
+                .or_insert(now);
+        }
+        self.update_stream_notices(now);
+        self.update_diagnostics();
+    }
+
+    /// Per-bridge facts for the heartbeat's `diagnostics`.
+    fn update_diagnostics(&self) {
+        let mut bridges = serde_json::Map::new();
+        for api in &self.apis {
+            let t = api.target();
+            let stream = if !self.cfg.hue.eventstream_enabled || !api.has_app_key() {
+                "off"
+            } else if self.live.get(&t.bridge_id).copied().unwrap_or(false) {
+                "up"
+            } else {
+                "down"
+            };
+            let error = self.reachability.get(&t.bridge_id).cloned().flatten();
+            bridges.insert(
+                t.bridge_id.clone(),
+                json!({
+                    "name": t.name,
+                    "host": t.host,
+                    "reachable": self.reachability.get(&t.bridge_id).map(Option::is_none),
+                    "last_error": error,
+                    "last_good_refresh": self
+                        .last_good_refresh
+                        .get(&t.bridge_id)
+                        .map(|at| at.to_rfc3339()),
+                    "event_stream": stream,
+                    "event_stream_down_secs": self
+                        .stream_down_since
+                        .get(&t.bridge_id)
+                        .map(|since| since.elapsed().as_secs()),
+                }),
+            );
+        }
+        self.diagnostics.set("bridges", Value::Object(bridges));
+    }
+
+    /// A bridge was unpaired: forget what was said about it.
+    fn forget_bridge(&mut self, bridge_id: &str) {
+        self.reachability.remove(bridge_id);
+        self.last_good_refresh.remove(bridge_id);
+        self.stream_down_since.remove(bridge_id);
+        self.notices
+            .clear(&Self::unreachable_notice_code(bridge_id));
+        self.notices.clear(&Self::stream_notice_code(bridge_id));
+        self.update_reachability_notices();
+        self.update_diagnostics();
     }
 
     /// Reconcile the SDK's persisted device_id snapshot against the
@@ -248,10 +404,6 @@ impl Bridge {
             sync::refresh_bridge_state(&self.publisher, &mut self.registry, api, &self.sync_cfg)
                 .await;
         let target = api.target();
-        let notice = format!(
-            "bridge_unreachable_{}",
-            target.bridge_id.to_ascii_lowercase()
-        );
         match &result {
             Ok(()) => {
                 // The refresh says the bridge's whole state; whether its event
@@ -261,29 +413,20 @@ impl Bridge {
                     .publisher
                     .publish_state_partial(&target.device_id(), &json!({ "live": live }))
                     .await;
-                self.notices.clear(&notice);
-                // The notice used to carry no bridge in its id.
-                self.notices.clear("bridge_unreachable");
+                self.reachability.insert(target.bridge_id.clone(), None);
+                self.last_good_refresh
+                    .insert(target.bridge_id.clone(), chrono::Utc::now());
             }
             Err(e) => {
                 warn!(bridge = %target.bridge_id, error = %format!("{e:#}"), "Hue bridge refresh failed");
-                self.notices.raise(
-                    PluginNotice::error(
-                        notice,
-                        format!(
-                            "Cannot reach the Hue bridge {} at {} — {e:#}. Its lights stay \
-                             listed but will not respond or report state.",
-                            target.name, target.host
-                        ),
-                    )
-                    .with_remedy(
-                        "Check the bridge is powered and on the network. If its address has \
-                         changed, correct it on this page; if it was factory reset, add it \
-                         again — the stored app key will no longer be accepted.",
-                    ),
-                );
+                self.reachability
+                    .insert(target.bridge_id.clone(), Some(format!("{e:#}")));
             }
         }
+        // The notice used to carry no bridge in its id.
+        self.notices.clear("bridge_unreachable");
+        self.update_reachability_notices();
+        self.update_diagnostics();
         if api.has_app_key() {
             let update = self
                 .registry
@@ -317,6 +460,9 @@ impl Bridge {
                 if !api.has_app_key() {
                     continue;
                 }
+                // Down until it says it is up.
+                self.stream_down_since
+                    .insert(api.target().bridge_id.clone(), Instant::now());
                 let api = api.clone();
                 let tx = event_tx.clone();
                 let reconnect_secs = self.cfg.hue.eventstream_reconnect_secs;
@@ -362,71 +508,7 @@ impl Bridge {
                     let Some(signal) = signal_msg else {
                         continue;
                     };
-                    match signal {
-                        EventstreamSignal::Refresh { bridge_id, reason } => {
-                            self.metrics.refresh_signal.record(&bridge_id, &reason);
-                            if let Some(api) = self
-                                .apis
-                                .iter()
-                                .find(|a| a.target().bridge_id == bridge_id)
-                                .cloned()
-                            {
-                                self.refresh_bridge_with_reason(
-                                    &bridge_id,
-                                    &reason,
-                                    &api,
-                                ).await?;
-                            }
-                        }
-                        EventstreamSignal::Live { bridge_id, live } => {
-                            let was = self.live.insert(bridge_id.clone(), live).unwrap_or(false);
-                            if let Some(api) = self.apis.iter().find(|a| a.target().bridge_id == bridge_id).cloned() {
-                                let device_id = api.target().device_id();
-                                let _ = self
-                                    .publisher
-                                    .publish_state_partial(&device_id, &json!({ "live": live }))
-                                    .await;
-                                // Back after a gap: whatever changed meanwhile
-                                // was said to nobody, so read it.
-                                if live && !was {
-                                    if let Err(e) = self.refresh(&api).await {
-                                        warn!(bridge = %bridge_id, error = %e, "Refresh after the event stream came back failed");
-                                    }
-                                }
-                            }
-                        }
-                        EventstreamSignal::Data { bridge_id, payload } => {
-                            if let Some(api) = self
-                                .apis
-                                .iter()
-                                .find(|a| a.target().bridge_id == bridge_id)
-                                .cloned()
-                            {
-                                match sync::apply_eventstream_update(
-                                    &self.publisher,
-                                    &mut self.registry,
-                                    &bridge_id,
-                                    &payload,
-                                ).await? {
-                                    EventApplyOutcome::Applied => {
-                                        self.metrics.incremental_applied.record(&bridge_id, "applied");
-                                    }
-                                    EventApplyOutcome::Ignored { reason } => {
-                                        self.metrics.refresh_ignored.record("", &reason);
-                                    }
-                                    EventApplyOutcome::NeedsRefresh { reason } => {
-                                        if self.should_run_fallback_refresh(&bridge_id) {
-                                            self.metrics.fallback_refresh.record(&bridge_id, &reason);
-                                            self.refresh_bridge_with_reason(&bridge_id, &reason, &api).await?;
-                                        } else {
-                                            self.metrics.fallback_refresh_skipped.record(&bridge_id, &reason);
-                                            self.refresh_owed.insert(bridge_id.clone());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    self.handle_signal(signal).await;
                 }
                 _ = resync_tick.tick() => {
                     let mut all_ok = true;
@@ -548,6 +630,8 @@ impl Bridge {
                                 if !was_authorized && api.has_app_key() {
                                     if self.cfg.hue.eventstream_enabled {
                                         let api_for_es = api.clone();
+                                        self.stream_down_since
+                                            .insert(api.target().bridge_id.clone(), Instant::now());
                                         let tx = event_tx.clone();
                                         let reconnect_secs =
                                             self.cfg.hue.eventstream_reconnect_secs;
@@ -576,6 +660,8 @@ impl Bridge {
                                 // Spawn eventstream task for the new bridge if enabled.
                                 if self.cfg.hue.eventstream_enabled && api.has_app_key() {
                                     let api_for_es = api.clone();
+                                    self.stream_down_since
+                                        .insert(api.target().bridge_id.clone(), Instant::now());
                                     let tx = event_tx.clone();
                                     let reconnect_secs = self.cfg.hue.eventstream_reconnect_secs;
                                     tokio::spawn(async move {
@@ -622,6 +708,7 @@ impl Bridge {
                             .registry
                             .remove_all_for_bridge(&target.bridge_id, &bridge_device_id);
                         let devices_removed = removed.len();
+                        self.forget_bridge(&target.bridge_id);
                         info!(
                             bridge_id = %target.bridge_id,
                             matched = idx.is_some(),
@@ -645,12 +732,16 @@ impl Bridge {
                         }
                         self.refresh_owed.remove(&bridge_id);
                         if let Some(api) = self.apis.iter().find(|a| a.target().bridge_id == bridge_id).cloned() {
-                            self.refresh_bridge_with_reason(&bridge_id, "owed", &api).await?;
+                            self.refresh_bridge_with_reason(&bridge_id, "owed", &api).await;
                         }
                     }
                 }
                 _ = heartbeat_tick.tick() => {
-                    self.publisher.publish_plugin_status("active").await?;
+                    if let Err(e) = self.publisher.publish_plugin_status("active").await {
+                        warn!(error = %e, "Failed to publish plugin status");
+                    }
+                    self.update_stream_notices(Instant::now());
+                    self.update_diagnostics();
                     let m = &self.metrics;
                     let fallback_ratio = Self::fallback_ratio_pct(
                         m.incremental_applied.total,
@@ -731,8 +822,103 @@ impl Bridge {
             }
         }
 
-        self.publisher.publish_plugin_status("offline").await?;
+        if let Err(e) = self.publisher.publish_plugin_status("offline").await {
+            warn!(error = %e, "Failed to publish plugin status");
+        }
         Ok(())
+    }
+
+    /// One message from a bridge's event stream. Never fails: a refresh
+    /// that fails has already said so (log, notice, alert), and returning the
+    /// error used to end the runtime — which `main` then answered by
+    /// connecting a second MQTT client under the same id.
+    async fn handle_signal(&mut self, signal: EventstreamSignal) {
+        match signal {
+            EventstreamSignal::Refresh { bridge_id, reason } => {
+                self.metrics.refresh_signal.record(&bridge_id, &reason);
+                if let Some(api) = self
+                    .apis
+                    .iter()
+                    .find(|a| a.target().bridge_id == bridge_id)
+                    .cloned()
+                {
+                    self.refresh_bridge_with_reason(&bridge_id, &reason, &api)
+                        .await;
+                }
+            }
+            EventstreamSignal::Live { bridge_id, live } => {
+                let was = self.live.insert(bridge_id.clone(), live).unwrap_or(false);
+                self.note_stream(&bridge_id, live, Instant::now());
+                if let Some(api) = self
+                    .apis
+                    .iter()
+                    .find(|a| a.target().bridge_id == bridge_id)
+                    .cloned()
+                {
+                    let device_id = api.target().device_id();
+                    let _ = self
+                        .publisher
+                        .publish_state_partial(&device_id, &json!({ "live": live }))
+                        .await;
+                    // Back after a gap: whatever changed meanwhile
+                    // was said to nobody, so read it.
+                    if live && !was {
+                        if let Err(e) = self.refresh(&api).await {
+                            warn!(bridge = %bridge_id, error = %e, "Refresh after the event stream came back failed");
+                        }
+                    }
+                }
+            }
+            EventstreamSignal::Data { bridge_id, payload } => {
+                if let Some(api) = self
+                    .apis
+                    .iter()
+                    .find(|a| a.target().bridge_id == bridge_id)
+                    .cloned()
+                {
+                    let outcome = match sync::apply_eventstream_update(
+                        &self.publisher,
+                        &mut self.registry,
+                        &bridge_id,
+                        &payload,
+                    )
+                    .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(e) => {
+                            // One event that could not be applied is not a reason to
+                            // stop the plugin: read the bridge instead.
+                            warn!(bridge = %bridge_id, error = %format!("{e:#}"), "Could not apply a Hue event; refreshing the bridge");
+                            EventApplyOutcome::NeedsRefresh {
+                                reason: "apply_failed".into(),
+                            }
+                        }
+                    };
+                    match outcome {
+                        EventApplyOutcome::Applied => {
+                            self.metrics
+                                .incremental_applied
+                                .record(&bridge_id, "applied");
+                        }
+                        EventApplyOutcome::Ignored { reason } => {
+                            self.metrics.refresh_ignored.record("", &reason);
+                        }
+                        EventApplyOutcome::NeedsRefresh { reason } => {
+                            if self.should_run_fallback_refresh(&bridge_id) {
+                                self.metrics.fallback_refresh.record(&bridge_id, &reason);
+                                self.refresh_bridge_with_reason(&bridge_id, &reason, &api)
+                                    .await;
+                            } else {
+                                self.metrics
+                                    .fallback_refresh_skipped
+                                    .record(&bridge_id, &reason);
+                                self.refresh_owed.insert(bridge_id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     async fn handle_homecore_command(&mut self, device_id: &str, payload: Value) -> Result<()> {
@@ -1128,6 +1314,18 @@ impl Bridge {
         {
             warn!(device_id, error = %e, "Failed to publish unrouted-command event");
         }
+        let result = plugin_sdk_rs::CommandResult::failed(
+            "unmanaged_device",
+            "This Hue device is no longer managed by the plugin, so the command was not sent. \
+             Remove the stale device or check the grouped-light settings.",
+        );
+        if let Err(e) = self
+            .publisher
+            .publish_command_result(device_id, &result)
+            .await
+        {
+            warn!(device_id, error = %e, "Failed to publish command result");
+        }
     }
 
     fn validate_accessory_command(resource_type: &str, command: &AccessoryCommand) -> Result<()> {
@@ -1251,14 +1449,18 @@ impl Bridge {
         }
     }
 
+    /// A refresh the event stream asked for. A failure is logged and noticed
+    /// by `refresh` itself; it is not passed on, so the runtime keeps going.
     async fn refresh_bridge_with_reason(
         &mut self,
         bridge_id: &str,
         reason: &str,
         api: &HueApiClient,
-    ) -> Result<()> {
+    ) {
         debug!(bridge_id, reason, "Refreshing Hue bridge state");
-        self.refresh(api).await
+        if let Err(e) = self.refresh(api).await {
+            debug!(bridge_id, reason, error = %format!("{e:#}"), "Refresh asked for by the event stream failed");
+        }
     }
 
     fn fallback_ratio_pct(incremental_applied_total: u64, fallback_refresh_total: u64) -> f64 {
@@ -1316,6 +1518,26 @@ impl Bridge {
             .await
         {
             warn!(device_id, operation, error = %e, "Failed to publish command result event");
+        }
+
+        // The catch-up read after a command is not the command: its outcome
+        // must not confirm or fail what the person asked for.
+        if operation != "refresh_after_command" {
+            let result = if success {
+                plugin_sdk_rs::CommandResult::ok()
+            } else {
+                plugin_sdk_rs::CommandResult::failed(
+                    error_code.unwrap_or("command_failed"),
+                    error.unwrap_or("The Hue bridge did not accept the command."),
+                )
+            };
+            if let Err(e) = self
+                .publisher
+                .publish_command_result(device_id, &result)
+                .await
+            {
+                warn!(device_id, operation, error = %e, "Failed to publish command result");
+            }
         }
     }
 
@@ -1539,6 +1761,153 @@ mod tests {
         )
     }
 
+    /// A bridge on a closed local port: every request is refused at once.
+    /// Nothing real is contacted.
+    fn unreachable_target(id: &str) -> BridgeTarget {
+        BridgeTarget {
+            name: format!("Bridge {id}"),
+            bridge_id: id.to_string(),
+            host: "127.0.0.1:1".to_string(),
+            app_key: None,
+            verify_tls: true,
+            allow_self_signed: true,
+        }
+    }
+
+    fn bridge_with(targets: Vec<BridgeTarget>) -> (Bridge, plugin_sdk_rs::PluginNotices) {
+        let notices = plugin_sdk_rs::PluginNotices::test_instance();
+        let bridge = Bridge::new(
+            HuePluginConfig::default(),
+            targets,
+            // Its event loop is gone, so every publish fails — status
+            // included, which also used to end the runtime.
+            DevicePublisher::test_instance("plugin.hue"),
+            std::sync::Arc::new(std::sync::Mutex::new(None)),
+            plugin_sdk_rs::PluginStateWriter::test_instance("plugin.hue"),
+            notices.clone(),
+            mpsc::channel(1).0,
+        );
+        (bridge, notices)
+    }
+
+    async fn refresh_once(tx: &mpsc::Sender<RefreshRequest>) -> (usize, usize) {
+        let (ptx, mut prx) = mpsc::channel(16);
+        tx.send(RefreshRequest {
+            progress: Some(ptx),
+            force_republish: false,
+        })
+        .await
+        .expect("runtime still running");
+        loop {
+            match tokio::time::timeout(Duration::from_secs(20), prx.recv()).await {
+                Ok(Some(RefreshEvent::AllDone { ok, failed, .. })) => return (ok, failed),
+                Ok(Some(_)) => continue,
+                other => panic!("runtime stopped answering: {}", other.is_ok()),
+            }
+        }
+    }
+
+    /// The bug behind two `plugin.hue` clients in one process: a failed
+    /// refresh (or status publish) ended `Bridge::run`, and `main` then
+    /// connected again. The runtime must keep going instead.
+    #[tokio::test]
+    async fn run_keeps_going_after_refresh_and_status_failures() {
+        let (bridge, notices) = bridge_with(vec![unreachable_target("b1")]);
+        let (hc_tx, hc_rx) = mpsc::channel(4);
+        let (refresh_tx, refresh_rx) = mpsc::channel(4);
+        let (_new_tx, new_rx) = mpsc::channel(1);
+        let (_unpair_tx, unpair_rx) = mpsc::channel(1);
+        let run = tokio::spawn(bridge.run(hc_rx, refresh_rx, new_rx, unpair_rx));
+
+        // Startup refresh, resync and heartbeat ticks have all fired and
+        // failed by the time the first manual refresh is answered.
+        assert_eq!(refresh_once(&refresh_tx).await, (0, 1));
+        assert!(
+            !run.is_finished(),
+            "a failed refresh must not end the runtime"
+        );
+        assert_eq!(refresh_once(&refresh_tx).await, (0, 1));
+        assert!(notices
+            .current()
+            .iter()
+            .any(|n| n.code == "bridge_unreachable_b1"));
+
+        // It ends when, and only when, its command channel closes.
+        drop(hc_tx);
+        let ended = tokio::time::timeout(Duration::from_secs(20), run)
+            .await
+            .expect("ends once commands stop")
+            .unwrap();
+        assert!(ended.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_from_the_event_stream_is_absorbed() {
+        let (mut bridge, notices) = bridge_with(vec![unreachable_target("b1")]);
+        // Returns `()`: there is no error left to end the runtime with.
+        bridge
+            .handle_signal(EventstreamSignal::Refresh {
+                bridge_id: "b1".into(),
+                reason: "test".into(),
+            })
+            .await;
+        assert!(notices
+            .current()
+            .iter()
+            .any(|n| n.code == "bridge_unreachable_b1"));
+        let diag = bridge.diagnostics.current();
+        assert_eq!(diag["bridges"]["b1"]["reachable"], false);
+    }
+
+    #[test]
+    fn one_unreachable_bridge_is_a_warning_while_another_answers_and_an_error_when_none_do() {
+        use plugin_sdk_rs::types::NoticeLevel;
+        let (mut bridge, notices) =
+            bridge_with(vec![unreachable_target("b1"), unreachable_target("b2")]);
+        bridge
+            .reachability
+            .insert("b1".into(), Some("timed out".into()));
+        bridge.reachability.insert("b2".into(), None);
+        bridge.update_reachability_notices();
+        let cur = notices.current();
+        assert_eq!(cur.len(), 1);
+        assert_eq!(cur[0].code, "bridge_unreachable_b1");
+        assert_eq!(cur[0].level, NoticeLevel::Warning);
+
+        bridge
+            .reachability
+            .insert("b2".into(), Some("timed out".into()));
+        bridge.update_reachability_notices();
+        let cur = notices.current();
+        assert_eq!(cur.len(), 2);
+        assert!(cur.iter().all(|n| n.level == NoticeLevel::Error));
+
+        // Both back: both cleared.
+        bridge.reachability.insert("b1".into(), None);
+        bridge.reachability.insert("b2".into(), None);
+        bridge.update_reachability_notices();
+        assert!(notices.current().is_empty());
+    }
+
+    #[test]
+    fn an_event_stream_down_five_minutes_on_an_answering_bridge_warns() {
+        let (mut bridge, notices) = bridge_with(vec![unreachable_target("b1")]);
+        bridge.reachability.insert("b1".into(), None);
+        let t0 = Instant::now();
+        bridge.note_stream("b1", false, t0);
+        bridge.update_stream_notices(t0 + Duration::from_secs(4 * 60));
+        assert!(notices.current().is_empty(), "not yet");
+        bridge.update_stream_notices(t0 + Duration::from_secs(5 * 60));
+        let cur = notices.current();
+        assert_eq!(cur.len(), 1);
+        assert_eq!(cur[0].code, "event_stream_down_b1");
+        assert_eq!(cur[0].level, plugin_sdk_rs::types::NoticeLevel::Warning);
+        // A second "down" does not restart the clock.
+        bridge.note_stream("b1", false, t0 + Duration::from_secs(5 * 60));
+        assert_eq!(notices.current().len(), 1);
+        bridge.note_stream("b1", true, t0 + Duration::from_secs(6 * 60));
+        assert!(notices.current().is_empty());
+    }
     #[test]
     fn validates_motion_sensitivity_only_for_motion() {
         let cmd = AccessoryCommand {
