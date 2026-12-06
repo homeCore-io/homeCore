@@ -370,7 +370,7 @@ impl StateBridge {
                     match crate::command_confirm::parse_cmd_result(payload) {
                         Some((ok, code, message)) => {
                             if let Some(c) = &self.commands {
-                                c.result(device_id, ok, code, message);
+                                c.cmd_result(device_id, ok, code, message);
                             }
                         }
                         None => debug!(device_id, "Malformed cmd/result ignored"),
@@ -393,7 +393,7 @@ impl StateBridge {
                 &self.commands,
                 crate::command_confirm::parse_plugin_command_result(payload),
             ) {
-                c.result(&device_id, ok, code, message);
+                c.legacy_result(&device_id, ok, code, message);
             }
             return Ok(());
         }

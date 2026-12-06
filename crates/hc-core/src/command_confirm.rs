@@ -23,7 +23,7 @@
 //! [`MAX_PENDING`] in all are held, each for at most the window; beyond that a
 //! command simply isn't tracked.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
@@ -97,6 +97,10 @@ struct Pending {
 
 struct Inner {
     pending: Mutex<HashMap<String, VecDeque<Pending>>>,
+    /// Devices whose plugin has sent `cmd/result`: their older
+    /// `plugin_command_result` events are ignored, so one command cannot
+    /// settle two.
+    speaks_result: Mutex<HashSet<String>>,
     next_id: AtomicU64,
     plugins: Arc<RwLock<PluginAlerts>>,
     wake: Arc<Notify>,
@@ -118,6 +122,7 @@ impl CommandConfirm {
         Self {
             inner: Arc::new(Inner {
                 pending: Mutex::new(HashMap::new()),
+                speaks_result: Mutex::new(HashSet::new()),
                 next_id: AtomicU64::new(1),
                 plugins,
                 wake,
@@ -200,6 +205,38 @@ impl CommandConfirm {
         for p in settled {
             self.finish(p, Resolution::Confirmed);
         }
+    }
+
+    /// A `cmd/result` from the device. From then on its
+    /// `plugin_command_result` events are ignored.
+    pub fn cmd_result(
+        &self,
+        device_id: &str,
+        ok: bool,
+        code: Option<String>,
+        message: Option<String>,
+    ) {
+        self.inner
+            .speaks_result
+            .lock()
+            .unwrap()
+            .insert(device_id.to_string());
+        self.result(device_id, ok, code, message);
+    }
+
+    /// A `plugin_command_result` event for the device, ignored when the
+    /// device's plugin also sends `cmd/result`.
+    pub fn legacy_result(
+        &self,
+        device_id: &str,
+        ok: bool,
+        code: Option<String>,
+        message: Option<String>,
+    ) {
+        if self.inner.speaks_result.lock().unwrap().contains(device_id) {
+            return;
+        }
+        self.result(device_id, ok, code, message);
     }
 
     /// The device's plugin said how a command went (`cmd/result`, or a
@@ -529,6 +566,24 @@ mod tests {
         assert_eq!(c.pending_count(), 1);
         tokio::time::sleep(WINDOW + Duration::from_millis(50)).await;
         assert_eq!(first.await.unwrap(), Resolution::Unconfirmed);
+    }
+
+    #[tokio::test]
+    async fn a_device_that_sends_cmd_result_has_its_older_event_ignored() {
+        let (c, _plugins, _bus) = tracker();
+        let first = c.track(sent("hue_1")).unwrap();
+        let second = c.track(sent("hue_1")).unwrap();
+        c.cmd_result("hue_1", true, None, None);
+        // The same command's plugin_command_result must not settle `first`.
+        c.legacy_result("hue_1", true, None, None);
+        assert_eq!(second.await.unwrap(), Resolution::Confirmed);
+        assert_eq!(c.pending_count(), 1);
+        c.state_seen("hue_1", &json!({"on": true}));
+        assert_eq!(first.await.unwrap(), Resolution::Confirmed);
+
+        let other = c.track(sent("caseta_1")).unwrap();
+        c.legacy_result("caseta_1", true, None, None);
+        assert_eq!(other.await.unwrap(), Resolution::Confirmed);
     }
 
     #[tokio::test]
