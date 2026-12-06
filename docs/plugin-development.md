@@ -302,15 +302,29 @@ for: last good contact with the hub, whether an event stream is up.
 every beat. hc-hue publishes per-bridge reachability, last good refresh and
 event-stream state.
 
-**Command results.** Core counts a command confirmed when the device's state
-moves within 5 s. When state can't show the outcome — the command failed, or
-it changed nothing — say so with
+**Command results.** Core watches a command it can expect to see answered:
+one that would change an attribute your device reports, or any command once
+your plugin has sent a command result since core started. It has 5 s, plus
+1 s for each command to your plugin already waiting (30 s at most), so a
+plugin that works one command at a time isn't blamed for a burst. It is
+confirmed by a command result, by a state report carrying the command's
+correlation id (`publish_state_for_command` echoes it), or by state reports
+carrying every attribute the command changes — booleans and strings at the
+commanded value, numbers merely present, since you may round or convert. A
+report of other attributes (`connection`, `last_seen`, a position, …)
+confirms nothing, and nor does one with `last_command_error` set. Results
+settle a device's commands oldest first, so act on them in order.
+
+When state can't show the outcome — the command failed, or it changed
+nothing — say so with
 `publisher.publish_command_result(device_id, &CommandResult::ok())` or
 `CommandResult::failed(code, message)`. It goes to
 `homecore/devices/{id}/cmd/result` (QoS 1, not retained), once per command,
 after acting on it. The message is shown on the rule run that sent the
 command, so write it for the person running the house. hc-hue publishes one
-for every command.
+for every command. If you also send the older `plugin_command_result` event,
+send `cmd/result` first: once core has heard `cmd/result` from your plugin
+it ignores the event, and the other order lets one command settle two.
 
 ## 8. Its own screens and cards
 

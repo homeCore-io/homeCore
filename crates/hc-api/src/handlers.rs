@@ -32,7 +32,7 @@ use crate::mode_definition_store::{
 };
 use crate::AppState;
 
-const MATTER_CONTROLLER_DEVICE_ID: &str = "matter_controller";
+use hc_core::command_confirm::MATTER_CONTROLLER_DEVICE_ID;
 
 fn mode_definition_store_for(state: &AppState) -> Option<ModeDefinitionStore> {
     state
@@ -704,8 +704,9 @@ fn command_warning(s: &AppState, device: &hc_types::device::DeviceState) -> Opti
 /// `hc_core::command_confirm`): one nothing acts on is announced as
 /// `device_command_unconfirmed` and counts against its plugin's health.
 /// Every path that commands a device calls this: the API, scenes, room
-/// lights, alert actions, rotations. Not the Matter controller, whose
-/// commissioning commands change no state of their own.
+/// lights, alert actions, rotations. `CommandConfirm` decides whether it is
+/// one it can expect to see answered (not the Matter controller's, not one
+/// that changes nothing core can see on a plugin that never answers).
 pub(crate) async fn track_command(
     s: &AppState,
     device_id: &str,
@@ -713,9 +714,6 @@ pub(crate) async fn track_command(
     change: &DeviceChange,
 ) {
     let Some(alerts) = &s.alerts else { return };
-    if device_id == MATTER_CONTROLLER_DEVICE_ID {
-        return;
-    }
     let Ok(Some(device)) = s.store.get_device(device_id).await else {
         return;
     };
@@ -729,7 +727,7 @@ pub(crate) async fn track_command(
         correlation_id: change.correlation_id.clone(),
     };
     // Nobody waits on the answer here; the event and health carry it.
-    let _ = alerts.commands().track(sent);
+    let _ = alerts.commands().track(sent, Some(&device.attributes));
 }
 
 pub(crate) async fn publish_device_command(
@@ -3621,12 +3619,7 @@ pub async fn activate_scene(
         for (device_id, desired) in &scene.states {
             let topic = format!("homecore/devices/{device_id}/cmd");
             // If payload is {"actions":[...]}, publish each item in sequence.
-            let items: Vec<&Value> = desired
-                .get("actions")
-                .and_then(|v| v.as_array())
-                .map(|arr| arr.iter().collect())
-                .unwrap_or_else(|| vec![desired]);
-            for item in items {
+            for item in hc_core::executor::scene_commands(desired) {
                 track_command(&s, device_id, item, &change).await;
                 let payload =
                     serde_json::to_vec(&with_command_change_metadata(item.clone(), &change))
@@ -10384,10 +10377,9 @@ mod command_device_tests {
             ("lamp", "plugin.test"),
             (MATTER_CONTROLLER_DEVICE_ID, "plugin.matter"),
         ] {
-            store
-                .upsert_device(&hc_types::device::DeviceState::new(id, "x", plugin))
-                .await
-                .unwrap();
+            let mut d = hc_types::device::DeviceState::new(id, "x", plugin);
+            d.attributes.insert("on".into(), json!(false));
+            store.upsert_device(&d).await.unwrap();
         }
         let alerts = hc_core::alerts::AlertsHandle::new();
         let s = crate::AppState::new(crate::AppStateParams::new(
@@ -10407,10 +10399,22 @@ mod command_device_tests {
             .unwrap();
         }
         assert_eq!(alerts.commands().pending_count(), 2);
+        // Not one that leaves the device as it is, to a plugin never heard
+        // answering: nothing would report it.
+        publish_device_command(
+            &s,
+            "lamp",
+            json!({"on": false}),
+            DeviceChange::homecore("api"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(alerts.commands().pending_count(), 2);
+        // Never the Matter controller's, even one that would change it.
         publish_device_command(
             &s,
             MATTER_CONTROLLER_DEVICE_ID,
-            json!({"action": "commission"}),
+            json!({"on": true}),
             DeviceChange::homecore("api"),
         )
         .await
@@ -10438,14 +10442,9 @@ mod command_device_tests {
             pin_hash: None,
         };
         store.create_user(&u).await.unwrap();
-        store
-            .upsert_device(&hc_types::device::DeviceState::new(
-                "light_desk",
-                "Desk",
-                "plugin.test",
-            ))
-            .await
-            .unwrap();
+        let mut desk = hc_types::device::DeviceState::new("light_desk", "Desk", "plugin.test");
+        desk.attributes.insert("on".into(), json!(false));
+        store.upsert_device(&desk).await.unwrap();
         const SECRET: &[u8] = b"unit-test-secret-32-bytes-minimum!";
         let token = hc_auth::JwtService::new_hs256(SECRET, 24)
             .issue(&u.id.to_string(), &u.username, u.role, 0)

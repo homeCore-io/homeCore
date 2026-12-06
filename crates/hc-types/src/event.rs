@@ -400,8 +400,9 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         correlation_id: Option<String>,
     },
-    /// A command sent to a device was not seen to work: within 5 s the
-    /// device reported no state and its plugin didn't say it acted
+    /// A command sent to a device was not seen to work: within its time
+    /// (5 s, longer when its plugin had other commands waiting) no report
+    /// showed it took and its plugin didn't say it acted
     /// (`status: "unconfirmed"`), or its plugin said it failed
     /// (`status: "failed"`, with the plugin's words in `message`). Added in
     /// core 0.1.133.

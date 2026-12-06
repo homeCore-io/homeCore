@@ -846,8 +846,14 @@ paths:
             from it carry in the event log (`GET /events`), so the caller can
             follow it.
 
-            A command to a plugin's device is then watched for 5 s: if the device reports no state
-            and its plugin doesn't say it acted (`cmd/result`), or the plugin
+            A command to a plugin's device that homeCore can expect to see
+            answered — one that would change the device's reported state, or
+            any command to a plugin that sends `cmd/result` — is then watched,
+            for 5 s (1 s more for each command already waiting on the same
+            plugin, 30 s at most). It is confirmed by `cmd/result` with
+            `ok: true`, by a state report carrying this `correlation_id`, or by
+            reports showing the commanded attributes (booleans and strings at
+            the commanded value, numbers present). If none comes, or the plugin
             says it failed, a `device_command_unconfirmed` event follows, with
             this `correlation_id`. Added in core 0.1.133.
           content:
@@ -2975,13 +2981,20 @@ paths:
         secrets (codes, PINs, passwords, tokens) read `__redacted__`.
 
         `device_command_unconfirmed` (added in core 0.1.133) says a command
-        sent to a plugin's device by a rule or `PATCH /devices/{id}/state`
-        was not seen to work: within 5 s the device reported no state and its
-        plugin sent no `cmd/result` (`status: unconfirmed`), or the plugin
+        sent to a plugin's device (by a rule, `PATCH /devices/{id}/state`, a
+        scene, room lights, an alert action or a rotation) was not seen to
+        work: within its time (5 s, plus 1 s for each command already waiting
+        on the same plugin, 30 s at most) neither its plugin's `cmd/result`,
+        nor a state report carrying its correlation id, nor reports showing
+        the attributes it set arrived (`status: unconfirmed`), or the plugin
         said it failed (`status: failed`, its words in `message`, its `code`).
+        Only commands homeCore can expect to see answered are watched: ones
+        that would change the device's reported state, and any command to a
+        plugin that has sent `cmd/result` or `plugin_command_result`.
         It carries `device_id`, `device_name`, `plugin_id`, `message`,
-        `command` (masked like `device_command_sent`), `source` (`rule` or
-        `api`), `source_id` (the rule's id or the user's), `correlation_id`
+        `command` (as sent, without homeCore's `_hc` metadata; masked like
+        `device_command_sent`), `source` (`rule`, `api`, `scene`, …),
+        `source_id` (the rule's, scene's or user's id), `correlation_id`
         and `sent_at`. Same audience as `device_command_sent`.
 
         **Event types:** `device_state_changed`, `device_availability_changed`,
@@ -4983,12 +4996,16 @@ paths:
                             enum: [pending, confirmed, unconfirmed, failed]
                             description: |
                               How the commands this step sent to plugins' devices settled.
-                              `pending` for up to 5 s after the run; then the entry is
-                              updated (and only then stored): `unconfirmed` makes the
-                              outcome a `warning` "no state change followed within 5 s:
-                              {devices}", `failed` an `error` with each device and the
-                              plugin's words. Absent when the step sent no such command.
-                              The run is never held up waiting. Added in core 0.1.133.
+                              `pending` until they settle (5 s after the run, longer
+                              when their plugin has other commands waiting, 30 s at
+                              most); then the entry is updated: `unconfirmed` makes the
+                              outcome a `warning` "{device} didn't report back within
+                              {N} s" for each such device, `failed` an `error` with each
+                              device and the plugin's words. Absent when the step sent
+                              no command homeCore could expect to see answered, and for
+                              a run stored `pending` when homeCore stopped before it
+                              settled. The run is never held up waiting. Added in core
+                              0.1.133.
                     eval_ms:
                       type: integer
                       description: Milliseconds spent evaluating conditions
@@ -11810,8 +11827,9 @@ components:
           never count. Degraded with 1 or 2 such commands, failing with 3 or
           more (`count`); `since` is when a device was last heard from.
         - `unconfirmed`: commands
-          to its devices aren't seen to work (no state report and no
-          `cmd/result` within 5 s, or a `cmd/result` saying it failed).
+          to its devices aren't seen to work (nothing confirmed them in time —
+          see `device_command_unconfirmed` — or a `cmd/result` saying they
+          failed). Only commands homeCore can expect to see answered count.
           `degraded` when at least 3 of its last 10 commands in 15 minutes
           went that way, `failing` when the latest 5 or more all did; `count`
           is how many went wrong, `since` the first of them.
