@@ -227,7 +227,13 @@ The SDK raises two notices itself: `connection_replaced` when the plugin is
 pushed off the broker seconds after connecting more than 3 times in 5
 minutes (another client with the same id; cleared after 5 quiet minutes), and
 `login_refused` when the broker rejects its credentials (it keeps retrying,
-backing off to a minute).
+backing off to a minute). homeCore's own broker refuses a login by hanging up
+without an answer, so three connections in a row closed before the login was
+accepted count as refused; a broker that cannot be reached at all does not.
+
+Nothing larger than the broker accepts is sent (`MAX_PUBLISH_BYTES`, 256 KiB):
+the publish fails with an error naming the topic, instead of the broker
+hanging up on the plugin on every reconnect.
 
 ## One client per plugin id
 

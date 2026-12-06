@@ -81,9 +81,12 @@ pub(crate) struct LiveIdGuard(String);
 
 impl Drop for LiveIdGuard {
     fn drop(&mut self) {
-        if let Ok(mut set) = live_ids().lock() {
-            set.remove(&self.0);
-        }
+        // Recover a poisoned lock, as `claim` does: leaving the id in the set
+        // would refuse every later connect for it.
+        live_ids()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.0);
     }
 }
 
@@ -116,6 +119,70 @@ pub(crate) enum NoticeChange {
     Keep,
 }
 
+/// What one failed poll of the event loop says about the connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PollFailure {
+    /// The broker answered the login with a refusal code (an external broker
+    /// such as Mosquitto does this).
+    Refused(&'static str),
+    /// No connection could be opened at all: nothing listening, no route, a
+    /// timeout. The broker is down or elsewhere; no login was tried.
+    Unreachable,
+    /// The connection was open and the broker closed or reset it without a
+    /// reason. Before a ConnAck this is how homeCore's own broker (rumqttd)
+    /// refuses a login — it sends no CONNACK, it hangs up. Seconds after one,
+    /// it is how it drops a client whose id another client has just taken.
+    Closed,
+    /// Ended by something on this side or by a protocol fault: a message too
+    /// large to send, bytes that did not parse, an unanswered ping. Never a
+    /// sign of another client with this id.
+    Local,
+}
+
+impl PollFailure {
+    pub(crate) fn of(e: &rumqttc::ConnectionError) -> Self {
+        use rumqttc::{ConnectReturnCode as Code, ConnectionError as E, StateError as S};
+        match e {
+            E::ConnectionRefused(Code::BadUserNamePassword) => {
+                Self::Refused("bad username or password")
+            }
+            E::ConnectionRefused(Code::NotAuthorized) => Self::Refused("not authorized"),
+            // rumqttc returns `Io` and `NetworkTimeout` only while opening the
+            // socket; once it is open every error comes back as `MqttState`.
+            E::Io(_) | E::NetworkTimeout => Self::Unreachable,
+            E::MqttState(S::ConnectionAborted | S::Io(_)) | E::FlushTimeout => Self::Closed,
+            _ => Self::Local,
+        }
+    }
+}
+
+/// This many connections in a row closed by the broker before it accepted the
+/// login (no ConnAck since start or since the last good session) are taken as
+/// a refused login.
+pub(crate) const CLOSED_BEFORE_CONNACK_REFUSED: u32 = 3;
+
+/// A spell of refused logins is logged at warn at most this often.
+pub(crate) const REFUSED_WARN_EVERY: Duration = Duration::from_secs(5 * 60);
+
+/// What the run loop should do about a failed poll.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// Pushed off seconds after connecting: another client may hold this id.
+    Replaced,
+    /// The login was refused: say so, and wait `wait` before the next try.
+    LoginRefused {
+        reason: &'static str,
+        wait: Duration,
+        /// Whether this one is due a warn line: the first of a spell, then at
+        /// most every [`REFUSED_WARN_EVERY`].
+        log: bool,
+        /// Refused logins in this spell, this one included.
+        attempts: u32,
+    },
+    /// Anything else: log it and retry shortly.
+    Failed,
+}
+
 /// Connects and replacements, with the times needed to judge them.
 #[derive(Debug, Default)]
 pub(crate) struct ConnWatch {
@@ -124,25 +191,63 @@ pub(crate) struct ConnWatch {
     notice_raised: bool,
     /// Logins refused in a row; drives the slower retry.
     pub(crate) refused_streak: u32,
+    /// Connections in a row the broker closed before its ConnAck.
+    closed_before_connack: u32,
+    /// When a refused login was last logged at warn.
+    refused_warned: Option<Instant>,
 }
 
 impl ConnWatch {
     pub(crate) fn on_connack(&mut self, now: Instant) {
         self.last_connack = Some(now);
         self.refused_streak = 0;
+        self.closed_before_connack = 0;
+        self.refused_warned = None;
     }
 
-    /// The connection dropped. True when it counts as replaced.
-    pub(crate) fn on_disconnect(&mut self, now: Instant) -> bool {
-        let Some(at) = self.last_connack.take() else {
-            // Still trying to connect: a failed attempt, not a replacement.
-            return false;
+    /// The connection dropped, or an attempt to make one failed.
+    pub(crate) fn on_failure(&mut self, now: Instant, failure: PollFailure) -> Verdict {
+        if let Some(at) = self.last_connack.take() {
+            // We were connected. Only a drop the broker made, with nothing on
+            // this side to explain it, counts as being replaced.
+            if failure == PollFailure::Closed
+                && now.saturating_duration_since(at) <= REPLACED_WITHIN
+            {
+                self.replaced_at.push_back(now);
+                return Verdict::Replaced;
+            }
+            return Verdict::Failed;
+        }
+        // Still trying to connect: a failed attempt, never a replacement.
+        let reason = match failure {
+            PollFailure::Refused(reason) => reason,
+            PollFailure::Closed => {
+                self.closed_before_connack = self.closed_before_connack.saturating_add(1);
+                if self.closed_before_connack < CLOSED_BEFORE_CONNACK_REFUSED {
+                    return Verdict::Failed;
+                }
+                "it hung up before accepting the login, several times in a row"
+            }
+            PollFailure::Unreachable => {
+                // The broker could not be reached at all, which says nothing
+                // about the login.
+                self.closed_before_connack = 0;
+                return Verdict::Failed;
+            }
+            PollFailure::Local => return Verdict::Failed,
         };
-        if now.saturating_duration_since(at) <= REPLACED_WITHIN {
-            self.replaced_at.push_back(now);
-            true
-        } else {
-            false
+        let wait = self.refused_backoff();
+        let log = self
+            .refused_warned
+            .is_none_or(|t| now.saturating_duration_since(t) >= REFUSED_WARN_EVERY);
+        if log {
+            self.refused_warned = Some(now);
+        }
+        Verdict::LoginRefused {
+            reason,
+            wait,
+            log,
+            attempts: self.refused_streak,
         }
     }
 
@@ -225,14 +330,26 @@ impl Telemetry {
         notices.clear(NOTICE_LOGIN_REFUSED);
     }
 
-    /// The connection dropped (any error from the event loop).
-    pub(crate) fn on_disconnect(&self, now: Instant, notices: &PluginNotices) -> bool {
-        let replaced = self.conn.lock().unwrap().on_disconnect(now);
-        if replaced {
-            self.replaced.fetch_add(1, Ordering::Relaxed);
+    /// A poll of the event loop failed: the connection dropped, or an attempt
+    /// to make one did not succeed. Counts replacements, raises
+    /// `connection_replaced` or `login_refused` as the counts say, and tells
+    /// the run loop what to do next.
+    pub(crate) fn on_failure(
+        &self,
+        now: Instant,
+        failure: PollFailure,
+        notices: &PluginNotices,
+    ) -> Verdict {
+        let verdict = self.conn.lock().unwrap().on_failure(now, failure);
+        match &verdict {
+            Verdict::Replaced => {
+                self.replaced.fetch_add(1, Ordering::Relaxed);
+            }
+            Verdict::LoginRefused { reason, .. } => notices.raise(login_refused_notice(reason)),
+            Verdict::Failed => {}
         }
         self.evaluate(now, notices);
-        replaced
+        verdict
     }
 
     /// Raise or clear `connection_replaced` as the counts say.
@@ -243,22 +360,6 @@ impl Telemetry {
             NoticeChange::Clear => notices.clear(NOTICE_REPLACED),
             NoticeChange::Keep => {}
         }
-    }
-
-    /// The broker refused the login. Raises `login_refused` and returns how
-    /// long to wait before the next try.
-    pub(crate) fn on_login_refused(&self, reason: &str, notices: &PluginNotices) -> Duration {
-        notices.raise(
-            PluginNotice::error(
-                NOTICE_LOGIN_REFUSED,
-                format!("homeCore's broker refused this plugin's login ({reason})."),
-            )
-            .with_remedy(
-                "Check the plugin's broker password matches the one homeCore has for it. \
-                 Restarting the plugin from homeCore gives it fresh credentials.",
-            ),
-        );
-        self.conn.lock().unwrap().refused_backoff()
     }
 
     fn record_dropped(&self, plugin: &str, device_id: &str, reason: &str) {
@@ -287,6 +388,17 @@ impl Telemetry {
     pub(crate) fn diagnostics_snapshot(&self) -> Map<String, Value> {
         self.diagnostics.lock().unwrap().clone()
     }
+}
+
+fn login_refused_notice(reason: &str) -> PluginNotice {
+    PluginNotice::error(
+        NOTICE_LOGIN_REFUSED,
+        format!("homeCore's broker refused this plugin's login ({reason})."),
+    )
+    .with_remedy(
+        "Check the plugin's broker password matches the one homeCore has for it. \
+         Restarting the plugin from homeCore gives it fresh credentials.",
+    )
 }
 
 fn replaced_notice() -> PluginNotice {
@@ -504,13 +616,128 @@ mod tests {
     fn a_disconnect_soon_after_connack_counts_as_replaced() {
         let mut w = ConnWatch::default();
         let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
         w.on_connack(t0);
-        assert!(w.on_disconnect(t0 + Duration::from_secs(2)));
+        assert_eq!(w.on_failure(at(2), PollFailure::Closed), Verdict::Replaced);
         // A long-lived connection that drops is not a replacement.
-        w.on_connack(t0 + Duration::from_secs(10));
-        assert!(!w.on_disconnect(t0 + Duration::from_secs(100)));
+        w.on_connack(at(10));
+        assert_eq!(w.on_failure(at(100), PollFailure::Closed), Verdict::Failed);
         // A failed attempt with no ConnAck before it is not one either.
-        assert!(!w.on_disconnect(t0 + Duration::from_secs(101)));
+        assert_eq!(w.on_failure(at(101), PollFailure::Closed), Verdict::Failed);
+    }
+
+    #[test]
+    fn a_drop_with_a_local_cause_is_not_replaced() {
+        let mut w = ConnWatch::default();
+        let t0 = Instant::now();
+        // A publish too large to send ends the connection on this side,
+        // milliseconds after the ConnAck, on every reconnect.
+        for i in 0..10u64 {
+            w.on_connack(t0 + Duration::from_secs(i * 3));
+            let v = w.on_failure(
+                t0 + Duration::from_secs(i * 3) + Duration::from_millis(5),
+                PollFailure::Local,
+            );
+            assert_eq!(v, Verdict::Failed);
+        }
+        assert_eq!(w.recent(t0 + Duration::from_secs(31)), 0);
+    }
+
+    #[test]
+    fn the_failures_rumqttc_reports_are_told_apart() {
+        use rumqttc::{ConnectReturnCode as Code, ConnectionError as E, StateError as S};
+        let io = |k| std::io::Error::from(k);
+        assert_eq!(
+            PollFailure::of(&E::ConnectionRefused(Code::BadUserNamePassword)),
+            PollFailure::Refused("bad username or password")
+        );
+        assert_eq!(
+            PollFailure::of(&E::Io(io(std::io::ErrorKind::ConnectionRefused))),
+            PollFailure::Unreachable
+        );
+        assert_eq!(
+            PollFailure::of(&E::NetworkTimeout),
+            PollFailure::Unreachable
+        );
+        assert_eq!(
+            PollFailure::of(&E::MqttState(S::ConnectionAborted)),
+            PollFailure::Closed
+        );
+        assert_eq!(
+            PollFailure::of(&E::MqttState(S::Io(io(
+                std::io::ErrorKind::ConnectionReset
+            )))),
+            PollFailure::Closed
+        );
+        let too_big = rumqttc::mqttbytes::Error::OutgoingPacketTooLarge {
+            pkt_size: 300_000,
+            max: 262_144,
+        };
+        assert_eq!(
+            PollFailure::of(&E::MqttState(S::Deserialization(too_big))),
+            PollFailure::Local
+        );
+    }
+
+    #[test]
+    fn three_hang_ups_before_connack_are_a_refused_login() {
+        let t = Telemetry::new();
+        let notices = PluginNotices::test_instance();
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        assert_eq!(
+            t.on_failure(at(0), PollFailure::Closed, &notices),
+            Verdict::Failed
+        );
+        // Not reaching the broker at all says nothing about the login, and
+        // starts the count again.
+        assert_eq!(
+            t.on_failure(at(2), PollFailure::Unreachable, &notices),
+            Verdict::Failed
+        );
+        assert_eq!(
+            t.on_failure(at(4), PollFailure::Closed, &notices),
+            Verdict::Failed
+        );
+        assert_eq!(
+            t.on_failure(at(6), PollFailure::Closed, &notices),
+            Verdict::Failed
+        );
+        assert!(notices.current().is_empty());
+        let Verdict::LoginRefused {
+            wait,
+            log,
+            attempts,
+            ..
+        } = t.on_failure(at(8), PollFailure::Closed, &notices)
+        else {
+            panic!("third hang-up in a row should read as a refused login");
+        };
+        assert_eq!((wait.as_secs(), log, attempts), (2, true, 1));
+        assert_eq!(notices.current()[0].code, NOTICE_LOGIN_REFUSED);
+        // The next is logged only after five minutes.
+        let Verdict::LoginRefused { wait, log, .. } =
+            t.on_failure(at(10), PollFailure::Closed, &notices)
+        else {
+            panic!()
+        };
+        assert_eq!((wait.as_secs(), log), (4, false));
+        let Verdict::LoginRefused { log, .. } =
+            t.on_failure(at(400), PollFailure::Closed, &notices)
+        else {
+            panic!()
+        };
+        assert!(log);
+        // Never counted as replaced.
+        assert_eq!(t.replaced.load(Ordering::Relaxed), 0);
+        // A good login clears the notice and the count.
+        t.on_connack(at(500), &notices);
+        assert!(notices.current().is_empty());
+        t.on_failure(at(900), PollFailure::Closed, &notices);
+        assert_eq!(
+            t.on_failure(at(902), PollFailure::Closed, &notices),
+            Verdict::Failed
+        );
     }
 
     #[test]
@@ -521,7 +748,10 @@ mod tests {
         for i in 0..4u64 {
             let at = t0 + Duration::from_secs(i * 10);
             t.on_connack(at, &notices);
-            assert!(t.on_disconnect(at + Duration::from_secs(1), &notices));
+            assert_eq!(
+                t.on_failure(at + Duration::from_secs(1), PollFailure::Closed, &notices),
+                Verdict::Replaced
+            );
             let raised = notices.current().iter().any(|n| n.code == NOTICE_REPLACED);
             // Raised on the fourth, i.e. past three.
             assert_eq!(raised, i == 3, "after {} replacements", i + 1);
@@ -547,7 +777,7 @@ mod tests {
         for i in 0..6u64 {
             let at = t0 + Duration::from_secs(i * 120);
             t.on_connack(at, &notices);
-            t.on_disconnect(at + Duration::from_secs(1), &notices);
+            t.on_failure(at + Duration::from_secs(1), PollFailure::Closed, &notices);
         }
         assert_eq!(t.replaced.load(Ordering::Relaxed), 6);
         assert!(notices.current().is_empty());
@@ -557,17 +787,20 @@ mod tests {
     fn refused_login_raises_a_notice_backs_off_and_clears_on_connect() {
         let t = Telemetry::new();
         let notices = PluginNotices::test_instance();
-        let waits: Vec<u64> = (0..8)
-            .map(|_| {
-                t.on_login_refused("bad username or password", &notices)
-                    .as_secs()
-            })
-            .collect();
+        let refused = PollFailure::Refused("bad username or password");
+        let wait = |t: &Telemetry| match t.on_failure(Instant::now(), refused, &notices) {
+            Verdict::LoginRefused { wait, .. } => wait.as_secs(),
+            v => panic!("{v:?}"),
+        };
+        let waits: Vec<u64> = (0..8).map(|_| wait(&t)).collect();
         assert_eq!(waits, vec![2, 4, 8, 16, 32, 60, 60, 60]);
         assert_eq!(notices.current()[0].code, NOTICE_LOGIN_REFUSED);
         t.on_connack(Instant::now(), &notices);
         assert!(notices.current().is_empty());
-        assert_eq!(t.on_login_refused("x", &notices).as_secs(), 2);
+        // Connected: a refusal code can only come with a login, which needs
+        // the connection to drop first.
+        t.on_failure(Instant::now(), PollFailure::Closed, &notices);
+        assert_eq!(wait(&t), 2);
     }
 
     #[test]

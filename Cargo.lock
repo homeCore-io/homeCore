@@ -3522,6 +3522,7 @@ dependencies = [
  "chrono",
  "flate2",
  "flume 0.11.1",
+ "hc-broker",
  "hc-logging",
  "hc-time",
  "hc-types",

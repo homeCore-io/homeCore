@@ -257,9 +257,13 @@ includes the coverage test that stops a new setting from being uneditable.
   configured devices that do not answer. The SDK raises two of its own:
   `connection_replaced` (error: pushed off the broker within 5 s of
   connecting more than 3 times in 5 minutes, cleared after 5 quiet minutes —
-  almost always a second copy running with the same id) and `login_refused`
-  (error: the broker refused the credentials; retried, slower, up to a
-  minute apart).
+  almost always a second copy running with the same id; a drop with a cause
+  on the plugin's side does not count) and `login_refused` (error: the broker
+  refused the credentials — homeCore's broker just hangs up, so three
+  connections in a row closed before it accepted the login count — retried,
+  slower, up to a minute apart). The SDK sends nothing larger than the
+  broker accepts (256 KiB, `MAX_PUBLISH_BYTES`): such a publish fails with an
+  error naming the topic.
 - **Alerts** are about its devices, in the house's alert list. Declare the
   kinds (`with_alert_kinds`: topic, label, severity, `default_on`), then say
   which are true now with `set_alerts(device_id, [...])` — **current state,
