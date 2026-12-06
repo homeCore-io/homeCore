@@ -35,6 +35,7 @@ pub mod mqtt_log_layer;
 mod stopping;
 pub mod streaming;
 pub mod supervised;
+mod telemetry;
 pub mod ui;
 pub mod upload;
 
@@ -120,6 +121,7 @@ pub use api_access::{ApiAccess, Caller};
 pub use stopping::{StopFuture, StopHandler};
 pub use streaming::{StreamContext, StreamingAction};
 pub use supervised::SUPERVISED_ENV;
+pub use telemetry::{instance_id, CommandResult, DroppedCommands, PluginDiagnostics};
 
 /// Shared tracker of MQTT topics this plugin has subscribed to.
 /// On reconnect (ConnAck), all tracked topics are re-subscribed.
@@ -288,6 +290,9 @@ type AlertTracker = Arc<Mutex<std::collections::BTreeMap<String, Vec<u8>>>>;
 #[derive(Clone)]
 pub struct PluginNotices {
     inner: NoticeTracker,
+    /// Wakes the heartbeat task when the set changes, so a raised or cleared
+    /// notice reaches core within a second instead of at the next interval.
+    wake: Arc<tokio::sync::Notify>,
 }
 
 impl PluginNotices {
@@ -301,19 +306,37 @@ impl PluginNotices {
     pub fn test_instance() -> Self {
         Self {
             inner: NoticeTracker::default(),
+            wake: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    fn changed(&self) {
+        self.wake.notify_one();
     }
 
     /// Raise a notice, replacing any existing one with the same `code`.
     ///
     /// Keying on `code` is what makes this safe to call from a polling loop:
     /// re-raising the same condition every 30 seconds updates in place instead
-    /// of accumulating duplicates.
+    /// of accumulating duplicates, and re-raising it unchanged does not send
+    /// an extra heartbeat.
     pub fn raise(&self, notice: PluginNotice) {
-        let mut set = self.inner.lock().unwrap();
-        match set.iter_mut().find(|n| n.code == notice.code) {
-            Some(existing) => *existing = notice,
-            None => set.push(notice),
+        let changed = {
+            let mut set = self.inner.lock().unwrap();
+            match set.iter_mut().find(|n| n.code == notice.code) {
+                Some(existing) if *existing == notice => false,
+                Some(existing) => {
+                    *existing = notice;
+                    true
+                }
+                None => {
+                    set.push(notice);
+                    true
+                }
+            }
+        };
+        if changed {
+            self.changed();
         }
     }
 
@@ -321,18 +344,34 @@ impl PluginNotices {
     /// condition that was never raised is a no-op, so callers can clear
     /// unconditionally on the healthy branch.
     pub fn clear(&self, code: &str) {
-        self.inner.lock().unwrap().retain(|n| n.code != code);
+        let changed = {
+            let mut set = self.inner.lock().unwrap();
+            let before = set.len();
+            set.retain(|n| n.code != code);
+            set.len() != before
+        };
+        if changed {
+            self.changed();
+        }
     }
 
     /// Replace the entire set. For plugins that recompute every condition in
     /// one pass and would rather state the result than diff it.
     pub fn set(&self, notices: Vec<PluginNotice>) {
-        *self.inner.lock().unwrap() = notices;
+        let changed = {
+            let mut set = self.inner.lock().unwrap();
+            let changed = *set != notices;
+            *set = notices;
+            changed
+        };
+        if changed {
+            self.changed();
+        }
     }
 
     /// Drop every notice.
     pub fn clear_all(&self) {
-        self.inner.lock().unwrap().clear();
+        self.set(Vec::new());
     }
 
     /// Snapshot of what would be sent on the next heartbeat.
@@ -364,6 +403,7 @@ pub struct DevicePublisher {
     subscriptions: SubscriptionTracker,
     devices: DeviceTracker,
     alerts: AlertTracker,
+    telemetry: Arc<telemetry::Telemetry>,
 }
 
 pub fn change_from_command(command_payload: &Value, fallback_source: &str) -> DeviceChange {
@@ -583,6 +623,44 @@ impl DevicePublisher {
             .context("unregister_device failed")?;
         self.devices.lock().unwrap().remove(device_id);
         Ok(())
+    }
+
+    // ── Command results and self-reporting ───────────────────────────────
+
+    /// Say how a command went: publishes `result` to
+    /// `homecore/devices/{device_id}/cmd/result` (QoS 1, not retained).
+    ///
+    /// Optional. Core counts a command confirmed when the device's state
+    /// moves within 5 s; this is for the cases state cannot show — a command
+    /// that failed (core then reports the failure, with your message, on the
+    /// rule run that sent it), or one that succeeded without changing
+    /// anything. Publish it once per command, after acting on it.
+    pub async fn publish_command_result(
+        &self,
+        device_id: &str,
+        result: &CommandResult,
+    ) -> Result<()> {
+        let topic = format!("homecore/devices/{device_id}/cmd/result");
+        let bytes = serde_json::to_vec(result).context("serialise command result")?;
+        self.client
+            .publish(&topic, QoS::AtLeastOnce, false, bytes)
+            .await
+            .with_context(|| format!("publish {topic} failed"))
+    }
+
+    /// Counter for commands received but not acted on. See [`DroppedCommands`].
+    pub fn dropped_commands(&self) -> DroppedCommands {
+        DroppedCommands {
+            plugin_id: self.plugin_id.clone(),
+            telemetry: Arc::clone(&self.telemetry),
+        }
+    }
+
+    /// The `diagnostics` object every heartbeat carries. See [`PluginDiagnostics`].
+    pub fn diagnostics(&self) -> PluginDiagnostics {
+        PluginDiagnostics {
+            telemetry: Arc::clone(&self.telemetry),
+        }
     }
 
     // ── Plugin status ────────────────────────────────────────────────────
@@ -870,6 +948,7 @@ impl DevicePublisher {
             subscriptions: Arc::new(Mutex::new(HashSet::new())),
             devices: Arc::new(Mutex::new(DeviceTrackerInner::default())),
             alerts: Arc::new(Mutex::new(Default::default())),
+            telemetry: telemetry::Telemetry::new(),
         }
     }
 }
@@ -1320,6 +1399,9 @@ pub struct PluginClient {
     devices: DeviceTracker,
     notices: NoticeTracker,
     alerts: AlertTracker,
+    telemetry: Arc<telemetry::Telemetry>,
+    /// Releases this plugin id for this broker when the client is dropped.
+    _live: telemetry::LiveIdGuard,
 }
 
 /// Cloneable handle for persisting plugin learned-state deltas without holding
@@ -1367,7 +1449,16 @@ impl PluginClient {
     }
 
     /// Connect to the homeCore broker and return a ready client.
+    ///
+    /// One process may hold one client per plugin id and broker. A second
+    /// `connect` for an id whose client is still alive fails and says why:
+    /// two clients with one id push each other off the broker every few
+    /// seconds, and commands that reach the stale one are lost. The id is
+    /// released when the client is dropped — its run loop ended or its task
+    /// was aborted. A plugin that retries its start-up should connect once
+    /// and retry only what comes after.
     pub async fn connect(config: PluginConfig) -> Result<Self> {
+        let live = telemetry::claim(&config.plugin_id, &config.broker_host, config.broker_port)?;
         supervised::watch(&config.plugin_id);
         let mut opts = MqttOptions::new(&config.plugin_id, &config.broker_host, config.broker_port);
         opts.set_keep_alive(Duration::from_secs(30));
@@ -1391,6 +1482,8 @@ impl PluginClient {
             devices: Arc::new(Mutex::new(DeviceTrackerInner::default())),
             notices: Arc::new(Mutex::new(Vec::new())),
             alerts: Arc::new(Mutex::new(Default::default())),
+            telemetry: telemetry::Telemetry::new(),
+            _live: live,
         })
     }
 
@@ -1442,16 +1535,33 @@ impl PluginClient {
         self.state_writer().persist(delta).await
     }
 
-    /// A cloneable handle for persisting learned state from anywhere — e.g. a
-    /// callback, after `run_managed` has consumed the client by value.
     /// Handle for reporting conditions that stop this plugin working.
     /// Take it before `run()` consumes the client. See [`PluginNotices`].
     pub fn notices(&self) -> PluginNotices {
         PluginNotices {
             inner: Arc::clone(&self.notices),
+            wake: self.telemetry.wake_handle(),
         }
     }
 
+    /// Counter for commands received but not acted on, sent as
+    /// `dropped_commands` in the heartbeat. See [`DroppedCommands`].
+    pub fn dropped_commands(&self) -> DroppedCommands {
+        DroppedCommands {
+            plugin_id: self.config.plugin_id.clone(),
+            telemetry: Arc::clone(&self.telemetry),
+        }
+    }
+
+    /// The `diagnostics` object every heartbeat carries. See [`PluginDiagnostics`].
+    pub fn diagnostics(&self) -> PluginDiagnostics {
+        PluginDiagnostics {
+            telemetry: Arc::clone(&self.telemetry),
+        }
+    }
+
+    /// A cloneable handle for persisting learned state from anywhere — e.g. a
+    /// callback, after `run_managed` has consumed the client by value.
     pub fn state_writer(&self) -> PluginStateWriter {
         PluginStateWriter {
             client: self.client.clone(),
@@ -1789,6 +1899,7 @@ impl PluginClient {
             subscriptions: Arc::clone(&self.subscriptions),
             devices: Arc::clone(&self.devices),
             alerts: Arc::clone(&self.alerts),
+            telemetry: Arc::clone(&self.telemetry),
         }
     }
 
@@ -1823,42 +1934,38 @@ impl PluginClient {
         let hb_plugin_id = self.config.plugin_id.clone();
         let hb_version = version.clone();
         let hb_devices = Arc::clone(&self.devices);
-        let hb_notices = Arc::clone(&self.notices);
+        let hb_notices = self.notices();
+        let hb_telemetry = Arc::clone(&self.telemetry);
+        let wake = self.telemetry.wake_handle();
         let started_at = std::time::Instant::now();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
+            let mut interval = tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
+            let mut last_sent: Option<tokio::time::Instant> = None;
             loop {
-                interval.tick().await;
-                let uptime_secs = started_at.elapsed().as_secs();
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    _ = wake.notified() => {
+                        // A notice changed: send now, but no more than once a
+                        // second, so a burst of changes is one beat.
+                        let soonest = last_sent
+                            .map(|t| t + Duration::from_secs(1))
+                            .unwrap_or_else(tokio::time::Instant::now);
+                        tokio::time::sleep_until(soonest).await;
+                    }
+                }
+                // `connection_replaced` clears after five quiet minutes, which
+                // no connection event will say: look on every beat.
+                hb_telemetry.evaluate(std::time::Instant::now(), &hb_notices);
                 let device_count = hb_devices.lock().unwrap().len() as u64;
-                let payload = serde_json::json!({
-                    "timestamp": chrono::Utc::now().to_rfc3339(),
-                    "version": hb_version,
-                    // This crate's own version. Informational only: it tells
-                    // an operator which SDK to rebuild against, and appears in
-                    // core's logs beside any protocol complaint.
-                    //
-                    // It is deliberately NOT what core checks compatibility on.
-                    // It used to be, compared against hc_types::PROTOCOL_VERSION
-                    // — but this crate and hc-types are versioned independently
-                    // (0.3.x against 0.1.x), and below 1.0 a differing MINOR
-                    // reads as breaking, so the check could never pass and
-                    // warned about every plugin forever.
-                    "sdk_version": env!("CARGO_PKG_VERSION"),
-                    // The wire protocol this plugin was compiled against — the
-                    // hc-types version, which is what actually decides whether
-                    // core and this plugin agree on the shape of a device, an
-                    // event, or a command. Core compares it against its own.
-                    "protocol_version": hc_types::PROTOCOL_VERSION,
-                    "uptime_secs": uptime_secs,
-                    "device_count": device_count,
-                    // Full current set every beat — core replaces rather than
-                    // merges, so a cleared condition disappears on its own and
-                    // there is nothing to expire.
-                    "notices": hb_notices.lock().unwrap().clone(),
-                });
+                let payload = telemetry::heartbeat_payload(
+                    hb_version.as_deref(),
+                    started_at.elapsed().as_secs(),
+                    device_count,
+                    &hb_notices.current(),
+                    &hb_telemetry,
+                );
                 let topic = format!("homecore/plugins/{hb_plugin_id}/heartbeat");
-                let _ = hb_client
+                let sent = hb_client
                     .publish(
                         &topic,
                         QoS::AtMostOnce,
@@ -1866,6 +1973,15 @@ impl PluginClient {
                         serde_json::to_vec(&payload).unwrap_or_default(),
                     )
                     .await;
+                if sent.is_err() {
+                    // Only fails once the client's event loop is gone: the
+                    // client was dropped. A heartbeat for a client that no
+                    // longer exists would tell core a plugin is alive when
+                    // nothing is reading its commands.
+                    debug!(plugin_id = %hb_plugin_id, "Client gone; heartbeat stopping");
+                    break;
+                }
+                last_sent = Some(tokio::time::Instant::now());
             }
         });
 
@@ -2022,6 +2138,8 @@ impl PluginClient {
     {
         let plugin_id = self.config.plugin_id.clone();
         let subs = Arc::clone(&self.subscriptions);
+        let notices = self.notices();
+        let telemetry = Arc::clone(&self.telemetry);
         let held_alerts = Arc::clone(&self.alerts);
         info!(plugin_id = %plugin_id, "Plugin event loop starting");
         // Asked to stop: say goodbye on a task of its own (it goes through the
@@ -2062,6 +2180,7 @@ impl PluginClient {
             match event {
                 Ok(rumqttc::Event::Incoming(Packet::ConnAck(_))) => {
                     info!("Plugin connected to broker");
+                    telemetry.on_connack(std::time::Instant::now(), &notices);
                     // On a task of its own, not here: everything below goes
                     // through the client's request queue (64), which only this
                     // loop drains. When the broker was not up at first, the
@@ -2368,11 +2487,49 @@ impl PluginClient {
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    error!(error = %e, "Plugin MQTT error; retrying");
+                    let now = std::time::Instant::now();
+                    if let Some(reason) = login_refused(&e) {
+                        // Wrong credentials do not fix themselves in two
+                        // seconds. Say so on the plugin page (it reaches
+                        // core once a login succeeds) and keep trying,
+                        // slower.
+                        let wait = telemetry.on_login_refused(reason, &notices);
+                        error!(error = %e, retry_in_secs = wait.as_secs(), "The broker refused this plugin's login; retrying");
+                        // Not connected, so there is nobody to say goodbye to:
+                        // a stop asked for meanwhile just stops.
+                        tokio::select! {
+                            _ = tokio::time::sleep(wait) => {}
+                            _ = &mut stop_signal, if stop_by.is_none() => {
+                                info!(plugin_id = %plugin_id, "Plugin stopped");
+                                std::process::exit(0);
+                            }
+                        }
+                        continue;
+                    }
+                    if telemetry.on_disconnect(now, &notices) {
+                        warn!(
+                            error = %e,
+                            "Pushed off the broker seconds after connecting; another client may be using this plugin's id"
+                        );
+                    } else {
+                        error!(error = %e, "Plugin MQTT error; retrying");
+                    }
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
             }
         }
+    }
+}
+
+/// Why the broker refused the login, when that is what `e` is.
+fn login_refused(e: &rumqttc::ConnectionError) -> Option<&'static str> {
+    use rumqttc::ConnectReturnCode as Code;
+    match e {
+        rumqttc::ConnectionError::ConnectionRefused(Code::BadUserNamePassword) => {
+            Some("bad username or password")
+        }
+        rumqttc::ConnectionError::ConnectionRefused(Code::NotAuthorized) => Some("not authorized"),
+        _ => None,
     }
 }
 
@@ -2925,9 +3082,7 @@ mod notice_tests {
     use hc_types::NoticeLevel;
 
     fn handle() -> PluginNotices {
-        PluginNotices {
-            inner: Arc::new(Mutex::new(Vec::new())),
-        }
+        PluginNotices::test_instance()
     }
 
     #[test]
@@ -3290,5 +3445,164 @@ mod house_location_tests {
             wait_house_location(Duration::from_millis(10)).await,
             Some(here)
         );
+    }
+}
+
+#[cfg(test)]
+mod robustness_tests {
+    use super::*;
+    use rumqttc::Request;
+
+    fn config(id: &str, port: u16) -> PluginConfig {
+        PluginConfig {
+            broker_host: "127.0.0.1".into(),
+            broker_port: port,
+            plugin_id: id.into(),
+            password: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_connect_with_a_live_id_fails_and_says_why() {
+        // No broker needed: connect only builds the client; the network is
+        // touched once a run loop polls it.
+        let first = PluginClient::connect(config("plugin.guard-test", 1))
+            .await
+            .unwrap();
+        let err = match PluginClient::connect(config("plugin.guard-test", 1)).await {
+            Ok(_) => panic!("a second client with a live id must be refused"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("already connected"), "{err}");
+        assert!(err.contains("push the first off the broker"), "{err}");
+        drop(first);
+        // Released with the client.
+        PluginClient::connect(config("plugin.guard-test", 1))
+            .await
+            .expect("the id is free again once the first client is dropped");
+    }
+
+    #[tokio::test]
+    async fn a_changed_notice_wakes_the_heartbeat_and_an_unchanged_one_does_not() {
+        let n = PluginNotices::test_instance();
+        n.raise(PluginNotice::error("x", "m"));
+        tokio::time::timeout(Duration::from_millis(100), n.wake.notified())
+            .await
+            .expect("raise wakes");
+        // Raised again, word for word: nothing to send.
+        n.raise(PluginNotice::error("x", "m"));
+        n.clear("never_raised");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), n.wake.notified())
+                .await
+                .is_err(),
+            "an unchanged set must not wake the heartbeat"
+        );
+        n.clear("x");
+        tokio::time::timeout(Duration::from_millis(100), n.wake.notified())
+            .await
+            .expect("clear wakes");
+    }
+
+    /// Heartbeats the client sends, read back from its request queue.
+    fn heartbeats(rx: &flume::Receiver<Request>) -> Vec<Value> {
+        rx.try_iter()
+            .filter_map(|r| match r {
+                Request::Publish(p) if p.topic.ends_with("/heartbeat") => {
+                    serde_json::from_slice(&p.payload).ok()
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_raised_notice_reaches_core_in_seconds_with_the_contract_fields() {
+        let mut client = PluginClient::connect(config("plugin.wake-test", 2))
+            .await
+            .unwrap();
+        let (tx, rx) = flume::unbounded();
+        client.client = AsyncClient::from_senders(tx);
+        let notices = client.notices();
+        client.dropped_commands().record("dev1", "queue full");
+        client.diagnostics().set("upstream", "ok");
+        // An hour between regular beats: anything after the first is a wake.
+        let _mgmt = client
+            .enable_management(3600, Some("9.9.9".into()), None, None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let first = heartbeats(&rx);
+        assert_eq!(first.len(), 1, "the interval's immediate first beat");
+        assert_eq!(first[0]["dropped_commands"], 1);
+        assert_eq!(first[0]["connects"], 0);
+        assert_eq!(first[0]["replaced"], 0);
+        assert_eq!(first[0]["pid"], std::process::id());
+        assert_eq!(first[0]["instance_id"], instance_id());
+        assert_eq!(first[0]["diagnostics"]["upstream"], "ok");
+
+        notices.raise(PluginNotice::error("upstream_down", "gone"));
+        let mut woke = Vec::new();
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            woke = heartbeats(&rx);
+            if !woke.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(woke.len(), 1, "one extra beat for the notice");
+        assert_eq!(woke[0]["notices"][0]["code"], "upstream_down");
+    }
+
+    #[tokio::test]
+    async fn the_heartbeat_stops_when_the_client_is_dropped() {
+        // A client whose event loop is gone can no longer read commands; its
+        // heartbeat must not go on saying it is alive.
+        let client = PluginClient::connect(config("plugin.hb-stop-test", 3))
+            .await
+            .unwrap();
+        let _mgmt = client.enable_management(1, None, None, None).await.unwrap();
+        let wake = client.telemetry.wake_handle();
+        let weak = Arc::downgrade(&client.telemetry);
+        drop(client);
+        wake.notify_one();
+        let mut gone = false;
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if weak.strong_count() == 0 {
+                gone = true;
+                break;
+            }
+        }
+        assert!(
+            gone,
+            "the heartbeat task should end and let go of the client's state"
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_command_result_goes_to_the_cmd_result_topic() {
+        let (tx, rx) = flume::unbounded();
+        let mut p = DevicePublisher::test_instance("plugin.test");
+        p.client = AsyncClient::from_senders(tx);
+        p.publish_command_result(
+            "light.a",
+            &CommandResult::failed("unreachable", "No answer"),
+        )
+        .await
+        .unwrap();
+        match rx.try_recv().unwrap() {
+            Request::Publish(pb) => {
+                assert_eq!(pb.topic, "homecore/devices/light.a/cmd/result");
+                assert_eq!(pb.qos, QoS::AtLeastOnce);
+                assert!(!pb.retain);
+                let v: Value = serde_json::from_slice(&pb.payload).unwrap();
+                assert_eq!(
+                    v,
+                    json!({"ok": false, "code": "unreachable", "message": "No answer"})
+                );
+            }
+            other => panic!("expected a publish, got {other:?}"),
+        }
     }
 }
