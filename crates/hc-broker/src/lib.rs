@@ -25,6 +25,9 @@
 //! an external broker (Mosquitto, EMQX) set as `[broker] external_url`, which
 //! then runs instead of this one.
 
+pub mod knocked;
+pub use knocked::{KnockedOff, KnockedOffLayer, Knocks};
+
 use anyhow::{Context, Result};
 use rumqttd::{
     Broker as RumqttdBroker, Config, ConnectionSettings, RouterConfig, ServerSettings, TlsConfig,

@@ -1544,9 +1544,12 @@ name = "hc-broker"
 version = "0.1.4"
 dependencies = [
  "anyhow",
+ "chrono",
+ "rumqttc",
  "rumqttd",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1685,7 +1688,7 @@ dependencies = [
 
 [[package]]
 name = "hc-hue"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2182,7 +2185,7 @@ dependencies = [
 
 [[package]]
 name = "homecore"
-version = "0.1.131"
+version = "0.1.132"
 dependencies = [
  "anyhow",
  "base64 0.23.0",

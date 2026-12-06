@@ -4614,7 +4614,13 @@ pub async fn list_plugins(State(s): State<AppState>, _: PluginsRead) -> impl Int
     let map = s.plugins.read().await;
     let list: Vec<_> = map
         .values()
-        .map(|r| crate::plugin_runtime_handlers::as_seen(r, &hosted))
+        .map(|r| {
+            with_health(
+                &s,
+                &r.plugin_id,
+                json!(crate::plugin_runtime_handlers::as_seen(r, &hosted)),
+            )
+        })
         .collect();
     (StatusCode::OK, Json(json!(list)))
 }
@@ -4837,9 +4843,17 @@ pub async fn get_plugin_file(
 pub async fn list_plugin_status(State(s): State<AppState>, _: PluginsRead) -> impl IntoResponse {
     let hosted = crate::plugin_runtime_handlers::hosted_plugin_ids(&s);
     let map = s.plugins.read().await;
-    let list: Vec<crate::PluginStatus> = map
+    let list: Vec<serde_json::Value> = map
         .values()
-        .map(|r| crate::PluginStatus::from(&crate::plugin_runtime_handlers::as_seen(r, &hosted)))
+        .map(|r| {
+            with_health(
+                &s,
+                &r.plugin_id,
+                json!(crate::PluginStatus::from(
+                    &crate::plugin_runtime_handlers::as_seen(r, &hosted)
+                )),
+            )
+        })
         .collect();
     (StatusCode::OK, Json(json!(list)))
 }
@@ -5577,7 +5591,11 @@ pub async fn get_plugin(
     match map.get(&id) {
         Some(rec) => (
             StatusCode::OK,
-            Json(json!(crate::plugin_runtime_handlers::as_seen(rec, &hosted))),
+            Json(with_health(
+                &s,
+                &id,
+                json!(crate::plugin_runtime_handlers::as_seen(rec, &hosted)),
+            )),
         )
             .into_response(),
         None => (
@@ -10371,4 +10389,19 @@ mod command_device_tests {
         assert_eq!(st, StatusCode::NOT_FOUND);
         assert!(body["error"].as_str().unwrap().contains("light_dsek"));
     }
+}
+
+/// A plugin as listed, with its `health`: whether it can do its job, as core
+/// works it out — see `hc_core::plugin_health`. "ok" with no problems when
+/// core has no alerts engine (tests).
+fn with_health(s: &AppState, plugin_id: &str, mut v: serde_json::Value) -> serde_json::Value {
+    let health = s
+        .alerts
+        .as_ref()
+        .map(|a| a.plugin_health(plugin_id))
+        .unwrap_or_else(hc_core::plugin_health::PluginHealth::ok);
+    if let Some(o) = v.as_object_mut() {
+        o.insert("health".into(), json!(health));
+    }
+    v
 }

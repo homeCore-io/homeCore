@@ -77,6 +77,10 @@ pub struct PluginAlerts {
     /// Plugins core runs that are down, by plugin id: exited, or running but
     /// not heard from. Starting again doesn't end it; being heard from does.
     pub down: BTreeMap<String, Down>,
+    /// Knocked off the broker lately, by plugin id: see [`crate::plugin_health`].
+    pub knocked: BTreeMap<String, crate::plugin_health::Knocked>,
+    /// What each plugin last said about itself, from its heartbeat.
+    pub notices: BTreeMap<String, Vec<hc_types::plugin_notice::PluginNotice>>,
 }
 
 /// A plugin that is down: since when, and its last status ("offline",
@@ -140,6 +144,25 @@ impl PluginAlerts {
                 }
                 true
             }
+            Event::PluginHeartbeat {
+                plugin_id, notices, ..
+            } => {
+                if self
+                    .notices
+                    .get(plugin_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                    == notices.as_slice()
+                {
+                    return false;
+                }
+                if notices.is_empty() {
+                    self.notices.remove(plugin_id);
+                } else {
+                    self.notices.insert(plugin_id.clone(), notices.clone());
+                }
+                true
+            }
             Event::DeviceRemoved { device_id, .. } => self.reported.remove(device_id).is_some(),
             Event::PluginStatusChanged {
                 plugin_id,
@@ -156,7 +179,12 @@ impl PluginAlerts {
                     true
                 }
                 // Stopped by someone is not down; active is back.
-                "active" | "stopped" => self.down.remove(plugin_id).is_some(),
+                "active" => self.down.remove(plugin_id).is_some(),
+                // And what a stopped plugin last said no longer holds.
+                "stopped" => {
+                    let down = self.down.remove(plugin_id).is_some();
+                    self.notices.remove(plugin_id).is_some() || down
+                }
                 _ => false,
             },
             _ => false,
@@ -194,6 +222,29 @@ impl AlertsHandle {
     }
 
     /// The kinds of alert each plugin declared, by plugin id.
+    /// Who the broker has been knocking off lately, replacing what was held.
+    /// Wakes the engine if it changed.
+    pub fn set_knocked(&self, knocked: BTreeMap<String, crate::plugin_health::Knocked>) {
+        let changed = match self.plugins.write() {
+            Ok(mut p) if p.knocked != knocked => {
+                p.knocked = knocked;
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.wake.notify_one();
+        }
+    }
+
+    /// A plugin's health now: see [`crate::plugin_health`].
+    pub fn plugin_health(&self, plugin_id: &str) -> crate::plugin_health::PluginHealth {
+        self.plugins
+            .read()
+            .map(|p| crate::plugin_health::health(plugin_id, &p, Utc::now()))
+            .unwrap_or_else(|_| crate::plugin_health::PluginHealth::ok())
+    }
+
     pub fn plugin_kinds(&self) -> BTreeMap<String, Vec<PluginAlertKind>> {
         self.plugins
             .read()
@@ -350,6 +401,7 @@ async fn run(
         let plugins = handle.plugins.read().map(|p| p.clone()).unwrap_or_default();
         after.extend(from_plugins(&devices, &plugins, &topics, &before, now));
         after.extend(plugins_down(&plugins.down, &before, now));
+        after.extend(crate::plugin_health::alerts(&plugins, &before, now));
         unignored(&mut after, &ignores, now);
         if let Ok(mut acks) = handle.acks.write() {
             acks.retain(|id, _| after.contains_key(id));
@@ -760,7 +812,7 @@ pub fn from_plugins(
 
 /// A plugin's name for a person, from its id: `plugin.wled` → `WLED` would
 /// need a registry; `Wled` is what can be said without one.
-fn plugin_name(plugin_id: &str) -> String {
+pub(crate) fn plugin_name(plugin_id: &str) -> String {
     let bare = plugin_id.strip_prefix("plugin.").unwrap_or(plugin_id);
     let mut c = bare.chars();
     match c.next() {

@@ -1,4 +1,5 @@
 mod jwt_secret;
+mod plugin_health_watch;
 mod plugin_manager;
 
 use anyhow::Result;
@@ -461,8 +462,15 @@ async fn main() -> Result<()> {
             ),
         }
     }
+    // Who the broker knocks off because something else connected under
+    // their id: read from its log, so the watcher is part of logging.
+    let knocked_off = hc_broker::KnockedOff::new();
     let (_logging_handle, log_tx, log_ring, log_level_handle) =
-        hc_logging::init_with_broadcast(&config.logging, config.logging.stream.ring_buffer_size)?;
+        hc_logging::init_with_broadcast_and(
+            &config.logging,
+            config.logging.stream.ring_buffer_size,
+            vec![Box::new(knocked_off.layer())],
+        )?;
 
     info!(base = %base_dir.display(), config = %config_path.display(), "homeCore starting");
 
@@ -770,6 +778,12 @@ async fn main() -> Result<()> {
 
     // Alerts (H4): the engine runs inside core; the API serves what it keeps.
     let alerts = hc_core::alerts::AlertsHandle::new();
+    plugin_health_watch::spawn(
+        knocked_off.clone(),
+        alerts.clone(),
+        plugin_commands.clone(),
+        shutdown_rx.clone(),
+    );
     // Temperatures converted to °C as they arrive; the vocabulary check reports them.
     let unit_conversions = hc_core::unit_ingest::Conversions::default();
 
