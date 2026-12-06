@@ -405,7 +405,7 @@ fn describe(message: &str, error: Option<&str>) -> Option<String> {
 }
 
 /// One entry on the deny list.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DenyEntry {
     pub id: String,
     /// Refuse logins with this client id.
@@ -477,12 +477,49 @@ impl std::fmt::Display for DenyError {
 struct DenyInner {
     next: u64,
     entries: Vec<DenyEntry>,
+    /// Where the list is kept between restarts, if anywhere.
+    file: Option<std::path::PathBuf>,
+}
+
+/// The deny list as saved: the entries, and the last id given out, so ids
+/// aren't reused after a restart (the audit log names them).
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Saved {
+    next: u64,
+    entries: Vec<DenyEntry>,
+}
+
+impl DenyInner {
+    /// Write the entries still in force to [`DenyInner::file`]. A failure is
+    /// logged: the list still works, it just won't outlive a restart.
+    fn save(&self) {
+        let Some(path) = &self.file else { return };
+        let now = Utc::now();
+        let live = Saved {
+            next: self.next,
+            entries: self
+                .entries
+                .iter()
+                .filter(|e| e.expires_at > now)
+                .cloned()
+                .collect(),
+        };
+        let tmp = path.with_extension("json.tmp");
+        let res = serde_json::to_vec_pretty(&live)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| std::fs::write(&tmp, bytes))
+            .and_then(|()| std::fs::rename(&tmp, path));
+        if let Err(e) = res {
+            tracing::warn!(path = %path.display(), error = %e, "couldn't save the broker deny list; it won't survive a restart");
+        }
+    }
 }
 
 /// Logins the broker refuses for a while, by client id and/or peer address.
 ///
 /// Checked on each login, so a connection already up stays up until it next
-/// connects. Kept in memory: a restart of homeCore clears it.
+/// connects. Kept on disk with [`DenyList::kept_in`], so a restart of
+/// homeCore keeps it; entries end when they expire or are removed.
 #[derive(Clone, Default)]
 pub struct DenyList {
     inner: Arc<Mutex<DenyInner>>,
@@ -500,6 +537,45 @@ impl DenyList {
             protected: Arc::new(ids.into_iter().map(Into::into).collect()),
             ..Self::default()
         }
+    }
+
+    /// Keep the list in `path` from now on, starting with the entries saved
+    /// there that are still in force. A missing file is an empty list; one
+    /// that can't be read is logged and set aside as `<path>.bad`.
+    pub fn kept_in(self, path: impl Into<std::path::PathBuf>) -> Self {
+        let path = path.into();
+        let loaded: Saved = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), error = %e, "the saved broker deny list can't be read; starting with none");
+                    let _ = std::fs::rename(&path, path.with_extension("json.bad"));
+                    Saved::default()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Saved::default(),
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "the saved broker deny list can't be read; starting with none");
+                Saved::default()
+            }
+        };
+        if let Ok(mut inner) = self.inner.lock() {
+            let now = Utc::now();
+            let protected = &self.protected;
+            inner.entries = loaded
+                .entries
+                .into_iter()
+                .filter(|e| e.expires_at > now)
+                .filter(|e| {
+                    e.client_id
+                        .as_deref()
+                        .is_none_or(|c| !protected.iter().any(|p| p == c))
+                })
+                .collect();
+            inner.next = loaded.next;
+            inner.file = Some(path);
+        }
+        self
     }
 
     pub fn is_protected(&self, client_id: &str) -> bool {
@@ -545,6 +621,7 @@ impl DenyList {
             last_refused_at: None,
         };
         inner.entries.push(entry.clone());
+        inner.save();
         Ok(entry)
     }
 
@@ -552,7 +629,9 @@ impl DenyList {
     pub fn remove(&self, id: &str) -> Option<DenyEntry> {
         let mut inner = self.inner.lock().ok()?;
         let at = inner.entries.iter().position(|e| e.id == id)?;
-        Some(inner.entries.remove(at))
+        let gone = inner.entries.remove(at);
+        inner.save();
+        Some(gone)
     }
 
     /// Entries still in force.
@@ -658,6 +737,60 @@ mod tests {
             d.add(None, None, Duration::hours(1), None, None),
             Err(DenyError::Empty)
         );
+    }
+
+    #[test]
+    fn the_list_outlives_a_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "hc_deny_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("broker_deny.json");
+        let d = DenyList::protecting(["internal.core"]).kept_in(&file);
+        let kept = d
+            .add(
+                Some("plugin.hue".into()),
+                Some(ip("10.0.0.9")),
+                Duration::hours(1),
+                Some("second copy".into()),
+                Some("ada".into()),
+            )
+            .unwrap();
+        let removed = d
+            .add(
+                Some("plugin.x".into()),
+                None,
+                Duration::hours(1),
+                None,
+                None,
+            )
+            .unwrap();
+        d.remove(&removed.id);
+
+        // homeCore restarts.
+        let again = DenyList::protecting(["internal.core"]).kept_in(&file);
+        assert_eq!(again.list(), vec![kept.clone()]);
+        assert!(again.refuses("plugin.hue", Some(ip("10.0.0.9"))).is_some());
+        // New entries don't reuse an id.
+        let next = again
+            .add(
+                Some("plugin.y".into()),
+                None,
+                Duration::hours(1),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_ne!(next.id, kept.id);
+        assert_ne!(next.id, removed.id);
+
+        // A file that can't be read is set aside, not fatal.
+        std::fs::write(&file, b"not json").unwrap();
+        assert!(DenyList::default().kept_in(&file).list().is_empty());
+        assert!(dir.join("broker_deny.json.bad").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

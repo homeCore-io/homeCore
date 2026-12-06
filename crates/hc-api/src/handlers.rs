@@ -665,21 +665,6 @@ pub async fn command_device(
     // The id the command, the state change it causes and anything that
     // follows from it carry in the event log, so a caller can follow it.
     let correlation_id = Uuid::new_v4().to_string();
-    // Held for confirmation before it goes (see hc_core::command_confirm):
-    // a command nothing acts on is announced as `device_command_unconfirmed`.
-    if let Some(alerts) = &s.alerts {
-        let sent = hc_core::command_confirm::Sent {
-            device_id: id.clone(),
-            device_name: Some(device.effective_name().to_string()),
-            plugin_id: device.plugin_id.clone(),
-            command: body.clone(),
-            source: "api".into(),
-            source_id: Some(claims.uid.clone()),
-            correlation_id: Some(correlation_id.clone()),
-        };
-        // Nobody waits on the answer here; the event and health carry it.
-        let _ = alerts.commands().track(sent);
-    }
     let change = DeviceChange::homecore("api")
         .with_actor(Some(claims.uid), Some(claims.sub))
         .with_correlation_id(Some(correlation_id.clone()));
@@ -715,6 +700,38 @@ fn command_warning(s: &AppState, device: &hc_types::device::DeviceState) -> Opti
     ))
 }
 
+/// Hold a command for confirmation before it goes (see
+/// `hc_core::command_confirm`): one nothing acts on is announced as
+/// `device_command_unconfirmed` and counts against its plugin's health.
+/// Every path that commands a device calls this: the API, scenes, room
+/// lights, alert actions, rotations. Not the Matter controller, whose
+/// commissioning commands change no state of their own.
+pub(crate) async fn track_command(
+    s: &AppState,
+    device_id: &str,
+    body: &Value,
+    change: &DeviceChange,
+) {
+    let Some(alerts) = &s.alerts else { return };
+    if device_id == MATTER_CONTROLLER_DEVICE_ID {
+        return;
+    }
+    let Ok(Some(device)) = s.store.get_device(device_id).await else {
+        return;
+    };
+    let sent = hc_core::command_confirm::Sent {
+        device_id: device_id.to_string(),
+        device_name: Some(device.effective_name().to_string()),
+        plugin_id: device.plugin_id.clone(),
+        command: body.clone(),
+        source: change.source.clone().unwrap_or_else(|| "api".into()),
+        source_id: change.actor_id.clone(),
+        correlation_id: change.correlation_id.clone(),
+    };
+    // Nobody waits on the answer here; the event and health carry it.
+    let _ = alerts.commands().track(sent);
+}
+
 pub(crate) async fn publish_device_command(
     s: &AppState,
     device_id: &str,
@@ -722,6 +739,7 @@ pub(crate) async fn publish_device_command(
     change: DeviceChange,
 ) -> anyhow::Result<()> {
     let topic = format!("homecore/devices/{device_id}/cmd");
+    track_command(s, device_id, &body, &change).await;
     let body = with_command_change_metadata(body, &change);
     let payload = serde_json::to_vec(&body)?;
 
@@ -3609,6 +3627,7 @@ pub async fn activate_scene(
                 .map(|arr| arr.iter().collect())
                 .unwrap_or_else(|| vec![desired]);
             for item in items {
+                track_command(&s, device_id, item, &change).await;
                 let payload =
                     serde_json::to_vec(&with_command_change_metadata(item.clone(), &change))
                         .unwrap_or_else(|_| item.to_string().into_bytes());
@@ -10346,6 +10365,58 @@ mod command_device_tests {
     use hc_auth::{Role, User};
     use tower::ServiceExt;
     use uuid::Uuid;
+
+    /// Room lights, alert actions, scenes and rotations go through
+    /// `publish_device_command` or `track_command`: their commands are held
+    /// for confirmation too, under their own source. The Matter controller's
+    /// are not.
+    #[tokio::test]
+    async fn every_way_of_commanding_a_device_is_held_for_confirmation() {
+        let base = std::env::temp_dir().join(format!("hc_api_track_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let store = hc_state::StateStore::open(
+            &base.join("state.redb").to_string_lossy(),
+            &base.join("history.sqlite").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        for (id, plugin) in [
+            ("lamp", "plugin.test"),
+            (MATTER_CONTROLLER_DEVICE_ID, "plugin.matter"),
+        ] {
+            store
+                .upsert_device(&hc_types::device::DeviceState::new(id, "x", plugin))
+                .await
+                .unwrap();
+        }
+        let alerts = hc_core::alerts::AlertsHandle::new();
+        let s = crate::AppState::new(crate::AppStateParams::new(
+            store,
+            hc_core::EventBus::new(16),
+            hc_auth::JwtService::new_hs256(b"unit-test-secret-32-bytes-minimum!", 24),
+        ))
+        .with_alerts(alerts.clone());
+        for source in ["room_lights", "alert"] {
+            publish_device_command(
+                &s,
+                "lamp",
+                json!({"on": true}),
+                DeviceChange::homecore(source),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(alerts.commands().pending_count(), 2);
+        publish_device_command(
+            &s,
+            MATTER_CONTROLLER_DEVICE_ID,
+            json!({"action": "commission"}),
+            DeviceChange::homecore("api"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(alerts.commands().pending_count(), 2);
+    }
 
     #[tokio::test]
     async fn a_command_says_what_to_follow_and_an_unknown_device_is_404() {

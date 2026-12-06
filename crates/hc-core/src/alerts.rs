@@ -113,6 +113,9 @@ pub struct PluginAlerts {
     /// The last restart core made of each plugin for its health: see
     /// [`crate::plugin_remediation`].
     pub restarts: BTreeMap<String, crate::plugin_remediation::Restart>,
+    /// The plugins homeCore runs itself (its `[[plugins]]`), so health can
+    /// say whether homeCore restarts one or someone else has to.
+    pub runs: std::collections::BTreeSet<String>,
 }
 
 /// A plugin that is down: since when, and its last status ("offline",
@@ -265,6 +268,20 @@ impl AlertsHandle {
     /// The kinds of alert each plugin declared, by plugin id.
     /// Who the broker has been knocking off lately, replacing what was held.
     /// Wakes the engine if it changed.
+    /// The plugins homeCore runs itself.
+    pub fn set_runs(&self, runs: std::collections::BTreeSet<String>) {
+        let changed = match self.plugins.write() {
+            Ok(mut p) if p.runs != runs => {
+                p.runs = runs;
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.wake.notify_one();
+        }
+    }
+
     pub fn set_knocked(&self, knocked: BTreeMap<String, crate::plugin_health::Knocked>) {
         let changed = match self.plugins.write() {
             Ok(mut p) if p.knocked != knocked => {

@@ -466,9 +466,14 @@ async fn main() -> Result<()> {
     // their id: read from its log, so the watcher is part of logging.
     let knocked_off = hc_broker::KnockedOff::new();
     // Who is connected to the broker and from where, also read from its log,
-    // and the logins it refuses. Core's own client is never refused.
+    // and the logins it refuses. Core's own client is never refused. The
+    // deny list is kept beside the state database, so it outlives a restart.
+    let deny_file = std::path::Path::new(&config.storage.state_db_path)
+        .parent()
+        .map(|d| d.join("broker_deny.json"))
+        .unwrap_or_else(|| base_dir.join("data").join("broker_deny.json"));
     let broker_watch = hc_broker::BrokerWatch {
-        deny: hc_broker::DenyList::protecting(["internal.core"]),
+        deny: hc_broker::DenyList::protecting(["internal.core"]).kept_in(deny_file),
         ..Default::default()
     };
     // Warnings and errors, kept on disk so the evidence survives a restart

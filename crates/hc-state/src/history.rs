@@ -251,6 +251,27 @@ impl HistoryStore {
         Ok(())
     }
 
+    /// Replace the record of a firing already stored (its commands settled
+    /// after it was saved). Whether there was one to replace.
+    pub fn update_rule_firing(
+        &self,
+        rule_id: &str,
+        fired_at: &str,
+        record_json: &str,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn
+            .execute(
+                "UPDATE rule_fire_history SET record = ?3
+                  WHERE id = (SELECT id FROM rule_fire_history
+                               WHERE rule_id = ?1 AND fired_at = ?2
+                               ORDER BY id DESC LIMIT 1)",
+                params![rule_id, fired_at, record_json],
+            )
+            .context("rule_fire_history update failed")?;
+        Ok(n > 0)
+    }
+
     /// Load the most recent `limit_per_rule` firing records for every rule
     /// that has history, returned as raw JSON strings ordered oldest-first.
     ///

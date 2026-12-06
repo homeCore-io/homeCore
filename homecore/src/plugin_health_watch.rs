@@ -64,6 +64,7 @@ pub fn spawn(
             alerts.set_knocked(recent.clone());
 
             let channels = commands.read().await;
+            alerts.set_runs(channels.keys().cloned().collect());
             for id in to_restart(&recent, &restarted, now, |id| channels.contains_key(id)) {
                 let Some(tx) = channels.get(&id) else {
                     continue;

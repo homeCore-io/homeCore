@@ -5781,6 +5781,8 @@ paths:
       description: |
         Entries still in force. `enforced` is false when the broker asks for
         no logins (no `[[broker.clients]]`): then nothing can be refused.
+        Kept on disk (`broker_deny.json` beside the state database), so it
+        outlasts a restart.
         Admin only. Added in core 0.1.133.
       tags: [system]
       security:
@@ -5815,8 +5817,9 @@ paths:
         one knocking a plugin off reconnects within seconds. homeCore's own
         connection (`internal.core`) is never refused, whatever the entry.
         An address entry can't apply to a connection whose address the
-        broker's log didn't give. The list is kept in memory: restarting
-        homeCore clears it.
+        broker's log didn't give. The list is kept on disk
+        (`broker_deny.json` beside the state database), so restarting
+        homeCore keeps it.
 
         Recorded in the audit as `broker.deny_added`. Admin only. Added in
         core 0.1.133.
@@ -11812,6 +11815,15 @@ components:
           `degraded` when at least 3 of its last 10 commands in 15 minutes
           went that way, `failing` when the latest 5 or more all did; `count`
           is how many went wrong, `since` the first of them.
+
+        Two copies of a plugin running at once is one cause, said once:
+        `duplicate_instance` when core can see both copies, otherwise
+        `knocked_off`, otherwise the plugin's own `connection_replaced`
+        notice. The others are left out while it shows.
+
+        `not_running` and `knocked_off` say homeCore restarts the plugin only
+        when homeCore runs it (its `[[plugins]]`); for one run elsewhere they
+        say so and that homeCore can't restart it.
 
         And `remediation`: the last time homeCore restarted the plugin by
         itself, in the last 24 hours.

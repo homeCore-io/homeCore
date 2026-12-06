@@ -749,8 +749,9 @@ impl RuleEngine {
         Self::persist_firing(self.state.clone(), rule_id, firing);
     }
 
-    /// Wait for a run's commands to settle, put the result into its steps —
-    /// in the history held in memory, if it is still there — and store it.
+    /// Store a run whose commands are still settling, wait for them, put the
+    /// result into its steps — in the history held in memory, if it is still
+    /// there — and update the stored record.
     async fn settle_firing(
         fire_history: FireHistoryHandle,
         store: StateStore,
@@ -758,6 +759,19 @@ impl RuleEngine {
         mut firing: RuleFiring,
         unsettled: Vec<crate::command_confirm::StepCommands>,
     ) {
+        let rid = rule_id.to_string();
+        let ts = firing.timestamp.to_rfc3339();
+        match serde_json::to_string(&firing) {
+            Ok(json) => {
+                if let Err(e) = store
+                    .append_rule_firing(rid.clone(), ts.clone(), json)
+                    .await
+                {
+                    warn!(rule_id = %rule_id, error = %e, "failed to persist rule firing to DB");
+                }
+            }
+            Err(e) => warn!(rule_id = %rule_id, error = %e, "failed to serialize rule firing"),
+        }
         let positions: Vec<usize> = unsettled.iter().map(|(p, _)| *p).collect();
         let settled = crate::command_confirm::settle(unsettled).await;
         for pos in positions {
@@ -780,7 +794,26 @@ impl RuleEngine {
                 *held = firing.clone();
             }
         }
-        Self::persist_firing(store, rule_id, firing);
+        let json = match serde_json::to_string(&firing) {
+            Ok(j) => j,
+            Err(e) => {
+                warn!(rule_id = %rule_id, error = %e, "failed to serialize rule firing");
+                return;
+            }
+        };
+        match store
+            .update_rule_firing(rid.clone(), ts.clone(), json.clone())
+            .await
+        {
+            Ok(true) => {}
+            // The first write failed; this one may not.
+            Ok(false) => {
+                if let Err(e) = store.append_rule_firing(rid, ts, json).await {
+                    warn!(rule_id = %rule_id, error = %e, "failed to persist rule firing to DB");
+                }
+            }
+            Err(e) => warn!(rule_id = %rule_id, error = %e, "failed to update rule firing in DB"),
+        }
     }
 
     /// Spawn a background task to write `firing` to the SQLite history table.
@@ -1189,8 +1222,9 @@ impl RuleEngine {
             if unsettled.is_empty() {
                 Self::persist_firing(state_for_persist, rule_id, firing);
             } else {
-                // Never holds up the run: the trace is patched, and only then
-                // stored, once its commands settle (within 5 s).
+                // Never holds up the run: it is stored now with those steps
+                // pending, and that record is updated once its commands
+                // settle (within 5 s), so a shutdown in between keeps the run.
                 tokio::spawn(Self::settle_firing(
                     Arc::clone(&fire_history),
                     state_for_persist,
@@ -3490,14 +3524,33 @@ mod tests {
 
         commands.state_seen("hue_1", &json!({"on": true}));
         commands.result("hue_3", false, None, Some("bridge unreachable".into()));
-        RuleEngine::settle_firing(
+        let settling = tokio::spawn(RuleEngine::settle_firing(
             Arc::clone(&history),
             state.clone(),
             rule_id,
             firing,
             run.take(),
-        )
-        .await;
+        ));
+        // Stored at once, still pending, so a shutdown now keeps the run.
+        let mut early = Vec::new();
+        for _ in 0..50 {
+            early = state
+                .load_recent_rule_firings(10)
+                .await
+                .unwrap()
+                .remove(&rule_id.to_string())
+                .unwrap_or_default();
+            if !early.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let early: RuleFiring = serde_json::from_str(&early[0]).unwrap();
+        assert_eq!(
+            early.actions[1].confirmation,
+            Some(StepConfirmation::Pending)
+        );
+        settling.await.unwrap();
 
         let held = history.get(&rule_id).unwrap()[0].clone();
         assert_eq!(
@@ -3540,6 +3593,8 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+        // Updated in place, not stored twice.
+        assert_eq!(stored.len(), 1);
         let stored: RuleFiring = serde_json::from_str(&stored[0]).unwrap();
         let v = serde_json::to_value(&stored.actions[1]).unwrap();
         assert_eq!(v["confirmation"], "unconfirmed");

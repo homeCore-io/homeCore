@@ -1548,6 +1548,8 @@ dependencies = [
  "chrono",
  "rumqttc",
  "rumqttd",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

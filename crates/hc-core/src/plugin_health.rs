@@ -104,10 +104,11 @@ pub const KNOCKED_OFF: &str = "knocked_off";
 /// `plugin_id`'s health from what core holds about plugins.
 pub fn health(plugin_id: &str, plugins: &PluginAlerts, now: DateTime<Utc>) -> PluginHealth {
     let mut problems = Vec::new();
-    if let Some(p) = not_running(plugins.down.get(plugin_id), now) {
+    let runs = plugins.runs.contains(plugin_id);
+    if let Some(p) = not_running(plugins.down.get(plugin_id), runs, now) {
         problems.push(p);
     }
-    if let Some(p) = knocked_off(plugins.knocked.get(plugin_id), now) {
+    if let Some(p) = knocked_off(plugins.knocked.get(plugin_id), runs, now) {
         problems.push(p);
     }
     if let Some(p) = unconfirmed(plugins.commands.get(plugin_id), now) {
@@ -119,6 +120,7 @@ pub fn health(plugin_id: &str, plugins: &PluginAlerts, now: DateTime<Utc>) -> Pl
         }
     }
     problems.extend(watched(plugin_id, plugins, now));
+    let problems = one_cause_once(problems);
     let state = problems
         .iter()
         .map(|p| p.state)
@@ -163,7 +165,32 @@ fn watched(plugin_id: &str, plugins: &PluginAlerts, now: DateTime<Utc>) -> Vec<H
     let silent = plugins.silent.get(plugin_id).map(|s| s.problem());
     duplicate.into_iter().chain(silent).collect()
 }
-fn not_running(down: Option<&Down>, now: DateTime<Utc>) -> Option<HealthProblem> {
+
+/// The plugin SDKs' own notice for being pushed off the broker again and
+/// again: what [`KNOCKED_OFF`] says, seen from inside the plugin.
+pub const CONNECTION_REPLACED: &str = "connection_replaced";
+
+/// Two copies of a plugin running at once show three ways: core sees two
+/// instances (`duplicate_instance`), the broker knocks each off
+/// ([`KNOCKED_OFF`]), and the plugin notices it ([`CONNECTION_REPLACED`]).
+/// One cause is said once, by the most telling of them: `duplicate_instance`
+/// names the processes, being knocked off says something else has the id,
+/// and the plugin's own notice is the last resort.
+fn one_cause_once(problems: Vec<HealthProblem>) -> Vec<HealthProblem> {
+    let has = |code: &str| problems.iter().any(|p| p.code == code);
+    let duplicate = has(crate::plugin_identity::DUPLICATE_INSTANCE);
+    let knocked = has(KNOCKED_OFF);
+    problems
+        .into_iter()
+        .filter(|p| match p.code.as_str() {
+            KNOCKED_OFF => !duplicate,
+            CONNECTION_REPLACED => !duplicate && !knocked,
+            _ => true,
+        })
+        .collect()
+}
+
+fn not_running(down: Option<&Down>, runs: bool, now: DateTime<Utc>) -> Option<HealthProblem> {
     let d = down?;
     let long = (now - d.since)
         .to_std()
@@ -171,19 +198,28 @@ fn not_running(down: Option<&Down>, now: DateTime<Utc>) -> Option<HealthProblem>
     long.then(|| HealthProblem {
         code: NOT_RUNNING.into(),
         state: HealthState::Failing,
-        message: if d.status == "not_responding" {
-            "Started, but hasn't connected to homeCore. homeCore keeps restarting it.".into()
-        } else {
-            "Keeps stopping. homeCore keeps restarting it.".into()
+        message: match (runs, d.status == "not_responding") {
+            (true, true) => {
+                "Started, but hasn't connected to homeCore. homeCore keeps restarting it.".into()
+            }
+            (true, false) => "Keeps stopping. homeCore keeps restarting it.".into(),
+            (false, true) => "Running, but hasn't connected to homeCore.".into(),
+            (false, false) => "Not connected to homeCore.".into(),
         },
-        remedy: Some("Its log says why.".into()),
+        remedy: Some(if runs {
+            "Its log says why.".into()
+        } else {
+            "homeCore doesn't run this plugin itself, so it can't restart it. Start it where it \
+             runs (another machine or a container) and read its log there."
+                .into()
+        }),
         source: "homecore".into(),
         count: None,
         since: Some(d.since),
     })
 }
 
-fn knocked_off(k: Option<&Knocked>, now: DateTime<Utc>) -> Option<HealthProblem> {
+fn knocked_off(k: Option<&Knocked>, runs: bool, now: DateTime<Utc>) -> Option<HealthProblem> {
     let k = k?;
     let recent = now - k.last <= KNOCKED_WINDOW;
     (recent && k.count >= KNOCKED_AT).then(|| HealthProblem {
@@ -192,12 +228,16 @@ fn knocked_off(k: Option<&Knocked>, now: DateTime<Utc>) -> Option<HealthProblem>
         message: "Keeps being knocked off homeCore: something else keeps connecting under \
                   its id. Commands to its devices are mostly lost."
             .into(),
-        remedy: Some(
+        remedy: Some(if runs {
             "Another copy of this plugin, or something else using its id, is connected to \
-             homeCore's broker. Find it and stop it. If homeCore runs this plugin, it restarts \
-             it once in case the other connection is its own."
-                .into(),
-        ),
+             homeCore's broker. Find it and stop it. homeCore restarts the plugin once in case \
+             the other connection is its own."
+                .into()
+        } else {
+            "Another copy of this plugin, or something else using its id, is connected to \
+             homeCore's broker. Find it and stop it, or refuse it with the broker deny list."
+                .into()
+        }),
         source: "homecore".into(),
         count: Some(k.count),
         since: Some(k.first),
@@ -470,6 +510,81 @@ mod tests {
         );
         assert_eq!(health("plugin.hue", &p, now).problems[0].code, NOT_RUNNING);
         assert!(alerts(&p, &BTreeMap::new(), now).is_empty());
+    }
+
+    /// Only a plugin homeCore runs is said to be restarted by homeCore.
+    #[test]
+    fn a_plugin_run_elsewhere_isn_t_said_to_be_restarted() {
+        let now = Utc::now();
+        let mut p = PluginAlerts::default();
+        p.down.insert(
+            "plugin.roku".into(),
+            Down {
+                since: now - Duration::minutes(5),
+                status: "offline".into(),
+            },
+        );
+        p.knocked.insert("plugin.roku".into(), knocked(10, now));
+        let h = health("plugin.roku", &p, now);
+        assert_eq!(h.problems[0].message, "Not connected to homeCore.");
+        assert!(h.problems[0]
+            .remedy
+            .as_deref()
+            .unwrap()
+            .starts_with("homeCore doesn't run this plugin itself"));
+        assert!(!h.problems[1]
+            .remedy
+            .as_deref()
+            .unwrap()
+            .contains("restarts"));
+
+        p.runs.insert("plugin.roku".into());
+        let h = health("plugin.roku", &p, now);
+        assert_eq!(
+            h.problems[0].message,
+            "Keeps stopping. homeCore keeps restarting it."
+        );
+        assert!(h.problems[1]
+            .remedy
+            .as_deref()
+            .unwrap()
+            .contains("restarts"));
+    }
+
+    /// Two copies running is said once, by the most telling problem.
+    #[test]
+    fn one_cause_is_said_once() {
+        let problem = |code: &str| HealthProblem {
+            code: code.into(),
+            state: HealthState::Failing,
+            message: String::new(),
+            remedy: None,
+            source: "homecore".into(),
+            count: None,
+            since: None,
+        };
+        let codes = |ps: Vec<HealthProblem>| ps.into_iter().map(|p| p.code).collect::<Vec<_>>();
+        let dup = crate::plugin_identity::DUPLICATE_INSTANCE;
+        assert_eq!(
+            codes(one_cause_once(vec![
+                problem(KNOCKED_OFF),
+                problem(UNCONFIRMED),
+                problem(CONNECTION_REPLACED),
+                problem(dup),
+            ])),
+            vec![UNCONFIRMED, dup]
+        );
+        assert_eq!(
+            codes(one_cause_once(vec![
+                problem(KNOCKED_OFF),
+                problem(CONNECTION_REPLACED)
+            ])),
+            vec![KNOCKED_OFF]
+        );
+        assert_eq!(
+            codes(one_cause_once(vec![problem(CONNECTION_REPLACED)])),
+            vec![CONNECTION_REPLACED]
+        );
     }
 
     fn with_commands(oks: &[bool], now: DateTime<Utc>) -> PluginAlerts {
