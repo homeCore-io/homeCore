@@ -239,11 +239,16 @@ async fn try_start(
 
     // ── Spawn SDK event loop ─────────────────────────────────────────────
     let cmd_tx_clone = cmd_tx.clone();
+    // A command that cannot be queued is counted (heartbeat
+    // `dropped_commands`) and logged, not lost in silence.
+    let dropped = client.dropped_commands();
     tokio::spawn(async move {
         if let Err(e) = client
             .run_managed(
                 move |device_id, payload| {
-                    let _ = cmd_tx_clone.try_send((device_id, payload));
+                    if let Err(e) = cmd_tx_clone.try_send((device_id.clone(), payload)) {
+                        dropped.record(&device_id, &e.to_string());
+                    }
                 },
                 mgmt,
             )

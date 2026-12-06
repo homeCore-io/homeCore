@@ -376,13 +376,13 @@ async fn startup_device(rt: &Runtime, dev: &DeviceConfig) -> bool {
                 ws       = info.ws,
                 "WLED device online"
             );
-            let _ = rt.publisher.set_available(&dev.hc_id, true).await;
+            rt.mark(dev, true).await;
             publish_now(rt, dev, None).await;
             info.ws >= 0
         }
         Err(e) => {
             warn!(hc_id = %dev.hc_id, host = %dev.host, error = %e, "WLED unreachable at startup");
-            let _ = rt.publisher.set_available(&dev.hc_id, false).await;
+            rt.mark(dev, false).await;
             // Try its WebSocket anyway: a controller that was off at startup
             // still has one when it comes up, and the loop below falls back
             // to polling while it can't connect.
@@ -460,7 +460,7 @@ async fn run_websocket(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
         match connect_async(&url).await {
             Ok((mut ws, _)) => {
                 info!(hc_id = %dev.hc_id, "WebSocket connected");
-                let _ = rt.publisher.set_available(&dev.hc_id, true).await;
+                rt.mark(&dev, true).await;
                 let _ = rt
                     .publisher
                     .publish_state_partial(&dev.hc_id, &json!({ "connection": "push" }))
@@ -482,7 +482,7 @@ async fn run_websocket(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
                 warn!(hc_id = %dev.hc_id, why, "WebSocket lost; reconnecting");
                 // Not unavailable yet: a poll says whether it is really gone.
                 if client.get_state().await.is_err() {
-                    let _ = rt.publisher.set_available(&dev.hc_id, false).await;
+                    rt.mark(&dev, false).await;
                 }
             }
             Err(e) => {
@@ -500,10 +500,10 @@ async fn run_websocket(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
                                 &state::attributes(&st, info.as_ref()),
                             )
                             .await;
-                        let _ = rt.publisher.set_available(&dev.hc_id, true).await;
+                        rt.mark(&dev, true).await;
                     }
                     Err(_) => {
-                        let _ = rt.publisher.set_available(&dev.hc_id, false).await;
+                        rt.mark(&dev, false).await;
                     }
                 }
             }
@@ -526,7 +526,7 @@ async fn run_poller(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
             Ok((st, info)) => {
                 if !online {
                     info!(hc_id = %dev.hc_id, "WLED device online");
-                    let _ = rt.publisher.set_available(&dev.hc_id, true).await;
+                    rt.mark(&dev, true).await;
                     online = true;
                 }
                 let mut attrs = state::attributes(&st, info.as_ref());
@@ -538,7 +538,7 @@ async fn run_poller(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
             Err(e) => {
                 if online {
                     warn!(hc_id = %dev.hc_id, host = %dev.host, error = %e, "WLED unreachable");
-                    let _ = rt.publisher.set_available(&dev.hc_id, false).await;
+                    rt.mark(&dev, false).await;
                     online = false;
                 }
             }

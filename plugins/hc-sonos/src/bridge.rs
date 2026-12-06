@@ -238,6 +238,8 @@ pub struct Bridge {
     /// A `group` device action, finished: `(device id, result)`.
     done_tx: mpsc::Sender<(String, Result<(), String>)>,
     done_rx: Option<mpsc::Receiver<(String, Result<(), String>)>>,
+    /// One warning naming every known speaker that is not answering.
+    not_answering: plugin_sdk_rs::NotAnswering,
 }
 
 impl Bridge {
@@ -287,11 +289,17 @@ impl Bridge {
             );
         }
         let roster = Roster::load(&roster_path);
+        let not_answering = plugin_sdk_rs::NotAnswering::new(notices.clone(), "Sonos speaker")
+            .with_remedy(
+                "Check each one is powered and on the network. A speaker that has gone for \
+                 good can be forgotten from this page.",
+            );
         let (refresh_tx, refresh_rx) = mpsc::channel(16);
         let (done_tx, done_rx) = mpsc::channel(16);
         Self {
             state,
             hc_to_uuid: HashMap::new(),
+            not_answering,
             config_map,
             publisher,
             callback_base,
@@ -907,6 +915,7 @@ impl Bridge {
                         let mut st = self.state.write().await;
                         st.speakers.get_mut(&uuid).is_some_and(|e| {
                             e.missed = 0;
+                            self.not_answering.answered(&e.hc_id);
                             let was = !e.available;
                             e.available = true;
                             was
@@ -925,6 +934,7 @@ impl Bridge {
                             en.missed = en.missed.saturating_add(1);
                             (en.available && en.missed >= MISSES_TO_OFFLINE).then(|| {
                                 en.available = false;
+                                self.not_answering.failed(&en.hc_id, en.room_name.clone());
                                 en.hc_id.clone()
                             })
                         })
@@ -982,6 +992,14 @@ impl Bridge {
             .collect();
         for hc_id in absent {
             info!(hc_id, "Known speaker not found since starting — offline");
+            let name = self
+                .roster
+                .speakers
+                .values()
+                .find(|k| k.hc_id == hc_id)
+                .map(|k| k.name.clone())
+                .unwrap_or_else(|| hc_id.clone());
+            self.not_answering.failed(&hc_id, name);
             if let Err(e) = self.publisher.publish_availability(&hc_id, false).await {
                 warn!(hc_id, error = %e, "Failed to publish availability");
             }
@@ -1417,6 +1435,8 @@ impl Bridge {
                 "error": format!("{device_id} is answering, so it would be found and added again. Forget a speaker once it has gone."),
             });
         }
+        // Gone on purpose: no longer one that is not answering.
+        self.not_answering.answered(device_id);
         {
             let mut st = self.state.write().await;
             if let Some(entry) = st.speakers.remove(&uuid) {
@@ -1920,5 +1940,62 @@ mod steady_tests {
             group_outcome(&json!({"status": "error", "error": "nope"})),
             Err("nope".into())
         );
+    }
+}
+
+#[cfg(test)]
+mod not_answering_tests {
+    use super::*;
+
+    /// A speaker known from before that is not found after starting is named
+    /// in the plugin page's warning; forgetting it takes it off the list.
+    #[tokio::test]
+    async fn a_known_speaker_not_found_is_named_in_a_warning() {
+        let dir = std::env::temp_dir().join(format!(
+            "hc-sonos-not-answering-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roster_path = dir.join("roster.json");
+        let mut roster = Roster::default();
+        roster.remember(
+            "RINCON_TEST01400",
+            crate::roster::Known {
+                hc_id: "sonos_kitchen".into(),
+                name: "Kitchen".into(),
+                host: None,
+            },
+        );
+        roster.save(&roster_path);
+
+        let notices = PluginNotices::test_instance();
+        let mut b = Bridge::new(
+            &SonosConfig::default(),
+            DevicePublisher::test_instance("plugin.sonos"),
+            crate::shared_state::new_state(),
+            notices.clone(),
+            roster_path,
+            Arc::default(),
+            Arc::default(),
+        );
+        b.announce_absent().await;
+        let notice = notices
+            .current()
+            .into_iter()
+            .find(|n| n.code == "devices_not_answering")
+            .expect("a warning naming the speaker");
+        assert_eq!(notice.level, plugin_sdk_rs::types::NoticeLevel::Warning);
+        assert!(notice.message.contains("Kitchen"), "{}", notice.message);
+
+        b.forget("sonos_kitchen").await;
+        assert!(!notices
+            .current()
+            .iter()
+            .any(|n| n.code == "devices_not_answering"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -117,7 +117,7 @@ async fn try_start(
     let (cmd_tx, cmd_rx) = mpsc::channel(256);
 
     // What the bridge, the refresher and the plugin's actions share.
-    let rt = runtime::Runtime::new(cfg.clone(), config_path, publisher.clone());
+    let rt = runtime::Runtime::new(cfg.clone(), config_path, publisher.clone(), notices.clone());
     let rt_for_mgmt = rt.clone();
 
     // Enable management protocol (heartbeat + remote config/log commands +
@@ -179,11 +179,16 @@ async fn try_start(
     // we register devices.  Without this, queued publishes block forever once
     // the rumqttc internal buffer (64) fills up.
     let cmd_tx_clone = cmd_tx.clone();
+    // A command that cannot be queued is counted (heartbeat
+    // `dropped_commands`) and logged, not lost in silence.
+    let dropped = client.dropped_commands();
     tokio::spawn(async move {
         if let Err(e) = client
             .run_managed(
                 move |device_id, payload| {
-                    let _ = cmd_tx_clone.try_send((device_id, payload));
+                    if let Err(e) = cmd_tx_clone.try_send((device_id.clone(), payload)) {
+                        dropped.record(&device_id, &e.to_string());
+                    }
                 },
                 mgmt,
             )
