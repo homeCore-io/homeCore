@@ -657,6 +657,34 @@ impl DevicePublisher {
             .with_context(|| format!("publish {topic} failed"))
     }
 
+    /// A command for `device_id` was not taken because the plugin's own
+    /// queue was full: publish `cmd/result` failed, code `busy`, saying
+    /// "<plugin_name> was too busy to take this command", so the rule run or
+    /// person that sent it learns now instead of waiting for a confirmation
+    /// that never comes.
+    ///
+    /// Made to be called from the command callback, alongside
+    /// [`DroppedCommands::record`]: it does not wait. The callback runs
+    /// inside the client's event loop, and a publish waits on the request
+    /// queue only that loop drains, so the publish goes out on a task of its
+    /// own.
+    pub fn report_busy(&self, device_id: &str, plugin_name: &str) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let publisher = self.clone();
+        let device_id = device_id.to_string();
+        let result = CommandResult::failed(
+            "busy",
+            format!("{plugin_name} was too busy to take this command"),
+        );
+        rt.spawn(async move {
+            if let Err(e) = publisher.publish_command_result(&device_id, &result).await {
+                debug!(device_id, error = %e, "Could not say a command was dropped");
+            }
+        });
+    }
+
     /// Counter for commands received but not acted on. See [`DroppedCommands`].
     pub fn dropped_commands(&self) -> DroppedCommands {
         DroppedCommands {
@@ -3790,6 +3818,30 @@ mod robustness_tests {
                 assert_eq!(
                     v,
                     json!({"ok": false, "code": "unreachable", "message": "No answer"})
+                );
+            }
+            other => panic!("expected a publish, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn report_busy_publishes_a_busy_result_without_waiting() {
+        let (tx, rx) = flume::unbounded();
+        let mut p = DevicePublisher::test_instance("plugin.test");
+        p.client = AsyncClient::from_senders(tx);
+        p.report_busy("light.a", "Hue");
+        let req = tokio::time::timeout(Duration::from_secs(2), rx.recv_async())
+            .await
+            .expect("published")
+            .unwrap();
+        match req {
+            Request::Publish(pb) => {
+                assert_eq!(pb.topic, "homecore/devices/light.a/cmd/result");
+                let v: Value = serde_json::from_slice(&pb.payload).unwrap();
+                assert_eq!(
+                    v,
+                    json!({"ok": false, "code": "busy",
+                           "message": "Hue was too busy to take this command"})
                 );
             }
             other => panic!("expected a publish, got {other:?}"),

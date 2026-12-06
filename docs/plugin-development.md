@@ -293,9 +293,14 @@ command callback that queues with `try_send` must not discard a failure.
 
 ```rust
 let dropped = client.dropped_commands();
+let busy = client.device_publisher();
 // in the run_managed callback:
 if let Err(e) = cmd_tx.try_send((device_id.clone(), payload)) {
     dropped.record(&device_id, &e.to_string()); // counted, and logged at warn (rate-limited)
+    if matches!(e, mpsc::error::TrySendError::Full(_)) {
+        // cmd/result failed, code "busy": "My plugin was too busy to take this command"
+        busy.report_busy(&device_id, "My plugin");
+    }
 }
 ```
 

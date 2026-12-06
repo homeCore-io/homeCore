@@ -425,9 +425,14 @@ fn replaced_notice() -> PluginNotice {
 ///
 /// ```rust,ignore
 /// let dropped = client.dropped_commands();
+/// let busy = client.device_publisher();
 /// client.run_managed(move |device_id, payload| {
 ///     if let Err(e) = cmd_tx.try_send((device_id.clone(), payload)) {
 ///         dropped.record(&device_id, &e.to_string());
+///         // Queue full: tell the sender now (`cmd/result`, code "busy").
+///         if matches!(e, mpsc::error::TrySendError::Full(_)) {
+///             busy.report_busy(&device_id, "My plugin");
+///         }
 ///     }
 /// }, mgmt).await
 /// ```
