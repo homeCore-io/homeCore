@@ -632,8 +632,10 @@ impl DevicePublisher {
     /// Say how a command went: publishes `result` to
     /// `homecore/devices/{device_id}/cmd/result` (QoS 1, not retained).
     ///
-    /// Optional. Core counts a command confirmed when the device's state
-    /// moves within 5 s; this is for the cases state cannot show — a command
+    /// Optional. Core counts a command confirmed when the device reports the
+    /// attributes it set, or a state carrying its correlation id, in time
+    /// (5 s, longer while your plugin has others waiting); this is for the
+    /// cases state cannot show — a command
     /// that failed (core then reports the failure, with your message, on the
     /// rule run that sent it), or one that succeeded without changing
     /// anything. Publish it once per command, after acting on it.

@@ -260,8 +260,12 @@ client.run_managed(move |device_id, payload| {
 
 ## Command results
 
-Core counts a command confirmed when its device's state moves within 5 s.
-When state cannot show the outcome, publish one:
+Core counts a command confirmed when its device reports the attributes it
+set (or a state carrying its correlation id, as `publish_state_for_command`
+sends) within 5 s — longer when your plugin has other commands waiting.
+A command that changes nothing core can see is watched only once your
+plugin has sent a command result. When state cannot show the outcome,
+publish one (and send it before any older `plugin_command_result` event):
 
 ```rust
 use plugin_sdk_rs::CommandResult;

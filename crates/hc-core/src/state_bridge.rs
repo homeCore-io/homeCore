@@ -2665,6 +2665,11 @@ mod management_response_tests {
         ));
     }
 
+    /// A device that is off, so `{"on": true}` changes it.
+    fn off() -> HashMap<String, serde_json::Value> {
+        HashMap::from([("on".to_string(), serde_json::json!(false))])
+    }
+
     fn hue_command(device: &str) -> crate::command_confirm::Sent {
         crate::command_confirm::Sent {
             device_id: device.into(),
@@ -2694,21 +2699,21 @@ mod management_response_tests {
         let bridge = StateBridge::new(EventBus::new(16), EventBus::new(16), store)
             .with_commands(commands.clone());
 
-        let echo = commands.track(hue_command("hue_1")).unwrap();
+        let echo = commands.track(hue_command("hue_1"), Some(&off())).unwrap();
         bridge
             .handle_mqtt("homecore/devices/hue_1/state/partial", br#"{"on":true}"#)
             .await
             .unwrap();
         assert_eq!(echo.await.unwrap(), Resolution::Confirmed);
 
-        let ok = commands.track(hue_command("hue_2")).unwrap();
+        let ok = commands.track(hue_command("hue_2"), Some(&off())).unwrap();
         bridge
             .handle_mqtt("homecore/devices/hue_2/cmd/result", br#"{"ok":true}"#)
             .await
             .unwrap();
         assert_eq!(ok.await.unwrap(), Resolution::Confirmed);
 
-        let failed = commands.track(hue_command("hue_3")).unwrap();
+        let failed = commands.track(hue_command("hue_3"), Some(&off())).unwrap();
         bridge
             .handle_mqtt(
                 "homecore/devices/hue_3/cmd/result",
@@ -2724,11 +2729,14 @@ mod management_response_tests {
             }
         );
 
-        let old = commands.track(hue_command("hue_4")).unwrap();
+        // From a plugin that has never sent `cmd/result` (hue has, above).
+        let mut caseta = hue_command("caseta_4");
+        caseta.plugin_id = "plugin.caseta".into();
+        let old = commands.track(caseta, Some(&off())).unwrap();
         bridge
             .handle_mqtt(
                 "homecore/events/plugin_command_result",
-                br#"{"plugin_id":"plugin.hue","device_id":"hue_4","operation":"light","success":false,"error":"timed out","error_code":"timeout"}"#,
+                br#"{"plugin_id":"plugin.caseta","device_id":"caseta_4","operation":"light","success":false,"error":"timed out","error_code":"timeout"}"#,
             )
             .await
             .unwrap();

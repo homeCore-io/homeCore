@@ -1502,24 +1502,10 @@ impl Bridge {
             warn!(device_id, operation, error = %e, "Failed to publish command result state patch");
         }
 
-        let payload = translator::command_result_event(translator::CommandResult {
-            plugin_id: self.publisher.plugin_id(),
-            device_id,
-            operation,
-            success,
-            error,
-            error_code,
-            latency_ms,
-            retry_count,
-        });
-        if let Err(e) = self
-            .publisher
-            .publish_event("plugin_command_result", &payload)
-            .await
-        {
-            warn!(device_id, operation, error = %e, "Failed to publish command result event");
-        }
-
+        // `cmd/result` goes before the older `plugin_command_result` event:
+        // homeCore ignores that event from a plugin once it has heard
+        // `cmd/result` from it, so in this order one command can't settle two.
+        //
         // The catch-up read after a command is not the command: its outcome
         // must not confirm or fail what the person asked for.
         if operation != "refresh_after_command" {
@@ -1538,6 +1524,24 @@ impl Bridge {
             {
                 warn!(device_id, operation, error = %e, "Failed to publish command result");
             }
+        }
+
+        let payload = translator::command_result_event(translator::CommandResult {
+            plugin_id: self.publisher.plugin_id(),
+            device_id,
+            operation,
+            success,
+            error,
+            error_code,
+            latency_ms,
+            retry_count,
+        });
+        if let Err(e) = self
+            .publisher
+            .publish_event("plugin_command_result", &payload)
+            .await
+        {
+            warn!(device_id, operation, error = %e, "Failed to publish command result event");
         }
     }
 

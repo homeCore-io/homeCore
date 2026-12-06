@@ -126,6 +126,17 @@ pub struct RuleFiring {
 /// Per-rule ring buffer of recent firings; keyed by rule `Uuid`.
 pub type FireHistoryHandle = Arc<DashMap<Uuid, VecDeque<RuleFiring>>>;
 
+/// A run read back from the database whose steps were stored `pending`
+/// (core stopped within their window): how its commands settled is unknown,
+/// and nothing will settle them now.
+fn forget_unsettled(firing: &mut RuleFiring) {
+    for t in &mut firing.actions {
+        if t.confirmation == Some(StepConfirmation::Pending) {
+            t.confirmation = None;
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RuleEngine {
     internal_bus: EventBus,
@@ -833,6 +844,8 @@ impl RuleEngine {
     }
 
     /// Pre-populate the in-memory ring buffer from DB records loaded at startup.
+    /// A step stored `pending` — core stopped before its commands settled —
+    /// is loaded as unknown: nothing will settle it now.
     ///
     /// `records` maps rule_id strings to ordered (oldest-first) JSON strings.
     pub fn populate_fire_history(&self, records: HashMap<String, Vec<String>>) {
@@ -842,7 +855,8 @@ impl RuleEngine {
                 let mut buf = self.fire_history.entry(rule_id).or_default();
                 for json in jsons {
                     match serde_json::from_str::<RuleFiring>(&json) {
-                        Ok(firing) => {
+                        Ok(mut firing) => {
+                            forget_unsettled(&mut firing);
                             if buf.len() >= HISTORY_RING_SIZE {
                                 buf.pop_front();
                             }
@@ -1224,7 +1238,7 @@ impl RuleEngine {
             } else {
                 // Never holds up the run: it is stored now with those steps
                 // pending, and that record is updated once its commands
-                // settle (within 5 s), so a shutdown in between keeps the run.
+                // settle (within their windows), so a shutdown in between keeps the run.
                 tokio::spawn(Self::settle_firing(
                     Arc::clone(&fire_history),
                     state_for_persist,
@@ -3477,6 +3491,22 @@ mod tests {
         }
     }
 
+    /// A run stored `pending` because core stopped within the window is read
+    /// back as unknown: nothing will settle it now.
+    #[test]
+    fn a_run_left_pending_by_a_stop_is_read_back_as_unknown() {
+        let mut firing = pending_firing(2);
+        firing.actions[1].confirmation = Some(StepConfirmation::Confirmed);
+        forget_unsettled(&mut firing);
+        assert_eq!(firing.actions[0].confirmation, None);
+        assert_eq!(
+            firing.actions[1].confirmation,
+            Some(StepConfirmation::Confirmed)
+        );
+        let v = serde_json::to_value(&firing.actions[0]).unwrap();
+        assert!(v.get("confirmation").is_none());
+    }
+
     /// A run's trace says "pending" while its commands settle, then is
     /// patched — in memory and in the stored history — with a warning for a
     /// command nothing answered and an error for one its plugin said failed.
@@ -3495,17 +3525,21 @@ mod tests {
         ));
         let commands = CommandConfirm::with_window(plugins, std::time::Duration::from_millis(200));
         let run = RunConfirm::default();
+        let off = HashMap::from([("on".to_string(), json!(false))]);
         for (pos, device) in [(0, "hue_1"), (1, "hue_2"), (2, "hue_3")] {
             let rx = commands
-                .track(Sent {
-                    device_id: device.into(),
-                    device_name: Some(format!("Lamp {pos}")),
-                    plugin_id: "plugin.hue".into(),
-                    command: json!({"on": true}),
-                    source: "rule".into(),
-                    source_id: None,
-                    correlation_id: None,
-                })
+                .track(
+                    Sent {
+                        device_id: device.into(),
+                        device_name: Some(format!("Lamp {pos}")),
+                        plugin_id: "plugin.hue".into(),
+                        command: json!({"on": true}),
+                        source: "rule".into(),
+                        source_id: None,
+                        correlation_id: None,
+                    },
+                    Some(&off),
+                )
                 .unwrap();
             run.sent(Tracked {
                 device_id: device.into(),
@@ -3567,7 +3601,7 @@ mod tests {
         );
         match &held.actions[1].outcome {
             crate::executor::ActionOutcome::Warning { message } => {
-                assert_eq!(message, "no state change followed within 5 s: Lamp 1")
+                assert_eq!(message, "Lamp 1 didn't report back within 0.2 s")
             }
             other => panic!("expected a warning, got {other:?}"),
         }
@@ -3609,13 +3643,13 @@ mod tests {
         };
         t.settle(&crate::command_confirm::StepSettled {
             confirmation: StepConfirmation::Unconfirmed,
-            unconfirmed: vec!["Lamp".into()],
+            unconfirmed: vec!["Lamp didn't report back within 5 s".into()],
             failed: vec![],
         });
         match t.outcome {
             crate::executor::ActionOutcome::Warning { message } => assert_eq!(
                 message,
-                "sent, but Hue can't act on it; no state change followed within 5 s: Lamp"
+                "sent, but Hue can't act on it; Lamp didn't report back within 5 s"
             ),
             other => panic!("{other:?}"),
         }
