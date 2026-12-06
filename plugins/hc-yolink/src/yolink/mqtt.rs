@@ -95,21 +95,8 @@ impl YolinkMqtt {
                         backoff_secs = MIN_BACKOFF;
                     }
                     error!(error = %e, backoff_secs, "YoLink MQTT connection lost; reconnecting");
-                    self.notices.raise(
-                        PluginNotice::error(
-                            "stream_disconnected",
-                            format!(
-                                "The YoLink event stream at {}:{} is down — {e}. Device \
-                                 states will not update until it reconnects.",
-                                self.host, self.port
-                            ),
-                        )
-                        .with_remedy(
-                            "If this persists, check the Client ID and Secret under \
-                             Configuration — a rejected credential looks like a dropped \
-                             connection here. Cloud mode also needs outbound internet.",
-                        ),
-                    );
+                    self.notices
+                        .raise(stream_disconnected_notice(&self.host, self.port, &e));
                     if tx.send(FeedEvent::Down(e.to_string())).await.is_err() {
                         return;
                     }
@@ -201,5 +188,36 @@ mod tests {
             credentials(&Mode::Cloud, "ua_x", "sec_x", "tok"),
             ("tok".into(), String::new())
         );
+    }
+}
+
+/// The event stream dropped. A warning, not an error: the plugin reconnects
+/// by itself and commands and polling still work meanwhile; only live updates
+/// wait. A credential that is refused for good shows up as a sign-in error.
+fn stream_disconnected_notice(host: &str, port: u16, e: &dyn std::fmt::Display) -> PluginNotice {
+    PluginNotice::warning(
+        "stream_disconnected",
+        format!(
+            "The YoLink event stream at {host}:{port} is down — {e}. Device states will not \
+             update until it reconnects."
+        ),
+    )
+    .with_remedy(
+        "If this persists, check the Client ID and Secret under Configuration — a rejected \
+         credential looks like a dropped connection here. Cloud mode also needs outbound \
+         internet.",
+    )
+}
+
+#[cfg(test)]
+mod stream_notice_tests {
+    use super::*;
+
+    #[test]
+    fn a_dropped_stream_is_a_warning() {
+        let n = stream_disconnected_notice("api.yosmart.com", 8003, &"reset by peer");
+        assert_eq!(n.code, "stream_disconnected");
+        assert_eq!(n.level, plugin_sdk_rs::types::NoticeLevel::Warning);
+        assert!(n.message.contains("api.yosmart.com:8003"));
     }
 }

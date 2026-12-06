@@ -237,6 +237,8 @@ pub struct Bridge {
     /// (two Rokus that swapped addresses each ask twice) make one sweep.
     sweep_wanted: std::sync::atomic::AtomicBool,
     last_sweep: std::sync::Mutex<Option<DateTime<Utc>>>,
+    /// One warning naming every configured Roku that is not answering.
+    not_answering: plugin_sdk_rs::NotAnswering,
 }
 
 impl Bridge {
@@ -254,12 +256,13 @@ impl Bridge {
             state_writer,
             known: RwLock::new(BTreeMap::new()),
             learned: watch::channel(false).0,
-            notices,
+            notices: notices.clone(),
             icons: Arc::new(Icons::new(files_dir)),
             persist_now: Notify::new(),
             sweep_now: Notify::new(),
             sweep_wanted: std::sync::atomic::AtomicBool::new(false),
             last_sweep: std::sync::Mutex::new(None),
+            not_answering: plugin_sdk_rs::NotAnswering::new(notices.clone(), "Roku"),
         }
     }
 
@@ -950,6 +953,7 @@ impl Bridge {
             let d = devs.get_mut(hc_id)?;
             let was = d.online;
             d.online = Some(true);
+            self.not_answering.answered(hc_id);
             d.moved = false;
             d.last_seen = Some(Utc::now());
             let caps_changed = d.caps != caps;
@@ -1135,6 +1139,10 @@ impl Bridge {
             let Some(d) = devs.get_mut(hc_id) else { return };
             let prev = d.online;
             d.online = Some(false);
+            if d.configured {
+                self.not_answering
+                    .failed(hc_id, format!("{} ({})", d.name, d.address()));
+            }
             d.snapshot.device_info = None;
             d.snapshot.active = None;
             d.snapshot.player = None;
@@ -2184,6 +2192,45 @@ mod worker_tests {
             (Value::Null, Value::Null)
         );
         assert_eq!(doc["available_apps"].as_array().unwrap().len(), 2);
+    }
+
+    /// A configured Roku that stops answering is named in one warning on the
+    /// plugin page, which clears when it answers again.
+    #[tokio::test]
+    async fn a_configured_roku_not_answering_is_named_in_a_warning() {
+        let (r, host, port, _log) = roku("YK00XF435811", "PowerOn").await;
+        let b = bridge(&[("roku_yk00xf435811", &host, port)]);
+        start(&b).await;
+        until("first poll", || online(&b, "roku_yk00xf435811")).await;
+        assert!(b.not_answering.current().is_empty());
+        r.dead.store(true, Ordering::SeqCst);
+        let tx = b.devices.read().await["roku_yk00xf435811"].tx.clone();
+        tx.send(Job::PollNow).await.unwrap();
+        until("offline", || async {
+            b.devices.read().await["roku_yk00xf435811"].online == Some(false)
+        })
+        .await;
+        let notice = b
+            .notices
+            .current()
+            .into_iter()
+            .find(|n| n.code == "devices_not_answering")
+            .expect("a warning naming it");
+        assert_eq!(notice.level, plugin_sdk_rs::types::NoticeLevel::Warning);
+        assert!(
+            notice.message.contains("roku_yk00xf435811"),
+            "{}",
+            notice.message
+        );
+
+        r.dead.store(false, Ordering::SeqCst);
+        tx.send(Job::PollNow).await.unwrap();
+        until("back", || online(&b, "roku_yk00xf435811")).await;
+        assert!(!b
+            .notices
+            .current()
+            .iter()
+            .any(|n| n.code == "devices_not_answering"));
     }
 
     /// M3: two Rokus swap addresses — each is found by its serial at the

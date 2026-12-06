@@ -32,6 +32,7 @@ pub mod api_access;
 pub mod conformance;
 pub mod device_actions;
 pub mod mqtt_log_layer;
+mod not_answering;
 mod stopping;
 pub mod streaming;
 pub mod supervised;
@@ -118,6 +119,7 @@ use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
 pub use api_access::{ApiAccess, Caller};
+pub use not_answering::NotAnswering;
 pub use stopping::{StopFuture, StopHandler};
 pub use streaming::{StreamContext, StreamingAction};
 pub use supervised::SUPERVISED_ENV;

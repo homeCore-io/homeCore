@@ -117,7 +117,7 @@ async fn try_start(
     let (cmd_tx, cmd_rx) = mpsc::channel(256);
 
     // What the bridge, the refresher and the plugin's actions share.
-    let rt = runtime::Runtime::new(cfg.clone(), config_path, publisher.clone());
+    let rt = runtime::Runtime::new(cfg.clone(), config_path, publisher.clone(), notices.clone());
     let rt_for_mgmt = rt.clone();
 
     // Enable management protocol (heartbeat + remote config/log commands +
