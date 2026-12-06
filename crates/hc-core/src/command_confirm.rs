@@ -46,6 +46,9 @@ pub const MAX_PER_DEVICE: usize = 16;
 pub const MAX_PENDING: usize = 1024;
 /// How many settled commands are kept per plugin for its health.
 pub const OUTCOMES_KEPT: usize = 10;
+/// How many commands that were not confirmed are remembered, newest kept,
+/// for `GET /diagnostics`.
+pub const NOT_CONFIRMED_KEPT: usize = 200;
 
 /// The words a rule step and the event use for an unconfirmed command.
 pub const UNCONFIRMED_MESSAGE: &str = "no state change followed within 5 s";
@@ -106,6 +109,10 @@ struct Inner {
     wake: Arc<Notify>,
     bus: OnceLock<EventBus>,
     window: Duration,
+    /// The last [`NOT_CONFIRMED_KEPT`] commands that settled unconfirmed or
+    /// failed, oldest first, each as the `device_command_unconfirmed` event
+    /// announced for it.
+    not_confirmed: Mutex<VecDeque<Event>>,
 }
 
 /// The commands awaiting confirmation. Cheap to clone; one per homeCore,
@@ -128,6 +135,7 @@ impl CommandConfirm {
                 wake,
                 bus: OnceLock::new(),
                 window: CONFIRM_WINDOW,
+                not_confirmed: Mutex::new(VecDeque::new()),
             }),
         }
     }
@@ -275,6 +283,19 @@ impl CommandConfirm {
             .sum()
     }
 
+    /// The latest commands that settled unconfirmed or failed (at most
+    /// [`NOT_CONFIRMED_KEPT`]), oldest first, as the
+    /// `device_command_unconfirmed` events announced for them.
+    pub fn not_confirmed(&self) -> Vec<Event> {
+        self.inner
+            .not_confirmed
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect()
+    }
+
     fn expire(&self, device_id: &str, id: u64) {
         let p = {
             let mut pending = self.inner.pending.lock().unwrap();
@@ -314,21 +335,29 @@ impl CommandConfirm {
                 message = %message,
                 "device command not confirmed"
             );
+            let event = Event::DeviceCommandUnconfirmed {
+                timestamp: Utc::now(),
+                device_id: p.sent.device_id.clone(),
+                device_name: p.sent.device_name.clone(),
+                plugin_id: Some(p.sent.plugin_id.clone()),
+                status: status.into(),
+                message,
+                code,
+                command: p.sent.command.clone(),
+                source: p.sent.source.clone(),
+                source_id: p.sent.source_id.clone(),
+                correlation_id: p.sent.correlation_id.clone(),
+                sent_at: p.sent_at,
+            };
+            {
+                let mut kept = self.inner.not_confirmed.lock().unwrap();
+                kept.push_back(event.clone());
+                while kept.len() > NOT_CONFIRMED_KEPT {
+                    kept.pop_front();
+                }
+            }
             if let Some(bus) = self.inner.bus.get() {
-                let _ = bus.publish(Event::DeviceCommandUnconfirmed {
-                    timestamp: Utc::now(),
-                    device_id: p.sent.device_id.clone(),
-                    device_name: p.sent.device_name.clone(),
-                    plugin_id: Some(p.sent.plugin_id.clone()),
-                    status: status.into(),
-                    message,
-                    code,
-                    command: p.sent.command.clone(),
-                    source: p.sent.source.clone(),
-                    source_id: p.sent.source_id.clone(),
-                    correlation_id: p.sent.correlation_id.clone(),
-                    sent_at: p.sent_at,
-                });
+                let _ = bus.publish(event);
             }
         }
         let _ = p.tx.send(r);
@@ -584,6 +613,38 @@ mod tests {
         let other = c.track(sent("caseta_1")).unwrap();
         c.legacy_result("caseta_1", true, None, None);
         assert_eq!(other.await.unwrap(), Resolution::Confirmed);
+    }
+
+    #[tokio::test]
+    async fn commands_not_confirmed_are_remembered_boundedly() {
+        let (c, _plugins, _bus) = tracker();
+        let ok = c.track(sent("hue_1")).unwrap();
+        c.state_seen("hue_1", &json!({"on": true}));
+        ok.await.unwrap();
+        assert!(c.not_confirmed().is_empty());
+        let failed = c.track(sent("hue_2")).unwrap();
+        c.result("hue_2", false, None, Some("bridge gone".into()));
+        failed.await.unwrap();
+        let lost = c.track(sent("hue_3")).unwrap();
+        tokio::time::sleep(WINDOW + Duration::from_millis(50)).await;
+        lost.await.unwrap();
+        let kept = c.not_confirmed();
+        let statuses: Vec<_> = kept
+            .iter()
+            .map(|e| match e {
+                Event::DeviceCommandUnconfirmed {
+                    device_id, status, ..
+                } => format!("{device_id}:{status}"),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(statuses, ["hue_2:failed", "hue_3:unconfirmed"]);
+        for _ in 0..NOT_CONFIRMED_KEPT {
+            let rx = c.track(sent("hue_4")).unwrap();
+            c.result("hue_4", false, None, None);
+            rx.await.unwrap();
+        }
+        assert_eq!(c.not_confirmed().len(), NOT_CONFIRMED_KEPT);
     }
 
     #[tokio::test]

@@ -471,15 +471,35 @@ async fn main() -> Result<()> {
         deny: hc_broker::DenyList::protecting(["internal.core"]),
         ..Default::default()
     };
+    // Warnings and errors, kept on disk so the evidence survives a restart
+    // (`GET /logs?persisted=true`). Core's own through its tracing layer;
+    // plugins' forwarded lines are appended below, once logging is up.
+    let warn_log = match hc_logging::WarnFile::open(
+        base_dir.join("logs"),
+        hc_logging::warn_file::DEFAULT_MAX_BYTES,
+    ) {
+        Ok(w) => Some(w),
+        Err(e) => {
+            eprintln!("Warning: cannot keep warnings on disk: {e}");
+            None
+        }
+    };
+    let mut watchers: Vec<hc_logging::DynLayer> = vec![
+        Box::new(knocked_off.layer()),
+        Box::new(broker_watch.connections.layer()),
+    ];
+    if let Some(w) = &warn_log {
+        watchers.push(Box::new(w.layer()));
+    }
     let (_logging_handle, log_tx, log_ring, log_level_handle) =
         hc_logging::init_with_broadcast_and(
             &config.logging,
             config.logging.stream.ring_buffer_size,
-            vec![
-                Box::new(knocked_off.layer()),
-                Box::new(broker_watch.connections.layer()),
-            ],
+            watchers,
         )?;
+    if let Some(w) = warn_log.clone() {
+        spawn_plugin_warn_persister(w, log_tx.subscribe());
+    }
 
     info!(base = %base_dir.display(), config = %config_path.display(), "homeCore starting");
 
@@ -1366,6 +1386,7 @@ async fn main() -> Result<()> {
     .with_battery_config(battery_tx)
     .with_alerts(alerts)
     .with_broker_if(external_broker.is_none(), broker_watch, knocked_off.clone())
+    .with_warn_log(warn_log)
     .with_unit_conversions(unit_conversions)
     .with_homecore_config_path(config_path.clone())
     // Inject the binary crate's CARGO_PKG_VERSION so /health,
@@ -1604,6 +1625,31 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Keep plugins' forwarded warnings and errors on disk too. They reach the
+/// log stream from MQTT, never through core's tracing, so the warn file's
+/// layer doesn't see them; core's own lines (no plugin id) are left to it.
+/// A line missed because this fell behind is only missing from the file.
+fn spawn_plugin_warn_persister(
+    w: hc_logging::WarnFile,
+    mut rx: tokio::sync::broadcast::Receiver<hc_types::LogLine>,
+) {
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(line) => {
+                    if line.plugin_id().is_some()
+                        && hc_logging::warn_file::is_warn_or_above(&line.level)
+                    {
+                        w.append(&line);
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
 }
 
 #[cfg(test)]

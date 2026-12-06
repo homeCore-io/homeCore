@@ -10472,7 +10472,7 @@ fn with_health(s: &AppState, plugin_id: &str, mut v: serde_json::Value) -> serde
 /// how its connection has gone (`instance_id`, `pid`, `connects`, `replaced`,
 /// `dropped_commands`, `diagnostics`, each only when the plugin sends it), and
 /// every copy heard from in the last 10 minutes, under `copies`.
-fn instance_json(i: &hc_core::plugin_identity::Instances) -> serde_json::Value {
+pub(crate) fn instance_json(i: &hc_core::plugin_identity::Instances) -> serde_json::Value {
     let mut v = json!(i.latest);
     if let Some(o) = v.as_object_mut() {
         o.insert("last_heartbeat_at".into(), json!(i.last_heartbeat));

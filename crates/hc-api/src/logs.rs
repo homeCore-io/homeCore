@@ -5,6 +5,7 @@
 //!   level=info          Minimum log level (error|warn|info|debug|trace)
 //!   target=hc_core      Optional target prefix filter
 //!   history=50          Lines of ring-buffer history to send first (max 500)
+//!   q=duplicate         Case-insensitive substring of the message or fields (0.1.133)
 
 use crate::metrics::MetricsCollector;
 use crate::ws::{register_connection, WsConnections};
@@ -45,6 +46,8 @@ pub struct LogStreamQuery {
     /// emitted — its own modules, the SDK's and its dependencies' — which a
     /// `target` prefix cannot.
     pub plugin_id: Option<String>,
+    /// Case-insensitive substring of the message or any field (core 0.1.133).
+    pub q: Option<String>,
     #[serde(default = "default_history")]
     pub history: usize,
     /// Optional per-tab fingerprint, mirrors `/events/stream`. Surfaces
@@ -125,9 +128,12 @@ pub async fn log_stream_handler(
         }
     };
 
-    let min_level = parse_level(&params.level);
-    let target_filter = params.target.clone();
-    let plugin_filter = params.plugin_id.clone();
+    let filter = LineFilter::new(
+        &params.level,
+        params.target.clone(),
+        params.plugin_id.clone(),
+        params.q.as_deref(),
+    );
     let history_count = params.history.min(500);
     let client_id = params.client_id.clone();
     let user_agent = headers
@@ -141,9 +147,7 @@ pub async fn log_stream_handler(
         handle_socket(
             socket,
             log_stream,
-            min_level,
-            target_filter,
-            plugin_filter,
+            filter,
             history_count,
             connections,
             client_id,
@@ -160,9 +164,7 @@ pub async fn log_stream_handler(
 async fn handle_socket(
     mut socket: WebSocket,
     state: LogStreamState,
-    min_level: u8,
-    target_filter: Option<String>,
-    plugin_filter: Option<String>,
+    filter: LineFilter,
     history_count: usize,
     connections: WsConnections,
     client_id: Option<String>,
@@ -202,12 +204,7 @@ async fn handle_socket(
             ring.iter().skip(start).cloned().collect()
         };
         for line in history {
-            if !passes_filter(
-                &line,
-                min_level,
-                target_filter.as_deref(),
-                plugin_filter.as_deref(),
-            ) {
+            if !filter.passes(&line) {
                 continue;
             }
             if let Ok(json) = serde_json::to_string(&line) {
@@ -232,12 +229,7 @@ async fn handle_socket(
                 result = rx.recv() => {
                     match result {
                         Ok(line) => {
-                            if !passes_filter(
-                &line,
-                min_level,
-                target_filter.as_deref(),
-                plugin_filter.as_deref(),
-            ) {
+                            if !filter.passes(&line) {
                                 continue;
                             }
                             match serde_json::to_string(&line) {
@@ -290,6 +282,12 @@ pub struct LogTailQuery {
     /// `/logs/stream`, so a pane can load history and then stream with one
     /// filter rather than two that disagree.
     pub plugin_id: Option<String>,
+    /// Case-insensitive substring of the message or any field (core 0.1.133).
+    pub q: Option<String>,
+    /// Read the warn-and-above lines kept on disk across restarts instead of
+    /// the in-memory ring (core 0.1.133).
+    #[serde(default)]
+    pub persisted: bool,
     /// Optional RFC3339 timestamp; only lines newer than this are
     /// returned. Useful for incremental polling.
     pub since: Option<chrono::DateTime<chrono::Utc>>,
@@ -298,63 +296,80 @@ pub struct LogTailQuery {
     pub limit: Option<usize>,
 }
 
+fn forbidden() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({ "error": "admin role required" })),
+    )
+        .into_response()
+}
+
+fn unavailable(msg: &str) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({ "error": msg })),
+    )
+        .into_response()
+}
+
 /// `GET /api/v1/logs` — REST tail of the same ring buffer the
 /// `/logs/stream` WebSocket reads from. Same filter semantics
-/// (`level`, `target` prefix); plus `since` for incremental polling
-/// and a `limit` cap.
+/// (`level`, `target` prefix, `plugin_id`, `q`); plus `since` for incremental
+/// polling and a `limit` cap. With `persisted=true`, the warn-and-above lines
+/// kept on disk ([`hc_logging::WarnFile`]) instead, so the evidence survives
+/// a restart.
 ///
 /// Returns:
 /// ```text
 /// {
 ///   "count": <usize>,
-///   "lines": [LogLine, ...]   // chronological, oldest first
+///   "lines": [LogLine, ...],  // chronological, oldest first
+///   "persisted": bool
 /// }
 /// ```
 ///
 /// Admins only, as `/logs/stream`. 503 when the log-stream feature isn't
-/// enabled in config.
+/// enabled in config (or, for `persisted=true`, when nothing is kept on disk).
 pub async fn list_logs(
     State(state): State<AppState>,
     crate::auth_middleware::AuthUser(claims): crate::auth_middleware::AuthUser,
     Query(params): Query<LogTailQuery>,
 ) -> Response {
     if !claims.is_admin() {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "admin role required" })),
-        )
-            .into_response();
+        return forbidden();
     }
-    let log_stream = match &state.log_stream {
-        Some(ls) => ls.clone(),
-        None => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": "log streaming not enabled" })),
-            )
-                .into_response();
+    let snapshot: Vec<LogLine> = if params.persisted {
+        match &state.warn_log {
+            Some(w) => {
+                let w = w.clone();
+                tokio::task::spawn_blocking(move || w.read())
+                    .await
+                    .unwrap_or_default()
+            }
+            None => return unavailable("warnings are not being kept on disk"),
+        }
+    } else {
+        match &state.log_stream {
+            Some(ls) => ring_snapshot(ls),
+            None => return unavailable("log streaming not enabled"),
         }
     };
 
-    let min_level = parse_level(&params.level);
-    let target = params.target.as_deref();
-    let plugin_id = params.plugin_id.as_deref();
+    let filter = LineFilter::new(
+        &params.level,
+        params.target.clone(),
+        params.plugin_id.clone(),
+        params.q.as_deref(),
+    );
     let since = params.since;
     let limit = params
         .limit
         .unwrap_or(DEFAULT_TAIL_LIMIT)
         .min(MAX_TAIL_LIMIT);
 
-    // Snapshot the ring under the lock, then filter outside the lock
-    // so we don't block live writers.
-    let snapshot: Vec<LogLine> = {
-        let ring = log_stream.ring.lock().unwrap();
-        ring.iter().cloned().collect()
-    };
-
     let filtered: Vec<LogLine> = snapshot
         .into_iter()
-        .filter(|l| passes_filter(l, min_level, target, plugin_id))
+        .filter(|l| filter.passes(l))
         .filter(|l| since.map(|t| l.timestamp > t).unwrap_or(true))
         .collect();
 
@@ -365,36 +380,98 @@ pub async fn list_logs(
     Json(json!({
         "count": lines.len(),
         "lines": lines,
+        "persisted": params.persisted,
     }))
     .into_response()
 }
 
-fn passes_filter(
-    line: &LogLine,
+/// The ring, copied under its lock so filtering doesn't block live writers.
+pub(crate) fn ring_snapshot(ls: &LogStreamState) -> Vec<LogLine> {
+    ls.ring
+        .lock()
+        .map(|r| r.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// The ring's lines, preceded by the persisted ones older than anything the
+/// ring still holds (the ring holds every warning the file does, for as far
+/// back as it reaches). Oldest first.
+pub(crate) fn with_older_persisted(ring: Vec<LogLine>, persisted: Vec<LogLine>) -> Vec<LogLine> {
+    let oldest = ring.first().map(|l| l.timestamp);
+    let mut out: Vec<LogLine> = persisted
+        .into_iter()
+        .filter(|l| oldest.is_none_or(|o| l.timestamp < o))
+        .collect();
+    out.extend(ring);
+    out
+}
+
+/// What a log request asks for.
+#[derive(Clone, Debug)]
+pub(crate) struct LineFilter {
     min_level: u8,
-    target: Option<&str>,
-    plugin_id: Option<&str>,
-) -> bool {
-    if level_to_u8(&line.level) < min_level {
-        return false;
-    }
-    if let Some(t) = target {
-        if !line.target.starts_with(t) {
-            return false;
+    target: Option<String>,
+    plugin_id: Option<String>,
+    /// Lower-cased.
+    q: Option<String>,
+}
+
+impl LineFilter {
+    pub(crate) fn new(
+        level: &str,
+        target: Option<String>,
+        plugin_id: Option<String>,
+        q: Option<&str>,
+    ) -> Self {
+        Self {
+            min_level: parse_level(level),
+            target,
+            plugin_id,
+            q: q.map(str::trim)
+                .filter(|q| !q.is_empty())
+                .map(str::to_lowercase),
         }
     }
-    // Exact, and absent means core's own logging — so asking for one plugin
-    // never yields core lines that merely share a module prefix.
-    if let Some(p) = plugin_id {
-        if line.plugin_id() != Some(p) {
+
+    pub(crate) fn passes(&self, line: &LogLine) -> bool {
+        if level_to_u8(&line.level) < self.min_level {
             return false;
         }
+        if let Some(t) = &self.target {
+            if !line.target.starts_with(t.as_str()) {
+                return false;
+            }
+        }
+        // Exact, and absent means core's own logging — so asking for one plugin
+        // never yields core lines that merely share a module prefix.
+        if let Some(p) = &self.plugin_id {
+            if line.plugin_id() != Some(p.as_str()) {
+                return false;
+            }
+        }
+        if let Some(q) = &self.q {
+            if !matches_q(line, q) {
+                return false;
+            }
+        }
+        true
     }
-    true
+}
+
+/// Whether `q` (lower-cased) is in the line's message or any of its fields,
+/// names or values.
+fn matches_q(line: &LogLine, q: &str) -> bool {
+    if line.message.to_lowercase().contains(q) {
+        return true;
+    }
+    match &line.fields {
+        serde_json::Value::Null => false,
+        f => f.to_string().to_lowercase().contains(q),
+    }
 }
 
 /// Higher number = more severe (matches tracing convention).
-fn level_to_u8(level: &str) -> u8 {
+pub(crate) fn level_to_u8(level: &str) -> u8 {
     match level.to_uppercase().as_str() {
         "TRACE" => 1,
         "DEBUG" => 2,
@@ -407,4 +484,313 @@ fn level_to_u8(level: &str) -> u8 {
 
 fn parse_level(s: &str) -> u8 {
     level_to_u8(s)
+}
+
+// ── Log summary (core 0.1.133) ──────────────────────────────────────────────
+
+/// The most groups `/logs/summary` returns.
+pub const MAX_SUMMARY_GROUPS: usize = 100;
+/// The longest window `/logs/summary` looks over: a week.
+pub const MAX_SUMMARY_SECS: i64 = 7 * 24 * 3600;
+
+#[derive(Deserialize)]
+pub struct LogSummaryQuery {
+    /// How far back, in seconds (default 3600, at most a week).
+    pub since_secs: Option<i64>,
+    /// Minimum level (default `warn`).
+    #[serde(default = "default_summary_level")]
+    pub level: String,
+    /// Also count the lines kept on disk, older than the ring reaches.
+    #[serde(default)]
+    pub persisted: bool,
+}
+
+fn default_summary_level() -> String {
+    "warn".to_string()
+}
+
+/// One kind of line: the same level, target and message once the numbers in
+/// it are taken out.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct LogGroup {
+    pub level: String,
+    pub target: String,
+    /// The message with digits, hex and uuids as `#`.
+    pub message: String,
+    pub count: usize,
+    pub first: chrono::DateTime<chrono::Utc>,
+    pub last: chrono::DateTime<chrono::Utc>,
+    /// The latest line's message as it was written.
+    pub example: String,
+}
+
+/// `message` with what changes from one line to the next taken out, so
+/// "…connection_id: 16" and "…connection_id: 17" read the same: a word made
+/// only of hex digits and dashes that has a digit in it (a number, a uuid, a
+/// hex id) or `0x…` becomes `#`, and in any other word each run of digits
+/// becomes `#`.
+pub fn normalise_message(message: &str) -> String {
+    fn is_word(c: char) -> bool {
+        c.is_ascii_alphanumeric() || c == '-'
+    }
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(c) = rest.chars().next() {
+        if !is_word(c) {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+        let end = rest.find(|c: char| !is_word(c)).unwrap_or(rest.len());
+        let word = &rest[..end];
+        rest = &rest[end..];
+        let has_digit = word.bytes().any(|b| b.is_ascii_digit());
+        if !has_digit {
+            out.push_str(word);
+            continue;
+        }
+        let hexish = word.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+        let prefixed = word.len() > 2
+            && (word.starts_with("0x") || word.starts_with("0X"))
+            && word[2..].bytes().all(|b| b.is_ascii_hexdigit());
+        if hexish || prefixed {
+            out.push('#');
+            continue;
+        }
+        let mut in_digits = false;
+        for ch in word.chars() {
+            if ch.is_ascii_digit() {
+                if !in_digits {
+                    out.push('#');
+                }
+                in_digits = true;
+            } else {
+                out.push(ch);
+                in_digits = false;
+            }
+        }
+    }
+    out
+}
+
+/// Group `lines` at `min_level` or above since `since` by level, target and
+/// normalised message; most frequent first (then most recent), at most
+/// [`MAX_SUMMARY_GROUPS`].
+pub fn summarise<'a>(
+    lines: impl IntoIterator<Item = &'a LogLine>,
+    min_level: &str,
+    since: chrono::DateTime<chrono::Utc>,
+) -> Vec<LogGroup> {
+    let min = parse_level(min_level);
+    let mut groups: std::collections::HashMap<(String, String, String), LogGroup> =
+        std::collections::HashMap::new();
+    for l in lines {
+        if l.timestamp < since || level_to_u8(&l.level) < min {
+            continue;
+        }
+        let level = l.level.to_uppercase();
+        let message = normalise_message(&l.message);
+        let g = groups
+            .entry((level.clone(), l.target.clone(), message.clone()))
+            .or_insert_with(|| LogGroup {
+                level,
+                target: l.target.clone(),
+                message,
+                count: 0,
+                first: l.timestamp,
+                last: l.timestamp,
+                example: l.message.clone(),
+            });
+        g.count += 1;
+        g.first = g.first.min(l.timestamp);
+        if l.timestamp >= g.last {
+            g.last = l.timestamp;
+            g.example = l.message.clone();
+        }
+    }
+    let mut out: Vec<LogGroup> = groups.into_values().collect();
+    out.sort_by(|a, b| b.count.cmp(&a.count).then(b.last.cmp(&a.last)));
+    out.truncate(MAX_SUMMARY_GROUPS);
+    out
+}
+
+/// `GET /api/v1/logs/summary?since_secs=3600&level=warn&persisted=false` —
+/// what has been logged lately, counted by kind (see [`summarise`]), from the
+/// ring and, with `persisted=true`, the lines kept on disk. Admins only.
+///
+/// `{"window_secs", "groups": [{"level","target","message","count","first","last","example"}]}`
+pub async fn log_summary(
+    State(state): State<AppState>,
+    crate::auth_middleware::AuthUser(claims): crate::auth_middleware::AuthUser,
+    Query(params): Query<LogSummaryQuery>,
+) -> Response {
+    if !claims.is_admin() {
+        return forbidden();
+    }
+    if state.log_stream.is_none() && !(params.persisted && state.warn_log.is_some()) {
+        return unavailable("log streaming not enabled");
+    }
+    let window = params.since_secs.unwrap_or(3600).clamp(1, MAX_SUMMARY_SECS);
+    let ring = state
+        .log_stream
+        .as_ref()
+        .map(ring_snapshot)
+        .unwrap_or_default();
+    let lines = match (&state.warn_log, params.persisted) {
+        (Some(w), true) => {
+            let w = w.clone();
+            let persisted = tokio::task::spawn_blocking(move || w.read())
+                .await
+                .unwrap_or_default();
+            with_older_persisted(ring, persisted)
+        }
+        _ => ring,
+    };
+    let since = chrono::Utc::now() - chrono::Duration::seconds(window);
+    Json(json!({
+        "window_secs": window,
+        "groups": summarise(&lines, &params.level, since),
+    }))
+    .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration, Utc};
+
+    fn line(level: &str, target: &str, message: &str, ago_secs: i64) -> LogLine {
+        LogLine {
+            timestamp: Utc::now() - Duration::seconds(ago_secs),
+            level: level.into(),
+            target: target.into(),
+            message: message.into(),
+            fields: serde_json::Value::Null,
+        }
+    }
+
+    #[test]
+    fn q_matches_message_and_fields_ignoring_case() {
+        let mut l = line("WARN", "hc_core", "Device command NOT confirmed", 0);
+        l.fields = serde_json::json!({"device_id": "Hue_Kitchen"});
+        let f = |q: &str| LineFilter::new("info", None, None, Some(q));
+        assert!(f("not confirmed").passes(&l));
+        assert!(f("hue_kitchen").passes(&l));
+        assert!(f("DEVICE_ID").passes(&l));
+        assert!(!f("caseta").passes(&l));
+        // Blank is no filter.
+        assert!(f("  ").passes(&l));
+        // q works with the other filters, not instead of them.
+        assert!(!LineFilter::new("error", None, None, Some("confirmed")).passes(&l));
+        let plugin = l.clone().with_plugin_id("plugin.hue");
+        assert!(
+            LineFilter::new("info", None, Some("plugin.hue".into()), Some("kitchen"))
+                .passes(&plugin)
+        );
+        assert!(
+            !LineFilter::new("info", None, Some("plugin.hue".into()), Some("kitchen")).passes(&l)
+        );
+    }
+
+    #[test]
+    fn numbers_hex_and_uuids_are_normalised() {
+        assert_eq!(
+            normalise_message(
+                "Duplicate client_id, dropping previous connection with connection_id: 16"
+            ),
+            "Duplicate client_id, dropping previous connection with connection_id: #"
+        );
+        assert_eq!(
+            normalise_message("rule 550e8400-e29b-41d4-a716-446655440000 failed"),
+            "rule # failed"
+        );
+        assert_eq!(
+            normalise_message("addr 0x7ffe at 10.0.0.12:1883"),
+            "addr # at #.#.#.#:#"
+        );
+        assert_eq!(normalise_message("id deadbeef01 hue_2 v2"), "id # hue_# v#");
+        // Words without digits are left alone, even hex-looking ones.
+        assert_eq!(normalise_message("added a bed"), "added a bed");
+        assert_eq!(normalise_message("ünïcode 5 ok"), "ünïcode # ok");
+    }
+
+    #[test]
+    fn summary_groups_by_level_target_and_template() {
+        let lines = vec![
+            line(
+                "ERROR",
+                "rumqttd::router",
+                "Duplicate client_id, dropping previous connection with connection_id: 16",
+                300,
+            ),
+            line(
+                "ERROR",
+                "rumqttd::router",
+                "Duplicate client_id, dropping previous connection with connection_id: 17",
+                200,
+            ),
+            line(
+                "ERROR",
+                "rumqttd::router",
+                "Duplicate client_id, dropping previous connection with connection_id: 18",
+                100,
+            ),
+            line(
+                "WARN",
+                "hc_core::command_confirm",
+                "device command not confirmed",
+                50,
+            ),
+            line(
+                "WARN",
+                "rumqttd::router",
+                "Duplicate client_id, dropping previous connection with connection_id: 19",
+                40,
+            ),
+            line("INFO", "hc_core", "fine 1", 10),
+            line(
+                "ERROR",
+                "rumqttd::router",
+                "Duplicate client_id, dropping previous connection with connection_id: 2",
+                7200,
+            ),
+        ];
+        let groups = summarise(&lines, "warn", Utc::now() - Duration::seconds(3600));
+        assert_eq!(groups.len(), 3, "{groups:?}");
+        assert_eq!(groups[0].count, 3);
+        assert_eq!(groups[0].level, "ERROR");
+        assert_eq!(groups[0].target, "rumqttd::router");
+        assert!(groups[0].message.ends_with("connection_id: #"));
+        assert!(groups[0].example.ends_with("connection_id: 18"));
+        assert!(groups[0].first < groups[0].last);
+        // Same template at another level is its own group.
+        assert!(groups
+            .iter()
+            .any(|g| g.level == "WARN" && g.target == "rumqttd::router"));
+        assert!(groups.iter().all(|g| g.level != "INFO"));
+        // Capped.
+        let many: Vec<_> = (0..300)
+            .map(|i| line("WARN", &format!("t{}", i % 150), "x", 1))
+            .collect();
+        assert_eq!(
+            summarise(&many, "warn", Utc::now() - Duration::seconds(60)).len(),
+            MAX_SUMMARY_GROUPS
+        );
+    }
+
+    #[test]
+    fn persisted_lines_fill_in_only_what_the_ring_no_longer_holds() {
+        let ring = vec![line("WARN", "a", "in ring", 10)];
+        let persisted = vec![
+            line("WARN", "a", "only on disk", 500),
+            line("WARN", "a", "in ring", 10),
+        ];
+        let got: Vec<_> = with_older_persisted(ring, persisted)
+            .into_iter()
+            .map(|l| l.message)
+            .collect();
+        assert_eq!(got, ["only on disk", "in ring"]);
+        let got = with_older_persisted(vec![], vec![line("WARN", "a", "disk", 5)]);
+        assert_eq!(got.len(), 1);
+    }
 }

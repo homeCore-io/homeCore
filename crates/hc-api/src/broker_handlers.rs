@@ -88,6 +88,38 @@ pub fn deny_json(e: &DenyEntry) -> Value {
     })
 }
 
+/// One client id the broker knocked off lately, as `knocked_off` lists it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct KnockedOffEntry {
+    pub client_id: String,
+    pub count: usize,
+    pub first: chrono::DateTime<Utc>,
+    pub last: chrono::DateTime<Utc>,
+}
+
+/// `knocked`, most knocked off first.
+pub fn knocked_off_entries(
+    knocked: &std::collections::HashMap<String, hc_broker::knocked::Knocks>,
+) -> Vec<KnockedOffEntry> {
+    let mut out: Vec<KnockedOffEntry> = knocked
+        .iter()
+        .map(|(id, k)| KnockedOffEntry {
+            client_id: id.clone(),
+            count: k.count,
+            first: k.first,
+            last: k.last,
+        })
+        .collect();
+    out.sort_by(|a, b| b.count.cmp(&a.count).then(a.client_id.cmp(&b.client_id)));
+    out
+}
+
+/// The deny list as `GET /broker/deny` answers it.
+pub fn deny_list_json(b: &BrokerState) -> Value {
+    let entries: Vec<Value> = b.watch.deny.list().iter().map(deny_json).collect();
+    json!({ "enforced": b.watch.deny.enforced(), "entries": entries })
+}
+
 /// `GET /broker/connections`.
 pub async fn list_connections(State(s): State<AppState>, AuthUser(claims): AuthUser) -> Response {
     let b = match broker_for_admin(&s, &claims) {
@@ -115,13 +147,7 @@ pub async fn list_connections(State(s): State<AppState>, AuthUser(claims): AuthU
         .iter()
         .map(|c| connection_json(c, count(c)))
         .collect();
-    let mut knocked_off: Vec<Value> = knocked
-        .iter()
-        .map(|(id, k)| {
-            json!({ "client_id": id, "count": k.count, "first": k.first, "last": k.last })
-        })
-        .collect();
-    knocked_off.sort_by(|a, b| b["count"].as_u64().cmp(&a["count"].as_u64()));
+    let knocked_off = knocked_off_entries(&knocked);
     Json(json!({
         "live": live,
         "recent": recent,
@@ -138,8 +164,7 @@ pub async fn list_deny(State(s): State<AppState>, AuthUser(claims): AuthUser) ->
         Ok(b) => b,
         Err(r) => return *r,
     };
-    let entries: Vec<Value> = b.watch.deny.list().iter().map(deny_json).collect();
-    Json(json!({ "enforced": b.watch.deny.enforced(), "entries": entries })).into_response()
+    Json(deny_list_json(&b)).into_response()
 }
 
 #[derive(Deserialize)]
