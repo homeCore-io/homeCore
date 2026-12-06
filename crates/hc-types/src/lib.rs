@@ -28,6 +28,7 @@ pub mod location;
 pub mod log_line;
 pub mod mqtt;
 pub mod plugin_capabilities;
+pub mod plugin_instance;
 pub mod plugin_notice;
 pub mod plugin_ui;
 pub mod rotation;

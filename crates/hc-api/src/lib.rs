@@ -34,6 +34,7 @@ pub mod audit_handlers;
 pub mod auth_handlers;
 pub mod auth_middleware;
 pub mod backup;
+pub mod broker_handlers;
 pub mod change_audit;
 mod config_secrets;
 pub mod config_writer;
@@ -446,6 +447,9 @@ pub struct AppState {
         Option<Arc<tokio::sync::watch::Sender<hc_core::battery_watcher::BatteryConfig>>>,
     /// The alert engine's active alerts (H4) — `None` when it isn't running.
     pub alerts: Option<hc_core::alerts::AlertsHandle>,
+    /// The embedded broker's connections, knock-offs and deny list (core
+    /// 0.1.133). `None` with an external broker: `/broker/*` answers 503.
+    pub broker: Option<broker_handlers::BrokerState>,
     /// Temperatures core converted to °C as they arrived, for the vocabulary check.
     pub unit_conversions: hc_core::unit_ingest::Conversions,
     /// Path to homecore.toml — used by handlers that need to write
@@ -592,6 +596,7 @@ pub fn spawn_plugin_registry_listener(
                     uptime_secs,
                     device_count,
                     notices,
+                    instance: _,
                 }) => {
                     let mut map = plugins.write().await;
                     let rec = map
@@ -947,6 +952,7 @@ impl AppState {
             stream_cache: streaming::StreamCache::new(),
             battery_config: None,
             alerts: None,
+            broker: None,
             unit_conversions: Default::default(),
             homecore_config_path: None,
             profiles: None,
@@ -1007,6 +1013,30 @@ impl AppState {
     ) -> Self {
         self.battery_config = Some(sender);
         self
+    }
+
+    /// Serve the embedded broker's connections and deny list.
+    pub fn with_broker(
+        mut self,
+        watch: hc_broker::BrokerWatch,
+        knocked: hc_broker::KnockedOff,
+    ) -> Self {
+        self.broker = Some(broker_handlers::BrokerState { watch, knocked });
+        self
+    }
+
+    /// [`Self::with_broker`] when `embedded`: an external broker is not watched.
+    pub fn with_broker_if(
+        self,
+        embedded: bool,
+        watch: hc_broker::BrokerWatch,
+        knocked: hc_broker::KnockedOff,
+    ) -> Self {
+        if embedded {
+            self.with_broker(watch, knocked)
+        } else {
+            self
+        }
     }
 
     /// Serve the alert engine's alerts, and wake it when rules change (H4).
@@ -1357,6 +1387,16 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
             "/mqtt/logins/{user}/password",
             post(profile_handlers::reset_login),
         )
+        // The embedded broker: who is connected, and who is refused (0.1.133).
+        .route(
+            "/broker/connections",
+            get(broker_handlers::list_connections),
+        )
+        .route(
+            "/broker/deny",
+            get(broker_handlers::list_deny).post(broker_handlers::add_deny),
+        )
+        .route("/broker/deny/{id}", delete(broker_handlers::remove_deny))
         .route("/devices/removed", get(handlers::list_removed_devices))
         .route("/devices/removed/{id}", delete(handlers::bring_back_device))
         .route(

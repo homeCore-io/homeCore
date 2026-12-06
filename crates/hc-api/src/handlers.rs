@@ -10402,6 +10402,62 @@ fn with_health(s: &AppState, plugin_id: &str, mut v: serde_json::Value) -> serde
         .unwrap_or_else(hc_core::plugin_health::PluginHealth::ok);
     if let Some(o) = v.as_object_mut() {
         o.insert("health".into(), json!(health));
+        if let Some(i) = s
+            .alerts
+            .as_ref()
+            .and_then(|a| a.plugin_instances(plugin_id))
+        {
+            o.insert("instance".into(), instance_json(&i));
+        }
     }
     v
+}
+
+/// `instance` on a plugin (core 0.1.133): who sent its latest heartbeat and
+/// how its connection has gone (`instance_id`, `pid`, `connects`, `replaced`,
+/// `dropped_commands`, `diagnostics`, each only when the plugin sends it), and
+/// every copy heard from in the last 10 minutes, under `copies`.
+fn instance_json(i: &hc_core::plugin_identity::Instances) -> serde_json::Value {
+    let mut v = json!(i.latest);
+    if let Some(o) = v.as_object_mut() {
+        o.insert("last_heartbeat_at".into(), json!(i.last_heartbeat));
+        o.insert("copies".into(), json!(i.seen.values().collect::<Vec<_>>()));
+    }
+    v
+}
+
+#[cfg(test)]
+mod instance_tests {
+    use super::*;
+
+    #[test]
+    fn a_plugins_instance_shows_its_heartbeat_fields_and_copies() {
+        let mut i = hc_core::plugin_identity::Instances::default();
+        let at = chrono::Utc::now();
+        i.beat(
+            &hc_types::plugin_instance::PluginInstance {
+                instance_id: Some("a1b2".into()),
+                pid: Some(42),
+                connects: Some(1),
+                replaced: Some(0),
+                dropped_commands: Some(3),
+                diagnostics: Some(json!({"event_stream": "up"})),
+            },
+            at,
+        );
+        let v = instance_json(&i);
+        assert_eq!(v["instance_id"], "a1b2");
+        assert_eq!(v["pid"], 42);
+        assert_eq!(v["dropped_commands"], 3);
+        assert_eq!(v["diagnostics"]["event_stream"], "up");
+        assert_eq!(v["copies"][0]["instance_id"], "a1b2");
+        assert_eq!(v["copies"][0]["pid"], 42);
+        assert!(v["last_heartbeat_at"].is_string());
+        // An old plugin's heartbeat: no fields, nothing invented.
+        let mut old = hc_core::plugin_identity::Instances::default();
+        old.beat(&Default::default(), at);
+        let v = instance_json(&old);
+        assert!(v.get("instance_id").is_none());
+        assert_eq!(v["copies"], json!([]));
+    }
 }

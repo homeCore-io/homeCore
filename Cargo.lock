@@ -1470,6 +1470,7 @@ dependencies = [
  "getrandom 0.4.2",
  "hc-api-types",
  "hc-auth",
+ "hc-broker",
  "hc-config",
  "hc-core",
  "hc-logging",

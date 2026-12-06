@@ -92,6 +92,10 @@ pub enum Event {
         /// See [`crate::plugin_notice`].
         #[serde(default)]
         notices: Vec<crate::plugin_notice::PluginNotice>,
+        /// Which running copy sent it, and how its connection has gone
+        /// (core 0.1.133). Empty from plugins that predate it.
+        #[serde(default)]
+        instance: crate::plugin_instance::PluginInstance,
     },
     /// A plugin's status changed (started, stopped, offline, etc.).
     PluginStatusChanged {

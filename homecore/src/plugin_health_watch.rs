@@ -6,8 +6,15 @@
 //! process ends that. When the other connection is somewhere else, a restart
 //! changes nothing, so it is not repeated for [`RESTART_EVERY`]; the alert
 //! stays up and says what to look for. See `hc_core::plugin_health`.
+//!
+//! Each restart goes into the plugin's health as `remediation`, with whether
+//! the knock-offs stopped after it (`hc_core::plugin_remediation`).
+//!
+//! [`spawn_silence`] works out which plugins are `silent`
+//! (`hc_core::plugin_silence`): it counts the commands it sees go to each
+//! device and reads when each device was last heard from.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -15,6 +22,8 @@ use hc_api::{PluginCommand, PluginCommandChannels};
 use hc_broker::KnockedOff;
 use hc_core::alerts::AlertsHandle;
 use hc_core::plugin_health::{Knocked, KNOCKED_AT, KNOCKED_WINDOW};
+use hc_core::plugin_remediation::{Restart, KNOCKED_OFF_REASON};
+use hc_core::plugin_silence::{judge, Silent};
 use tokio::sync::watch;
 use tracing::warn;
 
@@ -65,7 +74,16 @@ pub fn spawn(
                     "Plugin keeps being knocked off the broker by another connection under its id; \
                      restarting it once in case that connection is its own"
                 );
-                if tx.send(PluginCommand::Restart).await.is_ok() {
+                let sent = tx.send(PluginCommand::Restart).await.is_ok();
+                alerts.record_restart(
+                    &id,
+                    Restart {
+                        at: now,
+                        reason: KNOCKED_OFF_REASON.into(),
+                        sent,
+                    },
+                );
+                if sent {
                     restarted.insert(id, now);
                 }
             }
@@ -94,6 +112,113 @@ fn to_restart(
         .collect()
 }
 
+/// How often silence is worked out.
+const SILENCE_EVERY: Duration = Duration::from_secs(30);
+/// The most command times kept: a busy house sends far fewer in the window.
+const MOST_COMMANDS_KEPT: usize = 20_000;
+
+/// Works out which plugins are silent every [`SILENCE_EVERY`] and hands the
+/// answer to the alerts engine. Commands are counted from the MQTT traffic
+/// core sees on `homecore/devices/{id}/cmd`, whoever sent them (rules, the
+/// API, scenes, another client).
+pub fn spawn_silence(
+    store: hc_state::StateStore,
+    mqtt: hc_core::EventBus,
+    alerts: AlertsHandle,
+    silent_after: chrono::Duration,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut rx = mqtt.subscribe();
+    tokio::spawn(async move {
+        let mut commands: VecDeque<(String, DateTime<Utc>)> = VecDeque::new();
+        let mut tick = tokio::time::interval(SILENCE_EVERY);
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => return,
+                got = rx.recv() => match got {
+                    Ok(hc_types::event::Event::MqttMessage { topic, timestamp, .. }) => {
+                        if let Some(device) = commanded_device(&topic) {
+                            commands.push_back((device.to_string(), timestamp));
+                            if commands.len() > MOST_COMMANDS_KEPT {
+                                commands.pop_front();
+                            }
+                        }
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                },
+                _ = tick.tick() => {
+                    let now = Utc::now();
+                    while commands.front().is_some_and(|(_, t)| now - *t > silent_after) {
+                        commands.pop_front();
+                    }
+                    let devices = match store.list_devices().await {
+                        Ok(d) => d,
+                        Err(e) => {
+                            warn!(error = %e, "plugin silence: could not list devices");
+                            continue;
+                        }
+                    };
+                    let devices: Vec<(String, String, DateTime<Utc>)> = devices
+                        .into_iter()
+                        .map(|d| (d.device_id, d.plugin_id, d.last_seen))
+                        .collect();
+                    let silent = silent_plugins(
+                        &devices,
+                        &commands,
+                        &alerts.last_heartbeats(),
+                        now,
+                        silent_after,
+                    );
+                    alerts.set_silent(silent);
+                }
+            }
+        }
+    });
+}
+
+/// `homecore/devices/{id}/cmd` → `id`. Not `cmd/result` or anything longer.
+fn commanded_device(topic: &str) -> Option<&str> {
+    let rest = topic.strip_prefix("homecore/devices/")?;
+    let id = rest.strip_suffix("/cmd")?;
+    (!id.is_empty() && !id.contains('/')).then_some(id)
+}
+
+/// Every silent plugin, from `(device id, plugin id, last seen)` for each
+/// device, the commands sent, and each plugin's last heartbeat.
+fn silent_plugins(
+    devices: &[(String, String, DateTime<Utc>)],
+    commands: &VecDeque<(String, DateTime<Utc>)>,
+    heartbeats: &BTreeMap<String, DateTime<Utc>>,
+    now: DateTime<Utc>,
+    silent_after: chrono::Duration,
+) -> BTreeMap<String, Silent> {
+    let mut seen: HashMap<&str, Vec<DateTime<Utc>>> = HashMap::new();
+    let mut owner: HashMap<&str, &str> = HashMap::new();
+    for (device, plugin, last_seen) in devices {
+        seen.entry(plugin).or_default().push(*last_seen);
+        owner.insert(device, plugin);
+    }
+    let mut sent: HashMap<&str, Vec<DateTime<Utc>>> = HashMap::new();
+    for (device, at) in commands {
+        if let Some(plugin) = owner.get(device.as_str()) {
+            sent.entry(plugin).or_default().push(*at);
+        }
+    }
+    seen.iter()
+        .filter_map(|(plugin, last_seen)| {
+            let cmds = sent.get(plugin).map(Vec::as_slice).unwrap_or_default();
+            let s = judge(
+                last_seen,
+                cmds,
+                heartbeats.get(*plugin).copied(),
+                now,
+                silent_after,
+            )?;
+            Some((plugin.to_string(), s))
+        })
+        .collect()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,5 +256,54 @@ mod tests {
             now - chrono::Duration::minutes(61),
         )]);
         assert_eq!(to_restart(&recent, &restarted, now, runs), ["plugin.hue"]);
+    }
+
+    #[test]
+    fn only_a_devices_own_command_topic_counts() {
+        assert_eq!(
+            commanded_device("homecore/devices/hue_1/cmd"),
+            Some("hue_1")
+        );
+        assert_eq!(commanded_device("homecore/devices/hue_1/cmd/result"), None);
+        assert_eq!(commanded_device("homecore/devices/hue_1/state"), None);
+        assert_eq!(commanded_device("homecore/devices//cmd"), None);
+    }
+
+    #[test]
+    fn a_plugin_whose_devices_ignore_commands_is_silent() {
+        let now = Utc::now();
+        let m = chrono::Duration::minutes;
+        let devices = vec![
+            ("hue_1".to_string(), "plugin.hue".to_string(), now - m(50)),
+            ("hue_2".to_string(), "plugin.hue".to_string(), now - m(40)),
+            ("wled_1".to_string(), "plugin.wled".to_string(), now - m(50)),
+            (
+                "yolink_1".to_string(),
+                "plugin.yolink".to_string(),
+                now - m(2),
+            ),
+        ];
+        let commands = VecDeque::from([
+            ("hue_1".to_string(), now - m(20)),
+            ("hue_2".to_string(), now - m(10)),
+            ("yolink_1".to_string(), now - m(10)),
+            ("unknown".to_string(), now - m(10)),
+        ]);
+        let heartbeats = BTreeMap::from([
+            ("plugin.hue".to_string(), now),
+            ("plugin.wled".to_string(), now),
+            ("plugin.yolink".to_string(), now),
+        ]);
+        let silent = silent_plugins(
+            &devices,
+            &commands,
+            &heartbeats,
+            now,
+            hc_core::plugin_silence::SILENT_AFTER,
+        );
+        // wled is quiet but was sent nothing; yolink answered.
+        assert_eq!(silent.keys().collect::<Vec<_>>(), ["plugin.hue"]);
+        assert_eq!(silent["plugin.hue"].commands, 2);
+        assert_eq!(silent["plugin.hue"].devices, 2);
     }
 }

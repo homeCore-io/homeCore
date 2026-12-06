@@ -389,6 +389,16 @@ fn alerts() -> Section {
                      is wet, smoky, jammed or offline. Empty = shown, not sent.",
                 ),
         )
+        .field(
+            Field::int("alerts.plugin_silent_after_mins")
+                .label("Plugin silent after")
+                .unit("minutes")
+                .min(1.0)
+                .help(
+                    "A running plugin counts as silent when none of its devices has said \
+                     anything for this long though homeCore sent them commands. Empty = 30.",
+                ),
+        )
 }
 
 fn backups() -> Section {

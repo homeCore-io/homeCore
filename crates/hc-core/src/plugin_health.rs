@@ -73,6 +73,10 @@ pub struct HealthProblem {
 pub struct PluginHealth {
     pub state: HealthState,
     pub problems: Vec<HealthProblem>,
+    /// What core did about it by itself, and whether it worked: see
+    /// [`crate::plugin_remediation`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<crate::plugin_remediation::Remediation>,
 }
 
 impl PluginHealth {
@@ -80,6 +84,7 @@ impl PluginHealth {
         Self {
             state: HealthState::Ok,
             problems: Vec::new(),
+            remediation: None,
         }
     }
 
@@ -108,12 +113,21 @@ pub fn health(plugin_id: &str, plugins: &PluginAlerts, now: DateTime<Utc>) -> Pl
             problems.push(p);
         }
     }
+    problems.extend(watched(plugin_id, plugins, now));
     let state = problems
         .iter()
         .map(|p| p.state)
         .min()
         .unwrap_or(HealthState::Ok);
-    PluginHealth { state, problems }
+    let remediation = plugins
+        .restarts
+        .get(plugin_id)
+        .and_then(|r| r.remediation(plugins.knocked.get(plugin_id), now));
+    PluginHealth {
+        state,
+        problems,
+        remediation,
+    }
 }
 
 /// Every plugin core knows anything wrong about, with its health.
@@ -122,7 +136,9 @@ pub fn all_unwell(plugins: &PluginAlerts, now: DateTime<Utc>) -> BTreeMap<String
         .down
         .keys()
         .chain(plugins.knocked.keys())
-        .chain(plugins.notices.keys());
+        .chain(plugins.notices.keys())
+        .chain(plugins.instances.keys())
+        .chain(plugins.silent.keys());
     ids.filter_map(|id| {
         let h = health(id, plugins, now);
         (h.state != HealthState::Ok).then(|| (id.clone(), h))
@@ -130,6 +146,17 @@ pub fn all_unwell(plugins: &PluginAlerts, now: DateTime<Utc>) -> BTreeMap<String
     .collect()
 }
 
+/// Problems from what core watches about a plugin's copies and devices:
+/// `duplicate_instance` ([`crate::plugin_identity`]) and `silent`
+/// ([`crate::plugin_silence`]).
+fn watched(plugin_id: &str, plugins: &PluginAlerts, now: DateTime<Utc>) -> Vec<HealthProblem> {
+    let duplicate = plugins
+        .instances
+        .get(plugin_id)
+        .and_then(|i| i.duplicate(now));
+    let silent = plugins.silent.get(plugin_id).map(|s| s.problem());
+    duplicate.into_iter().chain(silent).collect()
+}
 fn not_running(down: Option<&Down>, now: DateTime<Utc>) -> Option<HealthProblem> {
     let d = down?;
     let long = (now - d.since)
