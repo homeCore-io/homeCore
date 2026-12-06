@@ -10,7 +10,9 @@
 //! - **not running**: core runs it, and it has been down a minute or more;
 //! - **knocked off**: the broker keeps dropping it because something else
 //!   connected under its id (see `hc_broker::knocked`);
-//! - **what it says**: its own notices, an error one meaning it can't work.
+//! - **what it says**: its own notices, an error one meaning it can't work;
+//! - **unconfirmed**: commands to its devices aren't seen to work (see
+//!   [`crate::command_confirm`]).
 //!
 //! The answer is shown with the plugin, raised as alerts (the ones that mean
 //! it can't work), and checked when a rule sends its devices a command.
@@ -103,6 +105,9 @@ pub fn health(plugin_id: &str, plugins: &PluginAlerts, now: DateTime<Utc>) -> Pl
     if let Some(p) = knocked_off(plugins.knocked.get(plugin_id), now) {
         problems.push(p);
     }
+    if let Some(p) = unconfirmed(plugins.commands.get(plugin_id), now) {
+        problems.push(p);
+    }
     for n in plugins.notices.get(plugin_id).into_iter().flatten() {
         if let Some(p) = from_notice(n) {
             problems.push(p);
@@ -122,7 +127,8 @@ pub fn all_unwell(plugins: &PluginAlerts, now: DateTime<Utc>) -> BTreeMap<String
         .down
         .keys()
         .chain(plugins.knocked.keys())
-        .chain(plugins.notices.keys());
+        .chain(plugins.notices.keys())
+        .chain(plugins.commands.keys());
     ids.filter_map(|id| {
         let h = health(id, plugins, now);
         (h.state != HealthState::Ok).then(|| (id.clone(), h))
@@ -168,6 +174,58 @@ fn knocked_off(k: Option<&Knocked>, now: DateTime<Utc>) -> Option<HealthProblem>
         source: "homecore".into(),
         count: Some(k.count),
         since: Some(k.first),
+    })
+}
+
+/// How far back commands count for [`UNCONFIRMED`].
+pub const COMMANDS_WINDOW: Duration = Duration::minutes(15);
+/// Of a plugin's last [`crate::command_confirm::OUTCOMES_KEPT`] commands in
+/// [`COMMANDS_WINDOW`], how many going wrong make it degraded.
+pub const UNCONFIRMED_DEGRADED_AT: usize = 3;
+/// How many of its latest commands, every one gone wrong, make it failing.
+pub const UNCONFIRMED_FAILING_AT: usize = 5;
+
+pub const UNCONFIRMED: &str = "unconfirmed";
+
+/// Commands to its devices aren't seen to work (see
+/// [`crate::command_confirm`]): degraded when at least
+/// [`UNCONFIRMED_DEGRADED_AT`] of its last 10 in [`COMMANDS_WINDOW`] were
+/// unconfirmed or failed, failing when its latest [`UNCONFIRMED_FAILING_AT`]
+/// or more all were.
+fn unconfirmed(
+    log: Option<&std::collections::VecDeque<crate::command_confirm::CommandOutcome>>,
+    now: DateTime<Utc>,
+) -> Option<HealthProblem> {
+    let recent: Vec<_> = log?
+        .iter()
+        .filter(|o| now - o.at <= COMMANDS_WINDOW)
+        .collect();
+    let bad: Vec<_> = recent.iter().filter(|o| !o.ok).collect();
+    if bad.len() < UNCONFIRMED_DEGRADED_AT {
+        return None;
+    }
+    let failing = recent.len() >= UNCONFIRMED_FAILING_AT && recent.iter().all(|o| !o.ok);
+    Some(HealthProblem {
+        code: UNCONFIRMED.into(),
+        state: if failing {
+            HealthState::Failing
+        } else {
+            HealthState::Degraded
+        },
+        message: if failing {
+            "Commands to its devices aren't working: none of the latest ones was followed by              a change on the device or a reply from the plugin."
+                .into()
+        } else {
+            "Some commands to its devices didn't work: nothing changed on the device and the              plugin didn't reply."
+                .into()
+        },
+        remedy: Some(
+            "Check that the plugin can reach its devices or hub, and read its log. If it is              also being knocked off homeCore, deal with that first. Restarting the plugin              often clears a stuck connection."
+                .into(),
+        ),
+        source: "homecore".into(),
+        count: Some(bad.len()),
+        since: bad.first().map(|o| o.at),
     })
 }
 
@@ -385,5 +443,63 @@ mod tests {
         );
         assert_eq!(health("plugin.hue", &p, now).problems[0].code, NOT_RUNNING);
         assert!(alerts(&p, &BTreeMap::new(), now).is_empty());
+    }
+
+    fn with_commands(oks: &[bool], now: DateTime<Utc>) -> PluginAlerts {
+        let mut p = PluginAlerts::default();
+        let n = oks.len() as i64;
+        p.commands.insert(
+            "plugin.hue".into(),
+            oks.iter()
+                .enumerate()
+                .map(|(i, &ok)| crate::command_confirm::CommandOutcome {
+                    at: now - Duration::seconds(n - i as i64),
+                    ok,
+                })
+                .collect(),
+        );
+        p
+    }
+
+    #[test]
+    fn a_couple_of_unconfirmed_commands_are_not_a_problem() {
+        let now = Utc::now();
+        let p = with_commands(&[true, false, true, false, true], now);
+        assert_eq!(health("plugin.hue", &p, now).state, HealthState::Ok);
+    }
+
+    #[test]
+    fn three_of_the_last_ten_unconfirmed_is_degraded() {
+        let now = Utc::now();
+        let p = with_commands(&[false, true, false, true, false, true], now);
+        let h = health("plugin.hue", &p, now);
+        assert_eq!(h.state, HealthState::Degraded);
+        assert_eq!(h.problems[0].code, UNCONFIRMED);
+        assert_eq!(h.problems[0].count, Some(3));
+        assert!(alerts(&p, &BTreeMap::new(), now).is_empty());
+    }
+
+    #[test]
+    fn every_one_of_the_last_five_unconfirmed_is_failing_and_an_alert() {
+        let now = Utc::now();
+        let p = with_commands(&[true, false, false, false, false, false], now);
+        // The confirmed one is among the recent ones: not all went wrong.
+        assert_eq!(health("plugin.hue", &p, now).state, HealthState::Degraded);
+        let p = with_commands(&[false; 5], now);
+        let h = health("plugin.hue", &p, now);
+        assert_eq!(h.state, HealthState::Failing);
+        assert!(
+            alerts(&p, &BTreeMap::new(), now).contains_key("plugin_health:plugin.hue:unconfirmed")
+        );
+        // Four in a row isn't enough to say it can't work.
+        let p = with_commands(&[false; 4], now);
+        assert_eq!(health("plugin.hue", &p, now).state, HealthState::Degraded);
+    }
+
+    #[test]
+    fn unconfirmed_commands_older_than_the_window_are_forgotten() {
+        let now = Utc::now();
+        let p = with_commands(&[false; 5], now - Duration::minutes(16));
+        assert_eq!(health("plugin.hue", &p, now).state, HealthState::Ok);
     }
 }

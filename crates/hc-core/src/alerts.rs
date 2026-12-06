@@ -56,7 +56,7 @@ const SETTLE: Duration = Duration::from_millis(300);
 
 /// The active alerts, and a way to wake the engine when rules change. Shared
 /// with the API, which lists the alerts and saves the rules.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct AlertsHandle {
     active: Arc<RwLock<BTreeMap<String, Alert>>>,
     /// Acknowledgements, by alert id, while their alerts last.
@@ -64,6 +64,25 @@ pub struct AlertsHandle {
     /// What plugins declared and reported, from their MQTT topics.
     plugins: Arc<RwLock<PluginAlerts>>,
     wake: Arc<Notify>,
+    /// Commands awaiting confirmation: see [`crate::command_confirm`].
+    commands: crate::command_confirm::CommandConfirm,
+}
+
+impl Default for AlertsHandle {
+    fn default() -> Self {
+        let plugins = Arc::new(RwLock::new(PluginAlerts::default()));
+        let wake = Arc::new(Notify::new());
+        Self {
+            active: Default::default(),
+            acks: Default::default(),
+            commands: crate::command_confirm::CommandConfirm::new(
+                Arc::clone(&plugins),
+                Arc::clone(&wake),
+            ),
+            plugins,
+            wake,
+        }
+    }
 }
 
 /// Plugins' side of alerts: the kinds each declared, and what each device's
@@ -72,6 +91,10 @@ pub struct AlertsHandle {
 pub struct PluginAlerts {
     /// By plugin id, from its capability manifest.
     pub kinds: BTreeMap<String, Vec<PluginAlertKind>>,
+    /// How each plugin's last commands settled, oldest first: see
+    /// [`crate::command_confirm`].
+    pub commands:
+        BTreeMap<String, std::collections::VecDeque<crate::command_confirm::CommandOutcome>>,
     /// By device id (a plugin's own id for its alerts about itself).
     pub reported: BTreeMap<String, Reported>,
     /// Plugins core runs that are down, by plugin id: exited, or running but
@@ -235,6 +258,11 @@ impl AlertsHandle {
         if changed {
             self.wake.notify_one();
         }
+    }
+
+    /// The commands awaiting confirmation: see [`crate::command_confirm`].
+    pub fn commands(&self) -> &crate::command_confirm::CommandConfirm {
+        &self.commands
     }
 
     /// A plugin's health now: see [`crate::plugin_health`].
@@ -812,7 +840,7 @@ pub fn from_plugins(
 
 /// A plugin's name for a person, from its id: `plugin.wled` → `WLED` would
 /// need a registry; `Wled` is what can be said without one.
-pub(crate) fn plugin_name(plugin_id: &str) -> String {
+pub fn plugin_name(plugin_id: &str) -> String {
     let bare = plugin_id.strip_prefix("plugin.").unwrap_or(plugin_id);
     let mut c = bare.chars();
     match c.next() {

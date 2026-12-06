@@ -77,6 +77,8 @@ pub struct StateBridge {
     /// Private channel for plugin management replies. They can hold a
     /// plugin's config and its secrets, so they never go on `pub_bus`.
     management_responses: Option<ManagementResponses>,
+    /// Commands awaiting confirmation, told of state reports and results.
+    commands: Option<crate::command_confirm::CommandConfirm>,
 }
 
 impl StateBridge {
@@ -98,7 +100,15 @@ impl StateBridge {
             units: UnitCache::default(),
             conversions: Conversions::default(),
             management_responses: None,
+            commands: None,
         }
+    }
+
+    /// Tell `commands` of each state report and command result, so the
+    /// commands sent to a device settle (see [`crate::command_confirm`]).
+    pub fn with_commands(mut self, commands: crate::command_confirm::CommandConfirm) -> Self {
+        self.commands = Some(commands);
+        self
     }
 
     /// Send plugin management replies to the management RPC's private
@@ -355,8 +365,37 @@ impl StateBridge {
                 ("schema", None) => {
                     return self.handle_device_schema(device_id, payload).await;
                 }
+                // The plugin saying how a command went (added in 0.1.133).
+                ("cmd", Some("result")) => {
+                    match crate::command_confirm::parse_cmd_result(payload) {
+                        Some((ok, code, message)) => {
+                            if let Some(c) = &self.commands {
+                                c.result(device_id, ok, code, message);
+                            }
+                        }
+                        None => debug!(device_id, "Malformed cmd/result ignored"),
+                    }
+                    return Ok(());
+                }
                 _ => {}
             }
+        }
+
+        // homecore/events/plugin_command_result: the older way plugins (hc-hue,
+        // hc-caseta, hc-sonos and others) say how a command went. Other
+        // consumers of the event see it on the bus as before.
+        if parts.len() == 3
+            && parts[0] == "homecore"
+            && parts[1] == "events"
+            && parts[2] == "plugin_command_result"
+        {
+            if let (Some(c), Some((device_id, ok, code, message))) = (
+                &self.commands,
+                crate::command_confirm::parse_plugin_command_result(payload),
+            ) {
+                c.result(&device_id, ok, code, message);
+            }
+            return Ok(());
         }
 
         // homecore/plugins/{id}/manage/response
@@ -578,6 +617,9 @@ impl StateBridge {
                 return Ok(());
             }
         };
+        if let Some(c) = &self.commands {
+            c.state_seen(device_id, incoming);
+        }
 
         let mut device = match self.store.get_device(device_id).await? {
             Some(d) => d,
@@ -2518,5 +2560,79 @@ mod management_response_tests {
             public.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
+    }
+
+    fn hue_command(device: &str) -> crate::command_confirm::Sent {
+        crate::command_confirm::Sent {
+            device_id: device.into(),
+            device_name: None,
+            plugin_id: "plugin.hue".into(),
+            command: serde_json::json!({"on": true}),
+            source: "api".into(),
+            source_id: None,
+            correlation_id: None,
+        }
+    }
+
+    /// A state report, `cmd/result` and the older `plugin_command_result`
+    /// event each settle the commands held for their device.
+    #[tokio::test]
+    async fn reports_and_results_settle_commands() {
+        use crate::command_confirm::Resolution;
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            &dir.path().join("s.redb").to_string_lossy(),
+            &dir.path().join("h.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let alerts = crate::alerts::AlertsHandle::new();
+        let commands = alerts.commands().clone();
+        let bridge = StateBridge::new(EventBus::new(16), EventBus::new(16), store)
+            .with_commands(commands.clone());
+
+        let echo = commands.track(hue_command("hue_1")).unwrap();
+        bridge
+            .handle_mqtt("homecore/devices/hue_1/state/partial", br#"{"on":true}"#)
+            .await
+            .unwrap();
+        assert_eq!(echo.await.unwrap(), Resolution::Confirmed);
+
+        let ok = commands.track(hue_command("hue_2")).unwrap();
+        bridge
+            .handle_mqtt("homecore/devices/hue_2/cmd/result", br#"{"ok":true}"#)
+            .await
+            .unwrap();
+        assert_eq!(ok.await.unwrap(), Resolution::Confirmed);
+
+        let failed = commands.track(hue_command("hue_3")).unwrap();
+        bridge
+            .handle_mqtt(
+                "homecore/devices/hue_3/cmd/result",
+                br#"{"ok":false,"code":"bridge_unreachable","message":"Can't reach the bridge"}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            failed.await.unwrap(),
+            Resolution::Failed {
+                code: Some("bridge_unreachable".into()),
+                message: Some("Can't reach the bridge".into())
+            }
+        );
+
+        let old = commands.track(hue_command("hue_4")).unwrap();
+        bridge
+            .handle_mqtt(
+                "homecore/events/plugin_command_result",
+                br#"{"plugin_id":"plugin.hue","device_id":"hue_4","operation":"light","success":false,"error":"timed out","error_code":"timeout"}"#,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            old.await.unwrap(),
+            Resolution::Failed { message: Some(m), .. } if m == "timed out"
+        ));
+        assert_eq!(commands.pending_count(), 0);
     }
 }
