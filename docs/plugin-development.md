@@ -78,9 +78,17 @@ config → logging → PluginClient::connect → enable_management(...)
 polling, publishes only queue (64 messages), and a plugin with a dozen devices
 deadlocks at startup. The template explains why at length.
 
-Plugins retry their first connection a few times (`MAX_ATTEMPTS`,
-`RETRY_DELAY_SECS`) and then exit; homeCore's supervisor takes over with
-backoff.
+**Connect once.** `PluginClient::connect` refuses a second client for a
+plugin id whose client is still alive in the same process (on the same
+broker), and says why: two clients with one id push each other off the broker
+every few seconds and commands reaching the stale one are lost. hc-hue ran
+like that for three days. A plugin may retry what comes *before* connecting
+(finding its hub, signing in to a cloud) a few times (`MAX_ATTEMPTS`,
+`RETRY_DELAY_SECS`); once connected it does not start again in-process. A
+failure the runtime can't recover from exits non-zero, and homeCore's
+supervisor restarts the plugin with backoff and a clean connection. Keep the
+runtime loop going through upstream errors (log, raise a notice) rather than
+returning them.
 
 **Stopping is the SDK's job.** homeCore (or a plugin runtime) stops a plugin
 with SIGTERM and kills it 2 seconds later. The event loop answers SIGTERM and
@@ -244,6 +252,14 @@ includes the coverage test that stops a new setting from being uneditable.
 
 - **Notices** are about the plugin ("no devices configured", "can't reach the
   hub"): conditions refreshed wholesale on every heartbeat, shown on its page.
+  Raising or clearing one sends a heartbeat at once, so it shows within a
+  second. `NotAnswering` keeps one `devices_not_answering` warning listing the
+  configured devices that do not answer. The SDK raises two of its own:
+  `connection_replaced` (error: pushed off the broker within 5 s of
+  connecting more than 3 times in 5 minutes, cleared after 5 quiet minutes —
+  almost always a second copy running with the same id) and `login_refused`
+  (error: the broker refused the credentials; retried, slower, up to a
+  minute apart).
 - **Alerts** are about its devices, in the house's alert list. Declare the
   kinds (`with_alert_kinds`: topic, label, severity, `default_on`), then say
   which are true now with `set_alerts(device_id, [...])` — **current state,
@@ -253,6 +269,48 @@ includes the coverage test that stops a new setting from being uneditable.
   news that isn't a problem should be `default_on: false`. Automations can
   start on, check and act on alerts (press their button, wait for them to
   clear). Example: hc-wled's firmware alerts.
+
+### What the heartbeat says, and command results
+
+Besides version, uptime, device count and notices, every heartbeat carries
+(all optional on the wire; core accepts heartbeats without them):
+
+| field | meaning |
+|---|---|
+| `instance_id` | random, chosen once per process start |
+| `pid` | the plugin's process id |
+| `connects` | MQTT ConnAcks since the process started (1 = never reconnected) |
+| `replaced` | disconnects within 5 s of a ConnAck (likely pushed off by another client with this id) |
+| `dropped_commands` | commands the plugin received but could not queue or handle |
+| `diagnostics` | free-form object the plugin fills in; core passes it through |
+
+The SDK fills in all but two of these itself. **Count commands you drop:** a
+command callback that queues with `try_send` must not discard a failure.
+
+```rust
+let dropped = client.dropped_commands();
+// in the run_managed callback:
+if let Err(e) = cmd_tx.try_send((device_id.clone(), payload)) {
+    dropped.record(&device_id, &e.to_string()); // counted, and logged at warn (rate-limited)
+}
+```
+
+**Diagnostics** are for what a remote operator would otherwise need a shell
+for: last good contact with the hub, whether an event stream is up.
+`client.diagnostics()` (or `publisher.diagnostics()`) returns a handle with
+`set(key, value)`, `remove` and `replace`. Keep it small; it goes out on
+every beat. hc-hue publishes per-bridge reachability, last good refresh and
+event-stream state.
+
+**Command results.** Core counts a command confirmed when the device's state
+moves within 5 s. When state can't show the outcome — the command failed, or
+it changed nothing — say so with
+`publisher.publish_command_result(device_id, &CommandResult::ok())` or
+`CommandResult::failed(code, message)`. It goes to
+`homecore/devices/{id}/cmd/result` (QoS 1, not retained), once per command,
+after acting on it. The message is shown on the rule run that sent the
+command, so write it for the person running the house. hc-hue publishes one
+for every command.
 
 ## 8. Its own screens and cards
 

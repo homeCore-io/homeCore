@@ -210,6 +210,72 @@ showing it after the user's devices arrive.
 Levels are `info`, `warning`, and `error`. `with_remedy` adds the sentence
 that tells the operator what to do about it.
 
+Raising or clearing a notice wakes the heartbeat, so the change reaches
+homeCore within a second rather than at the next interval. Re-raising one
+unchanged sends nothing extra, so raising from a polling loop is fine.
+
+For devices that stop answering, `NotAnswering` keeps one
+`devices_not_answering` warning that names them all:
+
+```rust
+let not_answering = plugin_sdk_rs::NotAnswering::new(client.notices(), "WLED controller");
+not_answering.failed(&dev.hc_id, format!("{} ({})", dev.name, dev.host));
+not_answering.answered(&dev.hc_id); // cleared when the last one answers
+```
+
+The SDK raises two notices itself: `connection_replaced` when the plugin is
+pushed off the broker seconds after connecting more than 3 times in 5
+minutes (another client with the same id; cleared after 5 quiet minutes), and
+`login_refused` when the broker rejects its credentials (it keeps retrying,
+backing off to a minute).
+
+## One client per plugin id
+
+`PluginClient::connect` refuses a second client for a plugin id whose client
+is still alive in this process on the same broker, with an error saying why.
+The id is released when the client is dropped. Connect once; retry only what
+comes before connecting. A plugin whose runtime cannot continue should exit
+non-zero and let homeCore restart it.
+
+## Heartbeat fields, dropped commands, diagnostics
+
+Each heartbeat carries `instance_id` (random per process), `pid`,
+`connects`, `replaced` (disconnects within 5 s of connecting) and
+`dropped_commands`, plus `diagnostics` when set. Core uses them to spot two
+copies of one plugin and commands that went nowhere.
+
+```rust
+let dropped = client.dropped_commands();
+let diagnostics = client.diagnostics();
+diagnostics.set("event_stream", "up");
+
+client.run_managed(move |device_id, payload| {
+    if let Err(e) = cmd_tx.try_send((device_id.clone(), payload)) {
+        dropped.record(&device_id, &e.to_string()); // counted; warn, rate-limited
+    }
+}, mgmt).await?;
+```
+
+`DevicePublisher` has the same `dropped_commands()` and `diagnostics()`.
+
+## Command results
+
+Core counts a command confirmed when its device's state moves within 5 s.
+When state cannot show the outcome, publish one:
+
+```rust
+use plugin_sdk_rs::CommandResult;
+
+publisher.publish_command_result(&device_id, &CommandResult::ok()).await?;
+publisher
+    .publish_command_result(&device_id, &CommandResult::failed("unreachable", "The bridge did not answer."))
+    .await?;
+```
+
+It goes to `homecore/devices/{id}/cmd/result`, QoS 1, not retained: once per
+command, after acting on it. A failure's message is shown on the rule run
+that sent the command.
+
 ## Alerts
 
 Notices are about the plugin; **alerts** are about its devices, and live in
