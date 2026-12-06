@@ -187,6 +187,31 @@ fn parse_peer(s: &str) -> Option<IpAddr> {
         .or_else(|| s.parse::<SocketAddr>().ok().map(|a| a.ip()))
 }
 
+/// Whether `ip` is this machine: loopback, unspecified, or an address of
+/// one of its own interfaces (one a socket can be bound to here).
+fn this_host(ip: IpAddr) -> bool {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        v4 => v4,
+    };
+    ip.is_loopback() || ip.is_unspecified() || std::net::UdpSocket::bind((ip, 0)).is_ok()
+}
+
+/// What a new entry does and doesn't do, in plain words.
+fn deny_note(enforced: bool) -> String {
+    let mut note = String::from(
+        "Refused from its next login: a client connected now stays connected until it \
+         connects again.",
+    );
+    if !enforced {
+        note.push_str(
+            " This broker asks for no logins (no [[broker.clients]]), so nothing will be \
+             refused until it does.",
+        );
+    }
+    note
+}
+
 /// `POST /broker/deny`.
 pub async fn add_deny(
     State(s): State<AppState>,
@@ -209,6 +234,19 @@ pub async fn add_deny(
             }
         },
     };
+    let client_id = body.client_id.filter(|c| !c.trim().is_empty());
+    if let (None, Some(ip)) = (&client_id, peer) {
+        if this_host(ip) {
+            return err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "{ip} is this machine's own address: every plugin homeCore runs connects \
+                     from it, so refusing everything from it would lock them all out. Give the \
+                     client_id to refuse as well."
+                ),
+            );
+        }
+    }
     let secs = body.duration_secs.unwrap_or(DENY_DEFAULT_SECS);
     if !(DENY_MIN_SECS..=DENY_MAX_SECS).contains(&secs) {
         return err(
@@ -218,7 +256,7 @@ pub async fn add_deny(
     }
     let reason = body.reason.filter(|r| !r.trim().is_empty());
     match b.watch.deny.add(
-        body.client_id,
+        client_id,
         peer,
         chrono::Duration::seconds(secs),
         reason,
@@ -232,8 +270,10 @@ pub async fn add_deny(
                 expires_at = %e.expires_at,
                 "Broker deny list: logins refused"
             );
+            let enforced = b.watch.deny.enforced();
             let mut v = deny_json(&e);
-            v["enforced"] = json!(b.watch.deny.enforced());
+            v["enforced"] = json!(enforced);
+            v["note"] = json!(deny_note(enforced));
             (StatusCode::CREATED, Json(v)).into_response()
         }
         Err(e @ DenyError::Empty) => err(StatusCode::BAD_REQUEST, e.to_string()),
@@ -441,6 +481,58 @@ mod tests {
             ]
         );
         assert_eq!(audit[0]["actor_label"], "user:ada");
+    }
+
+    /// Refusing everything from this machine would lock out every plugin
+    /// homeCore runs: refused, with why. One client id from it is fine.
+    #[tokio::test]
+    async fn this_machine_s_own_address_alone_is_not_denied() {
+        let (app, admin, _) = make_app(Some(broker())).await;
+        for peer in ["127.0.0.1", "::1", "::ffff:127.0.0.1", "0.0.0.0"] {
+            let (st, e) = call(
+                &app,
+                "POST",
+                "/broker/deny",
+                &admin,
+                json!({ "peer": peer }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{peer} {e}");
+            assert!(
+                e["error"].as_str().unwrap().contains("lock them all out"),
+                "{e}"
+            );
+        }
+        let (st, made) = call(
+            &app,
+            "POST",
+            "/broker/deny",
+            &admin,
+            json!({ "peer": "127.0.0.1", "client_id": "plugin.copy" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{made}");
+
+        // Somewhere else, alone, is fine; the answer says what it does.
+        let (st, made) = call(
+            &app,
+            "POST",
+            "/broker/deny",
+            &admin,
+            json!({ "peer": "192.0.2.10" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{made}");
+        assert_eq!(made["enforced"], false);
+        let note = made["note"].as_str().unwrap();
+        assert!(note.contains("stays connected"), "{note}");
+        assert!(note.contains("nothing will be refused"), "{note}");
+    }
+
+    #[test]
+    fn the_note_says_nothing_is_refused_only_when_it_isn_t() {
+        assert!(!deny_note(true).contains("nothing will be refused"));
+        assert!(deny_note(false).contains("nothing will be refused"));
     }
 
     #[tokio::test]
