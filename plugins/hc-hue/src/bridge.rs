@@ -233,9 +233,17 @@ impl Bridge {
 
     /// One notice per bridge that did not answer its last refresh. A warning
     /// while another bridge still answers — part of the house still works —
-    /// and an error when none does.
+    /// and an error when none does. Bridges are read one at a time, so until
+    /// each has been tried once a bridge not yet tried counts as unknown, not
+    /// as down: the first unreachable bridge of two is a warning until the
+    /// second has had its turn.
     fn update_reachability_notices(&self) {
         let any_reachable = self.reachability.values().any(Option::is_none);
+        let all_tried = self
+            .apis
+            .iter()
+            .all(|api| self.reachability.contains_key(&api.target().bridge_id));
+        let none_answer = all_tried && !any_reachable;
         for api in &self.apis {
             let target = api.target();
             let code = Self::unreachable_notice_code(&target.bridge_id);
@@ -246,10 +254,10 @@ impl Bridge {
                          listed but will not respond or report state.",
                         target.name, target.host
                     );
-                    let notice = if any_reachable {
-                        PluginNotice::warning(code, message)
-                    } else {
+                    let notice = if none_answer {
                         PluginNotice::error(code, message)
+                    } else {
+                        PluginNotice::warning(code, message)
                     };
                     self.notices.raise(notice.with_remedy(
                         "Check the bridge is powered and on the network. If its address has \
@@ -280,12 +288,15 @@ impl Bridge {
                     self.notices.raise(
                         PluginNotice::warning(
                             code,
+                            // Worded without the running minute count: a
+                            // changed message is a changed notice, re-sent
+                            // every minute.
                             format!(
                                 "The Hue bridge {} answers, but its event stream has been down \
-                                 for {} minutes. Changes made in the Hue app or with a switch \
-                                 show up only at the next resync.",
+                                 for more than {} minutes. Changes made in the Hue app or with \
+                                 a switch show up only at the next resync.",
                                 target.name,
-                                d.as_secs() / 60
+                                STREAM_DOWN_WARN_AFTER.as_secs() / 60
                             ),
                         )
                         .with_remedy(
@@ -1894,6 +1905,40 @@ mod tests {
     }
 
     #[test]
+    fn at_startup_the_first_bridge_down_is_a_warning_until_every_bridge_is_tried() {
+        use plugin_sdk_rs::types::NoticeLevel;
+        let (mut bridge, notices) =
+            bridge_with(vec![unreachable_target("b1"), unreachable_target("b2")]);
+        // b1 tried and down; b2 not tried yet: unknown, not down.
+        bridge
+            .reachability
+            .insert("b1".into(), Some("timed out".into()));
+        bridge.update_reachability_notices();
+        let cur = notices.current();
+        assert_eq!(cur.len(), 1);
+        assert_eq!(cur[0].level, NoticeLevel::Warning);
+        // b2 answers: still a warning.
+        bridge.reachability.insert("b2".into(), None);
+        bridge.update_reachability_notices();
+        assert_eq!(notices.current()[0].level, NoticeLevel::Warning);
+
+        // The other way: b2, when its turn comes, is down too: an error.
+        let (mut bridge, notices) =
+            bridge_with(vec![unreachable_target("b1"), unreachable_target("b2")]);
+        bridge
+            .reachability
+            .insert("b1".into(), Some("timed out".into()));
+        bridge.update_reachability_notices();
+        bridge
+            .reachability
+            .insert("b2".into(), Some("timed out".into()));
+        bridge.update_reachability_notices();
+        let cur = notices.current();
+        assert_eq!(cur.len(), 2);
+        assert!(cur.iter().all(|n| n.level == NoticeLevel::Error));
+    }
+
+    #[test]
     fn an_event_stream_down_five_minutes_on_an_answering_bridge_warns() {
         let (mut bridge, notices) = bridge_with(vec![unreachable_target("b1")]);
         bridge.reachability.insert("b1".into(), None);
@@ -1906,6 +1951,11 @@ mod tests {
         assert_eq!(cur.len(), 1);
         assert_eq!(cur[0].code, "event_stream_down_b1");
         assert_eq!(cur[0].level, plugin_sdk_rs::types::NoticeLevel::Warning);
+        // Word for word the same a few minutes on, so it is not re-raised
+        // every minute.
+        bridge.update_stream_notices(t0 + Duration::from_secs(9 * 60));
+        assert_eq!(notices.current()[0].message, cur[0].message);
+        assert!(cur[0].message.contains("more than 5 minutes"));
         // A second "down" does not restart the clock.
         bridge.note_stream("b1", false, t0 + Duration::from_secs(5 * 60));
         assert_eq!(notices.current().len(), 1);

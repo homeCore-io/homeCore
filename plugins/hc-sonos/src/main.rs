@@ -242,12 +242,16 @@ async fn try_start(
     // A command that cannot be queued is counted (heartbeat
     // `dropped_commands`) and logged, not lost in silence.
     let dropped = client.dropped_commands();
+    let busy = publisher.clone();
     tokio::spawn(async move {
         if let Err(e) = client
             .run_managed(
                 move |device_id, payload| {
                     if let Err(e) = cmd_tx_clone.try_send((device_id.clone(), payload)) {
                         dropped.record(&device_id, &e.to_string());
+                        if matches!(e, mpsc::error::TrySendError::Full(_)) {
+                            busy.report_busy(&device_id, "Sonos");
+                        }
                     }
                 },
                 mgmt,
