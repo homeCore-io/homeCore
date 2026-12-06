@@ -88,6 +88,10 @@ pub enum PluginCommand {
     /// Its settings changed: relaunch it if it is running so it reads them.
     /// A stopped plugin stays stopped and reads them when it next starts.
     Reload,
+    /// Relaunch it if core is running it; a stopped plugin stays stopped.
+    /// What core sends by itself (the knocked-off restart), so it never
+    /// starts a plugin the operator stopped, disabled or removed.
+    RestartIfRunning,
 }
 
 /// Per-plugin command sender, indexed by plugin_id.

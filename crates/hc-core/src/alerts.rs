@@ -102,6 +102,10 @@ pub struct PluginAlerts {
     pub down: BTreeMap<String, Down>,
     /// Knocked off the broker lately, by plugin id: see [`crate::plugin_health`].
     pub knocked: BTreeMap<String, crate::plugin_health::Knocked>,
+    /// When each plugin was last knocked off, kept past [`Self::knocked`]'s
+    /// window: the plugin's own `connection_replaced` notice outlives the
+    /// knock-offs by a heartbeat or so (see [`crate::plugin_health`]).
+    pub last_knocked: BTreeMap<String, DateTime<Utc>>,
     /// What each plugin last said about itself, from its heartbeat.
     pub notices: BTreeMap<String, Vec<hc_types::plugin_notice::PluginNotice>>,
     /// Which running copies each plugin's heartbeats came from: see
@@ -235,6 +239,32 @@ impl PluginAlerts {
         }
     }
 
+    /// Who the broker has been knocking off lately, replacing what was held,
+    /// and when each was last knocked off.
+    pub fn record_knocked(&mut self, knocked: BTreeMap<String, crate::plugin_health::Knocked>) {
+        for (id, k) in &knocked {
+            let last = self.last_knocked.entry(id.clone()).or_insert(k.last);
+            *last = (*last).max(k.last);
+        }
+        // Long past mattering: health looks back minutes, not hours.
+        let now = Utc::now();
+        self.last_knocked
+            .retain(|_, at| now - *at < chrono::Duration::hours(1));
+        self.knocked = knocked;
+    }
+
+    /// When a command to each plugin's devices last worked: see
+    /// [`crate::command_confirm`].
+    pub fn last_ok_commands(&self) -> BTreeMap<String, DateTime<Utc>> {
+        self.commands
+            .iter()
+            .filter_map(|(id, log)| {
+                let at = log.iter().filter(|o| o.ok).map(|o| o.at).max()?;
+                Some((id.clone(), at))
+            })
+            .collect()
+    }
+
     fn kind(&self, plugin_id: &str, topic: &str) -> Option<&PluginAlertKind> {
         self.kinds.get(plugin_id)?.iter().find(|k| k.topic == topic)
     }
@@ -285,7 +315,7 @@ impl AlertsHandle {
     pub fn set_knocked(&self, knocked: BTreeMap<String, crate::plugin_health::Knocked>) {
         let changed = match self.plugins.write() {
             Ok(mut p) if p.knocked != knocked => {
-                p.knocked = knocked;
+                p.record_knocked(knocked);
                 true
             }
             _ => false,
@@ -321,6 +351,16 @@ impl AlertsHandle {
             p.restarts.insert(plugin_id.to_string(), restart);
         }
         self.wake.notify_one();
+    }
+
+    /// When a command to each plugin's devices was last confirmed (a change
+    /// on the device or a reply from the plugin): word back from its devices
+    /// for [`crate::plugin_silence`].
+    pub fn last_ok_commands(&self) -> BTreeMap<String, DateTime<Utc>> {
+        self.plugins
+            .read()
+            .map(|p| p.last_ok_commands())
+            .unwrap_or_default()
     }
 
     /// When each plugin last sent a heartbeat.

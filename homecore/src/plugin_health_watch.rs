@@ -1,5 +1,6 @@
 //! Tells the alerts engine who the broker keeps knocking off, and restarts a
-//! plugin core runs, once, when it is one of them.
+//! plugin core is running, at most once an hour, when it is one of them. A
+//! plugin the operator stopped, never started or removed is left alone.
 //!
 //! The restart is for the case where the other connection is the plugin's
 //! own (a second client inside it, or a copy core left behind): a fresh
@@ -18,13 +19,15 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use hc_api::{PluginCommand, PluginCommandChannels};
+use hc_api::{PluginCommand, PluginCommandChannels, PluginRecord};
 use hc_broker::KnockedOff;
 use hc_core::alerts::AlertsHandle;
 use hc_core::plugin_health::{Knocked, KNOCKED_AT, KNOCKED_WINDOW};
 use hc_core::plugin_remediation::{Restart, KNOCKED_OFF_REASON};
 use hc_core::plugin_silence::{judge, Silent};
-use tokio::sync::watch;
+use std::sync::Arc;
+use tokio::sync::mpsc::Sender;
+use tokio::sync::{watch, RwLock};
 use tracing::warn;
 
 /// How often the broker's knock-offs are looked at.
@@ -36,6 +39,7 @@ pub fn spawn(
     knocked: KnockedOff,
     alerts: AlertsHandle,
     commands: PluginCommandChannels,
+    plugins: Arc<RwLock<HashMap<String, PluginRecord>>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
@@ -63,19 +67,33 @@ pub fn spawn(
                 .collect();
             alerts.set_knocked(recent.clone());
 
-            let channels = commands.read().await;
-            alerts.set_runs(channels.keys().cloned().collect());
-            for id in to_restart(&recent, &restarted, now, |id| channels.contains_key(id)) {
-                let Some(tx) = channels.get(&id) else {
+            // The plugins core is running now, with a sender for each, cloned
+            // so no lock is held while a send waits on a supervisor.
+            let running: HashMap<String, Sender<PluginCommand>> = {
+                let records = plugins.read().await;
+                let channels = commands.read().await;
+                channels
+                    .iter()
+                    .filter(|(id, _)| records.get(*id).is_some_and(supervised_and_running))
+                    .map(|(id, tx)| (id.clone(), tx.clone()))
+                    .collect()
+            };
+            alerts.set_runs(running.keys().cloned().collect());
+            for id in to_restart(&recent, &restarted, now, |id| running.contains_key(id)) {
+                let Some(tx) = running.get(&id) else {
                     continue;
                 };
                 warn!(
                     plugin_id = %id,
                     knocked_off = recent[&id].count,
                     "Plugin keeps being knocked off the broker by another connection under its id; \
-                     restarting it once in case that connection is its own"
+                     restarting it (at most once an hour) in case that connection is its own"
                 );
-                let sent = tx.send(PluginCommand::Restart).await.is_ok();
+                // `RestartIfRunning`, not `Restart`: a plugin stopped since the
+                // check above stays stopped. A full queue means its supervisor
+                // is busy with another command; the attempt counts either way,
+                // so it isn't tried again every pass.
+                let sent = tx.try_send(PluginCommand::RestartIfRunning).is_ok();
                 alerts.record_restart(
                     &id,
                     Restart {
@@ -84,12 +102,21 @@ pub fn spawn(
                         sent,
                     },
                 );
-                if sent {
-                    restarted.insert(id, now);
-                }
+                restarted.insert(id, now);
             }
         }
     });
+}
+
+/// Whether core's supervisor is running this plugin now: one core launches,
+/// and not stopped (by the operator, by being disabled and never started, or
+/// by being removed). `offline` counts: core is relaunching it after a crash.
+fn supervised_and_running(r: &PluginRecord) -> bool {
+    r.managed
+        && matches!(
+            r.status.as_str(),
+            "active" | "starting" | "not_responding" | "offline"
+        )
 }
 
 /// The plugins core runs that are being knocked off and haven't been
@@ -168,6 +195,7 @@ pub fn spawn_silence(
                         &devices,
                         &commands,
                         &alerts.last_heartbeats(),
+                        &alerts.last_ok_commands(),
                         now,
                         silent_after,
                     );
@@ -186,11 +214,13 @@ fn commanded_device(topic: &str) -> Option<&str> {
 }
 
 /// Every silent plugin, from `(device id, plugin id, last seen)` for each
-/// device, the commands sent, and each plugin's last heartbeat.
+/// device, the commands sent, each plugin's last heartbeat, and when a
+/// command to each plugin's devices was last confirmed.
 fn silent_plugins(
     devices: &[(String, String, DateTime<Utc>)],
     commands: &VecDeque<(String, DateTime<Utc>)>,
     heartbeats: &BTreeMap<String, DateTime<Utc>>,
+    answered: &BTreeMap<String, DateTime<Utc>>,
     now: DateTime<Utc>,
     silent_after: chrono::Duration,
 ) -> BTreeMap<String, Silent> {
@@ -211,6 +241,7 @@ fn silent_plugins(
             let cmds = sent.get(plugin).map(Vec::as_slice).unwrap_or_default();
             let s = judge(
                 last_seen,
+                answered.get(*plugin).copied(),
                 cmds,
                 heartbeats.get(*plugin).copied(),
                 now,
@@ -299,6 +330,7 @@ mod tests {
             &devices,
             &commands,
             &heartbeats,
+            &BTreeMap::new(),
             now,
             hc_core::plugin_silence::SILENT_AFTER,
         );
@@ -306,5 +338,37 @@ mod tests {
         assert_eq!(silent.keys().collect::<Vec<_>>(), ["plugin.hue"]);
         assert_eq!(silent["plugin.hue"].commands, 2);
         assert_eq!(silent["plugin.hue"].devices, 2);
+
+        // hue's devices answer with command results only: a confirmed
+        // command is word back.
+        let answered = BTreeMap::from([("plugin.hue".to_string(), now - m(9))]);
+        let silent = silent_plugins(
+            &devices,
+            &commands,
+            &heartbeats,
+            &answered,
+            now,
+            hc_core::plugin_silence::SILENT_AFTER,
+        );
+        assert!(silent.is_empty());
+    }
+
+    /// Only a plugin core's supervisor is running now gets the automatic
+    /// restart, and health's "homeCore restarts it".
+    #[test]
+    fn only_a_plugin_core_is_running_counts_as_run_by_core() {
+        let rec = |status: &str, managed: bool| {
+            let mut r = PluginRecord::managed_seed("plugin.x".into(), None, None, true, None);
+            r.status = status.into();
+            r.managed = managed;
+            r
+        };
+        for status in ["active", "starting", "not_responding", "offline"] {
+            assert!(supervised_and_running(&rec(status, true)), "{status}");
+        }
+        // Stopped by the operator, disabled and never started, or removed.
+        assert!(!supervised_and_running(&rec("stopped", true)));
+        // Run somewhere else.
+        assert!(!supervised_and_running(&rec("active", false)));
     }
 }

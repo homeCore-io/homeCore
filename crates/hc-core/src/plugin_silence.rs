@@ -9,6 +9,10 @@
 //! > `[alerts] plugin_silent_after_mins` says otherwise), and homeCore sent
 //! > its devices at least one command in that time, at least [`GRACE`] ago.
 //!
+//! A command the plugin confirmed counts as word back from its devices too
+//! (see [`crate::command_confirm`]): some answer only through a command
+//! result, never a state change, so their `last_seen` stays old.
+//!
 //! Quiet devices alone don't count: plenty of devices only speak when
 //! something changes, and a house can be still for hours. Commands that get
 //! no word back from any device do. One or two such commands make it
@@ -37,24 +41,27 @@ pub struct Silent {
     pub commands: usize,
     /// Its devices.
     pub devices: usize,
-    /// When any of its devices was last heard from.
+    /// When any of its devices was last heard from, or a command to them
+    /// last confirmed.
     pub last_seen: DateTime<Utc>,
     /// The window used.
     #[serde(skip)]
     pub silent_after: Duration,
 }
 
-/// Whether one plugin is silent, from its devices' `last_seen`, the times
-/// commands were sent to them, and its last heartbeat.
+/// Whether one plugin is silent, from its devices' `last_seen`, when a
+/// command to them was last confirmed (`answered`), the times commands were
+/// sent to them, and its last heartbeat.
 pub fn judge(
     last_seen: &[DateTime<Utc>],
+    answered: Option<DateTime<Utc>>,
     commands: &[DateTime<Utc>],
     heartbeat: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
     silent_after: Duration,
 ) -> Option<Silent> {
     let running = heartbeat.is_some_and(|h| now - h <= HEARTBEAT_FRESH);
-    let newest = *last_seen.iter().max()?;
+    let newest = (*last_seen.iter().max()?).max(answered.unwrap_or(DateTime::<Utc>::MIN_UTC));
     if !running || now - newest < silent_after {
         return None;
     }
@@ -109,25 +116,63 @@ mod tests {
     fn commands_with_no_word_back_make_a_plugin_silent() {
         let now = Utc::now();
         let seen = [now - mins(45), now - mins(50)];
-        let s = judge(&seen, &[now - mins(10)], Some(now), now, SILENT_AFTER).unwrap();
+        let s = judge(&seen, None, &[now - mins(10)], Some(now), now, SILENT_AFTER).unwrap();
         assert_eq!(s.commands, 1);
         assert_eq!(s.devices, 2);
         assert_eq!(s.problem().state, HealthState::Degraded);
 
         let many = [now - mins(20), now - mins(10), now - mins(5)];
-        let s = judge(&seen, &many, Some(now), now, SILENT_AFTER).unwrap();
+        let s = judge(&seen, None, &many, Some(now), now, SILENT_AFTER).unwrap();
         assert_eq!(s.problem().state, HealthState::Failing);
         assert_eq!(s.problem().count, Some(3));
+    }
+
+    /// Devices that answer only with a command result never update their
+    /// `last_seen`: a confirmed command is word back all the same.
+    #[test]
+    fn a_confirmed_command_is_word_back() {
+        let now = Utc::now();
+        let seen = [now - mins(300)];
+        let cmds = [now - mins(20), now - mins(10), now - mins(5)];
+        assert!(judge(
+            &seen,
+            Some(now - mins(5)),
+            &cmds,
+            Some(now),
+            now,
+            SILENT_AFTER
+        )
+        .is_none());
+        // Only the commands since the last confirmed one count.
+        let s = judge(
+            &seen,
+            Some(now - mins(15)),
+            &cmds,
+            Some(now),
+            now,
+            SILENT_AFTER,
+        );
+        assert!(s.is_none(), "answered 15 minutes ago is within the window");
+        let s = judge(
+            &seen,
+            Some(now - mins(40)),
+            &cmds,
+            Some(now),
+            now,
+            SILENT_AFTER,
+        )
+        .unwrap();
+        assert_eq!(s.commands, 3);
     }
 
     #[test]
     fn quiet_devices_alone_are_not_silent() {
         let now = Utc::now();
         let seen = [now - mins(300)];
-        assert!(judge(&seen, &[], Some(now), now, SILENT_AFTER).is_none());
+        assert!(judge(&seen, None, &[], Some(now), now, SILENT_AFTER).is_none());
         // Nor a command too new to have been answered.
         let fresh = [now - Duration::seconds(20)];
-        assert!(judge(&seen, &fresh, Some(now), now, SILENT_AFTER).is_none());
+        assert!(judge(&seen, None, &fresh, Some(now), now, SILENT_AFTER).is_none());
     }
 
     #[test]
@@ -135,12 +180,12 @@ mod tests {
         let now = Utc::now();
         let cmds = [now - mins(10)];
         let seen = [now - mins(45), now - mins(2)];
-        assert!(judge(&seen, &cmds, Some(now), now, SILENT_AFTER).is_none());
+        assert!(judge(&seen, None, &cmds, Some(now), now, SILENT_AFTER).is_none());
         let old = [now - mins(45)];
-        assert!(judge(&old, &cmds, Some(now - mins(10)), now, SILENT_AFTER).is_none());
-        assert!(judge(&old, &cmds, None, now, SILENT_AFTER).is_none());
+        assert!(judge(&old, None, &cmds, Some(now - mins(10)), now, SILENT_AFTER).is_none());
+        assert!(judge(&old, None, &cmds, None, now, SILENT_AFTER).is_none());
         // No devices: nothing to be silent about.
-        assert!(judge(&[], &cmds, Some(now), now, SILENT_AFTER).is_none());
+        assert!(judge(&[], None, &cmds, Some(now), now, SILENT_AFTER).is_none());
     }
 
     #[test]
@@ -148,7 +193,7 @@ mod tests {
         let now = Utc::now();
         let seen = [now - mins(12)];
         let cmds = [now - mins(5)];
-        assert!(judge(&seen, &cmds, Some(now), now, SILENT_AFTER).is_none());
-        assert!(judge(&seen, &cmds, Some(now), now, mins(10)).is_some());
+        assert!(judge(&seen, None, &cmds, Some(now), now, SILENT_AFTER).is_none());
+        assert!(judge(&seen, None, &cmds, Some(now), now, mins(10)).is_some());
     }
 }
