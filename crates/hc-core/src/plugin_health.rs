@@ -240,14 +240,14 @@ fn unconfirmed(
             HealthState::Degraded
         },
         message: if failing {
-            "Commands to its devices aren't working: none of the latest ones was followed by              a change on the device or a reply from the plugin."
+            "Commands to its devices aren't working: none of the latest ones was followed by a change on the device or a reply from the plugin."
                 .into()
         } else {
-            "Some commands to its devices didn't work: nothing changed on the device and the              plugin didn't reply."
+            "Some commands to its devices didn't work: nothing changed on the device and the plugin didn't reply."
                 .into()
         },
         remedy: Some(
-            "Check that the plugin can reach its devices or hub, and read its log. If it is              also being knocked off homeCore, deal with that first. Restarting the plugin              often clears a stuck connection."
+            "Check that the plugin can reach its devices or hub, and read its log. If it is also being knocked off homeCore, deal with that first. Restarting the plugin often clears a stuck connection."
                 .into(),
         ),
         source: "homecore".into(),
