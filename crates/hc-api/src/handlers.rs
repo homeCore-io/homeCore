@@ -647,8 +647,8 @@ pub async fn command_device(
     // A command to a device homeCore doesn't know went out on MQTT anyway and
     // answered "accepted", so a mistyped id looked like it worked. The spec
     // has always said 404.
-    match s.store.get_device(&id).await {
-        Ok(Some(_)) => {}
+    let device = match s.store.get_device(&id).await {
+        Ok(Some(d)) => d,
         Ok(None) => {
             return (
                 StatusCode::NOT_FOUND,
@@ -661,10 +661,25 @@ pub async fn command_device(
                 Json(json!({ "error": e.to_string() })),
             )
         }
-    }
+    };
     // The id the command, the state change it causes and anything that
     // follows from it carry in the event log, so a caller can follow it.
     let correlation_id = Uuid::new_v4().to_string();
+    // Held for confirmation before it goes (see hc_core::command_confirm):
+    // a command nothing acts on is announced as `device_command_unconfirmed`.
+    if let Some(alerts) = &s.alerts {
+        let sent = hc_core::command_confirm::Sent {
+            device_id: id.clone(),
+            device_name: Some(device.effective_name().to_string()),
+            plugin_id: device.plugin_id.clone(),
+            command: body.clone(),
+            source: "api".into(),
+            source_id: Some(claims.uid.clone()),
+            correlation_id: Some(correlation_id.clone()),
+        };
+        // Nobody waits on the answer here; the event and health carry it.
+        let _ = alerts.commands().track(sent);
+    }
     let change = DeviceChange::homecore("api")
         .with_actor(Some(claims.uid), Some(claims.sub))
         .with_correlation_id(Some(correlation_id.clone()));
@@ -675,10 +690,29 @@ pub async fn command_device(
         );
     }
 
-    (
-        StatusCode::ACCEPTED,
-        Json(json!({ "status": "accepted", "correlation_id": correlation_id })),
-    )
+    let mut out = json!({ "status": "accepted", "correlation_id": correlation_id });
+    if let Some(warning) = command_warning(&s, &device) {
+        out["warning"] = json!(warning);
+    }
+    (StatusCode::ACCEPTED, Json(out))
+}
+
+/// Why a command to `device` may not work, said at once to whoever sent it:
+/// its plugin isn't well (see `hc_core::plugin_health`). `None` when it is,
+/// or when the device isn't a plugin's.
+fn command_warning(s: &AppState, device: &hc_types::device::DeviceState) -> Option<String> {
+    let alerts = s.alerts.as_ref()?;
+    let health = alerts.plugin_health(&device.plugin_id);
+    let problem = health.failing().or(health.problems.first())?;
+    let how = match health.state {
+        hc_core::plugin_health::HealthState::Failing => "can't act on it",
+        _ => "may not act on it",
+    };
+    Some(format!(
+        "sent, but {} {how}: {}",
+        hc_core::alerts::plugin_name(&device.plugin_id),
+        problem.message
+    ))
 }
 
 pub(crate) async fn publish_device_command(
@@ -10345,11 +10379,13 @@ mod command_device_tests {
         let token = hc_auth::JwtService::new_hs256(SECRET, 24)
             .issue(&u.id.to_string(), &u.username, u.role, 0)
             .unwrap();
+        let alerts = hc_core::alerts::AlertsHandle::new();
         let state = crate::AppState::new(crate::AppStateParams::new(
             store,
             hc_core::EventBus::new(16),
             hc_auth::JwtService::new_hs256(SECRET, 24),
-        ));
+        ))
+        .with_alerts(alerts.clone());
         let app = crate::router(state, None);
 
         let call = |device: &str| {
@@ -10384,6 +10420,25 @@ mod command_device_tests {
         assert_eq!(body["status"], json!("accepted"));
         let cid = body["correlation_id"].as_str().expect("a correlation id");
         assert!(Uuid::parse_str(cid).is_ok(), "{cid}");
+        // Its plugin is well: no warning, and the command is held to see it work.
+        assert!(body.get("warning").is_none(), "{body}");
+        assert_eq!(alerts.commands().pending_count(), 1);
+
+        // Its plugin keeps being knocked off: still 202, with a warning.
+        let now = chrono::Utc::now();
+        alerts.set_knocked(std::collections::BTreeMap::from([(
+            "plugin.test".to_string(),
+            hc_core::plugin_health::Knocked {
+                count: 50,
+                first: now - chrono::Duration::seconds(60),
+                last: now,
+            },
+        )]));
+        let (st, body) = call("light_desk").await;
+        assert_eq!(st, StatusCode::ACCEPTED);
+        let warning = body["warning"].as_str().expect("a warning");
+        assert!(warning.starts_with("sent, but"), "{warning}");
+        assert!(warning.contains("can't act on it"), "{warning}");
 
         let (st, body) = call("light_dsek").await;
         assert_eq!(st, StatusCode::NOT_FOUND);

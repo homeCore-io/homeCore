@@ -171,6 +171,7 @@ pub fn event_device_id(event: &Event) -> Option<&str> {
         | Event::DeviceNameChanged { device_id, .. }
         | Event::DeviceSchemaChanged { device_id, .. }
         | Event::DeviceCommandSent { device_id, .. }
+        | Event::DeviceCommandUnconfirmed { device_id, .. }
         | Event::DeviceBatteryLow { device_id, .. }
         | Event::DeviceBatteryRecovered { device_id, .. }
         | Event::DeviceRemoved { device_id, .. }
@@ -203,6 +204,7 @@ pub fn event_type_name(event: &Event) -> &'static str {
         Event::RuleEvaluationFailed { .. } => "rule_evaluation_failed",
         Event::ActionFailed { .. } => "action_failed",
         Event::DeviceCommandSent { .. } => "device_command_sent",
+        Event::DeviceCommandUnconfirmed { .. } => "device_command_unconfirmed",
         Event::ModeChanged { .. } => "mode_changed",
         Event::TimerStateChanged { .. } => "timer_state_changed",
         Event::PluginCapabilities { .. } => "plugin_capabilities",

@@ -75,6 +75,49 @@ pub struct ActionTrace {
     pub outcome: ActionOutcome,
     /// Elapsed milliseconds for this action (including any nested work).
     pub duration_ms: u64,
+    /// How the commands this step sent settled (see
+    /// [`crate::command_confirm`]): `pending` until they have, for up to 5 s
+    /// after the run. Absent when it sent no tracked command. Added in core
+    /// 0.1.133.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<crate::command_confirm::StepConfirmation>,
+}
+
+impl ActionTrace {
+    /// Put how this step's commands settled into its outcome: a failure is
+    /// an error carrying the plugin's words, a command with no response a
+    /// warning saying "no state change followed within 5 s". What the step
+    /// already said is kept, first.
+    pub fn settle(&mut self, s: &crate::command_confirm::StepSettled) {
+        self.confirmation = Some(s.confirmation);
+        let mut added = s.failed.clone();
+        if !s.unconfirmed.is_empty() {
+            added.push(format!(
+                "{}: {}",
+                crate::command_confirm::UNCONFIRMED_MESSAGE,
+                s.unconfirmed.join(", ")
+            ));
+        }
+        if added.is_empty() {
+            return;
+        }
+        let added = added.join("; ");
+        let (before, error) = match &self.outcome {
+            ActionOutcome::Ok => (None, false),
+            ActionOutcome::Warning { message } => (Some(message.clone()), false),
+            ActionOutcome::Error { message } => (Some(message.clone()), true),
+            ActionOutcome::Skipped => return,
+        };
+        let message = match before {
+            Some(b) => format!("{b}; {added}"),
+            None => added,
+        };
+        self.outcome = if error || !s.failed.is_empty() {
+            ActionOutcome::Error { message }
+        } else {
+            ActionOutcome::Warning { message }
+        };
+    }
 }
 
 use crate::EventBus;
@@ -245,6 +288,32 @@ async fn publish_device_command(
 ) -> Result<()> {
     let topic = format!("homecore/devices/{device_id}/cmd");
     let payload = with_command_change_metadata(payload, &change);
+    // Held for confirmation before it goes, so a quick echo isn't missed.
+    if let Some(commands) = ctx.alerts.as_ref().map(|a| a.commands()) {
+        let device = match &ctx.state {
+            Some(store) => store.get_device(device_id).await.ok().flatten(),
+            None => None,
+        };
+        if let Some(device) = device {
+            let device_name = Some(device.effective_name().to_string());
+            let sent = crate::command_confirm::Sent {
+                device_id: device_id.to_string(),
+                device_name: device_name.clone(),
+                plugin_id: device.plugin_id.clone(),
+                command: payload.clone(),
+                source: "rule".into(),
+                source_id: Some(ctx.rule_id.to_string()),
+                correlation_id: ctx.correlation_id.clone(),
+            };
+            if let Some(rx) = commands.track(sent) {
+                ctx.confirm.sent(crate::command_confirm::Tracked {
+                    device_id: device_id.to_string(),
+                    device_name,
+                    rx,
+                });
+            }
+        }
+    }
     match &ctx.publish {
         Some(ph) => ph.publish(&topic, serde_json::to_vec(&payload)?).await?,
         None => warn!(device_id, "device command dropped — no publish handle"),
@@ -380,6 +449,9 @@ pub struct ExecutorContext {
     /// What the step running now sent that may not arrive: a command to a
     /// device whose plugin is failing. Taken when the step's trace is written.
     pub warnings: Arc<Mutex<Vec<String>>>,
+    /// The commands this run sent, to settle after it: see
+    /// [`crate::command_confirm`]. Shared with called rules, like `warnings`.
+    pub confirm: crate::command_confirm::RunConfirm,
 }
 
 impl ExecutorContext {
@@ -411,6 +483,7 @@ impl ExecutorContext {
             alerts: None,
             current_alert: Default::default(),
             warnings: Default::default(),
+            confirm: Default::default(),
         })
     }
 }
@@ -503,6 +576,7 @@ async fn execute_actions_at(
                     description,
                     outcome: ActionOutcome::Skipped,
                     duration_ms: 0,
+                    confirmation: None,
                 });
             }
             if ctx.log_actions {
@@ -760,12 +834,16 @@ async fn execute_one(
             }
         }
 
-        trace_buf.lock().unwrap().push(ActionTrace {
+        let mut buf = trace_buf.lock().unwrap();
+        // The commands this step sent settle against its place in the trace.
+        ctx.confirm.end_step(buf.len());
+        buf.push(ActionTrace {
             index: idx,
             action_type,
             description,
             outcome,
             duration_ms: trace_start.elapsed().as_millis() as u64,
+            confirmation: None,
         });
     }
 
@@ -1527,6 +1605,7 @@ fn run_single_action(
                             alerts: ctx.alerts.clone(),
                             current_alert: Default::default(),
                             warnings: ctx.warnings.clone(),
+                            confirm: ctx.confirm.clone(),
                         });
                         let sub_snapshot = snapshot_from_cache(&ctx.device_cache);
                         // Use execute_actions so per-action enabled flags are respected.
@@ -3713,5 +3792,60 @@ mod unwell_plugin_tests {
             other => panic!("expected a warning, got {other:?}"),
         }
         assert!(matches!(trace[1].outcome, ActionOutcome::Ok));
+    }
+
+    /// Each command a step sends to a plugin's device is held to see it
+    /// work, against that step's place in the trace; core's own devices
+    /// aren't.
+    #[tokio::test]
+    async fn a_step_s_commands_are_held_against_its_place_in_the_trace() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            dir.path().join("state.redb").to_str().unwrap(),
+            dir.path().join("history.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        for (id, plugin) in [("lamp", "plugin.hue"), ("timer_tea", "core.glue")] {
+            store
+                .upsert_device(&DeviceState::new(id, id, plugin))
+                .await
+                .unwrap();
+        }
+        let alerts = crate::alerts::AlertsHandle::new();
+        let trace = Arc::new(Mutex::new(Vec::new()));
+        let mut ctx = Arc::try_unwrap(ExecutorContext::for_test()).ok().unwrap();
+        ctx.state = Some(store.clone());
+        ctx.alerts = Some(alerts.clone());
+        ctx.trace = Some(Arc::clone(&trace));
+        let ctx = Arc::new(ctx);
+        let set = |id: &str| {
+            ra(Action::SetDeviceState {
+                device_id: id.into(),
+                state: serde_json::json!({"on": true}),
+                track_event_value: false,
+            })
+        };
+        execute_actions(
+            vec![set("timer_tea"), set("lamp")],
+            Arc::clone(&ctx),
+            empty_snapshot(),
+        )
+        .await
+        .unwrap();
+
+        let held = ctx.confirm.take();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].0, 1);
+        assert_eq!(held[0].1[0].device_id, "lamp");
+        assert_eq!(alerts.commands().pending_count(), 1);
+        alerts
+            .commands()
+            .state_seen("lamp", &serde_json::json!({"on": true}));
+        let settled = crate::command_confirm::settle(held).await;
+        assert_eq!(
+            settled[0].1.confirmation,
+            crate::command_confirm::StepConfirmation::Confirmed
+        );
     }
 }

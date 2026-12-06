@@ -845,6 +845,11 @@ paths:
             the command, the state change it causes and anything that follows
             from it carry in the event log (`GET /events`), so the caller can
             follow it.
+
+            A command to a plugin's device is then watched for 5 s: if the device reports no state
+            and its plugin doesn't say it acted (`cmd/result`), or the plugin
+            says it failed, a `device_command_unconfirmed` event follows, with
+            this `correlation_id`. Added in core 0.1.133.
           content:
             application/json:
               schema:
@@ -856,6 +861,15 @@ paths:
                   correlation_id:
                     type: string
                     format: uuid
+                  warning:
+                    type: string
+                    description: |
+                      Present when the device's plugin is not well (see
+                      `PluginHealth`), so a script hears at once that the
+                      command may not work: "sent, but Hue can't act on it:
+                      …" when it is failing, "… may not act on it: …" when
+                      degraded. The command was still sent. Added in core
+                      0.1.133.
         "404":
           description: No device with this id. Nothing was published.
           content:
@@ -2960,11 +2974,22 @@ paths:
         `devices:write`); to one who may only read them (`devices:read`), its
         secrets (codes, PINs, passwords, tokens) read `__redacted__`.
 
+        `device_command_unconfirmed` (added in core 0.1.133) says a command
+        sent to a plugin's device by a rule or `PATCH /devices/{id}/state`
+        was not seen to work: within 5 s the device reported no state and its
+        plugin sent no `cmd/result` (`status: unconfirmed`), or the plugin
+        said it failed (`status: failed`, its words in `message`, its `code`).
+        It carries `device_id`, `device_name`, `plugin_id`, `message`,
+        `command` (masked like `device_command_sent`), `source` (`rule` or
+        `api`), `source_id` (the rule's id or the user's), `correlation_id`
+        and `sent_at`. Same audience as `device_command_sent`.
+
         **Event types:** `device_state_changed`, `device_availability_changed`,
         `device_added`, `device_removed`, `device_metadata_changed`,
         `room_changed`, `room_removed`, `room_lights_changed`, `scene_changed`, `scene_removed`,
         `rotation_changed`, `rotation_removed`, `rotation_advanced`,
         `rule_changed`, `rule_removed`, `device_name_changed`, `device_schema_changed`, `device_command_sent`,
+        `device_command_unconfirmed`,
         `device_battery_low`, `device_battery_recovered`, `rule_fired`,
         `scene_activated`, `plugin_registered`, `plugin_offline`,
         `plugin_heartbeat`, `plugin_status_changed`, `plugin_capabilities`,
@@ -4951,6 +4976,17 @@ paths:
                           duration_ms:
                             type: integer
                             description: Elapsed milliseconds for this action, including nested work
+                          confirmation:
+                            type: string
+                            enum: [pending, confirmed, unconfirmed, failed]
+                            description: |
+                              How the commands this step sent to plugins' devices settled.
+                              `pending` for up to 5 s after the run; then the entry is
+                              updated (and only then stored): `unconfirmed` makes the
+                              outcome a `warning` "no state change followed within 5 s:
+                              {devices}", `failed` an `error` with each device and the
+                              plugin's words. Absent when the step sent no such command.
+                              The run is never held up waiting. Added in core 0.1.133.
                     eval_ms:
                       type: integer
                       description: Milliseconds spent evaluating conditions
@@ -11101,6 +11137,13 @@ components:
         that keeps being knocked off is restarted once an hour at most.
 
         Added in core 0.1.132.
+
+        `unconfirmed` (`source: homecore`, added in core 0.1.133): commands
+        to its devices aren't seen to work (no state report and no
+        `cmd/result` within 5 s, or a `cmd/result` saying it failed).
+        `degraded` when at least 3 of its last 10 commands in 15 minutes
+        went that way, `failing` when the latest 5 or more all did; `count`
+        is how many went wrong, `since` the first of them.
       required: [state, problems]
       properties:
         state:

@@ -396,6 +396,36 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         correlation_id: Option<String>,
     },
+    /// A command sent to a device was not seen to work: within 5 s the
+    /// device reported no state and its plugin didn't say it acted
+    /// (`status: "unconfirmed"`), or its plugin said it failed
+    /// (`status: "failed"`, with the plugin's words in `message`). Added in
+    /// core 0.1.133.
+    DeviceCommandUnconfirmed {
+        timestamp: DateTime<Utc>,
+        device_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plugin_id: Option<String>,
+        /// `unconfirmed` or `failed`.
+        status: String,
+        /// What happened, in plain words.
+        message: String,
+        /// The plugin's failure code, when it gave one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        /// The command as sent.
+        command: serde_json::Value,
+        /// What sent it ("rule", "api").
+        source: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        correlation_id: Option<String>,
+        /// When it was sent.
+        sent_at: DateTime<Utc>,
+    },
     /// A hub mode was turned on or off.
     ModeChanged {
         timestamp: DateTime<Utc>,
@@ -448,6 +478,7 @@ impl Event {
             | Event::RuleEvaluationFailed { timestamp, .. }
             | Event::ActionFailed { timestamp, .. }
             | Event::DeviceCommandSent { timestamp, .. }
+            | Event::DeviceCommandUnconfirmed { timestamp, .. }
             | Event::ModeChanged { timestamp, .. }
             | Event::TimerStateChanged { timestamp, .. }
             | Event::PluginHeartbeat { timestamp, .. }

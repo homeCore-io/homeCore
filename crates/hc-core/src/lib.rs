@@ -14,6 +14,7 @@ pub mod alert_links;
 pub mod alerts;
 pub mod battery_watcher;
 pub mod calendar_store;
+pub mod command_confirm;
 pub mod device_naming;
 pub mod engine;
 pub mod executor;
@@ -393,6 +394,12 @@ impl Core {
         let bridge_log_ring = self.log_ring.clone();
         let bridge_conversions = self.unit_conversions.clone();
         let bridge_management = self.management_responses.clone();
+        // Commands awaiting confirmation settle on state reports and results,
+        // and those not confirmed are announced on the public bus.
+        let bridge_commands = self.alerts.as_ref().map(|a| a.commands().clone());
+        if let Some(c) = &bridge_commands {
+            c.set_bus(self.pub_bus.clone());
+        }
         tokio::spawn(async move {
             loop {
                 let mut bridge = state_bridge::StateBridge::new(
@@ -418,6 +425,9 @@ impl Core {
                 }
                 if let Some(responses) = bridge_management.clone() {
                     bridge = bridge.with_management_responses(responses);
+                }
+                if let Some(c) = bridge_commands.clone() {
+                    bridge = bridge.with_commands(c);
                 }
 
                 let handle = tokio::spawn(bridge.run());

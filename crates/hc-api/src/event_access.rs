@@ -82,7 +82,9 @@ pub fn audience(event: &Event) -> Audience {
         | Event::TimerStateChanged { .. }
         | Event::ModeChanged { .. } => Audience::Scope(DEVICES),
 
-        Event::DeviceCommandSent { .. } => Audience::DeviceCommand,
+        Event::DeviceCommandSent { .. } | Event::DeviceCommandUnconfirmed { .. } => {
+            Audience::DeviceCommand
+        }
 
         // GET /alerts needs devices:read; what plugins report feeds it.
         Event::AlertRaised { .. }
