@@ -185,16 +185,20 @@ impl Connections {
 
     /// A newer connection took `client_id`: every older live one under it
     /// is being dropped.
+    ///
+    /// Only connections let in count, on both sides: one refused or denied
+    /// at login under the same id is still open for a moment but neither
+    /// took the id nor is being pushed off it. A login not checked at all (a
+    /// broker that asks for none) counts as let in.
     fn replaced(&self, client_id: &str) {
         let Ok(mut t) = self.0.lock() else { return };
-        let newest = t
-            .live
-            .values()
-            .filter(|c| c.client_id.as_deref() == Some(client_id))
-            .map(|c| c.id)
-            .max();
+        let holds = |c: &Connection| {
+            c.client_id.as_deref() == Some(client_id)
+                && !matches!(c.login, Some(Login::Refused | Login::Denied(_)))
+        };
+        let newest = t.live.values().filter(|c| holds(c)).map(|c| c.id).max();
         for c in t.live.values_mut() {
-            if c.client_id.as_deref() == Some(client_id) && Some(c.id) != newest {
+            if holds(c) && Some(c.id) != newest {
                 c.replaced = true;
             }
         }
@@ -505,10 +509,23 @@ impl DenyInner {
                 .collect(),
         };
         let tmp = path.with_extension("json.tmp");
+        // On disk before the rename, so a crash leaves the old list or the
+        // new one, never an empty file.
+        let write = |bytes: Vec<u8>| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, path)?;
+            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                // The rename itself; not every platform can open a directory.
+                let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+            }
+            Ok(())
+        };
         let res = serde_json::to_vec_pretty(&live)
             .map_err(std::io::Error::other)
-            .and_then(|bytes| std::fs::write(&tmp, bytes))
-            .and_then(|()| std::fs::rename(&tmp, path));
+            .and_then(write);
         if let Err(e) = res {
             tracing::warn!(path = %path.display(), error = %e, "couldn't save the broker deny list; it won't survive a restart");
         }
@@ -541,23 +558,29 @@ impl DenyList {
 
     /// Keep the list in `path` from now on, starting with the entries saved
     /// there that are still in force. A missing file is an empty list; one
-    /// that can't be read is logged and set aside as `<path>.bad`.
+    /// that can't be read or parsed is logged and set aside as
+    /// `<path>.bad`. If it can't even be set aside, the list isn't saved
+    /// this run, rather than written over a file someone may want back.
     pub fn kept_in(self, path: impl Into<std::path::PathBuf>) -> Self {
         let path = path.into();
-        let loaded: Saved = match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice(&bytes) {
-                Ok(v) => v,
+        let unreadable = |e: &dyn std::fmt::Display| -> bool {
+            tracing::warn!(path = %path.display(), error = %e, "the saved broker deny list can't be read; starting with none");
+            let bad = path.with_extension("json.bad");
+            match std::fs::rename(&path, &bad) {
+                Ok(()) => true,
                 Err(e) => {
-                    tracing::warn!(path = %path.display(), error = %e, "the saved broker deny list can't be read; starting with none");
-                    let _ = std::fs::rename(&path, path.with_extension("json.bad"));
-                    Saved::default()
+                    tracing::warn!(path = %path.display(), error = %e, "couldn't set the unreadable broker deny list aside; it won't be saved over, so changes to the list won't survive a restart");
+                    false
                 }
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Saved::default(),
-            Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "the saved broker deny list can't be read; starting with none");
-                Saved::default()
             }
+        };
+        let (loaded, keep): (Saved, bool) = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(v) => (v, true),
+                Err(e) => (Saved::default(), unreadable(&e)),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Saved::default(), true),
+            Err(e) => (Saved::default(), unreadable(&e)),
         };
         if let Ok(mut inner) = self.inner.lock() {
             let now = Utc::now();
@@ -573,7 +596,7 @@ impl DenyList {
                 })
                 .collect();
             inner.next = loaded.next;
-            inner.file = Some(path);
+            inner.file = keep.then_some(path);
         }
         self
     }
@@ -790,6 +813,18 @@ mod tests {
         std::fs::write(&file, b"not json").unwrap();
         assert!(DenyList::default().kept_in(&file).list().is_empty());
         assert!(dir.join("broker_deny.json.bad").exists());
+
+        // So is one that can't be read at all (here, a directory), and the
+        // next save doesn't go over it.
+        std::fs::remove_file(dir.join("broker_deny.json.bad")).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        std::fs::write(file.join("keep"), b"x").unwrap();
+        let d = DenyList::default().kept_in(&file);
+        assert!(d.list().is_empty());
+        assert!(dir.join("broker_deny.json.bad").join("keep").exists());
+        d.add(Some("a".into()), None, Duration::hours(1), None, None)
+            .unwrap();
+        assert_eq!(DenyList::default().kept_in(&file).list().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -836,5 +871,26 @@ mod tests {
             .starts_with("knocked off"));
         assert_eq!(recent[0].peer.unwrap().port(), 5000);
         assert_eq!(c.live().len(), 1);
+    }
+
+    /// A newer login refused under the same id took nothing: the one let in
+    /// before it is not the one being dropped.
+    #[test]
+    fn a_refused_login_does_not_replace_the_one_let_in() {
+        let c = Connections::new();
+        let old = c.opened(1, None);
+        let held = c.opened(2, None);
+        let refused = c.opened(3, None);
+        for id in [old, held, refused] {
+            c.with_live(id, |x| x.client_id = Some("plugin.hue".into()));
+        }
+        c.note_login(old, "plugin.hue", Login::Accepted);
+        c.note_login(held, "plugin.hue", Login::Accepted);
+        c.note_login(refused, "plugin.hue", Login::Denied("deny-1".into()));
+        c.replaced("plugin.hue");
+        let replaced = |id: u64| c.live().iter().find(|x| x.id == id).unwrap().replaced;
+        assert!(replaced(old));
+        assert!(!replaced(held));
+        assert!(!replaced(refused));
     }
 }

@@ -120,7 +120,7 @@ pub fn health(plugin_id: &str, plugins: &PluginAlerts, now: DateTime<Utc>) -> Pl
         }
     }
     problems.extend(watched(plugin_id, plugins, now));
-    let problems = one_cause_once(problems);
+    let problems = one_cause_once(problems, knocked_lately(plugin_id, plugins, now));
     let state = problems
         .iter()
         .map(|p| p.state)
@@ -170,13 +170,48 @@ fn watched(plugin_id: &str, plugins: &PluginAlerts, now: DateTime<Utc>) -> Vec<H
 /// again: what [`KNOCKED_OFF`] says, seen from inside the plugin.
 pub const CONNECTION_REPLACED: &str = "connection_replaced";
 
+/// The three signs of one connection cause, each of which can come and go
+/// during one fight: see [`one_cause_once`].
+pub const CONNECTION_CODES: [&str; 3] = [
+    crate::plugin_identity::DUPLICATE_INSTANCE,
+    KNOCKED_OFF,
+    CONNECTION_REPLACED,
+];
+
+/// The one alert id for a plugin's connection cause, whichever of
+/// [`CONNECTION_CODES`] is saying it: so the alert isn't raised afresh (and
+/// notified again, and its acknowledgement lost) each time the most telling
+/// sign changes.
+pub const CONNECTION_ALERT: &str = "connection";
+
+/// Whether the broker knocked `plugin_id` off within the last
+/// [`KNOCKED_WINDOW`] and one heartbeat interval: the plugin's own
+/// `connection_replaced` notice lasts that much longer than the knock-offs.
+fn knocked_lately(plugin_id: &str, plugins: &PluginAlerts, now: DateTime<Utc>) -> bool {
+    let interval = plugins.instances.get(plugin_id).map_or(
+        crate::plugin_identity::DEFAULT_INTERVAL,
+        crate::plugin_identity::Instances::interval,
+    );
+    plugins
+        .last_knocked
+        .get(plugin_id)
+        .is_some_and(|last| now - *last <= KNOCKED_WINDOW + interval)
+}
+
 /// Two copies of a plugin running at once show three ways: core sees two
 /// instances (`duplicate_instance`), the broker knocks each off
 /// ([`KNOCKED_OFF`]), and the plugin notices it ([`CONNECTION_REPLACED`]).
 /// One cause is said once, by the most telling of them: `duplicate_instance`
 /// names the processes, being knocked off says something else has the id,
-/// and the plugin's own notice is the last resort.
-fn one_cause_once(problems: Vec<HealthProblem>) -> Vec<HealthProblem> {
+/// and the plugin's own notice is the last resort. The notice is left out
+/// while the broker knocked the plugin off lately at all (`knocked_lately`),
+/// since it says no more than that and outlives it.
+///
+/// Commands not working ([`UNCONFIRMED`]) and devices gone quiet
+/// ([`crate::plugin_silence::SILENT`]) are usually consequences of that
+/// cause. They stay listed, but raise no alert of their own while it is
+/// present: see [`alerts`].
+fn one_cause_once(problems: Vec<HealthProblem>, knocked_lately: bool) -> Vec<HealthProblem> {
     let has = |code: &str| problems.iter().any(|p| p.code == code);
     let duplicate = has(crate::plugin_identity::DUPLICATE_INSTANCE);
     let knocked = has(KNOCKED_OFF);
@@ -184,10 +219,16 @@ fn one_cause_once(problems: Vec<HealthProblem>) -> Vec<HealthProblem> {
         .into_iter()
         .filter(|p| match p.code.as_str() {
             KNOCKED_OFF => !duplicate,
-            CONNECTION_REPLACED => !duplicate && !knocked,
+            CONNECTION_REPLACED => !duplicate && !knocked && !knocked_lately,
             _ => true,
         })
         .collect()
+}
+
+/// Whether `code` is a consequence of a connection cause, raising no alert
+/// of its own while one is present.
+fn follows_from_connection(code: &str) -> bool {
+    code == UNCONFIRMED || code == crate::plugin_silence::SILENT
 }
 
 fn not_running(down: Option<&Down>, runs: bool, now: DateTime<Utc>) -> Option<HealthProblem> {
@@ -230,8 +271,8 @@ fn knocked_off(k: Option<&Knocked>, runs: bool, now: DateTime<Utc>) -> Option<He
             .into(),
         remedy: Some(if runs {
             "Another copy of this plugin, or something else using its id, is connected to \
-             homeCore's broker. Find it and stop it. homeCore restarts the plugin once in case \
-             the other connection is its own."
+             homeCore's broker. Find it and stop it. In case the other connection is the \
+             plugin's own, homeCore restarts the plugin, at most once an hour."
                 .into()
         } else {
             "Another copy of this plugin, or something else using its id, is connected to \
@@ -271,7 +312,14 @@ fn unconfirmed(
     if bad.len() < UNCONFIRMED_DEGRADED_AT {
         return None;
     }
-    let failing = recent.len() >= UNCONFIRMED_FAILING_AT && recent.iter().all(|o| !o.ok);
+    // The newest few, all gone wrong: a confirmed one before them doesn't
+    // make it work now. `recent` is oldest first.
+    let failing = recent.len() >= UNCONFIRMED_FAILING_AT
+        && recent
+            .iter()
+            .rev()
+            .take(UNCONFIRMED_FAILING_AT)
+            .all(|o| !o.ok);
     Some(HealthProblem {
         code: UNCONFIRMED.into(),
         state: if failing {
@@ -313,9 +361,13 @@ fn from_notice(n: &PluginNotice) -> Option<HealthProblem> {
     })
 }
 
-/// The alerts health calls for: a plugin being knocked off, and a plugin
-/// saying it can't work (an error notice) that hasn't raised an alert of its
-/// own for it. Not running has its own alert already (`offline:`).
+/// The alerts health calls for: each failing problem except not running,
+/// which has its own alert already (`offline:`), and a plugin's error notice
+/// it has raised an alert of its own for. Ids are
+/// `plugin_health:{plugin}:{code}`, but the three signs of a connection
+/// cause ([`CONNECTION_CODES`]) share `plugin_health:{plugin}:connection`,
+/// carrying the most telling one's words, and while that cause is present
+/// `unconfirmed` and `silent` raise none (they stay in the plugin's health).
 pub fn alerts(
     plugins: &PluginAlerts,
     active: &BTreeMap<String, Alert>,
@@ -323,15 +375,28 @@ pub fn alerts(
 ) -> BTreeMap<String, Alert> {
     let mut out = BTreeMap::new();
     for (plugin_id, h) in all_unwell(plugins, now) {
+        let connection = h
+            .problems
+            .iter()
+            .any(|p| CONNECTION_CODES.contains(&p.code.as_str()));
         for p in h
             .problems
             .iter()
             .filter(|p| p.state == HealthState::Failing)
         {
-            if p.code == NOT_RUNNING || says_so_itself(plugins, &plugin_id, &p.code) {
+            if p.code == NOT_RUNNING
+                || (connection && follows_from_connection(&p.code))
+                || says_so_itself(plugins, &plugin_id, &p.code)
+            {
                 continue;
             }
-            let id = format!("plugin_health:{plugin_id}:{}", p.code);
+            // `one_cause_once` leaves at most one of the connection codes.
+            let topic = if CONNECTION_CODES.contains(&p.code.as_str()) {
+                CONNECTION_ALERT
+            } else {
+                p.code.as_str()
+            };
+            let id = format!("plugin_health:{plugin_id}:{topic}");
             let name = crate::alerts::plugin_name(&plugin_id);
             let alert = Alert {
                 raised_at: active
@@ -346,7 +411,7 @@ pub fn alerts(
                 severity: AlertSeverity::Error,
                 acknowledged: None,
                 plugin_id: Some(plugin_id.clone()),
-                topic: Some(p.code.clone()),
+                topic: Some(topic.to_string()),
                 key: None,
                 action: None,
                 device_plugin_id: Some(plugin_id.clone()),
@@ -462,7 +527,7 @@ mod tests {
             ids,
             [
                 "plugin_health:plugin.hue:bridge_unreachable_x",
-                "plugin_health:plugin.hue:knocked_off"
+                "plugin_health:plugin.hue:connection"
             ]
         );
         assert_eq!(a.values().next().unwrap().severity, AlertSeverity::Error);
@@ -566,25 +631,77 @@ mod tests {
         let codes = |ps: Vec<HealthProblem>| ps.into_iter().map(|p| p.code).collect::<Vec<_>>();
         let dup = crate::plugin_identity::DUPLICATE_INSTANCE;
         assert_eq!(
-            codes(one_cause_once(vec![
-                problem(KNOCKED_OFF),
-                problem(UNCONFIRMED),
-                problem(CONNECTION_REPLACED),
-                problem(dup),
-            ])),
+            codes(one_cause_once(
+                vec![
+                    problem(KNOCKED_OFF),
+                    problem(UNCONFIRMED),
+                    problem(CONNECTION_REPLACED),
+                    problem(dup),
+                ],
+                true
+            )),
             vec![UNCONFIRMED, dup]
         );
         assert_eq!(
-            codes(one_cause_once(vec![
-                problem(KNOCKED_OFF),
-                problem(CONNECTION_REPLACED)
-            ])),
+            codes(one_cause_once(
+                vec![problem(KNOCKED_OFF), problem(CONNECTION_REPLACED)],
+                true
+            )),
             vec![KNOCKED_OFF]
         );
         assert_eq!(
-            codes(one_cause_once(vec![problem(CONNECTION_REPLACED)])),
+            codes(one_cause_once(vec![problem(CONNECTION_REPLACED)], false)),
             vec![CONNECTION_REPLACED]
         );
+        // Knocked off lately, though no longer a fight: the notice says no more.
+        assert!(one_cause_once(vec![problem(CONNECTION_REPLACED)], true).is_empty());
+    }
+
+    fn error(code: &str) -> PluginNotice {
+        PluginNotice::error(code, "Another connection keeps replacing this one")
+    }
+
+    /// One fight's signs come and go; its alert stays the same one, carrying
+    /// the most telling sign's words, and commands not working (a
+    /// consequence) raise none of their own meanwhile.
+    #[test]
+    fn one_fight_is_one_alert_whichever_sign_says_it() {
+        let now = Utc::now();
+        let id = "plugin_health:plugin.hue:connection";
+        let mut p = PluginAlerts::default();
+        p.record_knocked(BTreeMap::from([("plugin.hue".into(), knocked(150, now))]));
+        p.commands.insert(
+            "plugin.hue".into(),
+            (0..5)
+                .map(|i| crate::command_confirm::CommandOutcome {
+                    at: now - Duration::seconds(10 - i),
+                    ok: false,
+                })
+                .collect(),
+        );
+        let a = alerts(&p, &BTreeMap::new(), now);
+        assert_eq!(a.keys().collect::<Vec<_>>(), [id]);
+        assert_eq!(a[id].topic.as_deref(), Some(CONNECTION_ALERT));
+        assert!(a[id].message.contains("knocked off"), "{}", a[id].message);
+        // Still listed in its health.
+        assert!(health("plugin.hue", &p, now)
+            .problems
+            .iter()
+            .any(|q| q.code == UNCONFIRMED));
+
+        // The knock-offs drop out of the window; the plugin's own notice is
+        // still up a heartbeat later. Not said while it was knocked off lately.
+        let later = now + Duration::minutes(5) + Duration::seconds(10);
+        p.commands.clear();
+        p.record_knocked(BTreeMap::new());
+        p.notices
+            .insert("plugin.hue".into(), vec![error(CONNECTION_REPLACED)]);
+        assert!(alerts(&p, &BTreeMap::new(), later).is_empty());
+        // Long after, the notice alone says it, under the same id.
+        let much_later = now + Duration::minutes(7);
+        let a = alerts(&p, &BTreeMap::new(), much_later);
+        assert_eq!(a.keys().collect::<Vec<_>>(), [id]);
+        assert_eq!(a[id].topic.as_deref(), Some(CONNECTION_ALERT));
     }
 
     fn with_commands(oks: &[bool], now: DateTime<Utc>) -> PluginAlerts {
@@ -624,8 +741,11 @@ mod tests {
     #[test]
     fn every_one_of_the_last_five_unconfirmed_is_failing_and_an_alert() {
         let now = Utc::now();
+        // A confirmed one before the newest five doesn't save it.
         let p = with_commands(&[true, false, false, false, false, false], now);
-        // The confirmed one is among the recent ones: not all went wrong.
+        assert_eq!(health("plugin.hue", &p, now).state, HealthState::Failing);
+        // One confirmed among the newest five does.
+        let p = with_commands(&[false, false, true, false, false, false], now);
         assert_eq!(health("plugin.hue", &p, now).state, HealthState::Degraded);
         let p = with_commands(&[false; 5], now);
         let h = health("plugin.hue", &p, now);

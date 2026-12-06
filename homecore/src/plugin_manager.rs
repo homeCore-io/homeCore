@@ -159,7 +159,7 @@ async fn supervise(
                         }
                         Some(PluginCommand::Stop) => {} // already stopped
                         // Settings changed while stopped: it reads them when it starts.
-                        Some(PluginCommand::Reload) => {}
+                        Some(PluginCommand::Reload | PluginCommand::RestartIfRunning) => {}
                         None => return, // channel closed
                     }
                 }
@@ -377,7 +377,7 @@ async fn supervise(
                         stopped_by_command = true;
                         started_at.elapsed()
                     }
-                    Some(PluginCommand::Restart | PluginCommand::Reload) => {
+                    Some(PluginCommand::Restart | PluginCommand::Reload | PluginCommand::RestartIfRunning) => {
                         info!(plugin_id = %entry.id, "Restart command received — killing plugin");
                         kill_child(&mut child, &entry.id).await;
                         backoff_secs = MIN_BACKOFF;
@@ -544,7 +544,7 @@ async fn backoff_sleep(
         _ = tokio::time::sleep(Duration::from_secs(secs)) => Backoff::Over,
         cmd = cmd_rx.recv() => {
             match cmd {
-                Some(PluginCommand::Start | PluginCommand::Restart | PluginCommand::Reload) => Backoff::Over,
+                Some(PluginCommand::Start | PluginCommand::Restart | PluginCommand::Reload | PluginCommand::RestartIfRunning) => Backoff::Over,
                 // A crash-looping plugin stopped by hand (or uninstalled, which
                 // stops it first) used to be relaunched here regardless.
                 Some(PluginCommand::Stop) => Backoff::Stopped,
@@ -568,7 +568,7 @@ async fn wait_while_stopped(
                     Some(PluginCommand::Start | PluginCommand::Restart) => return true,
                     Some(PluginCommand::Stop) => {} // already stopped
                     // Settings changed while stopped: it reads them when it starts.
-                    Some(PluginCommand::Reload) => {}
+                    Some(PluginCommand::Reload | PluginCommand::RestartIfRunning) => {}
                     None => return false,
                 }
             }
@@ -814,9 +814,11 @@ mod reload_tests {
 
         // Turned off at startup.
         cmd_tx.send(PluginCommand::Reload).await.unwrap();
+        // Nor core's own knocked-off restart.
+        cmd_tx.send(PluginCommand::RestartIfRunning).await.unwrap();
         assert!(
             !launched(&mark, Duration::from_millis(600)).await,
-            "a reload started a turned-off plugin"
+            "a reload or a restart-if-running started a turned-off plugin"
         );
 
         cmd_tx.send(PluginCommand::Start).await.unwrap();
@@ -825,14 +827,24 @@ mod reload_tests {
             "start did not launch it"
         );
 
+        // Running, a restart-if-running relaunches it.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        std::fs::remove_file(&mark).unwrap();
+        cmd_tx.send(PluginCommand::RestartIfRunning).await.unwrap();
+        assert!(
+            launched(&mark, Duration::from_secs(10)).await,
+            "restart-if-running did not relaunch a running plugin"
+        );
+
         // Stopped by hand.
         cmd_tx.send(PluginCommand::Stop).await.unwrap();
         tokio::time::sleep(SHUTDOWN_GRACE + Duration::from_millis(500)).await;
         std::fs::remove_file(&mark).unwrap();
         cmd_tx.send(PluginCommand::Reload).await.unwrap();
+        cmd_tx.send(PluginCommand::RestartIfRunning).await.unwrap();
         assert!(
             !launched(&mark, Duration::from_millis(600)).await,
-            "a reload started a stopped plugin"
+            "a reload or a restart-if-running started a stopped plugin"
         );
 
         cmd_tx.send(PluginCommand::Start).await.unwrap();

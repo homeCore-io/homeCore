@@ -4996,12 +4996,13 @@ pub async fn deregister_plugin(
 ) -> impl IntoResponse {
     // 1. Stop the managed child if we supervise it (best-effort). Stopping first
     //    prevents the plugin re-registering devices we're about to delete.
-    let stopped = {
-        let cmds = s.plugin_commands.read().await;
-        match cmds.get(&id) {
-            Some(tx) => tx.send(crate::PluginCommand::Stop).await.is_ok(),
-            None => false,
-        }
+    //    Its channel goes too: after the Stop its supervisor sees the channel
+    //    close and ends, and nothing (core's own knocked-off restart, a start
+    //    from the API) can reach it afterwards. A reinstall makes a new one.
+    let removed_tx = s.plugin_commands.write().await.remove(&id);
+    let stopped = match removed_tx {
+        Some(tx) => tx.send(crate::PluginCommand::Stop).await.is_ok(),
+        None => false,
     };
 
     // 2. Unregister its devices (no ghosts; emits device_deleted per device).

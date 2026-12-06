@@ -5,8 +5,8 @@
 //! plugin, each heard from within the last two heartbeat intervals, whose
 //! heartbeats overlap — each was heard again after the other first was.
 //! A restart does not count: the old copy's last beat comes before the new
-//! copy's first. The interval is the gap between one copy's beats (30 s
-//! when not yet known).
+//! copy's first. The interval is the longest gap between one copy's beats,
+//! early beats under 5 s left out (30 s when not yet known).
 
 use std::collections::BTreeMap;
 
@@ -19,6 +19,9 @@ use crate::plugin_health::{HealthProblem, HealthState};
 pub const DUPLICATE_INSTANCE: &str = "duplicate_instance";
 /// The heartbeat interval assumed until one is seen.
 pub const DEFAULT_INTERVAL: Duration = Duration::seconds(30);
+/// Gaps between one copy's beats shorter than this are early beats, not
+/// its interval.
+pub const MIN_GAP: Duration = Duration::seconds(5);
 /// How long a copy not heard from is remembered.
 pub const KEPT_FOR: Duration = Duration::minutes(10);
 
@@ -30,7 +33,10 @@ pub struct Seen {
     pub pid: Option<u32>,
     pub first_seen: DateTime<Utc>,
     pub last_seen: DateTime<Utc>,
-    /// The gap between its last two heartbeats.
+    /// The longest gap seen between two of its heartbeats, leaving out
+    /// those under [`MIN_GAP`]: the SDK sends an early one when a notice
+    /// changes, and taking that as the interval would let a duplicate clear
+    /// mid-fight.
     #[serde(skip)]
     pub gap: Option<Duration>,
 }
@@ -57,7 +63,10 @@ impl Instances {
         };
         match self.seen.get_mut(&id) {
             Some(s) => {
-                s.gap = Some(at - s.last_seen);
+                let gap = at - s.last_seen;
+                if gap >= MIN_GAP {
+                    s.gap = Some(s.gap.map_or(gap, |g| g.max(gap)));
+                }
                 s.last_seen = at;
                 s.pid = inst.pid.or(s.pid);
                 false
@@ -78,14 +87,15 @@ impl Instances {
         }
     }
 
-    /// The heartbeat interval: the longest gap seen between one copy's beats.
+    /// The heartbeat interval: the longest gap seen between one copy's beats
+    /// (early beats left out, see [`Seen::gap`]).
     pub fn interval(&self) -> Duration {
         self.seen
             .values()
             .filter_map(|s| s.gap)
             .max()
             .unwrap_or(DEFAULT_INTERVAL)
-            .clamp(Duration::seconds(5), Duration::minutes(5))
+            .clamp(MIN_GAP, Duration::minutes(5))
     }
 
     /// The copies running at once, oldest first: empty unless there are two
@@ -179,6 +189,32 @@ mod tests {
         );
     }
 
+    /// An early heartbeat (the SDK sends one a second after a notice
+    /// changes, as being knocked off does) mustn't shrink the interval and
+    /// clear the duplicate mid-fight.
+    #[test]
+    fn an_early_heartbeat_does_not_clear_a_duplicate() {
+        let t0 = Utc::now() - Duration::minutes(3);
+        let s = Duration::seconds;
+        let mut i = Instances::default();
+        let mut beats: Vec<(i64, &str)> = [0, 30, 60, 61]
+            .into_iter()
+            .map(|t| (t, "aaaa"))
+            .chain([7, 37, 67, 68].into_iter().map(|t| (t, "bbbb")))
+            .collect();
+        beats.sort();
+        for (t, id) in beats {
+            i.beat(&hb(id, if id == "aaaa" { 10 } else { 20 }), t0 + s(t));
+        }
+        assert_eq!(i.interval(), s(30));
+        for now in 69..=120 {
+            assert!(
+                i.duplicate(t0 + s(now)).is_some(),
+                "duplicate cleared at t={now}"
+            );
+        }
+    }
+
     #[test]
     fn a_restart_is_not_a_duplicate() {
         let t0 = Utc::now() - Duration::minutes(3);
@@ -257,8 +293,9 @@ mod health_tests {
         let h = health("plugin.hue", &p, now);
         assert_eq!(h.state, HealthState::Failing);
         assert_eq!(h.problems[0].code, DUPLICATE_INSTANCE);
-        assert!(alerts(&p, &BTreeMap::new(), now)
-            .contains_key("plugin_health:plugin.hue:duplicate_instance"));
+        assert!(
+            alerts(&p, &BTreeMap::new(), now).contains_key("plugin_health:plugin.hue:connection")
+        );
     }
 
     #[test]
@@ -267,6 +304,7 @@ mod health_tests {
         let mut p = PluginAlerts::default();
         let s = judge(
             &[now - Duration::minutes(40)],
+            None,
             &[now - Duration::minutes(5)],
             Some(now),
             now,

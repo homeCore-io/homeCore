@@ -814,6 +814,7 @@ async fn main() -> Result<()> {
         knocked_off.clone(),
         alerts.clone(),
         plugin_commands.clone(),
+        plugin_registry.clone(),
         shutdown_rx.clone(),
     );
     plugin_health_watch::spawn_silence(

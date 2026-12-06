@@ -5832,8 +5832,12 @@ paths:
         or, with both, that client id from that address. Checked at login,
         so **a connection already up stays up until it next reconnects**;
         one knocking a plugin off reconnects within seconds. homeCore's own
-        connection (`internal.core`) is never refused, whatever the entry.
-        An address entry can't apply to a connection whose address the
+        connection (`internal.core`) is never refused, whatever the entry,
+        nor is core logging in as itself under another client id to take it
+        over. An entry with only an address can't be this machine's own
+        (loopback, or one of its interfaces): every plugin homeCore runs
+        connects from it, so that is refused with a 400 saying so; give the
+        client id as well. An address entry can't apply to a connection whose address the
         broker's log didn't give. The list is kept on disk
         (`broker_deny.json` beside the state database), so restarting
         homeCore keeps it.
@@ -5868,7 +5872,7 @@ paths:
                   example: old copy of hc-hue in a leftover container
       responses:
         "201":
-          description: Added. Carries `enforced` beside the entry.
+          description: Added. Carries `enforced` and `note` beside the entry.
           content:
             application/json:
               schema:
@@ -5878,8 +5882,16 @@ paths:
                     properties:
                       enforced:
                         type: boolean
+                      note:
+                        type: string
+                        description: |
+                          What the entry does, in plain words, to show as is:
+                          that a client connected now stays connected until
+                          it next logs in, and, when `enforced` is false,
+                          that nothing will be refused because the broker
+                          asks for no logins.
         "400":
-          description: Neither a client id nor an address, an address that isn't one, a duration out of range, or homeCore's own client id
+          description: Neither a client id nor an address, an address that isn't one, an address alone that is this machine's own, a duration out of range, or homeCore's own client id
         "403":
           description: Not an admin
         "503":
@@ -11806,11 +11818,12 @@ components:
         minutes). The plugin's own `warning` and `error` notices are
         repeated here as `degraded` and `failing` (`source: plugin`).
 
-        A failing plugin raises an alert (`plugin_health:{plugin}:{code}`),
-        except `not_running`, which has its own (`offline:{plugin}`), and a
-        notice the plugin already raises an alert for. A rule step that
-        sends to its devices is recorded as `warning`. A plugin core runs
-        that keeps being knocked off is restarted once an hour at most.
+        A failing plugin raises an alert (`plugin_health:{plugin}:{code}`;
+        see below for `connection`), except `not_running`, which has its own
+        (`offline:{plugin}`), and a notice the plugin already raises an alert
+        for. A rule step that sends to its devices is recorded as `warning`.
+        A plugin core is running that keeps being knocked off is restarted
+        once an hour at most.
 
         Added in core 0.1.132.
 
@@ -11826,25 +11839,37 @@ components:
           least one device, none of its devices has been heard from (its
           `last_seen`) in the last 30 minutes (`[alerts]
           plugin_silent_after_mins`), and homeCore sent its devices at least
-          one command in that time, a minute or more ago. Quiet devices alone
-          never count. Degraded with 1 or 2 such commands, failing with 3 or
+          one command in that time, a minute or more ago. A command homeCore
+          confirmed (a state change or a `cmd/result`) counts as hearing from
+          its devices. Quiet devices alone never count. Degraded with 1 or 2 such commands, failing with 3 or
           more (`count`); `since` is when a device was last heard from.
         - `unconfirmed`: commands
           to its devices aren't seen to work (nothing confirmed them in time —
           see `device_command_unconfirmed` — or a `cmd/result` saying they
           failed). Only commands homeCore can expect to see answered count.
           `degraded` when at least 3 of its last 10 commands in 15 minutes
-          went that way, `failing` when the latest 5 or more all did; `count`
+          went that way, `failing` when the newest 5 all did; `count`
           is how many went wrong, `since` the first of them.
 
         Two copies of a plugin running at once is one cause, said once:
         `duplicate_instance` when core can see both copies, otherwise
         `knocked_off`, otherwise the plugin's own `connection_replaced`
-        notice. The others are left out while it shows.
+        notice. The others are left out while it shows, and
+        `connection_replaced` is also left out while the broker has knocked
+        the plugin off at all in the last 5 minutes and one heartbeat
+        interval (it says no more than that, and outlives it). Which of the
+        three says it can change during one fight, so they share one alert,
+        `plugin_health:{plugin}:connection` (`topic: connection`), carrying
+        the words of whichever is saying it: it isn't raised afresh, notified
+        again or un-acknowledged when that changes. While that cause shows,
+        `unconfirmed` and `silent` (usually its consequences) stay in
+        `problems` but raise no alert of their own.
 
         `not_running` and `knocked_off` say homeCore restarts the plugin only
-        when homeCore runs it (its `[[plugins]]`); for one run elsewhere they
-        say so and that homeCore can't restart it.
+        when homeCore is running it (one of its `[[plugins]]`, not stopped);
+        for one run elsewhere they say so and that homeCore can't restart it.
+        homeCore never restarts by itself a plugin that was stopped,
+        disabled or removed.
 
         And `remediation`: the last time homeCore restarted the plugin by
         itself, in the last 24 hours.

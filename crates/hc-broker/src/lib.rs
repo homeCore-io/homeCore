@@ -71,7 +71,17 @@ async fn check_login(
     // where it comes from, when the log said so.
     let conn = watch.connections.current();
     let peer = conn.and_then(|c| watch.connections.peer_of(c));
-    if let Some(entry) = watch.deny.refuses(&client_id, peer.map(|p| p.ip())) {
+    // Core itself logs in under another client id to take it over
+    // (`hc_mqtt_client::take_over`): its user is core's own, and with the
+    // right password it is never refused, whatever the deny list says of
+    // the client id or the address. A wrong password still fails below.
+    let core_itself = watch.deny.is_protected(&user);
+    let denied = if core_itself {
+        None
+    } else {
+        watch.deny.refuses(&client_id, peer.map(|p| p.ip()))
+    };
+    if let Some(entry) = denied {
         tracing::warn!(
             %client_id,
             peer = ?peer,
@@ -615,6 +625,42 @@ mod tests {
             )
             .await
         );
+    }
+
+    /// Core takes a client id over by logging in under it as itself: the
+    /// deny list refusing that client id mustn't stop it, but a wrong
+    /// password still does.
+    #[tokio::test]
+    async fn cores_own_take_over_is_never_denied() {
+        let watch = BrokerWatch {
+            deny: DenyList::protecting(["internal.core"]),
+            ..BrokerWatch::default()
+        };
+        watch
+            .deny
+            .add(
+                Some("plugin.hue".into()),
+                None,
+                chrono::Duration::hours(1),
+                None,
+                None,
+            )
+            .unwrap();
+        let l = live("plugin.hue", "secret");
+        let f = fixed();
+        let login = |user: &str, pass: &str| {
+            check_login(
+                &f,
+                &l,
+                &watch,
+                "plugin.hue".into(),
+                user.into(),
+                pass.into(),
+            )
+        };
+        assert!(!login("plugin.hue", "secret").await, "the plugin is denied");
+        assert!(login("internal.core", "x").await, "core takes it over");
+        assert!(!login("internal.core", "y").await);
     }
 
     #[test]
