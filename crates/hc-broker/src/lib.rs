@@ -465,6 +465,12 @@ impl Broker {
         self.validate_safety()?;
         self.check_ports()?;
         let port = self.config.port;
+        // Known before the thread starts, so whoever reads it straight after
+        // `spawn` returns (the API, a test) isn't racing the broker thread.
+        self.config
+            .watch
+            .deny
+            .set_enforced(!self.config.clients.is_empty());
         std::thread::Builder::new()
             .name("hc-broker".into())
             .spawn(move || {
