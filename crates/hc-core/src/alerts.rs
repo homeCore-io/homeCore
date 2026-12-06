@@ -332,6 +332,33 @@ impl AlertsHandle {
             .unwrap_or_else(|_| crate::plugin_health::PluginHealth::ok())
     }
 
+    /// Every plugin that isn't ok, with its health: see
+    /// [`crate::plugin_health::all_unwell`].
+    pub fn unwell_plugins(&self) -> BTreeMap<String, crate::plugin_health::PluginHealth> {
+        self.plugins
+            .read()
+            .map(|p| crate::plugin_health::all_unwell(&p, Utc::now()))
+            .unwrap_or_default()
+    }
+
+    /// The restarts core made for plugins' health that are still shown (the
+    /// last [`crate::plugin_remediation::SHOWN_FOR`]), by plugin id, with
+    /// whether they worked.
+    pub fn recent_restarts(&self) -> BTreeMap<String, crate::plugin_remediation::Remediation> {
+        let now = Utc::now();
+        self.plugins
+            .read()
+            .map(|p| {
+                p.restarts
+                    .iter()
+                    .filter_map(|(id, r)| {
+                        Some((id.clone(), r.remediation(p.knocked.get(id), now)?))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn plugin_kinds(&self) -> BTreeMap<String, Vec<PluginAlertKind>> {
         self.plugins
             .read()

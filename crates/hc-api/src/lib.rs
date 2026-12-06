@@ -38,6 +38,7 @@ pub mod broker_handlers;
 pub mod change_audit;
 mod config_secrets;
 pub mod config_writer;
+pub mod diagnostics;
 pub mod display_handlers;
 pub mod event_access;
 pub mod event_log;
@@ -363,6 +364,9 @@ pub struct AppState {
     /// Log streaming state (broadcast channel + ring buffer).
     /// None when the log streaming feature is not configured.
     pub log_stream: Option<LogStreamState>,
+    /// Warnings and errors kept on disk across restarts, for
+    /// `GET /logs?persisted=true` (core 0.1.133). `None` in tests.
+    pub warn_log: Option<hc_logging::WarnFile>,
     /// Prometheus metrics collector — counters updated by background task,
     /// gauges refreshed on every `/metrics` scrape.
     pub metrics: std::sync::Arc<MetricsCollector>,
@@ -925,6 +929,7 @@ impl AppState {
             ended_sessions: Arc::default(),
             modes_path: modes_path.map(Arc::new),
             log_stream: None,
+            warn_log: None,
             metrics,
             backup_paths: None,
             notify: None,
@@ -1096,6 +1101,12 @@ impl AppState {
             return false;
         };
         self.uds_allowed_uids.contains(&uid)
+    }
+
+    /// Attach the persisted warn-and-above log.
+    pub fn with_warn_log(mut self, w: Option<hc_logging::WarnFile>) -> Self {
+        self.warn_log = w;
+        self
     }
 
     /// Attach log streaming state (broadcast channel + ring buffer) obtained
@@ -1744,6 +1755,10 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
         // REST log-tail (OPS-1 piece 2). Same auth as /logs/stream;
         // CLI-friendly companion for `curl | jq` workflows.
         .route("/logs", get(logs::list_logs))
+        // What has been logged lately, counted by kind (0.1.133).
+        .route("/logs/summary", get(logs::log_summary))
+        // One "what's wrong" view for a remote operator (0.1.133).
+        .route("/diagnostics", get(diagnostics::get_diagnostics))
         // Inside authentication (a later route_layer wraps an earlier one), so
         // it knows who made each change.
         .route_layer(middleware::from_fn_with_state(

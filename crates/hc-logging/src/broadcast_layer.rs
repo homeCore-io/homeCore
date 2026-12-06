@@ -34,21 +34,7 @@ impl BroadcastLayer {
 
 impl<S: Subscriber> Layer<S> for BroadcastLayer {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
-        let meta = event.metadata();
-        let mut visitor = FieldVisitor::default();
-        event.record(&mut visitor);
-
-        let line = LogLine {
-            timestamp: chrono::Utc::now(),
-            level: meta.level().to_string(),
-            target: meta.target().to_string(),
-            message: visitor.message,
-            fields: if visitor.fields.is_empty() {
-                serde_json::Value::Null
-            } else {
-                serde_json::Value::Object(visitor.fields)
-            },
-        };
+        let line = line_from_event(event);
 
         // Push into ring buffer
         if let Ok(mut ring) = self.ring.lock() {
@@ -60,6 +46,24 @@ impl<S: Subscriber> Layer<S> for BroadcastLayer {
 
         // Broadcast to live subscribers (ignore SendError — no subscribers is fine)
         let _ = self.tx.send(line);
+    }
+}
+
+/// A tracing event as a [`LogLine`], stamped now.
+pub(crate) fn line_from_event(event: &Event<'_>) -> LogLine {
+    let meta = event.metadata();
+    let mut visitor = FieldVisitor::default();
+    event.record(&mut visitor);
+    LogLine {
+        timestamp: chrono::Utc::now(),
+        level: meta.level().to_string(),
+        target: meta.target().to_string(),
+        message: visitor.message,
+        fields: if visitor.fields.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::Object(visitor.fields)
+        },
     }
 }
 

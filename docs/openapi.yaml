@@ -8781,6 +8781,24 @@ paths:
           description: Tracing target prefix filter (`starts_with` match, e.g. `hc_api::ws`)
           schema:
             type: string
+        - name: q
+          in: query
+          description: Case-insensitive substring of the message or any field name or value. Added in core 0.1.133.
+          schema:
+            type: string
+        - name: persisted
+          in: query
+          description: |
+            Read the warnings and errors kept on disk (`logs/warn.jsonl` under
+            homeCore's base directory, rotated at 5 MB with one previous file
+            kept) instead of the in-memory ring, so what happened before a
+            restart can still be read. Core's own lines and plugins' forwarded
+            lines are both kept; fields named like secrets are written as
+            `<redacted>`. `503` when nothing is kept on disk. Added in core
+            0.1.133.
+          schema:
+            type: boolean
+            default: false
         - name: since
           in: query
           description: RFC3339 timestamp — only lines strictly newer than this are returned (for incremental polling)
@@ -8803,6 +8821,9 @@ paths:
                 type: object
                 required: [count, lines]
                 properties:
+                  persisted:
+                    type: boolean
+                    description: Whether the lines came from disk (`persisted=true`). Added in core 0.1.133.
                   count:
                     type: integer
                     description: Number of lines in `lines`
@@ -8865,6 +8886,8 @@ paths:
         **Filtering (optional):**
         - `level` — minimum severity (default `info`)
         - `target` — tracing target prefix (`starts_with` match)
+        - `plugin_id` — only lines forwarded by this plugin
+        - `q` — case-insensitive substring of the message or fields (core 0.1.133)
       parameters:
         - name: token
           in: query
@@ -8882,6 +8905,11 @@ paths:
         - name: target
           in: query
           description: Tracing target prefix filter (`starts_with` match)
+          schema:
+            type: string
+        - name: q
+          in: query
+          description: Case-insensitive substring of the message or any field name or value. Added in core 0.1.133.
           schema:
             type: string
         - name: history
@@ -8962,6 +8990,325 @@ paths:
   # ---------------------------------------------------------------------------
   # WebSocket connection registry
   # ---------------------------------------------------------------------------
+  /logs/summary:
+    get:
+      operationId: logSummary
+      summary: What has been logged lately, counted by kind
+      description: |
+        Log lines at `level` or above over the last `since_secs`, grouped by
+        level, target and message once digits, hex ids and uuids are replaced
+        by `#` — so "Duplicate client_id, dropping previous connection with
+        connection_id: 16" and "…: 17" count as one. Most frequent first, at
+        most 100 groups. From the in-memory ring; with `persisted=true`, also
+        the lines kept on disk from before the ring reaches back (only
+        warnings and errors are kept there).
+
+        Admin only. `503` when log streaming is not enabled (and nothing is
+        kept on disk to read instead). Added in core 0.1.133.
+      tags: [system]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: since_secs
+          in: query
+          schema:
+            type: integer
+            default: 3600
+            maximum: 604800
+        - name: level
+          in: query
+          schema:
+            type: string
+            enum: [error, warn, info, debug, trace]
+            default: warn
+        - name: persisted
+          in: query
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "200":
+          description: Groups
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [window_secs, groups]
+                properties:
+                  window_secs:
+                    type: integer
+                  groups:
+                    type: array
+                    items:
+                      type: object
+                      required: [level, target, message, count, first, last]
+                      properties:
+                        level:
+                          type: string
+                          example: ERROR
+                        target:
+                          type: string
+                        message:
+                          type: string
+                          description: The message with digits, hex and uuids as `#`.
+                        count:
+                          type: integer
+                        first:
+                          type: string
+                          format: date-time
+                        last:
+                          type: string
+                          format: date-time
+                        example:
+                          type: string
+                          description: The latest line's message as written.
+              example:
+                window_secs: 3600
+                groups:
+                  - level: ERROR
+                    target: rumqttd::router::routing
+                    message: "Duplicate client_id, dropping previous connection with connection_id: #"
+                    count: 1800
+                    first: "2026-12-05T09:00:01Z"
+                    last: "2026-12-05T09:59:59Z"
+                    example: "Duplicate client_id, dropping previous connection with connection_id: 16"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "503":
+          description: Log streaming not enabled in config
+  /diagnostics:
+    get:
+      operationId: getDiagnostics
+      summary: What's wrong, in one view
+      description: |
+        Everything a remote operator needs to see what is wrong without a
+        shell on the host, gathered from what core already works out:
+
+        - `summary`: plain sentences for a person, most serious first; empty
+          when all is well.
+        - `plugins`: only plugins that aren't ok, with `health` (as on
+          `/plugins`, including `remediation`) and `instance`.
+        - `broker`: client ids the embedded broker knocked off in the last 30
+          minutes and the deny list, in the shapes of `/broker/connections`
+          and `/broker/deny`. `available: false` with an external broker.
+        - `logs`: counts of warnings and errors in the last hour, and up to
+          50 of them, newest first (from the ring, and from the lines kept on
+          disk when the ring doesn't reach back an hour).
+        - `silent_devices`: for each plugin with the `silent` health problem
+          (running, its devices were sent commands, and none of them has been
+          heard from in 30 minutes), its devices with when each was last
+          seen, most recent first, up to 100 per plugin.
+        - `commands`: commands from the last hour that got no response
+          (`unconfirmed`) or that the plugin said failed (`failed`), up to 50
+          each, newest first, each with the fields of its
+          `device_command_unconfirmed` event. homeCore remembers the last 200.
+        - `rule_steps`: rule steps with a warning or an error in the last 24
+          hours, newest first, up to 50.
+        - `restarts`: restarts homeCore made for a plugin's health in the
+          last 24 hours (the latest per plugin), with whether it helped.
+          Restarts after a plugin exits show as its `not_running` problem.
+
+        Admin only. Added in core 0.1.133.
+      tags: [system]
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The view
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [generated_at, core, summary, plugins, broker, logs, silent_devices, commands, rule_steps, restarts]
+                properties:
+                  generated_at:
+                    type: string
+                    format: date-time
+                  core:
+                    type: object
+                    required: [version, started_at, uptime_secs]
+                    properties:
+                      version:
+                        type: string
+                      started_at:
+                        type: string
+                        format: date-time
+                      uptime_secs:
+                        type: integer
+                  summary:
+                    type: array
+                    items:
+                      type: string
+                  plugins:
+                    type: array
+                    items:
+                      type: object
+                      required: [plugin_id, name, status, health, instance]
+                      properties:
+                        plugin_id:
+                          type: string
+                        name:
+                          type: string
+                        status:
+                          type: string
+                          description: The registry's status, or `unknown` when it isn't registered.
+                        health:
+                          type: object
+                          description: As `health` on `GET /plugins`.
+                          additionalProperties: true
+                        instance:
+                          type: [object, "null"]
+                          description: As `instance` on `GET /plugins`.
+                          additionalProperties: true
+                  broker:
+                    type: object
+                    required: [available, knocked_off, deny]
+                    properties:
+                      available:
+                        type: boolean
+                      knocked_off:
+                        type: array
+                        items:
+                          type: object
+                          required: [client_id, count, first, last]
+                          properties:
+                            client_id:
+                              type: string
+                            count:
+                              type: integer
+                            first:
+                              type: string
+                              format: date-time
+                            last:
+                              type: string
+                              format: date-time
+                      deny:
+                        type: object
+                        required: [enforced, entries]
+                        properties:
+                          enforced:
+                            type: boolean
+                          entries:
+                            type: array
+                            items:
+                              $ref: "#/components/schemas/BrokerDenyEntry"
+                  logs:
+                    type: object
+                    required: [counts, recent]
+                    properties:
+                      counts:
+                        type: object
+                        required: [warn, error]
+                        properties:
+                          warn:
+                            type: integer
+                          error:
+                            type: integer
+                      recent:
+                        type: array
+                        description: Log lines, as `lines` on `GET /logs`.
+                        items:
+                          type: object
+                          additionalProperties: true
+                  silent_devices:
+                    type: array
+                    items:
+                      type: object
+                      required: [plugin_id, devices]
+                      properties:
+                        plugin_id:
+                          type: string
+                        devices:
+                          type: array
+                          items:
+                            type: object
+                            required: [device_id, name, last_seen]
+                            properties:
+                              device_id:
+                                type: string
+                              name:
+                                type: string
+                              last_seen:
+                                type: string
+                                format: date-time
+                  commands:
+                    type: object
+                    required: [unconfirmed, failed]
+                    properties:
+                      unconfirmed:
+                        type: array
+                        items:
+                          type: object
+                          description: The fields of a `device_command_unconfirmed` event (without `type`).
+                          additionalProperties: true
+                      failed:
+                        type: array
+                        items:
+                          type: object
+                          additionalProperties: true
+                  rule_steps:
+                    type: array
+                    items:
+                      type: object
+                      required: [rule_id, rule_name, run_at, step, status, message]
+                      properties:
+                        rule_id:
+                          type: string
+                          format: uuid
+                        rule_name:
+                          type: string
+                        run_at:
+                          type: string
+                          format: date-time
+                        step:
+                          type: string
+                          description: What the step did, as the run trace describes it.
+                        step_index:
+                          type: integer
+                        action_type:
+                          type: string
+                        status:
+                          type: string
+                          enum: [warning, error]
+                        message:
+                          type: string
+                  restarts:
+                    type: array
+                    items:
+                      type: object
+                      required: [plugin_id, at, reason, result]
+                      properties:
+                        plugin_id:
+                          type: string
+                        at:
+                          type: string
+                          format: date-time
+                        reason:
+                          type: string
+                        result:
+                          type: string
+                          enum: [restart_failed, checking, knock_offs_stopped, knock_offs_continued]
+              example:
+                generated_at: "2026-12-05T10:00:00Z"
+                core: { version: "0.1.133", started_at: "2026-12-04T08:00:00Z", uptime_secs: 93600 }
+                summary:
+                  - "Hue can't do its job: Keeps being knocked off homeCore: something else keeps connecting under its id. Commands to its devices are mostly lost."
+                  - "12 commands in the last hour got no response: nothing changed on the device and its plugin didn't reply. The latest went to Kitchen pendant."
+                  - "homeCore restarted Hue 40 min ago because it kept being knocked off the broker by another connection under its id, but that didn't help: the other connection isn't its own. Find it, or refuse it with the deny list."
+                  - "1800 errors and 14 warnings logged in the last hour."
+                plugins: []
+                broker: { available: true, knocked_off: [], deny: { enforced: true, entries: [] } }
+                logs: { counts: { warn: 14, error: 1800 }, recent: [] }
+                silent_devices: []
+                commands: { unconfirmed: [], failed: [] }
+                rule_steps: []
+                restarts: []
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
   /ws/connections:
     get:
       operationId: listWsConnections
