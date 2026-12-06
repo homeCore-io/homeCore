@@ -34,10 +34,17 @@ pub struct Runtime {
     /// Each controller's schema as last published, with its own names
     /// (`schema::schema_named`) — what a republish sends again.
     pub schemas: Arc<Mutex<HashMap<String, Value>>>,
+    /// One warning naming every configured controller that is not answering.
+    pub not_answering: plugin_sdk_rs::NotAnswering,
 }
 
 impl Runtime {
-    pub fn new(cfg: WledConfig, config_path: &str, publisher: DevicePublisher) -> Self {
+    pub fn new(
+        cfg: WledConfig,
+        config_path: &str,
+        publisher: DevicePublisher,
+        notices: plugin_sdk_rs::PluginNotices,
+    ) -> Self {
         let refresh = cfg
             .devices
             .iter()
@@ -52,6 +59,19 @@ impl Runtime {
             restarted: Arc::default(),
             refresh: Arc::new(refresh),
             schemas: Arc::default(),
+            not_answering: plugin_sdk_rs::NotAnswering::new(notices, "WLED controller"),
+        }
+    }
+
+    /// Say whether `dev` answered: its availability, and the plugin-page
+    /// warning listing the controllers that do not.
+    pub async fn mark(&self, dev: &DeviceConfig, online: bool) {
+        let _ = self.publisher.set_available(&dev.hc_id, online).await;
+        if online {
+            self.not_answering.answered(&dev.hc_id);
+        } else {
+            self.not_answering
+                .failed(&dev.hc_id, format!("{} ({})", dev.name, dev.host));
         }
     }
 
@@ -150,5 +170,37 @@ impl Runtime {
             let _ = self.publisher.publish_state_partial(hc_id, &a).await;
         }
         self.publish_alerts(hc_id).await;
+    }
+}
+
+#[cfg(test)]
+mod not_answering_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_controller_not_answering_is_named_until_it_answers() {
+        let cfg: WledConfig = toml::from_str(
+            "[[devices]]\nhost = \"192.0.2.10\"\nhc_id = \"wled_porch\"\nname = \"Porch\"\n",
+        )
+        .unwrap();
+        let notices = plugin_sdk_rs::PluginNotices::test_instance();
+        let rt = Runtime::new(
+            cfg.clone(),
+            "",
+            DevicePublisher::test_instance("plugin.wled"),
+            notices.clone(),
+        );
+        let dev = &cfg.devices[0];
+        rt.mark(dev, false).await;
+        let cur = notices.current();
+        assert_eq!(cur.len(), 1);
+        assert_eq!(cur[0].level, plugin_sdk_rs::types::NoticeLevel::Warning);
+        assert!(
+            cur[0].message.contains("Porch (192.0.2.10)"),
+            "{}",
+            cur[0].message
+        );
+        rt.mark(dev, true).await;
+        assert!(notices.current().is_empty());
     }
 }

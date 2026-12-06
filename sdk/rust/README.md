@@ -210,6 +210,86 @@ showing it after the user's devices arrive.
 Levels are `info`, `warning`, and `error`. `with_remedy` adds the sentence
 that tells the operator what to do about it.
 
+Raising or clearing a notice wakes the heartbeat, so the change reaches
+homeCore within a second rather than at the next interval. Re-raising one
+unchanged sends nothing extra, so raising from a polling loop is fine.
+
+For devices that stop answering, `NotAnswering` keeps one
+`devices_not_answering` warning that names them all:
+
+```rust
+let not_answering = plugin_sdk_rs::NotAnswering::new(client.notices(), "WLED controller");
+not_answering.failed(&dev.hc_id, format!("{} ({})", dev.name, dev.host));
+not_answering.answered(&dev.hc_id); // cleared when the last one answers
+```
+
+The SDK raises two notices itself: `connection_replaced` when the plugin is
+pushed off the broker seconds after connecting more than 3 times in 5
+minutes (another client with the same id; cleared after 5 quiet minutes), and
+`login_refused` when the broker rejects its credentials (it keeps retrying,
+backing off to a minute). homeCore's own broker refuses a login by hanging up
+without an answer, so three connections in a row closed before the login was
+accepted count as refused; a broker that cannot be reached at all does not.
+
+Nothing larger than the broker accepts is sent (`MAX_PUBLISH_BYTES`, 256 KiB):
+the publish fails with an error naming the topic, instead of the broker
+hanging up on the plugin on every reconnect.
+
+## One client per plugin id
+
+`PluginClient::connect` refuses a second client for a plugin id whose client
+is still alive in this process on the same broker, with an error saying why.
+The id is released when the client is dropped. Connect once; retry only what
+comes before connecting. A plugin whose runtime cannot continue should exit
+non-zero and let homeCore restart it.
+
+## Heartbeat fields, dropped commands, diagnostics
+
+Each heartbeat carries `instance_id` (random per process), `pid`,
+`connects`, `replaced` (disconnects within 5 s of connecting) and
+`dropped_commands`, plus `diagnostics` when set. Core uses them to spot two
+copies of one plugin and commands that went nowhere.
+
+```rust
+let dropped = client.dropped_commands();
+let busy = client.device_publisher();
+let diagnostics = client.diagnostics();
+diagnostics.set("event_stream", "up");
+
+client.run_managed(move |device_id, payload| {
+    if let Err(e) = cmd_tx.try_send((device_id.clone(), payload)) {
+        dropped.record(&device_id, &e.to_string()); // counted; warn, rate-limited
+        if matches!(e, mpsc::error::TrySendError::Full(_)) {
+            busy.report_busy(&device_id, "My plugin"); // cmd/result failed, code "busy"
+        }
+    }
+}, mgmt).await?;
+```
+
+`DevicePublisher` has the same `dropped_commands()` and `diagnostics()`.
+
+## Command results
+
+Core counts a command confirmed when its device reports the attributes it
+set (or a state carrying its correlation id, as `publish_state_for_command`
+sends) within 5 s — longer when your plugin has other commands waiting.
+A command that changes nothing core can see is watched only once your
+plugin has sent a command result. When state cannot show the outcome,
+publish one (and send it before any older `plugin_command_result` event):
+
+```rust
+use plugin_sdk_rs::CommandResult;
+
+publisher.publish_command_result(&device_id, &CommandResult::ok()).await?;
+publisher
+    .publish_command_result(&device_id, &CommandResult::failed("unreachable", "The bridge did not answer."))
+    .await?;
+```
+
+It goes to `homecore/devices/{id}/cmd/result`, QoS 1, not retained: once per
+command, after acting on it. A failure's message is shown on the rule run
+that sent the command.
+
 ## Alerts
 
 Notices are about the plugin; **alerts** are about its devices, and live in

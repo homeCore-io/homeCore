@@ -226,6 +226,23 @@ plugins/hc-*     plugin-sdk-rs (every Rust plugin)
   bridge refresh.
 - The live log WebSocket endpoint is only attached when `[logging.stream].enabled = true`.
   Clients should not assume `/api/v1/logs/stream` is always available.
+- **Broker connections and the deny list (0.1.133).** `GET /api/v1/broker/connections`
+  lists who is connected to the embedded broker (client id, login, peer address and
+  port, since when), the last 200 closed connections with why, and the client ids
+  being knocked off. It is built from rumqttd's log (`hc_broker::connections`):
+  hc-logging keeps `rumqttd::server::broker=info` and `rumqttd::router::routing=info`
+  at the global gate whatever the level, so don't filter those out with a reload
+  either. `POST /api/v1/broker/deny` refuses logins by client id and/or address for
+  a while (audited as `broker.deny_added`); it is checked at login, so a connection
+  already up stays up until it next reconnects, it never refuses `internal.core`, it
+  only works when the broker asks for logins, and a restart clears it.
+- **Plugin health, 0.1.133.** Heartbeats may carry `instance_id`, `pid`,
+  `connects`, `replaced`, `dropped_commands` and `diagnostics`; core shows them on
+  the plugin as `instance`. Two overlapping `instance_id`s are `duplicate_instance`
+  (failing). A heartbeating plugin none of whose devices has been heard from in
+  30 minutes (`[alerts] plugin_silent_after_mins`) while homeCore sent them commands
+  is `silent` (degraded; failing at 3 commands). Restarts core makes for a
+  knocked-off plugin show as `health.remediation` with whether the knock-offs stopped.
 
 ---
 

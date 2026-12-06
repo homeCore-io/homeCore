@@ -56,7 +56,7 @@ const SETTLE: Duration = Duration::from_millis(300);
 
 /// The active alerts, and a way to wake the engine when rules change. Shared
 /// with the API, which lists the alerts and saves the rules.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct AlertsHandle {
     active: Arc<RwLock<BTreeMap<String, Alert>>>,
     /// Acknowledgements, by alert id, while their alerts last.
@@ -64,6 +64,25 @@ pub struct AlertsHandle {
     /// What plugins declared and reported, from their MQTT topics.
     plugins: Arc<RwLock<PluginAlerts>>,
     wake: Arc<Notify>,
+    /// Commands awaiting confirmation: see [`crate::command_confirm`].
+    commands: crate::command_confirm::CommandConfirm,
+}
+
+impl Default for AlertsHandle {
+    fn default() -> Self {
+        let plugins = Arc::new(RwLock::new(PluginAlerts::default()));
+        let wake = Arc::new(Notify::new());
+        Self {
+            active: Default::default(),
+            acks: Default::default(),
+            commands: crate::command_confirm::CommandConfirm::new(
+                Arc::clone(&plugins),
+                Arc::clone(&wake),
+            ),
+            plugins,
+            wake,
+        }
+    }
 }
 
 /// Plugins' side of alerts: the kinds each declared, and what each device's
@@ -72,6 +91,10 @@ pub struct AlertsHandle {
 pub struct PluginAlerts {
     /// By plugin id, from its capability manifest.
     pub kinds: BTreeMap<String, Vec<PluginAlertKind>>,
+    /// How each plugin's last commands settled, oldest first: see
+    /// [`crate::command_confirm`].
+    pub commands:
+        BTreeMap<String, std::collections::VecDeque<crate::command_confirm::CommandOutcome>>,
     /// By device id (a plugin's own id for its alerts about itself).
     pub reported: BTreeMap<String, Reported>,
     /// Plugins core runs that are down, by plugin id: exited, or running but
@@ -79,8 +102,24 @@ pub struct PluginAlerts {
     pub down: BTreeMap<String, Down>,
     /// Knocked off the broker lately, by plugin id: see [`crate::plugin_health`].
     pub knocked: BTreeMap<String, crate::plugin_health::Knocked>,
+    /// When each plugin was last knocked off, kept past [`Self::knocked`]'s
+    /// window: the plugin's own `connection_replaced` notice outlives the
+    /// knock-offs by a heartbeat or so (see [`crate::plugin_health`]).
+    pub last_knocked: BTreeMap<String, DateTime<Utc>>,
     /// What each plugin last said about itself, from its heartbeat.
     pub notices: BTreeMap<String, Vec<hc_types::plugin_notice::PluginNotice>>,
+    /// Which running copies each plugin's heartbeats came from: see
+    /// [`crate::plugin_identity`].
+    pub instances: BTreeMap<String, crate::plugin_identity::Instances>,
+    /// Plugins whose devices went quiet though commanded: see
+    /// [`crate::plugin_silence`]. Worked out by core's plugin health watcher.
+    pub silent: BTreeMap<String, crate::plugin_silence::Silent>,
+    /// The last restart core made of each plugin for its health: see
+    /// [`crate::plugin_remediation`].
+    pub restarts: BTreeMap<String, crate::plugin_remediation::Restart>,
+    /// The plugins homeCore runs itself (its `[[plugins]]`), so health can
+    /// say whether homeCore restarts one or someone else has to.
+    pub runs: std::collections::BTreeSet<String>,
 }
 
 /// A plugin that is down: since when, and its last status ("offline",
@@ -145,8 +184,17 @@ impl PluginAlerts {
                 true
             }
             Event::PluginHeartbeat {
-                plugin_id, notices, ..
+                plugin_id,
+                notices,
+                instance,
+                timestamp,
+                ..
             } => {
+                let new_copy = self
+                    .instances
+                    .entry(plugin_id.clone())
+                    .or_default()
+                    .beat(instance, *timestamp);
                 if self
                     .notices
                     .get(plugin_id)
@@ -154,7 +202,7 @@ impl PluginAlerts {
                     .unwrap_or_default()
                     == notices.as_slice()
                 {
-                    return false;
+                    return new_copy;
                 }
                 if notices.is_empty() {
                     self.notices.remove(plugin_id);
@@ -191,6 +239,32 @@ impl PluginAlerts {
         }
     }
 
+    /// Who the broker has been knocking off lately, replacing what was held,
+    /// and when each was last knocked off.
+    pub fn record_knocked(&mut self, knocked: BTreeMap<String, crate::plugin_health::Knocked>) {
+        for (id, k) in &knocked {
+            let last = self.last_knocked.entry(id.clone()).or_insert(k.last);
+            *last = (*last).max(k.last);
+        }
+        // Long past mattering: health looks back minutes, not hours.
+        let now = Utc::now();
+        self.last_knocked
+            .retain(|_, at| now - *at < chrono::Duration::hours(1));
+        self.knocked = knocked;
+    }
+
+    /// When a command to each plugin's devices last worked: see
+    /// [`crate::command_confirm`].
+    pub fn last_ok_commands(&self) -> BTreeMap<String, DateTime<Utc>> {
+        self.commands
+            .iter()
+            .filter_map(|(id, log)| {
+                let at = log.iter().filter(|o| o.ok).map(|o| o.at).max()?;
+                Some((id.clone(), at))
+            })
+            .collect()
+    }
+
     fn kind(&self, plugin_id: &str, topic: &str) -> Option<&PluginAlertKind> {
         self.kinds.get(plugin_id)?.iter().find(|k| k.topic == topic)
     }
@@ -224,10 +298,11 @@ impl AlertsHandle {
     /// The kinds of alert each plugin declared, by plugin id.
     /// Who the broker has been knocking off lately, replacing what was held.
     /// Wakes the engine if it changed.
-    pub fn set_knocked(&self, knocked: BTreeMap<String, crate::plugin_health::Knocked>) {
+    /// The plugins homeCore runs itself.
+    pub fn set_runs(&self, runs: std::collections::BTreeSet<String>) {
         let changed = match self.plugins.write() {
-            Ok(mut p) if p.knocked != knocked => {
-                p.knocked = knocked;
+            Ok(mut p) if p.runs != runs => {
+                p.runs = runs;
                 true
             }
             _ => false,
@@ -237,12 +312,108 @@ impl AlertsHandle {
         }
     }
 
+    pub fn set_knocked(&self, knocked: BTreeMap<String, crate::plugin_health::Knocked>) {
+        let changed = match self.plugins.write() {
+            Ok(mut p) if p.knocked != knocked => {
+                p.record_knocked(knocked);
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.wake.notify_one();
+        }
+    }
+
+    /// The commands awaiting confirmation: see [`crate::command_confirm`].
+    pub fn commands(&self) -> &crate::command_confirm::CommandConfirm {
+        &self.commands
+    }
+
+    /// The plugins whose devices went quiet though commanded, replacing what
+    /// was held: see [`crate::plugin_silence`]. Wakes the engine if it changed.
+    pub fn set_silent(&self, silent: BTreeMap<String, crate::plugin_silence::Silent>) {
+        let changed = match self.plugins.write() {
+            Ok(mut p) if p.silent != silent => {
+                p.silent = silent;
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.wake.notify_one();
+        }
+    }
+
+    /// Core restarted `plugin_id` for its health: see [`crate::plugin_remediation`].
+    pub fn record_restart(&self, plugin_id: &str, restart: crate::plugin_remediation::Restart) {
+        if let Ok(mut p) = self.plugins.write() {
+            p.restarts.insert(plugin_id.to_string(), restart);
+        }
+        self.wake.notify_one();
+    }
+
+    /// When a command to each plugin's devices was last confirmed (a change
+    /// on the device or a reply from the plugin): word back from its devices
+    /// for [`crate::plugin_silence`].
+    pub fn last_ok_commands(&self) -> BTreeMap<String, DateTime<Utc>> {
+        self.plugins
+            .read()
+            .map(|p| p.last_ok_commands())
+            .unwrap_or_default()
+    }
+
+    /// When each plugin last sent a heartbeat.
+    pub fn last_heartbeats(&self) -> BTreeMap<String, DateTime<Utc>> {
+        self.plugins
+            .read()
+            .map(|p| {
+                p.instances
+                    .iter()
+                    .filter_map(|(id, i)| Some((id.clone(), i.last_heartbeat?)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// What a plugin's heartbeats said about which copy sent them.
+    pub fn plugin_instances(&self, plugin_id: &str) -> Option<crate::plugin_identity::Instances> {
+        self.plugins.read().ok()?.instances.get(plugin_id).cloned()
+    }
+
     /// A plugin's health now: see [`crate::plugin_health`].
     pub fn plugin_health(&self, plugin_id: &str) -> crate::plugin_health::PluginHealth {
         self.plugins
             .read()
             .map(|p| crate::plugin_health::health(plugin_id, &p, Utc::now()))
             .unwrap_or_else(|_| crate::plugin_health::PluginHealth::ok())
+    }
+
+    /// Every plugin that isn't ok, with its health: see
+    /// [`crate::plugin_health::all_unwell`].
+    pub fn unwell_plugins(&self) -> BTreeMap<String, crate::plugin_health::PluginHealth> {
+        self.plugins
+            .read()
+            .map(|p| crate::plugin_health::all_unwell(&p, Utc::now()))
+            .unwrap_or_default()
+    }
+
+    /// The restarts core made for plugins' health that are still shown (the
+    /// last [`crate::plugin_remediation::SHOWN_FOR`]), by plugin id, with
+    /// whether they worked.
+    pub fn recent_restarts(&self) -> BTreeMap<String, crate::plugin_remediation::Remediation> {
+        let now = Utc::now();
+        self.plugins
+            .read()
+            .map(|p| {
+                p.restarts
+                    .iter()
+                    .filter_map(|(id, r)| {
+                        Some((id.clone(), r.remediation(p.knocked.get(id), now)?))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn plugin_kinds(&self) -> BTreeMap<String, Vec<PluginAlertKind>> {
@@ -812,7 +983,7 @@ pub fn from_plugins(
 
 /// A plugin's name for a person, from its id: `plugin.wled` → `WLED` would
 /// need a registry; `Wled` is what can be said without one.
-pub(crate) fn plugin_name(plugin_id: &str) -> String {
+pub fn plugin_name(plugin_id: &str) -> String {
     let bare = plugin_id.strip_prefix("plugin.").unwrap_or(plugin_id);
     let mut c = bare.chars();
     match c.next() {

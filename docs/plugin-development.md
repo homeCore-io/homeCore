@@ -78,9 +78,17 @@ config → logging → PluginClient::connect → enable_management(...)
 polling, publishes only queue (64 messages), and a plugin with a dozen devices
 deadlocks at startup. The template explains why at length.
 
-Plugins retry their first connection a few times (`MAX_ATTEMPTS`,
-`RETRY_DELAY_SECS`) and then exit; homeCore's supervisor takes over with
-backoff.
+**Connect once.** `PluginClient::connect` refuses a second client for a
+plugin id whose client is still alive in the same process (on the same
+broker), and says why: two clients with one id push each other off the broker
+every few seconds and commands reaching the stale one are lost. hc-hue ran
+like that for three days. A plugin may retry what comes *before* connecting
+(finding its hub, signing in to a cloud) a few times (`MAX_ATTEMPTS`,
+`RETRY_DELAY_SECS`); once connected it does not start again in-process. A
+failure the runtime can't recover from exits non-zero, and homeCore's
+supervisor restarts the plugin with backoff and a clean connection. Keep the
+runtime loop going through upstream errors (log, raise a notice) rather than
+returning them.
 
 **Stopping is the SDK's job.** homeCore (or a plugin runtime) stops a plugin
 with SIGTERM and kills it 2 seconds later. The event loop answers SIGTERM and
@@ -244,6 +252,18 @@ includes the coverage test that stops a new setting from being uneditable.
 
 - **Notices** are about the plugin ("no devices configured", "can't reach the
   hub"): conditions refreshed wholesale on every heartbeat, shown on its page.
+  Raising or clearing one sends a heartbeat at once, so it shows within a
+  second. `NotAnswering` keeps one `devices_not_answering` warning listing the
+  configured devices that do not answer. The SDK raises two of its own:
+  `connection_replaced` (error: pushed off the broker within 5 s of
+  connecting more than 3 times in 5 minutes, cleared after 5 quiet minutes —
+  almost always a second copy running with the same id; a drop with a cause
+  on the plugin's side does not count) and `login_refused` (error: the broker
+  refused the credentials — homeCore's broker just hangs up, so three
+  connections in a row closed before it accepted the login count — retried,
+  slower, up to a minute apart). The SDK sends nothing larger than the
+  broker accepts (256 KiB, `MAX_PUBLISH_BYTES`): such a publish fails with an
+  error naming the topic.
 - **Alerts** are about its devices, in the house's alert list. Declare the
   kinds (`with_alert_kinds`: topic, label, severity, `default_on`), then say
   which are true now with `set_alerts(device_id, [...])` — **current state,
@@ -253,6 +273,67 @@ includes the coverage test that stops a new setting from being uneditable.
   news that isn't a problem should be `default_on: false`. Automations can
   start on, check and act on alerts (press their button, wait for them to
   clear). Example: hc-wled's firmware alerts.
+
+### What the heartbeat says, and command results
+
+Besides version, uptime, device count and notices, every heartbeat carries
+(all optional on the wire; core accepts heartbeats without them):
+
+| field | meaning |
+|---|---|
+| `instance_id` | random, chosen once per process start |
+| `pid` | the plugin's process id |
+| `connects` | MQTT ConnAcks since the process started (1 = never reconnected) |
+| `replaced` | disconnects within 5 s of a ConnAck (likely pushed off by another client with this id) |
+| `dropped_commands` | commands the plugin received but could not queue or handle |
+| `diagnostics` | free-form object the plugin fills in; core passes it through |
+
+The SDK fills in all but two of these itself. **Count commands you drop:** a
+command callback that queues with `try_send` must not discard a failure.
+
+```rust
+let dropped = client.dropped_commands();
+let busy = client.device_publisher();
+// in the run_managed callback:
+if let Err(e) = cmd_tx.try_send((device_id.clone(), payload)) {
+    dropped.record(&device_id, &e.to_string()); // counted, and logged at warn (rate-limited)
+    if matches!(e, mpsc::error::TrySendError::Full(_)) {
+        // cmd/result failed, code "busy": "My plugin was too busy to take this command"
+        busy.report_busy(&device_id, "My plugin");
+    }
+}
+```
+
+**Diagnostics** are for what a remote operator would otherwise need a shell
+for: last good contact with the hub, whether an event stream is up.
+`client.diagnostics()` (or `publisher.diagnostics()`) returns a handle with
+`set(key, value)`, `remove` and `replace`. Keep it small; it goes out on
+every beat. hc-hue publishes per-bridge reachability, last good refresh and
+event-stream state.
+
+**Command results.** Core watches a command it can expect to see answered:
+one that would change an attribute your device reports, or any command once
+your plugin has sent a command result since core started. It has 5 s, plus
+1 s for each command to your plugin already waiting (30 s at most), so a
+plugin that works one command at a time isn't blamed for a burst. It is
+confirmed by a command result, by a state report carrying the command's
+correlation id (`publish_state_for_command` echoes it), or by state reports
+carrying every attribute the command changes — booleans and strings at the
+commanded value, numbers merely present, since you may round or convert. A
+report of other attributes (`connection`, `last_seen`, a position, …)
+confirms nothing, and nor does one with `last_command_error` set. Results
+settle a device's commands oldest first, so act on them in order.
+
+When state can't show the outcome — the command failed, or it changed
+nothing — say so with
+`publisher.publish_command_result(device_id, &CommandResult::ok())` or
+`CommandResult::failed(code, message)`. It goes to
+`homecore/devices/{id}/cmd/result` (QoS 1, not retained), once per command,
+after acting on it. The message is shown on the rule run that sent the
+command, so write it for the person running the house. hc-hue publishes one
+for every command. If you also send the older `plugin_command_result` event,
+send `cmd/result` first: once core has heard `cmd/result` from your plugin
+it ignores the event, and the other order lets one command settle two.
 
 ## 8. Its own screens and cards
 

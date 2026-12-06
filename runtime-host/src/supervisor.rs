@@ -52,10 +52,19 @@ pub struct Supervised {
 /// [`CRASH_LOOP_THRESHOLD`] times in a row, so the caller can raise a notice.
 /// It is called again with `false` when the plugin recovers, because a notice is
 /// state and one that is never withdrawn is worse than one never raised.
-pub async fn supervise<F>(
+pub async fn supervise<F>(entry: Supervised, shutdown: watch::Receiver<bool>, on_crash_loop: F)
+where
+    F: FnMut(&str, bool) + Send,
+{
+    supervise_with(entry, shutdown, on_crash_loop, HEALTHY_UPTIME).await
+}
+
+/// [`supervise`], with how long a run must last to count as recovered.
+async fn supervise_with<F>(
     entry: Supervised,
     mut shutdown: watch::Receiver<bool>,
     mut on_crash_loop: F,
+    healthy_after: Duration,
 ) where
     F: FnMut(&str, bool) + Send,
 {
@@ -109,7 +118,21 @@ pub async fn supervise<F>(
             }
         };
 
-        let uptime = tokio::select! {
+        // A plugin that recovered usually stays up, so withdraw the notice
+        // once it has been up long enough, not only when it next exits.
+        let healthy = tokio::time::sleep(healthy_after);
+        tokio::pin!(healthy);
+        let mut waited = false;
+        let uptime = loop {
+            tokio::select! {
+            _ = &mut healthy, if !waited => {
+                waited = true;
+                consecutive_failures = 0;
+                if reported {
+                    on_crash_loop(&entry.plugin_id, false);
+                    reported = false;
+                }
+            }
             result = child.wait() => {
                 let uptime = started.elapsed();
                 match result {
@@ -125,15 +148,17 @@ pub async fn supervise<F>(
                         plugin_id = %entry.plugin_id, error = %e, "wait() failed"
                     ),
                 }
-                uptime
+                break Some(uptime);
             }
             _ = wait_for_shutdown(&mut shutdown) => {
                 stop_child(&entry.plugin_id, &mut child).await;
-                break;
+                break None;
+            }
             }
         };
+        let Some(uptime) = uptime else { break };
 
-        if uptime >= HEALTHY_UPTIME {
+        if uptime >= healthy_after {
             consecutive_failures = 0;
             if reported {
                 // It came back. Withdraw the notice rather than leaving the
@@ -157,6 +182,12 @@ pub async fn supervise<F>(
         if sleep_or_shutdown(backoff, &mut shutdown).await {
             break;
         }
+    }
+    // Supervision ends when the plugin is restarted with new settings, removed,
+    // or the host stops. The next supervisor knows nothing of this notice, so
+    // it would never be withdrawn; it raises its own if the plugin still fails.
+    if reported {
+        on_crash_loop(&entry.plugin_id, false);
     }
 }
 
@@ -312,6 +343,90 @@ mod tests {
             "reported once, not once per restart: {seen:?}"
         );
         assert_eq!(reports[0].0, "plugin.flaky");
+    }
+
+    /// A plugin that recovers and then stays up has its notice withdrawn while
+    /// it runs, not only when it next exits. Seen on a sandbox: a bad config
+    /// was fixed, the plugin ran for ten days, and "keeps exiting" stayed up.
+    #[tokio::test]
+    async fn a_recovered_plugin_that_stays_up_has_its_notice_withdrawn() {
+        use std::sync::{Arc, Mutex};
+        let dir = std::env::temp_dir().join(format!("hc_sup_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("fixed");
+        let _ = std::fs::remove_file(&marker);
+        // Fails until the marker exists ("the config was fixed"), then stays up.
+        let script = format!(
+            "test -e {m} && exec sleep 30; n=$(cat {c} 2>/dev/null || echo 0); \
+             n=$((n+1)); echo $n > {c}; [ $n -ge 3 ] && touch {m}; exit 1",
+            m = marker.display(),
+            c = dir.join("count").display()
+        );
+        let events: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(async move {
+            supervise_with(
+                Supervised {
+                    plugin_id: "plugin.fixed".into(),
+                    argv: vec!["sh".into(), "-c".into(), script],
+                    env: Vec::new(),
+                },
+                rx,
+                move |_, looping| sink.lock().unwrap().push(looping),
+                Duration::from_millis(500),
+            )
+            .await;
+        });
+        // Failures at 2 + 4 s of backoff, then the run that stays up.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while events.lock().unwrap().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the notice should be raised, then withdrawn while it runs");
+        assert_eq!(*events.lock().unwrap(), vec![true, false]);
+        let _ = tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![true, false],
+            "not withdrawn twice"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A plugin restarted by reconcile (new settings) or removed while its
+    /// notice is up has it withdrawn: the next supervisor knows nothing of it.
+    #[tokio::test]
+    async fn stopping_supervision_withdraws_a_raised_notice() {
+        use std::sync::{Arc, Mutex};
+        let events: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(async move {
+            supervise(
+                Supervised {
+                    plugin_id: "plugin.flaky".into(),
+                    argv: vec!["false".to_string()],
+                    env: Vec::new(),
+                },
+                rx,
+                move |_, looping| sink.lock().unwrap().push(looping),
+            )
+            .await;
+        });
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !events.lock().unwrap().contains(&true) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("raised");
+        let _ = tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        assert_eq!(*events.lock().unwrap(), vec![true, false]);
     }
 
     /// Shutdown must stop the loop rather than restarting into a closing host.

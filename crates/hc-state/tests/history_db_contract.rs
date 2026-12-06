@@ -141,6 +141,27 @@ fn the_per_rule_window_query_still_works() {
     }
 }
 
+/// A run is stored as soon as it ends and updated once its commands settle.
+#[test]
+fn a_stored_firing_can_be_updated_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = store(dir.path(), "history.db");
+    let at = Utc::now().to_rfc3339();
+    h.append_rule_firing("rule-a", &at, r#"{"step":"pending"}"#)
+        .unwrap();
+    assert!(h
+        .update_rule_firing("rule-a", &at, r#"{"step":"confirmed"}"#)
+        .unwrap());
+    assert!(!h
+        .update_rule_firing("rule-b", &at, r#"{"step":"confirmed"}"#)
+        .unwrap());
+    let recent = h.load_recent_per_rule(10).unwrap();
+    assert_eq!(
+        recent["rule-a"],
+        vec![r#"{"step":"confirmed"}"#.to_string()]
+    );
+}
+
 /// Values are JSON blobs; whatever went in comes back byte for byte.
 #[test]
 fn json_values_round_trip_unchanged() {

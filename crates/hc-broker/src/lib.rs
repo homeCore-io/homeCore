@@ -25,7 +25,11 @@
 //! an external broker (Mosquitto, EMQX) set as `[broker] external_url`, which
 //! then runs instead of this one.
 
+pub mod connections;
 pub mod knocked;
+pub use connections::{
+    Connection, Connections, ConnectionsLayer, DenyEntry, DenyError, DenyList, Login,
+};
 pub use knocked::{KnockedOff, KnockedOffLayer, Knocks};
 
 use anyhow::{Context, Result};
@@ -34,6 +38,20 @@ use rumqttd::{
 };
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
+
+/// What core watches and decides about the broker's connections: who is
+/// connected (from its log, see [`connections`]) and who is refused.
+#[derive(Clone, Default)]
+pub struct BrokerWatch {
+    pub connections: Connections,
+    pub deny: DenyList,
+}
+
+impl std::fmt::Debug for BrokerWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BrokerWatch")
+    }
+}
 use std::sync::Arc;
 use tracing::{info, warn};
 
@@ -42,6 +60,55 @@ use tracing::{info, warn};
 /// The live check runs on a blocking thread: it may hash a password, and the
 /// broker's own threads carry every connected client's traffic.
 async fn check_login(
+    fixed: &HashMap<String, String>,
+    live: &LiveLogins,
+    watch: &BrokerWatch,
+    client_id: String,
+    user: String,
+    pass: String,
+) -> bool {
+    // rumqttd runs this inside the connection's span: which one it is, and
+    // where it comes from, when the log said so.
+    let conn = watch.connections.current();
+    let peer = conn.and_then(|c| watch.connections.peer_of(c));
+    // Core itself logs in under another client id to take it over
+    // (`hc_mqtt_client::take_over`): its user is core's own, and with the
+    // right password it is never refused, whatever the deny list says of
+    // the client id or the address. A wrong password still fails below.
+    let core_itself = watch.deny.is_protected(&user);
+    let denied = if core_itself {
+        None
+    } else {
+        watch.deny.refuses(&client_id, peer.map(|p| p.ip()))
+    };
+    if let Some(entry) = denied {
+        tracing::warn!(
+            %client_id,
+            peer = ?peer,
+            deny_id = %entry.id,
+            "broker login refused: on the broker's deny list"
+        );
+        if let Some(c) = conn {
+            watch
+                .connections
+                .note_login(c, &user, Login::Denied(entry.id));
+        }
+        return false;
+    }
+    let accepted = login_ok(fixed, live, client_id, user.clone(), pass).await;
+    if let Some(c) = conn {
+        let login = if accepted {
+            Login::Accepted
+        } else {
+            Login::Refused
+        };
+        watch.connections.note_login(c, &user, login);
+    }
+    accepted
+}
+
+/// Whether the credentials are good: a configured client's, or one core made.
+async fn login_ok(
     fixed: &HashMap<String, String>,
     live: &LiveLogins,
     client_id: String,
@@ -129,6 +196,9 @@ pub struct BrokerConfig {
     /// required. Ignored while `clients` is empty: a broker with no clients
     /// asks for no login at all, as it always has.
     pub live_logins: Option<LiveLogins>,
+    /// Who is connected, and who is refused. Refusing works only when the
+    /// broker asks for logins (`clients` is non-empty).
+    pub watch: BrokerWatch,
 }
 
 impl Default for BrokerConfig {
@@ -142,6 +212,7 @@ impl Default for BrokerConfig {
             key_path: None,
             clients: vec![],
             live_logins: None,
+            watch: BrokerWatch::default(),
         }
     }
 }
@@ -195,15 +266,23 @@ impl Broker {
             external_auth: None,
             dynamic_filters: false,
         };
-        // With a live list, every login goes through one check: rumqttd asks
-        // the handler instead of its own map whenever one is set.
-        if let (Some(fixed), Some(live)) = (auth, self.config.live_logins.clone()) {
+        // Every login goes through one check, which also holds the deny list:
+        // rumqttd asks the handler instead of its own map whenever one is set.
+        self.config.watch.deny.set_enforced(auth.is_some());
+        if let Some(fixed) = auth {
+            let live = self
+                .config
+                .live_logins
+                .clone()
+                .unwrap_or_else(|| LiveLogins(Arc::new(|_, _, _| false)));
+            let watch = self.config.watch.clone();
             let fixed = Arc::new(fixed);
             connection_settings.set_auth_handler(
                 move |client_id: String, user: String, pass: String| {
                     let fixed = fixed.clone();
                     let live = live.clone();
-                    async move { check_login(&fixed, &live, client_id, user, pass).await }
+                    let watch = watch.clone();
+                    async move { check_login(&fixed, &live, &watch, client_id, user, pass).await }
                 },
             );
         }
@@ -386,6 +465,12 @@ impl Broker {
         self.validate_safety()?;
         self.check_ports()?;
         let port = self.config.port;
+        // Known before the thread starts, so whoever reads it straight after
+        // `spawn` returns (the API, a test) isn't racing the broker thread.
+        self.config
+            .watch
+            .deny
+            .set_enforced(!self.config.clients.is_empty());
         std::thread::Builder::new()
             .name("hc-broker".into())
             .spawn(move || {
@@ -424,6 +509,7 @@ mod tests {
                 vec![]
             },
             live_logins: None,
+            watch: BrokerWatch::default(),
         }
     }
 
@@ -442,6 +528,7 @@ mod tests {
             check_login(
                 &fixed(),
                 &l,
+                &BrokerWatch::default(),
                 "internal.core".into(),
                 "internal.core".into(),
                 "x".into()
@@ -452,6 +539,7 @@ mod tests {
             !check_login(
                 &fixed(),
                 &l,
+                &BrokerWatch::default(),
                 "internal.core".into(),
                 "internal.core".into(),
                 "y".into()
@@ -467,6 +555,7 @@ mod tests {
             check_login(
                 &fixed(),
                 &l,
+                &BrokerWatch::default(),
                 "plugin.a".into(),
                 "plugin.a".into(),
                 "secret".into()
@@ -477,6 +566,7 @@ mod tests {
             !check_login(
                 &fixed(),
                 &l,
+                &BrokerWatch::default(),
                 "plugin.a".into(),
                 "plugin.a".into(),
                 "wrong".into()
@@ -487,6 +577,7 @@ mod tests {
             !check_login(
                 &fixed(),
                 &l,
+                &BrokerWatch::default(),
                 "plugin.b".into(),
                 "plugin.b".into(),
                 "secret".into()
@@ -504,6 +595,7 @@ mod tests {
             !check_login(
                 &fixed(),
                 &anything,
+                &BrokerWatch::default(),
                 "internal.core".into(),
                 "internal.core".into(),
                 "y".into()
@@ -521,6 +613,7 @@ mod tests {
             !check_login(
                 &fixed(),
                 &anything,
+                &BrokerWatch::default(),
                 "internal.core".into(),
                 "tasmota-plug".into(),
                 "pw".into()
@@ -531,12 +624,49 @@ mod tests {
             check_login(
                 &fixed(),
                 &anything,
+                &BrokerWatch::default(),
                 "DVES_1A2B3C".into(),
                 "tasmota-plug".into(),
                 "pw".into()
             )
             .await
         );
+    }
+
+    /// Core takes a client id over by logging in under it as itself: the
+    /// deny list refusing that client id mustn't stop it, but a wrong
+    /// password still does.
+    #[tokio::test]
+    async fn cores_own_take_over_is_never_denied() {
+        let watch = BrokerWatch {
+            deny: DenyList::protecting(["internal.core"]),
+            ..BrokerWatch::default()
+        };
+        watch
+            .deny
+            .add(
+                Some("plugin.hue".into()),
+                None,
+                chrono::Duration::hours(1),
+                None,
+                None,
+            )
+            .unwrap();
+        let l = live("plugin.hue", "secret");
+        let f = fixed();
+        let login = |user: &str, pass: &str| {
+            check_login(
+                &f,
+                &l,
+                &watch,
+                "plugin.hue".into(),
+                user.into(),
+                pass.into(),
+            )
+        };
+        assert!(!login("plugin.hue", "secret").await, "the plugin is denied");
+        assert!(login("internal.core", "x").await, "core takes it over");
+        assert!(!login("internal.core", "y").await);
     }
 
     #[test]

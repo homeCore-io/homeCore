@@ -465,11 +465,42 @@ async fn main() -> Result<()> {
     // Who the broker knocks off because something else connected under
     // their id: read from its log, so the watcher is part of logging.
     let knocked_off = hc_broker::KnockedOff::new();
+    // Who is connected to the broker and from where, also read from its log,
+    // and the logins it refuses. Core's own client is never refused. The
+    // deny list is kept beside the state database, so it outlives a restart.
+    let deny_file = std::path::Path::new(&config.storage.state_db_path)
+        .parent()
+        .map(|d| d.join("broker_deny.json"))
+        .unwrap_or_else(|| base_dir.join("data").join("broker_deny.json"));
+    let broker_watch = hc_broker::BrokerWatch {
+        deny: hc_broker::DenyList::protecting(["internal.core"]).kept_in(deny_file),
+        ..Default::default()
+    };
+    // Warnings and errors, kept on disk so the evidence survives a restart
+    // (`GET /logs?persisted=true`). Core's own through its tracing layer;
+    // plugins' forwarded lines are appended below, once logging is up.
+    let warn_log = match hc_logging::WarnFile::open(
+        base_dir.join("logs"),
+        hc_logging::warn_file::DEFAULT_MAX_BYTES,
+    ) {
+        Ok(w) => Some(w),
+        Err(e) => {
+            eprintln!("Warning: cannot keep warnings on disk: {e}");
+            None
+        }
+    };
+    let mut watchers: Vec<hc_logging::DynLayer> = vec![
+        Box::new(knocked_off.layer()),
+        Box::new(broker_watch.connections.layer()),
+    ];
+    if let Some(w) = &warn_log {
+        watchers.push(Box::new(w.layer()));
+    }
     let (_logging_handle, log_tx, log_ring, log_level_handle) =
         hc_logging::init_with_broadcast_and(
             &config.logging,
             config.logging.stream.ring_buffer_size,
-            vec![Box::new(knocked_off.layer())],
+            watchers,
         )?;
 
     info!(base = %base_dir.display(), config = %config_path.display(), "homeCore starting");
@@ -518,6 +549,7 @@ async fn main() -> Result<()> {
                     .is_some_and(|l| l.accepts_as(client_id, user, pass))
             })
         })),
+        watch: broker_watch.clone(),
         tls_port: config.broker.tls_port,
         cert_path: config.broker.cert_path.clone(),
         key_path: config.broker.key_path.clone(),
@@ -782,6 +814,20 @@ async fn main() -> Result<()> {
         knocked_off.clone(),
         alerts.clone(),
         plugin_commands.clone(),
+        plugin_registry.clone(),
+        shutdown_rx.clone(),
+    );
+    plugin_health_watch::spawn_silence(
+        store.clone(),
+        internal_bus.clone(),
+        alerts.clone(),
+        config
+            .alerts
+            .plugin_silent_after_mins
+            .filter(|m| *m > 0)
+            .map_or(hc_core::plugin_silence::SILENT_AFTER, |m| {
+                chrono::Duration::minutes(i64::from(m))
+            }),
         shutdown_rx.clone(),
     );
     // Temperatures converted to °C as they arrive; the vocabulary check reports them.
@@ -804,6 +850,20 @@ async fn main() -> Result<()> {
     .with_calendar_expansion_days(calendar_expansion_days)
     .with_shutdown(shutdown_rx.clone())
     .with_log_stream(log_tx.clone(), log_ring.clone())
+    .with_plugin_log_sink({
+        // Plugins' warnings are kept on disk beside core's own (core's go
+        // through the warn file's tracing layer). Taken where the bridge
+        // receives them, so core's own lines that name a plugin aren't
+        // mistaken for a plugin's and kept twice.
+        let w = warn_log.clone();
+        std::sync::Arc::new(move |line: &hc_types::LogLine| {
+            if let Some(w) = &w {
+                if hc_logging::warn_file::is_warn_or_above(&line.level) {
+                    w.append(line);
+                }
+            }
+        })
+    })
     .with_battery_config(battery_rx)
     .with_alerts(alerts.clone())
     .with_unit_conversions(unit_conversions.clone())
@@ -1342,6 +1402,8 @@ async fn main() -> Result<()> {
     .with_group_store(group_store, groups)
     .with_battery_config(battery_tx)
     .with_alerts(alerts)
+    .with_broker_if(external_broker.is_none(), broker_watch, knocked_off.clone())
+    .with_warn_log(warn_log)
     .with_unit_conversions(unit_conversions)
     .with_homecore_config_path(config_path.clone())
     // Inject the binary crate's CARGO_PKG_VERSION so /health,

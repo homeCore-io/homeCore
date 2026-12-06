@@ -2,7 +2,7 @@ openapi: "3.1.0"
 
 info:
   title: homeCore API
-  version: "0.1.132"
+  version: "0.1.133"
   description: |
     homeCore home automation platform REST + WebSocket API.
     All endpoints are under `/api/v1/`.
@@ -845,6 +845,17 @@ paths:
             the command, the state change it causes and anything that follows
             from it carry in the event log (`GET /events`), so the caller can
             follow it.
+
+            A command to a plugin's device that homeCore can expect to see
+            answered — one that would change the device's reported state, or
+            any command to a plugin that sends `cmd/result` — is then watched,
+            for 5 s (1 s more for each command already waiting on the same
+            plugin, 30 s at most). It is confirmed by `cmd/result` with
+            `ok: true`, by a state report carrying this `correlation_id`, or by
+            reports showing the commanded attributes (booleans and strings at
+            the commanded value, numbers present). If none comes, or the plugin
+            says it failed, a `device_command_unconfirmed` event follows, with
+            this `correlation_id`. Added in core 0.1.133.
           content:
             application/json:
               schema:
@@ -856,6 +867,15 @@ paths:
                   correlation_id:
                     type: string
                     format: uuid
+                  warning:
+                    type: string
+                    description: |
+                      Present when the device's plugin is not well (see
+                      `PluginHealth`), so a script hears at once that the
+                      command may not work: "sent, but Hue can't act on it:
+                      …" when it is failing, "… may not act on it: …" when
+                      degraded. The command was still sent. Added in core
+                      0.1.133.
         "404":
           description: No device with this id. Nothing was published.
           content:
@@ -2960,11 +2980,29 @@ paths:
         `devices:write`); to one who may only read them (`devices:read`), its
         secrets (codes, PINs, passwords, tokens) read `__redacted__`.
 
+        `device_command_unconfirmed` (added in core 0.1.133) says a command
+        sent to a plugin's device (by a rule, `PATCH /devices/{id}/state`, a
+        scene, room lights, an alert action or a rotation) was not seen to
+        work: within its time (5 s, plus 1 s for each command already waiting
+        on the same plugin, 30 s at most) neither its plugin's `cmd/result`,
+        nor a state report carrying its correlation id, nor reports showing
+        the attributes it set arrived (`status: unconfirmed`), or the plugin
+        said it failed (`status: failed`, its words in `message`, its `code`).
+        Only commands homeCore can expect to see answered are watched: ones
+        that would change the device's reported state, and any command to a
+        plugin that has sent `cmd/result` or `plugin_command_result`.
+        It carries `device_id`, `device_name`, `plugin_id`, `message`,
+        `command` (as sent, without homeCore's `_hc` metadata; masked like
+        `device_command_sent`), `source` (`rule`, `api`, `scene`, …),
+        `source_id` (the rule's, scene's or user's id), `correlation_id`
+        and `sent_at`. Same audience as `device_command_sent`.
+
         **Event types:** `device_state_changed`, `device_availability_changed`,
         `device_added`, `device_removed`, `device_metadata_changed`,
         `room_changed`, `room_removed`, `room_lights_changed`, `scene_changed`, `scene_removed`,
         `rotation_changed`, `rotation_removed`, `rotation_advanced`,
         `rule_changed`, `rule_removed`, `device_name_changed`, `device_schema_changed`, `device_command_sent`,
+        `device_command_unconfirmed`,
         `device_battery_low`, `device_battery_recovered`, `rule_fired`,
         `scene_activated`, `plugin_registered`, `plugin_offline`,
         `plugin_heartbeat`, `plugin_status_changed`, `plugin_capabilities`,
@@ -3702,7 +3740,9 @@ paths:
         `area.created|updated|deleted|devices_set|merged`,
         `scene.created|updated|deleted|imported`, `alert_rule.*`,
         `plugin.installed|started|stopped|restarted|config_updated|action_run|devices_removed`,
-        `plugin_runtime.approved|denied|token_issued` and
+        `plugin_runtime.approved|denied|token_issued`,
+        `broker.deny_added|deny_removed` (core 0.1.133; `detail.name` says which
+        client id and/or address, as in `DenyEntry.label`) and
         `system.log_level_changed`. `target_kind`/`target_id` name what
         changed; `detail` holds its `name` as it was when changed (so a removed
         one can be told apart), `renamed_to` on a rename, the top-level
@@ -4951,6 +4991,21 @@ paths:
                           duration_ms:
                             type: integer
                             description: Elapsed milliseconds for this action, including nested work
+                          confirmation:
+                            type: string
+                            enum: [pending, confirmed, unconfirmed, failed]
+                            description: |
+                              How the commands this step sent to plugins' devices settled.
+                              `pending` until they settle (5 s after the run, longer
+                              when their plugin has other commands waiting, 30 s at
+                              most); then the entry is updated: `unconfirmed` makes the
+                              outcome a `warning` "{device} didn't report back within
+                              {N} s" for each such device, `failed` an `error` with each
+                              device and the plugin's words. Absent when the step sent
+                              no command homeCore could expect to see answered, and for
+                              a run stored `pending` when homeCore stopped before it
+                              settled. The run is never held up waiting. Added in core
+                              0.1.133.
                     eval_ms:
                       type: integer
                       description: Milliseconds spent evaluating conditions
@@ -5637,6 +5692,236 @@ paths:
       responses:
         "200":
           description: The new password
+  /broker/connections:
+    get:
+      operationId: listBrokerConnections
+      summary: Who is connected to the embedded broker, and from where
+      description: |
+        Every live connection to homeCore's embedded MQTT broker, the last
+        200 that closed and why, and which client ids it has been knocking
+        off. Use it to find a second copy of a plugin, or anything else
+        connecting under a plugin's id: two connections can't share a client
+        id for long, so the one knocked off shows in `recent` (`replaced:
+        true`) with its peer address, and `knocked_off` counts the fight.
+
+        Built from the broker's own log. The peer address is certain when
+        given: rumqttd logs it on accepting the connection and starts the
+        connection in the same step on the same thread. It is `null` when
+        that log line was missed. `user` and `login` are known only when
+        the broker asks for logins (`[[broker.clients]]` is set).
+
+        Admin only. `503` with an external broker (`[broker] external_url`).
+        Added in core 0.1.133.
+      tags: [system]
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Connections
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [live, recent, knocked_off, knocked_off_window_secs, deny_enforced]
+                properties:
+                  live:
+                    type: array
+                    description: Oldest first.
+                    items:
+                      $ref: "#/components/schemas/BrokerConnection"
+                  recent:
+                    type: array
+                    description: Closed connections, newest first, the last 200.
+                    items:
+                      $ref: "#/components/schemas/BrokerConnection"
+                  knocked_off:
+                    type: array
+                    description: Client ids the broker dropped because another connection came in with the same id, in the last `knocked_off_window_secs`, most first.
+                    items:
+                      type: object
+                      required: [client_id, count, first, last]
+                      properties:
+                        client_id:
+                          type: string
+                        count:
+                          type: integer
+                        first:
+                          type: string
+                          format: date-time
+                        last:
+                          type: string
+                          format: date-time
+                  knocked_off_window_secs:
+                    type: integer
+                    example: 1800
+                  deny_enforced:
+                    type: boolean
+                    description: Whether the deny list can refuse anything (the broker asks for logins).
+              example:
+                live:
+                  - id: 41
+                    client_id: plugin.hue
+                    user: plugin.hue
+                    peer: "127.0.0.1:53422"
+                    listener: homecore-tcp
+                    connected_at: "2026-12-05T10:00:02Z"
+                    login: accepted
+                    replaced: false
+                    knock_offs: 120
+                recent:
+                  - id: 40
+                    client_id: plugin.hue
+                    user: plugin.hue
+                    peer: "172.18.0.4:40112"
+                    listener: homecore-tcp
+                    connected_at: "2026-12-05T10:00:00Z"
+                    login: accepted
+                    replaced: true
+                    knock_offs: 120
+                    closed_at: "2026-12-05T10:00:02Z"
+                    reason: "knocked off: another connection came in with the same client id"
+                knocked_off:
+                  - client_id: plugin.hue
+                    count: 120
+                    first: "2026-12-05T09:56:00Z"
+                    last: "2026-12-05T10:00:02Z"
+                knocked_off_window_secs: 1800
+                deny_enforced: true
+        "403":
+          description: Not an admin
+        "503":
+          description: homeCore uses an external broker
+  /broker/deny:
+    get:
+      operationId: listBrokerDeny
+      summary: Logins the broker refuses
+      description: |
+        Entries still in force. `enforced` is false when the broker asks for
+        no logins (no `[[broker.clients]]`): then nothing can be refused.
+        Kept on disk (`broker_deny.json` beside the state database), so it
+        outlasts a restart.
+        Admin only. Added in core 0.1.133.
+      tags: [system]
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The deny list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [enforced, entries]
+                properties:
+                  enforced:
+                    type: boolean
+                  entries:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/BrokerDenyEntry"
+        "403":
+          description: Not an admin
+        "503":
+          description: homeCore uses an external broker
+    post:
+      operationId: addBrokerDeny
+      summary: Refuse logins by client id and/or address, for a while
+      description: |
+        The broker refuses every login matching the entry until it expires:
+        by `client_id` from anywhere, by `peer` address for any client id,
+        or, with both, that client id from that address. Checked at login,
+        so **a connection already up stays up until it next reconnects**;
+        one knocking a plugin off reconnects within seconds. homeCore's own
+        connection (`internal.core`) is never refused, whatever the entry,
+        nor is core logging in as itself under another client id to take it
+        over. An entry with only an address can't be this machine's own
+        (loopback, or one of its interfaces): every plugin homeCore runs
+        connects from it, so that is refused with a 400 saying so; give the
+        client id as well. An address entry can't apply to a connection whose address the
+        broker's log didn't give. The list is kept on disk
+        (`broker_deny.json` beside the state database), so restarting
+        homeCore keeps it.
+
+        Recorded in the audit as `broker.deny_added`. Admin only. Added in
+        core 0.1.133.
+      tags: [system]
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: At least one of `client_id` and `peer`.
+              properties:
+                client_id:
+                  type: string
+                  example: plugin.hue
+                peer:
+                  type: string
+                  description: An IP address. A port, if given (`10.0.0.5:51234`), is ignored.
+                  example: 172.18.0.4
+                duration_secs:
+                  type: integer
+                  minimum: 60
+                  maximum: 604800
+                  default: 3600
+                reason:
+                  type: string
+                  example: old copy of hc-hue in a leftover container
+      responses:
+        "201":
+          description: Added. Carries `enforced` and `note` beside the entry.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/BrokerDenyEntry"
+                  - type: object
+                    properties:
+                      enforced:
+                        type: boolean
+                      note:
+                        type: string
+                        description: |
+                          What the entry does, in plain words, to show as is:
+                          that a client connected now stays connected until
+                          it next logs in, and, when `enforced` is false,
+                          that nothing will be refused because the broker
+                          asks for no logins.
+        "400":
+          description: Neither a client id nor an address, an address that isn't one, an address alone that is this machine's own, a duration out of range, or homeCore's own client id
+        "403":
+          description: Not an admin
+        "503":
+          description: homeCore uses an external broker
+  /broker/deny/{id}:
+    delete:
+      operationId: removeBrokerDeny
+      summary: Stop refusing an entry's logins
+      description: |
+        Recorded in the audit as `broker.deny_removed`. Admin only. Added in
+        core 0.1.133.
+      tags: [system]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            example: deny-1
+      responses:
+        "204":
+          description: Removed
+        "403":
+          description: Not an admin
+        "404":
+          description: No such entry (or it already expired)
+        "503":
+          description: homeCore uses an external broker
   /mqtt/devices/{id}:
     get:
       operationId: getMqttDeviceProfile
@@ -8528,6 +8813,24 @@ paths:
           description: Tracing target prefix filter (`starts_with` match, e.g. `hc_api::ws`)
           schema:
             type: string
+        - name: q
+          in: query
+          description: Case-insensitive substring of the message or any field name or value. Added in core 0.1.133.
+          schema:
+            type: string
+        - name: persisted
+          in: query
+          description: |
+            Read the warnings and errors kept on disk (`logs/warn.jsonl` under
+            homeCore's base directory, rotated at 5 MB with one previous file
+            kept) instead of the in-memory ring, so what happened before a
+            restart can still be read. Core's own lines and plugins' forwarded
+            lines are both kept; fields named like secrets are written as
+            `<redacted>`. `503` when nothing is kept on disk. Added in core
+            0.1.133.
+          schema:
+            type: boolean
+            default: false
         - name: since
           in: query
           description: RFC3339 timestamp — only lines strictly newer than this are returned (for incremental polling)
@@ -8550,6 +8853,9 @@ paths:
                 type: object
                 required: [count, lines]
                 properties:
+                  persisted:
+                    type: boolean
+                    description: Whether the lines came from disk (`persisted=true`). Added in core 0.1.133.
                   count:
                     type: integer
                     description: Number of lines in `lines`
@@ -8612,6 +8918,8 @@ paths:
         **Filtering (optional):**
         - `level` — minimum severity (default `info`)
         - `target` — tracing target prefix (`starts_with` match)
+        - `plugin_id` — only lines forwarded by this plugin
+        - `q` — case-insensitive substring of the message or fields (core 0.1.133)
       parameters:
         - name: token
           in: query
@@ -8629,6 +8937,11 @@ paths:
         - name: target
           in: query
           description: Tracing target prefix filter (`starts_with` match)
+          schema:
+            type: string
+        - name: q
+          in: query
+          description: Case-insensitive substring of the message or any field name or value. Added in core 0.1.133.
           schema:
             type: string
         - name: history
@@ -8709,6 +9022,328 @@ paths:
   # ---------------------------------------------------------------------------
   # WebSocket connection registry
   # ---------------------------------------------------------------------------
+  /logs/summary:
+    get:
+      operationId: logSummary
+      summary: What has been logged lately, counted by kind
+      description: |
+        Log lines at `level` or above over the last `since_secs`, grouped by
+        level, target, plugin and message once digits, hex ids and uuids are replaced
+        by `#` — so "Duplicate client_id, dropping previous connection with
+        connection_id: 16" and "…: 17" count as one. Most frequent first, at
+        most 100 groups. From the in-memory ring; with `persisted=true`, also
+        the lines kept on disk from before the ring reaches back (only
+        warnings and errors are kept there).
+
+        Admin only. `503` when log streaming is not enabled (and nothing is
+        kept on disk to read instead). Added in core 0.1.133.
+      tags: [system]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: since_secs
+          in: query
+          schema:
+            type: integer
+            default: 3600
+            maximum: 604800
+        - name: level
+          in: query
+          schema:
+            type: string
+            enum: [error, warn, info, debug, trace]
+            default: warn
+        - name: persisted
+          in: query
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "200":
+          description: Groups
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [window_secs, groups]
+                properties:
+                  window_secs:
+                    type: integer
+                  groups:
+                    type: array
+                    items:
+                      type: object
+                      required: [level, target, message, count, first, last]
+                      properties:
+                        level:
+                          type: string
+                          example: ERROR
+                        target:
+                          type: string
+                        plugin_id:
+                          type: string
+                          description: The plugin the lines came from; absent for homeCore's own. Part of what makes a kind, since plugins share targets.
+                        message:
+                          type: string
+                          description: The message with digits, hex and uuids as `#`.
+                        count:
+                          type: integer
+                        first:
+                          type: string
+                          format: date-time
+                        last:
+                          type: string
+                          format: date-time
+                        example:
+                          type: string
+                          description: The latest line's message as written.
+              example:
+                window_secs: 3600
+                groups:
+                  - level: ERROR
+                    target: rumqttd::router::routing
+                    message: "Duplicate client_id, dropping previous connection with connection_id: #"
+                    count: 1800
+                    first: "2026-12-05T09:00:01Z"
+                    last: "2026-12-05T09:59:59Z"
+                    example: "Duplicate client_id, dropping previous connection with connection_id: 16"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "503":
+          description: Log streaming not enabled in config
+  /diagnostics:
+    get:
+      operationId: getDiagnostics
+      summary: What's wrong, in one view
+      description: |
+        Everything a remote operator needs to see what is wrong without a
+        shell on the host, gathered from what core already works out:
+
+        - `summary`: plain sentences for a person, most serious first; empty
+          when all is well.
+        - `plugins`: only plugins that aren't ok, with `health` (as on
+          `/plugins`, including `remediation`) and `instance`.
+        - `broker`: client ids the embedded broker knocked off in the last 30
+          minutes and the deny list, in the shapes of `/broker/connections`
+          and `/broker/deny`. `available: false` with an external broker.
+        - `logs`: counts of warnings and errors in the last hour, and up to
+          50 of them, newest first (from the ring, and from the lines kept on
+          disk when the ring doesn't reach back an hour).
+        - `silent_devices`: for each plugin with the `silent` health problem
+          (running, its devices were sent commands, and none of them has been
+          heard from in 30 minutes), its devices with when each was last
+          seen, most recent first, up to 100 per plugin.
+        - `commands`: commands from the last hour that got no response
+          (`unconfirmed`) or that the plugin said failed (`failed`), up to 50
+          each, newest first, each with the fields of its
+          `device_command_unconfirmed` event. homeCore remembers the last 200.
+        - `rule_steps`: rule steps with a warning or an error in the last 24
+          hours, newest first, up to 50.
+        - `restarts`: restarts homeCore made for a plugin's health in the
+          last 24 hours (the latest per plugin), with whether it helped.
+          Restarts after a plugin exits show as its `not_running` problem.
+
+        Admin only. Added in core 0.1.133.
+      tags: [system]
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The view
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [generated_at, core, summary, plugins, broker, logs, silent_devices, commands, rule_steps, restarts]
+                properties:
+                  generated_at:
+                    type: string
+                    format: date-time
+                  core:
+                    type: object
+                    required: [version, started_at, uptime_secs]
+                    properties:
+                      version:
+                        type: string
+                      started_at:
+                        type: string
+                        format: date-time
+                      uptime_secs:
+                        type: integer
+                  summary:
+                    type: array
+                    items:
+                      type: string
+                  plugins:
+                    type: array
+                    items:
+                      type: object
+                      required: [plugin_id, name, status, health, instance]
+                      properties:
+                        plugin_id:
+                          type: string
+                        name:
+                          type: string
+                        status:
+                          type: string
+                          description: The registry's status, or `unknown` when it isn't registered.
+                        health:
+                          type: object
+                          description: As `health` on `GET /plugins`.
+                          additionalProperties: true
+                        instance:
+                          type: [object, "null"]
+                          description: As `instance` on `GET /plugins`.
+                          additionalProperties: true
+                  broker:
+                    type: object
+                    required: [available, knocked_off, deny]
+                    properties:
+                      available:
+                        type: boolean
+                      knocked_off:
+                        type: array
+                        items:
+                          type: object
+                          required: [client_id, count, first, last]
+                          properties:
+                            client_id:
+                              type: string
+                            count:
+                              type: integer
+                            first:
+                              type: string
+                              format: date-time
+                            last:
+                              type: string
+                              format: date-time
+                      deny:
+                        type: object
+                        required: [enforced, entries]
+                        properties:
+                          enforced:
+                            type: boolean
+                          entries:
+                            type: array
+                            items:
+                              $ref: "#/components/schemas/BrokerDenyEntry"
+                  logs:
+                    type: object
+                    required: [counts, recent]
+                    properties:
+                      counts:
+                        type: object
+                        required: [warn, error]
+                        properties:
+                          warn:
+                            type: integer
+                          error:
+                            type: integer
+                      recent:
+                        type: array
+                        description: Log lines, as `lines` on `GET /logs`.
+                        items:
+                          type: object
+                          additionalProperties: true
+                  silent_devices:
+                    type: array
+                    items:
+                      type: object
+                      required: [plugin_id, devices]
+                      properties:
+                        plugin_id:
+                          type: string
+                        devices:
+                          type: array
+                          items:
+                            type: object
+                            required: [device_id, name, last_seen]
+                            properties:
+                              device_id:
+                                type: string
+                              name:
+                                type: string
+                              last_seen:
+                                type: string
+                                format: date-time
+                  commands:
+                    type: object
+                    required: [unconfirmed, failed]
+                    properties:
+                      unconfirmed:
+                        type: array
+                        items:
+                          type: object
+                          description: The fields of a `device_command_unconfirmed` event (without `type`).
+                          additionalProperties: true
+                      failed:
+                        type: array
+                        items:
+                          type: object
+                          additionalProperties: true
+                  rule_steps:
+                    type: array
+                    items:
+                      type: object
+                      required: [rule_id, rule_name, run_at, step, status, message]
+                      properties:
+                        rule_id:
+                          type: string
+                          format: uuid
+                        rule_name:
+                          type: string
+                        run_at:
+                          type: string
+                          format: date-time
+                        step:
+                          type: string
+                          description: What the step did, as the run trace describes it.
+                        step_index:
+                          type: integer
+                        action_type:
+                          type: string
+                        status:
+                          type: string
+                          enum: [warning, error]
+                        message:
+                          type: string
+                  restarts:
+                    type: array
+                    items:
+                      type: object
+                      required: [plugin_id, at, reason, result]
+                      properties:
+                        plugin_id:
+                          type: string
+                        at:
+                          type: string
+                          format: date-time
+                        reason:
+                          type: string
+                        result:
+                          type: string
+                          enum: [restart_failed, checking, knock_offs_stopped, knock_offs_continued]
+              example:
+                generated_at: "2026-12-05T10:00:00Z"
+                core: { version: "0.1.133", started_at: "2026-12-04T08:00:00Z", uptime_secs: 93600 }
+                summary:
+                  - "Hue can't do its job: Keeps being knocked off homeCore: something else keeps connecting under its id. Commands to its devices are mostly lost."
+                  - "12 commands in the last hour got no response: nothing changed on the device and its plugin didn't reply. The latest went to Kitchen pendant."
+                  - "homeCore restarted Hue 40 min ago because it kept being knocked off the broker by another connection under its id, but that didn't help: the other connection isn't its own. Find it, or refuse it with the deny list."
+                  - "1800 errors and 14 warnings logged in the last hour."
+                plugins: []
+                broker: { available: true, knocked_off: [], deny: { enforced: true, entries: [] } }
+                logs: { counts: { warn: 14, error: 1800 }, recent: [] }
+                silent_devices: []
+                commands: { unconfirmed: [], failed: [] }
+                rule_steps: []
+                restarts: []
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
   /ws/connections:
     get:
       operationId: listWsConnections
@@ -11082,6 +11717,95 @@ components:
           type: string
           description: What to do about it. Omitted when there is nothing useful to say.
 
+    BrokerConnection:
+      type: object
+      description: One network connection to the embedded broker. Added in core 0.1.133.
+      required: [id, connected_at, replaced, knock_offs]
+      properties:
+        id:
+          type: integer
+          description: Counts up as connections arrive; never reused while homeCore runs.
+        client_id:
+          type: string
+          nullable: true
+          description: From the CONNECT packet; null until it arrives.
+        user:
+          type: string
+          nullable: true
+          description: The login's username; null when the broker asks for no login.
+        peer:
+          type: string
+          nullable: true
+          description: The peer's address and port. Null when the broker's log didn't give it.
+          example: "127.0.0.1:53422"
+        listener:
+          type: string
+          nullable: true
+          example: homecore-tcp
+        connected_at:
+          type: string
+          format: date-time
+        login:
+          type: string
+          nullable: true
+          enum: [accepted, refused, denied, null]
+          description: "`refused`: wrong or unknown login. `denied`: on the deny list (`deny_id` says which entry). Null when the broker asks for no login."
+        deny_id:
+          type: string
+        replaced:
+          type: boolean
+          description: Another connection came in with this one's client id, and the broker dropped this one for it.
+        knock_offs:
+          type: integer
+          description: How often its client id was knocked off in the last 30 minutes.
+        closed_at:
+          type: string
+          format: date-time
+          description: Closed connections only.
+        reason:
+          type: string
+          description: Closed connections only. Why it ended, in plain words.
+          example: "refused: on the broker's deny list"
+
+    BrokerDenyEntry:
+      type: object
+      description: One entry on the broker's deny list. Added in core 0.1.133.
+      required: [id, label, created_at, expires_at, refused]
+      properties:
+        id:
+          type: string
+          example: deny-1
+        client_id:
+          type: string
+          nullable: true
+        peer:
+          type: string
+          nullable: true
+          description: An IP address.
+        label:
+          type: string
+          description: Which logins it refuses, in a few words.
+          example: plugin.hue from 172.18.0.4
+        reason:
+          type: string
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        created_by:
+          type: string
+          nullable: true
+        refused:
+          type: integer
+          description: Logins refused by it so far.
+        last_refused_at:
+          type: string
+          format: date-time
+          nullable: true
+
     PluginHealth:
       type: object
       description: |
@@ -11094,13 +11818,61 @@ components:
         minutes). The plugin's own `warning` and `error` notices are
         repeated here as `degraded` and `failing` (`source: plugin`).
 
-        A failing plugin raises an alert (`plugin_health:{plugin}:{code}`),
-        except `not_running`, which has its own (`offline:{plugin}`), and a
-        notice the plugin already raises an alert for. A rule step that
-        sends to its devices is recorded as `warning`. A plugin core runs
-        that keeps being knocked off is restarted once an hour at most.
+        A failing plugin raises an alert (`plugin_health:{plugin}:{code}`;
+        see below for `connection`), except `not_running`, which has its own
+        (`offline:{plugin}`), and a notice the plugin already raises an alert
+        for. A rule step that sends to its devices is recorded as `warning`.
+        A plugin core is running that keeps being knocked off is restarted
+        once an hour at most.
 
         Added in core 0.1.132.
+
+        Core 0.1.133 adds, also `source: homecore`:
+
+        - `duplicate_instance` (failing): two different `instance_id`s in the
+          plugin's heartbeats, both heard from within the last two heartbeat
+          intervals and overlapping (each heard again after the other first
+          was). A restart is not one: the old copy stops before the new one
+          starts. `count` is how many copies; the message names their
+          instance ids and process ids.
+        - `silent`: the plugin sent a heartbeat in the last 3 minutes, owns at
+          least one device, none of its devices has been heard from (its
+          `last_seen`) in the last 30 minutes (`[alerts]
+          plugin_silent_after_mins`), and homeCore sent its devices at least
+          one command in that time, a minute or more ago. A command homeCore
+          confirmed (a state change or a `cmd/result`) counts as hearing from
+          its devices. Quiet devices alone never count. Degraded with 1 or 2 such commands, failing with 3 or
+          more (`count`); `since` is when a device was last heard from.
+        - `unconfirmed`: commands
+          to its devices aren't seen to work (nothing confirmed them in time —
+          see `device_command_unconfirmed` — or a `cmd/result` saying they
+          failed). Only commands homeCore can expect to see answered count.
+          `degraded` when at least 3 of its last 10 commands in 15 minutes
+          went that way, `failing` when the newest 5 all did; `count`
+          is how many went wrong, `since` the first of them.
+
+        Two copies of a plugin running at once is one cause, said once:
+        `duplicate_instance` when core can see both copies, otherwise
+        `knocked_off`, otherwise the plugin's own `connection_replaced`
+        notice. The others are left out while it shows, and
+        `connection_replaced` is also left out while the broker has knocked
+        the plugin off at all in the last 5 minutes and one heartbeat
+        interval (it says no more than that, and outlives it). Which of the
+        three says it can change during one fight, so they share one alert,
+        `plugin_health:{plugin}:connection` (`topic: connection`), carrying
+        the words of whichever is saying it: it isn't raised afresh, notified
+        again or un-acknowledged when that changes. While that cause shows,
+        `unconfirmed` and `silent` (usually its consequences) stay in
+        `problems` but raise no alert of their own.
+
+        `not_running` and `knocked_off` say homeCore restarts the plugin only
+        when homeCore is running it (one of its `[[plugins]]`, not stopped);
+        for one run elsewhere they say so and that homeCore can't restart it.
+        homeCore never restarts by itself a plugin that was stopped,
+        disabled or removed.
+
+        And `remediation`: the last time homeCore restarted the plugin by
+        itself, in the last 24 hours.
       required: [state, problems]
       properties:
         state:
@@ -11127,8 +11899,83 @@ components:
                 enum: [homecore, plugin]
               count:
                 type: integer
-                description: "`knocked_off` only: how many times in the last 5 minutes."
+                description: "`knocked_off`: how many times in the last 5 minutes. `duplicate_instance`: how many copies. `silent`: commands with no word back."
               since:
+                type: string
+                format: date-time
+        remediation:
+          $ref: "#/components/schemas/PluginRemediation"
+
+    PluginRemediation:
+      type: object
+      description: |
+        What homeCore did about a plugin's health by itself, and whether it
+        worked. Today that is restarting a plugin core runs that keeps being
+        knocked off the broker (at most once an hour). Shown for 24 hours.
+        Added in core 0.1.133.
+      required: [last_restart_at, reason, result]
+      properties:
+        last_restart_at:
+          type: string
+          format: date-time
+        reason:
+          type: string
+          example: kept being knocked off the broker by another connection under its id
+        result:
+          type: string
+          enum: [restart_failed, checking, knock_offs_stopped, knock_offs_continued]
+          description: |
+            `restart_failed`: the restart couldn't be handed to the plugin's
+            supervisor. `checking`: under 2 minutes since, too soon to say.
+            `knock_offs_stopped`: none since (after 30 s for the old process
+            to go): the other connection was the plugin's own.
+            `knock_offs_continued`: the other connection is somewhere else;
+            find it with `GET /broker/connections`.
+
+    PluginInstance:
+      type: object
+      description: |
+        Which running copy of the plugin sent its latest heartbeat, and how
+        its connection has gone. Each heartbeat field appears only when the
+        plugin sends it (plugins on older SDKs send none). Added in core
+        0.1.133.
+      properties:
+        instance_id:
+          type: string
+          description: Random, chosen once per process start.
+        pid:
+          type: integer
+        connects:
+          type: integer
+          description: MQTT connections made since the process started (1 = never reconnected).
+        replaced:
+          type: integer
+          description: Disconnects within 5 s of connecting, likely knocked off by another client with its id.
+        dropped_commands:
+          type: integer
+          description: Commands the plugin received but could not queue or handle.
+        diagnostics:
+          type: object
+          additionalProperties: true
+          description: Plugin-specific, passed through unchanged.
+        last_heartbeat_at:
+          type: string
+          format: date-time
+        copies:
+          type: array
+          description: Every copy (instance id) heard from in the last 10 minutes. More than one at once is `duplicate_instance`.
+          items:
+            type: object
+            required: [instance_id, first_seen, last_seen]
+            properties:
+              instance_id:
+                type: string
+              pid:
+                type: integer
+              first_seen:
+                type: string
+                format: date-time
+              last_seen:
                 type: string
                 format: date-time
 
@@ -11188,6 +12035,8 @@ components:
             $ref: "#/components/schemas/PluginNotice"
         health:
           $ref: "#/components/schemas/PluginHealth"
+        instance:
+          $ref: "#/components/schemas/PluginInstance"
         capabilities:
           type: object
           additionalProperties: true
@@ -11327,6 +12176,8 @@ components:
             $ref: "#/components/schemas/PluginNotice"
         health:
           $ref: "#/components/schemas/PluginHealth"
+        instance:
+          $ref: "#/components/schemas/PluginInstance"
 
     MatterNode:
       type: object

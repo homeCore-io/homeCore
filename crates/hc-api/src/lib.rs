@@ -34,9 +34,11 @@ pub mod audit_handlers;
 pub mod auth_handlers;
 pub mod auth_middleware;
 pub mod backup;
+pub mod broker_handlers;
 pub mod change_audit;
 mod config_secrets;
 pub mod config_writer;
+pub mod diagnostics;
 pub mod display_handlers;
 pub mod event_access;
 pub mod event_log;
@@ -86,6 +88,10 @@ pub enum PluginCommand {
     /// Its settings changed: relaunch it if it is running so it reads them.
     /// A stopped plugin stays stopped and reads them when it next starts.
     Reload,
+    /// Relaunch it if core is running it; a stopped plugin stays stopped.
+    /// What core sends by itself (the knocked-off restart), so it never
+    /// starts a plugin the operator stopped, disabled or removed.
+    RestartIfRunning,
 }
 
 /// Per-plugin command sender, indexed by plugin_id.
@@ -362,6 +368,9 @@ pub struct AppState {
     /// Log streaming state (broadcast channel + ring buffer).
     /// None when the log streaming feature is not configured.
     pub log_stream: Option<LogStreamState>,
+    /// Warnings and errors kept on disk across restarts, for
+    /// `GET /logs?persisted=true` (core 0.1.133). `None` in tests.
+    pub warn_log: Option<hc_logging::WarnFile>,
     /// Prometheus metrics collector — counters updated by background task,
     /// gauges refreshed on every `/metrics` scrape.
     pub metrics: std::sync::Arc<MetricsCollector>,
@@ -446,6 +455,9 @@ pub struct AppState {
         Option<Arc<tokio::sync::watch::Sender<hc_core::battery_watcher::BatteryConfig>>>,
     /// The alert engine's active alerts (H4) — `None` when it isn't running.
     pub alerts: Option<hc_core::alerts::AlertsHandle>,
+    /// The embedded broker's connections, knock-offs and deny list (core
+    /// 0.1.133). `None` with an external broker: `/broker/*` answers 503.
+    pub broker: Option<broker_handlers::BrokerState>,
     /// Temperatures core converted to °C as they arrived, for the vocabulary check.
     pub unit_conversions: hc_core::unit_ingest::Conversions,
     /// Path to homecore.toml — used by handlers that need to write
@@ -592,6 +604,7 @@ pub fn spawn_plugin_registry_listener(
                     uptime_secs,
                     device_count,
                     notices,
+                    instance: _,
                 }) => {
                     let mut map = plugins.write().await;
                     let rec = map
@@ -920,6 +933,7 @@ impl AppState {
             ended_sessions: Arc::default(),
             modes_path: modes_path.map(Arc::new),
             log_stream: None,
+            warn_log: None,
             metrics,
             backup_paths: None,
             notify: None,
@@ -947,6 +961,7 @@ impl AppState {
             stream_cache: streaming::StreamCache::new(),
             battery_config: None,
             alerts: None,
+            broker: None,
             unit_conversions: Default::default(),
             homecore_config_path: None,
             profiles: None,
@@ -1009,6 +1024,30 @@ impl AppState {
         self
     }
 
+    /// Serve the embedded broker's connections and deny list.
+    pub fn with_broker(
+        mut self,
+        watch: hc_broker::BrokerWatch,
+        knocked: hc_broker::KnockedOff,
+    ) -> Self {
+        self.broker = Some(broker_handlers::BrokerState { watch, knocked });
+        self
+    }
+
+    /// [`Self::with_broker`] when `embedded`: an external broker is not watched.
+    pub fn with_broker_if(
+        self,
+        embedded: bool,
+        watch: hc_broker::BrokerWatch,
+        knocked: hc_broker::KnockedOff,
+    ) -> Self {
+        if embedded {
+            self.with_broker(watch, knocked)
+        } else {
+            self
+        }
+    }
+
     /// Serve the alert engine's alerts, and wake it when rules change (H4).
     pub fn with_alerts(mut self, handle: hc_core::alerts::AlertsHandle) -> Self {
         self.alerts = Some(handle);
@@ -1066,6 +1105,12 @@ impl AppState {
             return false;
         };
         self.uds_allowed_uids.contains(&uid)
+    }
+
+    /// Attach the persisted warn-and-above log.
+    pub fn with_warn_log(mut self, w: Option<hc_logging::WarnFile>) -> Self {
+        self.warn_log = w;
+        self
     }
 
     /// Attach log streaming state (broadcast channel + ring buffer) obtained
@@ -1357,6 +1402,16 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
             "/mqtt/logins/{user}/password",
             post(profile_handlers::reset_login),
         )
+        // The embedded broker: who is connected, and who is refused (0.1.133).
+        .route(
+            "/broker/connections",
+            get(broker_handlers::list_connections),
+        )
+        .route(
+            "/broker/deny",
+            get(broker_handlers::list_deny).post(broker_handlers::add_deny),
+        )
+        .route("/broker/deny/{id}", delete(broker_handlers::remove_deny))
         .route("/devices/removed", get(handlers::list_removed_devices))
         .route("/devices/removed/{id}", delete(handlers::bring_back_device))
         .route(
@@ -1704,6 +1759,10 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
         // REST log-tail (OPS-1 piece 2). Same auth as /logs/stream;
         // CLI-friendly companion for `curl | jq` workflows.
         .route("/logs", get(logs::list_logs))
+        // What has been logged lately, counted by kind (0.1.133).
+        .route("/logs/summary", get(logs::log_summary))
+        // One "what's wrong" view for a remote operator (0.1.133).
+        .route("/diagnostics", get(diagnostics::get_diagnostics))
         // Inside authentication (a later route_layer wraps an earlier one), so
         // it knows who made each change.
         .route_layer(middleware::from_fn_with_state(

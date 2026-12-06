@@ -24,6 +24,7 @@
 //! - Pause state check before action dispatch
 
 use crate::calendar_store::CalendarHandle;
+use crate::command_confirm::StepConfirmation;
 use crate::executor::{execute_actions, ActionTrace, ExecutorContext};
 use crate::EventBus;
 use anyhow::Result;
@@ -124,6 +125,17 @@ pub struct RuleFiring {
 
 /// Per-rule ring buffer of recent firings; keyed by rule `Uuid`.
 pub type FireHistoryHandle = Arc<DashMap<Uuid, VecDeque<RuleFiring>>>;
+
+/// A run read back from the database whose steps were stored `pending`
+/// (core stopped within their window): how its commands settled is unknown,
+/// and nothing will settle them now.
+fn forget_unsettled(firing: &mut RuleFiring) {
+    for t in &mut firing.actions {
+        if t.confirmation == Some(StepConfirmation::Pending) {
+            t.confirmation = None;
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct RuleEngine {
@@ -748,6 +760,73 @@ impl RuleEngine {
         Self::persist_firing(self.state.clone(), rule_id, firing);
     }
 
+    /// Store a run whose commands are still settling, wait for them, put the
+    /// result into its steps — in the history held in memory, if it is still
+    /// there — and update the stored record.
+    async fn settle_firing(
+        fire_history: FireHistoryHandle,
+        store: StateStore,
+        rule_id: Uuid,
+        mut firing: RuleFiring,
+        unsettled: Vec<crate::command_confirm::StepCommands>,
+    ) {
+        let rid = rule_id.to_string();
+        let ts = firing.timestamp.to_rfc3339();
+        match serde_json::to_string(&firing) {
+            Ok(json) => {
+                if let Err(e) = store
+                    .append_rule_firing(rid.clone(), ts.clone(), json)
+                    .await
+                {
+                    warn!(rule_id = %rule_id, error = %e, "failed to persist rule firing to DB");
+                }
+            }
+            Err(e) => warn!(rule_id = %rule_id, error = %e, "failed to serialize rule firing"),
+        }
+        let positions: Vec<usize> = unsettled.iter().map(|(p, _)| *p).collect();
+        let settled = crate::command_confirm::settle(unsettled).await;
+        for pos in positions {
+            if let Some(t) = firing.actions.get_mut(pos) {
+                // A step whose every answer was lost settles to nothing.
+                t.confirmation = None;
+            }
+        }
+        for (pos, s) in &settled {
+            if let Some(t) = firing.actions.get_mut(*pos) {
+                t.settle(s);
+            }
+        }
+        if let Some(mut buf) = fire_history.get_mut(&rule_id) {
+            if let Some(held) = buf
+                .iter_mut()
+                .rev()
+                .find(|f| f.timestamp == firing.timestamp)
+            {
+                *held = firing.clone();
+            }
+        }
+        let json = match serde_json::to_string(&firing) {
+            Ok(j) => j,
+            Err(e) => {
+                warn!(rule_id = %rule_id, error = %e, "failed to serialize rule firing");
+                return;
+            }
+        };
+        match store
+            .update_rule_firing(rid.clone(), ts.clone(), json.clone())
+            .await
+        {
+            Ok(true) => {}
+            // The first write failed; this one may not.
+            Ok(false) => {
+                if let Err(e) = store.append_rule_firing(rid, ts, json).await {
+                    warn!(rule_id = %rule_id, error = %e, "failed to persist rule firing to DB");
+                }
+            }
+            Err(e) => warn!(rule_id = %rule_id, error = %e, "failed to update rule firing in DB"),
+        }
+    }
+
     /// Spawn a background task to write `firing` to the SQLite history table.
     fn persist_firing(store: StateStore, rule_id: Uuid, firing: RuleFiring) {
         tokio::spawn(async move {
@@ -765,6 +844,8 @@ impl RuleEngine {
     }
 
     /// Pre-populate the in-memory ring buffer from DB records loaded at startup.
+    /// A step stored `pending` — core stopped before its commands settled —
+    /// is loaded as unknown: nothing will settle it now.
     ///
     /// `records` maps rule_id strings to ordered (oldest-first) JSON strings.
     pub fn populate_fire_history(&self, records: HashMap<String, Vec<String>>) {
@@ -774,7 +855,8 @@ impl RuleEngine {
                 let mut buf = self.fire_history.entry(rule_id).or_default();
                 for json in jsons {
                     match serde_json::from_str::<RuleFiring>(&json) {
-                        Ok(firing) => {
+                        Ok(mut firing) => {
+                            forget_unsettled(&mut firing);
                             if buf.len() >= HISTORY_RING_SIZE {
                                 buf.pop_front();
                             }
@@ -1099,7 +1181,9 @@ impl RuleEngine {
             alerts: self.alerts.clone(),
             current_alert: Default::default(),
             warnings: Default::default(),
+            confirm: Default::default(),
         });
+        let run_confirm = ctx.confirm.clone();
 
         in_flight.fetch_add(1, Ordering::SeqCst);
         runs_spawn.count.fetch_add(1, Ordering::SeqCst);
@@ -1125,7 +1209,14 @@ impl RuleEngine {
             }
 
             // Record completed firing with full condition + action traces.
-            let action_traces = action_trace_buf.lock().unwrap().clone();
+            let mut action_traces = action_trace_buf.lock().unwrap().clone();
+            // Steps whose commands are still settling show as pending.
+            let unsettled = run_confirm.take();
+            for (pos, _) in &unsettled {
+                if let Some(t) = action_traces.get_mut(*pos) {
+                    t.confirmation = Some(StepConfirmation::Pending);
+                }
+            }
             let firing = RuleFiring {
                 timestamp: Utc::now(),
                 trigger_type: trigger_type_str.clone(),
@@ -1142,7 +1233,20 @@ impl RuleEngine {
                 }
                 buf.push_back(firing.clone());
             }
-            Self::persist_firing(state_for_persist, rule_id, firing);
+            if unsettled.is_empty() {
+                Self::persist_firing(state_for_persist, rule_id, firing);
+            } else {
+                // Never holds up the run: it is stored now with those steps
+                // pending, and that record is updated once its commands
+                // settle (within their windows), so a shutdown in between keeps the run.
+                tokio::spawn(Self::settle_firing(
+                    Arc::clone(&fire_history),
+                    state_for_persist,
+                    rule_id,
+                    firing,
+                    unsettled,
+                ));
+            }
 
             let total_ms = eval_ms + action_start.elapsed().as_millis() as u64;
             let _ = bus.publish(Event::RuleFired {
@@ -3364,5 +3468,190 @@ mod tests {
             trigger_check(&trigger, &ev2),
             TriggerResult::NoMatch(_)
         ));
+    }
+
+    fn pending_firing(actions: usize) -> RuleFiring {
+        RuleFiring {
+            timestamp: Utc::now(),
+            trigger_type: "ManualRun".into(),
+            trigger_context: Default::default(),
+            outcome: FireOutcome::Fired,
+            conditions: vec![],
+            actions: (0..actions)
+                .map(|i| ActionTrace {
+                    index: i,
+                    action_type: "SetDeviceState".into(),
+                    description: format!("step {i}"),
+                    outcome: crate::executor::ActionOutcome::Ok,
+                    duration_ms: 1,
+                    confirmation: Some(StepConfirmation::Pending),
+                })
+                .collect(),
+            eval_ms: 0,
+        }
+    }
+
+    /// A run stored `pending` because core stopped within the window is read
+    /// back as unknown: nothing will settle it now.
+    #[test]
+    fn a_run_left_pending_by_a_stop_is_read_back_as_unknown() {
+        let mut firing = pending_firing(2);
+        firing.actions[1].confirmation = Some(StepConfirmation::Confirmed);
+        forget_unsettled(&mut firing);
+        assert_eq!(firing.actions[0].confirmation, None);
+        assert_eq!(
+            firing.actions[1].confirmation,
+            Some(StepConfirmation::Confirmed)
+        );
+        let v = serde_json::to_value(&firing.actions[0]).unwrap();
+        assert!(v.get("confirmation").is_none());
+    }
+
+    /// A run's trace says "pending" while its commands settle, then is
+    /// patched — in memory and in the stored history — with a warning for a
+    /// command nothing answered and an error for one its plugin said failed.
+    #[tokio::test]
+    async fn a_run_s_trace_is_patched_once_its_commands_settle() {
+        use crate::command_confirm::{CommandConfirm, RunConfirm, Sent, Tracked};
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateStore::open(
+            dir.path().join("state.redb").to_str().unwrap(),
+            dir.path().join("history.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let plugins = Arc::new(std::sync::RwLock::new(
+            crate::alerts::PluginAlerts::default(),
+        ));
+        let commands = CommandConfirm::with_window(plugins, std::time::Duration::from_millis(200));
+        let run = RunConfirm::default();
+        let off = HashMap::from([("on".to_string(), json!(false))]);
+        for (pos, device) in [(0, "hue_1"), (1, "hue_2"), (2, "hue_3")] {
+            let rx = commands
+                .track(
+                    Sent {
+                        device_id: device.into(),
+                        device_name: Some(format!("Lamp {pos}")),
+                        plugin_id: "plugin.hue".into(),
+                        command: json!({"on": true}),
+                        source: "rule".into(),
+                        source_id: None,
+                        correlation_id: None,
+                    },
+                    Some(&off),
+                )
+                .unwrap();
+            run.sent(Tracked {
+                device_id: device.into(),
+                device_name: Some(format!("Lamp {pos}")),
+                rx,
+            });
+            run.end_step(pos);
+        }
+        let rule_id = Uuid::new_v4();
+        let firing = pending_firing(3);
+        let history: FireHistoryHandle = Arc::new(DashMap::new());
+        history
+            .entry(rule_id)
+            .or_default()
+            .push_back(firing.clone());
+
+        commands.state_seen("hue_1", &json!({"on": true}));
+        commands.result("hue_3", false, None, Some("bridge unreachable".into()));
+        let settling = tokio::spawn(RuleEngine::settle_firing(
+            Arc::clone(&history),
+            state.clone(),
+            rule_id,
+            firing,
+            run.take(),
+        ));
+        // Stored at once, still pending, so a shutdown now keeps the run.
+        let mut early = Vec::new();
+        for _ in 0..50 {
+            early = state
+                .load_recent_rule_firings(10)
+                .await
+                .unwrap()
+                .remove(&rule_id.to_string())
+                .unwrap_or_default();
+            if !early.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let early: RuleFiring = serde_json::from_str(&early[0]).unwrap();
+        assert_eq!(
+            early.actions[1].confirmation,
+            Some(StepConfirmation::Pending)
+        );
+        settling.await.unwrap();
+
+        let held = history.get(&rule_id).unwrap()[0].clone();
+        assert_eq!(
+            held.actions[0].confirmation,
+            Some(StepConfirmation::Confirmed)
+        );
+        assert!(matches!(
+            held.actions[0].outcome,
+            crate::executor::ActionOutcome::Ok
+        ));
+        assert_eq!(
+            held.actions[1].confirmation,
+            Some(StepConfirmation::Unconfirmed)
+        );
+        match &held.actions[1].outcome {
+            crate::executor::ActionOutcome::Warning { message } => {
+                assert_eq!(message, "Lamp 1 didn't report back within 0.2 s")
+            }
+            other => panic!("expected a warning, got {other:?}"),
+        }
+        assert_eq!(held.actions[2].confirmation, Some(StepConfirmation::Failed));
+        match &held.actions[2].outcome {
+            crate::executor::ActionOutcome::Error { message } => {
+                assert_eq!(message, "Lamp 2: bridge unreachable")
+            }
+            other => panic!("expected an error, got {other:?}"),
+        }
+
+        // And it is stored that way.
+        let mut stored = Vec::new();
+        for _ in 0..50 {
+            stored = state
+                .load_recent_rule_firings(10)
+                .await
+                .unwrap()
+                .remove(&rule_id.to_string())
+                .unwrap_or_default();
+            if !stored.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // Updated in place, not stored twice.
+        assert_eq!(stored.len(), 1);
+        let stored: RuleFiring = serde_json::from_str(&stored[0]).unwrap();
+        let v = serde_json::to_value(&stored.actions[1]).unwrap();
+        assert_eq!(v["confirmation"], "unconfirmed");
+        assert_eq!(v["outcome"]["status"], "warning");
+    }
+
+    #[test]
+    fn a_warning_already_there_is_kept_when_a_command_goes_unanswered() {
+        let mut t = pending_firing(1).actions.remove(0);
+        t.outcome = crate::executor::ActionOutcome::Warning {
+            message: "sent, but Hue can't act on it".into(),
+        };
+        t.settle(&crate::command_confirm::StepSettled {
+            confirmation: StepConfirmation::Unconfirmed,
+            unconfirmed: vec!["Lamp didn't report back within 5 s".into()],
+            failed: vec![],
+        });
+        match t.outcome {
+            crate::executor::ActionOutcome::Warning { message } => assert_eq!(
+                message,
+                "sent, but Hue can't act on it; Lamp didn't report back within 5 s"
+            ),
+            other => panic!("{other:?}"),
+        }
     }
 }

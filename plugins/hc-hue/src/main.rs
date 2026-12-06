@@ -46,17 +46,18 @@ async fn main() {
         );
     }
 
+    // Only finding the bridges is retried: it happens before anything
+    // connects to homeCore. Everything after connecting runs once. Retrying
+    // that too is how one process came to hold two MQTT clients named
+    // plugin.hue, pushing each other off the broker for three days.
+    let mut bridges = Vec::new();
     for attempt in 1..=MAX_ATTEMPTS {
         info!(attempt, max = MAX_ATTEMPTS, "Starting hc-hue plugin");
-        match try_start(
-            &cfg,
-            &config_path,
-            log_level_handle.clone(),
-            mqtt_log_handle.clone(),
-        )
-        .await
-        {
-            Ok(()) => return,
+        match find_bridges(&cfg).await {
+            Ok(found) => {
+                bridges = found;
+                break;
+            }
             Err(e) => {
                 if attempt < MAX_ATTEMPTS {
                     error!(error = %e, attempt, "Startup failed; retrying in {RETRY_DELAY_SECS} s");
@@ -67,6 +68,21 @@ async fn main() {
                 }
             }
         }
+    }
+
+    if let Err(e) = start(
+        &cfg,
+        bridges,
+        &config_path,
+        log_level_handle,
+        mqtt_log_handle,
+    )
+    .await
+    {
+        // Exit rather than start again in this process: homeCore restarts a
+        // plugin that stops, with a clean connection.
+        error!(error = %format!("{e:#}"), "hc-hue stopped; exiting");
+        std::process::exit(1);
     }
 }
 
@@ -89,12 +105,9 @@ fn init_logging(
     plugin_sdk_rs::logging::init_logging(config_path, "hc-hue", "hc_hue=info", &bootstrap.logging)
 }
 
-async fn try_start(
-    cfg: &HuePluginConfig,
-    config_path: &str,
-    log_level_handle: plugin_sdk_rs::logging::LogLevelHandle,
-    mqtt_log_handle: plugin_sdk_rs::mqtt_log_layer::MqttLogHandle,
-) -> Result<()> {
+/// The bridges to run: discovered, merged with the config. Safe to retry —
+/// nothing is connected yet.
+async fn find_bridges(cfg: &HuePluginConfig) -> Result<Vec<hue::models::BridgeTarget>> {
     // Discovery blocks startup, and when the config already names every
     // bridge by host AND id its results are thrown away by
     // `effective_bridges`. Skip it rather than pay for it.
@@ -104,13 +117,24 @@ async fn try_start(
     } else {
         hue::discovery::discover_bridges(&cfg.hue).await?
     };
-    let mut bridges = cfg.effective_bridges(&discovered);
+    let bridges = cfg.effective_bridges(&discovered);
 
     if bridges.is_empty() {
         error!("No Hue bridges configured or discovered; set [[bridges]] in config/config.toml");
         anyhow::bail!("no hue bridges available");
     }
 
+    Ok(bridges)
+}
+
+/// Connect to homeCore and run. Called once per process: see `main`.
+async fn start(
+    cfg: &HuePluginConfig,
+    mut bridges: Vec<hue::models::BridgeTarget>,
+    config_path: &str,
+    log_level_handle: plugin_sdk_rs::logging::LogLevelHandle,
+    mqtt_log_handle: plugin_sdk_rs::mqtt_log_layer::MqttLogHandle,
+) -> Result<()> {
     let sdk_config = PluginConfig {
         broker_host: cfg.homecore.broker_host.clone(),
         broker_port: cfg.homecore.broker_port,
@@ -248,11 +272,18 @@ async fn try_start(
     // Start the SDK event loop FIRST so the MQTT eventloop is pumping while
     // we register devices.
     let cmd_tx_clone = cmd_tx.clone();
+    let dropped = client.dropped_commands();
+    let busy = publisher.clone();
     tokio::spawn(async move {
         if let Err(e) = client
             .run_managed(
                 move |device_id, payload| {
-                    let _ = cmd_tx_clone.try_send((device_id, payload));
+                    if let Err(e) = cmd_tx_clone.try_send((device_id.clone(), payload)) {
+                        dropped.record(&device_id, &e.to_string());
+                        if matches!(e, mpsc::error::TrySendError::Full(_)) {
+                            busy.report_busy(&device_id, "Hue");
+                        }
+                    }
                 },
                 mgmt,
             )

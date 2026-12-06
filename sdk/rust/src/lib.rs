@@ -32,9 +32,11 @@ pub mod api_access;
 pub mod conformance;
 pub mod device_actions;
 pub mod mqtt_log_layer;
+mod not_answering;
 mod stopping;
 pub mod streaming;
 pub mod supervised;
+mod telemetry;
 pub mod ui;
 pub mod upload;
 
@@ -117,9 +119,11 @@ use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
 pub use api_access::{ApiAccess, Caller};
+pub use not_answering::NotAnswering;
 pub use stopping::{StopFuture, StopHandler};
 pub use streaming::{StreamContext, StreamingAction};
 pub use supervised::SUPERVISED_ENV;
+pub use telemetry::{instance_id, CommandResult, DroppedCommands, PluginDiagnostics};
 
 /// Shared tracker of MQTT topics this plugin has subscribed to.
 /// On reconnect (ConnAck), all tracked topics are re-subscribed.
@@ -288,6 +292,9 @@ type AlertTracker = Arc<Mutex<std::collections::BTreeMap<String, Vec<u8>>>>;
 #[derive(Clone)]
 pub struct PluginNotices {
     inner: NoticeTracker,
+    /// Wakes the heartbeat task when the set changes, so a raised or cleared
+    /// notice reaches core within a second instead of at the next interval.
+    wake: Arc<tokio::sync::Notify>,
 }
 
 impl PluginNotices {
@@ -301,19 +308,37 @@ impl PluginNotices {
     pub fn test_instance() -> Self {
         Self {
             inner: NoticeTracker::default(),
+            wake: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    fn changed(&self) {
+        self.wake.notify_one();
     }
 
     /// Raise a notice, replacing any existing one with the same `code`.
     ///
     /// Keying on `code` is what makes this safe to call from a polling loop:
     /// re-raising the same condition every 30 seconds updates in place instead
-    /// of accumulating duplicates.
+    /// of accumulating duplicates, and re-raising it unchanged does not send
+    /// an extra heartbeat.
     pub fn raise(&self, notice: PluginNotice) {
-        let mut set = self.inner.lock().unwrap();
-        match set.iter_mut().find(|n| n.code == notice.code) {
-            Some(existing) => *existing = notice,
-            None => set.push(notice),
+        let changed = {
+            let mut set = self.inner.lock().unwrap();
+            match set.iter_mut().find(|n| n.code == notice.code) {
+                Some(existing) if *existing == notice => false,
+                Some(existing) => {
+                    *existing = notice;
+                    true
+                }
+                None => {
+                    set.push(notice);
+                    true
+                }
+            }
+        };
+        if changed {
+            self.changed();
         }
     }
 
@@ -321,18 +346,34 @@ impl PluginNotices {
     /// condition that was never raised is a no-op, so callers can clear
     /// unconditionally on the healthy branch.
     pub fn clear(&self, code: &str) {
-        self.inner.lock().unwrap().retain(|n| n.code != code);
+        let changed = {
+            let mut set = self.inner.lock().unwrap();
+            let before = set.len();
+            set.retain(|n| n.code != code);
+            set.len() != before
+        };
+        if changed {
+            self.changed();
+        }
     }
 
     /// Replace the entire set. For plugins that recompute every condition in
     /// one pass and would rather state the result than diff it.
     pub fn set(&self, notices: Vec<PluginNotice>) {
-        *self.inner.lock().unwrap() = notices;
+        let changed = {
+            let mut set = self.inner.lock().unwrap();
+            let changed = *set != notices;
+            *set = notices;
+            changed
+        };
+        if changed {
+            self.changed();
+        }
     }
 
     /// Drop every notice.
     pub fn clear_all(&self) {
-        self.inner.lock().unwrap().clear();
+        self.set(Vec::new());
     }
 
     /// Snapshot of what would be sent on the next heartbeat.
@@ -364,6 +405,7 @@ pub struct DevicePublisher {
     subscriptions: SubscriptionTracker,
     devices: DeviceTracker,
     alerts: AlertTracker,
+    telemetry: Arc<telemetry::Telemetry>,
 }
 
 pub fn change_from_command(command_payload: &Value, fallback_source: &str) -> DeviceChange {
@@ -402,6 +444,7 @@ impl DevicePublisher {
             Some(change) => serde_json::to_vec(&with_state_change_metadata(state.clone(), change))?,
             None => serde_json::to_vec(state)?,
         };
+        check_fits(&topic, payload.len())?;
         self.client
             .publish(&topic, QoS::AtLeastOnce, true, payload)
             .await
@@ -441,6 +484,7 @@ impl DevicePublisher {
             Some(change) => serde_json::to_vec(&with_state_change_metadata(patch.clone(), change))?,
             None => serde_json::to_vec(patch)?,
         };
+        check_fits(&topic, payload.len())?;
         self.client
             .publish(&topic, QoS::AtLeastOnce, false, payload)
             .await
@@ -506,6 +550,9 @@ impl DevicePublisher {
         alerts: &[hc_types::alert::PluginAlert],
     ) -> Result<()> {
         let payload = serde_json::to_vec(alerts)?;
+        // Checked before it is held: held alerts are sent again on every
+        // reconnect.
+        check_fits(&topic, payload.len())?;
         {
             let mut held = self.alerts.lock().unwrap();
             if alerts.is_empty() {
@@ -536,6 +583,7 @@ impl DevicePublisher {
     ) -> Result<()> {
         let topic = format!("homecore/devices/{device_id}/schema");
         let payload = serde_json::to_vec(schema).context("serialising device schema")?;
+        check_fits(&topic, payload.len())?;
         self.client
             .publish(&topic, QoS::AtLeastOnce, true, payload)
             .await
@@ -555,6 +603,7 @@ impl DevicePublisher {
     pub async fn register_device_schema_json(&self, device_id: &str, schema: &Value) -> Result<()> {
         let topic = format!("homecore/devices/{device_id}/schema");
         let payload = serde_json::to_vec(schema).context("serialising device schema")?;
+        check_fits(&topic, payload.len())?;
         self.client
             .publish(&topic, QoS::AtLeastOnce, true, payload)
             .await
@@ -585,6 +634,74 @@ impl DevicePublisher {
         Ok(())
     }
 
+    // ── Command results and self-reporting ───────────────────────────────
+
+    /// Say how a command went: publishes `result` to
+    /// `homecore/devices/{device_id}/cmd/result` (QoS 1, not retained).
+    ///
+    /// Optional. Core counts a command confirmed when the device reports the
+    /// attributes it set, or a state carrying its correlation id, in time
+    /// (5 s, longer while your plugin has others waiting); this is for the
+    /// cases state cannot show — a command
+    /// that failed (core then reports the failure, with your message, on the
+    /// rule run that sent it), or one that succeeded without changing
+    /// anything. Publish it once per command, after acting on it.
+    pub async fn publish_command_result(
+        &self,
+        device_id: &str,
+        result: &CommandResult,
+    ) -> Result<()> {
+        let topic = format!("homecore/devices/{device_id}/cmd/result");
+        let bytes = serde_json::to_vec(result).context("serialise command result")?;
+        self.client
+            .publish(&topic, QoS::AtLeastOnce, false, bytes)
+            .await
+            .with_context(|| format!("publish {topic} failed"))
+    }
+
+    /// A command for `device_id` was not taken because the plugin's own
+    /// queue was full: publish `cmd/result` failed, code `busy`, saying
+    /// "<plugin_name> was too busy to take this command", so the rule run or
+    /// person that sent it learns now instead of waiting for a confirmation
+    /// that never comes.
+    ///
+    /// Made to be called from the command callback, alongside
+    /// [`DroppedCommands::record`]: it does not wait. The callback runs
+    /// inside the client's event loop, and a publish waits on the request
+    /// queue only that loop drains, so the publish goes out on a task of its
+    /// own.
+    pub fn report_busy(&self, device_id: &str, plugin_name: &str) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let publisher = self.clone();
+        let device_id = device_id.to_string();
+        let result = CommandResult::failed(
+            "busy",
+            format!("{plugin_name} was too busy to take this command"),
+        );
+        rt.spawn(async move {
+            if let Err(e) = publisher.publish_command_result(&device_id, &result).await {
+                debug!(device_id, error = %e, "Could not say a command was dropped");
+            }
+        });
+    }
+
+    /// Counter for commands received but not acted on. See [`DroppedCommands`].
+    pub fn dropped_commands(&self) -> DroppedCommands {
+        DroppedCommands {
+            plugin_id: self.plugin_id.clone(),
+            telemetry: Arc::clone(&self.telemetry),
+        }
+    }
+
+    /// The `diagnostics` object every heartbeat carries. See [`PluginDiagnostics`].
+    pub fn diagnostics(&self) -> PluginDiagnostics {
+        PluginDiagnostics {
+            telemetry: Arc::clone(&self.telemetry),
+        }
+    }
+
     // ── Plugin status ────────────────────────────────────────────────────
 
     /// Publish plugin status (`"active"`, `"degraded"`, `"offline"`) to
@@ -602,13 +719,10 @@ impl DevicePublisher {
     /// Publish a structured event to `homecore/events/{event_type}`.
     pub async fn publish_event(&self, event_type: &str, payload: &Value) -> Result<()> {
         let topic = format!("homecore/events/{event_type}");
+        let bytes = serde_json::to_vec(payload)?;
+        check_fits(&topic, bytes.len())?;
         self.client
-            .publish(
-                &topic,
-                QoS::AtLeastOnce,
-                false,
-                serde_json::to_vec(payload)?,
-            )
+            .publish(&topic, QoS::AtLeastOnce, false, bytes)
             .await
             .context("publish_event failed")
     }
@@ -670,13 +784,10 @@ impl DevicePublisher {
                 }
             }
         }
+        let bytes = serde_json::to_vec(&payload)?;
+        check_fits(&topic, bytes.len())?;
         self.client
-            .publish(
-                &topic,
-                QoS::AtLeastOnce,
-                false,
-                serde_json::to_vec(&payload)?,
-            )
+            .publish(&topic, QoS::AtLeastOnce, false, bytes)
             .await
             .context("DevicePublisher::register_device_full failed")?;
         self.devices.lock().unwrap().insert(device_id);
@@ -870,6 +981,7 @@ impl DevicePublisher {
             subscriptions: Arc::new(Mutex::new(HashSet::new())),
             devices: Arc::new(Mutex::new(DeviceTrackerInner::default())),
             alerts: Arc::new(Mutex::new(Default::default())),
+            telemetry: telemetry::Telemetry::new(),
         }
     }
 }
@@ -1320,6 +1432,9 @@ pub struct PluginClient {
     devices: DeviceTracker,
     notices: NoticeTracker,
     alerts: AlertTracker,
+    telemetry: Arc<telemetry::Telemetry>,
+    /// Releases this plugin id for this broker when the client is dropped.
+    _live: telemetry::LiveIdGuard,
 }
 
 /// Cloneable handle for persisting plugin learned-state deltas without holding
@@ -1351,6 +1466,7 @@ impl PluginStateWriter {
     pub async fn persist(&self, delta: &Value) -> Result<()> {
         let topic = format!("homecore/plugins/{}/state/set", self.plugin_id);
         let bytes = serde_json::to_vec(delta).context("serialise state delta")?;
+        check_fits(&topic, bytes.len())?;
         self.client
             .publish(&topic, QoS::AtLeastOnce, false, bytes)
             .await
@@ -1367,7 +1483,16 @@ impl PluginClient {
     }
 
     /// Connect to the homeCore broker and return a ready client.
+    ///
+    /// One process may hold one client per plugin id and broker. A second
+    /// `connect` for an id whose client is still alive fails and says why:
+    /// two clients with one id push each other off the broker every few
+    /// seconds, and commands that reach the stale one are lost. The id is
+    /// released when the client is dropped — its run loop ended or its task
+    /// was aborted. A plugin that retries its start-up should connect once
+    /// and retry only what comes after.
     pub async fn connect(config: PluginConfig) -> Result<Self> {
+        let live = telemetry::claim(&config.plugin_id, &config.broker_host, config.broker_port)?;
         supervised::watch(&config.plugin_id);
         let mut opts = MqttOptions::new(&config.plugin_id, &config.broker_host, config.broker_port);
         opts.set_keep_alive(Duration::from_secs(30));
@@ -1375,8 +1500,12 @@ impl PluginClient {
         // The default max packet size (~10 KB) silently drops a large capability
         // manifest (rich config schema + actions) at the eventloop — the plugin
         // stays connected (heartbeats are tiny) but its schema never publishes.
-        // 1 MiB covers any realistic manifest / device payload.
-        opts.set_max_packet_size(1024 * 1024, 1024 * 1024);
+        // Outgoing is capped at what homeCore's broker accepts: a larger
+        // packet makes the broker hang up within milliseconds, on every
+        // reconnect, which looks exactly like another client taking this
+        // plugin's id. Capped here, rumqttc refuses it on this side and says
+        // so. Incoming stays at 1 MiB for an external broker that allows more.
+        opts.set_max_packet_size(1024 * 1024, MAX_PUBLISH_BYTES);
         if !config.password.is_empty() {
             opts.set_credentials(&config.plugin_id, &config.password);
         }
@@ -1391,6 +1520,8 @@ impl PluginClient {
             devices: Arc::new(Mutex::new(DeviceTrackerInner::default())),
             notices: Arc::new(Mutex::new(Vec::new())),
             alerts: Arc::new(Mutex::new(Default::default())),
+            telemetry: telemetry::Telemetry::new(),
+            _live: live,
         })
     }
 
@@ -1442,16 +1573,33 @@ impl PluginClient {
         self.state_writer().persist(delta).await
     }
 
-    /// A cloneable handle for persisting learned state from anywhere — e.g. a
-    /// callback, after `run_managed` has consumed the client by value.
     /// Handle for reporting conditions that stop this plugin working.
     /// Take it before `run()` consumes the client. See [`PluginNotices`].
     pub fn notices(&self) -> PluginNotices {
         PluginNotices {
             inner: Arc::clone(&self.notices),
+            wake: self.telemetry.wake_handle(),
         }
     }
 
+    /// Counter for commands received but not acted on, sent as
+    /// `dropped_commands` in the heartbeat. See [`DroppedCommands`].
+    pub fn dropped_commands(&self) -> DroppedCommands {
+        DroppedCommands {
+            plugin_id: self.config.plugin_id.clone(),
+            telemetry: Arc::clone(&self.telemetry),
+        }
+    }
+
+    /// The `diagnostics` object every heartbeat carries. See [`PluginDiagnostics`].
+    pub fn diagnostics(&self) -> PluginDiagnostics {
+        PluginDiagnostics {
+            telemetry: Arc::clone(&self.telemetry),
+        }
+    }
+
+    /// A cloneable handle for persisting learned state from anywhere — e.g. a
+    /// callback, after `run_managed` has consumed the client by value.
     pub fn state_writer(&self) -> PluginStateWriter {
         PluginStateWriter {
             client: self.client.clone(),
@@ -1478,6 +1626,7 @@ impl PluginClient {
             Some(change) => serde_json::to_vec(&with_state_change_metadata(state.clone(), change))?,
             None => serde_json::to_vec(state)?,
         };
+        check_fits(&topic, payload.len())?;
         self.client
             .publish(&topic, QoS::AtLeastOnce, true, payload)
             .await
@@ -1517,6 +1666,7 @@ impl PluginClient {
             Some(change) => serde_json::to_vec(&with_state_change_metadata(patch.clone(), change))?,
             None => serde_json::to_vec(patch)?,
         };
+        check_fits(&topic, payload.len())?;
         self.client
             .publish(&topic, QoS::AtLeastOnce, false, payload)
             .await
@@ -1569,13 +1719,10 @@ impl PluginClient {
             "name": name,
             "capabilities": capabilities,
         });
+        let bytes = serde_json::to_vec(&payload)?;
+        check_fits(&topic, bytes.len())?;
         self.client
-            .publish(
-                &topic,
-                QoS::AtLeastOnce,
-                false,
-                serde_json::to_vec(&payload)?,
-            )
+            .publish(&topic, QoS::AtLeastOnce, false, bytes)
             .await
             .context("register_device failed")?;
         self.devices.lock().unwrap().insert(device_id);
@@ -1673,13 +1820,10 @@ impl PluginClient {
                 }
             }
         }
+        let bytes = serde_json::to_vec(&payload)?;
+        check_fits(&topic, bytes.len())?;
         self.client
-            .publish(
-                &topic,
-                QoS::AtLeastOnce,
-                false,
-                serde_json::to_vec(&payload)?,
-            )
+            .publish(&topic, QoS::AtLeastOnce, false, bytes)
             .await
             .context("register_device_full failed")?;
         self.devices.lock().unwrap().insert(device_id);
@@ -1698,6 +1842,7 @@ impl PluginClient {
     ) -> Result<()> {
         let topic = format!("homecore/devices/{device_id}/schema");
         let payload = serde_json::to_vec(schema).context("serialising device schema")?;
+        check_fits(&topic, payload.len())?;
         self.client
             .publish(&topic, QoS::AtLeastOnce, true, payload)
             .await
@@ -1717,6 +1862,7 @@ impl PluginClient {
     pub async fn register_device_schema_json(&self, device_id: &str, schema: &Value) -> Result<()> {
         let topic = format!("homecore/devices/{device_id}/schema");
         let payload = serde_json::to_vec(schema).context("serialising device schema")?;
+        check_fits(&topic, payload.len())?;
         self.client
             .publish(&topic, QoS::AtLeastOnce, true, payload)
             .await
@@ -1765,13 +1911,10 @@ impl PluginClient {
     /// Publish a structured event to `homecore/events/{event_type}`.
     pub async fn publish_event(&self, event_type: &str, payload: &Value) -> Result<()> {
         let topic = format!("homecore/events/{event_type}");
+        let bytes = serde_json::to_vec(payload)?;
+        check_fits(&topic, bytes.len())?;
         self.client
-            .publish(
-                &topic,
-                QoS::AtLeastOnce,
-                false,
-                serde_json::to_vec(payload)?,
-            )
+            .publish(&topic, QoS::AtLeastOnce, false, bytes)
             .await
             .context("publish_event failed")
     }
@@ -1789,6 +1932,7 @@ impl PluginClient {
             subscriptions: Arc::clone(&self.subscriptions),
             devices: Arc::clone(&self.devices),
             alerts: Arc::clone(&self.alerts),
+            telemetry: Arc::clone(&self.telemetry),
         }
     }
 
@@ -1823,42 +1967,38 @@ impl PluginClient {
         let hb_plugin_id = self.config.plugin_id.clone();
         let hb_version = version.clone();
         let hb_devices = Arc::clone(&self.devices);
-        let hb_notices = Arc::clone(&self.notices);
+        let hb_notices = self.notices();
+        let hb_telemetry = Arc::clone(&self.telemetry);
+        let wake = self.telemetry.wake_handle();
         let started_at = std::time::Instant::now();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
+            let mut interval = tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
+            let mut last_sent: Option<tokio::time::Instant> = None;
             loop {
-                interval.tick().await;
-                let uptime_secs = started_at.elapsed().as_secs();
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    _ = wake.notified() => {
+                        // A notice changed: send now, but no more than once a
+                        // second, so a burst of changes is one beat.
+                        let soonest = last_sent
+                            .map(|t| t + Duration::from_secs(1))
+                            .unwrap_or_else(tokio::time::Instant::now);
+                        tokio::time::sleep_until(soonest).await;
+                    }
+                }
+                // `connection_replaced` clears after five quiet minutes, which
+                // no connection event will say: look on every beat.
+                hb_telemetry.evaluate(std::time::Instant::now(), &hb_notices);
                 let device_count = hb_devices.lock().unwrap().len() as u64;
-                let payload = serde_json::json!({
-                    "timestamp": chrono::Utc::now().to_rfc3339(),
-                    "version": hb_version,
-                    // This crate's own version. Informational only: it tells
-                    // an operator which SDK to rebuild against, and appears in
-                    // core's logs beside any protocol complaint.
-                    //
-                    // It is deliberately NOT what core checks compatibility on.
-                    // It used to be, compared against hc_types::PROTOCOL_VERSION
-                    // — but this crate and hc-types are versioned independently
-                    // (0.3.x against 0.1.x), and below 1.0 a differing MINOR
-                    // reads as breaking, so the check could never pass and
-                    // warned about every plugin forever.
-                    "sdk_version": env!("CARGO_PKG_VERSION"),
-                    // The wire protocol this plugin was compiled against — the
-                    // hc-types version, which is what actually decides whether
-                    // core and this plugin agree on the shape of a device, an
-                    // event, or a command. Core compares it against its own.
-                    "protocol_version": hc_types::PROTOCOL_VERSION,
-                    "uptime_secs": uptime_secs,
-                    "device_count": device_count,
-                    // Full current set every beat — core replaces rather than
-                    // merges, so a cleared condition disappears on its own and
-                    // there is nothing to expire.
-                    "notices": hb_notices.lock().unwrap().clone(),
-                });
+                let payload = telemetry::heartbeat_payload(
+                    hb_version.as_deref(),
+                    started_at.elapsed().as_secs(),
+                    device_count,
+                    &hb_notices.current(),
+                    &hb_telemetry,
+                );
                 let topic = format!("homecore/plugins/{hb_plugin_id}/heartbeat");
-                let _ = hb_client
+                let sent = hb_client
                     .publish(
                         &topic,
                         QoS::AtMostOnce,
@@ -1866,6 +2006,15 @@ impl PluginClient {
                         serde_json::to_vec(&payload).unwrap_or_default(),
                     )
                     .await;
+                if sent.is_err() {
+                    // Only fails once the client's event loop is gone: the
+                    // client was dropped. A heartbeat for a client that no
+                    // longer exists would tell core a plugin is alive when
+                    // nothing is reading its commands.
+                    debug!(plugin_id = %hb_plugin_id, "Client gone; heartbeat stopping");
+                    break;
+                }
+                last_sent = Some(tokio::time::Instant::now());
             }
         });
 
@@ -2022,6 +2171,8 @@ impl PluginClient {
     {
         let plugin_id = self.config.plugin_id.clone();
         let subs = Arc::clone(&self.subscriptions);
+        let notices = self.notices();
+        let telemetry = Arc::clone(&self.telemetry);
         let held_alerts = Arc::clone(&self.alerts);
         info!(plugin_id = %plugin_id, "Plugin event loop starting");
         // Asked to stop: say goodbye on a task of its own (it goes through the
@@ -2062,6 +2213,7 @@ impl PluginClient {
             match event {
                 Ok(rumqttc::Event::Incoming(Packet::ConnAck(_))) => {
                     info!("Plugin connected to broker");
+                    telemetry.on_connack(std::time::Instant::now(), &notices);
                     // On a task of its own, not here: everything below goes
                     // through the client's request queue (64), which only this
                     // loop drains. When the broker was not up at first, the
@@ -2164,7 +2316,11 @@ impl PluginClient {
                                 );
                                 if !manifest.is_null() {
                                     let bytes = serde_json::to_vec(&manifest).unwrap_or_default();
-                                    if let Err(e) =
+                                    if check_fits(&topic, bytes.len()).is_err() {
+                                        // Said, naming the topic. Sending it
+                                        // would cost the connection, on every
+                                        // reconnect.
+                                    } else if let Err(e) =
                                         client.publish(&topic, QoS::AtLeastOnce, true, bytes).await
                                     {
                                         warn!(error = %e, "Failed to publish capabilities");
@@ -2368,12 +2524,97 @@ impl PluginClient {
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    error!(error = %e, "Plugin MQTT error; retrying");
+                    let now = std::time::Instant::now();
+                    let failure = telemetry::PollFailure::of(&e);
+                    match telemetry.on_failure(now, failure, &notices) {
+                        telemetry::Verdict::LoginRefused {
+                            reason,
+                            wait,
+                            log,
+                            attempts,
+                        } => {
+                            // Wrong credentials do not fix themselves in two
+                            // seconds. Say so on the plugin page (it reaches
+                            // core once a login succeeds) and keep trying,
+                            // slower.
+                            if log {
+                                warn!(
+                                    plugin_id = %plugin_id,
+                                    reason,
+                                    attempts,
+                                    retry_in_secs = wait.as_secs(),
+                                    error = %e,
+                                    "homeCore's broker refused this plugin's login; check its broker \
+                                     password. Retrying, more slowly"
+                                );
+                            } else {
+                                debug!(reason, attempts, retry_in_secs = wait.as_secs(), error = %e, "Login refused again");
+                            }
+                            // Not connected, so there is nobody to say goodbye
+                            // to: a stop asked for meanwhile just stops.
+                            tokio::select! {
+                                _ = tokio::time::sleep(wait) => {}
+                                _ = &mut stop_signal, if stop_by.is_none() => {
+                                    info!(plugin_id = %plugin_id, "Plugin stopped");
+                                    std::process::exit(0);
+                                }
+                            }
+                            continue;
+                        }
+                        telemetry::Verdict::Replaced => warn!(
+                            error = %e,
+                            "Pushed off the broker seconds after connecting; another client may be using this plugin's id"
+                        ),
+                        telemetry::Verdict::Failed => match &e {
+                            rumqttc::ConnectionError::MqttState(
+                                rumqttc::StateError::Deserialization(
+                                    rumqttc::mqttbytes::Error::OutgoingPacketTooLarge {
+                                        pkt_size,
+                                        max,
+                                    },
+                                ),
+                            ) => error!(
+                                size = pkt_size,
+                                limit = max,
+                                "A message was larger than homeCore's broker accepts and was not \
+                                 sent; reconnecting"
+                            ),
+                            _ => error!(error = %e, "Plugin MQTT error; retrying"),
+                        },
+                    }
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
             }
         }
     }
+}
+
+/// The largest MQTT packet this client sends. Matches homeCore's broker,
+/// which hangs up on a client that sends a larger one (its
+/// `max_payload_size`, crates/hc-broker). rumqttc counts the whole packet and
+/// the broker only what follows the fixed header, so a packet this client
+/// accepts always fits.
+pub const MAX_PUBLISH_BYTES: usize = 256 * 1024;
+
+/// Whether a publish of `payload_len` bytes to `topic` fits under
+/// [`MAX_PUBLISH_BYTES`]. When it does not, says so naming the topic and
+/// returns an error, so the caller does not hand rumqttc a packet it will
+/// refuse — which costs the connection and everything queued behind it.
+pub(crate) fn check_fits(topic: &str, payload_len: usize) -> Result<()> {
+    // Fixed header (≤5), topic length (2), packet id (2).
+    let size = payload_len + topic.len() + 9;
+    if size > MAX_PUBLISH_BYTES {
+        error!(
+            topic,
+            size,
+            limit = MAX_PUBLISH_BYTES,
+            "Not sending a message larger than homeCore's broker accepts"
+        );
+        anyhow::bail!(
+            "{topic}: {size} bytes is more than homeCore's broker accepts ({MAX_PUBLISH_BYTES})"
+        );
+    }
+    Ok(())
 }
 
 /// An availability payload: `online` / `offline`, or `true` / `false` (also as
@@ -2925,9 +3166,7 @@ mod notice_tests {
     use hc_types::NoticeLevel;
 
     fn handle() -> PluginNotices {
-        PluginNotices {
-            inner: Arc::new(Mutex::new(Vec::new())),
-        }
+        PluginNotices::test_instance()
     }
 
     #[test]
@@ -3290,5 +3529,324 @@ mod house_location_tests {
             wait_house_location(Duration::from_millis(10)).await,
             Some(here)
         );
+    }
+}
+
+#[cfg(test)]
+mod robustness_tests {
+    use super::*;
+    use rumqttc::Request;
+
+    fn config(id: &str, port: u16) -> PluginConfig {
+        PluginConfig {
+            broker_host: "127.0.0.1".into(),
+            broker_port: port,
+            plugin_id: id.into(),
+            password: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_connect_with_a_live_id_fails_and_says_why() {
+        // No broker needed: connect only builds the client; the network is
+        // touched once a run loop polls it.
+        let first = PluginClient::connect(config("plugin.guard-test", 1))
+            .await
+            .unwrap();
+        let err = match PluginClient::connect(config("plugin.guard-test", 1)).await {
+            Ok(_) => panic!("a second client with a live id must be refused"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("already connected"), "{err}");
+        assert!(err.contains("push the first off the broker"), "{err}");
+        drop(first);
+        // Released with the client.
+        PluginClient::connect(config("plugin.guard-test", 1))
+            .await
+            .expect("the id is free again once the first client is dropped");
+    }
+
+    /// homeCore's own broker on a free port, accepting `plugin.*` with `pw`.
+    fn real_broker() -> u16 {
+        use std::sync::Arc;
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        hc_broker::Broker::new(hc_broker::BrokerConfig {
+            host: "127.0.0.1".into(),
+            port,
+            v5_port: None,
+            clients: vec![hc_broker::ClientAcl {
+                client_id: "internal.core".into(),
+                password: "core-pw".into(),
+                allow_pub: vec![],
+                allow_sub: vec![],
+            }],
+            live_logins: Some(hc_broker::LiveLogins(Arc::new(|_, _, pass| pass == "pw"))),
+            ..Default::default()
+        })
+        .spawn()
+        .unwrap();
+        port
+    }
+
+    async fn wait_for(what: &str, secs: u64, mut done: impl FnMut() -> bool) {
+        let until = tokio::time::Instant::now() + Duration::from_secs(secs);
+        while !done() {
+            assert!(
+                tokio::time::Instant::now() < until,
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wrong_password_on_homecores_broker_reads_as_a_refused_login() {
+        // rumqttd sends no CONNACK on a failed login; it hangs up. The plugin
+        // must still work out that its login is refused, not retry every two
+        // seconds for ever in silence, and never take it for being replaced.
+        let port = real_broker();
+        let mut cfg = config("plugin.wrongpw", port);
+        cfg.password = "wrong".into();
+        let client = PluginClient::connect(cfg).await.unwrap();
+        let notices = client.notices();
+        let telemetry = Arc::clone(&client.telemetry);
+        let run = tokio::spawn(client.run(|_, _| {}));
+        wait_for("login_refused", 20, || {
+            notices
+                .current()
+                .iter()
+                .any(|n| n.code == telemetry::NOTICE_LOGIN_REFUSED)
+        })
+        .await;
+        assert_eq!(
+            telemetry
+                .connects
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            telemetry
+                .replaced
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        run.abort();
+    }
+
+    #[tokio::test]
+    async fn a_broker_that_is_not_there_is_not_a_refused_login() {
+        // Nothing listens on the port: the login is never tried.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut cfg = config("plugin.nobroker", port);
+        cfg.password = "pw".into();
+        let client = PluginClient::connect(cfg).await.unwrap();
+        let notices = client.notices();
+        let run = tokio::spawn(client.run(|_, _| {}));
+        // Long enough for four attempts two seconds apart.
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert!(notices.current().is_empty(), "{:?}", notices.current());
+        run.abort();
+    }
+
+    #[tokio::test]
+    async fn a_publish_over_the_brokers_limit_is_refused_here_and_is_not_replaced() {
+        let port = real_broker();
+        let mut cfg = config("plugin.big", port);
+        cfg.password = "pw".into();
+        let client = PluginClient::connect(cfg).await.unwrap();
+        let publisher = client.device_publisher();
+        let raw = client.mqtt_client();
+        let telemetry = Arc::clone(&client.telemetry);
+        let run = tokio::spawn(client.run(|_, _| {}));
+        let connects = || {
+            telemetry
+                .connects
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        wait_for("first connect", 10, || connects() >= 1).await;
+
+        // Through the SDK: refused before it is sent, naming the topic.
+        let big = json!({ "blob": "x".repeat(300_000) });
+        let err = publisher.publish_state("big_dev", &big).await.unwrap_err();
+        assert!(
+            err.to_string().contains("homecore/devices/big_dev/state"),
+            "{err}"
+        );
+        assert_eq!(connects(), 1, "the connection is untouched");
+
+        // Past the SDK, straight to rumqttc: refused on this side, which
+        // costs the connection — but that is not being replaced.
+        raw.publish(
+            "homecore/devices/big_dev/state",
+            QoS::AtLeastOnce,
+            false,
+            vec![b'x'; 300_000],
+        )
+        .await
+        .unwrap();
+        wait_for("reconnect", 10, || connects() >= 2).await;
+        assert_eq!(
+            telemetry
+                .replaced
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        run.abort();
+    }
+
+    #[tokio::test]
+    async fn a_changed_notice_wakes_the_heartbeat_and_an_unchanged_one_does_not() {
+        let n = PluginNotices::test_instance();
+        n.raise(PluginNotice::error("x", "m"));
+        tokio::time::timeout(Duration::from_millis(100), n.wake.notified())
+            .await
+            .expect("raise wakes");
+        // Raised again, word for word: nothing to send.
+        n.raise(PluginNotice::error("x", "m"));
+        n.clear("never_raised");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), n.wake.notified())
+                .await
+                .is_err(),
+            "an unchanged set must not wake the heartbeat"
+        );
+        n.clear("x");
+        tokio::time::timeout(Duration::from_millis(100), n.wake.notified())
+            .await
+            .expect("clear wakes");
+    }
+
+    /// Heartbeats the client sends, read back from its request queue.
+    fn heartbeats(rx: &flume::Receiver<Request>) -> Vec<Value> {
+        rx.try_iter()
+            .filter_map(|r| match r {
+                Request::Publish(p) if p.topic.ends_with("/heartbeat") => {
+                    serde_json::from_slice(&p.payload).ok()
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_raised_notice_reaches_core_in_seconds_with_the_contract_fields() {
+        let mut client = PluginClient::connect(config("plugin.wake-test", 2))
+            .await
+            .unwrap();
+        let (tx, rx) = flume::unbounded();
+        client.client = AsyncClient::from_senders(tx);
+        let notices = client.notices();
+        client.dropped_commands().record("dev1", "queue full");
+        client.diagnostics().set("upstream", "ok");
+        // An hour between regular beats: anything after the first is a wake.
+        let _mgmt = client
+            .enable_management(3600, Some("9.9.9".into()), None, None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let first = heartbeats(&rx);
+        assert_eq!(first.len(), 1, "the interval's immediate first beat");
+        assert_eq!(first[0]["dropped_commands"], 1);
+        assert_eq!(first[0]["connects"], 0);
+        assert_eq!(first[0]["replaced"], 0);
+        assert_eq!(first[0]["pid"], std::process::id());
+        assert_eq!(first[0]["instance_id"], instance_id());
+        assert_eq!(first[0]["diagnostics"]["upstream"], "ok");
+
+        notices.raise(PluginNotice::error("upstream_down", "gone"));
+        let mut woke = Vec::new();
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            woke = heartbeats(&rx);
+            if !woke.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(woke.len(), 1, "one extra beat for the notice");
+        assert_eq!(woke[0]["notices"][0]["code"], "upstream_down");
+    }
+
+    #[tokio::test]
+    async fn the_heartbeat_stops_when_the_client_is_dropped() {
+        // A client whose event loop is gone can no longer read commands; its
+        // heartbeat must not go on saying it is alive.
+        let client = PluginClient::connect(config("plugin.hb-stop-test", 3))
+            .await
+            .unwrap();
+        let _mgmt = client.enable_management(1, None, None, None).await.unwrap();
+        let wake = client.telemetry.wake_handle();
+        let weak = Arc::downgrade(&client.telemetry);
+        drop(client);
+        wake.notify_one();
+        let mut gone = false;
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if weak.strong_count() == 0 {
+                gone = true;
+                break;
+            }
+        }
+        assert!(
+            gone,
+            "the heartbeat task should end and let go of the client's state"
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_command_result_goes_to_the_cmd_result_topic() {
+        let (tx, rx) = flume::unbounded();
+        let mut p = DevicePublisher::test_instance("plugin.test");
+        p.client = AsyncClient::from_senders(tx);
+        p.publish_command_result(
+            "light.a",
+            &CommandResult::failed("unreachable", "No answer"),
+        )
+        .await
+        .unwrap();
+        match rx.try_recv().unwrap() {
+            Request::Publish(pb) => {
+                assert_eq!(pb.topic, "homecore/devices/light.a/cmd/result");
+                assert_eq!(pb.qos, QoS::AtLeastOnce);
+                assert!(!pb.retain);
+                let v: Value = serde_json::from_slice(&pb.payload).unwrap();
+                assert_eq!(
+                    v,
+                    json!({"ok": false, "code": "unreachable", "message": "No answer"})
+                );
+            }
+            other => panic!("expected a publish, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn report_busy_publishes_a_busy_result_without_waiting() {
+        let (tx, rx) = flume::unbounded();
+        let mut p = DevicePublisher::test_instance("plugin.test");
+        p.client = AsyncClient::from_senders(tx);
+        p.report_busy("light.a", "Hue");
+        let req = tokio::time::timeout(Duration::from_secs(2), rx.recv_async())
+            .await
+            .expect("published")
+            .unwrap();
+        match req {
+            Request::Publish(pb) => {
+                assert_eq!(pb.topic, "homecore/devices/light.a/cmd/result");
+                let v: Value = serde_json::from_slice(&pb.payload).unwrap();
+                assert_eq!(
+                    v,
+                    json!({"ok": false, "code": "busy",
+                           "message": "Hue was too busy to take this command"})
+                );
+            }
+            other => panic!("expected a publish, got {other:?}"),
+        }
     }
 }

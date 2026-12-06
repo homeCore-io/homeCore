@@ -848,6 +848,19 @@ impl StateStore {
         .await?
     }
 
+    pub async fn update_rule_firing(
+        &self,
+        rule_id: String,
+        fired_at: String,
+        record_json: String,
+    ) -> Result<bool> {
+        let store = Arc::clone(&self.history);
+        tokio::task::spawn_blocking(move || {
+            store.update_rule_firing(&rule_id, &fired_at, &record_json)
+        })
+        .await?
+    }
+
     pub async fn load_recent_rule_firings(
         &self,
         limit_per_rule: usize,

@@ -119,6 +119,9 @@ pub fn change_of(method: &Method, route: &str) -> Option<Change> {
         ("POST", "/mqtt/logins") => c("mqtt_login.created", "mqtt_login"),
         ("DELETE", "/mqtt/logins/{user}") => c("mqtt_login.deleted", "mqtt_login"),
         ("POST", "/mqtt/logins/{user}/password") => c("mqtt_login.password_reset", "mqtt_login"),
+        // The broker's deny list: who was refused, by whom, for how long.
+        ("POST", "/broker/deny") => c("broker.deny_added", "broker_deny"),
+        ("DELETE", "/broker/deny/{id}") => c("broker.deny_removed", "broker_deny"),
         // Alert rules
         ("POST", "/alert-rules") => c("alert_rule.created", "alert_rule"),
         ("PUT", "/alert-rules/{id}") => c("alert_rule.updated", "alert_rule"),
@@ -219,6 +222,7 @@ async fn name_of(s: &AppState, kind: &str, id: &str) -> Option<String> {
             let plugins = s.plugins.read().await;
             plugins.get(id).map(|_| id.to_string())
         }
+        "broker_deny" => s.broker.as_ref()?.watch.deny.get(id).map(|e| e.label()),
         _ => None,
     }
 }

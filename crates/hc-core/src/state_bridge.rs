@@ -70,6 +70,8 @@ pub struct StateBridge {
     log_tx: Option<broadcast::Sender<LogLine>>,
     /// Ring buffer backing the log stream history replay.
     log_ring: Option<Arc<Mutex<VecDeque<LogLine>>>>,
+    /// Also given each plugin log line (core keeps plugins' warnings on disk).
+    plugin_log_sink: Option<PluginLogSink>,
     /// Each device's declared temperature units, read once from its schema.
     units: UnitCache,
     /// The temperatures converted to °C as they arrived. Shared with the API.
@@ -77,6 +79,8 @@ pub struct StateBridge {
     /// Private channel for plugin management replies. They can hold a
     /// plugin's config and its secrets, so they never go on `pub_bus`.
     management_responses: Option<ManagementResponses>,
+    /// Commands awaiting confirmation, told of state reports and results.
+    commands: Option<crate::command_confirm::CommandConfirm>,
 }
 
 impl StateBridge {
@@ -95,10 +99,19 @@ impl StateBridge {
             described_profile_devices: Mutex::new(HashMap::new()),
             log_tx: None,
             log_ring: None,
+            plugin_log_sink: None,
             units: UnitCache::default(),
             conversions: Conversions::default(),
             management_responses: None,
+            commands: None,
         }
+    }
+
+    /// Tell `commands` of each state report and command result, so the
+    /// commands sent to a device settle (see [`crate::command_confirm`]).
+    pub fn with_commands(mut self, commands: crate::command_confirm::CommandConfirm) -> Self {
+        self.commands = Some(commands);
+        self
     }
 
     /// Send plugin management replies to the management RPC's private
@@ -160,6 +173,12 @@ impl StateBridge {
     ) -> Self {
         self.log_tx = Some(tx);
         self.log_ring = Some(ring);
+        self
+    }
+
+    /// Also hand each plugin log line received over MQTT to `sink`.
+    pub fn with_plugin_log_sink(mut self, sink: PluginLogSink) -> Self {
+        self.plugin_log_sink = Some(sink);
         self
     }
 
@@ -355,8 +374,37 @@ impl StateBridge {
                 ("schema", None) => {
                     return self.handle_device_schema(device_id, payload).await;
                 }
+                // The plugin saying how a command went (added in 0.1.133).
+                ("cmd", Some("result")) => {
+                    match crate::command_confirm::parse_cmd_result(payload) {
+                        Some((ok, code, message)) => {
+                            if let Some(c) = &self.commands {
+                                c.cmd_result(device_id, ok, code, message);
+                            }
+                        }
+                        None => debug!(device_id, "Malformed cmd/result ignored"),
+                    }
+                    return Ok(());
+                }
                 _ => {}
             }
+        }
+
+        // homecore/events/plugin_command_result: the older way plugins (hc-hue,
+        // hc-caseta, hc-sonos and others) say how a command went. Other
+        // consumers of the event see it on the bus as before.
+        if parts.len() == 3
+            && parts[0] == "homecore"
+            && parts[1] == "events"
+            && parts[2] == "plugin_command_result"
+        {
+            if let (Some(c), Some((device_id, ok, code, message))) = (
+                &self.commands,
+                crate::command_confirm::parse_plugin_command_result(payload),
+            ) {
+                c.legacy_result(&device_id, ok, code, message);
+            }
+            return Ok(());
         }
 
         // homecore/plugins/{id}/manage/response
@@ -386,7 +434,10 @@ impl StateBridge {
                 // plugin's logs — and that names the *module*, so a filter
                 // built from it keeps hc_caseta's lines and loses the SDK's
                 // and rumqttc's from the same process.
-                line = line.with_plugin_id(parts[2]);
+                line = normalise_plugin_line(line.with_plugin_id(parts[2]), Utc::now()).redacted();
+                if let Some(sink) = &self.plugin_log_sink {
+                    sink(&line);
+                }
                 if let Some(ref tx) = self.log_tx {
                     // Push into ring buffer for late subscribers.
                     if let Some(ref ring) = self.log_ring {
@@ -524,6 +575,7 @@ impl StateBridge {
                     uptime_secs: hb["uptime_secs"].as_u64(),
                     device_count: hb["device_count"].as_u64().map(|n| n as u32),
                     notices,
+                    instance: hc_types::plugin_instance::PluginInstance::from_heartbeat(&hb),
                 });
             }
             return Ok(());
@@ -578,6 +630,9 @@ impl StateBridge {
                 return Ok(());
             }
         };
+        if let Some(c) = &self.commands {
+            c.state_seen(device_id, incoming);
+        }
 
         let mut device = match self.store.get_device(device_id).await? {
             Some(d) => d,
@@ -1549,6 +1604,43 @@ fn sdk_versions_compatible(a: &str, b: &str) -> bool {
     }
 }
 
+/// Where plugin log lines received over MQTT also go: see
+/// [`StateBridge::with_plugin_log_sink`].
+pub type PluginLogSink = Arc<dyn Fn(&LogLine) + Send + Sync>;
+
+/// How far a plugin's clock may be from core's before its line is stamped
+/// with the time core received it instead.
+const PLUGIN_CLOCK_SLACK: chrono::Duration = chrono::Duration::seconds(60);
+
+/// A plugin's log line in core's terms, so it is filtered, counted and kept
+/// like core's own:
+///
+/// - Its level in core's names. The SDKs pass their language's own: Python
+///   says `WARNING` and `CRITICAL`, .NET may say `Warning`. Unrecognised,
+///   those counted as info and were never kept or counted as warnings.
+/// - A time core can order by. A plugin on another machine may have a clock
+///   that is off (a Pi before NTP has set it); its own time is kept as
+///   `sent_at` and the line is stamped with when core received it.
+pub fn normalise_plugin_line(mut line: LogLine, received: chrono::DateTime<Utc>) -> LogLine {
+    line.level = match line.level.trim().to_ascii_uppercase().as_str() {
+        "WARNING" | "WARN" => "WARN",
+        "CRITICAL" | "FATAL" | "ERR" | "ERROR" | "EMERGENCY" | "ALERT" => "ERROR",
+        "INFORMATION" | "INFO" | "NOTICE" => "INFO",
+        "DEBUG" => "DEBUG",
+        "TRACE" | "VERBOSE" => "TRACE",
+        _ => "INFO",
+    }
+    .to_string();
+    let skew = line.timestamp - received;
+    if skew > PLUGIN_CLOCK_SLACK || -skew > PLUGIN_CLOCK_SLACK {
+        if let Some(fields) = line.fields.as_object_mut() {
+            fields.insert("sent_at".into(), serde_json::json!(line.timestamp));
+        }
+        line.timestamp = received;
+    }
+    line
+}
+
 fn parse_cmd_topic(topic: &str) -> Option<&str> {
     let parts: Vec<&str> = topic.splitn(4, '/').collect();
     if parts.len() == 4 && parts[0] == "homecore" && parts[1] == "devices" && parts[3] == "cmd" {
@@ -1593,6 +1685,59 @@ mod tests {
     use hc_types::device::{DeviceChange, DeviceChangeKind};
     use serde_json::json;
     use std::collections::HashMap;
+
+    fn plugin_line(level: &str, at: chrono::DateTime<chrono::Utc>) -> hc_types::LogLine {
+        hc_types::LogLine {
+            timestamp: at,
+            level: level.into(),
+            target: "hc_plugin".into(),
+            message: "lost the hub".into(),
+            fields: json!({}),
+        }
+        .with_plugin_id("plugin.py")
+    }
+
+    /// Python says WARNING and CRITICAL, .NET may say Warning: in core's
+    /// names they are filtered, counted and kept like core's own.
+    #[test]
+    fn a_plugin_s_own_level_names_become_core_s() {
+        let now = chrono::Utc::now();
+        for (given, want) in [
+            ("WARNING", "WARN"),
+            ("Warning", "WARN"),
+            ("warn", "WARN"),
+            ("CRITICAL", "ERROR"),
+            ("Fatal", "ERROR"),
+            ("Information", "INFO"),
+            ("DEBUG", "DEBUG"),
+            ("Verbose", "TRACE"),
+            ("chatty", "INFO"),
+        ] {
+            let line = super::normalise_plugin_line(plugin_line(given, now), now);
+            assert_eq!(line.level, want, "{given}");
+        }
+    }
+
+    /// A plugin whose clock is off is stamped with when core received the
+    /// line, keeping its own time as `sent_at`; a close one keeps its time.
+    #[test]
+    fn a_plugin_with_a_wrong_clock_is_stamped_with_core_s_time() {
+        let now = chrono::Utc::now();
+        let close = now - chrono::Duration::seconds(5);
+        let line = super::normalise_plugin_line(plugin_line("INFO", close), now);
+        assert_eq!(line.timestamp, close);
+        assert!(line.fields.get("sent_at").is_none());
+
+        let ahead = now + chrono::Duration::minutes(10);
+        let line = super::normalise_plugin_line(plugin_line("INFO", ahead), now);
+        assert_eq!(line.timestamp, now);
+        assert_eq!(line.fields["sent_at"], json!(ahead));
+        assert_eq!(line.plugin_id(), Some("plugin.py"));
+
+        let years_behind = now - chrono::Duration::days(2000);
+        let line = super::normalise_plugin_line(plugin_line("INFO", years_behind), now);
+        assert_eq!(line.timestamp, now);
+    }
 
     /// **Provenance is not a reading.** A WLED controller carried a
     /// `correlation_id` in its attribute map: homeCore's own concept, stored
@@ -2518,5 +2663,87 @@ mod management_response_tests {
             public.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
+    }
+
+    /// A device that is off, so `{"on": true}` changes it.
+    fn off() -> HashMap<String, serde_json::Value> {
+        HashMap::from([("on".to_string(), serde_json::json!(false))])
+    }
+
+    fn hue_command(device: &str) -> crate::command_confirm::Sent {
+        crate::command_confirm::Sent {
+            device_id: device.into(),
+            device_name: None,
+            plugin_id: "plugin.hue".into(),
+            command: serde_json::json!({"on": true}),
+            source: "api".into(),
+            source_id: None,
+            correlation_id: None,
+        }
+    }
+
+    /// A state report, `cmd/result` and the older `plugin_command_result`
+    /// event each settle the commands held for their device.
+    #[tokio::test]
+    async fn reports_and_results_settle_commands() {
+        use crate::command_confirm::Resolution;
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            &dir.path().join("s.redb").to_string_lossy(),
+            &dir.path().join("h.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let alerts = crate::alerts::AlertsHandle::new();
+        let commands = alerts.commands().clone();
+        let bridge = StateBridge::new(EventBus::new(16), EventBus::new(16), store)
+            .with_commands(commands.clone());
+
+        let echo = commands.track(hue_command("hue_1"), Some(&off())).unwrap();
+        bridge
+            .handle_mqtt("homecore/devices/hue_1/state/partial", br#"{"on":true}"#)
+            .await
+            .unwrap();
+        assert_eq!(echo.await.unwrap(), Resolution::Confirmed);
+
+        let ok = commands.track(hue_command("hue_2"), Some(&off())).unwrap();
+        bridge
+            .handle_mqtt("homecore/devices/hue_2/cmd/result", br#"{"ok":true}"#)
+            .await
+            .unwrap();
+        assert_eq!(ok.await.unwrap(), Resolution::Confirmed);
+
+        let failed = commands.track(hue_command("hue_3"), Some(&off())).unwrap();
+        bridge
+            .handle_mqtt(
+                "homecore/devices/hue_3/cmd/result",
+                br#"{"ok":false,"code":"bridge_unreachable","message":"Can't reach the bridge"}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            failed.await.unwrap(),
+            Resolution::Failed {
+                code: Some("bridge_unreachable".into()),
+                message: Some("Can't reach the bridge".into())
+            }
+        );
+
+        // From a plugin that has never sent `cmd/result` (hue has, above).
+        let mut caseta = hue_command("caseta_4");
+        caseta.plugin_id = "plugin.caseta".into();
+        let old = commands.track(caseta, Some(&off())).unwrap();
+        bridge
+            .handle_mqtt(
+                "homecore/events/plugin_command_result",
+                br#"{"plugin_id":"plugin.caseta","device_id":"caseta_4","operation":"light","success":false,"error":"timed out","error_code":"timeout"}"#,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            old.await.unwrap(),
+            Resolution::Failed { message: Some(m), .. } if m == "timed out"
+        ));
+        assert_eq!(commands.pending_count(), 0);
     }
 }

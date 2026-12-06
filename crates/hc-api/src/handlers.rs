@@ -32,7 +32,7 @@ use crate::mode_definition_store::{
 };
 use crate::AppState;
 
-const MATTER_CONTROLLER_DEVICE_ID: &str = "matter_controller";
+use hc_core::command_confirm::MATTER_CONTROLLER_DEVICE_ID;
 
 fn mode_definition_store_for(state: &AppState) -> Option<ModeDefinitionStore> {
     state
@@ -647,8 +647,8 @@ pub async fn command_device(
     // A command to a device homeCore doesn't know went out on MQTT anyway and
     // answered "accepted", so a mistyped id looked like it worked. The spec
     // has always said 404.
-    match s.store.get_device(&id).await {
-        Ok(Some(_)) => {}
+    let device = match s.store.get_device(&id).await {
+        Ok(Some(d)) => d,
         Ok(None) => {
             return (
                 StatusCode::NOT_FOUND,
@@ -661,7 +661,7 @@ pub async fn command_device(
                 Json(json!({ "error": e.to_string() })),
             )
         }
-    }
+    };
     // The id the command, the state change it causes and anything that
     // follows from it carry in the event log, so a caller can follow it.
     let correlation_id = Uuid::new_v4().to_string();
@@ -675,10 +675,59 @@ pub async fn command_device(
         );
     }
 
-    (
-        StatusCode::ACCEPTED,
-        Json(json!({ "status": "accepted", "correlation_id": correlation_id })),
-    )
+    let mut out = json!({ "status": "accepted", "correlation_id": correlation_id });
+    if let Some(warning) = command_warning(&s, &device) {
+        out["warning"] = json!(warning);
+    }
+    (StatusCode::ACCEPTED, Json(out))
+}
+
+/// Why a command to `device` may not work, said at once to whoever sent it:
+/// its plugin isn't well (see `hc_core::plugin_health`). `None` when it is,
+/// or when the device isn't a plugin's.
+fn command_warning(s: &AppState, device: &hc_types::device::DeviceState) -> Option<String> {
+    let alerts = s.alerts.as_ref()?;
+    let health = alerts.plugin_health(&device.plugin_id);
+    let problem = health.failing().or(health.problems.first())?;
+    let how = match health.state {
+        hc_core::plugin_health::HealthState::Failing => "can't act on it",
+        _ => "may not act on it",
+    };
+    Some(format!(
+        "sent, but {} {how}: {}",
+        hc_core::alerts::plugin_name(&device.plugin_id),
+        problem.message
+    ))
+}
+
+/// Hold a command for confirmation before it goes (see
+/// `hc_core::command_confirm`): one nothing acts on is announced as
+/// `device_command_unconfirmed` and counts against its plugin's health.
+/// Every path that commands a device calls this: the API, scenes, room
+/// lights, alert actions, rotations. `CommandConfirm` decides whether it is
+/// one it can expect to see answered (not the Matter controller's, not one
+/// that changes nothing core can see on a plugin that never answers).
+pub(crate) async fn track_command(
+    s: &AppState,
+    device_id: &str,
+    body: &Value,
+    change: &DeviceChange,
+) {
+    let Some(alerts) = &s.alerts else { return };
+    let Ok(Some(device)) = s.store.get_device(device_id).await else {
+        return;
+    };
+    let sent = hc_core::command_confirm::Sent {
+        device_id: device_id.to_string(),
+        device_name: Some(device.effective_name().to_string()),
+        plugin_id: device.plugin_id.clone(),
+        command: body.clone(),
+        source: change.source.clone().unwrap_or_else(|| "api".into()),
+        source_id: change.actor_id.clone(),
+        correlation_id: change.correlation_id.clone(),
+    };
+    // Nobody waits on the answer here; the event and health carry it.
+    let _ = alerts.commands().track(sent, Some(&device.attributes));
 }
 
 pub(crate) async fn publish_device_command(
@@ -688,6 +737,7 @@ pub(crate) async fn publish_device_command(
     change: DeviceChange,
 ) -> anyhow::Result<()> {
     let topic = format!("homecore/devices/{device_id}/cmd");
+    track_command(s, device_id, &body, &change).await;
     let body = with_command_change_metadata(body, &change);
     let payload = serde_json::to_vec(&body)?;
 
@@ -3569,12 +3619,8 @@ pub async fn activate_scene(
         for (device_id, desired) in &scene.states {
             let topic = format!("homecore/devices/{device_id}/cmd");
             // If payload is {"actions":[...]}, publish each item in sequence.
-            let items: Vec<&Value> = desired
-                .get("actions")
-                .and_then(|v| v.as_array())
-                .map(|arr| arr.iter().collect())
-                .unwrap_or_else(|| vec![desired]);
-            for item in items {
+            for item in hc_core::executor::scene_commands(desired) {
+                track_command(&s, device_id, item, &change).await;
                 let payload =
                     serde_json::to_vec(&with_command_change_metadata(item.clone(), &change))
                         .unwrap_or_else(|_| item.to_string().into_bytes());
@@ -4950,12 +4996,13 @@ pub async fn deregister_plugin(
 ) -> impl IntoResponse {
     // 1. Stop the managed child if we supervise it (best-effort). Stopping first
     //    prevents the plugin re-registering devices we're about to delete.
-    let stopped = {
-        let cmds = s.plugin_commands.read().await;
-        match cmds.get(&id) {
-            Some(tx) => tx.send(crate::PluginCommand::Stop).await.is_ok(),
-            None => false,
-        }
+    //    Its channel goes too: after the Stop its supervisor sees the channel
+    //    close and ends, and nothing (core's own knocked-off restart, a start
+    //    from the API) can reach it afterwards. A reinstall makes a new one.
+    let removed_tx = s.plugin_commands.write().await.remove(&id);
+    let stopped = match removed_tx {
+        Some(tx) => tx.send(crate::PluginCommand::Stop).await.is_ok(),
+        None => false,
     };
 
     // 2. Unregister its devices (no ghosts; emits device_deleted per device).
@@ -10313,6 +10360,69 @@ mod command_device_tests {
     use tower::ServiceExt;
     use uuid::Uuid;
 
+    /// Room lights, alert actions, scenes and rotations go through
+    /// `publish_device_command` or `track_command`: their commands are held
+    /// for confirmation too, under their own source. The Matter controller's
+    /// are not.
+    #[tokio::test]
+    async fn every_way_of_commanding_a_device_is_held_for_confirmation() {
+        let base = std::env::temp_dir().join(format!("hc_api_track_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let store = hc_state::StateStore::open(
+            &base.join("state.redb").to_string_lossy(),
+            &base.join("history.sqlite").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        for (id, plugin) in [
+            ("lamp", "plugin.test"),
+            (MATTER_CONTROLLER_DEVICE_ID, "plugin.matter"),
+        ] {
+            let mut d = hc_types::device::DeviceState::new(id, "x", plugin);
+            d.attributes.insert("on".into(), json!(false));
+            store.upsert_device(&d).await.unwrap();
+        }
+        let alerts = hc_core::alerts::AlertsHandle::new();
+        let s = crate::AppState::new(crate::AppStateParams::new(
+            store,
+            hc_core::EventBus::new(16),
+            hc_auth::JwtService::new_hs256(b"unit-test-secret-32-bytes-minimum!", 24),
+        ))
+        .with_alerts(alerts.clone());
+        for source in ["room_lights", "alert"] {
+            publish_device_command(
+                &s,
+                "lamp",
+                json!({"on": true}),
+                DeviceChange::homecore(source),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(alerts.commands().pending_count(), 2);
+        // Not one that leaves the device as it is, to a plugin never heard
+        // answering: nothing would report it.
+        publish_device_command(
+            &s,
+            "lamp",
+            json!({"on": false}),
+            DeviceChange::homecore("api"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(alerts.commands().pending_count(), 2);
+        // Never the Matter controller's, even one that would change it.
+        publish_device_command(
+            &s,
+            MATTER_CONTROLLER_DEVICE_ID,
+            json!({"on": true}),
+            DeviceChange::homecore("api"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(alerts.commands().pending_count(), 2);
+    }
+
     #[tokio::test]
     async fn a_command_says_what_to_follow_and_an_unknown_device_is_404() {
         let base = std::env::temp_dir().join(format!("hc_api_cmd_{}", Uuid::new_v4()));
@@ -10333,23 +10443,20 @@ mod command_device_tests {
             pin_hash: None,
         };
         store.create_user(&u).await.unwrap();
-        store
-            .upsert_device(&hc_types::device::DeviceState::new(
-                "light_desk",
-                "Desk",
-                "plugin.test",
-            ))
-            .await
-            .unwrap();
+        let mut desk = hc_types::device::DeviceState::new("light_desk", "Desk", "plugin.test");
+        desk.attributes.insert("on".into(), json!(false));
+        store.upsert_device(&desk).await.unwrap();
         const SECRET: &[u8] = b"unit-test-secret-32-bytes-minimum!";
         let token = hc_auth::JwtService::new_hs256(SECRET, 24)
             .issue(&u.id.to_string(), &u.username, u.role, 0)
             .unwrap();
+        let alerts = hc_core::alerts::AlertsHandle::new();
         let state = crate::AppState::new(crate::AppStateParams::new(
             store,
             hc_core::EventBus::new(16),
             hc_auth::JwtService::new_hs256(SECRET, 24),
-        ));
+        ))
+        .with_alerts(alerts.clone());
         let app = crate::router(state, None);
 
         let call = |device: &str| {
@@ -10384,6 +10491,25 @@ mod command_device_tests {
         assert_eq!(body["status"], json!("accepted"));
         let cid = body["correlation_id"].as_str().expect("a correlation id");
         assert!(Uuid::parse_str(cid).is_ok(), "{cid}");
+        // Its plugin is well: no warning, and the command is held to see it work.
+        assert!(body.get("warning").is_none(), "{body}");
+        assert_eq!(alerts.commands().pending_count(), 1);
+
+        // Its plugin keeps being knocked off: still 202, with a warning.
+        let now = chrono::Utc::now();
+        alerts.set_knocked(std::collections::BTreeMap::from([(
+            "plugin.test".to_string(),
+            hc_core::plugin_health::Knocked {
+                count: 50,
+                first: now - chrono::Duration::seconds(60),
+                last: now,
+            },
+        )]));
+        let (st, body) = call("light_desk").await;
+        assert_eq!(st, StatusCode::ACCEPTED);
+        let warning = body["warning"].as_str().expect("a warning");
+        assert!(warning.starts_with("sent, but"), "{warning}");
+        assert!(warning.contains("can't act on it"), "{warning}");
 
         let (st, body) = call("light_dsek").await;
         assert_eq!(st, StatusCode::NOT_FOUND);
@@ -10402,6 +10528,62 @@ fn with_health(s: &AppState, plugin_id: &str, mut v: serde_json::Value) -> serde
         .unwrap_or_else(hc_core::plugin_health::PluginHealth::ok);
     if let Some(o) = v.as_object_mut() {
         o.insert("health".into(), json!(health));
+        if let Some(i) = s
+            .alerts
+            .as_ref()
+            .and_then(|a| a.plugin_instances(plugin_id))
+        {
+            o.insert("instance".into(), instance_json(&i));
+        }
     }
     v
+}
+
+/// `instance` on a plugin (core 0.1.133): who sent its latest heartbeat and
+/// how its connection has gone (`instance_id`, `pid`, `connects`, `replaced`,
+/// `dropped_commands`, `diagnostics`, each only when the plugin sends it), and
+/// every copy heard from in the last 10 minutes, under `copies`.
+pub(crate) fn instance_json(i: &hc_core::plugin_identity::Instances) -> serde_json::Value {
+    let mut v = json!(i.latest);
+    if let Some(o) = v.as_object_mut() {
+        o.insert("last_heartbeat_at".into(), json!(i.last_heartbeat));
+        o.insert("copies".into(), json!(i.seen.values().collect::<Vec<_>>()));
+    }
+    v
+}
+
+#[cfg(test)]
+mod instance_tests {
+    use super::*;
+
+    #[test]
+    fn a_plugins_instance_shows_its_heartbeat_fields_and_copies() {
+        let mut i = hc_core::plugin_identity::Instances::default();
+        let at = chrono::Utc::now();
+        i.beat(
+            &hc_types::plugin_instance::PluginInstance {
+                instance_id: Some("a1b2".into()),
+                pid: Some(42),
+                connects: Some(1),
+                replaced: Some(0),
+                dropped_commands: Some(3),
+                diagnostics: Some(json!({"event_stream": "up"})),
+            },
+            at,
+        );
+        let v = instance_json(&i);
+        assert_eq!(v["instance_id"], "a1b2");
+        assert_eq!(v["pid"], 42);
+        assert_eq!(v["dropped_commands"], 3);
+        assert_eq!(v["diagnostics"]["event_stream"], "up");
+        assert_eq!(v["copies"][0]["instance_id"], "a1b2");
+        assert_eq!(v["copies"][0]["pid"], 42);
+        assert!(v["last_heartbeat_at"].is_string());
+        // An old plugin's heartbeat: no fields, nothing invented.
+        let mut old = hc_core::plugin_identity::Instances::default();
+        old.beat(&Default::default(), at);
+        let v = instance_json(&old);
+        assert!(v.get("instance_id").is_none());
+        assert_eq!(v["copies"], json!([]));
+    }
 }

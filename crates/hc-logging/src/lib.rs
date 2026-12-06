@@ -25,12 +25,14 @@ pub mod config;
 pub mod filter;
 mod rotating_writer;
 pub mod syslog_layer;
+pub mod warn_file;
 
 pub use broadcast_layer::{BroadcastLayer, LogRing, LogSender};
 pub use config::LoggingConfig;
 pub use filter::{
     noise_suppression_directives, with_noise_suppression, NOISE_SUPPRESSION_DEFAULTS,
 };
+pub use warn_file::WarnFile;
 
 impl LoggingConfig {
     /// Resolve any empty or relative path fields against `base_dir`.
@@ -418,9 +420,11 @@ fn build_file_layer(
     Ok((layer, guard))
 }
 
-/// What the broker's knocked-off watcher needs: rumqttd's connect span (info)
-/// and its "Duplicate client_id" line (error), from its router.
-const WATCHED: &str = "rumqttd::router::routing=info";
+/// What the broker's watchers need: rumqttd's connect span (info) and its
+/// "Duplicate client_id" line (error), from its router, for who is knocked
+/// off; its listener's `accept` line (info, with the peer address) and the
+/// connection span and last words that follow, for who is connected.
+const WATCHED: &str = "rumqttd::router::routing=info,rumqttd::server::broker=info";
 
 /// `directives`, with `keep` added last so it wins.
 fn with_kept(directives: &str, keep: &str) -> String {
@@ -439,11 +443,11 @@ mod kept_tests {
     fn what_is_watched_survives_any_level() {
         assert_eq!(
             with_kept("warn", WATCHED),
-            "warn,rumqttd::router::routing=info"
+            "warn,rumqttd::router::routing=info,rumqttd::server::broker=info"
         );
         assert_eq!(
             with_kept("rumqttd=off", WATCHED),
-            "rumqttd=off,rumqttd::router::routing=info"
+            "rumqttd=off,rumqttd::router::routing=info,rumqttd::server::broker=info"
         );
         assert_eq!(with_kept("info", ""), "info");
     }
