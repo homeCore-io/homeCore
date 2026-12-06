@@ -34,7 +34,8 @@ impl BroadcastLayer {
 
 impl<S: Subscriber> Layer<S> for BroadcastLayer {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
-        let line = line_from_event(event);
+        // Masked before anyone can read it: the stream, /logs, /diagnostics.
+        let line = line_from_event(event).redacted();
 
         // Push into ring buffer
         if let Ok(mut ring) = self.ring.lock() {

@@ -329,6 +329,9 @@ pub fn assemble(inputs: Inputs) -> Diagnostics {
             .map(|c| c.2.clone())
             .collect()
     };
+    // Counted before the lists are cut to MAX_LISTED, for the summary.
+    let count = |status: &str| commands.iter().filter(|c| c.1 == status).count();
+    let command_counts = (count("unconfirmed"), count("failed"));
     let commands = CommandsOut {
         unconfirmed: pick("unconfirmed"),
         failed: pick("failed"),
@@ -386,6 +389,7 @@ pub fn assemble(inputs: Inputs) -> Diagnostics {
         plugins: &plugins,
         knocked_off: &broker.knocked_off,
         commands: &commands,
+        command_counts,
         rule_step_counts,
         restarts: &restarts,
         log_counts: &counts,
@@ -419,6 +423,8 @@ struct SummaryFacts<'a> {
     plugins: &'a [PluginOut],
     knocked_off: &'a [KnockedOffEntry],
     commands: &'a CommandsOut,
+    /// (unconfirmed, failed) over the whole hour, not only those listed.
+    command_counts: (usize, usize),
     /// (errors, warnings) over the whole 24 h, not only those listed.
     rule_step_counts: (usize, usize),
     restarts: &'a [RestartOut],
@@ -479,11 +485,15 @@ fn summary(f: &SummaryFacts) -> Vec<String> {
             && !named.contains_key(k.client_id.as_str())
     }) {
         out.push(format!(
-            "The broker keeps dropping the connection \"{}\" ({} since {}): something else \
-             connects under the same id. Find it, or refuse it with the deny list.",
+            "The broker keeps dropping the connection \"{}\" ({} in the last {}): something \
+             else connects under the same id. Find it, or refuse it with the deny list.",
             k.client_id,
             plural(k.count, "time", "times"),
-            ago(f.now, k.first),
+            plural(
+                ((f.now - k.first).num_minutes().max(1)) as usize,
+                "minute",
+                "minutes"
+            ),
         ));
     }
 
@@ -504,7 +514,7 @@ fn summary(f: &SummaryFacts) -> Vec<String> {
     }
 
     if let Some(latest) = f.commands.failed.first() {
-        let n = f.commands.failed.len();
+        let n = f.command_counts.1;
         let msg = latest
             .get("message")
             .and_then(Value::as_str)
@@ -516,7 +526,7 @@ fn summary(f: &SummaryFacts) -> Vec<String> {
         ));
     }
     if let Some(latest) = f.commands.unconfirmed.first() {
-        let n = f.commands.unconfirmed.len();
+        let n = f.command_counts.0;
         out.push(format!(
             "{} in the last hour got no response: nothing changed on the device and its \
              plugin didn't reply. The latest went to {}.",
@@ -582,12 +592,18 @@ fn summary(f: &SummaryFacts) -> Vec<String> {
     }
 
     let LogCounts { warn, error } = *f.log_counts;
-    if warn + error > 0 {
-        out.push(format!(
-            "{} and {} logged in the last hour.",
-            plural(error, "error", "errors"),
-            plural(warn, "warning", "warnings")
-        ));
+    let logged = match (error, warn) {
+        (0, 0) => None,
+        (e, 0) => Some(plural(e, "error", "errors")),
+        (0, w) => Some(plural(w, "warning", "warnings")),
+        (e, w) => Some(format!(
+            "{} and {}",
+            plural(e, "error", "errors"),
+            plural(w, "warning", "warnings")
+        )),
+    };
+    if let Some(logged) = logged {
+        out.push(format!("{logged} logged in the last hour."));
     }
     out
 }
@@ -1039,6 +1055,19 @@ mod tests {
         assert_eq!(d.logs.recent[0].message, "w79");
         assert_eq!(d.commands.failed.len(), MAX_LISTED);
         assert_eq!(d.commands.failed[0]["device_id"], "d79");
+        assert!(
+            d.summary
+                .iter()
+                .any(|s| s.starts_with("80 commands failed")),
+            "the summary counts them all: {:?}",
+            d.summary
+        );
+        assert!(
+            d.summary
+                .contains(&"80 warnings logged in the last hour.".to_string()),
+            "no \"0 errors\": {:?}",
+            d.summary
+        );
     }
 
     #[test]
@@ -1130,7 +1159,7 @@ mod tests {
         let s = assemble(i).summary;
         let expected_starts = [
             "Hue can't do its job: Keeps being knocked off homeCore.",
-            "The broker keeps dropping the connection \"shelly-garage\" (5 times since 4 min ago)",
+            "The broker keeps dropping the connection \"shelly-garage\" (5 times in the last 4 minutes)",
             "Wled isn't fully working: Some commands to its devices didn't work.",
             "1 command failed in the last hour. The latest, to hue_2 lamp: bridge unreachable",
             "2 commands in the last hour got no response",

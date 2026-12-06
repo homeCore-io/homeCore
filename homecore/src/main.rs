@@ -502,9 +502,6 @@ async fn main() -> Result<()> {
             config.logging.stream.ring_buffer_size,
             watchers,
         )?;
-    if let Some(w) = warn_log.clone() {
-        spawn_plugin_warn_persister(w, log_tx.subscribe());
-    }
 
     info!(base = %base_dir.display(), config = %config_path.display(), "homeCore starting");
 
@@ -852,6 +849,20 @@ async fn main() -> Result<()> {
     .with_calendar_expansion_days(calendar_expansion_days)
     .with_shutdown(shutdown_rx.clone())
     .with_log_stream(log_tx.clone(), log_ring.clone())
+    .with_plugin_log_sink({
+        // Plugins' warnings are kept on disk beside core's own (core's go
+        // through the warn file's tracing layer). Taken where the bridge
+        // receives them, so core's own lines that name a plugin aren't
+        // mistaken for a plugin's and kept twice.
+        let w = warn_log.clone();
+        std::sync::Arc::new(move |line: &hc_types::LogLine| {
+            if let Some(w) = &w {
+                if hc_logging::warn_file::is_warn_or_above(&line.level) {
+                    w.append(line);
+                }
+            }
+        })
+    })
     .with_battery_config(battery_rx)
     .with_alerts(alerts.clone())
     .with_unit_conversions(unit_conversions.clone())
@@ -1630,31 +1641,6 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
-}
-
-/// Keep plugins' forwarded warnings and errors on disk too. They reach the
-/// log stream from MQTT, never through core's tracing, so the warn file's
-/// layer doesn't see them; core's own lines (no plugin id) are left to it.
-/// A line missed because this fell behind is only missing from the file.
-fn spawn_plugin_warn_persister(
-    w: hc_logging::WarnFile,
-    mut rx: tokio::sync::broadcast::Receiver<hc_types::LogLine>,
-) {
-    tokio::spawn(async move {
-        loop {
-            match rx.recv().await {
-                Ok(line) => {
-                    if line.plugin_id().is_some()
-                        && hc_logging::warn_file::is_warn_or_above(&line.level)
-                    {
-                        w.append(&line);
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
 }
 
 #[cfg(test)]

@@ -70,6 +70,8 @@ pub struct StateBridge {
     log_tx: Option<broadcast::Sender<LogLine>>,
     /// Ring buffer backing the log stream history replay.
     log_ring: Option<Arc<Mutex<VecDeque<LogLine>>>>,
+    /// Also given each plugin log line (core keeps plugins' warnings on disk).
+    plugin_log_sink: Option<PluginLogSink>,
     /// Each device's declared temperature units, read once from its schema.
     units: UnitCache,
     /// The temperatures converted to °C as they arrived. Shared with the API.
@@ -97,6 +99,7 @@ impl StateBridge {
             described_profile_devices: Mutex::new(HashMap::new()),
             log_tx: None,
             log_ring: None,
+            plugin_log_sink: None,
             units: UnitCache::default(),
             conversions: Conversions::default(),
             management_responses: None,
@@ -170,6 +173,12 @@ impl StateBridge {
     ) -> Self {
         self.log_tx = Some(tx);
         self.log_ring = Some(ring);
+        self
+    }
+
+    /// Also hand each plugin log line received over MQTT to `sink`.
+    pub fn with_plugin_log_sink(mut self, sink: PluginLogSink) -> Self {
+        self.plugin_log_sink = Some(sink);
         self
     }
 
@@ -425,7 +434,10 @@ impl StateBridge {
                 // plugin's logs — and that names the *module*, so a filter
                 // built from it keeps hc_caseta's lines and loses the SDK's
                 // and rumqttc's from the same process.
-                line = line.with_plugin_id(parts[2]);
+                line = normalise_plugin_line(line.with_plugin_id(parts[2]), Utc::now()).redacted();
+                if let Some(sink) = &self.plugin_log_sink {
+                    sink(&line);
+                }
                 if let Some(ref tx) = self.log_tx {
                     // Push into ring buffer for late subscribers.
                     if let Some(ref ring) = self.log_ring {
@@ -1592,6 +1604,43 @@ fn sdk_versions_compatible(a: &str, b: &str) -> bool {
     }
 }
 
+/// Where plugin log lines received over MQTT also go: see
+/// [`StateBridge::with_plugin_log_sink`].
+pub type PluginLogSink = Arc<dyn Fn(&LogLine) + Send + Sync>;
+
+/// How far a plugin's clock may be from core's before its line is stamped
+/// with the time core received it instead.
+const PLUGIN_CLOCK_SLACK: chrono::Duration = chrono::Duration::seconds(60);
+
+/// A plugin's log line in core's terms, so it is filtered, counted and kept
+/// like core's own:
+///
+/// - Its level in core's names. The SDKs pass their language's own: Python
+///   says `WARNING` and `CRITICAL`, .NET may say `Warning`. Unrecognised,
+///   those counted as info and were never kept or counted as warnings.
+/// - A time core can order by. A plugin on another machine may have a clock
+///   that is off (a Pi before NTP has set it); its own time is kept as
+///   `sent_at` and the line is stamped with when core received it.
+pub fn normalise_plugin_line(mut line: LogLine, received: chrono::DateTime<Utc>) -> LogLine {
+    line.level = match line.level.trim().to_ascii_uppercase().as_str() {
+        "WARNING" | "WARN" => "WARN",
+        "CRITICAL" | "FATAL" | "ERR" | "ERROR" | "EMERGENCY" | "ALERT" => "ERROR",
+        "INFORMATION" | "INFO" | "NOTICE" => "INFO",
+        "DEBUG" => "DEBUG",
+        "TRACE" | "VERBOSE" => "TRACE",
+        _ => "INFO",
+    }
+    .to_string();
+    let skew = line.timestamp - received;
+    if skew > PLUGIN_CLOCK_SLACK || -skew > PLUGIN_CLOCK_SLACK {
+        if let Some(fields) = line.fields.as_object_mut() {
+            fields.insert("sent_at".into(), serde_json::json!(line.timestamp));
+        }
+        line.timestamp = received;
+    }
+    line
+}
+
 fn parse_cmd_topic(topic: &str) -> Option<&str> {
     let parts: Vec<&str> = topic.splitn(4, '/').collect();
     if parts.len() == 4 && parts[0] == "homecore" && parts[1] == "devices" && parts[3] == "cmd" {
@@ -1636,6 +1685,59 @@ mod tests {
     use hc_types::device::{DeviceChange, DeviceChangeKind};
     use serde_json::json;
     use std::collections::HashMap;
+
+    fn plugin_line(level: &str, at: chrono::DateTime<chrono::Utc>) -> hc_types::LogLine {
+        hc_types::LogLine {
+            timestamp: at,
+            level: level.into(),
+            target: "hc_plugin".into(),
+            message: "lost the hub".into(),
+            fields: json!({}),
+        }
+        .with_plugin_id("plugin.py")
+    }
+
+    /// Python says WARNING and CRITICAL, .NET may say Warning: in core's
+    /// names they are filtered, counted and kept like core's own.
+    #[test]
+    fn a_plugin_s_own_level_names_become_core_s() {
+        let now = chrono::Utc::now();
+        for (given, want) in [
+            ("WARNING", "WARN"),
+            ("Warning", "WARN"),
+            ("warn", "WARN"),
+            ("CRITICAL", "ERROR"),
+            ("Fatal", "ERROR"),
+            ("Information", "INFO"),
+            ("DEBUG", "DEBUG"),
+            ("Verbose", "TRACE"),
+            ("chatty", "INFO"),
+        ] {
+            let line = super::normalise_plugin_line(plugin_line(given, now), now);
+            assert_eq!(line.level, want, "{given}");
+        }
+    }
+
+    /// A plugin whose clock is off is stamped with when core received the
+    /// line, keeping its own time as `sent_at`; a close one keeps its time.
+    #[test]
+    fn a_plugin_with_a_wrong_clock_is_stamped_with_core_s_time() {
+        let now = chrono::Utc::now();
+        let close = now - chrono::Duration::seconds(5);
+        let line = super::normalise_plugin_line(plugin_line("INFO", close), now);
+        assert_eq!(line.timestamp, close);
+        assert!(line.fields.get("sent_at").is_none());
+
+        let ahead = now + chrono::Duration::minutes(10);
+        let line = super::normalise_plugin_line(plugin_line("INFO", ahead), now);
+        assert_eq!(line.timestamp, now);
+        assert_eq!(line.fields["sent_at"], json!(ahead));
+        assert_eq!(line.plugin_id(), Some("plugin.py"));
+
+        let years_behind = now - chrono::Duration::days(2000);
+        let line = super::normalise_plugin_line(plugin_line("INFO", years_behind), now);
+        assert_eq!(line.timestamp, now);
+    }
 
     /// **Provenance is not a reading.** A WLED controller carried a
     /// `correlation_id` in its attribute map: homeCore's own concept, stored

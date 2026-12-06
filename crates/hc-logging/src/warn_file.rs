@@ -26,28 +26,12 @@ pub const DEFAULT_MAX_BYTES: u64 = 5 * 1024 * 1024;
 /// The file's name in its directory.
 pub const FILE_NAME: &str = "warn.jsonl";
 
-const REDACTED: &str = "<redacted>";
-/// The plugin SDK's list (`sdk/rust/src/mqtt_log_layer.rs`), matched the
-/// same way: case-insensitive substring of the field name.
-const SECRET_FIELD_SUBSTRINGS: &[&str] = &[
-    "password",
-    "secret",
-    "token",
-    "key",
-    "psk",
-    "passcode",
-    "credential",
-    "auth",
-];
-
-fn is_secret_field(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    SECRET_FIELD_SUBSTRINGS.iter().any(|s| lower.contains(s))
-}
-
-/// Whether `level` ("WARN", "error", …) is warn or above.
+/// Whether `level` ("WARN", "error", Python's "WARNING", …) is warn or above.
 pub fn is_warn_or_above(level: &str) -> bool {
-    matches!(level.to_ascii_uppercase().as_str(), "WARN" | "ERROR")
+    matches!(
+        level.trim().to_ascii_uppercase().as_str(),
+        "WARN" | "WARNING" | "ERROR" | "CRITICAL" | "FATAL"
+    )
 }
 
 struct Inner {
@@ -100,14 +84,7 @@ impl WarnFile {
         if !is_warn_or_above(&line.level) {
             return;
         }
-        let mut line = line.clone();
-        if let Some(map) = line.fields.as_object_mut() {
-            for (k, v) in map.iter_mut() {
-                if is_secret_field(k) {
-                    *v = serde_json::Value::String(REDACTED.into());
-                }
-            }
-        }
+        let line = line.clone().redacted();
         let Ok(mut text) = serde_json::to_vec(&line) else {
             return;
         };
@@ -126,9 +103,19 @@ impl WarnFile {
     /// Every line kept, oldest first: the previous file, then the active one.
     /// Lines that don't parse are skipped.
     pub fn read(&self) -> Vec<LogLine> {
-        let path = self.path();
-        let mut out = read_lines(&previous(&path));
-        out.extend(read_lines(&path));
+        // Both opened under the writer's lock, so a rotation can't fall
+        // between them; an open file keeps its contents through a rename.
+        let (older, newer) = {
+            let Ok(inner) = self.inner.lock() else {
+                return Vec::new();
+            };
+            (
+                File::open(previous(&inner.path)).ok(),
+                File::open(&inner.path).ok(),
+            )
+        };
+        let mut out = older.map(read_lines).unwrap_or_default();
+        out.extend(newer.map(read_lines).unwrap_or_default());
         out
     }
 
@@ -168,14 +155,13 @@ fn open_append(path: &Path) -> io::Result<File> {
     OpenOptions::new().create(true).append(true).open(path)
 }
 
-fn read_lines(path: &Path) -> Vec<LogLine> {
-    let Ok(f) = File::open(path) else {
-        return Vec::new();
-    };
+/// Every line that parses. One that doesn't (cut off by a crash, even in the
+/// middle of a character) is skipped, not the end of reading.
+fn read_lines(f: File) -> Vec<LogLine> {
     BufReader::new(f)
-        .lines()
+        .split(b'\n')
         .map_while(Result::ok)
-        .filter_map(|l| serde_json::from_str(&l).ok())
+        .filter_map(|l| serde_json::from_slice(&l).ok())
         .collect()
 }
 
@@ -195,6 +181,7 @@ impl<S: Subscriber> Layer<S> for WarnFileLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hc_types::log_line::REDACTED;
     use serde_json::json;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -288,6 +275,26 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].message, "kept");
         assert_eq!(got[0].fields["device_id"], "light_1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A line cut off mid-character by a crash, with lines appended after
+    /// it, hides nothing but itself; Python's level names are kept too.
+    #[test]
+    fn a_broken_line_hides_only_itself() {
+        let dir = temp_dir("broken");
+        let w = WarnFile::open(&dir, DEFAULT_MAX_BYTES).unwrap();
+        w.append(&line("WARN", "before"));
+        {
+            let mut f = open_append(&w.path()).unwrap();
+            // "°" is two bytes; the crash took the second.
+            f.write_all(b"{\"message\":\"21.5\xC2").unwrap();
+            f.write_all(b"\n").unwrap();
+        }
+        w.append(&line("WARNING", "after, from Python"));
+        w.append(&line("CRITICAL", "worse"));
+        let got: Vec<String> = w.read().into_iter().map(|l| l.message).collect();
+        assert_eq!(got, vec!["before", "after, from Python", "worse"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

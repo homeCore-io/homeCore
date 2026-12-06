@@ -472,12 +472,12 @@ fn matches_q(line: &LogLine, q: &str) -> bool {
 
 /// Higher number = more severe (matches tracing convention).
 pub(crate) fn level_to_u8(level: &str) -> u8 {
-    match level.to_uppercase().as_str() {
+    match level.trim().to_uppercase().as_str() {
         "TRACE" => 1,
         "DEBUG" => 2,
         "INFO" => 3,
-        "WARN" => 4,
-        "ERROR" => 5,
+        "WARN" | "WARNING" => 4,
+        "ERROR" | "CRITICAL" | "FATAL" => 5,
         _ => 3,
     }
 }
@@ -515,6 +515,10 @@ fn default_summary_level() -> String {
 pub struct LogGroup {
     pub level: String,
     pub target: String,
+    /// The plugin the lines came from; absent for core's own. Plugins share
+    /// targets (the SDK's modules, `rumqttc`), so it is part of the kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin_id: Option<String>,
     /// The message with digits, hex and uuids as `#`.
     pub message: String,
     pub count: usize,
@@ -582,19 +586,26 @@ pub fn summarise<'a>(
     since: chrono::DateTime<chrono::Utc>,
 ) -> Vec<LogGroup> {
     let min = parse_level(min_level);
-    let mut groups: std::collections::HashMap<(String, String, String), LogGroup> =
-        std::collections::HashMap::new();
+    type Key = (String, String, Option<String>, String);
+    let mut groups: std::collections::HashMap<Key, LogGroup> = std::collections::HashMap::new();
     for l in lines {
         if l.timestamp < since || level_to_u8(&l.level) < min {
             continue;
         }
         let level = l.level.to_uppercase();
         let message = normalise_message(&l.message);
+        let plugin_id = l.plugin_id().map(str::to_string);
         let g = groups
-            .entry((level.clone(), l.target.clone(), message.clone()))
+            .entry((
+                level.clone(),
+                l.target.clone(),
+                plugin_id.clone(),
+                message.clone(),
+            ))
             .or_insert_with(|| LogGroup {
                 level,
                 target: l.target.clone(),
+                plugin_id,
                 message,
                 count: 0,
                 first: l.timestamp,
@@ -618,7 +629,7 @@ pub fn summarise<'a>(
 /// what has been logged lately, counted by kind (see [`summarise`]), from the
 /// ring and, with `persisted=true`, the lines kept on disk. Admins only.
 ///
-/// `{"window_secs", "groups": [{"level","target","message","count","first","last","example"}]}`
+/// `{"window_secs", "groups": [{"level","target","plugin_id"?,"message","count","first","last","example"}]}`
 pub async fn log_summary(
     State(state): State<AppState>,
     crate::auth_middleware::AuthUser(claims): crate::auth_middleware::AuthUser,
@@ -768,6 +779,27 @@ mod tests {
             .iter()
             .any(|g| g.level == "WARN" && g.target == "rumqttd::router"));
         assert!(groups.iter().all(|g| g.level != "INFO"));
+        assert!(groups.iter().all(|g| g.plugin_id.is_none()));
+
+        // The same line from two plugins is two kinds; Python's WARNING is
+        // a warning.
+        let shared = |p: &str, level: &str| {
+            line(level, "rumqttc::state", "MQTT connection lost", 5).with_plugin_id(p)
+        };
+        let lines = [
+            shared("plugin.hue", "WARN"),
+            shared("plugin.hue", "WARN"),
+            shared("plugin.weather", "WARNING"),
+        ];
+        let groups = summarise(&lines, "warn", Utc::now() - Duration::seconds(60));
+        let by: Vec<_> = groups
+            .iter()
+            .map(|g| (g.plugin_id.as_deref(), g.count))
+            .collect();
+        assert_eq!(
+            by,
+            vec![(Some("plugin.hue"), 2), (Some("plugin.weather"), 1)]
+        );
         // Capped.
         let many: Vec<_> = (0..300)
             .map(|i| line("WARN", &format!("t{}", i % 150), "x", 1))

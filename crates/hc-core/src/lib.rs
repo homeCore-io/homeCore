@@ -150,6 +150,7 @@ pub struct Core {
     /// Log stream broadcast channel — forwarded to StateBridge so plugin logs
     /// received over MQTT are injected into `/logs/stream`.
     log_tx: Option<tokio::sync::broadcast::Sender<hc_types::LogLine>>,
+    plugin_log_sink: Option<state_bridge::PluginLogSink>,
     log_ring:
         Option<std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<hc_types::LogLine>>>>,
     /// Live battery thresholds + optional notify channel. None disables the
@@ -198,6 +199,7 @@ impl Core {
             calendar_dir: None,
             calendar_expansion_days: 400,
             log_tx: None,
+            plugin_log_sink: None,
             log_ring: None,
             battery_config: None,
             alerts: None,
@@ -304,6 +306,13 @@ impl Core {
         self
     }
 
+    /// Where each plugin log line received over MQTT also goes (core keeps
+    /// plugins' warnings on disk this way), once normalised.
+    pub fn with_plugin_log_sink(mut self, sink: state_bridge::PluginLogSink) -> Self {
+        self.plugin_log_sink = Some(sink);
+        self
+    }
+
     /// Attach a notification service so `Notify` rule actions are delivered.
     /// Takes an `Arc` rather than the service itself so the same instance can
     /// be shared with the API layer, which offers a send-test. Testing through
@@ -395,6 +404,7 @@ impl Core {
         let bridge_publish = self.publish.clone();
         let bridge_log_tx = self.log_tx.clone();
         let bridge_log_ring = self.log_ring.clone();
+        let bridge_plugin_log_sink = self.plugin_log_sink.clone();
         let bridge_conversions = self.unit_conversions.clone();
         let bridge_management = self.management_responses.clone();
         // Commands awaiting confirmation settle on state reports and results,
@@ -425,6 +435,9 @@ impl Core {
                 }
                 if let (Some(tx), Some(ring)) = (bridge_log_tx.clone(), bridge_log_ring.clone()) {
                     bridge = bridge.with_log_stream(tx, ring);
+                }
+                if let Some(sink) = bridge_plugin_log_sink.clone() {
+                    bridge = bridge.with_plugin_log_sink(sink);
                 }
                 if let Some(responses) = bridge_management.clone() {
                     bridge = bridge.with_management_responses(responses);

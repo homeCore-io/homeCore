@@ -8999,7 +8999,7 @@ paths:
       summary: What has been logged lately, counted by kind
       description: |
         Log lines at `level` or above over the last `since_secs`, grouped by
-        level, target and message once digits, hex ids and uuids are replaced
+        level, target, plugin and message once digits, hex ids and uuids are replaced
         by `#` — so "Duplicate client_id, dropping previous connection with
         connection_id: 16" and "…: 17" count as one. Most frequent first, at
         most 100 groups. From the in-memory ring; with `persisted=true`, also
@@ -9051,6 +9051,9 @@ paths:
                           example: ERROR
                         target:
                           type: string
+                        plugin_id:
+                          type: string
+                          description: The plugin the lines came from; absent for homeCore's own. Part of what makes a kind, since plugins share targets.
                         message:
                           type: string
                           description: The message with digits, hex and uuids as `#`.
