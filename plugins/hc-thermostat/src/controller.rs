@@ -762,8 +762,23 @@ impl Controller {
 
     // ── What others say ──────────────────────────────────────────────────
 
-    /// A state message on a subscribed topic.
+    /// A state message on a subscribed topic, newly reported.
+    #[cfg(test)]
     pub fn on_state(&mut self, device_id: &str, payload: &Value, now: DateTime<Utc>) {
+        self.on_state_retained(device_id, payload, false, now);
+    }
+
+    /// A state message on a subscribed topic. `retained`: the broker's stored
+    /// copy, delivered because we (re)subscribed — after a reconnect it may be
+    /// the last thing a sensor that died hours ago said, so it is no news of
+    /// when that sensor last spoke.
+    pub fn on_state_retained(
+        &mut self,
+        device_id: &str,
+        payload: &Value,
+        retained: bool,
+        now: DateTime<Utc>,
+    ) {
         if let Some(id) = self.own_id(device_id) {
             if !self.started {
                 let id = id.to_string();
@@ -786,13 +801,19 @@ impl Controller {
         if self.candidates.contains_key(device_id) {
             self.settle_candidate(device_id, now);
         }
-        self.on_sensor_state(device_id, payload, now);
+        self.on_sensor_state(device_id, payload, retained, now);
         if let Some(on) = interpret_actuator_on(payload) {
             self.on_switch_state(device_id, on, now);
         }
     }
 
-    fn on_sensor_state(&mut self, device_id: &str, payload: &Value, now: DateTime<Utc>) {
+    fn on_sensor_state(
+        &mut self,
+        device_id: &str,
+        payload: &Value,
+        retained: bool,
+        now: DateTime<Utc>,
+    ) {
         let attrs: HashSet<String> = self
             .therms
             .values()
@@ -813,12 +834,17 @@ impl Controller {
             .and_then(|u| u.get(attr))
             .copied();
         let r = self.readings.entry(device_id.to_string()).or_default();
+        // A retained copy of a sensor already heard says nothing about when
+        // it last spoke: it keeps the age it had. (Heard first as retained —
+        // at start — it is taken as new, or as old as our own retained state
+        // says; a sensor silent since goes stale `sensor_timeout_secs` on.)
+        let known_at = r.at.filter(|_| retained);
         match raw.as_f64().map(|v| scale.map_or(v, |s| s.to_celsius(v))) {
             // "No reading" is something heard: the sensor is there and has none.
             None if raw.is_null() => {
                 r.value = None;
-                r.at = Some(now);
-                r.shown_at = Some(now);
+                r.at = Some(known_at.unwrap_or(now));
+                r.shown_at = r.at;
             }
             None => return,
             Some(v) if !READING_RANGE.contains(&v) => {
@@ -830,8 +856,8 @@ impl Controller {
                 return;
             }
             Some(v) => {
-                let mut at = now;
-                if !self.started {
+                let mut at = known_at.unwrap_or(now);
+                if known_at.is_none() && !self.started {
                     if let Some((rv, rat)) = self.restored.get(device_id) {
                         if (rv - v).abs() < 1e-6 {
                             at = *rat;
@@ -1060,7 +1086,9 @@ impl Controller {
             None
         } else if t.stale {
             t.calling = false;
-            if t.cfg.off_when_stale() {
+            // `on_stale = "hold"` leaves the switch, but not past the
+            // longest run: a heater is never left running.
+            if t.cfg.off_when_stale() || t.max_run_tripped {
                 safety = true;
                 Some(false)
             } else {
@@ -2624,6 +2652,73 @@ actuator_device_id = "den_ac"
         c.shutdown();
         // The heater only: an AC left running is not a fire risk.
         assert_eq!(cmds(&c.take_effects()), vec![("heater".to_string(), false)]);
+    }
+
+    /// The garage heater running on a 3 °C reading heard at 0.
+    fn heating() -> Controller {
+        let mut c = started(25.0);
+        switch(&mut c, "heater", true, 1);
+        c.take_effects();
+        c
+    }
+
+    /// A retained copy redelivered after a reconnect is not a new report: a
+    /// sensor that has said nothing since 0 goes stale at the timeout (2 h)
+    /// and the heater goes off, whatever the broker repeats meanwhile.
+    #[test]
+    fn a_retained_reading_after_a_reconnect_does_not_refresh_it() {
+        let mut c = heating();
+        c.on_state_retained("garage_temp", &json!({"temperature": 3.0}), true, at(7000));
+        // Retained with a different value: the value, not the age.
+        c.on_state_retained("garage_temp", &json!({"temperature": 3.5}), true, at(7100));
+        c.take_effects();
+        c.tick(at(7210));
+        let fx = c.take_effects();
+        assert_eq!(sent(&fx, "heater"), [false]);
+        let s = last_state(&fx, "thermostat_garage").unwrap();
+        assert_eq!(s["sensors_stale"], json!(true));
+        assert!(!c.t("garage").calling);
+    }
+
+    /// The same reading newly reported does count, retained flag or not on
+    /// the copies before it.
+    #[test]
+    fn a_new_report_of_the_same_reading_refreshes_it() {
+        let mut c = heating();
+        c.on_state_retained("garage_temp", &json!({"temperature": 3.0}), true, at(3000));
+        c.on_state_retained("garage_temp", &json!({"temperature": 3.0}), false, at(7000));
+        c.take_effects();
+        c.tick(at(7210));
+        let fx = c.take_effects();
+        assert!(sent(&fx, "heater").is_empty());
+        assert!(!c.t("garage").stale);
+        assert!(c.t("garage").calling);
+    }
+
+    /// Every sensor stale: no heat call, and the heater is turned off — with
+    /// `on_stale = "hold"` too, once it has run its longest.
+    #[test]
+    fn with_every_sensor_stale_the_heater_does_not_stay_on() {
+        let mut c = heating();
+        c.tick(at(7210));
+        assert_eq!(sent(&c.take_effects(), "heater"), [false]);
+        assert!(c.t("garage").stale && !c.t("garage").calling);
+
+        let mut c = Controller::new(
+            Config::parse(
+                "[[thermostat]]\nid=\"g\"\nname=\"G\"\nkind=\"heater\"\nsensor_device_ids=[\"s\"]\nsetpoint=7.0\nmode=\"heat\"\nactuator_device_id=\"h\"\non_stale=\"hold\"\n",
+            )
+            .unwrap(),
+        );
+        temp(&mut c, "s", 3.0, 0);
+        switch(&mut c, "h", true, 0);
+        c.start(at(0));
+        c.take_effects();
+        c.tick(at(8000));
+        assert!(cmds(&c.take_effects()).is_empty(), "hold leaves it");
+        assert!(c.t("g").stale && !c.t("g").calling);
+        c.tick(at(4 * 3600 + 5));
+        assert_eq!(sent(&c.take_effects(), "h"), [false]);
     }
 
     /// Hold: a different target for a while, then back by itself.

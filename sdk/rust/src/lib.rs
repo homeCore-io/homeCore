@@ -131,7 +131,7 @@ type SubscriptionTracker = Arc<Mutex<HashSet<String>>>;
 
 /// No-op state callback used when the plugin doesn't need to observe other
 /// devices (most plugins). Passed to `run_inner` from `run` / `run_managed`.
-fn noop_state_cb(_device_id: String, _state: Value) {}
+fn noop_state_cb(_device_id: String, _state: Value, _retained: bool) {}
 
 /// Inner state of the device tracker. Holds the set of device_ids this
 /// plugin has registered with homeCore plus an optional path to mirror
@@ -2143,6 +2143,30 @@ impl PluginClient {
         F: Fn(String, Value) + Send + Sync + 'static,
         S: Fn(String, Value) + Send + Sync + 'static,
     {
+        self.run_inner(
+            on_command,
+            move |id, state, _retained| on_state(id, state),
+            Some(mgmt),
+        )
+        .await
+    }
+
+    /// Like [`run_managed_with_state`], but `on_state` is also told whether
+    /// the message was *retained*: `true` when the broker delivered the state
+    /// it had stored, because this plugin (re)subscribed — at start or after a
+    /// reconnect — rather than because the device has just reported. A
+    /// retained state can be hours old, so a consumer that judges how fresh a
+    /// reading is should not take its arrival as a new report.
+    pub async fn run_managed_with_state_retain<F, S>(
+        mut self,
+        on_command: F,
+        on_state: S,
+        mgmt: ManagementHandle,
+    ) -> Result<()>
+    where
+        F: Fn(String, Value) + Send + Sync + 'static,
+        S: Fn(String, Value, bool) + Send + Sync + 'static,
+    {
         self.run_inner(on_command, on_state, Some(mgmt)).await
     }
 
@@ -2154,7 +2178,7 @@ impl PluginClient {
     ) -> Result<()>
     where
         F: Fn(String, Value) + Send + Sync + 'static,
-        S: Fn(String, Value) + Send + Sync + 'static,
+        S: Fn(String, Value, bool) + Send + Sync + 'static,
     {
         let plugin_id = self.config.plugin_id.clone();
         let subs = Arc::clone(&self.subscriptions);
@@ -2425,7 +2449,7 @@ impl PluginClient {
                     {
                         let device_id = parts[2].to_string();
                         match serde_json::from_slice::<Value>(&p.payload) {
-                            Ok(state) => on_state(device_id, state),
+                            Ok(state) => on_state(device_id, state, p.retain),
                             Err(e) => warn!(topic = %p.topic, error = %e, "Non-JSON state payload"),
                         }
                         continue;
@@ -2442,7 +2466,7 @@ impl PluginClient {
                     {
                         let device_id = parts[2].to_string();
                         match serde_json::from_slice::<Value>(&p.payload) {
-                            Ok(state) => on_state(device_id, state),
+                            Ok(state) => on_state(device_id, state, p.retain),
                             Err(e) => {
                                 warn!(topic = %p.topic, error = %e, "Non-JSON state/partial payload")
                             }
@@ -2670,11 +2694,42 @@ async fn dispatch_management_cmd(
         if let Some(o) = with_file.as_object_mut() {
             o.insert("file_path".into(), json!(path.display().to_string()));
         }
-        let reply = Box::pin(dispatch_action(mgmt, client, &with_file)).await;
+        let reply = Box::pin(dispatch_guarded(mgmt, client, with_file)).await;
         let _ = std::fs::remove_file(&path);
         return reply;
     }
-    dispatch_action(mgmt, client, cmd).await
+    dispatch_guarded(mgmt, client, cmd.clone()).await
+}
+
+/// Run [`dispatch_action`] on a task of its own, so a plugin handler that
+/// panics (custom, async or `api_access`) still gets the request an error
+/// reply, rather than leaving core to wait out its timeout.
+async fn dispatch_guarded(mgmt: &ManagementHandle, client: &AsyncClient, cmd: Value) -> Value {
+    let action = cmd["action"].as_str().unwrap_or("").to_string();
+    // No plugin code runs answering these (a streaming action's handler has
+    // its own task), so they answer as promptly as they always have.
+    if matches!(action.as_str(), "cancel" | "respond")
+        || mgmt.streaming_actions.contains_key(&action)
+    {
+        return dispatch_action(mgmt, client, &cmd).await;
+    }
+    let request_id = cmd["request_id"].as_str().unwrap_or("").to_string();
+    let (mgmt, client) = (mgmt.clone(), client.clone());
+    match tokio::spawn(async move { dispatch_action(&mgmt, &client, &cmd).await }).await {
+        Ok(reply) => reply,
+        Err(e) => {
+            if e.is_panic() {
+                error!(action = %action, request_id = %request_id, "A management handler panicked");
+            } else {
+                error!(action = %action, request_id = %request_id, error = %e, "A management handler was stopped");
+            }
+            json!({
+                "request_id": request_id,
+                "status": "error",
+                "error": format!("the plugin failed while handling {action}"),
+            })
+        }
+    }
 }
 
 async fn dispatch_action(mgmt: &ManagementHandle, client: &AsyncClient, cmd: &Value) -> Value {
@@ -3366,6 +3421,46 @@ mod async_and_files_tests {
         .await;
         assert_eq!(out["status"], "error");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A handler that panics still answers its request, with an error that
+    /// names the action, and the next request is answered as usual.
+    #[tokio::test]
+    async fn a_handler_that_panics_still_gets_an_error_reply() {
+        let mgmt = bare()
+            .with_async_handler(|cmd| {
+                (cmd["action"] == "boom_async").then(|| {
+                    Box::pin(async {
+                        if true {
+                            panic!("async handler blew up");
+                        }
+                        json!({})
+                    }) as AsyncActionFuture
+                })
+            })
+            .with_custom_handler(|cmd| match cmd["action"].as_str() {
+                Some("boom_sync") => panic!("custom handler blew up"),
+                Some("fine") => Some(json!({ "status": "ok" })),
+                _ => None,
+            });
+        let c = client();
+        for (action, rid) in [("boom_async", "a1"), ("boom_sync", "s1")] {
+            let r = tokio::time::timeout(
+                Duration::from_secs(5),
+                dispatch_management_cmd(&mgmt, &c, &json!({ "action": action, "request_id": rid })),
+            )
+            .await
+            .expect("a reply, not a hang");
+            assert_eq!(r["status"], "error", "{action}: {r}");
+            assert_eq!(r["request_id"], rid);
+            assert_eq!(
+                r["error"],
+                format!("the plugin failed while handling {action}")
+            );
+        }
+        let r = dispatch_management_cmd(&mgmt, &c, &json!({ "action": "fine", "request_id": "f" }))
+            .await;
+        assert_eq!(r["status"], "ok");
     }
 }
 
