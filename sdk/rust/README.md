@@ -167,7 +167,9 @@ last level. The whole of it is "Names and units" in
   `streaming` for the ones that report progress as they go.
 - **Cross-device state** — `subscribe_state` plus `run_managed_with_state`,
   for a plugin that consumes *other* plugins' devices the way hc-thermostat
-  reads sensors it does not own; `subscribe_availability` plus
+  reads sensors it does not own (`run_managed_with_state_retain` also says
+  whether a state was the broker's retained copy, which can be hours old,
+  rather than a new report); `subscribe_availability` plus
   `ManagementHandle::with_availability_handler` to hear whether those devices
   are online (`(device_id, online)` per retained availability message), and
   `subscribe_schema` plus `with_schema_handler` to read their schemas (a

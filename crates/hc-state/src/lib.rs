@@ -51,6 +51,19 @@ pub use battery_store::{BatteryEdge, BatteryRecord};
 pub use plugin_runtime_store::{PlacementRecord, PluginRuntimeStore, RuntimeRecord};
 pub use refresh_token_store::RefreshTokenRecord;
 
+/// A listing leaves out records that no longer deserialize, rather than
+/// failing and hiding every good one with them. One warning per call names
+/// every key left out, so a listing polled on a timer doesn't log per record.
+pub(crate) fn warn_unreadable(what: &str, keys: &[String]) {
+    if !keys.is_empty() {
+        tracing::warn!(
+            count = keys.len(),
+            keys = %keys.join(", "),
+            "skipping unreadable {what} records"
+        );
+    }
+}
+
 /// Combined handle to both storage back-ends.
 #[derive(Clone)]
 pub struct StateStore {
@@ -818,6 +831,19 @@ impl StateStore {
         tokio::task::spawn_blocking(move || store.append(&did, &attr, &val)).await?
     }
 
+    /// What one report changed, recorded at `at` (when it arrived), in one
+    /// transaction. See [`HistoryStore::append_batch`].
+    pub async fn append_history_batch(
+        &self,
+        device_id: &str,
+        entries: Vec<(String, serde_json::Value)>,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<()> {
+        let store = Arc::clone(&self.history);
+        let did = device_id.to_string();
+        tokio::task::spawn_blocking(move || store.append_batch(&did, &entries, at)).await?
+    }
+
     pub async fn query_history(
         &self,
         device_id: &str,
@@ -831,6 +857,19 @@ impl StateStore {
         let attr = attribute.map(str::to_string);
         tokio::task::spawn_blocking(move || store.query(&did, from, to, attr.as_deref(), limit))
             .await?
+    }
+
+    /// Delete device state history recorded before `cutoff`, in batches. See
+    /// [`HistoryStore::prune_before`].
+    pub async fn prune_history_before(
+        &self,
+        cutoff: chrono::DateTime<chrono::Utc>,
+    ) -> Result<usize> {
+        let store = Arc::clone(&self.history);
+        tokio::task::spawn_blocking(move || {
+            store.prune_before(cutoff, history::HISTORY_PRUNE_BATCH)
+        })
+        .await?
     }
 
     // --- Rule fire history ---

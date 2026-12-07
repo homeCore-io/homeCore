@@ -126,7 +126,7 @@ impl ScriptRuntime {
             hc_time::now_local().minute() as i64
         });
         engine.register_fn("current_weekday", || -> String {
-            format!("{:?}", hc_time::now_local().weekday())
+            weekday_name(hc_time::now_local().weekday()).to_string()
         });
 
         Self { engine }
@@ -436,6 +436,22 @@ impl Default for ScriptRuntime {
     }
 }
 
+/// The day's full English name, as `current_weekday()` is documented to give.
+/// It gave chrono's `Debug` form — `"Sat"` — so the documented
+/// `current_weekday() == "Saturday"` was never true.
+fn weekday_name(day: chrono::Weekday) -> &'static str {
+    use chrono::Weekday::*;
+    match day {
+        Mon => "Monday",
+        Tue => "Tuesday",
+        Wed => "Wednesday",
+        Thu => "Thursday",
+        Fri => "Friday",
+        Sat => "Saturday",
+        Sun => "Sunday",
+    }
+}
+
 // ---------------------------------------------------------------------------
 // JSON ↔ Rhai Dynamic conversion
 // ---------------------------------------------------------------------------
@@ -633,5 +649,30 @@ mod tests {
             .eval_condition(r#"current_hour() >= 0 || current_hour() < 0"#)
             .unwrap();
         assert!(result);
+    }
+
+    /// The docs promise `current_weekday() == "Saturday"`; it gave `"Sat"`.
+    #[test]
+    fn current_weekday_is_the_full_name() {
+        use chrono::Weekday::*;
+        let names: Vec<&str> = [Mon, Tue, Wed, Thu, Fri, Sat, Sun]
+            .into_iter()
+            .map(weekday_name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Monday",
+                "Tuesday",
+                "Wednesday",
+                "Thursday",
+                "Friday",
+                "Saturday",
+                "Sunday"
+            ]
+        );
+        let rt = ScriptRuntime::new();
+        let got: String = rt.engine.eval("current_weekday()").unwrap();
+        assert!(names.contains(&got.as_str()), "{got}");
     }
 }

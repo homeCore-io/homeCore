@@ -54,8 +54,9 @@ pub fn spawn(
 ///   - writer:     drains channel into batches, flushes on size/time
 ///
 /// They communicate via a bounded mpsc; if the writer falls behind (Influx
-/// unreachable, slow network) the subscriber drops oldest lines and logs a
-/// warning rather than blocking the main event bus.
+/// unreachable, slow network) the subscriber drops new points rather than
+/// blocking the main event bus, warning once when it starts and saying how
+/// many went when the writer catches up.
 pub async fn run(config: InfluxConfig, mut events: broadcast::Receiver<Event>) -> Result<()> {
     config.validate()?;
     if !config.enabled {
@@ -85,6 +86,9 @@ pub async fn run(config: InfluxConfig, mut events: broadcast::Receiver<Event>) -
         patterns = config.include_devices.len(),
         "hc-influx exporter started"
     );
+
+    // Points dropped since the writer last kept up.
+    let mut dropped: u64 = 0;
 
     loop {
         match events.recv().await {
@@ -121,20 +125,7 @@ pub async fn run(config: InfluxConfig, mut events: broadcast::Receiver<Event>) -
                         continue;
                     }
                     if let Some(line) = build_point(attr, &tags, val, timestamp) {
-                        if line_tx.try_send(line).is_err() {
-                            // Channel full → writer is behind. Drop the
-                            // oldest in-flight item to make room rather
-                            // than blocking the bus.
-                            // (mpsc::Sender doesn't expose a "drop oldest"
-                            // primitive; closest equivalent is to log
-                            // and skip this point. The write count metric
-                            // catches the data loss.)
-                            warn!(
-                                attr = %attr,
-                                device_id = %device_id,
-                                "hc-influx channel full — dropping point"
-                            );
-                        }
+                        note_send(&mut dropped, line_tx.try_send(line).is_ok());
                     }
                 }
             }
@@ -154,6 +145,31 @@ pub async fn run(config: InfluxConfig, mut events: broadcast::Receiver<Event>) -
     drop(line_tx);
     let _ = writer.await;
     Ok(())
+}
+
+/// Count a point the full channel refused, and say so once when dropping
+/// starts and once, with the total, when the writer keeps up again. A
+/// warning per point flooded the log for as long as Influx was down.
+/// Returns whether a line was logged.
+fn note_send(dropped: &mut u64, sent: bool) -> bool {
+    match (sent, *dropped) {
+        (true, 0) => false,
+        (true, n) => {
+            *dropped = 0;
+            warn!(
+                dropped = n,
+                "hc-influx writer caught up; points were dropped while it was behind"
+            );
+            true
+        }
+        (false, n) => {
+            *dropped += 1;
+            if n == 0 {
+                warn!("hc-influx writer is behind (Influx slow or unreachable); dropping points until it catches up");
+            }
+            n == 0
+        }
+    }
 }
 
 async fn writer_loop(config: InfluxConfig, mut rx: mpsc::Receiver<String>) {
@@ -250,6 +266,20 @@ fn urlencode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_points_are_reported_once_each_way() {
+        let mut dropped = 0;
+        assert!(!note_send(&mut dropped, true));
+        assert!(note_send(&mut dropped, false), "the first drop is said");
+        for _ in 0..1000 {
+            assert!(!note_send(&mut dropped, false), "the rest are counted");
+        }
+        assert_eq!(dropped, 1001);
+        assert!(note_send(&mut dropped, true), "catching up is said");
+        assert_eq!(dropped, 0);
+        assert!(!note_send(&mut dropped, true));
+    }
 
     #[test]
     fn urlencode_basic() {

@@ -528,10 +528,18 @@ pub async fn run(s: Arc<Shared>, cmd_rx: mpsc::Receiver<(String, Value)>) {
                 warn!(reason = %why, "Lost the connection to Z-Wave JS; reconnecting");
                 backoff = 2;
                 went_offline(&s, &why).await;
+                // A pause even after a good session: a server that closes
+                // each connection right after start_listening would
+                // otherwise be reconnected to in a tight loop.
+                tokio::time::sleep(Duration::from_secs(backoff)).await;
             }
             Err(e) => {
                 let why = format!("{e:#}");
                 warn!(error = %why, backoff_secs = backoff, "Cannot reach Z-Wave JS; retrying");
+                // A handshake that failed after the socket opened (a refused
+                // set_api_schema, a start_listening with no nodes) leaves the
+                // connection up; end it rather than keep it through the wait.
+                s.client.close();
                 went_offline(&s, &why).await;
                 tokio::time::sleep(Duration::from_secs(backoff)).await;
                 backoff = (backoff * 2).min(60);

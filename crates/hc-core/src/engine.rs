@@ -25,7 +25,7 @@
 
 use crate::calendar_store::CalendarHandle;
 use crate::command_confirm::StepConfirmation;
-use crate::executor::{execute_actions, ActionTrace, ExecutorContext};
+use crate::executor::{execute_actions, ActionOutcome, ActionTrace, ExecutorContext};
 use crate::EventBus;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -181,6 +181,22 @@ pub struct RuleEngine {
     /// use and retained for the lifetime of the engine. Stale entries are
     /// harmless — they're simply never referenced again after a rule reload.
     script_cache: Arc<DashMap<String, Arc<AST>>>,
+    /// `for_duration_secs` waits in progress, one per rule, moment and device.
+    deferred: Arc<DashMap<DeferKey, Deferred>>,
+    /// Numbers each wait, so one that was called off doesn't fire.
+    deferred_seq: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// A `for_duration_secs` wait: the rule, the index of its moment, and the
+/// device that changed (empty when the event names none).
+type DeferKey = (Uuid, usize, String);
+
+/// One wait in progress: what must keep holding until it is up.
+struct Deferred {
+    seq: u64,
+    trigger: Trigger,
+    /// For an availability moment, the availability that must hold.
+    held: Option<bool>,
 }
 
 impl RuleEngine {
@@ -224,6 +240,8 @@ impl RuleEngine {
             calendars: None,
             alerts: None,
             script_cache: Arc::new(DashMap::new()),
+            deferred: Arc::new(DashMap::new()),
+            deferred_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -310,10 +328,35 @@ impl RuleEngine {
         let capture_store = Arc::clone(&self.capture_store);
         let rule_in_flight = Arc::clone(&self.rule_in_flight);
         let fire_history = Arc::clone(&self.fire_history);
+        let delay_registry = Arc::clone(&self.delay_registry);
+        let deferred = Arc::clone(&self.deferred);
+        let script_cache = Arc::clone(&self.script_cache);
 
         move |live_rules: &[Rule]| {
             let live_ids: std::collections::HashSet<Uuid> =
                 live_rules.iter().map(|r| r.id).collect();
+
+            // A rule switched off or deleted stops its runs in flight. They
+            // carried on: "off in 10 minutes" still turned the light off
+            // after the rule was switched off to stop exactly that.
+            let enabled: std::collections::HashSet<Uuid> = live_rules
+                .iter()
+                .filter(|r| r.enabled)
+                .map(|r| r.id)
+                .collect();
+            for entry in rule_in_flight.iter() {
+                let id = *entry.key();
+                if !enabled.contains(&id) && entry.value().count.load(Ordering::SeqCst) > 0 {
+                    info!(rule_id = %id, "Rule switched off or deleted — stopping its runs in flight");
+                    entry.value().stop_all();
+                    cancel_delays(&delay_registry, id);
+                }
+            }
+            // Its `for_duration_secs` waits go too.
+            deferred.retain(|(id, _, _), _| enabled.contains(id));
+            // Scripts are cached by their text, so an edited one left the old
+            // text's entry behind for good.
+            script_cache.clear();
 
             let before =
                 cooldown_map.len() + pause_state.len() + rule_in_flight.len() + fire_history.len();
@@ -323,6 +366,17 @@ impl RuleEngine {
             rule_in_flight.retain(|id, _| live_ids.contains(id));
             fire_history.retain(|id, _| live_ids.contains(id));
             rule_vars.retain(|(id, _), _| live_ids.contains(id));
+            // A rule's `variables` start at their declared values. Only the
+            // rules there at startup were seeded, so a rule made or given a
+            // new variable later read it as unset and counted from 0.
+            // Values a rule has already set are kept.
+            for rule in live_rules {
+                for (name, initial) in &rule.variables {
+                    rule_vars
+                        .entry((rule.id, name.clone()))
+                        .or_insert_with(|| initial.clone());
+                }
+            }
             priv_bools.retain(|(id, _), _| live_ids.contains(id));
             capture_store.retain(|(id, _), _| live_ids.contains(id));
 
@@ -521,6 +575,23 @@ impl RuleEngine {
             // reports is gone from it, so it goes from here too. Merging kept
             // it, and conditions went on reading a value the API no longer had.
             self.device_cache.insert(device_id.clone(), current.clone());
+            // A `for_duration_secs` wait on this device whose state no longer
+            // holds is over: "open for 5 minutes" means open all along.
+            self.deferred.retain(|(_, _, dev), d| {
+                dev != device_id
+                    || d.held.is_some()
+                    || still_matches_for_duration(&d.trigger, &self.device_cache, Some(dev))
+            });
+        }
+        if let Event::DeviceAvailabilityChanged {
+            device_id,
+            available,
+            ..
+        } = event
+        {
+            self.deferred.retain(|(_, _, dev), d| {
+                dev != device_id || d.held.is_none_or(|h| h == *available)
+            });
         }
 
         // ── 2. Snapshot rules ─────────────────────────────────────────────────
@@ -698,8 +769,38 @@ impl RuleEngine {
                     Event::DeviceStateChanged { device_id, .. } => Some(device_id.clone()),
                     _ => None,
                 };
+                // One wait per rule, moment and device. A wait already under
+                // way keeps its start: each report "still above 30" started
+                // another, and the rule fired once per report. A wait whose
+                // state stopped holding was called off above, so the door
+                // that closed and opened again waits afresh — before, the
+                // first wait fired, early, and then the second fired again.
+                let device = match event {
+                    Event::DeviceStateChanged { device_id, .. }
+                    | Event::DeviceAvailabilityChanged { device_id, .. } => device_id.clone(),
+                    _ => String::new(),
+                };
+                let key: DeferKey = (rule_id, index, device);
+                if self.deferred.contains_key(&key) {
+                    debug!(rule_name = %rule_name, "for_duration_secs: already waiting");
+                    continue;
+                }
+                let seq = self.deferred_seq.fetch_add(1, Ordering::SeqCst);
+                self.deferred.insert(
+                    key.clone(),
+                    Deferred {
+                        seq,
+                        trigger: trigger.clone(),
+                        held,
+                    },
+                );
+                let deferred = Arc::clone(&self.deferred);
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(dur_secs)).await;
+                    if deferred.remove_if(&key, |_, d| d.seq == seq).is_none() {
+                        debug!(rule_name = %rule_name, "for_duration_secs: called off, not firing");
+                        return;
+                    }
                     if still_matches_for_duration(&trigger, &cache, changed.as_deref())
                         && availability_held(&state, &trigger, held).await
                     {
@@ -1147,7 +1248,7 @@ impl RuleEngine {
         let queued = matches!(rule.run_mode, RunMode::Queued { .. });
         let device_cache = Arc::clone(&self.device_cache);
         let exit_flag = Arc::new(AtomicBool::new(false));
-        *runs.latest.lock().unwrap() = Some(Arc::clone(&exit_flag));
+        runs.started(&exit_flag);
         let fire_history = Arc::clone(&self.fire_history);
         let state_for_persist = self.state.clone();
 
@@ -1187,7 +1288,14 @@ impl RuleEngine {
 
         in_flight.fetch_add(1, Ordering::SeqCst);
         runs_spawn.count.fetch_add(1, Ordering::SeqCst);
+        // Released however the task ends, a panic included: otherwise the
+        // rule reads "already in-flight" for good and shutdown waits it out.
+        let run_guard = RunCountGuard {
+            runs: Arc::clone(&runs_spawn),
+            in_flight,
+        };
         tokio::spawn(async move {
+            let _run_guard = run_guard;
             // Queued: one run at a time, in the order they fired, each seeing
             // device states as they are when its turn comes.
             let (_turn, snapshot) = if queued {
@@ -1198,18 +1306,49 @@ impl RuleEngine {
             };
             let action_start = Instant::now();
             debug!(rule_name = %rule_name, rule_id = %rule_id, count = action_count, "rule.actions: starting");
-            match execute_actions(actions, ctx, snapshot).await {
-                Ok(()) => {
+            // Run in a task of its own so a panic in a step comes back here
+            // as an error and the run is still recorded.
+            #[cfg(test)]
+            let panics = test_panic_runs().lock().unwrap().contains(&rule_id);
+            let run = tokio::spawn(async move {
+                #[cfg(test)]
+                if panics {
+                    panic!("test: this run panics");
+                }
+                execute_actions(actions, ctx, snapshot).await
+            });
+            let mut panicked = None;
+            match run.await {
+                Ok(Ok(())) => {
                     let action_ms = action_start.elapsed().as_millis();
                     debug!(rule_name = %rule_name, rule_id = %rule_id, action_ms, "rule.actions: completed");
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     warn!(rule_name = %rule_name, rule_id = %rule_id, error = %e, "rule.actions: failed");
+                }
+                Err(e) => {
+                    warn!(rule_name = %rule_name, rule_id = %rule_id, error = %e, "rule.actions: panicked");
+                    panicked = Some(e.to_string());
                 }
             }
 
             // Record completed firing with full condition + action traces.
-            let mut action_traces = action_trace_buf.lock().unwrap().clone();
+            let mut action_traces = action_trace_buf
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(message) = panicked {
+                action_traces.push(ActionTrace {
+                    index: action_traces.last().map_or(0, |t| t.index + 1),
+                    action_type: "Run".into(),
+                    description: "the run stopped".into(),
+                    outcome: ActionOutcome::Error {
+                        message: format!("the run failed unexpectedly: {message}"),
+                    },
+                    duration_ms: 0,
+                    confirmation: None,
+                });
+            }
             // Steps whose commands are still settling show as pending.
             let unsettled = run_confirm.take();
             for (pos, _) in &unsettled {
@@ -1258,8 +1397,6 @@ impl RuleEngine {
                 elapsed_ms: Some(total_ms),
                 correlation_id: Some(firing_correlation_id),
             });
-            runs_spawn.count.fetch_sub(1, Ordering::SeqCst);
-            in_flight.fetch_sub(1, Ordering::SeqCst);
         });
         Ok(stop_chain)
     }
@@ -1934,6 +2071,9 @@ fn snapshot_of(
 struct RuleRuns {
     count: AtomicUsize,
     latest: std::sync::Mutex<Option<Arc<AtomicBool>>>,
+    /// Every run's stop flag, for stopping them all; a finished run's is
+    /// dropped with it.
+    all: std::sync::Mutex<Vec<std::sync::Weak<AtomicBool>>>,
     queue: Arc<tokio::sync::Semaphore>,
 }
 
@@ -1942,7 +2082,63 @@ impl Default for RuleRuns {
         Self {
             count: AtomicUsize::new(0),
             latest: std::sync::Mutex::new(None),
+            all: std::sync::Mutex::new(Vec::new()),
             queue: Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
+}
+
+impl RuleRuns {
+    /// A run with stop flag `flag` is starting.
+    fn started(&self, flag: &Arc<AtomicBool>) {
+        let mut all = self.all.lock().unwrap();
+        all.retain(|w| w.strong_count() > 0);
+        all.push(Arc::downgrade(flag));
+        drop(all);
+        *self.latest.lock().unwrap() = Some(Arc::clone(flag));
+    }
+
+    /// Stop every run in flight at its next step.
+    fn stop_all(&self) {
+        for flag in self.all.lock().unwrap().iter().filter_map(|w| w.upgrade()) {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Holds one run's place in the engine's and its rule's in-flight counts,
+/// giving it back when dropped, however the run ends.
+struct RunCountGuard {
+    runs: Arc<RuleRuns>,
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl Drop for RunCountGuard {
+    fn drop(&mut self) {
+        self.runs.count.fetch_sub(1, Ordering::SeqCst);
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Rules whose runs panic, for testing that a panicking run is let go.
+#[cfg(test)]
+fn test_panic_runs() -> &'static std::sync::Mutex<std::collections::HashSet<Uuid>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<Uuid>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(Default::default)
+}
+
+/// Cut short every cancellable delay `rule_id`'s runs are waiting in.
+fn cancel_delays(registry: &DashMap<String, Arc<tokio::sync::Notify>>, rule_id: Uuid) {
+    let prefix = format!("{rule_id}/");
+    let keys: Vec<String> = registry
+        .iter()
+        .filter(|e| e.key().starts_with(&prefix))
+        .map(|e| e.key().clone())
+        .collect();
+    for k in keys {
+        if let Some((_, n)) = registry.remove(&k) {
+            n.notify_one();
         }
     }
 }
@@ -3653,5 +3849,215 @@ mod tests {
             ),
             other => panic!("{other:?}"),
         }
+    }
+
+    async fn an_engine(rules: &[&str]) -> (RuleEngine, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateStore::open(
+            dir.path().join("state.redb").to_str().unwrap(),
+            dir.path().join("history.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let rules = rules.iter().map(|r| ron::from_str(r).unwrap()).collect();
+        let engine = RuleEngine::new(
+            crate::EventBus::new(64),
+            crate::EventBus::new(64),
+            rules,
+            state,
+            None,
+            None,
+        );
+        (engine, dir)
+    }
+
+    /// How many `for_duration_secs` waits ran out with their state holding
+    /// during `within`.
+    async fn deferred_fires(
+        rx: &mut tokio::sync::broadcast::Receiver<Event>,
+        within: Duration,
+    ) -> usize {
+        let mut n = 0;
+        let until = tokio::time::Instant::now() + within;
+        while let Ok(Ok(e)) = tokio::time::timeout_at(until, rx.recv()).await {
+            if matches!(&e, Event::Custom { event_type, .. } if event_type == "deferred_rule_fire")
+            {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// "Open for 1 second" means open the whole second. A door that opened,
+    /// closed and opened again fired twice: once when the first wait ran out
+    /// (the door had been open again for less than the second), then again.
+    #[tokio::test]
+    async fn a_duration_is_held_all_along_and_fires_once() {
+        let (engine, _dir) = an_engine(&[r#"Rule(id: "6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d1c50", name: "door", enabled: true, priority: 0,
+            trigger: DeviceStateChanged(device_id: "door", attribute: Some("open"), to: Some(true), for_duration_secs: Some(1)),
+            actions: [])"#])
+        .await;
+        let mut rx = engine.pub_bus.subscribe();
+        engine
+            .handle_event(&dsc_event("door", "open", json!(false), json!(true)))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        engine
+            .handle_event(&dsc_event("door", "open", json!(true), json!(false)))
+            .await
+            .unwrap();
+        engine
+            .handle_event(&dsc_event("door", "open", json!(false), json!(true)))
+            .await
+            .unwrap();
+        // The first wait ends at 1 s; the door has been open only 0.7 s.
+        assert_eq!(deferred_fires(&mut rx, Duration::from_millis(900)).await, 0);
+        assert_eq!(deferred_fires(&mut rx, Duration::from_millis(800)).await, 1);
+    }
+
+    /// "Above 30 for 1 second": every report while above started a wait of
+    /// its own, so a sensor reporting three times fired the rule three times.
+    #[tokio::test]
+    async fn reports_while_a_duration_runs_do_not_start_more() {
+        let (engine, _dir) = an_engine(&[r#"Rule(id: "6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d1c51", name: "hot", enabled: true, priority: 0,
+            trigger: NumericThreshold(device_id: "temp", attribute: "c", op: Above, value: 30.0, for_duration_secs: Some(1)),
+            actions: [])"#])
+        .await;
+        let mut rx = engine.pub_bus.subscribe();
+        for (prev, curr) in [(29.0, 31.0), (31.0, 32.0), (32.0, 33.0)] {
+            engine
+                .handle_event(&dsc_event("temp", "c", json!(prev), json!(curr)))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            deferred_fires(&mut rx, Duration::from_millis(1700)).await,
+            1
+        );
+    }
+
+    /// Switching a rule off stops its runs in flight: "off in 10 minutes"
+    /// went on to turn the light off after the rule was switched off.
+    #[tokio::test]
+    async fn switching_a_rule_off_stops_its_runs() {
+        let text = |enabled: bool| {
+            format!(
+                r#"Rule(id: "6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d1c52", name: "later", enabled: {enabled}, priority: 0,
+                trigger: ManualTrigger, run_mode: Parallel,
+                actions: [
+                    RuleAction(enabled: true, action: Delay(duration_secs: 600)),
+                    RuleAction(enabled: true, action: Delay(duration_secs: 600, cancelable: true)),
+                    RuleAction(enabled: true, action: SetHubVariable(name: "ran", value: true)),
+                ])"#
+            )
+        };
+        let (engine, _dir) = an_engine(&[&text(true)]).await;
+        let rule: Rule = ron::from_str(&text(true)).unwrap();
+        for _ in 0..2 {
+            engine
+                .fire_rule(&rule, TriggerContext::default())
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(engine.in_flight.load(Ordering::SeqCst), 2);
+
+        let off: Rule = ron::from_str(&text(false)).unwrap();
+        (engine.purge_callback())(&[off]);
+        let until = Instant::now() + Duration::from_secs(3);
+        while engine.in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            engine.in_flight.load(Ordering::SeqCst),
+            0,
+            "the runs are still waiting"
+        );
+        assert!(
+            engine.hub_vars.get("ran").is_none(),
+            "a stopped run went on"
+        );
+    }
+
+    /// A run that panicked never gave back its place in the counts: shutdown
+    /// waited its full timeout and a Single rule read "already in-flight"
+    /// for good. Nor was the run recorded.
+    #[tokio::test]
+    async fn a_run_that_panics_lets_the_rule_go() {
+        let text = r#"Rule(id: "6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d1c5f", name: "boom", enabled: true, priority: 0,
+            trigger: ManualTrigger, run_mode: Single,
+            actions: [RuleAction(enabled: true, action: SetHubVariable(name: "ran", value: true))])"#;
+        let (engine, _dir) = an_engine(&[text]).await;
+        let rule: Rule = ron::from_str(text).unwrap();
+        test_panic_runs().lock().unwrap().insert(rule.id);
+
+        engine
+            .fire_rule(&rule, TriggerContext::default())
+            .await
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        while engine.in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        test_panic_runs().lock().unwrap().remove(&rule.id);
+        assert_eq!(
+            engine.in_flight.load(Ordering::SeqCst),
+            0,
+            "the panicked run still counts as in flight"
+        );
+        let last = engine
+            .fire_history
+            .get(&rule.id)
+            .unwrap()
+            .back()
+            .cloned()
+            .unwrap();
+        assert!(matches!(last.outcome, FireOutcome::Fired));
+        assert!(
+            matches!(
+                last.actions.last().map(|t| &t.outcome),
+                Some(ActionOutcome::Error { .. })
+            ),
+            "the panicked run is not recorded as an error"
+        );
+
+        // A Single rule runs again rather than being skipped as in flight.
+        engine
+            .fire_rule(&rule, TriggerContext::default())
+            .await
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        while engine.hub_vars.get("ran").is_none() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(engine.hub_vars.get("ran").is_some(), "the rule was skipped");
+    }
+
+    /// A rule made after startup read its declared `variables` as unset: only
+    /// the rules there at startup were seeded.
+    #[tokio::test]
+    async fn a_rule_added_later_starts_with_its_variables() {
+        let (engine, _dir) = an_engine(&[]).await;
+        let rule: Rule = ron::from_str(
+            r#"Rule(id: "6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d1c53", name: "count", enabled: true, priority: 0,
+            trigger: ManualTrigger, variables: {"visits": 5}, actions: [])"#,
+        )
+        .unwrap();
+        let key = (rule.id, "visits".to_string());
+        let purge = engine.purge_callback();
+        purge(std::slice::from_ref(&rule));
+        assert_eq!(
+            engine.rule_vars.get(&key).map(|v| v.clone()),
+            Some(json!(5))
+        );
+        // A value the rule set is kept across reloads.
+        engine.rule_vars.insert(key.clone(), json!(9));
+        purge(std::slice::from_ref(&rule));
+        assert_eq!(
+            engine.rule_vars.get(&key).map(|v| v.clone()),
+            Some(json!(9))
+        );
     }
 }

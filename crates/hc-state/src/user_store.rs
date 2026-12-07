@@ -105,10 +105,15 @@ impl UserStore {
         let read_txn = self.db.begin_read()?;
         let table = read_txn.open_table(USERS_BY_ID)?;
         let mut out = Vec::new();
+        let mut bad = Vec::new();
         for entry in table.iter()? {
-            let (_, v) = entry?;
-            out.push(serde_json::from_str(v.value())?);
+            let (k, v) = entry?;
+            match serde_json::from_str(v.value()) {
+                Ok(user) => out.push(user),
+                Err(_) => bad.push(k.value().to_string()),
+            }
         }
+        crate::warn_unreadable("user", &bad);
         Ok(out)
     }
 
@@ -116,5 +121,26 @@ impl UserStore {
         let read_txn = self.db.begin_read()?;
         let table = read_txn.open_table(USERS_BY_ID)?;
         Ok(table.len()? as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A corrupt user record is left out of the listing rather than failing it.
+    #[test]
+    fn a_corrupt_user_record_is_skipped_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(redb::Database::create(dir.path().join("u.redb")).unwrap());
+        let store = UserStore::new(Arc::clone(&db)).unwrap();
+        let w = db.begin_write().unwrap();
+        w.open_table(USERS_BY_ID)
+            .unwrap()
+            .insert("broken", "{not json")
+            .unwrap();
+        w.commit().unwrap();
+
+        assert!(store.list_users().unwrap().is_empty());
     }
 }

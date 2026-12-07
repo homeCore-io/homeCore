@@ -295,10 +295,7 @@ impl AlertsHandle {
         self.wake.notify_one();
     }
 
-    /// The kinds of alert each plugin declared, by plugin id.
-    /// Who the broker has been knocking off lately, replacing what was held.
-    /// Wakes the engine if it changed.
-    /// The plugins homeCore runs itself.
+    /// The plugins homeCore runs itself. Wakes the engine if it changed.
     pub fn set_runs(&self, runs: std::collections::BTreeSet<String>) {
         let changed = match self.plugins.write() {
             Ok(mut p) if p.runs != runs => {
@@ -312,6 +309,8 @@ impl AlertsHandle {
         }
     }
 
+    /// Who the broker has been knocking off lately, replacing what was held.
+    /// Wakes the engine if it changed.
     pub fn set_knocked(&self, knocked: BTreeMap<String, crate::plugin_health::Knocked>) {
         let changed = match self.plugins.write() {
             Ok(mut p) if p.knocked != knocked => {

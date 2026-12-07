@@ -79,8 +79,7 @@ pub fn apply(name: &str, value: Value) -> Result<Value> {
                     if let Ok(i) = s.parse::<i64>() {
                         Ok(Value::Number(i.into()))
                     } else {
-                        let f: f64 = s
-                            .parse()
+                        let f = as_f64(&value, name)
                             .map_err(|_| anyhow!("scalar_int: cannot parse {s:?} as integer"))?;
                         Ok(Value::Number((f as i64).into()))
                     }
@@ -258,8 +257,10 @@ fn as_f64(v: &Value, coercion: &str) -> Result<f64> {
     if let Some(n) = v.as_f64() {
         return Ok(n);
     }
-    if let Some(s) = v.as_str() {
-        if let Ok(f) = s.parse::<f64>() {
+    // "nan" and "inf" parse, and are no reading: NaN came out as `null`,
+    // which deletes the attribute from a partial update, or as 0 via `as i64`.
+    if let Some(f) = v.as_str().and_then(|s| s.trim().parse::<f64>().ok()) {
+        if f.is_finite() {
             return Ok(f);
         }
     }
@@ -397,6 +398,26 @@ mod tests {
             .as_i64()
             .unwrap();
         assert!((k - 2703).abs() <= 1);
+    }
+
+    /// ESPHome and Tasmota send "nan" for a sensor they can't read. That is
+    /// no reading: not `null`, which a partial update takes as "delete the
+    /// attribute", and not 0 % or 0.
+    #[test]
+    fn a_reading_that_is_not_a_number_is_refused() {
+        for bad in ["nan", "NaN", "inf", "-inf", "infinity"] {
+            for c in [
+                "scalar_float",
+                "scalar_int",
+                "pct255_to_100",
+                "pct254_to_100",
+                "ms_to_secs",
+                "mired_to_kelvin",
+            ] {
+                assert!(apply(c, json!(bad)).is_err(), "{c}({bad:?})");
+            }
+        }
+        assert_eq!(apply("scalar_float", json!("21.5")).unwrap(), json!(21.5));
     }
 
     #[test]

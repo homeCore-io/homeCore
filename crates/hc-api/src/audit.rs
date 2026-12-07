@@ -23,6 +23,18 @@ pub fn actor_type_of(actor: &Actor) -> AuditActorType {
 /// event-type-specific fields afterwards.
 pub fn entry_from_claims(claims: &Claims, event_type: impl Into<String>) -> AuditEntry {
     let actor = claims.actor();
+    // The IP whitelist's claims borrow `LocalAdmin` (there is no person behind
+    // them), so they were recorded as someone at the admin socket: a change
+    // made from a trusted address across the network read as a local one, and
+    // `actor_type=ip_whitelist` found nothing. `whitelist_claims` marks them.
+    if is_whitelist(claims, &actor) {
+        return AuditEntry::success(
+            AuditActorType::IpWhitelist,
+            None,
+            "ip_whitelist",
+            event_type,
+        );
+    }
     let actor_type = actor_type_of(&actor);
     let actor_id = match &actor {
         Actor::User { uid, .. } => Some(*uid),
@@ -30,6 +42,10 @@ pub fn entry_from_claims(claims: &Claims, event_type: impl Into<String>) -> Audi
         Actor::LocalAdmin { .. } => None,
     };
     AuditEntry::success(actor_type, actor_id, actor.audit_label(), event_type)
+}
+
+fn is_whitelist(claims: &Claims, actor: &Actor) -> bool {
+    matches!(actor, Actor::LocalAdmin { peer_uid: None }) && claims.uid == "whitelist"
 }
 
 /// Fire an audit event. Errors are logged and swallowed — the originating
@@ -113,4 +129,21 @@ pub async fn refresh_reuse_detected(state: &AppState, user_id: Uuid) {
     .with_result(AuditResult::Denied);
     e.detail = serde_json::json!({ "action": "chain_revoked" });
     emit(state, e).await;
+}
+
+#[cfg(test)]
+mod whitelist_tests {
+    use super::*;
+    use crate::auth_middleware::{local_admin_claims, whitelist_claims};
+
+    #[test]
+    fn a_whitelisted_address_is_recorded_as_one_not_as_the_admin_socket() {
+        let e = entry_from_claims(&whitelist_claims(), "x");
+        assert_eq!(e.actor_type, AuditActorType::IpWhitelist);
+        assert_eq!(e.actor_label, "ip_whitelist");
+        let e = entry_from_claims(&local_admin_claims(None), "x");
+        assert_eq!(e.actor_type, AuditActorType::LocalAdmin);
+        let e = entry_from_claims(&local_admin_claims(Some(1000)), "x");
+        assert_eq!(e.actor_type, AuditActorType::LocalAdmin);
+    }
 }

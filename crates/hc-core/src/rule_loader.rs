@@ -36,6 +36,46 @@ fn is_rule_file(path: &Path) -> bool {
     )
 }
 
+/// Write a rule file whole or not at all.
+///
+/// A plain write let the watcher read a half-written file: it became a
+/// `[BROKEN]` stub under a new id, and the real rule's state and runs went
+/// with it. This writes a temporary beside `path`, flushes it to disk and
+/// renames it over `path`. The temporary is named `.<file>.<pid>.<n>.tmp`,
+/// which [`is_rule_file`] never loads or watches, even if a crash leaves it.
+pub fn write_rule_file(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write = || -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(contents.as_ref())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    };
+    if let Err(e) = write() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // The rename itself; not every platform can open a directory.
+    let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    Ok(())
+}
+
 // ── Public load function ─────────────────────────────────────────────────────
 
 /// Parse every `*.ron` and `*.toml` file in `dir` into a `Vec<Rule>`.
@@ -98,9 +138,7 @@ pub fn load_all(dir: &Path) -> Result<Vec<Rule>> {
 fn broken_stub(path: &Path, err: &anyhow::Error) -> Rule {
     use hc_types::rule::{Condition, Trigger};
 
-    // Stable UUID from the absolute path so repeated reloads yield the same ID.
-    let path_bytes = path.to_string_lossy();
-    let stub_id = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, path_bytes.as_bytes());
+    let stub_id = stub_id(path);
 
     let name = path
         .file_stem()
@@ -130,6 +168,15 @@ fn broken_stub(path: &Path, err: &anyhow::Error) -> Rule {
         trigger_label: None,
         run_mode: hc_types::rule::RunMode::Parallel,
     }
+}
+
+/// The id a broken file's stub carries: stable for the path, so repeated
+/// reloads yield the same id.
+fn stub_id(path: &Path) -> uuid::Uuid {
+    uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_OID,
+        path.to_string_lossy().as_bytes(),
+    )
 }
 
 /// Parse a single rule file (RON or legacy TOML, detected by extension).
@@ -162,7 +209,7 @@ pub fn load_file(path: &Path) -> Result<Rule> {
             let cfg = ron::ser::PrettyConfig::default().struct_names(true);
             let updated =
                 ron::ser::to_string_pretty(&rule, cfg).context("serializing rule to RON")?;
-            std::fs::write(path, &updated)
+            write_rule_file(path, &updated)
                 .with_context(|| format!("writing generated id back to {}", path.display()))?;
         } else {
             // Legacy TOML rewrite
@@ -174,7 +221,7 @@ pub fn load_file(path: &Path) -> Result<Rule> {
                 // ID was present but parsed as nil — rewrite whole file
                 toml::to_string_pretty(&rule).context("serializing rule to TOML")?
             };
-            std::fs::write(path, &updated)
+            write_rule_file(path, &updated)
                 .with_context(|| format!("writing generated id back to {}", path.display()))?;
         }
         info!(file = %path.display(), id = %new_id, "Generated missing rule ID and wrote to file");
@@ -256,7 +303,7 @@ pub fn write_rule(dir: &Path, rule: &Rule) -> Result<PathBuf> {
     let cfg = ron::ser::PrettyConfig::default().struct_names(true);
     let content = ron::ser::to_string_pretty(rule, cfg).context("serializing rule to RON")?;
 
-    std::fs::write(&path, &content)
+    write_rule_file(&path, &content)
         .with_context(|| format!("writing rule file {}", path.display()))?;
 
     Ok(path)
@@ -444,8 +491,12 @@ enum WatchSignal {
     FullReload,
 }
 
-/// Scan the rules directory and return a `path → rule_id` map for all
-/// successfully parsed rule files.
+/// Scan the rules directory and return a `path → rule_id` map for every rule
+/// file — a broken one maps to its stub's id.
+///
+/// Broken files used to be left out, so deleting or fixing one never found
+/// the `[BROKEN]` stub it had made: the stub stayed in the rule list beside
+/// the fixed rule until a restart.
 fn scan_paths(dir: &Path) -> HashMap<PathBuf, uuid::Uuid> {
     let mut out = HashMap::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -456,9 +507,11 @@ fn scan_paths(dir: &Path) -> HashMap<PathBuf, uuid::Uuid> {
         if !is_rule_file(&path) {
             continue;
         }
-        if let Ok(rule) = load_file(&path) {
-            out.insert(path, rule.id);
-        }
+        let id = match load_file(&path) {
+            Ok(rule) => rule.id,
+            Err(_) => stub_id(&path),
+        };
+        out.insert(path, id);
     }
     out
 }
@@ -514,6 +567,21 @@ async fn surgical_reload(
     }
     drop(idx_read);
 
+    // Refresh the path index for this batch, then keep any rule whose id
+    // another file still holds. Renaming a rule writes its new file and
+    // removes the old one; when the removal landed in a later batch than the
+    // write, the rule was dropped although its new file was right there.
+    {
+        let mut idx = path_index.write().await;
+        for path in &removed_paths {
+            idx.remove(path);
+        }
+        for (path, rule) in &reloaded {
+            idx.insert(path.clone(), rule.id);
+        }
+        removed_ids.retain(|id| !idx.values().any(|held| held == id));
+    }
+
     // Compile only the rules we actually loaded.
     let rules_only: Vec<Rule> = reloaded.iter().map(|(_, r)| r.clone()).collect();
     let compiled = match crate::rule_resolver::compile_rules_for_store(store, rules_only.clone())
@@ -534,17 +602,6 @@ async fn surgical_reload(
     {
         let mut live = handle.write().await;
         apply_rule_diff(&mut live, &compiled, &removed_ids);
-    }
-
-    // Refresh the path index for this batch.
-    {
-        let mut idx = path_index.write().await;
-        for path in &removed_paths {
-            idx.remove(path);
-        }
-        for (path, rule) in &reloaded {
-            idx.insert(path.clone(), rule.id);
-        }
     }
 
     // Purge stale per-rule DashMap state for removed rule IDs.
@@ -579,6 +636,105 @@ mod watcher_tests {
     use notify::{EventKind, RecursiveMode, Watcher};
     use std::sync::mpsc;
     use std::time::Duration;
+
+    const ID: &str = "6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d1c44";
+
+    fn rule_text(name: &str) -> String {
+        format!(
+            r#"Rule(id: "{ID}", name: "{name}", enabled: true, priority: 0, trigger: ManualTrigger, actions: [])"#
+        )
+    }
+
+    struct Reloader {
+        _dir: tempfile::TempDir,
+        rules: PathBuf,
+        store: StateStore,
+        source: Arc<RwLock<Vec<Rule>>>,
+        live: Arc<RwLock<Vec<Rule>>>,
+        index: Arc<RwLock<HashMap<PathBuf, uuid::Uuid>>>,
+    }
+
+    impl Reloader {
+        async fn new(files: &[(&str, &str)]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let rules = dir.path().join("rules");
+            std::fs::create_dir_all(&rules).unwrap();
+            for (name, text) in files {
+                std::fs::write(rules.join(name), text).unwrap();
+            }
+            let store = StateStore::open(
+                dir.path().join("state.redb").to_str().unwrap(),
+                dir.path().join("history.db").to_str().unwrap(),
+            )
+            .await
+            .unwrap();
+            let loaded = load_all(&rules).unwrap();
+            Self {
+                source: Arc::new(RwLock::new(loaded.clone())),
+                live: Arc::new(RwLock::new(loaded)),
+                index: Arc::new(RwLock::new(scan_paths(&rules))),
+                _dir: dir,
+                rules,
+                store,
+            }
+        }
+
+        async fn batch(&self, names: &[&str]) {
+            let changed = names.iter().map(|n| self.rules.join(n)).collect();
+            assert!(
+                surgical_reload(
+                    &changed,
+                    &self.store,
+                    &self.source,
+                    &self.live,
+                    &self.index,
+                    &None
+                )
+                .await
+            );
+        }
+
+        async fn names(&self) -> Vec<String> {
+            let mut n: Vec<String> = self
+                .live
+                .read()
+                .await
+                .iter()
+                .map(|r| r.name.clone())
+                .collect();
+            n.sort();
+            n
+        }
+    }
+
+    /// Renaming a rule writes its new file, then removes the old one. When
+    /// the removal reached the reloader in a later batch than the write, the
+    /// rule was dropped though its new file held it.
+    #[tokio::test]
+    async fn a_rename_seen_in_two_batches_keeps_the_rule() {
+        let r = Reloader::new(&[("old.ron", &rule_text("Old"))]).await;
+        std::fs::write(r.rules.join("new.ron"), rule_text("New")).unwrap();
+        r.batch(&["new.ron"]).await;
+        std::fs::remove_file(r.rules.join("old.ron")).unwrap();
+        r.batch(&["old.ron"]).await;
+        assert_eq!(r.names().await, vec!["New".to_string()]);
+    }
+
+    /// A broken file makes a `[BROKEN]` stub. Fixing it, or deleting it,
+    /// must take the stub away — it stayed until a restart.
+    #[tokio::test]
+    async fn fixing_or_deleting_a_broken_file_drops_its_stub() {
+        let r = Reloader::new(&[("a.ron", "Rule(oops")]).await;
+        assert_eq!(r.names().await, vec!["a [BROKEN]".to_string()]);
+        std::fs::write(r.rules.join("a.ron"), rule_text("Fixed")).unwrap();
+        r.batch(&["a.ron"]).await;
+        assert_eq!(r.names().await, vec!["Fixed".to_string()]);
+
+        let r = Reloader::new(&[("b.ron", "Rule(oops")]).await;
+        std::fs::remove_file(r.rules.join("b.ron")).unwrap();
+        r.batch(&["b.ron"]).await;
+        assert!(r.names().await.is_empty());
+    }
 
     /// Rules hot-reload rests entirely on `notify` delivering a filesystem
     /// event, and nothing else in this crate's tests actually waits for one —
@@ -631,5 +787,55 @@ mod watcher_tests {
         assert!(!is_rule_file(Path::new("/rules/a.ron.swp")));
         assert!(!is_rule_file(Path::new("/rules/a.bak")));
         assert!(!is_rule_file(Path::new("/rules/README")));
+    }
+
+    /// A rule file is replaced whole, and nothing is left beside it.
+    #[test]
+    fn rule_files_are_written_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ron");
+        std::fs::write(&path, "old").unwrap();
+        write_rule_file(&path, rule_text("A")).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), rule_text("A"));
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("a.ron")]);
+    }
+
+    /// The watcher saw a half-written rule file, so writes go through a
+    /// temporary: one a crash leaves behind must never load as a rule.
+    #[test]
+    fn a_leftover_temporary_is_not_a_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.ron"), rule_text("A")).unwrap();
+        let tmp = dir.path().join(".a.ron.1234.0.tmp");
+        std::fs::write(&tmp, "Rule(id: \"6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d").unwrap();
+        assert!(!is_rule_file(&tmp));
+        let rules = load_all(dir.path()).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].name, "A");
+        assert!(rules[0].error.is_none());
+    }
+
+    /// The id written back on first load goes through the same whole write.
+    #[test]
+    fn a_generated_id_is_written_back_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.ron");
+        std::fs::write(
+            &path,
+            "Rule(id: \"00000000-0000-0000-0000-000000000000\", name: \"x\", enabled: true, priority: 0, trigger: ManualTrigger, actions: [])",
+        )
+        .unwrap();
+        let rule = load_file(&path).unwrap();
+        assert!(!rule.id.is_nil());
+        assert_eq!(load_file(&path).unwrap().id, rule.id);
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "a temporary was left behind: {names:?}");
     }
 }

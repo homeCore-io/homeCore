@@ -10,8 +10,9 @@
 //!
 //! On startup the scheduler performs a one-time catch-up pass before entering
 //! the main loop.  Any rule whose trigger time falls within the configured
-//! `catchup_window_minutes` window (i.e. `(now - window, now]` in local time)
-//! is fired immediately.  This handles the common case of a process restart
+//! `catchup_window_minutes` window (i.e. `[now - window, this minute)` in
+//! local time) is fired immediately. The current minute is left to the main
+//! loop's first tick, so a trigger due in it fires once, not twice.  This handles the common case of a process restart
 //! shortly after a solar or time-of-day trigger was due.
 
 use crate::calendar_store::CalendarHandle;
@@ -203,7 +204,7 @@ impl Scheduler {
                         Trigger::Periodic { every_n, unit } => {
                             let period_secs = periodic_to_secs(*every_n, unit);
                             match self.last_periodic_fire.get(&rule.id) {
-                                Some(last) => last.elapsed().as_secs() >= period_secs,
+                                Some(last) => periodic_due(last.elapsed(), period_secs),
                                 None => true, // never fired — fire immediately
                             }
                         }
@@ -325,8 +326,10 @@ impl Scheduler {
     /// Catch-up pass: fire any time-based rules whose trigger window was missed
     /// while the process was down.
     ///
-    /// Checks `(now - catchup_window_minutes, now]` in local wall-clock time.
-    /// Both `SunEvent` and `TimeOfDay` triggers are considered.
+    /// Checks `[now - catchup_window_minutes, this minute)` in local
+    /// wall-clock time. The current minute is the main loop's: its first tick
+    /// runs straight after this, and a trigger due now fired from both.
+    /// `SunEvent`, `TimeOfDay` and `Cron` triggers are considered.
     async fn fire_catchup(&self) {
         let now = hc_time::now_local();
         // Strip seconds and nanoseconds from both endpoints so in_catchup_window
@@ -339,8 +342,9 @@ impl Scheduler {
                 .unwrap_or_else(|| window_start_dt.time());
         let today = now.date_naive();
         let weekday = now.weekday();
-        // Keep DateTime versions for cron window check.
-        let now_dt = now;
+        // Keep DateTime versions for cron window check. The main loop's first
+        // tick looks at `(now - 1min, now]`, so catch-up stops where it starts.
+        let now_dt = now - chrono::Duration::minutes(1);
         let window_start_dt_full = window_start_dt;
 
         let rules = self.rules.read().await;
@@ -373,7 +377,14 @@ impl Scheduler {
                         }
                     }
                     Trigger::TimeOfDay { time, days } => {
-                        let day_ok = days.is_empty() || days.contains(&weekday);
+                        // A time later than now was due yesterday (the window
+                        // crossed midnight), so it is yesterday's day that counts.
+                        let due_on = if minute_of(*time) > now_time {
+                            weekday.pred()
+                        } else {
+                            weekday
+                        };
+                        let day_ok = days.is_empty() || days.contains(&due_on);
                         day_ok && in_catchup_window(*time, window_start_naive, now_time)
                     }
                     Trigger::Cron { expression } => {
@@ -434,28 +445,31 @@ impl Scheduler {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-/// Returns true if `trigger` (seconds zeroed) falls within `(window_start, now]`,
+/// `time` with its seconds and sub-seconds dropped.
+fn minute_of(time: NaiveTime) -> NaiveTime {
+    NaiveTime::from_hms_opt(time.hour(), time.minute(), 0).unwrap_or(time)
+}
+
+/// Returns true if `trigger` (seconds zeroed) falls within `[window_start, now)`,
 /// handling the case where the window crosses midnight.
+///
+/// `now` itself is excluded: the scheduler's first tick matches the current
+/// minute, and a trigger due in it was fired by both catch-up and that tick.
 fn in_catchup_window(trigger: NaiveTime, window_start: NaiveTime, now: NaiveTime) -> bool {
     // Callers pass window_start and now already stripped to minute precision.
     // Strip trigger to minute precision too for a consistent comparison.
-    let t = NaiveTime::from_hms_opt(trigger.hour(), trigger.minute(), 0).unwrap_or(trigger);
+    let t = minute_of(trigger);
     if window_start <= now {
         // Normal case: window is contained within a single calendar day.
-        t >= window_start && t <= now
+        t >= window_start && t < now
     } else {
         // Window crosses midnight (e.g. window_start = 23:55, now = 00:10).
-        t >= window_start || t <= now
+        t >= window_start || t < now
     }
 }
 
 // ── Cron helpers ──────────────────────────────────────────────────────────────
 
-/// Returns `true` if the cron expression fires within the current minute.
-///
-/// Parses the expression, then asks the schedule for its next occurrence after
-/// one minute ago.  If that next occurrence falls within the current minute
-/// (same hour + minute) the rule fires.
 /// Did this expression fire in the last minute?
 ///
 /// Delegates to [`cron_fired_in_window`] over `(now - 1min, now]`, which is
@@ -494,19 +508,12 @@ fn cron_fired_in_window(
             .map(|next| next <= *now)
             .unwrap_or(false),
         Err(e) => {
-            warn!(rule_name, expression, error = %e, "Scheduler catch-up: invalid cron expression — skipping");
+            warn!(rule_name, expression, error = %e, "Scheduler: invalid cron expression — skipping");
             false
         }
     }
 }
 
-/// Returns true if `trigger_time` and `current_time` share the same hour and minute.
-///
-/// Intentionally ignores seconds and sub-second precision: the scheduler ticks
-/// once per minute, so a minute-level comparison is both correct and sufficient.
-/// Using `==` after `with_second(0)` would fail because `hc_time::now_local().time()` carries
-/// non-zero nanoseconds that `with_second` preserves, while `solar_event_time` and
-/// TOML-parsed times use `from_hms_opt` which produces zero nanoseconds.
 /// When the wall clock jumped past `time` between the last tick and this one
 /// (daylight saving going forward, or a tick that came late), the moment it
 /// skipped. A jump of more than two hours is a machine that was asleep, not a
@@ -527,15 +534,17 @@ fn skipped_over(
         .find(|at| *at > prev && *at < now)
 }
 
+/// Returns true if `trigger_time` and `current_time` share the same hour and minute.
+///
+/// Intentionally ignores seconds and sub-second precision: the scheduler ticks
+/// once per minute, so a minute-level comparison is both correct and sufficient.
+/// Using `==` after `with_second(0)` would fail because `hc_time::now_local().time()` carries
+/// non-zero nanoseconds that `with_second` preserves, while `solar_event_time` and
+/// TOML-parsed times use `from_hms_opt` which produces zero nanoseconds.
 fn times_match(trigger_time: NaiveTime, current_time: NaiveTime) -> bool {
     trigger_time.hour() == current_time.hour() && trigger_time.minute() == current_time.minute()
 }
 
-/// Compute the local time of a solar event using the sunrise equation.
-///
-/// Public to `crate` so `ModeManager` can reuse the calculation.
-///
-/// Returns `None` if the event doesn't occur on this day (polar regions).
 /// The configured zone's offset from UTC on `date`, in minutes, taken at
 /// local noon. Today's offset was used for every date, so a sun time worked
 /// out for a day across a DST change (ModeManager looks ahead) was an hour
@@ -550,6 +559,11 @@ fn utc_offset_on(tz: chrono_tz::Tz, date: chrono::NaiveDate) -> f64 {
         / 60.0
 }
 
+/// Compute the local time of a solar event using the sunrise equation.
+///
+/// Public to `crate` so `ModeManager` can reuse the calculation.
+///
+/// Returns `None` if the event doesn't occur on this day (polar regions).
 pub(crate) fn solar_event_time(
     lat: f64,
     lon: f64,
@@ -611,6 +625,18 @@ pub(crate) fn solar_event_time(
     let h = (total_minutes / 60.0) as u32;
     let m = (total_minutes % 60.0) as u32;
     NaiveTime::from_hms_opt(h, m, 0)
+}
+
+/// Whether a periodic trigger last fired `elapsed` ago is due again.
+///
+/// Ticks come once a minute, so the tick a firing is due on can land a hair
+/// under a whole period after it: the firing is stamped part-way through its
+/// tick, and the next tick's sleep is worked out to whole seconds. Compared
+/// exactly, `59.99 s >= 60 s` was false, and "every minute" fired every two
+/// minutes, "every 5 minutes" every six. Half a tick of slack puts it on
+/// the tick it belongs to.
+fn periodic_due(elapsed: Duration, period_secs: u64) -> bool {
+    elapsed + Duration::from_secs(30) >= Duration::from_secs(period_secs)
 }
 
 /// Converts a `Periodic` trigger's `every_n` + `unit` into a period in whole seconds.
@@ -762,6 +788,53 @@ mod cron_tests {
             &quiet_now,
             "t"
         ));
+    }
+
+    /// Catch-up runs straight before the first tick, which matches the
+    /// current minute. A trigger due in that minute fired from both, so the
+    /// automation ran twice on a restart in its minute.
+    #[test]
+    fn catch_up_leaves_the_current_minute_to_the_first_tick() {
+        let hm = |h, m| NaiveTime::from_hms_opt(h, m, 0).unwrap();
+        // Restart at 07:00:20 with a 15-minute window: a 07:00 trigger is the
+        // tick's, not catch-up's; 06:50 is catch-up's.
+        assert!(!in_catchup_window(hm(7, 0), hm(6, 45), hm(7, 0)));
+        assert!(times_match(hm(7, 0), hm(7, 0)));
+        assert!(in_catchup_window(hm(6, 50), hm(6, 45), hm(7, 0)));
+        assert!(in_catchup_window(hm(6, 45), hm(6, 45), hm(7, 0)));
+        // Across midnight too.
+        assert!(!in_catchup_window(hm(0, 5), hm(23, 55), hm(0, 5)));
+        assert!(in_catchup_window(hm(23, 58), hm(23, 55), hm(0, 5)));
+
+        // Cron: catch-up ends where the first tick's `(now - 1min, now]` starts.
+        let now = at(2026, 8, 4, 7, 0) + chrono::Duration::seconds(20);
+        let start = now - chrono::Duration::minutes(15);
+        let catch_up_end = now - chrono::Duration::minutes(1);
+        assert!(!cron_fired_in_window(
+            "0 0 7 * * *",
+            &start,
+            &catch_up_end,
+            "t"
+        ));
+        assert!(cron_fires_now("0 0 7 * * *", &now, "t"));
+        assert!(cron_fired_in_window(
+            "0 50 6 * * *",
+            &start,
+            &catch_up_end,
+            "t"
+        ));
+    }
+
+    /// "Every minute" checked a hair under 60 s after its last firing must
+    /// fire on that tick, not wait for the next one.
+    #[test]
+    fn a_periodic_trigger_fires_on_the_tick_it_is_due() {
+        let ms = Duration::from_millis;
+        assert!(periodic_due(ms(59_990), 60));
+        assert!(periodic_due(ms(299_990), 300));
+        // The tick before it is not due.
+        assert!(!periodic_due(ms(240_010), 300));
+        assert!(!periodic_due(ms(1_000), 60));
     }
 
     /// An unparseable expression must be inert, never a panic and never a

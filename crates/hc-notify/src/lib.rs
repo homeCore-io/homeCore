@@ -38,6 +38,21 @@ pub use email::{EmailChannel, EmailConfig};
 pub use pushover::{PushoverChannel, PushoverConfig};
 pub use telegram::{TelegramChannel, TelegramConfig};
 
+/// How long one request to a notification service may take, start to end.
+/// Without it a service that accepts and never answers holds whoever is
+/// notifying (the alert engine, a rule) for good.
+pub(crate) const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The HTTP client the push services share, with [`HTTP_TIMEOUT`].
+pub(crate) fn http_client(timeout: std::time::Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent(concat!("homeCore/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(timeout.min(std::time::Duration::from_secs(10)))
+        .timeout(timeout)
+        .build()
+        .expect("Failed to build the notification HTTP client")
+}
+
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::collections::HashMap;

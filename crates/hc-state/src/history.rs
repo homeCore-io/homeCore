@@ -11,6 +11,8 @@
 //! );
 //! CREATE INDEX IF NOT EXISTS idx_history_device_time
 //!     ON state_history (device_id, recorded_at);
+//! CREATE INDEX IF NOT EXISTS idx_history_time
+//!     ON state_history (recorded_at);   -- for the retention prune
 //! ```
 
 use anyhow::{Context, Result};
@@ -22,6 +24,21 @@ use std::sync::{Arc, Mutex};
 
 /// Maximum rule firing entries kept per rule in the database.
 const DB_FIRE_HISTORY_MAX: i64 = 500;
+
+/// Rows deleted per transaction when pruning device history. A first prune
+/// of a database that was never pruned can be millions of rows; in batches,
+/// reads and writes get the connection between them.
+pub const HISTORY_PRUNE_BATCH: usize = 10_000;
+
+/// The oldest moment device history is kept from, for a retention of `days`.
+/// `None` means keep everything: `0`, or a retention so long the date would
+/// be before the calendar `chrono` can represent.
+pub fn history_cutoff(now: DateTime<Utc>, days: u32) -> Option<DateTime<Utc>> {
+    if days == 0 {
+        return None;
+    }
+    now.checked_sub_signed(chrono::Duration::try_days(i64::from(days))?)
+}
 
 #[derive(Debug, Clone)]
 pub struct HistoryEntry {
@@ -119,6 +136,8 @@ impl HistoryStore {
             );
             CREATE INDEX IF NOT EXISTS idx_history_device_time
                 ON state_history (device_id, recorded_at);
+            CREATE INDEX IF NOT EXISTS idx_history_time
+                ON state_history (recorded_at);
             CREATE TABLE IF NOT EXISTS rule_fire_history (
                 id       INTEGER PRIMARY KEY AUTOINCREMENT,
                 rule_id  TEXT    NOT NULL,
@@ -134,16 +153,45 @@ impl HistoryStore {
         })
     }
 
-    /// Append a single attribute update.
+    /// Append a single attribute update, recorded now.
     pub fn append(&self, device_id: &str, attribute: &str, value: &JsonValue) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
-        let json = serde_json::to_string(value)?;
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO state_history (device_id, attribute, value, recorded_at) VALUES (?1, ?2, ?3, ?4)",
-            params![device_id, attribute, json, now],
+        self.append_batch(
+            device_id,
+            &[(attribute.to_string(), value.clone())],
+            Utc::now(),
         )
-        .context("history insert failed")?;
+    }
+
+    /// Append what one report changed, recorded at `at` — when the report
+    /// arrived, not when the write got its turn — in one transaction.
+    ///
+    /// Each report's write is its own task, and two for one device can run in
+    /// either order: stamped at write time, the older reading could land with
+    /// the newer time and read as the device's latest. One transaction also
+    /// costs one sync to disk per report rather than one per attribute.
+    pub fn append_batch(
+        &self,
+        device_id: &str,
+        entries: &[(String, JsonValue)],
+        at: DateTime<Utc>,
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let at = at.to_rfc3339();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().context("history transaction failed")?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO state_history (device_id, attribute, value, recorded_at) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (attribute, value) in entries {
+                let json = serde_json::to_string(value)?;
+                stmt.execute(params![device_id, attribute, json, at])
+                    .context("history insert failed")?;
+            }
+        }
+        tx.commit().context("history commit failed")?;
         Ok(())
     }
 
@@ -218,6 +266,33 @@ impl HistoryStore {
         }
 
         Ok(out)
+    }
+
+    /// Delete device state history recorded before `cutoff`, `batch` rows at
+    /// a time. Each batch is its own short transaction and the connection is
+    /// released between them, so a large prune never holds the database for
+    /// long. Returns how many rows went. Rule-firing history is untouched.
+    pub fn prune_before(&self, cutoff: DateTime<Utc>, batch: usize) -> Result<usize> {
+        let cutoff = cutoff.to_rfc3339();
+        let batch = batch.max(1) as i64;
+        let mut total = 0usize;
+        loop {
+            let n = {
+                let conn = self.conn.lock().unwrap();
+                conn.execute(
+                    "DELETE FROM state_history WHERE id IN (
+                         SELECT id FROM state_history WHERE recorded_at < ?1 LIMIT ?2
+                     )",
+                    params![cutoff, batch],
+                )
+                .context("history prune failed")?
+            };
+            total += n;
+            if (n as i64) < batch {
+                return Ok(total);
+            }
+            std::thread::yield_now();
+        }
     }
 
     /// Persist a rule firing record to the database.
@@ -323,6 +398,112 @@ mod tests {
                 recorded_at: base + chrono::Duration::minutes(i as i64),
             })
             .collect()
+    }
+
+    /// Two reports' writes can run in either order. The history must still
+    /// end on the later report's reading.
+    #[test]
+    fn a_report_is_recorded_when_it_arrived_not_when_it_was_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::open(dir.path().join("h.db").to_str().unwrap()).unwrap();
+        let first = Utc::now() - chrono::Duration::seconds(2);
+        let second = first + chrono::Duration::seconds(1);
+        // The later report's write gets there first.
+        store
+            .append_batch(
+                "t",
+                &[
+                    ("temperature".into(), json!(21)),
+                    ("humidity".into(), json!(40)),
+                ],
+                second,
+            )
+            .unwrap();
+        store
+            .append_batch("t", &[("temperature".into(), json!(20))], first)
+            .unwrap();
+
+        let window = (first - chrono::Duration::seconds(1), Utc::now());
+        let rows = store
+            .query("t", window.0, window.1, Some("temperature"), 10)
+            .unwrap();
+        assert_eq!(rows[0].value, json!(21), "newest first is the later report");
+        assert_eq!(rows[0].recorded_at, second);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            store
+                .query("t", window.0, window.1, None, 10)
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+
+    fn store_with(old: usize, recent: usize) -> (tempfile::TempDir, HistoryStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::open(dir.path().join("h.db").to_str().unwrap()).unwrap();
+        let now = Utc::now();
+        for i in 0..old {
+            let at = now - chrono::Duration::days(40) - chrono::Duration::minutes(i as i64);
+            store
+                .append_batch("t", &[("temperature".into(), json!(i))], at)
+                .unwrap();
+        }
+        for i in 0..recent {
+            let at = now - chrono::Duration::days(1) - chrono::Duration::minutes(i as i64);
+            store
+                .append_batch("t", &[("temperature".into(), json!(i))], at)
+                .unwrap();
+        }
+        (dir, store)
+    }
+
+    fn row_count(store: &HistoryStore) -> i64 {
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM state_history", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn pruning_removes_old_history_and_keeps_recent() {
+        let (_d, store) = store_with(5, 4);
+        store
+            .append_rule_firing("r", "2000-01-01T00:00:00+00:00", "{}")
+            .unwrap();
+        let cutoff = history_cutoff(Utc::now(), 30).unwrap();
+        assert_eq!(store.prune_before(cutoff, HISTORY_PRUNE_BATCH).unwrap(), 5);
+        assert_eq!(row_count(&store), 4);
+        // Nothing left to remove the second time.
+        assert_eq!(store.prune_before(cutoff, HISTORY_PRUNE_BATCH).unwrap(), 0);
+        // Rule-firing history is not device history.
+        assert_eq!(store.load_recent_per_rule(10).unwrap()["r"].len(), 1);
+    }
+
+    #[test]
+    fn zero_retention_keeps_everything() {
+        assert_eq!(history_cutoff(Utc::now(), 0), None);
+        // Too far back to be a date: also keep everything, rather than panic.
+        assert_eq!(history_cutoff(Utc::now(), u32::MAX), None);
+        assert!(history_cutoff(Utc::now(), 36_500).is_some());
+    }
+
+    /// Batches that divide the old rows exactly, leave a remainder, and are
+    /// larger than all of them each remove every old row and nothing else.
+    #[test]
+    fn pruning_in_batches_crosses_the_boundary() {
+        for (old, batch) in [(6, 3), (7, 3), (2, 3), (3, 1)] {
+            let (_d, store) = store_with(old, 2);
+            let cutoff = history_cutoff(Utc::now(), 30).unwrap();
+            assert_eq!(
+                store.prune_before(cutoff, batch).unwrap(),
+                old,
+                "{old} old rows in batches of {batch}"
+            );
+            assert_eq!(row_count(&store), 2);
+        }
     }
 
     /// **The spike is the reason for the chart.** This house has a sensor

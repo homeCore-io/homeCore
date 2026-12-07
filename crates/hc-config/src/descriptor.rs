@@ -308,6 +308,18 @@ fn storage() -> Section {
                      grows. Default <base_dir>/data/history.db.",
                 ),
         )
+        .field(
+            Field::int("storage.history_retention_days")
+                .label("History retention")
+                .unit("days")
+                .help(
+                    "How far back device history is kept; older readings are \
+                     deleted hourly. Default 30. 0 keeps it forever. Applies \
+                     after a restart.",
+                )
+                .default(30)
+                .min(0),
+        )
 }
 
 fn directories() -> Section {

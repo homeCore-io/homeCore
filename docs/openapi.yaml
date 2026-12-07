@@ -2,7 +2,7 @@ openapi: "3.1.0"
 
 info:
   title: homeCore API
-  version: "0.1.133"
+  version: "0.1.134"
   description: |
     homeCore home automation platform REST + WebSocket API.
     All endpoints are under `/api/v1/`.
@@ -121,6 +121,7 @@ paths:
         it was when it signed in, when that was, and when it last refreshed.
         Your own only. Tokens from before 0.1.83 have no start time.
         `current` (since 0.1.84) marks the session the request came from.
+        An API key has no sessions and gets `[]`, not its maker's.
       tags: [auth]
       security:
         - bearerAuth: []
@@ -200,7 +201,7 @@ paths:
         "204":
           description: Ended
         "404":
-          description: No such session of yours
+          description: No such session of yours — always, for an API key
 
   /auth/sessions/end-all:
     post:
@@ -3891,6 +3892,9 @@ paths:
         Refresh tokens are single-use and rotating: the presented token is
         marked used and a new one is returned. Presenting an already-used
         token is treated as theft and revokes the entire token chain.
+        Two presentations of the same token at once count the same way: one gets the new pair and
+        the other is treated as reuse, so a client must not refresh the same
+        token from two places at the same moment.
       tags: [auth]
       requestBody:
         required: true
@@ -4066,7 +4070,7 @@ paths:
                   description: Must be a subset of the key owner's scopes
                 expires_in_days:
                   type: [integer, "null"]
-                  description: Lifetime in days; omitted or null means no expiry
+                  description: Lifetime in days; omitted or null means no expiry. One that lands past the last date a timestamp can hold is refused with 422.
                 allowed_cidrs:
                   type: array
                   items:
@@ -4224,7 +4228,7 @@ paths:
                     type: string
                 expires_in_days:
                   type: integer
-                  description: Sets a new expiry N days from now. Omitting it leaves the existing expiry unchanged (it cannot be cleared here).
+                  description: Sets a new expiry N days from now. Omitting it leaves the existing expiry unchanged (it cannot be cleared here). One that lands past the last date a timestamp can hold is refused with 422.
                 allowed_cidrs:
                   type: array
                   items:
@@ -9735,6 +9739,11 @@ paths:
         **Admin role required.**  Returns both the raw file text (for the raw
         editor) and a parsed JSON view (for structured per-section forms).
         `parsed` is `null` if the file does not parse as TOML.
+
+        Secrets in both (`jwt_secret`, broker client password hashes,
+        notification tokens and passwords, anything named like a password,
+        token or key) come back as `__redacted__`. Send that back unchanged
+        in a PUT to keep the stored value.
       tags: [system]
       security:
         - bearerAuth: []
@@ -9790,7 +9799,12 @@ paths:
           Replaces an entire `[[section]]` array.
 
         The result is validated as parseable TOML before an atomic write.
-        `restart_required` is always `true` in the response.
+        `restart_required` is always `true` in the response, and its `raw` is
+        masked like the GET's.
+
+        A `__redacted__` value sent back, in any mode, keeps the value stored
+        at the same place. One with no stored value behind it is a 422 rather
+        than being written as the secret.
       tags: [system]
       security:
         - bearerAuth: []

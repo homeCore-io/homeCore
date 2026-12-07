@@ -27,7 +27,18 @@ fn connect_packet(id: &str) -> Vec<u8> {
 }
 
 fn connect(port: u16, id: &str) -> std::net::TcpStream {
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    // The broker binds on its own thread after `spawn` returns; under a
+    // loaded test run that can take longer than spawn's short pause.
+    let t = std::time::Instant::now();
+    let mut s = loop {
+        match std::net::TcpStream::connect(("127.0.0.1", port)) {
+            Ok(s) => break s,
+            Err(e) if t.elapsed() > std::time::Duration::from_secs(10) => {
+                panic!("broker not listening: {e}")
+            }
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    };
     s.write_all(&connect_packet(id)).unwrap();
     let mut ack = [0u8; 4];
     s.read_exact(&mut ack).unwrap();

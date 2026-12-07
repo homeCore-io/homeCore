@@ -403,7 +403,7 @@ impl EcosystemRouter {
         let prefix = &entry.profile_prefix;
 
         // Resolve device ID.
-        let device_id = resolve_device_id(config, prefix, vars);
+        let device_id = resolve_device_id(config, prefix, &entry.segments, vars);
         if vars.values().any(|v| sanitize_id(v) != *v) {
             self.raw_vars
                 .lock()
@@ -505,10 +505,7 @@ impl EcosystemRouter {
     ) -> Result<Option<InboundResult>> {
         let config = &entry.config;
         let prefix = entry.profile_prefix.as_str();
-        let device_var = vars
-            .get("device")
-            .or_else(|| vars.get("nodeId"))
-            .or_else(|| vars.values().next());
+        let device_var = device_capture(&entry.segments, vars);
 
         let device_id = match device_var {
             Some(d) => format!("{}{}", prefix, sanitize_id(d)),
@@ -883,9 +880,27 @@ fn describe_device(
     (device_type.is_some() || name.is_some()).then_some(DeviceConfig { device_type, name })
 }
 
+/// The capture that names the device: `device`, else `nodeId`, else the
+/// first capture in the pattern. In the pattern's order, not the map's: a
+/// `HashMap`'s order changes from one message to the next.
+fn device_capture<'a>(
+    segments: &[Segment],
+    vars: &'a HashMap<String, String>,
+) -> Option<&'a String> {
+    vars.get("device")
+        .or_else(|| vars.get("nodeId"))
+        .or_else(|| {
+            segments.iter().find_map(|s| match s {
+                Segment::Capture(name) | Segment::PartialCapture { name, .. } => vars.get(name),
+                Segment::Literal(_) => None,
+            })
+        })
+}
+
 fn resolve_device_id(
     config: &StateTopicConfig,
     prefix: &str,
+    segments: &[Segment],
     vars: &HashMap<String, String>,
 ) -> String {
     if let Some(tmpl) = &config.device_id {
@@ -893,10 +908,7 @@ fn resolve_device_id(
         sanitize_id(&render_template(tmpl, vars))
     } else {
         // Default: prefix + first capture variable (prefer "device" then "nodeId").
-        let var_val = vars
-            .get("device")
-            .or_else(|| vars.get("nodeId"))
-            .or_else(|| vars.values().next())
+        let var_val = device_capture(segments, vars)
             .map(|s| s.as_str())
             .unwrap_or("unknown");
         format!("{}{}", prefix, sanitize_id(var_val))
@@ -1172,6 +1184,46 @@ attribute = "on"
             .route_outbound("homecore/devices/unknown/cmd", b"{}")
             .unwrap()
             .is_none());
+    }
+
+    /// A pattern with two captures and neither called `device` names its
+    /// device by the first. It was whichever a `HashMap` gave first, which
+    /// changes from message to message: one device came in under two ids.
+    #[test]
+    fn a_device_is_named_by_its_patterns_first_capture() {
+        let router = make_router(
+            r#"
+[ecosystem]
+name   = "rooms"
+prefix = "r_"
+
+[[ecosystem.state_topics]]
+pattern   = "tele/{room}/{sensor}/temp"
+attribute = "temperature"
+
+[[ecosystem.availability_topics]]
+pattern = "tele/{room}/{sensor}/LWT"
+payload = "raw_bool"
+"#,
+        );
+        for _ in 0..64 {
+            match router
+                .route_inbound("tele/den/probe/temp", b"21")
+                .unwrap()
+                .unwrap()
+            {
+                InboundResult::State { device_id, .. } => assert_eq!(device_id, "r_den"),
+                _ => panic!("expected state"),
+            }
+            match router
+                .route_inbound("tele/den/probe/LWT", b"true")
+                .unwrap()
+                .unwrap()
+            {
+                InboundResult::Availability { device_id, .. } => assert_eq!(device_id, "r_den"),
+                _ => panic!("expected availability"),
+            }
+        }
     }
 
     // --- The example profiles speak the device vocabulary ---

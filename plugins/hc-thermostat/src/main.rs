@@ -247,13 +247,13 @@ async fn run(
     let any = Arc::clone(&heard_any);
     let run_handle = tokio::spawn(async move {
         if let Err(e) = client
-            .run_managed_with_state(
+            .run_managed_with_state_retain(
                 move |id, payload| {
                     let _ = cmd_tx.send(Event::Command(id, payload));
                 },
-                move |id, payload| {
+                move |id, payload, retained| {
                     any.store(true, Ordering::SeqCst);
-                    let _ = state_tx.send(Event::State(id, payload));
+                    let _ = state_tx.send(Event::State(id, payload, retained));
                 },
                 mgmt,
             )

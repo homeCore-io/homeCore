@@ -47,13 +47,16 @@ impl SchemaStore {
         let read_txn = self.db.begin_read()?;
         let table = read_txn.open_table(DEVICE_SCHEMAS)?;
         let mut results = Vec::new();
+        let mut bad = Vec::new();
         for entry in table.iter()? {
             let (key, value) = entry?;
             let device_id = key.value().to_string();
-            let schema: DeviceSchema = serde_json::from_slice(value.value())
-                .context("device schema deserialisation failed")?;
-            results.push((device_id, schema));
+            match serde_json::from_slice::<DeviceSchema>(value.value()) {
+                Ok(schema) => results.push((device_id, schema)),
+                Err(_) => bad.push(device_id),
+            }
         }
+        crate::warn_unreadable("device schema", &bad);
         Ok(results)
     }
 
@@ -66,5 +69,29 @@ impl SchemaStore {
         };
         write_txn.commit()?;
         Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One schema that no longer deserializes must not hide every other one.
+    #[test]
+    fn a_corrupt_schema_record_is_skipped_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::create(dir.path().join("s.redb")).unwrap());
+        let store = SchemaStore::new(Arc::clone(&db)).unwrap();
+        store.upsert("lamp", &DeviceSchema::default()).unwrap();
+        let w = db.begin_write().unwrap();
+        w.open_table(DEVICE_SCHEMAS)
+            .unwrap()
+            .insert("broken", b"{not json".as_slice())
+            .unwrap();
+        w.commit().unwrap();
+
+        let listed = store.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, "lamp");
     }
 }

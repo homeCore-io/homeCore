@@ -8,7 +8,7 @@
 //!   q=duplicate         Case-insensitive substring of the message or fields (0.1.133)
 
 use crate::metrics::MetricsCollector;
-use crate::ws::{register_connection, WsConnections};
+use crate::ws::{register_connection, send_bounded, WsConnections};
 use crate::AppState;
 use axum::{
     extract::{
@@ -194,6 +194,7 @@ async fn handle_socket(
     //
     //   history_send_failed — couldn't write a queued line to the socket
     //   event_send_failed   — couldn't write a live broadcast line
+    //   send_timeout        — a line took longer than ws::SEND_TIMEOUT to go out
     //   bus_closed          — log broadcast channel closed (server shutdown)
     //   socket_closed       — recv returned None (client went away)
     let reason: &'static str = 'sock: {
@@ -208,8 +209,9 @@ async fn handle_socket(
                 continue;
             }
             if let Ok(json) = serde_json::to_string(&line) {
-                if socket.send(Message::Text(json.into())).await.is_err() {
-                    break 'sock "history_send_failed";
+                let frame = Message::Text(json.into());
+                if let Err(reason) = send_bounded(&mut socket, frame, "history_send_failed").await {
+                    break 'sock reason;
                 }
             }
         }
@@ -222,7 +224,7 @@ async fn handle_socket(
             tokio::select! {
                 _ = recheck.tick() => {
                     if let Err(reason) = crate::ws::credential_holds(&app, &claims).await {
-                        let _ = socket.send(Message::Close(None)).await;
+                        let _ = send_bounded(&mut socket, Message::Close(None), reason).await;
                         break 'sock reason;
                     }
                 }
@@ -234,8 +236,9 @@ async fn handle_socket(
                             }
                             match serde_json::to_string(&line) {
                                 Ok(json) => {
-                                    if socket.send(Message::Text(json.into())).await.is_err() {
-                                        break 'sock "event_send_failed";
+                                    let frame = Message::Text(json.into());
+                                    if let Err(reason) = send_bounded(&mut socket, frame, "event_send_failed").await {
+                                        break 'sock reason;
                                     }
                                 }
                                 Err(e) => debug!(error = %e, "log_stream: serialise error"),

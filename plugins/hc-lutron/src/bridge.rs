@@ -126,10 +126,22 @@ impl Bridge {
         mut homecore_rx: mpsc::Receiver<(String, serde_json::Value)>,
         mut learned_rx: mpsc::UnboundedReceiver<serde_json::Value>,
     ) {
-        let mut backoff = Duration::from_secs(self.lutron_cfg.reconnect_delay_secs);
+        // At least a second: a hand-edited 0 would double to 0 for ever and
+        // reconnect in a hot loop.
+        let base = Duration::from_secs(self.lutron_cfg.reconnect_delay_secs.max(1));
+        let mut backoff = base;
 
         loop {
-            match self.run_once(&mut homecore_rx, &mut learned_rx).await {
+            let mut was_up = false;
+            let ended = self
+                .run_once(&mut homecore_rx, &mut learned_rx, &mut was_up)
+                .await;
+            if was_up {
+                // It connected and logged in: this is a fresh failure, not
+                // the next of a run of them.
+                backoff = base;
+            }
+            match ended {
                 Ok(()) => {
                     // homeCore channel closed — clean shutdown
                     info!("Bridge shutting down");
@@ -174,6 +186,7 @@ impl Bridge {
         &mut self,
         homecore_rx: &mut mpsc::Receiver<(String, serde_json::Value)>,
         learned_rx: &mut mpsc::UnboundedReceiver<serde_json::Value>,
+        was_up: &mut bool,
     ) -> anyhow::Result<()> {
         let (mut reader, write_tx) = connect(
             &self.lutron_cfg.host,
@@ -182,15 +195,13 @@ impl Bridge {
             &self.lutron_cfg.password,
         )
         .await?;
+        *was_up = true;
 
         // Connected and logged in: whatever the last failure was, it is over.
         // Clearing here rather than in the caller means a repeater that drops
         // and recovers leaves nothing stale on the page.
         self.notices.clear("repeater_unreachable");
         crate::ui_actions::connected(&self.link);
-
-        // Reset backoff to minimum on successful connect
-        // (done in caller after Ok return — here we just proceed)
 
         // Re-register all devices, scenes, and timeclock events with homeCore on every connection.
         // This ensures homeCore always has current device info (name, area, type)

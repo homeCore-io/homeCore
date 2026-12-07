@@ -104,12 +104,26 @@ pub fn match_segments(segments: &[Segment], topic: &str) -> Option<HashMap<Strin
 // ---------------------------------------------------------------------------
 
 /// Substitute `{var}` placeholders in `template` with values from `vars`.
+///
+/// One pass over the template: a value is never searched for placeholders
+/// itself, so a topic level that reads `{relay}` stays as it is rather than
+/// being filled in too, depending on which variable a `HashMap` gave first.
 pub fn render_template(template: &str, vars: &HashMap<String, String>) -> String {
-    let mut result = template.to_string();
-    for (k, v) in vars {
-        result = result.replace(&format!("{{{k}}}"), v);
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        let Some(close) = rest[open..].find('}').map(|c| open + c) else {
+            break;
+        };
+        out.push_str(&rest[..open]);
+        match vars.get(&rest[open + 1..close]) {
+            Some(v) => out.push_str(v),
+            None => out.push_str(&rest[open..=close]),
+        }
+        rest = &rest[close + 1..];
     }
-    result
+    out.push_str(rest);
+    out
 }
 
 /// Whether some topic matches both patterns.
@@ -215,6 +229,21 @@ mod tests {
             render_template("shellies/{device}/relay/0/command", &vars),
             "shellies/myplug/relay/0/command"
         );
+    }
+
+    #[test]
+    fn a_value_is_not_rendered_again() {
+        for _ in 0..32 {
+            // A fresh map each time: each has its own iteration order.
+            let vars: HashMap<String, String> = [("device", "{relay}"), ("relay", "0")]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            assert_eq!(
+                render_template("s_{device}_r{relay}_{unknown}", &vars),
+                "s_{relay}_r0_{unknown}"
+            );
+        }
     }
 
     #[test]

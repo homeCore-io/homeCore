@@ -59,6 +59,10 @@ fn an_empty_config_is_all_defaults() {
     let c = toml::from_str::<AppConfig>("").expect("empty config parses");
     assert_eq!(c.server.port, 8080);
     assert!(c.plugins.is_empty());
+    assert_eq!(c.storage.history_retention_days, 30);
+    // A [storage] table that leaves it out gets the same default.
+    let c = toml::from_str::<AppConfig>("[storage]\nstate_db_path = \"x\"").unwrap();
+    assert_eq!(c.storage.history_retention_days, 30);
 }
 
 /// The schema is what a descriptor of these sections will be checked against,

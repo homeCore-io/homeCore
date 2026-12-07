@@ -131,8 +131,37 @@ pub async fn spawn_one(
         .write()
         .await
         .insert(process.id.clone(), cmd_tx);
-    tokio::spawn(supervise(process, cmd_rx, plugins, event_bus, shutdown));
+    let task = tokio::spawn(supervise(process, cmd_rx, plugins, event_bus, shutdown));
+    if let Ok(mut all) = SUPERVISORS.lock() {
+        all.retain(|t| !t.is_finished());
+        all.push(task);
+    }
 }
+
+/// Every supervisor [`spawn_one`] started, so shutdown can wait for them.
+static SUPERVISORS: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Wait, at most `within`, for every supervisor to end: after shutdown is
+/// signalled each stops its plugin (asks, then kills). Core must not exit
+/// before they have, or a plugin is never asked to stop, or never killed
+/// when it ignores the asking, and runs on without it. Whether all ended.
+pub async fn wait_for_supervisors(within: Duration) -> bool {
+    let tasks = SUPERVISORS
+        .lock()
+        .map(|mut all| std::mem::take(&mut *all))
+        .unwrap_or_default();
+    tokio::time::timeout(within, async {
+        for t in tasks {
+            let _ = t.await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// Long enough for a supervisor to ask its plugin to stop and then kill it.
+pub const STOP_ALL_WITHIN: Duration = Duration::from_secs(SHUTDOWN_GRACE.as_secs() * 2 + 1);
 
 // ── Supervisor ─────────────────────────────────────────────────────────────
 
@@ -324,80 +353,85 @@ async fn supervise(
         let mut stopped_by_command = false;
         let mut went_quiet = false;
         was_quiet = false;
-        let uptime = tokio::select! {
-            result = child.wait() => {
-                let uptime = started_at.elapsed();
-                match result {
-                    Ok(status) if status.success() => {
-                        info!(plugin_id = %entry.id, uptime_secs = uptime.as_secs(), "Plugin exited cleanly");
+        // A loop only so a Start while running is ignored without leaving
+        // the wait: `continue` here used to relaunch the plugin beside the
+        // copy already running, which was left orphaned.
+        let uptime = 'wait: loop {
+            tokio::select! {
+                result = child.wait() => {
+                    let uptime = started_at.elapsed();
+                    match result {
+                        Ok(status) if status.success() => {
+                            info!(plugin_id = %entry.id, uptime_secs = uptime.as_secs(), "Plugin exited cleanly");
+                        }
+                        Ok(status) => {
+                            // The tail is the point: `code Some(1)` on its own has
+                            // never told anyone anything.
+                            let last = tail
+                                .lock()
+                                .map(|t| t.iter().cloned().collect::<Vec<_>>().join(" | "))
+                                .unwrap_or_default();
+                            warn!(
+                                plugin_id = %entry.id,
+                                code = ?status.code(),
+                                uptime_secs = uptime.as_secs(),
+                                output = %last,
+                                "Plugin exited with error"
+                            );
+                        }
+                        Err(e) => {
+                            error!(plugin_id = %entry.id, error = %e, "wait() failed for plugin");
+                        }
                     }
-                    Ok(status) => {
-                        // The tail is the point: `code Some(1)` on its own has
-                        // never told anyone anything.
-                        let last = tail
-                            .lock()
-                            .map(|t| t.iter().cloned().collect::<Vec<_>>().join(" | "))
-                            .unwrap_or_default();
-                        warn!(
-                            plugin_id = %entry.id,
-                            code = ?status.code(),
-                            uptime_secs = uptime.as_secs(),
-                            output = %last,
-                            "Plugin exited with error"
-                        );
-                    }
-                    Err(e) => {
-                        error!(plugin_id = %entry.id, error = %e, "wait() failed for plugin");
+                    break 'wait uptime
+                }
+                why = gone_quiet(&plugins, &entry.id, launched, &heard) => {
+                    // Running but silent is the worst way to fail: it looks fine.
+                    // Say so, with what it printed, and start it again.
+                    let last = tail
+                        .lock()
+                        .map(|t| t.iter().cloned().collect::<Vec<_>>().join(" | "))
+                        .unwrap_or_default();
+                    warn!(
+                        plugin_id = %entry.id,
+                        output = %last,
+                        "Plugin {why}; restarting it"
+                    );
+                    set_status(&plugins, &event_bus, &entry.id, "not_responding").await;
+                    kill_child(&mut child, &entry.id).await;
+                    went_quiet = true;
+                    break 'wait started_at.elapsed()
+                }
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(PluginCommand::Stop) => {
+                            info!(plugin_id = %entry.id, "Stop command received — killing plugin");
+                            kill_child(&mut child, &entry.id).await;
+                            stopped_by_command = true;
+                            break 'wait started_at.elapsed()
+                        }
+                        Some(PluginCommand::Restart | PluginCommand::Reload | PluginCommand::RestartIfRunning) => {
+                            info!(plugin_id = %entry.id, "Restart command received — killing plugin");
+                            kill_child(&mut child, &entry.id).await;
+                            backoff_secs = MIN_BACKOFF;
+                            break 'wait started_at.elapsed()
+                        }
+                        Some(PluginCommand::Start) => {
+                            // Already running — ignore.
+                            continue 'wait;
+                        }
+                        None => {
+                            kill_child(&mut child, &entry.id).await;
+                            return;
+                        }
                     }
                 }
-                uptime
-            }
-            why = gone_quiet(&plugins, &entry.id, launched, &heard) => {
-                // Running but silent is the worst way to fail: it looks fine.
-                // Say so, with what it printed, and start it again.
-                let last = tail
-                    .lock()
-                    .map(|t| t.iter().cloned().collect::<Vec<_>>().join(" | "))
-                    .unwrap_or_default();
-                warn!(
-                    plugin_id = %entry.id,
-                    output = %last,
-                    "Plugin {why}; restarting it"
-                );
-                set_status(&plugins, &event_bus, &entry.id, "not_responding").await;
-                kill_child(&mut child, &entry.id).await;
-                went_quiet = true;
-                started_at.elapsed()
-            }
-            cmd = cmd_rx.recv() => {
-                match cmd {
-                    Some(PluginCommand::Stop) => {
-                        info!(plugin_id = %entry.id, "Stop command received — killing plugin");
-                        kill_child(&mut child, &entry.id).await;
-                        stopped_by_command = true;
-                        started_at.elapsed()
-                    }
-                    Some(PluginCommand::Restart | PluginCommand::Reload | PluginCommand::RestartIfRunning) => {
-                        info!(plugin_id = %entry.id, "Restart command received — killing plugin");
-                        kill_child(&mut child, &entry.id).await;
-                        backoff_secs = MIN_BACKOFF;
-                        started_at.elapsed()
-                    }
-                    Some(PluginCommand::Start) => {
-                        // Already running — ignore.
-                        continue;
-                    }
-                    None => {
-                        kill_child(&mut child, &entry.id).await;
-                        return;
-                    }
+                _ = wait_for_shutdown(&mut shutdown) => {
+                    info!(plugin_id = %entry.id, "Shutdown requested — stopping plugin");
+                    kill_child(&mut child, &entry.id).await;
+                    set_status(&plugins, &event_bus, &entry.id, "stopped").await;
+                    return;
                 }
-            }
-            _ = wait_for_shutdown(&mut shutdown) => {
-                info!(plugin_id = %entry.id, "Shutdown requested — stopping plugin");
-                kill_child(&mut child, &entry.id).await;
-                set_status(&plugins, &event_bus, &entry.id, "stopped").await;
-                return;
             }
         };
 
@@ -855,6 +889,126 @@ mod reload_tests {
 
         shutdown_tx.send(true).unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod start_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A Start for a plugin already running is ignored. It used to leave
+    /// the wait and launch a second copy beside the first, which was never
+    /// stopped: two plugins under one client id knocking each other off.
+    #[tokio::test]
+    async fn a_start_while_running_launches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("plugin.sh");
+        std::fs::write(&bin, "#!/bin/sh\necho $$ >> \"$1.runs\"\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = dir.path().join("plugin.toml");
+        std::fs::write(&config, "").unwrap();
+        let runs = PathBuf::from(format!("{}.runs", config.display()));
+        let count = || {
+            std::fs::read_to_string(&runs)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        };
+
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let entry = PluginProcess {
+            id: "plugin.test".into(),
+            binary: bin,
+            config: config.clone(),
+            enabled: true,
+        };
+        let task = tokio::spawn(supervise(
+            entry,
+            cmd_rx,
+            Arc::new(RwLock::new(HashMap::new())),
+            EventBus::new(16),
+            shutdown_rx,
+        ));
+        let t = Instant::now();
+        while count() == 0 && t.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(count(), 1, "launched once");
+
+        cmd_tx.send(PluginCommand::Start).await.unwrap();
+        cmd_tx.send(PluginCommand::Start).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let pids = std::fs::read_to_string(&runs).unwrap();
+        // Whatever happened, leave nothing running.
+        shutdown_tx.send(true).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+        for pid in pids.lines().skip(1) {
+            if let Ok(pid) = pid.trim().parse::<i32>() {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+        }
+        assert_eq!(
+            pids.lines().count(),
+            1,
+            "a Start while running launched another copy"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod shutdown_tests {
+    use super::*;
+
+    /// Shutdown waits for a plugin that takes a moment to stop when asked:
+    /// core exiting first left it unasked, or unkilled.
+    #[tokio::test]
+    async fn shutdown_waits_for_plugins_to_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("stopped");
+        let up = dir.path().join("up");
+        // Run by `sh`, the "config" being the script: nothing written here
+        // is exec'd, so no "text file busy" from a fork elsewhere.
+        let config = dir.path().join("plugin.sh");
+        std::fs::write(
+            &config,
+            format!(
+                "trap 'sleep 1; echo done > {}; exit 0' TERM\ntouch {}\nwhile true; do sleep 0.1; done\n",
+                mark.display(),
+                up.display()
+            ),
+        )
+        .unwrap();
+        let bin = PathBuf::from("/bin/sh");
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        // Held: dropping its sender would tell the supervisor to end.
+        let commands: hc_api::PluginCommandChannels = Default::default();
+        spawn_one(
+            PluginProcess {
+                id: "plugin.test".into(),
+                binary: bin,
+                config,
+                enabled: true,
+            },
+            Arc::new(RwLock::new(HashMap::new())),
+            commands.clone(),
+            EventBus::new(16),
+            shutdown_rx,
+        )
+        .await;
+        let t = Instant::now();
+        while !up.exists() && t.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(up.exists(), "the plugin started");
+
+        shutdown_tx.send(true).unwrap();
+        assert!(wait_for_supervisors(STOP_ALL_WITHIN).await);
+        assert!(mark.exists(), "the plugin finished stopping first");
     }
 }
 

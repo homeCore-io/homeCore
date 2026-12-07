@@ -489,18 +489,16 @@ async fn main() -> Result<()> {
             None
         }
     };
-    let mut watchers: Vec<hc_logging::DynLayer> = vec![
+    let watchers: Vec<hc_logging::DynLayer> = vec![
         Box::new(knocked_off.layer()),
         Box::new(broker_watch.connections.layer()),
     ];
-    if let Some(w) = &warn_log {
-        watchers.push(Box::new(w.layer()));
-    }
     let (_logging_handle, log_tx, log_ring, log_level_handle) =
         hc_logging::init_with_broadcast_and(
             &config.logging,
             config.logging.stream.ring_buffer_size,
             watchers,
+            warn_log.as_ref(),
         )?;
 
     info!(base = %base_dir.display(), config = %config_path.display(), "homeCore starting");
@@ -1582,6 +1580,34 @@ async fn main() -> Result<()> {
         });
     }
 
+    // Device state history retention: prune at startup, then hourly.
+    // `[storage] history_retention_days`, read here once; 0 keeps everything.
+    {
+        let store = app_state.store.clone();
+        let retention_days = config.storage.history_retention_days;
+        if retention_days > 0 {
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tick.tick().await;
+                    let Some(cutoff) =
+                        hc_state::history::history_cutoff(chrono::Utc::now(), retention_days)
+                    else {
+                        continue;
+                    };
+                    match store.prune_history_before(cutoff).await {
+                        Ok(0) => {}
+                        Ok(n) => {
+                            tracing::info!(pruned = n, retention_days, "device history pruned")
+                        }
+                        Err(e) => tracing::warn!(error = %e, "device history prune failed"),
+                    }
+                }
+            });
+        }
+    }
+
     let restart_flag = app_state.restart_requested.clone();
     let mut api_task = tokio::spawn(async move {
         hc_api::serve(
@@ -1628,6 +1654,11 @@ async fn main() -> Result<()> {
     }
 
     if shutdown_requested {
+        // Each plugin's supervisor began stopping it when shutdown was
+        // signalled; exiting before they finish leaves plugins running.
+        if !plugin_manager::wait_for_supervisors(plugin_manager::STOP_ALL_WITHIN).await {
+            warn!("Not every plugin had stopped when homeCore exited");
+        }
         if restart_requested.load(std::sync::atomic::Ordering::SeqCst) {
             // A clean 0 here leaves homeCore stopped under systemd's
             // Restart=on-failure; ask the supervisor to start it again.

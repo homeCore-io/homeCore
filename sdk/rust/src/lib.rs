@@ -131,7 +131,7 @@ type SubscriptionTracker = Arc<Mutex<HashSet<String>>>;
 
 /// No-op state callback used when the plugin doesn't need to observe other
 /// devices (most plugins). Passed to `run_inner` from `run` / `run_managed`.
-fn noop_state_cb(_device_id: String, _state: Value) {}
+fn noop_state_cb(_device_id: String, _state: Value, _retained: bool) {}
 
 /// Inner state of the device tracker. Holds the set of device_ids this
 /// plugin has registered with homeCore plus an optional path to mirror
@@ -614,7 +614,14 @@ impl DevicePublisher {
 
     /// Retire a device from homeCore by clearing retained topics and publishing
     /// a plugin-scoped unregister command.
+    ///
+    /// Its alerts go too: cleared first, while core still knows the device and
+    /// can end them, and no longer held, so a reconnect does not say them
+    /// again for a device that is gone.
     pub async fn unregister_device(&self, plugin_id: &str, device_id: &str) -> Result<()> {
+        let alerts_topic = format!("homecore/devices/{device_id}/alerts");
+        self.alerts.lock().unwrap().remove(&alerts_topic);
+        self.clear_retained_topic(&alerts_topic).await?;
         self.clear_retained_topic(&format!("homecore/devices/{device_id}/state"))
             .await?;
         self.clear_retained_topic(&format!("homecore/devices/{device_id}/availability"))
@@ -1475,13 +1482,6 @@ impl PluginStateWriter {
 }
 
 impl PluginClient {
-    async fn clear_retained_topic(&self, topic: &str) -> Result<()> {
-        self.client
-            .publish(topic, QoS::AtLeastOnce, true, Vec::<u8>::new())
-            .await
-            .with_context(|| format!("clear retained topic failed: {topic}"))
-    }
-
     /// Connect to the homeCore broker and return a ready client.
     ///
     /// One process may hold one client per plugin id and broker. A second
@@ -1874,22 +1874,9 @@ impl PluginClient {
     /// Retire a device from homeCore by clearing retained topics and publishing
     /// a plugin-scoped unregister command.
     pub async fn unregister_device(&self, device_id: &str) -> Result<()> {
-        self.clear_retained_topic(&format!("homecore/devices/{device_id}/state"))
+        self.device_publisher()
+            .unregister_device(&self.config.plugin_id, device_id)
             .await?;
-        self.clear_retained_topic(&format!("homecore/devices/{device_id}/availability"))
-            .await?;
-        self.clear_retained_topic(&format!("homecore/devices/{device_id}/schema"))
-            .await?;
-        self.client
-            .publish(
-                format!("homecore/plugins/{}/unregister", self.config.plugin_id),
-                QoS::AtLeastOnce,
-                false,
-                serde_json::to_vec(&serde_json::json!({ "device_id": device_id }))?,
-            )
-            .await
-            .context("unregister_device failed")?;
-        self.devices.lock().unwrap().remove(device_id);
         info!(device_id, "Device unregistered");
         Ok(())
     }
@@ -2156,6 +2143,30 @@ impl PluginClient {
         F: Fn(String, Value) + Send + Sync + 'static,
         S: Fn(String, Value) + Send + Sync + 'static,
     {
+        self.run_inner(
+            on_command,
+            move |id, state, _retained| on_state(id, state),
+            Some(mgmt),
+        )
+        .await
+    }
+
+    /// Like [`run_managed_with_state`], but `on_state` is also told whether
+    /// the message was *retained*: `true` when the broker delivered the state
+    /// it had stored, because this plugin (re)subscribed — at start or after a
+    /// reconnect — rather than because the device has just reported. A
+    /// retained state can be hours old, so a consumer that judges how fresh a
+    /// reading is should not take its arrival as a new report.
+    pub async fn run_managed_with_state_retain<F, S>(
+        mut self,
+        on_command: F,
+        on_state: S,
+        mgmt: ManagementHandle,
+    ) -> Result<()>
+    where
+        F: Fn(String, Value) + Send + Sync + 'static,
+        S: Fn(String, Value, bool) + Send + Sync + 'static,
+    {
         self.run_inner(on_command, on_state, Some(mgmt)).await
     }
 
@@ -2167,7 +2178,7 @@ impl PluginClient {
     ) -> Result<()>
     where
         F: Fn(String, Value) + Send + Sync + 'static,
-        S: Fn(String, Value) + Send + Sync + 'static,
+        S: Fn(String, Value, bool) + Send + Sync + 'static,
     {
         let plugin_id = self.config.plugin_id.clone();
         let subs = Arc::clone(&self.subscriptions);
@@ -2438,7 +2449,7 @@ impl PluginClient {
                     {
                         let device_id = parts[2].to_string();
                         match serde_json::from_slice::<Value>(&p.payload) {
-                            Ok(state) => on_state(device_id, state),
+                            Ok(state) => on_state(device_id, state, p.retain),
                             Err(e) => warn!(topic = %p.topic, error = %e, "Non-JSON state payload"),
                         }
                         continue;
@@ -2455,7 +2466,7 @@ impl PluginClient {
                     {
                         let device_id = parts[2].to_string();
                         match serde_json::from_slice::<Value>(&p.payload) {
-                            Ok(state) => on_state(device_id, state),
+                            Ok(state) => on_state(device_id, state, p.retain),
                             Err(e) => {
                                 warn!(topic = %p.topic, error = %e, "Non-JSON state/partial payload")
                             }
@@ -2683,11 +2694,42 @@ async fn dispatch_management_cmd(
         if let Some(o) = with_file.as_object_mut() {
             o.insert("file_path".into(), json!(path.display().to_string()));
         }
-        let reply = Box::pin(dispatch_action(mgmt, client, &with_file)).await;
+        let reply = Box::pin(dispatch_guarded(mgmt, client, with_file)).await;
         let _ = std::fs::remove_file(&path);
         return reply;
     }
-    dispatch_action(mgmt, client, cmd).await
+    dispatch_guarded(mgmt, client, cmd.clone()).await
+}
+
+/// Run [`dispatch_action`] on a task of its own, so a plugin handler that
+/// panics (custom, async or `api_access`) still gets the request an error
+/// reply, rather than leaving core to wait out its timeout.
+async fn dispatch_guarded(mgmt: &ManagementHandle, client: &AsyncClient, cmd: Value) -> Value {
+    let action = cmd["action"].as_str().unwrap_or("").to_string();
+    // No plugin code runs answering these (a streaming action's handler has
+    // its own task), so they answer as promptly as they always have.
+    if matches!(action.as_str(), "cancel" | "respond")
+        || mgmt.streaming_actions.contains_key(&action)
+    {
+        return dispatch_action(mgmt, client, &cmd).await;
+    }
+    let request_id = cmd["request_id"].as_str().unwrap_or("").to_string();
+    let (mgmt, client) = (mgmt.clone(), client.clone());
+    match tokio::spawn(async move { dispatch_action(&mgmt, &client, &cmd).await }).await {
+        Ok(reply) => reply,
+        Err(e) => {
+            if e.is_panic() {
+                error!(action = %action, request_id = %request_id, "A management handler panicked");
+            } else {
+                error!(action = %action, request_id = %request_id, error = %e, "A management handler was stopped");
+            }
+            json!({
+                "request_id": request_id,
+                "status": "error",
+                "error": format!("the plugin failed while handling {action}"),
+            })
+        }
+    }
 }
 
 async fn dispatch_action(mgmt: &ManagementHandle, client: &AsyncClient, cmd: &Value) -> Value {
@@ -2893,7 +2935,17 @@ async fn dispatch_streaming_action(
     let client_clone = client.clone();
 
     tokio::spawn(async move {
-        let result = handler(ctx, params).await;
+        // On a task of its own, so a handler that panics still ends its
+        // stream with an error, and leaves the registry, rather than leaving
+        // the caller waiting on a stream nobody will finish.
+        let result = match tokio::spawn(handler(ctx, params)).await {
+            Ok(result) => result,
+            Err(e) if e.is_panic() => {
+                error!(request_id = %rid_clone, "A streaming action panicked");
+                Err(anyhow::anyhow!("the action panicked"))
+            }
+            Err(e) => Err(anyhow::anyhow!("the action was stopped: {e}")),
+        };
         streaming::finalize_stream(
             &client_clone,
             &topic_clone,
@@ -3370,6 +3422,46 @@ mod async_and_files_tests {
         assert_eq!(out["status"], "error");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A handler that panics still answers its request, with an error that
+    /// names the action, and the next request is answered as usual.
+    #[tokio::test]
+    async fn a_handler_that_panics_still_gets_an_error_reply() {
+        let mgmt = bare()
+            .with_async_handler(|cmd| {
+                (cmd["action"] == "boom_async").then(|| {
+                    Box::pin(async {
+                        if true {
+                            panic!("async handler blew up");
+                        }
+                        json!({})
+                    }) as AsyncActionFuture
+                })
+            })
+            .with_custom_handler(|cmd| match cmd["action"].as_str() {
+                Some("boom_sync") => panic!("custom handler blew up"),
+                Some("fine") => Some(json!({ "status": "ok" })),
+                _ => None,
+            });
+        let c = client();
+        for (action, rid) in [("boom_async", "a1"), ("boom_sync", "s1")] {
+            let r = tokio::time::timeout(
+                Duration::from_secs(5),
+                dispatch_management_cmd(&mgmt, &c, &json!({ "action": action, "request_id": rid })),
+            )
+            .await
+            .expect("a reply, not a hang");
+            assert_eq!(r["status"], "error", "{action}: {r}");
+            assert_eq!(r["request_id"], rid);
+            assert_eq!(
+                r["error"],
+                format!("the plugin failed while handling {action}")
+            );
+        }
+        let r = dispatch_management_cmd(&mgmt, &c, &json!({ "action": "fine", "request_id": "f" }))
+            .await;
+        assert_eq!(r["status"], "ok");
+    }
 }
 
 #[cfg(test)]
@@ -3500,6 +3592,42 @@ mod api_access_and_caller_tests {
         let caller = caller.unwrap();
         assert_eq!(caller.username.as_deref(), Some("ann"));
         assert_eq!(params, json!({ "text": "hi" }));
+    }
+
+    /// A streaming action that panics still ends its stream, with an error,
+    /// and is no longer listed as running.
+    #[tokio::test]
+    async fn a_panicking_stream_is_ended_with_an_error() {
+        let action =
+            StreamingAction::new("boom", |_ctx, _params| async move { panic!("plugin bug") });
+        let mgmt = bare().with_streaming_action(action);
+        let (tx, rx) = flume::unbounded();
+        let client = AsyncClient::from_senders(tx);
+        let r = dispatch_management_cmd(
+            &mgmt,
+            &client,
+            &json!({ "action": "boom", "request_id": "s9" }),
+        )
+        .await;
+        assert_eq!(r["status"], "accepted");
+        let mut terminal = None;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            terminal = rx.try_iter().find_map(|req| match req {
+                rumqttc::Request::Publish(p) if !p.payload.is_empty() => {
+                    serde_json::from_slice::<Value>(&p.payload).ok()
+                }
+                _ => None,
+            });
+            if terminal.is_some() {
+                break;
+            }
+        }
+        let terminal = terminal.expect("the stream must end");
+        assert_eq!(terminal["stage"], "error");
+        assert!(terminal["message"].as_str().unwrap().contains("panicked"));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(mgmt.active_streams.lock().unwrap().is_empty());
     }
 
     /// Immediate actions read the caller from the command they are given.
@@ -3824,6 +3952,32 @@ mod robustness_tests {
             }
             other => panic!("expected a publish, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn an_unregistered_device_s_alerts_are_cleared_and_not_held() {
+        let (tx, rx) = flume::unbounded();
+        let mut p = DevicePublisher::test_instance("plugin.test");
+        p.client = AsyncClient::from_senders(tx);
+        let alert: hc_types::alert::PluginAlert =
+            serde_json::from_value(json!({"topic": "low_battery", "reason": "Low"})).unwrap();
+        p.set_alerts("lock.a", &[alert]).await.unwrap();
+        assert!(p
+            .alerts
+            .lock()
+            .unwrap()
+            .contains_key("homecore/devices/lock.a/alerts"));
+        let _ = rx.drain();
+
+        p.unregister_device("plugin.test", "lock.a").await.unwrap();
+
+        // Not said again on the next reconnect.
+        assert!(p.alerts.lock().unwrap().is_empty());
+        let cleared = rx.try_iter().any(|r| {
+            matches!(r, Request::Publish(pb)
+                if pb.topic == "homecore/devices/lock.a/alerts" && pb.retain && pb.payload.is_empty())
+        });
+        assert!(cleared, "the retained alerts must be cleared");
     }
 
     #[tokio::test]

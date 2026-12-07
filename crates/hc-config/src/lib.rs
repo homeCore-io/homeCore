@@ -303,7 +303,7 @@ pub fn default_battery_recover() -> f64 {
     5.0
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct StorageSection {
     /// Path to the redb state database.
@@ -314,6 +314,28 @@ pub struct StorageSection {
     /// Default: `{base_dir}/data/history.db`
     #[serde(default)]
     pub history_db_path: String,
+    /// Days of device state history to keep. Older rows are deleted at
+    /// startup and then about once an hour.
+    ///
+    /// Default 30. `0` keeps history forever, and so does a value too large
+    /// for its cutoff date to exist. Read at startup: a change applies after
+    /// a restart.
+    #[serde(default = "default_history_retention_days")]
+    pub history_retention_days: u32,
+}
+
+impl Default for StorageSection {
+    fn default() -> Self {
+        Self {
+            state_db_path: String::new(),
+            history_db_path: String::new(),
+            history_retention_days: default_history_retention_days(),
+        }
+    }
+}
+
+pub fn default_history_retention_days() -> u32 {
+    30
 }
 
 impl StorageSection {

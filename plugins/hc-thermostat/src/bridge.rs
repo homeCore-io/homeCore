@@ -23,8 +23,9 @@ pub const TICK: Duration = Duration::from_secs(10);
 
 /// One input for the actor.
 pub enum Event {
-    /// `homecore/devices/{id}/state` (or `/state/partial`) of a subscribed device.
-    State(String, Value),
+    /// `homecore/devices/{id}/state` (or `/state/partial`) of a subscribed
+    /// device, and whether it was the broker's retained copy.
+    State(String, Value, bool),
     /// `homecore/devices/{id}/availability` of a subscribed device.
     Availability(String, bool),
     /// `homecore/devices/{id}/schema` of a subscribed device.
@@ -200,7 +201,7 @@ impl Bridge {
     async fn handle(&mut self, ev: Event) -> Option<oneshot::Sender<()>> {
         let now = Utc::now();
         match ev {
-            Event::State(id, p) => self.ctl.on_state(&id, &p, now),
+            Event::State(id, p, retained) => self.ctl.on_state_retained(&id, &p, retained, now),
             Event::Availability(id, online) => self.ctl.on_availability(&id, online, now),
             Event::Schema(id, s) => self.ctl.on_schema(&id, &s),
             Event::Command(id, p) => self.ctl.on_command(&id, &p, now),

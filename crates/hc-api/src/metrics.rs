@@ -50,10 +50,11 @@ pub struct MetricsCollector {
     /// (`events_stream` or `logs_stream`). OPS-1 piece 4.
     pub ws_connects_total: IntCounterVec,
     /// WebSocket disconnect events, labelled by `endpoint` and the
-    /// disconnect `reason` (one of the seven categories from OPS-1
-    /// piece 1: `client_close`, `socket_closed`, `recv_error`,
+    /// disconnect `reason`: `client_close`, `socket_closed`, `recv_error`,
     /// `pong_timeout`, `ping_send_failed`, `event_send_failed`,
-    /// `bus_closed`). The reason label is what makes a disconnect
+    /// `history_send_failed`, `snapshot_failed`, `send_timeout` (a client
+    /// that stopped reading), `token_expired`, `token_revoked`,
+    /// `bus_closed`. The reason label is what makes a disconnect
     /// storm alertable — `rate(homecore_ws_disconnects_total
     /// {reason="pong_timeout"}[5m])` flags a network/proxy issue
     /// distinct from `reason="client_close"` (operator-driven tabs
