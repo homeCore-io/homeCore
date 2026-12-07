@@ -121,6 +121,7 @@ paths:
         it was when it signed in, when that was, and when it last refreshed.
         Your own only. Tokens from before 0.1.83 have no start time.
         `current` (since 0.1.84) marks the session the request came from.
+        An API key has no sessions and gets `[]`, not its maker's.
       tags: [auth]
       security:
         - bearerAuth: []
@@ -200,7 +201,7 @@ paths:
         "204":
           description: Ended
         "404":
-          description: No such session of yours
+          description: No such session of yours — always, for an API key
 
   /auth/sessions/end-all:
     post:

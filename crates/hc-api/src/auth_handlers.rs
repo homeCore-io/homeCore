@@ -214,11 +214,15 @@ pub async fn login(
 /// `GET /api/v1/auth/sessions` — where you're signed in: each browser or app
 /// holding a refresh token of yours, by what it said it was and when it
 /// signed in. Your own only; an admin sees theirs too.
+///
+/// A person's, that is: an API key names the person who made it, but it is
+/// not them and has no sessions. Read as its maker, a display key on a wall
+/// tablet listed where the admin who set it up was signed in.
 pub async fn list_sessions(
     State(s): State<AppState>,
     AuthUser(claims): AuthUser,
 ) -> impl IntoResponse {
-    let Some(uid) = claims.actor().effective_uid() else {
+    let Some(uid) = claims.actor().effective_uid().filter(|_| claims.actor().is_user()) else {
         return Json(json!([])).into_response();
     };
     let now = chrono::Utc::now();
@@ -252,12 +256,18 @@ pub async fn list_sessions(
 
 /// `DELETE /api/v1/auth/sessions/{id}` — end one, at once: it can't refresh,
 /// and its access tokens stop working now.
+///
+/// Only a person's own: a key is not its maker (see [`list_sessions`]), so a
+/// display key can't sign the admin who made it out.
 pub async fn end_session(
     State(s): State<AppState>,
     AuthUser(claims): AuthUser,
     Path(id): Path<Uuid>,
 ) -> impl IntoResponse {
-    let uid = claims.actor().effective_uid();
+    let uid = claims
+        .actor()
+        .effective_uid()
+        .filter(|_| claims.actor().is_user());
     let sid = match s.store.get_refresh_by_id(id).await {
         Ok(Some(r)) if Some(r.user_id) == uid => r.session(),
         Ok(_) => {
@@ -1638,5 +1648,63 @@ mod people_tests {
         assert_eq!(st, StatusCode::NO_CONTENT);
         let (_, users) = call(&h.app, "GET", "/auth/users", &admin, json!({})).await;
         assert_eq!(row(&users), json!(false));
+    }
+
+    /// Sessions are a person's. A key names the person who made it, and the
+    /// session routes read that as the caller's own identity: a wall tablet's
+    /// display key could list where the admin who set it up is signed in, and
+    /// sign them out of any of it.
+    #[tokio::test]
+    async fn a_key_cannot_see_or_end_its_makers_sessions() {
+        let h = house(&[("ada", Role::Admin)]).await;
+        let ada = &h.people[0];
+        let admin = h.token(ada);
+        let id = Uuid::new_v4();
+        h.store
+            .create_refresh_token(&RefreshTokenRecord {
+                id,
+                user_id: ada.id,
+                prefix: "sessiontest1".into(),
+                hash: "x".into(),
+                parent_id: None,
+                created_at: Utc::now(),
+                used_at: None,
+                expires_at: Utc::now() + chrono::Duration::days(1),
+                revoked_at: None,
+                user_agent: "laptop".into(),
+                session_started: Some(Utc::now()),
+                session_id: Some(id),
+            })
+            .await
+            .unwrap();
+        let (st, mine) = call(&h.app, "GET", "/auth/sessions", &admin, json!(null)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(mine.as_array().unwrap().len(), 1, "her own are hers");
+
+        let (st, made) = call(
+            &h.app,
+            "POST",
+            "/displays",
+            &admin,
+            json!({"name": "Hall"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let key = made["token"].as_str().unwrap().to_string();
+
+        let (st, seen) = call(&h.app, "GET", "/auth/sessions", &key, json!(null)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(seen, json!([]), "a key has no sessions");
+        let (st, _) = call(
+            &h.app,
+            "DELETE",
+            &format!("/auth/sessions/{id}"),
+            &key,
+            json!(null),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let rec = h.store.get_refresh_by_id(id).await.unwrap().unwrap();
+        assert!(rec.revoked_at.is_none(), "her session goes on");
     }
 }
