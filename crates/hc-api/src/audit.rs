@@ -28,7 +28,12 @@ pub fn entry_from_claims(claims: &Claims, event_type: impl Into<String>) -> Audi
     // made from a trusted address across the network read as a local one, and
     // `actor_type=ip_whitelist` found nothing. `whitelist_claims` marks them.
     if is_whitelist(claims, &actor) {
-        return AuditEntry::success(AuditActorType::IpWhitelist, None, "ip_whitelist", event_type);
+        return AuditEntry::success(
+            AuditActorType::IpWhitelist,
+            None,
+            "ip_whitelist",
+            event_type,
+        );
     }
     let actor_type = actor_type_of(&actor);
     let actor_id = match &actor {

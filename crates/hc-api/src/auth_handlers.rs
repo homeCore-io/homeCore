@@ -222,7 +222,11 @@ pub async fn list_sessions(
     State(s): State<AppState>,
     AuthUser(claims): AuthUser,
 ) -> impl IntoResponse {
-    let Some(uid) = claims.actor().effective_uid().filter(|_| claims.actor().is_user()) else {
+    let Some(uid) = claims
+        .actor()
+        .effective_uid()
+        .filter(|_| claims.actor().is_user())
+    else {
         return Json(json!([])).into_response();
     };
     let now = chrono::Utc::now();
@@ -1681,14 +1685,7 @@ mod people_tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(mine.as_array().unwrap().len(), 1, "her own are hers");
 
-        let (st, made) = call(
-            &h.app,
-            "POST",
-            "/displays",
-            &admin,
-            json!({"name": "Hall"}),
-        )
-        .await;
+        let (st, made) = call(&h.app, "POST", "/displays", &admin, json!({"name": "Hall"})).await;
         assert_eq!(st, StatusCode::CREATED);
         let key = made["token"].as_str().unwrap().to_string();
 

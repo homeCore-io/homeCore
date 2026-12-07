@@ -607,7 +607,10 @@ mod expiry_tests {
             .body(Body::from(body.to_string()))
             .unwrap();
         req.extensions_mut()
-            .insert(ConnectInfo(std::net::SocketAddr::from(([10, 9, 8, 7], 1234))));
+            .insert(ConnectInfo(std::net::SocketAddr::from((
+                [10, 9, 8, 7],
+                1234,
+            ))));
         let res = app.clone().oneshot(req).await.unwrap();
         let status = res.status();
         let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
