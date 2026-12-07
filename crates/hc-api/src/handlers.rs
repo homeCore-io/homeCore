@@ -3134,15 +3134,27 @@ pub async fn create_automation(
     }
 
     // Update live engine handle immediately (don't wait for watcher).
-    if let Some(rh) = &s.source_rules_handle {
-        rh.write().await.push(rule.clone());
-    }
-    if let Some(rh) = &s.rules_handle {
-        rh.write().await.push(compiled_rule);
-    }
+    hold_rules(&s, std::slice::from_ref(&rule), vec![compiled_rule]).await;
 
     announce_rules(&s, &[rule.id]).await;
     (StatusCode::CREATED, Json(json!(rule))).into_response()
+}
+
+/// Give the engine rules whose files the API has just written: `rules` as
+/// written, `compiled` as they run. Each goes in place of the rule with its
+/// id, else at the end.
+///
+/// In place, never appended: the file lands whole in one rename, and the
+/// watcher reloads it 200 ms later. When the write's last sync to disk took
+/// longer than that, the watcher had already added the rule, the API added it
+/// again, and the rule ran twice on every trigger until homeCore restarted.
+async fn hold_rules(s: &AppState, rules: &[Rule], compiled: Vec<Rule>) {
+    if let Some(rh) = &s.source_rules_handle {
+        hc_core::rule_loader::upsert_rules(&mut *rh.write().await, rules.iter().cloned());
+    }
+    if let Some(rh) = &s.rules_handle {
+        hc_core::rule_loader::upsert_rules(&mut *rh.write().await, compiled);
+    }
 }
 
 /// A rule's id, from the path.
@@ -4541,12 +4553,12 @@ pub async fn import_automations(
     _: AutomationsWrite,
     Json(rules): Json<Vec<Rule>>,
 ) -> impl IntoResponse {
-    let Some(source_rh) = &s.source_rules_handle else {
+    if s.source_rules_handle.is_none() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": "rule engine not available" })),
         );
-    };
+    }
 
     // ── Phase 1: validate everything, write nothing ──────────────────────
     //
@@ -4641,12 +4653,12 @@ pub async fn import_automations(
     // One lock acquisition each, so a concurrent reader sees the batch whole
     // or not at all rather than catching it partway through.
     let saved: Vec<Rule> = prepared.iter().map(|(rule, _)| rule.clone()).collect();
-    source_rh.write().await.extend(saved.iter().cloned());
-    if let Some(rh) = &s.rules_handle {
-        rh.write()
-            .await
-            .extend(prepared.into_iter().map(|(_, compiled)| compiled));
-    }
+    hold_rules(
+        &s,
+        &saved,
+        prepared.into_iter().map(|(_, compiled)| compiled).collect(),
+    )
+    .await;
 
     announce_rules(&s, &saved.iter().map(|r| r.id).collect::<Vec<_>>()).await;
     (
@@ -7566,10 +7578,10 @@ pub async fn clone_automation(
         }
     }
 
-    source_rh.write().await.push(cloned.clone());
+    hc_core::rule_loader::upsert_rules(&mut *source_rh.write().await, [cloned.clone()]);
     if let Some(rh) = &s.rules_handle {
         match rule_resolver::compile_rule_for_store(&s.store, &cloned).await {
-            Ok(compiled) => rh.write().await.push(compiled),
+            Ok(compiled) => hc_core::rule_loader::upsert_rules(&mut *rh.write().await, [compiled]),
             Err(e) => {
                 return (
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -10845,5 +10857,57 @@ mod system_status_tests {
         assert_eq!(status(s.clone()).await["history_retention_days"], json!(0));
         let s = s.with_history_retention_days(7);
         assert_eq!(status(s).await["history_retention_days"], json!(7));
+    }
+}
+
+#[cfg(test)]
+mod hold_rules_tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::sync::RwLock;
+
+    fn rule(id: Uuid, name: &str) -> Rule {
+        serde_json::from_value(json!({
+            "id": id, "name": name, "enabled": true, "priority": 0,
+            "trigger": "ManualTrigger", "conditions": [], "actions": []
+        }))
+        .expect("a rule")
+    }
+
+    /// The watcher can load a rule the API just wrote before the API gets
+    /// to it (the write's last sync to disk outlasting the watcher's 200 ms
+    /// wait). The API's copy then replaces the watcher's: held twice, the
+    /// rule ran twice on every trigger until homeCore restarted.
+    #[tokio::test]
+    async fn a_rule_the_watcher_loaded_first_is_held_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = hc_state::StateStore::open(
+            dir.path().join("state.redb").to_str().unwrap(),
+            dir.path().join("history.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let id = Uuid::new_v4();
+        let loaded = rule(id, "Garage close");
+        let source = Arc::new(RwLock::new(vec![loaded.clone()]));
+        let live = Arc::new(RwLock::new(vec![loaded.clone()]));
+        let s = AppState::new(crate::AppStateParams {
+            source_rules_handle: Some(Arc::clone(&source)),
+            rules_handle: Some(Arc::clone(&live)),
+            ..crate::AppStateParams::new(
+                store,
+                hc_core::EventBus::new(16),
+                hc_auth::JwtService::new_hs256(b"test-secret-key-32-bytes-minimum!", 24),
+            )
+        });
+
+        let other = rule(Uuid::new_v4(), "Another");
+        hold_rules(&s, &[loaded.clone(), other.clone()], vec![loaded, other]).await;
+
+        for list in [&source, &live] {
+            let ids: Vec<Uuid> = list.read().await.iter().map(|r| r.id).collect();
+            assert_eq!(ids.iter().filter(|i| **i == id).count(), 1, "{ids:?}");
+            assert_eq!(ids.len(), 2, "{ids:?}");
+        }
     }
 }

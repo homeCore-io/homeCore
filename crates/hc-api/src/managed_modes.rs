@@ -328,12 +328,12 @@ pub async fn install_managed_rules(
     {
         let mut current = source_handle.write().await;
         current.retain(|rule| !old_ids.contains(&rule.id));
-        current.extend(rules.iter().cloned());
+        hc_core::rule_loader::upsert_rules(&mut current, rules.iter().cloned());
     }
     {
         let mut current = compiled_handle.write().await;
         current.retain(|rule| !old_ids.contains(&rule.id));
-        current.extend(compiled_rules);
+        hc_core::rule_loader::upsert_rules(&mut current, compiled_rules);
     }
 
     for id in old_rule_ids {

@@ -616,6 +616,22 @@ async fn surgical_reload(
     true
 }
 
+/// Put each of `new_rules` into `rules`: in place of the rule with its id,
+/// or at the end when there is none.
+///
+/// For the API, which writes a rule's file and then adds the rule itself
+/// rather than waiting for the watcher. The file lands whole (one rename), so
+/// the watcher can load it first; appending after that held the rule twice,
+/// and it ran twice, until the next restart.
+pub fn upsert_rules(rules: &mut Vec<Rule>, new_rules: impl IntoIterator<Item = Rule>) {
+    for rule in new_rules {
+        match rules.iter().position(|r| r.id == rule.id) {
+            Some(i) => rules[i] = rule,
+            None => rules.push(rule),
+        }
+    }
+}
+
 /// Merge `new_rules` and remove `removed_ids` into the live `rules` slice.
 ///
 /// Rules in `new_rules` with a matching ID replace the existing entry;
@@ -837,5 +853,30 @@ mod watcher_tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names.len(), 1, "a temporary was left behind: {names:?}");
+    }
+}
+
+#[cfg(test)]
+mod upsert_tests {
+    use super::*;
+
+    fn rule(id: uuid::Uuid, name: &str) -> Rule {
+        let text = format!(
+            r#"Rule(id: "{id}", name: "{name}", enabled: true, priority: 0, trigger: ManualTrigger, actions: [])"#
+        );
+        ron::from_str(&text).expect("a rule")
+    }
+
+    /// A rule the watcher loaded first is replaced, not held twice: twice
+    /// held, it ran twice on every trigger.
+    #[test]
+    fn a_rule_already_held_is_replaced_not_added_again() {
+        let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let mut rules = vec![rule(a, "as the watcher loaded it")];
+        upsert_rules(&mut rules, [rule(a, "as the API wrote it"), rule(b, "new")]);
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].id, a);
+        assert_eq!(rules[0].name, "as the API wrote it");
+        assert_eq!(rules[1].id, b);
     }
 }
