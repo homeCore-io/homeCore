@@ -132,18 +132,22 @@ fn parse_since(s: &str) -> Result<DateTime<Utc>, String> {
     if let Ok(t) = DateTime::parse_from_rfc3339(s) {
         return Ok(t.with_timezone(&Utc));
     }
-    let (num, unit) = s.split_at(s.len().saturating_sub(1));
+    // Split before the last character, not the last byte: `10µ` would panic.
+    let at = s.char_indices().last().map_or(0, |(i, _)| i);
+    let (num, unit) = s.split_at(at);
     let n: i64 = num
         .parse()
         .map_err(|_| format!("`{s}` is not like 10m, 2h, 1d or 2026-11-18T09:00:00Z"))?;
     let ago = match unit {
-        "s" => Duration::seconds(n),
-        "m" => Duration::minutes(n),
-        "h" => Duration::hours(n),
-        "d" => Duration::days(n),
+        "s" => Duration::try_seconds(n),
+        "m" => Duration::try_minutes(n),
+        "h" => Duration::try_hours(n),
+        "d" => Duration::try_days(n),
         _ => return Err(format!("`{s}` needs a unit: s, m, h or d")),
     };
-    Ok(Utc::now() - ago)
+    // Out of range (`99999999999d`) is an error to say, not a panic.
+    ago.and_then(|ago| Utc::now().checked_sub_signed(ago))
+        .ok_or_else(|| format!("`{s}` is too far back"))
 }
 
 fn line_time(line: &Value) -> Option<DateTime<Utc>> {
@@ -251,6 +255,10 @@ mod tests {
         );
         assert!(parse_since("10").is_err());
         assert!(parse_since("tomorrow").is_err());
+        // Neither panics: a unit that isn't one byte, a count out of range.
+        assert!(parse_since("10µ").is_err());
+        assert!(parse_since("99999999999999d").is_err());
+        assert!(parse_since("").is_err());
     }
 
     #[test]
