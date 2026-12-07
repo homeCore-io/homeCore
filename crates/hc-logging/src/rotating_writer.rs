@@ -211,11 +211,17 @@ fn open_append(path: &Path) -> io::Result<File> {
 /// Compute the current time-period string for the given rotation strategy.
 /// Returns an empty string for `Never` (time-based rotation disabled).
 fn period_str(rotation: &RotationStrategy) -> String {
-    let now = hc_time::now_local();
+    period_at(rotation, hc_time::now_local())
+}
+
+fn period_at<Tz: chrono::TimeZone>(rotation: &RotationStrategy, now: chrono::DateTime<Tz>) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
     match rotation {
         RotationStrategy::Hourly => now.format("%Y-%m-%d_%H").to_string(),
         RotationStrategy::Daily => now.format("%Y-%m-%d").to_string(),
-        RotationStrategy::Weekly => now.format("%Y-W%V").to_string(),
+        RotationStrategy::Weekly => now.format("%G-W%V").to_string(),
         RotationStrategy::Never => String::new(),
     }
 }
@@ -363,6 +369,20 @@ mod tests {
         );
         assert_eq!(std::fs::read(&earlier).unwrap(), b"earlier");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A week is the ISO week, of the ISO year: the days of one week across
+    /// New Year are one period, not two (`%Y` split them and named the
+    /// first days of January after the year before's last week).
+    #[test]
+    fn a_week_across_new_year_is_one_period() {
+        use chrono::TimeZone;
+        let at = |y, m, d| chrono::Utc.with_ymd_and_hms(y, m, d, 12, 0, 0).unwrap();
+        let week = |y, m, d| period_at(&RotationStrategy::Weekly, at(y, m, d));
+        assert_eq!(week(2026, 12, 31), "2026-W53");
+        assert_eq!(week(2027, 1, 1), "2026-W53");
+        assert_eq!(week(2025, 12, 29), "2026-W01");
+        assert_eq!(week(2026, 1, 1), "2026-W01");
     }
 
     /// An active file deleted from under the writer doesn't stop logging
