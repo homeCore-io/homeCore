@@ -134,16 +134,41 @@ impl HistoryStore {
         })
     }
 
-    /// Append a single attribute update.
+    /// Append a single attribute update, recorded now.
     pub fn append(&self, device_id: &str, attribute: &str, value: &JsonValue) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
-        let json = serde_json::to_string(value)?;
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO state_history (device_id, attribute, value, recorded_at) VALUES (?1, ?2, ?3, ?4)",
-            params![device_id, attribute, json, now],
-        )
-        .context("history insert failed")?;
+        self.append_batch(device_id, &[(attribute.to_string(), value.clone())], Utc::now())
+    }
+
+    /// Append what one report changed, recorded at `at` — when the report
+    /// arrived, not when the write got its turn — in one transaction.
+    ///
+    /// Each report's write is its own task, and two for one device can run in
+    /// either order: stamped at write time, the older reading could land with
+    /// the newer time and read as the device's latest. One transaction also
+    /// costs one sync to disk per report rather than one per attribute.
+    pub fn append_batch(
+        &self,
+        device_id: &str,
+        entries: &[(String, JsonValue)],
+        at: DateTime<Utc>,
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let at = at.to_rfc3339();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().context("history transaction failed")?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO state_history (device_id, attribute, value, recorded_at) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (attribute, value) in entries {
+                let json = serde_json::to_string(value)?;
+                stmt.execute(params![device_id, attribute, json, at])
+                    .context("history insert failed")?;
+            }
+        }
+        tx.commit().context("history commit failed")?;
         Ok(())
     }
 
@@ -323,6 +348,42 @@ mod tests {
                 recorded_at: base + chrono::Duration::minutes(i as i64),
             })
             .collect()
+    }
+
+    /// Two reports' writes can run in either order. The history must still
+    /// end on the later report's reading.
+    #[test]
+    fn a_report_is_recorded_when_it_arrived_not_when_it_was_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::open(dir.path().join("h.db").to_str().unwrap()).unwrap();
+        let first = Utc::now() - chrono::Duration::seconds(2);
+        let second = first + chrono::Duration::seconds(1);
+        // The later report's write gets there first.
+        store
+            .append_batch(
+                "t",
+                &[
+                    ("temperature".into(), json!(21)),
+                    ("humidity".into(), json!(40)),
+                ],
+                second,
+            )
+            .unwrap();
+        store
+            .append_batch("t", &[("temperature".into(), json!(20))], first)
+            .unwrap();
+
+        let window = (first - chrono::Duration::seconds(1), Utc::now());
+        let rows = store
+            .query("t", window.0, window.1, Some("temperature"), 10)
+            .unwrap();
+        assert_eq!(rows[0].value, json!(21), "newest first is the later report");
+        assert_eq!(rows[0].recorded_at, second);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            store.query("t", window.0, window.1, None, 10).unwrap().len(),
+            3
+        );
     }
 
     /// **The spike is the reason for the chart.** This house has a sensor

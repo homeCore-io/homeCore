@@ -1357,11 +1357,13 @@ impl StateBridge {
             return;
         }
 
+        // Stamped now, as the report arrives: these tasks can run out of
+        // order, and a time taken at write could put an older reading last.
+        let at = Utc::now();
         tokio::spawn(async move {
-            for (attribute, value) in entries {
-                if let Err(error) = store.append_history(&device_id, &attribute, &value).await {
-                    warn!(device_id, attribute, %error, "Failed to append state history");
-                }
+            let count = entries.len();
+            if let Err(error) = store.append_history_batch(&device_id, entries, at).await {
+                warn!(device_id, count, %error, "Failed to append state history");
             }
         });
     }

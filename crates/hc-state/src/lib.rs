@@ -818,6 +818,19 @@ impl StateStore {
         tokio::task::spawn_blocking(move || store.append(&did, &attr, &val)).await?
     }
 
+    /// What one report changed, recorded at `at` (when it arrived), in one
+    /// transaction. See [`HistoryStore::append_batch`].
+    pub async fn append_history_batch(
+        &self,
+        device_id: &str,
+        entries: Vec<(String, serde_json::Value)>,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<()> {
+        let store = Arc::clone(&self.history);
+        let did = device_id.to_string();
+        tokio::task::spawn_blocking(move || store.append_batch(&did, &entries, at)).await?
+    }
+
     pub async fn query_history(
         &self,
         device_id: &str,
