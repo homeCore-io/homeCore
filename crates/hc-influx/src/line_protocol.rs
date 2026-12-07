@@ -97,6 +97,9 @@ fn format_float(x: f64) -> String {
 fn write_escaped_measurement(out: &mut String, s: &str) {
     for c in s.chars() {
         match c {
+            // Line protocol has no newline in a name: one ends the line, and
+            // Influx refuses the whole batch, every other point with it.
+            '\n' | '\r' => out.push_str("\\ "),
             ',' | ' ' => {
                 out.push('\\');
                 out.push(c);
@@ -116,6 +119,8 @@ fn write_tag(out: &mut String, key: &str, value: &str) {
 fn write_escaped_tag(out: &mut String, s: &str) {
     for c in s.chars() {
         match c {
+            // As for a measurement: a newline would end the line.
+            '\n' | '\r' => out.push_str("\\ "),
             ',' | '=' | ' ' => {
                 out.push('\\');
                 out.push(c);
@@ -211,5 +216,31 @@ mod tests {
         };
         let line = build_point("m", &t, &json!(1.0), ts()).unwrap();
         assert!(line.contains(r"device_id=a\,b\ c\=d"));
+    }
+}
+
+#[cfg(test)]
+mod newline_tests {
+    use super::*;
+    use chrono::TimeZone;
+    use serde_json::json;
+
+    /// A newline from a plugin's attribute name or device id ended the line;
+    /// Influx then refused the whole batch, every other device's points too.
+    #[test]
+    fn a_newline_in_a_name_stays_on_one_line() {
+        let t = DeviceTags {
+            device_id: "a\nb",
+            area: None,
+            plugin_id: None,
+            device_type: None,
+        };
+        let at = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap();
+        let line = build_point("temp\r\nerature", &t, &json!(1.0), at).unwrap();
+        assert!(!line.contains('\n') && !line.contains('\r'), "{line:?}");
+        assert_eq!(
+            line,
+            r"temp\ \ erature,device_id=a\ b value=1.0 1704067200000000000"
+        );
     }
 }

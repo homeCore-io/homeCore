@@ -149,27 +149,39 @@ impl MqttClient {
             match self.eventloop.poll().await {
                 Ok(rumqttc::Event::Incoming(Packet::ConnAck(_))) => {
                     info!("MQTT connected; subscribing");
-                    for filter in subscription_filters(&self.extra_subscriptions) {
-                        info!(%filter, "Subscribing to topic filter");
-                        // QoS 0, not 1. rumqttd gives a new subscription its
-                        // retained messages in one batch and drops what doesn't
-                        // fit; at QoS 1 the batch is its in-flight window, a
-                        // constant 100, so a restart lost every retained state,
-                        // availability and plugin manifest past the hundredth.
-                        // At QoS 0 it is `max_outgoing_packet_count`, which
-                        // hc-broker sets. On loopback the ack adds nothing, and
-                        // rumqttd still reads QoS 0 from its log at the
-                        // client's pace, so a busy moment drops nothing.
-                        self.client
-                            .subscribe(&filter, QoS::AtMostOnce)
-                            .await
-                            .with_context(|| format!("subscribe to {filter} failed"))?;
-                    }
-                    // Signal that the client is subscribed and ready.
-                    // Only fires on the first connect; ignored on reconnects.
-                    if let Some(tx) = self.ready_tx.take() {
-                        let _ = tx.send(());
-                    }
+                    // Queued from another task, never awaited here. A
+                    // subscribe waits for room in the request queue, and only
+                    // this loop's `poll` empties it: publishes made while the
+                    // broker was away can fill it, and waiting here then left
+                    // core connected and deaf for good.
+                    let client = self.client.clone();
+                    let filters = subscription_filters(&self.extra_subscriptions);
+                    // Fires only on the first connect; reconnects have none.
+                    let ready = self.ready_tx.take();
+                    tokio::spawn(async move {
+                        for filter in filters {
+                            info!(%filter, "Subscribing to topic filter");
+                            // QoS 0, not 1. rumqttd gives a new subscription
+                            // its retained messages in one batch and drops
+                            // what doesn't fit; at QoS 1 the batch is its
+                            // in-flight window, a constant 100, so a restart
+                            // lost every retained state, availability and
+                            // plugin manifest past the hundredth. At QoS 0 it
+                            // is `max_outgoing_packet_count`, which hc-broker
+                            // sets. On loopback the ack adds nothing, and
+                            // rumqttd still reads QoS 0 from its log at the
+                            // client's pace, so a busy moment drops nothing.
+                            if let Err(e) = client.subscribe(&filter, QoS::AtMostOnce).await {
+                                // The event loop has gone; nothing to subscribe for.
+                                error!(%filter, error = %e, "MQTT subscribe failed");
+                                return;
+                            }
+                        }
+                        // Subscribed and ready.
+                        if let Some(tx) = ready {
+                            let _ = tx.send(());
+                        }
+                    });
                 }
 
                 Ok(rumqttc::Event::Incoming(Packet::Publish(p))) => {
@@ -336,5 +348,71 @@ mod subscription_tests {
         assert!(!filter_covers("a/+/c", "a/#"));
         assert!(!filter_covers("a/b", "a/b/c"));
         assert!(!filter_covers("#", "$SYS/#"));
+    }
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Read one MQTT packet: its type nibble, discarding its body.
+    async fn read_packet(sock: &mut tokio::net::TcpStream) -> std::io::Result<u8> {
+        let first = sock.read_u8().await?;
+        let (mut len, mut shift) = (0usize, 0);
+        loop {
+            let b = sock.read_u8().await?;
+            len |= ((b & 0x7f) as usize) << shift;
+            if b & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        let mut body = vec![0; len];
+        sock.read_exact(&mut body).await?;
+        Ok(first >> 4)
+    }
+
+    /// Publishes made while the broker was away fill the client's request
+    /// queue. On the next CONNACK the subscriptions must still go out:
+    /// awaiting room in that queue from inside the loop that empties it
+    /// left core connected and deaf for good.
+    #[tokio::test]
+    async fn a_full_request_queue_does_not_stop_the_subscriptions() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (client, _rx) = MqttClient::new(MqttClientConfig {
+            broker_port: port,
+            client_id: "test.core".into(),
+            ..Default::default()
+        });
+        let handle = client.publish_handle();
+        // What other tasks queued while the broker was down: the queue is full.
+        for i in 0..256 {
+            handle
+                .publish(&format!("homecore/devices/d{i}/cmd"), b"{}".to_vec())
+                .await
+                .unwrap();
+        }
+
+        let broker = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            assert_eq!(read_packet(&mut sock).await.unwrap(), 1, "CONNECT");
+            sock.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
+            loop {
+                if read_packet(&mut sock).await.unwrap() == 8 {
+                    return; // SUBSCRIBE
+                }
+            }
+        });
+        let run = tokio::spawn(client.run());
+
+        let heard = tokio::time::timeout(std::time::Duration::from_secs(5), broker).await;
+        run.abort();
+        assert!(
+            heard.is_ok(),
+            "the client never subscribed after connecting"
+        );
     }
 }
