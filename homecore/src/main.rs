@@ -1404,6 +1404,7 @@ async fn main() -> Result<()> {
     .with_warn_log(warn_log)
     .with_unit_conversions(unit_conversions)
     .with_homecore_config_path(config_path.clone())
+    .with_history_retention_days(config.storage.history_retention_days)
     // Inject the binary crate's CARGO_PKG_VERSION so /health,
     // /system/status, and /system/versions all report the homecore
     // version, not hc-api's. Without this override, AppState defaults

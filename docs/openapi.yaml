@@ -9603,6 +9603,10 @@ paths:
                   history_db_bytes:
                     type: integer
                     description: Size of history.db on disk (0 if backup paths unconfigured)
+                  history_retention_days:
+                    type: integer
+                    minimum: 0
+                    description: Days of device history kept (`[storage] history_retention_days`); 0 keeps all of it. Readings further back than this have been deleted.
                   timezone:
                     type: string
                     description: Configured IANA timezone (e.g. `America/New_York`)

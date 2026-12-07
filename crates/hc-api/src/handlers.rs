@@ -337,6 +337,8 @@ pub async fn system_status(State(s): State<AppState>) -> impl IntoResponse {
         "plugins_active":    plugins_active,
         "state_db_bytes":    state_db_bytes,
         "history_db_bytes":  history_db_bytes,
+        // Days of device history kept; 0 keeps all of it.
+        "history_retention_days": s.history_retention_days,
         "timezone":          hc_time::configured_tz().to_string(),
         "temperature_unit":  hc_core::household::temperature_unit(),
         "last_backup_at":    last_backup_at,
@@ -10801,5 +10803,47 @@ user_key = "PUSH-USER"
         let (st, body) = call(&app, "PUT", &admin, json!({ "raw": raw })).await;
         assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(std::fs::read_to_string(&config).unwrap(), CONFIG);
+    }
+}
+
+#[cfg(test)]
+mod system_status_tests {
+    use super::*;
+
+    async fn state() -> (tempfile::TempDir, AppState) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = hc_state::StateStore::open(
+            dir.path().join("state.redb").to_str().unwrap(),
+            dir.path().join("history.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let jwt = hc_auth::JwtService::new_hs256(b"test-secret-key-32-bytes-minimum!", 24);
+        let state = AppState::new(crate::AppStateParams::new(
+            store,
+            hc_core::EventBus::new(16),
+            jwt,
+        ));
+        (dir, state)
+    }
+
+    async fn status(s: AppState) -> Value {
+        let res = system_status(State(s)).await.into_response();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// Anyone signed in learns how far back history goes, so an app can say
+    /// why an older chart is empty.
+    #[tokio::test]
+    async fn status_says_how_long_history_is_kept() {
+        let (_dir, s) = state().await;
+        assert_eq!(status(s.clone()).await["history_retention_days"], json!(30));
+        let s = s.with_history_retention_days(0);
+        assert_eq!(status(s.clone()).await["history_retention_days"], json!(0));
+        let s = s.with_history_retention_days(7);
+        assert_eq!(status(s).await["history_retention_days"], json!(7));
     }
 }

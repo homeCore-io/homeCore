@@ -435,6 +435,10 @@ pub struct AppState {
     /// — that's homecore's binary version. See HEALTH-VERSION-SOURCE-1
     /// in `release_0_1_4.md` for the fragility this works around.
     pub homecore_version: &'static str,
+    /// `[storage] history_retention_days`: how many days of device history
+    /// are kept, 0 for all of it. Reported by `/system/status`, so an app can
+    /// say why a chart further back than that is empty.
+    pub history_retention_days: u32,
     /// Live registry of WebSocket connections (events_stream +
     /// logs_stream). Backs `GET /api/v1/ws/connections` so an operator
     /// can distinguish "one looping client" from "many churning
@@ -956,6 +960,7 @@ impl AppState {
             management_rpc: None,
             log_level_handle: None,
             homecore_version: env!("CARGO_PKG_VERSION"),
+            history_retention_days: hc_config::StorageSection::default().history_retention_days,
             ws_connections: ws::new_ws_connections(),
             streaming_registry: streaming::StreamingRegistry::new(),
             stream_cache: streaming::StreamCache::new(),
@@ -1148,6 +1153,12 @@ impl AppState {
 
     pub fn with_homecore_config_path(mut self, path: std::path::PathBuf) -> Self {
         self.homecore_config_path = Some(Arc::new(path));
+        self
+    }
+
+    /// How many days of device history are kept (0 for all of it).
+    pub fn with_history_retention_days(mut self, days: u32) -> Self {
+        self.history_retention_days = days;
         self
     }
 
