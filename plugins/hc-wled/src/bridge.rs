@@ -599,14 +599,15 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(30)).await;
         });
         let url = format!("ws://{addr}/ws");
-        let e = tokio::time::timeout(
+        let got = tokio::time::timeout(
             Duration::from_secs(5),
             connect_ws(&url, Duration::from_millis(200)),
         )
         .await
-        .expect("connecting must give up by itself")
-        .err()
-        .expect("not connected");
+        .expect("connecting must give up by itself");
+        let Err(e) = got else {
+            panic!("not connected");
+        };
         assert!(e.contains("no answer"), "{e}");
     }
 
