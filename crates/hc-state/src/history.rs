@@ -136,7 +136,11 @@ impl HistoryStore {
 
     /// Append a single attribute update, recorded now.
     pub fn append(&self, device_id: &str, attribute: &str, value: &JsonValue) -> Result<()> {
-        self.append_batch(device_id, &[(attribute.to_string(), value.clone())], Utc::now())
+        self.append_batch(
+            device_id,
+            &[(attribute.to_string(), value.clone())],
+            Utc::now(),
+        )
     }
 
     /// Append what one report changed, recorded at `at` — when the report
@@ -381,7 +385,10 @@ mod tests {
         assert_eq!(rows[0].recorded_at, second);
         assert_eq!(rows.len(), 2);
         assert_eq!(
-            store.query("t", window.0, window.1, None, 10).unwrap().len(),
+            store
+                .query("t", window.0, window.1, None, 10)
+                .unwrap()
+                .len(),
             3
         );
     }
