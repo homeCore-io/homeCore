@@ -17,6 +17,8 @@ use tracing_subscriber::layer::Context;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::Layer;
 
+use hc_types::log_line::{is_secret_name, redact_text, REDACTED};
+
 use crate::config::{facility_code, SyslogConfig, SyslogProtocol, SyslogTransport};
 
 // ── transport ──────────────────────────────────────────────────────────────
@@ -232,7 +234,7 @@ impl tracing::field::Visit for FieldVisitor {
         if field.name() == "message" {
             self.message = value.to_string();
         } else {
-            self.extras.push(format!("{}={}", field.name(), value));
+            self.extra(field, value.to_string());
         }
     }
 
@@ -242,30 +244,44 @@ impl tracing::field::Visit for FieldVisitor {
             let s = format!("{:?}", value);
             self.message = s.trim_matches('"').to_string();
         } else {
-            self.extras.push(format!("{}={:?}", field.name(), value));
+            self.extra(field, format!("{:?}", value));
         }
     }
 
     fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
-        self.extras.push(format!("{}={}", field.name(), value));
+        self.extra(field, value.to_string());
     }
 
     fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
-        self.extras.push(format!("{}={}", field.name(), value));
+        self.extra(field, value.to_string());
     }
 
     fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
-        self.extras.push(format!("{}={}", field.name(), value));
+        self.extra(field, value.to_string());
     }
 }
 
 impl FieldVisitor {
+    /// `name=value`, or `name=<redacted>` for a field named like a secret —
+    /// the rule `LogLine::redacted` applies to the live stream.
+    fn extra(&mut self, field: &tracing::field::Field, value: String) {
+        let value = if is_secret_name(field.name()) {
+            REDACTED.to_string()
+        } else {
+            value
+        };
+        self.extras.push(format!("{}={}", field.name(), value));
+    }
+
+    /// The line's text, with `Bearer …` and `token=…` masked wherever they
+    /// appear in the message or a value.
     fn message(&self) -> String {
-        if self.extras.is_empty() {
+        let text = if self.extras.is_empty() {
             self.message.clone()
         } else {
             format!("{} ({})", self.message, self.extras.join(", "))
-        }
+        };
+        redact_text(&text)
     }
 }
 
@@ -307,6 +323,36 @@ mod tests {
             .recv_timeout(Duration::from_secs(30))
             .expect("64 MB to a server that never reads must not block");
         assert!(dropped, "the stalled connection is let go");
+    }
+
+    /// What reaches the syslog server has its secrets masked, by the rule the
+    /// live stream uses.
+    #[test]
+    fn secrets_are_masked_before_syslog() {
+        use tracing_subscriber::prelude::*;
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let cfg = SyslogConfig {
+            host: "127.0.0.1".into(),
+            port: server.local_addr().unwrap().port(),
+            ..SyslogConfig::default()
+        };
+        let layer = SyslogLayer::new(&cfg, false).unwrap();
+        let sub = tracing_subscriber::Registry::default().with(layer);
+        tracing::subscriber::with_default(sub, crate::redact::tests::log_two_secrets);
+
+        let mut out = String::new();
+        let mut buf = [0u8; 4096];
+        for _ in 0..2 {
+            let n = server.recv(&mut buf).unwrap();
+            out.push_str(&String::from_utf8_lossy(&buf[..n]));
+            out.push('\n');
+        }
+        crate::redact::tests::assert_masked(&out);
+        assert!(out.contains("password=<redacted>"), "{out}");
+        assert!(out.contains("Bearer <redacted>"), "{out}");
     }
 
     /// A server that went away is reconnected once the retry time passes.
