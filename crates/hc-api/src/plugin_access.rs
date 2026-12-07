@@ -879,6 +879,52 @@ mod tests {
             .is_empty());
     }
 
+    /// A plugin removed while down is announced stopped: its supervisor
+    /// can't say so once the record is gone, and the alerts engine kept
+    /// its "isn't running" alert until core restarted.
+    #[tokio::test]
+    async fn uninstalling_a_plugin_that_is_down_says_it_stopped() {
+        let (_d, store) = store().await;
+        let jwt = hc_auth::JwtService::new_hs256(b"test-secret-key-32-bytes-minimum!", 24);
+        let bus = EventBus::new(16);
+        let state = crate::AppState::new(crate::AppStateParams::new(store, bus.clone(), jwt));
+        let mut rec =
+            crate::PluginRecord::managed_seed("plugin.gone".into(), None, None, true, None);
+        rec.status = "offline".into();
+        state
+            .plugins
+            .write()
+            .await
+            .insert("plugin.gone".into(), rec);
+
+        let mut down = hc_core::alerts::PluginAlerts::default();
+        down.absorb(&hc_types::event::Event::PluginStatusChanged {
+            timestamp: Utc::now() - chrono::Duration::minutes(5),
+            plugin_id: "plugin.gone".into(),
+            status: "offline".into(),
+            previous_status: "starting".into(),
+        });
+        assert!(down.down.contains_key("plugin.gone"));
+
+        let mut rx = bus.subscribe();
+        let resp = crate::handlers::deregister_plugin(
+            axum::extract::State(state),
+            crate::auth_middleware::PluginsWrite(person(Role::Admin)),
+            axum::extract::Path("plugin.gone".to_string()),
+            axum::extract::Query(crate::handlers::UninstallQuery::default()),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        while let Ok(e) = rx.try_recv() {
+            down.absorb(&e);
+        }
+        assert!(
+            !down.down.contains_key("plugin.gone"),
+            "still down after it was removed"
+        );
+    }
+
     /// A manifest under an id homeCore has no plugin for gets no key: anything
     /// on the broker can publish one.
     #[tokio::test]

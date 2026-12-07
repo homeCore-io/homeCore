@@ -33,16 +33,28 @@ pub struct TelegramConfig {
 pub struct TelegramChannel {
     cfg: TelegramConfig,
     client: reqwest::Client,
+    /// `https://api.telegram.org`; elsewhere only in tests.
+    api: String,
 }
 
 impl TelegramChannel {
     pub fn new(cfg: TelegramConfig) -> Self {
-        let client = reqwest::Client::builder()
-            .user_agent(concat!("homeCore/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .expect("Failed to build Telegram HTTP client");
-        Self { cfg, client }
+        Self {
+            cfg,
+            client: crate::http_client(crate::HTTP_TIMEOUT),
+            api: "https://api.telegram.org".into(),
+        }
     }
+
+    fn url(&self, method: &str) -> String {
+        format!("{}/bot{}/{method}", self.api, self.cfg.bot_token)
+    }
+}
+
+/// A failed request, without its URL: the bot token is in it, and the
+/// error's whole chain reaches logs and `POST /notify/test`'s answer.
+fn request_failed(e: reqwest::Error) -> anyhow::Error {
+    anyhow::Error::new(e.without_url()).context("Telegram HTTP request failed")
 }
 
 #[derive(Serialize)]
@@ -76,10 +88,7 @@ impl NotifyChannel for TelegramChannel {
         message: &str,
         picture: &crate::Picture,
     ) -> Result<()> {
-        let url = format!(
-            "https://api.telegram.org/bot{}/sendPhoto",
-            self.cfg.bot_token
-        );
+        let url = self.url("sendPhoto");
         let photo = reqwest::multipart::Part::bytes(picture.bytes.clone())
             .file_name(picture.name.clone())
             .mime_str(&picture.mime)
@@ -97,7 +106,7 @@ impl NotifyChannel for TelegramChannel {
             .multipart(form)
             .send()
             .await
-            .context("Telegram HTTP request failed")?;
+            .map_err(request_failed)?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -113,10 +122,7 @@ impl NotifyChannel for TelegramChannel {
             format!("{title}\n{message}")
         };
 
-        let url = format!(
-            "https://api.telegram.org/bot{}/sendMessage",
-            self.cfg.bot_token
-        );
+        let url = self.url("sendMessage");
 
         let body = SendMessage {
             chat_id: &self.cfg.chat_id,
@@ -134,7 +140,7 @@ impl NotifyChannel for TelegramChannel {
             .json(&body)
             .send()
             .await
-            .context("Telegram HTTP request failed")?;
+            .map_err(request_failed)?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -156,5 +162,59 @@ mod caption_tests {
         let long = caption("t", &"x".repeat(2000));
         assert_eq!(long.chars().count(), 1024);
         assert!(long.ends_with('…'));
+    }
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn channel(api: String, timeout: Duration) -> TelegramChannel {
+        TelegramChannel {
+            cfg: TelegramConfig {
+                bot_token: "123456:SECRET-TOKEN".into(),
+                chat_id: "42".into(),
+                markdown: false,
+            },
+            client: crate::http_client(timeout),
+            api,
+        }
+    }
+
+    /// A failed request's error, chain and all, never carries the bot token:
+    /// the chain is what `POST /notify/test` answers with.
+    #[tokio::test]
+    async fn a_failed_request_does_not_say_the_token() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = closed.local_addr().unwrap();
+        drop(closed);
+        let err = channel(format!("http://{addr}"), Duration::from_secs(5))
+            .send("t", "m")
+            .await
+            .unwrap_err();
+        let said = format!("{err:#} {err:?}");
+        assert!(!said.contains("SECRET-TOKEN"), "{said}");
+        assert!(said.contains("Telegram HTTP request failed"), "{said}");
+    }
+
+    /// A service that takes the connection and never answers is given up on.
+    #[tokio::test]
+    async fn a_service_that_never_answers_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = listener.accept().await {
+                held.push(s);
+            }
+        });
+        // Built first: loading the TLS roots is slow on a busy machine.
+        let ch = channel(format!("http://{addr}"), Duration::from_millis(500));
+        // Without a timeout the request never ends; the margin is for load.
+        let r = tokio::time::timeout(Duration::from_secs(30), ch.send("t", "m"))
+            .await
+            .expect("the request must time out by itself");
+        assert!(r.is_err());
     }
 }

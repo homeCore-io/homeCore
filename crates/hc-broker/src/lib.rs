@@ -229,7 +229,8 @@ impl Broker {
 
     /// Build a `rumqttd::Config` from our `BrokerConfig`.
     fn build_config(&self) -> Config {
-        let host: Ipv4Addr = self.config.host.parse().unwrap_or(Ipv4Addr::UNSPECIFIED);
+        // Checked by `validate_safety` before anything is bound.
+        let host = self.bind_ip().unwrap_or(Ipv4Addr::LOCALHOST);
 
         let router = RouterConfig {
             max_connections: 1000,
@@ -366,6 +367,23 @@ impl Broker {
         }
     }
 
+    /// The address `[broker] host` names. Anything that isn't an IPv4 address
+    /// (or `localhost`) is refused: it used to mean every interface, so a
+    /// broker meant for this machine alone (`::1`, a typo) was open to the
+    /// network.
+    fn bind_ip(&self) -> Result<Ipv4Addr> {
+        let host = self.config.host.trim();
+        if host.eq_ignore_ascii_case("localhost") {
+            return Ok(Ipv4Addr::LOCALHOST);
+        }
+        host.parse().map_err(|_| {
+            anyhow::anyhow!(
+                "[broker] host = {host:?} is not an IPv4 address the broker can listen on. \
+                 Use 127.0.0.1 for this machine only, or 0.0.0.0 for every interface."
+            )
+        })
+    }
+
     /// Refuse to start the embedded broker in the most dangerous configuration:
     /// bound to a non-loopback address with no `[[broker.clients]]` configured.
     /// rumqttd does not enforce topic ACLs, so anonymous + remotely-reachable
@@ -376,7 +394,7 @@ impl Broker {
     /// VLAN with external firewall) can set `HC_ALLOW_ANONYMOUS_REMOTE_BROKER=1`
     /// to bypass the check; the guard still emits a loud `error!` log.
     fn validate_safety(&self) -> Result<()> {
-        let host: Ipv4Addr = self.config.host.parse().unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let host = self.bind_ip()?;
         let is_loopback_only = host.is_loopback();
         let anonymous = self.config.clients.is_empty();
 
@@ -411,7 +429,8 @@ impl Broker {
 
     /// Every address the broker will listen on.
     fn listen_addrs(&self) -> Vec<SocketAddrV4> {
-        let host: Ipv4Addr = self.config.host.parse().unwrap_or(Ipv4Addr::UNSPECIFIED);
+        // Checked by `validate_safety` before anything is bound.
+        let host = self.bind_ip().unwrap_or(Ipv4Addr::LOCALHOST);
         let mut ports = vec![self.config.port];
         ports.extend(self.config.v5_port);
         if self.config.cert_path.is_some() && self.config.key_path.is_some() {
@@ -690,6 +709,22 @@ mod tests {
         assert!(same_bytes(b"abc", b"abc"));
         assert!(!same_bytes(b"abc", b"abd"));
         assert!(!same_bytes(b"abc", b"ab"));
+    }
+
+    /// A host that isn't an IPv4 address used to bind every interface:
+    /// `::1` or a typo, meant for this machine, opened the broker to the LAN.
+    #[test]
+    fn a_host_that_is_not_an_ipv4_address_is_refused() {
+        for host in ["::1", "127.0.0.l", "homecore.lan", ""] {
+            let err = Broker::new(cfg(host, true))
+                .validate_safety()
+                .expect_err(host)
+                .to_string();
+            assert!(err.contains("not an IPv4 address"), "{err}");
+        }
+        let local = Broker::new(cfg("localhost", false));
+        local.validate_safety().expect("localhost is loopback");
+        assert!(local.listen_addrs().iter().all(|a| a.ip().is_loopback()));
     }
 
     #[test]

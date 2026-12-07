@@ -5009,10 +5009,21 @@ pub async fn deregister_plugin(
     let (devices_removed, device_ids, affected_rules) = remove_plugin_devices(&s, &id).await;
 
     // 3. Drop from the registry + clear learned state + retained topic.
-    let removed = {
-        let mut map = s.plugins.write().await;
-        map.remove(&id).is_some()
-    };
+    let removed_record = s.plugins.write().await.remove(&id);
+    let removed = removed_record.is_some();
+    // Its supervisor says "stopped" only while the record exists, and it
+    // is gone now; said here instead, or a plugin removed while down kept
+    // its "isn't running" alert until core restarted.
+    if let Some(r) = removed_record.filter(|r| r.status != "stopped") {
+        let _ = s
+            .event_bus
+            .publish(hc_types::event::Event::PluginStatusChanged {
+                timestamp: chrono::Utc::now(),
+                plugin_id: id.clone(),
+                status: "stopped".into(),
+                previous_status: r.status,
+            });
+    }
     if removed {
         if let Err(e) = s.store.plugin_state_delete(&id).await {
             tracing::warn!(plugin_id = %id, error = %e, "Failed to delete plugin learned state");

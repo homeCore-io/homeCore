@@ -1397,11 +1397,15 @@ async fn cmd_api_key_rotate(cli: &Cli, cfg: &Config, id: uuid::Uuid) -> Result<(
 
 // ── helpers ────────────────────────────────────────────────────────────────
 
+/// At most `n` characters, the last an ellipsis when cut. Counted in
+/// characters: a byte index could fall inside one (a name with an accent)
+/// and panic.
 fn truncate(s: &str, n: usize) -> String {
-    if s.len() <= n {
+    if s.chars().count() <= n {
         s.to_string()
     } else {
-        format!("{}…", &s[..n.saturating_sub(1)])
+        let kept: String = s.chars().take(n.saturating_sub(1)).collect();
+        format!("{kept}…")
     }
 }
 
@@ -1423,4 +1427,17 @@ fn rand_password(len: usize) -> String {
             CHARSET[i] as char
         })
         .collect()
+}
+
+#[cfg(test)]
+mod truncate_tests {
+    use super::truncate;
+
+    /// Cut by characters: a byte index inside "é" panicked.
+    #[test]
+    fn a_name_with_an_accent_is_cut_not_panicked_on() {
+        assert_eq!(truncate("Salle à manger lumière", 10), "Salle à m…");
+        assert_eq!(truncate("short", 10), "short");
+        assert_eq!(truncate("ééééé", 5), "ééééé");
+    }
 }
