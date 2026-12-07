@@ -21,9 +21,14 @@ use super::protocol::{monitoring_commands, LipMessage};
 // Reader
 // ---------------------------------------------------------------------------
 
+/// The longest line kept. Real LIP lines are well under 100 bytes.
+pub const MAX_LINE: usize = 1024;
+
 pub struct LipReader {
     read_half: tokio::net::tcp::OwnedReadHalf,
     buf: Vec<u8>,
+    /// Inside an overlong line: discarding up to its end.
+    skipping: bool,
 }
 
 impl LipReader {
@@ -50,9 +55,25 @@ impl LipReader {
             self.buf.push(byte[0]);
 
             let s = match std::str::from_utf8(&self.buf) {
-                Ok(s) => s,
-                Err(_) => continue, // incomplete UTF-8 sequence, keep reading
+                Ok(s) => std::borrow::Cow::Borrowed(s),
+                // Incomplete UTF-8 sequence at the end: keep reading.
+                Err(e) if e.error_len().is_none() => continue,
+                // A byte that can never become UTF-8 (a telnet IAC, line
+                // noise). Waiting for the buffer to turn valid would swallow
+                // every line after it until the session timed out.
+                Err(_) => String::from_utf8_lossy(&self.buf),
             };
+            if self.buf.len() > MAX_LINE {
+                // Nothing a repeater sends is this long without a line end:
+                // drop it, and the rest of it up to its end, rather than grow
+                // without bound.
+                if !self.skipping {
+                    warn!(max = MAX_LINE, "Overlong LIP line dropped");
+                }
+                self.buf.clear();
+                self.skipping = true;
+                continue;
+            }
 
             // Terminate on:
             //   \n          — event lines (~OUTPUT,...) and some prompts
@@ -63,6 +84,10 @@ impl LipReader {
             if done {
                 let line = s.trim_end_matches(['\r', '\n', ' ']).trim().to_string();
                 self.buf.clear();
+                if std::mem::take(&mut self.skipping) {
+                    // The tail of the dropped line.
+                    continue;
+                }
                 if !line.is_empty() {
                     debug!(raw = %line, "LIP recv");
                 }
@@ -117,6 +142,7 @@ pub async fn connect(
     let mut reader = LipReader {
         read_half,
         buf: Vec::with_capacity(256),
+        skipping: false,
     };
     let write_tx = spawn_writer(write_half);
 
@@ -211,4 +237,58 @@ pub async fn send_keepalive(write_tx: &mpsc::Sender<String>) -> Result<()> {
         .send("\r\n".to_string())
         .await
         .map_err(|_| anyhow::anyhow!("LIP write channel closed"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    /// A reader fed `bytes` by a local socket standing in for the repeater.
+    async fn reader_fed(bytes: &'static [u8]) -> LipReader {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(bytes).await.unwrap();
+            // Hold the socket open: a close would end the read either way.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let (read_half, _write) = TcpStream::connect(addr).await.unwrap().into_split();
+        std::mem::forget(_write);
+        LipReader {
+            read_half,
+            buf: Vec::new(),
+            skipping: false,
+        }
+    }
+
+    async fn next(reader: &mut LipReader) -> LipMessage {
+        tokio::time::timeout(Duration::from_secs(2), reader.read_message())
+            .await
+            .expect("a line, not a wait")
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_byte_that_is_not_utf8_does_not_swallow_the_lines_after_it() {
+        // Telnet option negotiation (IAC WILL ECHO) ahead of the login prompt.
+        let mut r = reader_fed(b"\xff\xfb\x01login: ").await;
+        match next(&mut r).await {
+            LipMessage::Unknown(s) => assert!(s.contains("login"), "{s:?}"),
+            other => panic!("expected the login prompt, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_overlong_line_is_dropped_and_the_next_one_read() {
+        static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let bytes = BYTES.get_or_init(|| {
+            let mut b = vec![b'x'; MAX_LINE + 10];
+            b.extend_from_slice(b"\r\nGNET> ");
+            b
+        });
+        let mut r = reader_fed(bytes).await;
+        assert!(matches!(next(&mut r).await, LipMessage::Prompt));
+    }
 }
