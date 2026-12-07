@@ -36,6 +36,46 @@ fn is_rule_file(path: &Path) -> bool {
     )
 }
 
+/// Write a rule file whole or not at all.
+///
+/// A plain write let the watcher read a half-written file: it became a
+/// `[BROKEN]` stub under a new id, and the real rule's state and runs went
+/// with it. This writes a temporary beside `path`, flushes it to disk and
+/// renames it over `path`. The temporary is named `.<file>.<pid>.<n>.tmp`,
+/// which [`is_rule_file`] never loads or watches, even if a crash leaves it.
+pub fn write_rule_file(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write = || -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(contents.as_ref())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    };
+    if let Err(e) = write() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // The rename itself; not every platform can open a directory.
+    let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    Ok(())
+}
+
 // ── Public load function ─────────────────────────────────────────────────────
 
 /// Parse every `*.ron` and `*.toml` file in `dir` into a `Vec<Rule>`.
@@ -169,7 +209,7 @@ pub fn load_file(path: &Path) -> Result<Rule> {
             let cfg = ron::ser::PrettyConfig::default().struct_names(true);
             let updated =
                 ron::ser::to_string_pretty(&rule, cfg).context("serializing rule to RON")?;
-            std::fs::write(path, &updated)
+            write_rule_file(path, &updated)
                 .with_context(|| format!("writing generated id back to {}", path.display()))?;
         } else {
             // Legacy TOML rewrite
@@ -181,7 +221,7 @@ pub fn load_file(path: &Path) -> Result<Rule> {
                 // ID was present but parsed as nil — rewrite whole file
                 toml::to_string_pretty(&rule).context("serializing rule to TOML")?
             };
-            std::fs::write(path, &updated)
+            write_rule_file(path, &updated)
                 .with_context(|| format!("writing generated id back to {}", path.display()))?;
         }
         info!(file = %path.display(), id = %new_id, "Generated missing rule ID and wrote to file");
@@ -263,7 +303,7 @@ pub fn write_rule(dir: &Path, rule: &Rule) -> Result<PathBuf> {
     let cfg = ron::ser::PrettyConfig::default().struct_names(true);
     let content = ron::ser::to_string_pretty(rule, cfg).context("serializing rule to RON")?;
 
-    std::fs::write(&path, &content)
+    write_rule_file(&path, &content)
         .with_context(|| format!("writing rule file {}", path.display()))?;
 
     Ok(path)
@@ -747,5 +787,55 @@ mod watcher_tests {
         assert!(!is_rule_file(Path::new("/rules/a.ron.swp")));
         assert!(!is_rule_file(Path::new("/rules/a.bak")));
         assert!(!is_rule_file(Path::new("/rules/README")));
+    }
+
+    /// A rule file is replaced whole, and nothing is left beside it.
+    #[test]
+    fn rule_files_are_written_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ron");
+        std::fs::write(&path, "old").unwrap();
+        write_rule_file(&path, rule_text("A")).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), rule_text("A"));
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("a.ron")]);
+    }
+
+    /// The watcher saw a half-written rule file, so writes go through a
+    /// temporary: one a crash leaves behind must never load as a rule.
+    #[test]
+    fn a_leftover_temporary_is_not_a_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.ron"), rule_text("A")).unwrap();
+        let tmp = dir.path().join(".a.ron.1234.0.tmp");
+        std::fs::write(&tmp, "Rule(id: \"6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d").unwrap();
+        assert!(!is_rule_file(&tmp));
+        let rules = load_all(dir.path()).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].name, "A");
+        assert!(rules[0].error.is_none());
+    }
+
+    /// The id written back on first load goes through the same whole write.
+    #[test]
+    fn a_generated_id_is_written_back_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.ron");
+        std::fs::write(
+            &path,
+            "Rule(id: \"00000000-0000-0000-0000-000000000000\", name: \"x\", enabled: true, priority: 0, trigger: ManualTrigger, actions: [])",
+        )
+        .unwrap();
+        let rule = load_file(&path).unwrap();
+        assert!(!rule.id.is_nil());
+        assert_eq!(load_file(&path).unwrap().id, rule.id);
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "a temporary was left behind: {names:?}");
     }
 }
