@@ -489,18 +489,16 @@ async fn main() -> Result<()> {
             None
         }
     };
-    let mut watchers: Vec<hc_logging::DynLayer> = vec![
+    let watchers: Vec<hc_logging::DynLayer> = vec![
         Box::new(knocked_off.layer()),
         Box::new(broker_watch.connections.layer()),
     ];
-    if let Some(w) = &warn_log {
-        watchers.push(Box::new(w.layer()));
-    }
     let (_logging_handle, log_tx, log_ring, log_level_handle) =
         hc_logging::init_with_broadcast_and(
             &config.logging,
             config.logging.stream.ring_buffer_size,
             watchers,
+            warn_log.as_ref(),
         )?;
 
     info!(base = %base_dir.display(), config = %config_path.display(), "homeCore starting");
