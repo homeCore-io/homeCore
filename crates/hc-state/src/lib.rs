@@ -846,6 +846,19 @@ impl StateStore {
             .await?
     }
 
+    /// Delete device state history recorded before `cutoff`, in batches. See
+    /// [`HistoryStore::prune_before`].
+    pub async fn prune_history_before(
+        &self,
+        cutoff: chrono::DateTime<chrono::Utc>,
+    ) -> Result<usize> {
+        let store = Arc::clone(&self.history);
+        tokio::task::spawn_blocking(move || {
+            store.prune_before(cutoff, history::HISTORY_PRUNE_BATCH)
+        })
+        .await?
+    }
+
     // --- Rule fire history ---
 
     pub async fn append_rule_firing(

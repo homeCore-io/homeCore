@@ -1580,6 +1580,34 @@ async fn main() -> Result<()> {
         });
     }
 
+    // Device state history retention: prune at startup, then hourly.
+    // `[storage] history_retention_days`, read here once; 0 keeps everything.
+    {
+        let store = app_state.store.clone();
+        let retention_days = config.storage.history_retention_days;
+        if retention_days > 0 {
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tick.tick().await;
+                    let Some(cutoff) =
+                        hc_state::history::history_cutoff(chrono::Utc::now(), retention_days)
+                    else {
+                        continue;
+                    };
+                    match store.prune_history_before(cutoff).await {
+                        Ok(0) => {}
+                        Ok(n) => {
+                            tracing::info!(pruned = n, retention_days, "device history pruned")
+                        }
+                        Err(e) => tracing::warn!(error = %e, "device history prune failed"),
+                    }
+                }
+            });
+        }
+    }
+
     let restart_flag = app_state.restart_requested.clone();
     let mut api_task = tokio::spawn(async move {
         hc_api::serve(

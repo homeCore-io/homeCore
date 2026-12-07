@@ -214,6 +214,7 @@ token_expiry_hours = 24
 [storage]
 # state_db_path   = "data/state.redb"    # relative to base_dir (default)
 # history_db_path = "data/history.db"    # relative to base_dir (default)
+# history_retention_days = 30          # days of device history kept; 0 = forever
 
 # ---------------------------------------------------------------------------
 # Web admin UI — off, because core no longer ships one
