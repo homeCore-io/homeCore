@@ -101,6 +101,7 @@ mod tests {
     /// entry in the returned error list, which is how a failure would reach an
     /// operator.
     #[tokio::test]
+    #[ignore = "browses mDNS on the host network; run by hand with --ignored"]
     async fn the_mdns_daemon_still_starts_and_browses() {
         let (found, errors) = mdns_discover(Duration::from_millis(300)).await;
 
@@ -122,6 +123,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "starts an mDNS daemon on the host network; run by hand with --ignored"]
     async fn a_zero_window_returns_immediately_without_erroring() {
         let (found, errors) = mdns_discover(Duration::from_millis(0)).await;
         assert!(found.is_empty());
