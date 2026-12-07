@@ -1626,6 +1626,11 @@ async fn main() -> Result<()> {
     }
 
     if shutdown_requested {
+        // Each plugin's supervisor began stopping it when shutdown was
+        // signalled; exiting before they finish leaves plugins running.
+        if !plugin_manager::wait_for_supervisors(plugin_manager::STOP_ALL_WITHIN).await {
+            warn!("Not every plugin had stopped when homeCore exited");
+        }
         if restart_requested.load(std::sync::atomic::Ordering::SeqCst) {
             // A clean 0 here leaves homeCore stopped under systemd's
             // Restart=on-failure; ask the supervisor to start it again.
