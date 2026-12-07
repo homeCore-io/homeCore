@@ -16,9 +16,9 @@
 //! ) -> impl IntoResponse { ... }
 //! ```
 //!
-//! Available guards: [`DevicesRead`], [`DevicesWrite`], [`AutomationsRead`],
-//! [`AutomationsWrite`], [`ScenesRead`], [`ScenesWrite`], [`AreasRead`], [`AreasWrite`],
-//! [`PluginsRead`], [`PluginsWrite`].
+//! Available guards: [`DevicesRead`], [`DevicesWrite`], [`DevicesCommand`],
+//! [`AutomationsRead`], [`AutomationsWrite`], [`ScenesRead`], [`ScenesWrite`],
+//! [`ScenesRun`], [`AreasRead`], [`AreasWrite`], [`PluginsRead`], [`PluginsWrite`].
 
 use axum::{
     extract::{ConnectInfo, Request, State},
@@ -52,13 +52,17 @@ pub struct LocalAdminMarker {
 /// A defensive check against `AppState::uds_allowed_uids` prevents a
 /// misconfigured socket mode from leaking admin access to unintended users.
 ///
-/// **Whitelist bypass:** if the request's source IP matches any entry in
-/// `AppState::whitelist`, synthetic Admin `Claims` are injected and the JWT
-/// check is skipped entirely.  Whitelisted requests emit a warn-level
-/// deprecation log — migrate to UDS + API keys.
+/// **Bearer path (first):** a `Bearer` token, when one is sent, is always
+/// judged as itself, whatever address it comes from — a bad one is 401 even
+/// from a whitelisted address.
 ///
-/// **JWT path:** for non-whitelisted sources a valid `Bearer` token must be
-/// present in the `Authorization` header. API keys (`hc_sk_...` prefix)
+/// **Whitelist bypass:** only for a request with no `Bearer` token: if its
+/// source IP matches any entry in `AppState::whitelist`, synthetic Admin
+/// `Claims` are injected. Whitelisted requests emit a warn-level deprecation
+/// log — migrate to UDS + API keys.
+///
+/// Otherwise a valid `Bearer` token must be present in the `Authorization`
+/// header. API keys (`hc_sk_...` prefix)
 /// dispatch to the api_keys store; other bearer tokens are validated as JWT.
 pub async fn require_auth(
     State(state): State<AppState>,

@@ -206,18 +206,12 @@ pub async fn ws_events_handler(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    // Validate before accepting the upgrade.
+    // Validate before accepting the upgrade. A session a password change or a
+    // sign-out ended is refused there too (`validate_query_token`).
     let claims = match authenticate_ws(&query, &state, addr.ip()).await {
         Ok(c) => c,
         Err(resp) => return *resp,
     };
-
-    // This handler validates the JWT itself rather than going through
-    // `require_auth`, so the token-version check has to be repeated here or a
-    // session invalidated by a password change could still open a stream.
-    if let Err(resp) = crate::auth_middleware::token_version_current(&state, &claims).await {
-        return *resp;
-    }
 
     let user_agent = headers
         .get(axum::http::header::USER_AGENT)

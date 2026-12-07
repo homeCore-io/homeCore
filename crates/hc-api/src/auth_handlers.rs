@@ -214,11 +214,19 @@ pub async fn login(
 /// `GET /api/v1/auth/sessions` — where you're signed in: each browser or app
 /// holding a refresh token of yours, by what it said it was and when it
 /// signed in. Your own only; an admin sees theirs too.
+///
+/// A person's, that is: an API key names the person who made it, but it is
+/// not them and has no sessions. Read as its maker, a display key on a wall
+/// tablet listed where the admin who set it up was signed in.
 pub async fn list_sessions(
     State(s): State<AppState>,
     AuthUser(claims): AuthUser,
 ) -> impl IntoResponse {
-    let Some(uid) = claims.actor().effective_uid() else {
+    let Some(uid) = claims
+        .actor()
+        .effective_uid()
+        .filter(|_| claims.actor().is_user())
+    else {
         return Json(json!([])).into_response();
     };
     let now = chrono::Utc::now();
@@ -252,12 +260,18 @@ pub async fn list_sessions(
 
 /// `DELETE /api/v1/auth/sessions/{id}` — end one, at once: it can't refresh,
 /// and its access tokens stop working now.
+///
+/// Only a person's own: a key is not its maker (see [`list_sessions`]), so a
+/// display key can't sign the admin who made it out.
 pub async fn end_session(
     State(s): State<AppState>,
     AuthUser(claims): AuthUser,
     Path(id): Path<Uuid>,
 ) -> impl IntoResponse {
-    let uid = claims.actor().effective_uid();
+    let uid = claims
+        .actor()
+        .effective_uid()
+        .filter(|_| claims.actor().is_user());
     let sid = match s.store.get_refresh_by_id(id).await {
         Ok(Some(r)) if Some(r.user_id) == uid => r.session(),
         Ok(_) => {
@@ -439,6 +453,29 @@ async fn issue_refresh(
     Ok((new_tok.full_token, ttl_days * 24 * 3600, rec.session()))
 }
 
+/// Held while a refresh token is checked unused and marked used, so that two
+/// presentations of one token can't both be honoured. Process-wide rather than
+/// per token: the section is two store calls, and refreshes are rare.
+static RETIRING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A used refresh token was presented again: likely theft. Revoke its whole
+/// chain, end its session, and refuse.
+async fn reuse_detected(s: &AppState, rec: &RefreshTokenRecord) -> axum::response::Response {
+    tracing::warn!(
+        user_id = %rec.user_id,
+        chain_root = %rec.id,
+        "Refresh token reuse detected — revoking entire chain"
+    );
+    let _ = s.store.revoke_refresh_chain(rec.id).await;
+    s.end_session(rec.session());
+    audit::refresh_reuse_detected(s, rec.user_id).await;
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "refresh token reuse detected — chain revoked" })),
+    )
+        .into_response()
+}
+
 /// `POST /api/v1/auth/refresh`
 ///
 /// Trades a refresh token for a new access + refresh pair. The presented
@@ -494,19 +531,7 @@ pub async fn refresh(
 
     // Reuse detection: token previously used → chain-revoke + reject.
     if rec.used_at.is_some() {
-        tracing::warn!(
-            user_id = %rec.user_id,
-            chain_root = %rec.id,
-            "Refresh token reuse detected — revoking entire chain"
-        );
-        let _ = s.store.revoke_refresh_chain(rec.id).await;
-        s.end_session(rec.session());
-        audit::refresh_reuse_detected(&s, rec.user_id).await;
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "refresh token reuse detected — chain revoked" })),
-        )
-            .into_response();
+        return reuse_detected(&s, &rec).await;
     }
     if rec.revoked_at.is_some() || rec.expires_at <= chrono::Utc::now() {
         return (
@@ -531,13 +556,51 @@ pub async fn refresh(
     }
 
     // Valid. Mark the presented token used, mint a new access + refresh pair.
-    if let Err(e) = s.store.mark_refresh_used(rec.id).await {
-        tracing::warn!(error = %e, "mark_refresh_used failed");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "store unavailable" })),
-        )
-            .into_response();
+    //
+    // Read again and marked under one lock. The read above and this mark are
+    // separate store calls with the slow hash check between them, so two
+    // presentations of one token in flight together both found it unused and
+    // both got a fresh pair — a stolen token raced in alongside the real one
+    // became a second session with no reuse detected. Under the lock, the
+    // second finds the first's mark and is treated as the reuse it is.
+    {
+        let _retiring = RETIRING.lock().await;
+        let current = match s.store.get_refresh_by_id(rec.id).await {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": "invalid refresh token" })),
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "refresh_by_id lookup failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "store unavailable" })),
+                )
+                    .into_response();
+            }
+        };
+        if current.used_at.is_some() {
+            return reuse_detected(&s, &current).await;
+        }
+        if current.revoked_at.is_some() {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "refresh token revoked or expired" })),
+            )
+                .into_response();
+        }
+        if let Err(e) = s.store.mark_refresh_used(rec.id).await {
+            tracing::warn!(error = %e, "mark_refresh_used failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "store unavailable" })),
+            )
+                .into_response();
+        }
     }
 
     let user = match s.store.get_user_by_id(rec.user_id).await {
@@ -1266,6 +1329,38 @@ mod me_tests {
             .unwrap()
             .contains(&serde_json::json!("content:write")));
     }
+
+    /// One refresh token presented twice at once is a reuse, as it is one
+    /// after the other. The used check and the mark were separate store
+    /// calls with the slow hash check between them, so two presentations in
+    /// flight together both saw it unused and both got a fresh pair: one
+    /// stolen token became a second live session the owner never sees end,
+    /// with no reuse detected.
+    #[tokio::test]
+    async fn a_refresh_token_presented_twice_at_once_is_honoured_once() {
+        let user = an_admin();
+        let state = state_with(&user).await;
+        let (token, _, _) = issue_refresh(&state, user.id, None, "test").await.unwrap();
+
+        let mut both = tokio::task::JoinSet::new();
+        for _ in 0..2 {
+            let (state, token) = (state.clone(), token.clone());
+            both.spawn(async move {
+                refresh(
+                    State(state),
+                    Json(RefreshRequest {
+                        refresh_token: token,
+                    }),
+                )
+                .await
+                .into_response()
+                .status()
+            });
+        }
+        let answers = both.join_all().await;
+        let honoured = answers.iter().filter(|st| **st == StatusCode::OK).count();
+        assert_eq!(honoured, 1, "{answers:?}");
+    }
 }
 
 #[cfg(test)]
@@ -1557,5 +1652,56 @@ mod people_tests {
         assert_eq!(st, StatusCode::NO_CONTENT);
         let (_, users) = call(&h.app, "GET", "/auth/users", &admin, json!({})).await;
         assert_eq!(row(&users), json!(false));
+    }
+
+    /// Sessions are a person's. A key names the person who made it, and the
+    /// session routes read that as the caller's own identity: a wall tablet's
+    /// display key could list where the admin who set it up is signed in, and
+    /// sign them out of any of it.
+    #[tokio::test]
+    async fn a_key_cannot_see_or_end_its_makers_sessions() {
+        let h = house(&[("ada", Role::Admin)]).await;
+        let ada = &h.people[0];
+        let admin = h.token(ada);
+        let id = Uuid::new_v4();
+        h.store
+            .create_refresh_token(&RefreshTokenRecord {
+                id,
+                user_id: ada.id,
+                prefix: "sessiontest1".into(),
+                hash: "x".into(),
+                parent_id: None,
+                created_at: Utc::now(),
+                used_at: None,
+                expires_at: Utc::now() + chrono::Duration::days(1),
+                revoked_at: None,
+                user_agent: "laptop".into(),
+                session_started: Some(Utc::now()),
+                session_id: Some(id),
+            })
+            .await
+            .unwrap();
+        let (st, mine) = call(&h.app, "GET", "/auth/sessions", &admin, json!(null)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(mine.as_array().unwrap().len(), 1, "her own are hers");
+
+        let (st, made) = call(&h.app, "POST", "/displays", &admin, json!({"name": "Hall"})).await;
+        assert_eq!(st, StatusCode::CREATED);
+        let key = made["token"].as_str().unwrap().to_string();
+
+        let (st, seen) = call(&h.app, "GET", "/auth/sessions", &key, json!(null)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(seen, json!([]), "a key has no sessions");
+        let (st, _) = call(
+            &h.app,
+            "DELETE",
+            &format!("/auth/sessions/{id}"),
+            &key,
+            json!(null),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let rec = h.store.get_refresh_by_id(id).await.unwrap().unwrap();
+        assert!(rec.revoked_at.is_none(), "her session goes on");
     }
 }
