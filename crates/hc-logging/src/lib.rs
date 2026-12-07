@@ -374,6 +374,7 @@ where
             .with_timer(timer)
             .json()
             .map_event_format(redact::Redacting)
+            .map_fmt_fields(redact::Masking)
             .with_writer(writer)
             .with_ansi(ansi)
             .with_filter(filter)
@@ -382,6 +383,7 @@ where
             .with_timer(timer)
             .compact()
             .map_event_format(redact::Redacting)
+            .map_fmt_fields(redact::Masking)
             .with_writer(writer)
             .with_ansi(ansi)
             .with_filter(filter)
@@ -390,6 +392,7 @@ where
             .with_timer(timer)
             .pretty()
             .map_event_format(redact::Redacting)
+            .map_fmt_fields(redact::Masking)
             .with_writer(writer)
             .with_ansi(ansi)
             .with_filter(filter)
@@ -419,6 +422,7 @@ fn build_file_layer(
             .with_timer(timer)
             .json()
             .map_event_format(redact::Redacting)
+            .map_fmt_fields(redact::Masking)
             .with_writer(non_blocking)
             .with_ansi(false)
             .with_filter(filter)
@@ -427,6 +431,7 @@ fn build_file_layer(
             .with_timer(timer)
             .compact()
             .map_event_format(redact::Redacting)
+            .map_fmt_fields(redact::Masking)
             .with_writer(non_blocking)
             .with_ansi(false)
             .with_filter(filter)
@@ -435,6 +440,7 @@ fn build_file_layer(
             .with_timer(timer)
             .pretty()
             .map_event_format(redact::Redacting)
+            .map_fmt_fields(redact::Masking)
             .with_writer(non_blocking)
             .with_ansi(false)
             .with_filter(filter)
@@ -529,7 +535,7 @@ mod redaction_tests {
     use super::*;
     use crate::redact::tests::{assert_masked, log_two_secrets, Buf};
 
-    const FORMATS: [OutputFormat; 3] = [
+    pub(super) const FORMATS: [OutputFormat; 3] = [
         OutputFormat::Json,
         OutputFormat::Compact,
         OutputFormat::Pretty,
@@ -587,6 +593,221 @@ mod redaction_tests {
             }
             let _ = std::fs::remove_dir_all(&dir);
             assert_masked(&out);
+        }
+    }
+}
+
+#[cfg(test)]
+mod span_and_error_redaction_tests {
+    use super::*;
+    use crate::redact::tests::{assert_masked, Buf};
+    use crate::redact::{Masking, Redacting};
+    use std::error::Error;
+    use std::fmt;
+
+    /// Secrets recorded on a span, when it is made and later, and a line
+    /// logged inside it.
+    fn log_in_secret_span() {
+        let span = tracing::info_span!(
+            "login",
+            password = "hunter2",
+            user = "ann",
+            token = tracing::field::Empty,
+            note = tracing::field::Empty,
+        );
+        let _in = span.enter();
+        span.record("token", "abc123");
+        span.record("note", "sent Authorization: Bearer abc123");
+        tracing::info!("signing in");
+    }
+
+    /// Every line of JSON output is one valid JSON object.
+    fn assert_json_lines(out: &str) {
+        for line in out.lines().filter(|l| !l.trim().is_empty()) {
+            serde_json::from_str::<serde_json::Value>(line)
+                .unwrap_or_else(|e| panic!("not JSON ({e}): {line}"));
+        }
+    }
+
+    #[test]
+    fn span_fields_are_masked_on_stderr_in_every_format() {
+        for format in super::redaction_tests::FORMATS {
+            let buf = Buf::default();
+            let cfg = StderrConfig {
+                enabled: true,
+                format: format.clone(),
+                ansi: false,
+            };
+            let layer = stderr_layer_to(
+                &cfg,
+                tracing_subscriber::EnvFilter::new("info"),
+                HcTimer { utc: true },
+                buf.clone(),
+            );
+            tracing::subscriber::with_default(Registry::default().with(layer), log_in_secret_span);
+            let out = buf.text();
+            assert_masked(&out);
+            if matches!(format, OutputFormat::Json) {
+                assert_json_lines(&out);
+            }
+        }
+    }
+
+    #[test]
+    fn span_fields_are_masked_in_the_log_file_in_every_format() {
+        for format in super::redaction_tests::FORMATS {
+            let dir = std::env::temp_dir().join(format!(
+                "hc-logging-span-redact-{}-{}",
+                std::process::id(),
+                chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let cfg = FileConfig {
+                dir: dir.to_string_lossy().into_owned(),
+                format: format.clone(),
+                ..FileConfig::default()
+            };
+            let (layer, guard) = build_file_layer(
+                &cfg,
+                tracing_subscriber::EnvFilter::new("info"),
+                HcTimer { utc: true },
+            )
+            .unwrap();
+            tracing::subscriber::with_default(Registry::default().with(layer), log_in_secret_span);
+            drop(guard);
+            let mut out = String::new();
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                out.push_str(&std::fs::read_to_string(entry.unwrap().path()).unwrap());
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_masked(&out);
+            if matches!(format, OutputFormat::Json) {
+                assert_json_lines(&out);
+            }
+        }
+    }
+
+    /// An error with a source.
+    #[derive(Debug)]
+    struct Failed {
+        text: &'static str,
+        source: Option<Box<Failed>>,
+    }
+
+    impl fmt::Display for Failed {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.text)
+        }
+    }
+
+    impl Error for Failed {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            self.source.as_deref().map(|s| s as _)
+        }
+    }
+
+    fn chain(outer: &'static str, inner: &'static str) -> Failed {
+        Failed {
+            text: outer,
+            source: Some(Box::new(Failed {
+                text: inner,
+                source: None,
+            })),
+        }
+    }
+
+    /// The four formats, with and without masking, no time, to `buf`.
+    fn layer_for(format: &str, masked: bool, buf: Buf) -> DynLayer {
+        let base = tracing_subscriber::fmt::layer()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(buf);
+        macro_rules! pick {
+            ($l:expr) => {
+                if masked {
+                    $l.map_event_format(Redacting)
+                        .map_fmt_fields(Masking)
+                        .boxed()
+                } else {
+                    $l.boxed()
+                }
+            };
+        }
+        match format {
+            "full" => pick!(base),
+            "compact" => pick!(base.compact()),
+            "pretty" => pick!(base.pretty()),
+            _ => pick!(base.json()),
+        }
+    }
+
+    fn render(format: &str, masked: bool, log: fn()) -> String {
+        let buf = Buf::default();
+        let layer = layer_for(format, masked, buf.clone());
+        tracing::subscriber::with_default(Registry::default().with(layer), log);
+        buf.text()
+    }
+
+    /// A masked line keeps its error's chain of sources, with the error's
+    /// own text, and each source's, masked.
+    #[test]
+    fn a_masked_line_keeps_the_error_sources() {
+        fn log() {
+            let e = chain("request failed: token=abc123", "refused, Bearer abc123");
+            tracing::warn!(error = &e as &dyn Error, password = "hunter2", "failed");
+            let e = chain("request failed", "connection refused");
+            tracing::warn!(error = &e as &dyn Error, password = "hunter2", "failed");
+        }
+        for format in ["compact", "full"] {
+            let out = render(format, true, log);
+            assert!(!out.contains("abc123") && !out.contains("hunter2"), "{out}");
+            assert!(
+                out.contains("error=request failed: token=<redacted> error.sources=[refused, Bearer <redacted>]"),
+                "{format}: {out}"
+            );
+            assert!(
+                out.contains("error=request failed error.sources=[connection refused]"),
+                "{format}: {out}"
+            );
+        }
+    }
+
+    /// Nothing to mask, nothing changed: spans (made, and recorded on
+    /// later) and an error with a source read exactly as without masking.
+    #[test]
+    fn output_with_nothing_to_mask_is_unchanged() {
+        fn log() {
+            let span = tracing::info_span!(
+                "poll",
+                device = "lamp",
+                n = 3,
+                state = tracing::field::Empty
+            );
+            let _in = span.enter();
+            span.record("state", "on");
+            let e = chain("poll failed", "timed out");
+            tracing::warn!(error = &e as &dyn Error, "giving up on {}", "lamp");
+            tracing::info!(attempt = 2, "retrying");
+        }
+        for format in ["full", "compact", "pretty", "json"] {
+            assert_eq!(
+                render(format, false, log),
+                render(format, true, log),
+                "{format}"
+            );
+        }
+    }
+
+    /// A line already masked by the event formatter isn't masked twice.
+    #[test]
+    fn masked_text_is_not_masked_again() {
+        fn log() {
+            tracing::warn!(note = "Bearer abc123", "token=abc123 sent");
+        }
+        for format in ["full", "compact"] {
+            let out = render(format, true, log);
+            assert!(out.contains("token=<redacted> sent"), "{out}");
+            assert!(out.contains("note=\"Bearer <redacted>\""), "{out}");
         }
     }
 }
