@@ -71,7 +71,7 @@ pub async fn handle_cmd(state: &StateStore, pub_bus: &EventBus, device_id: &str,
 
     let new_count = match cmd.as_str() {
         "increment" => {
-            let v = current + step;
+            let v = current.saturating_add(step);
             if let Some(mx) = max {
                 v.min(mx)
             } else {
@@ -79,7 +79,7 @@ pub async fn handle_cmd(state: &StateStore, pub_bus: &EventBus, device_id: &str,
             }
         }
         "decrement" => {
-            let v = current - step;
+            let v = current.saturating_sub(step);
             if let Some(mn) = min {
                 v.max(mn)
             } else {
@@ -88,7 +88,12 @@ pub async fn handle_cmd(state: &StateStore, pub_bus: &EventBus, device_id: &str,
         }
         "reset" => min.unwrap_or(0),
         "set" => {
-            let v = value.get("value").and_then(|v| v.as_i64()).unwrap_or(0);
+            // A value missing or not a whole number is refused: it set the
+            // count to 0.
+            let Some(v) = value.get("value").and_then(|v| v.as_i64()) else {
+                warn!(%device_id, value = ?value.get("value"), "Counter: set needs a whole-number value");
+                return;
+            };
             let v = if let Some(mn) = min { v.max(mn) } else { v };
             if let Some(mx) = max {
                 v.min(mx)
@@ -111,4 +116,72 @@ pub async fn handle_cmd(state: &StateStore, pub_bus: &EventBus, device_id: &str,
         attrs.insert("count".into(), json!(new_count));
     })
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hc_types::device::DeviceState;
+
+    async fn counter(count: i64) -> (StateStore, EventBus, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            dir.path().join("state.redb").to_str().unwrap(),
+            dir.path().join("history.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut dev = DeviceState::new("counter_visits", "Visits", "core.glue");
+        dev.attributes.insert("count".into(), json!(count));
+        dev.attributes.insert("step".into(), json!(1));
+        store.upsert_device(&dev).await.unwrap();
+        (store, EventBus::new(16), dir)
+    }
+
+    async fn count(store: &StateStore) -> Value {
+        store
+            .get_device("counter_visits")
+            .await
+            .unwrap()
+            .unwrap()
+            .attributes["count"]
+            .clone()
+    }
+
+    /// One past the largest count overflowed: a panic that took the glue
+    /// manager — every switch, counter and group — down with it.
+    #[tokio::test]
+    async fn a_count_at_its_limit_stays_there() {
+        let (store, bus, _dir) = counter(i64::MAX).await;
+        handle_cmd(
+            &store,
+            &bus,
+            "counter_visits",
+            br#"{"command":"increment"}"#,
+        )
+        .await;
+        assert_eq!(count(&store).await, json!(i64::MAX));
+    }
+
+    /// A set without a whole number set the count to 0.
+    #[tokio::test]
+    async fn a_set_without_a_whole_number_changes_nothing() {
+        let (store, bus, _dir) = counter(7).await;
+        for bad in [
+            r#"{"command":"set"}"#,
+            r#"{"command":"set","value":"9"}"#,
+            r#"{"command":"set","value":2.5}"#,
+        ] {
+            handle_cmd(&store, &bus, "counter_visits", bad.as_bytes()).await;
+            assert_eq!(count(&store).await, json!(7), "{bad}");
+        }
+        handle_cmd(
+            &store,
+            &bus,
+            "counter_visits",
+            br#"{"command":"set","value":9}"#,
+        )
+        .await;
+        assert_eq!(count(&store).await, json!(9));
+    }
 }
