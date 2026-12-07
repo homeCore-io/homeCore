@@ -366,6 +366,17 @@ impl RuleEngine {
             rule_in_flight.retain(|id, _| live_ids.contains(id));
             fire_history.retain(|id, _| live_ids.contains(id));
             rule_vars.retain(|(id, _), _| live_ids.contains(id));
+            // A rule's `variables` start at their declared values. Only the
+            // rules there at startup were seeded, so a rule made or given a
+            // new variable later read it as unset and counted from 0.
+            // Values a rule has already set are kept.
+            for rule in live_rules {
+                for (name, initial) in &rule.variables {
+                    rule_vars
+                        .entry((rule.id, name.clone()))
+                        .or_insert_with(|| initial.clone());
+                }
+            }
             priv_bools.retain(|(id, _), _| live_ids.contains(id));
             capture_store.retain(|(id, _), _| live_ids.contains(id));
 
@@ -3909,6 +3920,32 @@ mod tests {
         assert!(
             engine.hub_vars.get("ran").is_none(),
             "a stopped run went on"
+        );
+    }
+
+    /// A rule made after startup read its declared `variables` as unset: only
+    /// the rules there at startup were seeded.
+    #[tokio::test]
+    async fn a_rule_added_later_starts_with_its_variables() {
+        let (engine, _dir) = an_engine(&[]).await;
+        let rule: Rule = ron::from_str(
+            r#"Rule(id: "6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d1c53", name: "count", enabled: true, priority: 0,
+            trigger: ManualTrigger, variables: {"visits": 5}, actions: [])"#,
+        )
+        .unwrap();
+        let key = (rule.id, "visits".to_string());
+        let purge = engine.purge_callback();
+        purge(std::slice::from_ref(&rule));
+        assert_eq!(
+            engine.rule_vars.get(&key).map(|v| v.clone()),
+            Some(json!(5))
+        );
+        // A value the rule set is kept across reloads.
+        engine.rule_vars.insert(key.clone(), json!(9));
+        purge(std::slice::from_ref(&rule));
+        assert_eq!(
+            engine.rule_vars.get(&key).map(|v| v.clone()),
+            Some(json!(9))
         );
     }
 }
