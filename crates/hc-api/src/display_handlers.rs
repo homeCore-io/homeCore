@@ -246,22 +246,25 @@ fn failures() -> &'static Mutex<HashMap<Uuid, Vec<Instant>>> {
     F.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Seconds this display must wait before trying again, if it must.
-fn locked_out(display: Uuid, now: Instant) -> Option<u64> {
-    let mut map = failures().lock().ok()?;
+/// Count a PIN attempt from this display before the PIN is checked, or say
+/// how many seconds it must wait first.
+///
+/// Checking the limit and counting the attempt are one step, under one lock.
+/// They used to be two, with the slow PIN check between them, so every guess
+/// sent at once passed the check before any of them was counted: the limit
+/// held for a display trying PINs one at a time and not for one sending them
+/// together. An attempt counts as a failure from the start; a right PIN
+/// forgets them all ([`forget_failures`]).
+fn take_attempt(display: Uuid, now: Instant) -> Result<(), u64> {
+    let mut map = failures().lock().unwrap_or_else(|e| e.into_inner());
     let list = map.entry(display).or_default();
     list.retain(|t| now.duration_since(*t) < PIN_WINDOW);
-    if list.len() < PIN_MAX_FAILURES {
-        return None;
+    if list.len() >= PIN_MAX_FAILURES {
+        let oldest = list.first().copied().unwrap_or(now);
+        return Err((PIN_WINDOW - now.duration_since(oldest)).as_secs().max(1));
     }
-    let oldest = list.first().copied()?;
-    Some((PIN_WINDOW - now.duration_since(oldest)).as_secs().max(1))
-}
-
-fn record_failure(display: Uuid, now: Instant) {
-    if let Ok(mut map) = failures().lock() {
-        map.entry(display).or_default().push(now);
-    }
+    list.push(now);
+    Ok(())
 }
 
 fn forget_failures(display: Uuid) {
@@ -289,7 +292,7 @@ pub async fn pin_session(
         );
     };
     let now = Instant::now();
-    if let Some(wait) = locked_out(display.id, now) {
+    if let Err(wait) = take_attempt(display.id, now) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             [("retry-after", wait.to_string())],
@@ -307,7 +310,6 @@ pub async fn pin_session(
         None
     };
     let Some(user) = found else {
-        record_failure(display.id, now);
         let mut e = audit::entry_from_claims(&claims, "auth.pin_failed")
             .with_target("display", display.id.to_string());
         e.result = hc_state::AuditResult::Denied;
@@ -489,15 +491,14 @@ mod tests {
         let d = Uuid::new_v4();
         let t0 = Instant::now();
         for _ in 0..PIN_MAX_FAILURES {
-            assert!(locked_out(d, t0).is_none());
-            record_failure(d, t0);
+            assert!(take_attempt(d, t0).is_ok());
         }
-        let wait = locked_out(d, t0).expect("locked out");
+        let wait = take_attempt(d, t0).expect_err("locked out");
         assert!(wait > 60);
         // Another display isn't.
-        assert!(locked_out(Uuid::new_v4(), t0).is_none());
+        assert!(take_attempt(Uuid::new_v4(), t0).is_ok());
         // Once the window passes, it may try again.
-        assert!(locked_out(d, t0 + PIN_WINDOW + Duration::from_secs(1)).is_none());
+        assert!(take_attempt(d, t0 + PIN_WINDOW + Duration::from_secs(1)).is_ok());
         forget_failures(d);
     }
 
@@ -784,5 +785,53 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS,
             "even the right PIN waits"
         );
+    }
+
+    /// Wrong PINs sent all at once are counted all at once. The check and the
+    /// count were two steps with a slow PIN check between them, so every guess
+    /// in flight passed the check before any was counted, and a display key
+    /// could try as many PINs as it could send in one go.
+    #[tokio::test]
+    async fn wrong_pins_sent_together_still_lock_the_display_out() {
+        let h = house().await;
+        let (_, made) = call(
+            &h.app,
+            "POST",
+            "/displays",
+            &h.admin,
+            json!({"name": "Porch"}),
+        )
+        .await;
+        let key = made["token"].as_str().unwrap().to_string();
+        let set = json!({"pin": "2468", "password": "correct horse"});
+        assert_eq!(
+            call(&h.app, "PUT", "/auth/pin", &h.person, set).await.0,
+            StatusCode::NO_CONTENT
+        );
+
+        let mut guesses = tokio::task::JoinSet::new();
+        for n in 0..PIN_MAX_FAILURES * 4 {
+            let (app, key) = (h.app.clone(), key.clone());
+            guesses.spawn(async move {
+                call(
+                    &app,
+                    "POST",
+                    "/auth/pin-session",
+                    &key,
+                    json!({"pin": format!("{:04}", 1000 + n)}),
+                )
+                .await
+                .0
+            });
+        }
+        let answers = guesses.join_all().await;
+        let tried = answers
+            .iter()
+            .filter(|st| **st == StatusCode::UNAUTHORIZED)
+            .count();
+        assert_eq!(tried, PIN_MAX_FAILURES, "{answers:?}");
+        assert!(answers
+            .iter()
+            .all(|st| *st == StatusCode::UNAUTHORIZED || *st == StatusCode::TOO_MANY_REQUESTS));
     }
 }
