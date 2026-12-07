@@ -33,7 +33,16 @@ fn connect_packet(id: &str, pass: &str) -> Vec<u8> {
 
 /// Connect, and whether the broker answered with a CONNACK.
 fn connect(port: u16, id: &str, pass: &str) -> (TcpStream, bool) {
-    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    // The broker binds on its own thread after `spawn` returns; under a
+    // loaded test run that can take longer than spawn's short pause.
+    let t = std::time::Instant::now();
+    let mut s = loop {
+        match TcpStream::connect(("127.0.0.1", port)) {
+            Ok(s) => break s,
+            Err(e) if t.elapsed() > Duration::from_secs(10) => panic!("broker not listening: {e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
     s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     s.write_all(&connect_packet(id, pass)).unwrap();
     let mut ack = [0u8; 4];
