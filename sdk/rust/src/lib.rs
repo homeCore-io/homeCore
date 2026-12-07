@@ -131,7 +131,7 @@ type SubscriptionTracker = Arc<Mutex<HashSet<String>>>;
 
 /// No-op state callback used when the plugin doesn't need to observe other
 /// devices (most plugins). Passed to `run_inner` from `run` / `run_managed`.
-fn noop_state_cb(_device_id: String, _state: Value) {}
+fn noop_state_cb(_device_id: String, _state: Value, _retained: bool) {}
 
 /// Inner state of the device tracker. Holds the set of device_ids this
 /// plugin has registered with homeCore plus an optional path to mirror
@@ -2143,6 +2143,30 @@ impl PluginClient {
         F: Fn(String, Value) + Send + Sync + 'static,
         S: Fn(String, Value) + Send + Sync + 'static,
     {
+        self.run_inner(
+            on_command,
+            move |id, state, _retained| on_state(id, state),
+            Some(mgmt),
+        )
+        .await
+    }
+
+    /// Like [`run_managed_with_state`], but `on_state` is also told whether
+    /// the message was *retained*: `true` when the broker delivered the state
+    /// it had stored, because this plugin (re)subscribed — at start or after a
+    /// reconnect — rather than because the device has just reported. A
+    /// retained state can be hours old, so a consumer that judges how fresh a
+    /// reading is should not take its arrival as a new report.
+    pub async fn run_managed_with_state_retain<F, S>(
+        mut self,
+        on_command: F,
+        on_state: S,
+        mgmt: ManagementHandle,
+    ) -> Result<()>
+    where
+        F: Fn(String, Value) + Send + Sync + 'static,
+        S: Fn(String, Value, bool) + Send + Sync + 'static,
+    {
         self.run_inner(on_command, on_state, Some(mgmt)).await
     }
 
@@ -2154,7 +2178,7 @@ impl PluginClient {
     ) -> Result<()>
     where
         F: Fn(String, Value) + Send + Sync + 'static,
-        S: Fn(String, Value) + Send + Sync + 'static,
+        S: Fn(String, Value, bool) + Send + Sync + 'static,
     {
         let plugin_id = self.config.plugin_id.clone();
         let subs = Arc::clone(&self.subscriptions);
@@ -2425,7 +2449,7 @@ impl PluginClient {
                     {
                         let device_id = parts[2].to_string();
                         match serde_json::from_slice::<Value>(&p.payload) {
-                            Ok(state) => on_state(device_id, state),
+                            Ok(state) => on_state(device_id, state, p.retain),
                             Err(e) => warn!(topic = %p.topic, error = %e, "Non-JSON state payload"),
                         }
                         continue;
@@ -2442,7 +2466,7 @@ impl PluginClient {
                     {
                         let device_id = parts[2].to_string();
                         match serde_json::from_slice::<Value>(&p.payload) {
-                            Ok(state) => on_state(device_id, state),
+                            Ok(state) => on_state(device_id, state, p.retain),
                             Err(e) => {
                                 warn!(topic = %p.topic, error = %e, "Non-JSON state/partial payload")
                             }
