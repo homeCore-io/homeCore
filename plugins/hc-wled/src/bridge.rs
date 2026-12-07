@@ -395,6 +395,23 @@ async fn startup_device(rt: &Runtime, dev: &DeviceConfig) -> bool {
 const WS_PING_EVERY: Duration = Duration::from_secs(30);
 /// Nothing at all heard for this long, pongs included: the connection is dead.
 const WS_SILENT_AFTER: Duration = Duration::from_secs(75);
+/// How long connecting and the WebSocket handshake may take. A controller
+/// that accepts the TCP connection and then never answers the upgrade (an
+/// ESP in a bad state) otherwise holds this device's loop for ever: no
+/// state, no poll fallback, no reconnect.
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+type WsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Open the WebSocket, giving up after `limit`.
+async fn connect_ws(url: &str, limit: Duration) -> Result<WsStream, String> {
+    match tokio::time::timeout(limit, connect_async(url)).await {
+        Ok(Ok((ws, _))) => Ok(ws),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!("no answer within {} s", limit.as_secs_f32())),
+    }
+}
 
 /// Keeps an open WebSocket honest: pings it, and notices when it goes quiet.
 ///
@@ -457,8 +474,8 @@ async fn run_websocket(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
     let url = client.ws_url();
     loop {
         debug!(hc_id = %dev.hc_id, url = %url, "Connecting WebSocket");
-        match connect_async(&url).await {
-            Ok((mut ws, _)) => {
+        match connect_ws(&url, WS_CONNECT_TIMEOUT).await {
+            Ok(mut ws) => {
                 info!(hc_id = %dev.hc_id, "WebSocket connected");
                 rt.mark(&dev, true).await;
                 let _ = rt
@@ -571,6 +588,28 @@ mod tests {
 
     const PING: Duration = Duration::from_millis(50);
     const SILENT: Duration = Duration::from_millis(200);
+
+    #[tokio::test]
+    async fn a_controller_that_never_answers_the_upgrade_is_given_up_on() {
+        // Takes the TCP connection, then says nothing at all.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (_tcp, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let url = format!("ws://{addr}/ws");
+        let got = tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_ws(&url, Duration::from_millis(200)),
+        )
+        .await
+        .expect("connecting must give up by itself");
+        let Err(e) = got else {
+            panic!("not connected");
+        };
+        assert!(e.contains("no answer"), "{e}");
+    }
 
     #[tokio::test]
     async fn a_controller_that_goes_quiet_without_closing_is_given_up_on() {

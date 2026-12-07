@@ -81,6 +81,12 @@ impl LipMessage {
         let body = &line[1..];
         let parts: Vec<&str> = body.split(',').collect();
 
+        // `~ERROR,6` has two fields, not three: checked before the length,
+        // or every error the repeater sent would be an Unknown nobody saw.
+        if parts[0] == "ERROR" {
+            return Self::Error(parts[1..].join(","));
+        }
+
         if parts.len() < 3 {
             return Self::Unknown(line.to_string());
         }
@@ -89,7 +95,6 @@ impl LipMessage {
             "OUTPUT" => Self::parse_output(&parts),
             "DEVICE" => Self::parse_device(&parts),
             "GROUP" => Self::parse_group(&parts),
-            "ERROR" => Self::Error(parts[1..].join(",")),
             _ => Self::Unknown(line.to_string()),
         }
     }
@@ -101,10 +106,13 @@ impl LipMessage {
         let Ok(action) = parts[2].parse::<u8>() else {
             return Self::Unknown(parts.join(","));
         };
-        let value = parts
-            .get(3)
-            .and_then(|v| v.parse::<f64>().ok())
-            .unwrap_or(0.0);
+        let value = parts.get(3).and_then(|v| v.parse::<f64>().ok());
+        // A level line without a level is not "0 %": reading it as one would
+        // turn a light off in homeCore that is on in the room.
+        if action == 1 && !value.is_some_and(f64::is_finite) {
+            return Self::Unknown(parts.join(","));
+        }
+        let value = value.unwrap_or(0.0);
 
         let action = match action {
             1 => OutputAction::ZoneLevel,
@@ -129,7 +137,8 @@ impl LipMessage {
         let Ok(component) = parts[2].parse::<u32>() else {
             return Self::Unknown(parts.join(","));
         };
-        let Ok(action) = parts[3].parse::<u8>() else {
+        // `~DEVICE,1,2` (three fields) used to index past the end and panic.
+        let Some(Ok(action)) = parts.get(3).map(|a| a.parse::<u8>()) else {
             return Self::Unknown(parts.join(","));
         };
 
@@ -338,6 +347,35 @@ pub fn monitoring_commands() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lines the repeater could send short. None may panic, and none may be
+    /// read as something it did not say.
+    #[test]
+    fn short_lines_are_unknown_not_a_panic_or_a_level() {
+        assert!(matches!(
+            LipMessage::parse("~DEVICE,12,3"),
+            LipMessage::Unknown(_)
+        ));
+        // No level is not 0 %: that would turn a light off in homeCore.
+        assert!(matches!(
+            LipMessage::parse("~OUTPUT,7,1"),
+            LipMessage::Unknown(_)
+        ));
+        assert!(matches!(
+            LipMessage::parse("~OUTPUT,7,1,NaN"),
+            LipMessage::Unknown(_)
+        ));
+        // A raise or lower carries no level, and still parses.
+        assert!(matches!(
+            LipMessage::parse("~OUTPUT,7,2"),
+            LipMessage::Output { .. }
+        ));
+    }
+
+    #[test]
+    fn a_two_field_error_is_an_error() {
+        assert!(matches!(LipMessage::parse("~ERROR,6"), LipMessage::Error(ref e) if e == "6"));
+    }
 
     #[test]
     fn parse_output_level() {
