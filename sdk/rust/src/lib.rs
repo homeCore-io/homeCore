@@ -2706,6 +2706,13 @@ async fn dispatch_management_cmd(
 /// reply, rather than leaving core to wait out its timeout.
 async fn dispatch_guarded(mgmt: &ManagementHandle, client: &AsyncClient, cmd: Value) -> Value {
     let action = cmd["action"].as_str().unwrap_or("").to_string();
+    // No plugin code runs answering these (a streaming action's handler has
+    // its own task), so they answer as promptly as they always have.
+    if matches!(action.as_str(), "cancel" | "respond")
+        || mgmt.streaming_actions.contains_key(&action)
+    {
+        return dispatch_action(mgmt, client, &cmd).await;
+    }
     let request_id = cmd["request_id"].as_str().unwrap_or("").to_string();
     let (mgmt, client) = (mgmt.clone(), client.clone());
     match tokio::spawn(async move { dispatch_action(&mgmt, &client, &cmd).await }).await {
