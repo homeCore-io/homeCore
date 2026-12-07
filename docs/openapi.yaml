@@ -3892,6 +3892,9 @@ paths:
         Refresh tokens are single-use and rotating: the presented token is
         marked used and a new one is returned. Presenting an already-used
         token is treated as theft and revokes the entire token chain.
+        Two presentations of the same token at once count the same way: one gets the new pair and
+        the other is treated as reuse, so a client must not refresh the same
+        token from two places at the same moment.
       tags: [auth]
       requestBody:
         required: true
