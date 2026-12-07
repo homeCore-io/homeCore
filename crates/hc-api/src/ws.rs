@@ -183,6 +183,35 @@ pub fn snapshot_connections(connections: &WsConnections) -> Vec<WsConnection> {
 /// event broadcast. NAT/proxy idle timeouts are kept warm by the same path.
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 
+/// How long one frame may take to go out. A client that stops reading (its
+/// TCP window held at zero) otherwise blocked a send for good: the ping and
+/// credential checks never ran again, and the task, its registry entry and
+/// its bus receiver stayed until the process did.
+pub(crate) const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Send `msg`, giving up after [`SEND_TIMEOUT`]. `Err` carries the
+/// disconnect reason: `send_timeout` when it stalled, else `failed`.
+pub(crate) async fn send_bounded(
+    socket: &mut WebSocket,
+    msg: Message,
+    failed: &'static str,
+) -> Result<(), &'static str> {
+    send_within(socket, msg, SEND_TIMEOUT, failed).await
+}
+
+async fn send_within(
+    socket: &mut WebSocket,
+    msg: Message,
+    limit: Duration,
+    failed: &'static str,
+) -> Result<(), &'static str> {
+    match tokio::time::timeout(limit, socket.send(msg)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(failed),
+        Err(_) => Err("send_timeout"),
+    }
+}
+
 #[derive(Deserialize, Default)]
 pub struct EventStreamQuery {
     /// JWT token (required — browsers cannot send Authorization headers for WS).
@@ -497,11 +526,13 @@ async fn handle_socket(
     // After subscribing, so nothing that happens while it is read is lost.
     let opening: Option<&'static str> = if query.snapshot {
         match snapshot(&state, &claims).await {
-            Ok(frame) => socket
-                .send(Message::Text(frame.to_string().into()))
-                .await
-                .err()
-                .map(|_| "event_send_failed"),
+            Ok(frame) => send_bounded(
+                &mut socket,
+                Message::Text(frame.to_string().into()),
+                "event_send_failed",
+            )
+            .await
+            .err(),
             Err(e) => {
                 warn!(error = %e, "Could not read the snapshot for an event stream");
                 Some("snapshot_failed")
@@ -532,6 +563,7 @@ async fn handle_socket(
     //   pong_timeout      — server ping sent, no pong by next tick
     //   ping_send_failed  — couldn't send the periodic ping (write err)
     //   event_send_failed — couldn't push an event payload (write err)
+    //   send_timeout      — a frame took longer than SEND_TIMEOUT to go out
     //   bus_closed        — broadcast channel closed (server shutdown)
     //   snapshot_failed   — the requested snapshot could not be read
     //   token_expired     — the token it was opened with has expired
@@ -563,20 +595,20 @@ async fn handle_socket(
 
                 _ = ping_ticker.tick() => {
                     if let Err(reason) = credential_holds(&state, &claims).await {
-                        let _ = socket
-                            .send(Message::Close(Some(CloseFrame {
-                                code: close_code::POLICY,
-                                reason: reason.into(),
-                            })))
-                            .await;
+                        let close = Message::Close(Some(CloseFrame {
+                            code: close_code::POLICY,
+                            reason: reason.into(),
+                        }));
+                        let _ = send_bounded(&mut socket, close, reason).await;
                         break reason;
                     }
                     if outstanding_ping {
                         // Previous ping never got a pong — assume the socket is dead.
                         break "pong_timeout";
                     }
-                    if socket.send(Message::Ping(Default::default())).await.is_err() {
-                        break "ping_send_failed";
+                    let ping = Message::Ping(Default::default());
+                    if let Err(reason) = send_bounded(&mut socket, ping, "ping_send_failed").await {
+                        break reason;
                     }
                     outstanding_ping = true;
                 }
@@ -592,8 +624,9 @@ async fn handle_socket(
                             ) else {
                                 continue;
                             };
-                            if socket.send(Message::Text(json.into())).await.is_err() {
-                                break "event_send_failed";
+                            let frame = Message::Text(json.into());
+                            if let Err(reason) = send_bounded(&mut socket, frame, "event_send_failed").await {
+                                break reason;
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -612,12 +645,9 @@ async fn handle_socket(
                                 None
                             }
                             .unwrap_or_else(|| json!({ "type": "lagged", "missed": n }));
-                            if socket
-                                .send(Message::Text(frame.to_string().into()))
-                                .await
-                                .is_err()
-                            {
-                                break "event_send_failed";
+                            let frame = Message::Text(frame.to_string().into());
+                            if let Err(reason) = send_bounded(&mut socket, frame, "event_send_failed").await {
+                                break reason;
                             }
                         }
                         Err(broadcast::error::RecvError::Closed) => break "bus_closed",
@@ -837,5 +867,65 @@ mod tests {
 
         // The whitelist's synthetic admin has nothing to expire.
         assert_eq!(credential_holds(&state, &whitelist_claims()).await, Ok(()));
+    }
+
+    /// A client that never reads held a send, and with it the stream's task,
+    /// for good. Now the send gives up and the stream ends.
+    #[tokio::test]
+    async fn a_send_to_a_client_that_never_reads_gives_up() {
+        use axum::{routing::get, Router};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let done_tx = Arc::new(Mutex::new(Some(done_tx)));
+        let app = Router::new().route(
+            "/ws",
+            get(move |ws: WebSocketUpgrade| {
+                let done_tx = Arc::clone(&done_tx);
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        let big = "x".repeat(64 * 1024);
+                        let reason = loop {
+                            let frame = Message::Text(big.clone().into());
+                            let limit = Duration::from_millis(300);
+                            if let Err(r) =
+                                send_within(&mut socket, frame, limit, "event_send_failed").await
+                            {
+                                break r;
+                            }
+                        };
+                        if let Some(tx) = done_tx.lock().unwrap().take() {
+                            let _ = tx.send(reason);
+                        }
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let client = tokio::net::TcpSocket::new_v4().unwrap();
+        client.set_recv_buffer_size(4096).unwrap();
+        let mut stream = client.connect(addr).await.unwrap();
+        stream
+            .write_all(
+                b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\
+                  Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  Sec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut head = [0u8; 256];
+        let n = stream.read(&mut head).await.unwrap();
+        assert!(head[..n].starts_with(b"HTTP/1.1 101"), "no upgrade");
+
+        // Never read again.
+        let reason = tokio::time::timeout(Duration::from_secs(30), done_rx)
+            .await
+            .expect("the send to a client that never reads never gave up")
+            .unwrap();
+        assert_eq!(reason, "send_timeout");
+        drop(stream);
     }
 }

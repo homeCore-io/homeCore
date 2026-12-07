@@ -5850,7 +5850,13 @@ pub async fn get_plugin_stream_sse(
             let stage = val.get("stage").and_then(|s| s.as_str()).unwrap_or("");
             let data = serde_json::to_string(val).unwrap_or_default();
             let sse_event = SseEvent::default().event("stream").data(data);
-            if tx.send(Ok(sse_event)).await.is_err() {
+            // Bounded: a client that stops reading would hold this task
+            // and its bus receiver for good.
+            if tx
+                .send_timeout(Ok(sse_event), crate::ws::SEND_TIMEOUT)
+                .await
+                .is_err()
+            {
                 return;
             }
             if matches!(stage, "complete" | "error" | "canceled" | "timeout") {
@@ -5888,7 +5894,11 @@ pub async fn get_plugin_stream_sse(
                         .to_string();
                     let text = serde_json::to_string(&val).unwrap_or_default();
                     let sse_event = SseEvent::default().event("stream").data(text);
-                    if tx.send(Ok(sse_event)).await.is_err() {
+                    if tx
+                        .send_timeout(Ok(sse_event), crate::ws::SEND_TIMEOUT)
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
                     if matches!(

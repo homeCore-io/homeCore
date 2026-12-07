@@ -75,7 +75,7 @@ impl RuleFileStore {
 
         let content = serialize_rule(rule, &path)?;
 
-        std::fs::write(&path, content)
+        hc_core::rule_loader::write_rule_file(&path, content)
             .with_context(|| format!("writing rule file {}", path.display()))?;
 
         Ok(path)
@@ -166,7 +166,7 @@ impl RuleFileStore {
         std::fs::create_dir_all(&self.dir)
             .with_context(|| format!("creating rules directory {}", self.dir.display()))?;
 
-        std::fs::write(&new_path, &content)
+        hc_core::rule_loader::write_rule_file(&new_path, &content)
             .with_context(|| format!("writing rule file {}", new_path.display()))?;
 
         // Delete the old file if it exists at a different path than where we
@@ -287,7 +287,7 @@ pub fn nullify_device_refs(
 
             let updated = serialize_rule(&rule, &path)
                 .with_context(|| format!("serialising rule {}", rule.name))?;
-            std::fs::write(&path, updated)
+            hc_core::rule_loader::write_rule_file(&path, updated)
                 .with_context(|| format!("writing {}", path.display()))?;
 
             tracing::warn!(
@@ -354,7 +354,8 @@ pub fn repoint_device_refs(
         }
         let updated = serialize_rule(&rule, &path)
             .with_context(|| format!("serialising rule {}", rule.name))?;
-        std::fs::write(&path, updated).with_context(|| format!("writing {}", path.display()))?;
+        hc_core::rule_loader::write_rule_file(&path, updated)
+            .with_context(|| format!("writing {}", path.display()))?;
         tracing::info!(rule_name = %rule.name, from, to, "Rule repointed");
         changed.push(rule.name.clone());
     }
