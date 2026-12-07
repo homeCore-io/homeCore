@@ -59,6 +59,10 @@ pub const MISSED_HEARTBEATS: u32 = 3;
 /// Bounds on the silence window, whatever interval the controller reports.
 pub const MIN_SILENCE: Duration = Duration::from_secs(60);
 pub const MAX_SILENCE: Duration = Duration::from_secs(900);
+/// How long connecting and the WebSocket upgrade may take. A controller that
+/// accepts the connection and never answers the upgrade otherwise holds the
+/// session there for ever, with no liveness deadline running yet.
+pub const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 // ---------------------------------------------------------------------------
 // Liveness: a WebSocket can stay open while nothing comes over it
@@ -445,7 +449,15 @@ async fn run_once(
             HeaderValue::from_static("com.universal-devices.websockets.isy"),
         );
     }
-    let ws_stream = match connect_async(ws_req).await {
+    let connected = tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_async(ws_req))
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "WebSocket connect to {ws_url}: no answer within {} s",
+                WS_CONNECT_TIMEOUT.as_secs()
+            )
+        })?;
+    let ws_stream = match connected {
         Ok((stream, _)) => stream,
         Err(tokio_tungstenite::tungstenite::Error::Http(resp))
             if is_auth_status(resp.status().as_u16()) =>
