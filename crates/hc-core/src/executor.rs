@@ -1020,10 +1020,12 @@ fn run_single_action(
                         .insert(key.clone(), Arc::clone(&notify_handle));
                     // A run told to stop (its rule switched off, restarted
                     // or exited) stops waiting too, cancellable or not.
-                    let sleep = until_exit(
+                    // Boxed: this match is one stack frame per RunRuleActions
+                    // level, and the waits inline overflowed the stack.
+                    let sleep = Box::pin(until_exit(
                         &ctx.exit_flag,
                         tokio::time::sleep(Duration::from_secs(duration_secs)),
-                    );
+                    ));
                     tokio::select! {
                         _ = sleep => {}
                         _ = notify_handle.notified() => {
@@ -1032,10 +1034,10 @@ fn run_single_action(
                     }
                     ctx.delay_registry.remove(&key);
                 } else {
-                    until_exit(
+                    Box::pin(until_exit(
                         &ctx.exit_flag,
                         tokio::time::sleep(Duration::from_secs(duration_secs)),
-                    )
+                    ))
                     .await;
                 }
                 debug!(duration_secs, "action: Delay — done");
