@@ -167,6 +167,12 @@ pub async fn create_api_key(
         );
     }
 
+    let expires_at = match body.expires_in_days.map(expiry_in_days) {
+        None => None,
+        Some(Some(at)) => Some(at),
+        Some(None) => return expiry_too_far(),
+    };
+
     // Generate token with prefix-collision retry.
     let mut attempt = 0u32;
     let (new_key, record) = loop {
@@ -198,9 +204,7 @@ pub async fn create_api_key(
                 label: body.label.trim().to_string(),
                 created_at: Utc::now(),
                 last_used_at: None,
-                expires_at: body
-                    .expires_in_days
-                    .map(|d| Utc::now() + Duration::days(d as i64)),
+                expires_at,
                 allowed_cidrs: tidy_cidrs(&body.allowed_cidrs),
                 revoked_at: None,
                 display: false,
@@ -371,7 +375,10 @@ pub async fn update_api_key(
         rec.scopes = new_scopes;
     }
     if let Some(days) = body.expires_in_days {
-        rec.expires_at = Some(Utc::now() + Duration::days(days as i64));
+        match expiry_in_days(days) {
+            Some(at) => rec.expires_at = Some(at),
+            None => return expiry_too_far(),
+        }
     }
     if let Some(cidrs) = body.allowed_cidrs {
         if let Some(bad) = unreadable_cidr(&cidrs) {
@@ -492,6 +499,21 @@ pub async fn rotate_api_key(
     (StatusCode::OK, Json(resp)).into_response()
 }
 
+/// `days` from now, or `None` when that is past the last date the clock can
+/// hold. `expires_in_days` is any `u32`, and `now + days` with an unchecked add
+/// panics for anything beyond about 95 million days: a typo'd lifetime dropped
+/// the connection instead of saying what was wrong with it.
+fn expiry_in_days(days: u32) -> Option<chrono::DateTime<Utc>> {
+    Utc::now().checked_add_signed(Duration::days(i64::from(days)))
+}
+
+fn expiry_too_far() -> axum::response::Response {
+    err(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "expires_in_days is further ahead than a date can be",
+    )
+}
+
 /// The first address limit that reads as neither an address nor a network.
 /// Refused at the door: the check fails closed on one, which would make the
 /// key unusable without saying why.
@@ -526,5 +548,96 @@ mod retired_scope_tests {
         ];
         drop_retired_scopes(&mut scopes);
         assert_eq!(scopes, vec!["devices:read", "content:read"]);
+    }
+}
+
+#[cfg(test)]
+mod expiry_tests {
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::{Request, StatusCode};
+    use hc_auth::{Role, User};
+    use serde_json::json;
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    async fn app_and_admin() -> (axum::Router, String) {
+        let base = std::env::temp_dir().join(format!("hc_api_key_expiry_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let store = hc_state::StateStore::open(
+            &base.join("state.redb").to_string_lossy(),
+            &base.join("history.sqlite").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let admin = User {
+            id: Uuid::new_v4(),
+            username: "ada".into(),
+            password_hash: "x".into(),
+            role: Role::Admin,
+            created_at: chrono::Utc::now(),
+            token_version: 0,
+            pin_hash: None,
+        };
+        store.create_user(&admin).await.unwrap();
+        let jwt = hc_auth::JwtService::new_hs256(b"api-key-expiry-secret-32-bytes!!", 24);
+        let token = jwt
+            .issue(&admin.id.to_string(), &admin.username, admin.role, 0)
+            .unwrap();
+        let state = crate::AppState::new(crate::AppStateParams::new(
+            store,
+            hc_core::EventBus::new(16),
+            jwt,
+        ));
+        (crate::router(state, None), token)
+    }
+
+    async fn call(
+        app: &axum::Router,
+        method: &str,
+        path: &str,
+        token: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(format!("/api/v1{path}"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(std::net::SocketAddr::from(([10, 9, 8, 7], 1234))));
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    /// A lifetime past the end of the calendar is refused, not a panic that
+    /// drops the connection — on create and on update alike.
+    #[tokio::test]
+    async fn an_expiry_past_the_last_date_is_refused_not_a_panic() {
+        let (app, admin) = app_and_admin().await;
+        let too_far = json!({"label": "k", "scopes": [], "expires_in_days": u32::MAX});
+        let (st, _) = call(&app, "POST", "/auth/api-keys", &admin, too_far).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let ok = json!({"label": "k", "scopes": ["devices:read"], "expires_in_days": 30});
+        let (st, made) = call(&app, "POST", "/auth/api-keys", &admin, ok).await;
+        assert_eq!(st, StatusCode::CREATED);
+        let id = made["id"].as_str().unwrap();
+
+        let path = format!("/auth/api-keys/{id}");
+        let patch = json!({"expires_in_days": u32::MAX});
+        let (st, _) = call(&app, "PATCH", &path, &admin, patch).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+        let (st, _) = call(&app, "PATCH", &path, &admin, json!({"expires_in_days": 7})).await;
+        assert_eq!(st, StatusCode::OK);
     }
 }

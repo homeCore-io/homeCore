@@ -4066,7 +4066,7 @@ paths:
                   description: Must be a subset of the key owner's scopes
                 expires_in_days:
                   type: [integer, "null"]
-                  description: Lifetime in days; omitted or null means no expiry
+                  description: Lifetime in days; omitted or null means no expiry. One that lands past the last date a timestamp can hold is refused with 422.
                 allowed_cidrs:
                   type: array
                   items:
@@ -4224,7 +4224,7 @@ paths:
                     type: string
                 expires_in_days:
                   type: integer
-                  description: Sets a new expiry N days from now. Omitting it leaves the existing expiry unchanged (it cannot be cleared here).
+                  description: Sets a new expiry N days from now. Omitting it leaves the existing expiry unchanged (it cannot be cleared here). One that lands past the last date a timestamp can hold is refused with 422.
                 allowed_cidrs:
                   type: array
                   items:
