@@ -69,6 +69,9 @@ use crate::EventBus;
 
 pub const TIMER_ID_PREFIX: &str = "timer_";
 
+/// Numbers timer tasks; see [`TimerHandle::seq`].
+static TIMER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 // ---------------------------------------------------------------------------
 // Command payload
 // ---------------------------------------------------------------------------
@@ -107,6 +110,8 @@ enum TimerCtrl {
 }
 
 struct TimerHandle {
+    /// Which task this is: a task acts only while its handle is the one held.
+    seq: u64,
     /// Full configured duration — needed for Restart without re-reading state.
     duration_secs: u64,
     ctrl_tx: mpsc::Sender<TimerCtrl>,
@@ -470,6 +475,9 @@ impl TimerManager {
                 };
                 self.cancel_task(device_id).await;
                 let mut extra: HashMap<&str, serde_json::Value> = HashMap::new();
+                // The length this run has: an extended one's longer length
+                // stayed behind, so a pause worked out too much time left.
+                extra.insert("duration_secs", serde_json::json!(duration_secs));
                 extra.insert("remaining_secs", serde_json::json!(duration_secs));
                 self.set_state(device_id, "running", Some(extra), change)
                     .await;
@@ -496,6 +504,10 @@ impl TimerManager {
         let state = self.state.clone();
         let handles_ref = Arc::clone(&self.handles);
 
+        // Held until the handle is in, so the task (which checks it is
+        // still the current one before it fires) never looks too early.
+        let mut handles = self.handles.write().await;
+        let seq = TIMER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let join = tokio::spawn(async move {
             let mut rem = remaining_secs;
             loop {
@@ -503,6 +515,17 @@ impl TimerManager {
                 let sleep = tokio::time::sleep(tokio::time::Duration::from_secs(rem));
                 tokio::select! {
                     _ = sleep => {
+                        // A cancel, start or pause may have replaced this
+                        // task while it slept: its Cancel then sits unread,
+                        // and firing would mark the timer finished over the
+                        // new state — and removing "its" handle took the new
+                        // task's, so that one could no longer be paused or
+                        // cancelled. Only the current task fires.
+                        let mut handles = handles_ref.write().await;
+                        if handles.get(&id).map(|h| h.seq) != Some(seq) {
+                            debug!(device_id = %id, "Timer replaced while it ran out — not firing");
+                            break;
+                        }
                         info!(device_id = %id, "Timer finished");
                         fire_timer(&id, &state, &bus).await;
                         if repeat {
@@ -510,7 +533,7 @@ impl TimerManager {
                             reset_for_repeat(&id, duration_secs, &state, &bus).await;
                             continue;
                         }
-                        handles_ref.write().await.remove(&id);
+                        handles.remove(&id);
                         break;
                     }
                     ctrl = ctrl_rx.recv() => {
@@ -523,14 +546,12 @@ impl TimerManager {
         });
 
         let handle = TimerHandle {
+            seq,
             duration_secs,
             ctrl_tx,
             _join: join,
         };
-        self.handles
-            .write()
-            .await
-            .insert(device_id.to_string(), handle);
+        handles.insert(device_id.to_string(), handle);
     }
 
     async fn cancel_task(&self, device_id: &str) {
@@ -782,5 +803,49 @@ mod tests {
         assert_eq!(a["default_secs"], 240, "its own length is kept");
         assert_eq!(a["repeat"], true);
         m.cancel_task("timer_tea").await;
+    }
+
+    /// A timer cancelled (or started again) just as it ran out: its task
+    /// might already have woken, and then marked the timer finished over the
+    /// cancel, and took away the handle of the task that replaced it — which
+    /// could no longer be paused or cancelled.
+    #[tokio::test]
+    async fn a_replaced_timer_task_neither_fires_nor_takes_the_new_handle() {
+        let m = manager().await;
+        for _ in 0..20 {
+            m.spawn_timer_task("timer_tea", 0, 240, false).await;
+            m.cancel_task("timer_tea").await;
+            m.set_state(
+                "timer_tea",
+                "cancelled",
+                None,
+                DeviceChange::homecore("test"),
+            )
+            .await;
+            m.spawn_timer_task("timer_tea", 100, 100, false).await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            assert_eq!(attrs(&m).await["state"], "cancelled");
+            assert!(
+                m.handles.read().await.contains_key("timer_tea"),
+                "the new task's handle is gone"
+            );
+            m.cancel_task("timer_tea").await;
+        }
+    }
+
+    /// Restart runs the usual length, and says so: after an extend, the
+    /// longer length stayed behind and a pause worked out too much left.
+    #[tokio::test]
+    async fn a_restart_after_an_extend_records_the_usual_length() {
+        let m = manager().await;
+        m.handle_cmd("timer_tea", br#"{"command":"start"}"#).await;
+        m.handle_cmd("timer_tea", br#"{"command":"extend","duration_secs":300}"#)
+            .await;
+        assert_eq!(attrs(&m).await["duration_secs"], 540);
+        m.handle_cmd("timer_tea", br#"{"command":"restart"}"#).await;
+        m.handle_cmd("timer_tea", br#"{"command":"pause"}"#).await;
+        let a = attrs(&m).await;
+        assert_eq!(a["duration_secs"], 240);
+        assert!(a["remaining_secs"].as_u64().unwrap() <= 240, "{a:?}");
     }
 }
