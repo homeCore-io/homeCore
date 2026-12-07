@@ -561,6 +561,24 @@ impl StateStore {
         Ok(())
     }
 
+    /// A report that changed nothing but when the device was last heard and
+    /// its provenance: seen by reads at once, on disk at the next
+    /// [`flush_seen`](Self::flush_seen). See [`DeviceStore::note_seen`].
+    pub fn note_device_seen(
+        &self,
+        device_id: &str,
+        last_seen: chrono::DateTime<chrono::Utc>,
+        last_change: Option<hc_types::device::DeviceChange>,
+    ) {
+        self.devices.note_seen(device_id, last_seen, last_change);
+    }
+
+    /// Put the noted "last heard" times on disk, in one commit.
+    pub async fn flush_seen(&self) -> Result<usize> {
+        let store = Arc::clone(&self.devices);
+        tokio::task::spawn_blocking(move || store.flush_seen()).await?
+    }
+
     // --- Removed plugin devices ---
 
     pub async fn forget_device(&self, f: device_store::ForgottenDevice) -> Result<()> {

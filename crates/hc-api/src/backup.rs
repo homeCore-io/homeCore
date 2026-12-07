@@ -390,7 +390,7 @@ fn build_zip(paths: &BackupPaths) -> anyhow::Result<Vec<u8>> {
 
     // ── Databases ──────────────────────────────────────────────────────────
     add_file(&mut zip, &paths.state_db_path, "state.redb", opts)?;
-    add_file(&mut zip, &paths.history_db_path, "history.db", opts)?;
+    add_history(&mut zip, &paths.history_db_path, opts)?;
 
     // ── Config files ───────────────────────────────────────────────────────
     add_file_opt(&mut zip, &paths.config_path, "config/homecore.toml", opts)?;
@@ -455,6 +455,27 @@ fn build_zip(paths: &BackupPaths) -> anyhow::Result<Vec<u8>> {
 
     let cursor = zip.finish()?;
     Ok(cursor.into_inner())
+}
+
+/// The history database, as a consistent, compacted snapshot: the file
+/// itself can be mostly empty space and is missing what is still in its WAL.
+/// A file that won't snapshot — not SQLite, say — is copied as it is.
+fn add_history(
+    zip: &mut ZipWriter<Cursor<Vec<u8>>>,
+    path: &Path,
+    opts: SimpleFileOptions,
+) -> anyhow::Result<()> {
+    let snap = path.with_extension("db.backup-snapshot");
+    let taken = hc_state::history::snapshot(path, &snap);
+    let result = match &taken {
+        Ok(()) => add_file(zip, &snap, "history.db", opts),
+        Err(e) => {
+            warn!(error = %e, "history snapshot failed; copying the file as it is");
+            add_file(zip, path, "history.db", opts)
+        }
+    };
+    let _ = std::fs::remove_file(&snap);
+    result
 }
 
 fn add_file(
@@ -816,6 +837,15 @@ fn extract_restore(paths: &BackupPaths, zip_bytes: &[u8]) -> anyhow::Result<serd
         file.read_to_end(&mut buf)?;
         std::fs::write(&dest, &buf)
             .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", dest.display()))?;
+        if name_str == "history.db" {
+            // A WAL left by the database being replaced belongs to it, not to
+            // this one: SQLite would replay it over the restored file.
+            for suffix in ["-wal", "-shm"] {
+                let mut side = dest.clone().into_os_string();
+                side.push(suffix);
+                let _ = std::fs::remove_file(side);
+            }
+        }
 
         info!(file = %name_str, dest = %dest.display(), "Restored file from backup");
         restored.push(name_str);
@@ -885,6 +915,50 @@ mod tests {
         assert!(dir.join("notes.txt").exists());
         assert!(!kept_name_ok("homecore-backup-../../etc.zip"));
         assert!(!kept_name_ok("state.redb"));
+    }
+
+    /// The history goes in as a snapshot that holds what is still in its
+    /// WAL, and a restore drops the WAL the replaced database left behind.
+    #[test]
+    fn history_is_snapshotted_and_a_stale_wal_is_dropped_on_restore() {
+        let dir = tempdir().unwrap();
+        let paths = make_paths(dir.path(), Vec::new());
+        fs::remove_file(&paths.history_db_path).unwrap();
+        let history =
+            hc_state::history::HistoryStore::open(paths.history_db_path.to_str().unwrap()).unwrap();
+        history.append("lamp", "on", &json!(true)).unwrap();
+
+        let zip_bytes = build_zip(&paths).unwrap();
+        drop(history);
+        let mut archive = zip::ZipArchive::new(Cursor::new(&zip_bytes)).unwrap();
+        let mut db = Vec::new();
+        archive
+            .by_name("history.db")
+            .unwrap()
+            .read_to_end(&mut db)
+            .unwrap();
+        assert!(db.starts_with(b"SQLite format 3"), "a real database");
+        assert!(
+            !dir.path().join("history.db.backup-snapshot").exists(),
+            "tidied up"
+        );
+
+        let wal = dir.path().join("history.db-wal");
+        fs::write(&wal, b"from the old database").unwrap();
+        extract_restore(&paths, &zip_bytes).unwrap();
+        assert!(!wal.exists());
+        let restored =
+            hc_state::history::HistoryStore::open(paths.history_db_path.to_str().unwrap()).unwrap();
+        let rows = restored
+            .query(
+                "lamp",
+                Utc::now() - chrono::Duration::hours(1),
+                Utc::now() + chrono::Duration::hours(1),
+                None,
+                10,
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 1);
     }
 
     fn write_plugin_config(dir: &Path, id: &str, contents: &str) -> PluginConfigEntry {

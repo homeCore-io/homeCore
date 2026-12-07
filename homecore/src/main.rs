@@ -1609,6 +1609,24 @@ async fn main() -> Result<()> {
         }
     }
 
+    // Reports that changed nothing but when a device was last heard are kept
+    // in memory and written here, all in one commit, rather than one sync to
+    // disk each. Once more at shutdown.
+    let seen_store = app_state.store.clone();
+    {
+        let store = seen_store.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                if let Err(e) = store.flush_seen().await {
+                    warn!(error = %e, "could not save when devices were last heard");
+                }
+            }
+        });
+    }
+
     let restart_flag = app_state.restart_requested.clone();
     let mut api_task = tokio::spawn(async move {
         hc_api::serve(
@@ -1659,6 +1677,9 @@ async fn main() -> Result<()> {
         // signalled; exiting before they finish leaves plugins running.
         if !plugin_manager::wait_for_supervisors(plugin_manager::STOP_ALL_WITHIN).await {
             warn!("Not every plugin had stopped when homeCore exited");
+        }
+        if let Err(e) = seen_store.flush_seen().await {
+            warn!(error = %e, "could not save when devices were last heard");
         }
         if restart_requested.load(std::sync::atomic::Ordering::SeqCst) {
             // A clean 0 here leaves homeCore stopped under systemd's
