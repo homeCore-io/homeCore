@@ -614,7 +614,14 @@ impl DevicePublisher {
 
     /// Retire a device from homeCore by clearing retained topics and publishing
     /// a plugin-scoped unregister command.
+    ///
+    /// Its alerts go too: cleared first, while core still knows the device and
+    /// can end them, and no longer held, so a reconnect does not say them
+    /// again for a device that is gone.
     pub async fn unregister_device(&self, plugin_id: &str, device_id: &str) -> Result<()> {
+        let alerts_topic = format!("homecore/devices/{device_id}/alerts");
+        self.alerts.lock().unwrap().remove(&alerts_topic);
+        self.clear_retained_topic(&alerts_topic).await?;
         self.clear_retained_topic(&format!("homecore/devices/{device_id}/state"))
             .await?;
         self.clear_retained_topic(&format!("homecore/devices/{device_id}/availability"))
@@ -1475,13 +1482,6 @@ impl PluginStateWriter {
 }
 
 impl PluginClient {
-    async fn clear_retained_topic(&self, topic: &str) -> Result<()> {
-        self.client
-            .publish(topic, QoS::AtLeastOnce, true, Vec::<u8>::new())
-            .await
-            .with_context(|| format!("clear retained topic failed: {topic}"))
-    }
-
     /// Connect to the homeCore broker and return a ready client.
     ///
     /// One process may hold one client per plugin id and broker. A second
@@ -1874,22 +1874,9 @@ impl PluginClient {
     /// Retire a device from homeCore by clearing retained topics and publishing
     /// a plugin-scoped unregister command.
     pub async fn unregister_device(&self, device_id: &str) -> Result<()> {
-        self.clear_retained_topic(&format!("homecore/devices/{device_id}/state"))
+        self.device_publisher()
+            .unregister_device(&self.config.plugin_id, device_id)
             .await?;
-        self.clear_retained_topic(&format!("homecore/devices/{device_id}/availability"))
-            .await?;
-        self.clear_retained_topic(&format!("homecore/devices/{device_id}/schema"))
-            .await?;
-        self.client
-            .publish(
-                format!("homecore/plugins/{}/unregister", self.config.plugin_id),
-                QoS::AtLeastOnce,
-                false,
-                serde_json::to_vec(&serde_json::json!({ "device_id": device_id }))?,
-            )
-            .await
-            .context("unregister_device failed")?;
-        self.devices.lock().unwrap().remove(device_id);
         info!(device_id, "Device unregistered");
         Ok(())
     }
@@ -3824,6 +3811,32 @@ mod robustness_tests {
             }
             other => panic!("expected a publish, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn an_unregistered_device_s_alerts_are_cleared_and_not_held() {
+        let (tx, rx) = flume::unbounded();
+        let mut p = DevicePublisher::test_instance("plugin.test");
+        p.client = AsyncClient::from_senders(tx);
+        let alert: hc_types::alert::PluginAlert =
+            serde_json::from_value(json!({"topic": "low_battery", "reason": "Low"})).unwrap();
+        p.set_alerts("lock.a", &[alert]).await.unwrap();
+        assert!(p
+            .alerts
+            .lock()
+            .unwrap()
+            .contains_key("homecore/devices/lock.a/alerts"));
+        let _ = rx.drain();
+
+        p.unregister_device("plugin.test", "lock.a").await.unwrap();
+
+        // Not said again on the next reconnect.
+        assert!(p.alerts.lock().unwrap().is_empty());
+        let cleared = rx.try_iter().any(|r| {
+            matches!(r, Request::Publish(pb)
+                if pb.topic == "homecore/devices/lock.a/alerts" && pb.retain && pb.payload.is_empty())
+        });
+        assert!(cleared, "the retained alerts must be cleared");
     }
 
     #[tokio::test]
