@@ -392,16 +392,11 @@ const MAX_CALL_DEPTH: u32 = 10;
 // ExecutorContext
 // ---------------------------------------------------------------------------
 
-/// Shared state threaded through every action handler in a single rule firing.
 /// Per-rule device state capture store. Key `(rule_id, capture_key)` →
 /// snapshot of device attributes. Aliased to keep struct fields under
 /// clippy's `type_complexity` threshold.
 pub type CaptureStore = Arc<DashMap<(Uuid, String), HashMap<String, HashMap<String, JsonValue>>>>;
 
-///
-/// Create one per rule firing, wrap in `Arc`, then pass to `execute_actions`.
-/// All fields are either immutable or wrapped in concurrent containers so
-/// `Parallel` branches sharing the same context are safe.
 /// Decides any check, as the rule engine does for a rule's own conditions.
 pub type Judge = Arc<
     dyn Fn(
@@ -412,6 +407,11 @@ pub type Judge = Arc<
         + Sync,
 >;
 
+/// Shared state threaded through every action handler in a single rule firing.
+///
+/// Create one per rule firing, wrap in `Arc`, then pass to `execute_actions`.
+/// All fields are either immutable or wrapped in concurrent containers so
+/// `Parallel` branches sharing the same context are safe.
 pub struct ExecutorContext {
     pub publish: Option<PublishHandle>,
     pub notify: Option<Arc<NotificationService>>,

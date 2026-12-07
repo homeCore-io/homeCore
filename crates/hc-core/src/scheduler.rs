@@ -470,11 +470,6 @@ fn in_catchup_window(trigger: NaiveTime, window_start: NaiveTime, now: NaiveTime
 
 // ── Cron helpers ──────────────────────────────────────────────────────────────
 
-/// Returns `true` if the cron expression fires within the current minute.
-///
-/// Parses the expression, then asks the schedule for its next occurrence after
-/// one minute ago.  If that next occurrence falls within the current minute
-/// (same hour + minute) the rule fires.
 /// Did this expression fire in the last minute?
 ///
 /// Delegates to [`cron_fired_in_window`] over `(now - 1min, now]`, which is
@@ -513,19 +508,12 @@ fn cron_fired_in_window(
             .map(|next| next <= *now)
             .unwrap_or(false),
         Err(e) => {
-            warn!(rule_name, expression, error = %e, "Scheduler catch-up: invalid cron expression — skipping");
+            warn!(rule_name, expression, error = %e, "Scheduler: invalid cron expression — skipping");
             false
         }
     }
 }
 
-/// Returns true if `trigger_time` and `current_time` share the same hour and minute.
-///
-/// Intentionally ignores seconds and sub-second precision: the scheduler ticks
-/// once per minute, so a minute-level comparison is both correct and sufficient.
-/// Using `==` after `with_second(0)` would fail because `hc_time::now_local().time()` carries
-/// non-zero nanoseconds that `with_second` preserves, while `solar_event_time` and
-/// TOML-parsed times use `from_hms_opt` which produces zero nanoseconds.
 /// When the wall clock jumped past `time` between the last tick and this one
 /// (daylight saving going forward, or a tick that came late), the moment it
 /// skipped. A jump of more than two hours is a machine that was asleep, not a
@@ -546,15 +534,17 @@ fn skipped_over(
         .find(|at| *at > prev && *at < now)
 }
 
+/// Returns true if `trigger_time` and `current_time` share the same hour and minute.
+///
+/// Intentionally ignores seconds and sub-second precision: the scheduler ticks
+/// once per minute, so a minute-level comparison is both correct and sufficient.
+/// Using `==` after `with_second(0)` would fail because `hc_time::now_local().time()` carries
+/// non-zero nanoseconds that `with_second` preserves, while `solar_event_time` and
+/// TOML-parsed times use `from_hms_opt` which produces zero nanoseconds.
 fn times_match(trigger_time: NaiveTime, current_time: NaiveTime) -> bool {
     trigger_time.hour() == current_time.hour() && trigger_time.minute() == current_time.minute()
 }
 
-/// Compute the local time of a solar event using the sunrise equation.
-///
-/// Public to `crate` so `ModeManager` can reuse the calculation.
-///
-/// Returns `None` if the event doesn't occur on this day (polar regions).
 /// The configured zone's offset from UTC on `date`, in minutes, taken at
 /// local noon. Today's offset was used for every date, so a sun time worked
 /// out for a day across a DST change (ModeManager looks ahead) was an hour
@@ -569,6 +559,11 @@ fn utc_offset_on(tz: chrono_tz::Tz, date: chrono::NaiveDate) -> f64 {
         / 60.0
 }
 
+/// Compute the local time of a solar event using the sunrise equation.
+///
+/// Public to `crate` so `ModeManager` can reuse the calculation.
+///
+/// Returns `None` if the event doesn't occur on this day (polar regions).
 pub(crate) fn solar_event_time(
     lat: f64,
     lon: f64,
