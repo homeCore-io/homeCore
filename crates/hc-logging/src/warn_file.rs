@@ -131,7 +131,12 @@ impl Inner {
             if let Some(mut f) = self.file.take() {
                 let _ = f.flush();
             }
-            std::fs::rename(&self.path, previous(&self.path))?;
+            // Deleted from under us (logs cleared): nothing to keep, just
+            // start again. Failing would fail every write from now on.
+            match std::fs::rename(&self.path, previous(&self.path)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
             self.file = Some(open_append(&self.path)?);
             self.size = 0;
         }
@@ -275,6 +280,24 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].message, "kept");
         assert_eq!(got[0].fields["device_id"], "light_1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A warn.jsonl deleted from under the writer (logs cleared by hand)
+    /// doesn't stop warnings being kept once the file is due to rotate.
+    #[test]
+    fn a_deleted_file_does_not_stop_the_warnings() {
+        let dir = temp_dir("deleted");
+        let one = serde_json::to_vec(&line("WARN", "line 00")).unwrap().len() as u64 + 1;
+        let w = WarnFile::open(&dir, one * 3).unwrap();
+        for i in 0..3 {
+            w.append(&line("WARN", &format!("line {i:02}")));
+        }
+        std::fs::remove_file(w.path()).unwrap();
+        w.append(&line("WARN", "line 03"));
+        w.append(&line("WARN", "line 04"));
+        let got: Vec<_> = w.read().into_iter().map(|l| l.message).collect();
+        assert_eq!(got, ["line 03", "line 04"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
