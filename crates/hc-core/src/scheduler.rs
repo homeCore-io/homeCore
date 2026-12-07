@@ -204,7 +204,7 @@ impl Scheduler {
                         Trigger::Periodic { every_n, unit } => {
                             let period_secs = periodic_to_secs(*every_n, unit);
                             match self.last_periodic_fire.get(&rule.id) {
-                                Some(last) => last.elapsed().as_secs() >= period_secs,
+                                Some(last) => periodic_due(last.elapsed(), period_secs),
                                 None => true, // never fired — fire immediately
                             }
                         }
@@ -627,6 +627,18 @@ pub(crate) fn solar_event_time(
     NaiveTime::from_hms_opt(h, m, 0)
 }
 
+/// Whether a periodic trigger last fired `elapsed` ago is due again.
+///
+/// Ticks come once a minute, so the tick a firing is due on can land a hair
+/// under a whole period after it: the firing is stamped part-way through its
+/// tick, and the next tick's sleep is worked out to whole seconds. Compared
+/// exactly, `59.99 s >= 60 s` was false, and "every minute" fired every two
+/// minutes, "every 5 minutes" every six. Half a tick of slack puts it on
+/// the tick it belongs to.
+fn periodic_due(elapsed: Duration, period_secs: u64) -> bool {
+    elapsed + Duration::from_secs(30) >= Duration::from_secs(period_secs)
+}
+
 /// Converts a `Periodic` trigger's `every_n` + `unit` into a period in whole seconds.
 fn periodic_to_secs(every_n: u32, unit: &PeriodicUnit) -> u64 {
     let n = every_n.max(1) as u64;
@@ -811,6 +823,18 @@ mod cron_tests {
             &catch_up_end,
             "t"
         ));
+    }
+
+    /// "Every minute" checked a hair under 60 s after its last firing must
+    /// fire on that tick, not wait for the next one.
+    #[test]
+    fn a_periodic_trigger_fires_on_the_tick_it_is_due() {
+        let ms = Duration::from_millis;
+        assert!(periodic_due(ms(59_990), 60));
+        assert!(periodic_due(ms(299_990), 300));
+        // The tick before it is not due.
+        assert!(!periodic_due(ms(240_010), 300));
+        assert!(!periodic_due(ms(1_000), 60));
     }
 
     /// An unparseable expression must be inert, never a panic and never a
