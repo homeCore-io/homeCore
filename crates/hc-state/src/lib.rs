@@ -51,6 +51,19 @@ pub use battery_store::{BatteryEdge, BatteryRecord};
 pub use plugin_runtime_store::{PlacementRecord, PluginRuntimeStore, RuntimeRecord};
 pub use refresh_token_store::RefreshTokenRecord;
 
+/// A listing leaves out records that no longer deserialize, rather than
+/// failing and hiding every good one with them. One warning per call names
+/// every key left out, so a listing polled on a timer doesn't log per record.
+pub(crate) fn warn_unreadable(what: &str, keys: &[String]) {
+    if !keys.is_empty() {
+        tracing::warn!(
+            count = keys.len(),
+            keys = %keys.join(", "),
+            "skipping unreadable {what} records"
+        );
+    }
+}
+
 /// Combined handle to both storage back-ends.
 #[derive(Clone)]
 pub struct StateStore {
