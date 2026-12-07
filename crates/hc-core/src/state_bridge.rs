@@ -1332,7 +1332,9 @@ impl StateBridge {
     }
 
     async fn handle_availability(&self, device_id: &str, available: bool) -> Result<()> {
-        let mut device = match self.store.get_device(device_id).await? {
+        let stored = self.store.get_device(device_id).await?;
+        let existed = stored.is_some();
+        let mut device = match stored {
             Some(d) => d,
             None if self.store.is_forgotten(device_id).await? => return Ok(()),
             None => {
@@ -1344,6 +1346,14 @@ impl StateBridge {
         let changed = device.available != available;
         device.available = available;
         device.last_seen = Utc::now();
+        // Plugins repeat their availability every cycle. One that says what
+        // is already known only moves when the device was last heard: noted,
+        // like a report that changed nothing, not written.
+        if existed && !changed && device.canonical_name.is_some() {
+            self.store
+                .note_device_seen(device_id, device.last_seen, device.last_change.clone());
+            return Ok(());
+        }
         if device.canonical_name.is_none() {
             let devices = self.store.list_devices().await?;
             device.canonical_name = Some(ensure_unique_canonical_name(&device, &devices));
@@ -2256,6 +2266,45 @@ mod alert_tests {
         );
         let stored = store.get_device("hue_scene_1").await.unwrap().unwrap();
         assert_eq!(stored.attributes["active"], serde_json::json!(true));
+    }
+
+    /// A plugin repeating "online" for a device already online is noted, not
+    /// written; going offline is written at once.
+    #[tokio::test]
+    async fn a_repeated_availability_is_noted_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            &dir.path().join("s.redb").to_string_lossy(),
+            &dir.path().join("h.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let bridge = StateBridge::new(EventBus::new(16), EventBus::new(16), store.clone());
+        let topic = "homecore/devices/yolink_1/availability";
+        bridge.handle_mqtt(topic, b"online").await.unwrap();
+        assert_eq!(
+            store.flush_seen().await.unwrap(),
+            0,
+            "a new device is written"
+        );
+
+        bridge.handle_mqtt(topic, b"online").await.unwrap();
+        assert_eq!(store.flush_seen().await.unwrap(), 1, "the repeat waited");
+
+        bridge.handle_mqtt(topic, b"offline").await.unwrap();
+        assert_eq!(
+            store.flush_seen().await.unwrap(),
+            0,
+            "a change is written at once"
+        );
+        assert!(
+            !store
+                .get_device("yolink_1")
+                .await
+                .unwrap()
+                .unwrap()
+                .available
+        );
     }
 
     /// A device registered unavailable that then reports is announced as
