@@ -25,7 +25,7 @@
 
 use crate::calendar_store::CalendarHandle;
 use crate::command_confirm::StepConfirmation;
-use crate::executor::{execute_actions, ActionTrace, ExecutorContext};
+use crate::executor::{execute_actions, ActionOutcome, ActionTrace, ExecutorContext};
 use crate::EventBus;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -1288,7 +1288,14 @@ impl RuleEngine {
 
         in_flight.fetch_add(1, Ordering::SeqCst);
         runs_spawn.count.fetch_add(1, Ordering::SeqCst);
+        // Released however the task ends, a panic included: otherwise the
+        // rule reads "already in-flight" for good and shutdown waits it out.
+        let run_guard = RunCountGuard {
+            runs: Arc::clone(&runs_spawn),
+            in_flight,
+        };
         tokio::spawn(async move {
+            let _run_guard = run_guard;
             // Queued: one run at a time, in the order they fired, each seeing
             // device states as they are when its turn comes.
             let (_turn, snapshot) = if queued {
@@ -1299,18 +1306,49 @@ impl RuleEngine {
             };
             let action_start = Instant::now();
             debug!(rule_name = %rule_name, rule_id = %rule_id, count = action_count, "rule.actions: starting");
-            match execute_actions(actions, ctx, snapshot).await {
-                Ok(()) => {
+            // Run in a task of its own so a panic in a step comes back here
+            // as an error and the run is still recorded.
+            #[cfg(test)]
+            let panics = test_panic_runs().lock().unwrap().contains(&rule_id);
+            let run = tokio::spawn(async move {
+                #[cfg(test)]
+                if panics {
+                    panic!("test: this run panics");
+                }
+                execute_actions(actions, ctx, snapshot).await
+            });
+            let mut panicked = None;
+            match run.await {
+                Ok(Ok(())) => {
                     let action_ms = action_start.elapsed().as_millis();
                     debug!(rule_name = %rule_name, rule_id = %rule_id, action_ms, "rule.actions: completed");
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     warn!(rule_name = %rule_name, rule_id = %rule_id, error = %e, "rule.actions: failed");
+                }
+                Err(e) => {
+                    warn!(rule_name = %rule_name, rule_id = %rule_id, error = %e, "rule.actions: panicked");
+                    panicked = Some(e.to_string());
                 }
             }
 
             // Record completed firing with full condition + action traces.
-            let mut action_traces = action_trace_buf.lock().unwrap().clone();
+            let mut action_traces = action_trace_buf
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(message) = panicked {
+                action_traces.push(ActionTrace {
+                    index: action_traces.last().map_or(0, |t| t.index + 1),
+                    action_type: "Run".into(),
+                    description: "the run stopped".into(),
+                    outcome: ActionOutcome::Error {
+                        message: format!("the run failed unexpectedly: {message}"),
+                    },
+                    duration_ms: 0,
+                    confirmation: None,
+                });
+            }
             // Steps whose commands are still settling show as pending.
             let unsettled = run_confirm.take();
             for (pos, _) in &unsettled {
@@ -1359,8 +1397,6 @@ impl RuleEngine {
                 elapsed_ms: Some(total_ms),
                 correlation_id: Some(firing_correlation_id),
             });
-            runs_spawn.count.fetch_sub(1, Ordering::SeqCst);
-            in_flight.fetch_sub(1, Ordering::SeqCst);
         });
         Ok(stop_chain)
     }
@@ -2068,6 +2104,28 @@ impl RuleRuns {
             flag.store(true, Ordering::SeqCst);
         }
     }
+}
+
+/// Holds one run's place in the engine's and its rule's in-flight counts,
+/// giving it back when dropped, however the run ends.
+struct RunCountGuard {
+    runs: Arc<RuleRuns>,
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl Drop for RunCountGuard {
+    fn drop(&mut self) {
+        self.runs.count.fetch_sub(1, Ordering::SeqCst);
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Rules whose runs panic, for testing that a panicking run is let go.
+#[cfg(test)]
+fn test_panic_runs() -> &'static std::sync::Mutex<std::collections::HashSet<Uuid>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<Uuid>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(Default::default)
 }
 
 /// Cut short every cancellable delay `rule_id`'s runs are waiting in.
@@ -3921,6 +3979,60 @@ mod tests {
             engine.hub_vars.get("ran").is_none(),
             "a stopped run went on"
         );
+    }
+
+    /// A run that panicked never gave back its place in the counts: shutdown
+    /// waited its full timeout and a Single rule read "already in-flight"
+    /// for good. Nor was the run recorded.
+    #[tokio::test]
+    async fn a_run_that_panics_lets_the_rule_go() {
+        let text = r#"Rule(id: "6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d1c5f", name: "boom", enabled: true, priority: 0,
+            trigger: ManualTrigger, run_mode: Single,
+            actions: [RuleAction(enabled: true, action: SetHubVariable(name: "ran", value: true))])"#;
+        let (engine, _dir) = an_engine(&[text]).await;
+        let rule: Rule = ron::from_str(text).unwrap();
+        test_panic_runs().lock().unwrap().insert(rule.id);
+
+        engine
+            .fire_rule(&rule, TriggerContext::default())
+            .await
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        while engine.in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        test_panic_runs().lock().unwrap().remove(&rule.id);
+        assert_eq!(
+            engine.in_flight.load(Ordering::SeqCst),
+            0,
+            "the panicked run still counts as in flight"
+        );
+        let last = engine
+            .fire_history
+            .get(&rule.id)
+            .unwrap()
+            .back()
+            .cloned()
+            .unwrap();
+        assert!(matches!(last.outcome, FireOutcome::Fired));
+        assert!(
+            matches!(
+                last.actions.last().map(|t| &t.outcome),
+                Some(ActionOutcome::Error { .. })
+            ),
+            "the panicked run is not recorded as an error"
+        );
+
+        // A Single rule runs again rather than being skipped as in flight.
+        engine
+            .fire_rule(&rule, TriggerContext::default())
+            .await
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        while engine.hub_vars.get("ran").is_none() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(engine.hub_vars.get("ran").is_some(), "the rule was skipped");
     }
 
     /// A rule made after startup read its declared `variables` as unset: only
