@@ -2880,7 +2880,17 @@ async fn dispatch_streaming_action(
     let client_clone = client.clone();
 
     tokio::spawn(async move {
-        let result = handler(ctx, params).await;
+        // On a task of its own, so a handler that panics still ends its
+        // stream with an error, and leaves the registry, rather than leaving
+        // the caller waiting on a stream nobody will finish.
+        let result = match tokio::spawn(handler(ctx, params)).await {
+            Ok(result) => result,
+            Err(e) if e.is_panic() => {
+                error!(request_id = %rid_clone, "A streaming action panicked");
+                Err(anyhow::anyhow!("the action panicked"))
+            }
+            Err(e) => Err(anyhow::anyhow!("the action was stopped: {e}")),
+        };
         streaming::finalize_stream(
             &client_clone,
             &topic_clone,
@@ -3487,6 +3497,42 @@ mod api_access_and_caller_tests {
         let caller = caller.unwrap();
         assert_eq!(caller.username.as_deref(), Some("ann"));
         assert_eq!(params, json!({ "text": "hi" }));
+    }
+
+    /// A streaming action that panics still ends its stream, with an error,
+    /// and is no longer listed as running.
+    #[tokio::test]
+    async fn a_panicking_stream_is_ended_with_an_error() {
+        let action =
+            StreamingAction::new("boom", |_ctx, _params| async move { panic!("plugin bug") });
+        let mgmt = bare().with_streaming_action(action);
+        let (tx, rx) = flume::unbounded();
+        let client = AsyncClient::from_senders(tx);
+        let r = dispatch_management_cmd(
+            &mgmt,
+            &client,
+            &json!({ "action": "boom", "request_id": "s9" }),
+        )
+        .await;
+        assert_eq!(r["status"], "accepted");
+        let mut terminal = None;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            terminal = rx.try_iter().find_map(|req| match req {
+                rumqttc::Request::Publish(p) if !p.payload.is_empty() => {
+                    serde_json::from_slice::<Value>(&p.payload).ok()
+                }
+                _ => None,
+            });
+            if terminal.is_some() {
+                break;
+            }
+        }
+        let terminal = terminal.expect("the stream must end");
+        assert_eq!(terminal["stage"], "error");
+        assert!(terminal["message"].as_str().unwrap().contains("panicked"));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(mgmt.active_streams.lock().unwrap().is_empty());
     }
 
     /// Immediate actions read the caller from the command they are given.
