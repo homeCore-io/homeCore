@@ -8653,10 +8653,10 @@ pub async fn get_system_config(
         }
     };
 
-    let parsed: Value = toml::from_str::<toml::Value>(&raw)
-        .ok()
-        .and_then(|t| serde_json::to_value(t).ok())
-        .unwrap_or(Value::Null);
+    // Secrets (`jwt_secret`, broker client hashes, notification tokens, …)
+    // go out as `__redacted__`, as a plugin's config does; PUT puts them back.
+    let parsed = parse_config_json(&raw).unwrap_or(Value::Null);
+    let raw = redact_toml_text(&raw);
 
     (
         StatusCode::OK,
@@ -8667,6 +8667,15 @@ pub async fn get_system_config(
         })),
     )
         .into_response()
+}
+
+/// `current` homecore.toml as JSON, unmasked: what a masked value in a PUT
+/// is put back from.
+fn system_config_json(current: &str) -> Value {
+    toml::from_str::<toml::Value>(current)
+        .ok()
+        .and_then(|t| serde_json::to_value(t).ok())
+        .unwrap_or(Value::Null)
 }
 
 /// `PUT /api/v1/system/config`
@@ -8739,7 +8748,11 @@ pub async fn put_system_config(
                     .into_response();
             }
         };
-        match crate::config_writer::apply_section_patch(&current, patch) {
+        // A masked value echoed back is one not being changed.
+        let mut patch = patch.clone();
+        restore_json_secrets(&mut patch, &system_config_json(&current));
+        drop_redacted(&mut patch);
+        match crate::config_writer::apply_section_patch(&current, &patch) {
             Ok(s) => s,
             Err(e) => {
                 return (
@@ -8757,7 +8770,16 @@ pub async fn put_system_config(
             )
                 .into_response();
         };
-        s.to_string()
+        match std::fs::read_to_string(path) {
+            Ok(current) => restore_toml_secrets(s, &current),
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("read failed: {e}") })),
+                )
+                    .into_response();
+            }
+        }
     } else if let Some(aot) = body.get("array_of_tables") {
         let section = aot.get("section").and_then(|v| v.as_str());
         let items = aot.get("items").and_then(|v| v.as_array());
@@ -8780,7 +8802,14 @@ pub async fn put_system_config(
                     .into_response();
             }
         };
-        match crate::config_writer::replace_array_of_tables(&current, section, items) {
+        let mut items = Value::Array(items.clone());
+        let stored = system_config_json(&current)
+            .pointer(&format!("/{}", section.replace('.', "/")))
+            .cloned()
+            .unwrap_or(Value::Null);
+        restore_json_secrets(&mut items, &stored);
+        let items = items.as_array().cloned().unwrap_or_default();
+        match crate::config_writer::replace_array_of_tables(&current, section, &items) {
             Ok(s) => s,
             Err(e) => {
                 return (
@@ -8797,6 +8826,19 @@ pub async fn put_system_config(
         )
             .into_response();
     };
+
+    // A placeholder with no stored value to stand for (a renamed section, a
+    // new entry copied from a masked one) would be written as the secret
+    // itself: `jwt_secret = "__redacted__"` signs every token with that.
+    if has_redaction(&system_config_json(&new_raw)) {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "error": "a hidden value (__redacted__) has no stored value to keep; type the real value in"
+            })),
+        )
+            .into_response();
+    }
 
     // The result must load as homeCore's config, not merely parse as TOML:
     // a file that doesn't load starts homeCore on defaults for everything
@@ -8859,7 +8901,7 @@ pub async fn put_system_config(
     (
         StatusCode::OK,
         Json(json!({
-            "raw": new_raw,
+            "raw": redact_toml_text(&new_raw),
             "restart_required": true,
         })),
     )
@@ -10596,5 +10638,158 @@ mod instance_tests {
         let v = instance_json(&old);
         assert!(v.get("instance_id").is_none());
         assert_eq!(v["copies"], json!([]));
+    }
+}
+
+#[cfg(test)]
+mod system_config_secret_tests {
+    //! `GET /system/config` masks homecore.toml's secrets, and each way of
+    //! saving puts the stored value back where the mask came back unchanged.
+    use super::*;
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use hc_auth::{Role, User};
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    const CONFIG: &str = r#"[auth]
+jwt_secret = "the-real-signing-key"
+
+[location]
+latitude = 1.0
+longitude = 2.0
+
+[[notify.channels]]
+name = "phone"
+type = "pushover"
+api_token = "PUSH-TOKEN"
+user_key = "PUSH-USER"
+"#;
+
+    async fn call(
+        app: &axum::Router,
+        method: &str,
+        token: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri("/api/v1/system/config")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(std::net::SocketAddr::from((
+                [10, 9, 8, 7],
+                1234,
+            ))));
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn setup() -> (std::path::PathBuf, axum::Router, String) {
+        let base = std::env::temp_dir().join(format!("hc_api_cfg_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let config = base.join("homecore.toml");
+        std::fs::write(&config, CONFIG).unwrap();
+        let store = hc_state::StateStore::open(
+            &base.join("state.redb").to_string_lossy(),
+            &base.join("history.sqlite").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let ada = User {
+            id: Uuid::new_v4(),
+            username: "ada".into(),
+            password_hash: hc_auth::hash_pin("correct horse").unwrap(),
+            role: Role::Admin,
+            created_at: chrono::Utc::now(),
+            token_version: 0,
+            pin_hash: None,
+        };
+        store.create_user(&ada).await.unwrap();
+        const SECRET: &[u8] = b"unit-test-secret-32-bytes-minimum!";
+        let token = hc_auth::JwtService::new_hs256(SECRET, 24)
+            .issue(&ada.id.to_string(), &ada.username, ada.role, 0)
+            .unwrap();
+        let state = crate::AppState::new(crate::AppStateParams::new(
+            store,
+            hc_core::EventBus::new(16),
+            hc_auth::JwtService::new_hs256(SECRET, 24),
+        ))
+        .with_homecore_config_path(config.clone());
+        (config, crate::router(state, None), token)
+    }
+
+    #[tokio::test]
+    async fn secrets_are_masked_and_every_save_keeps_them() {
+        let (config, app, admin) = setup().await;
+
+        let (st, body) = call(&app, "GET", &admin, Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        let raw = body["raw"].as_str().unwrap().to_string();
+        let text = body.to_string();
+        for secret in ["the-real-signing-key", "PUSH-TOKEN", "PUSH-USER"] {
+            assert!(!text.contains(secret), "{secret} went out: {text}");
+        }
+        assert_eq!(body["parsed"]["auth"]["jwt_secret"], json!(REDACTED_SECRET));
+        assert_eq!(body["parsed"]["location"]["latitude"], json!(1.0));
+
+        // The raw editor: masked text saved back, with one real change.
+        let edited = raw.replace("latitude = 1.0", "latitude = 3.0");
+        let (st, body) = call(&app, "PUT", &admin, json!({ "raw": edited })).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(!body.to_string().contains("the-real-signing-key"));
+        let written = std::fs::read_to_string(&config).unwrap();
+        assert!(
+            written.contains("jwt_secret = \"the-real-signing-key\""),
+            "{written}"
+        );
+        assert!(written.contains("api_token = \"PUSH-TOKEN\""), "{written}");
+        assert!(written.contains("latitude = 3.0"), "{written}");
+
+        // A form section: the masked value is one not being changed.
+        let patch = json!({ "patch": { "auth": { "jwt_secret": REDACTED_SECRET },
+                                       "location": { "longitude": 4.0 } } });
+        let (st, body) = call(&app, "PUT", &admin, patch).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let written = std::fs::read_to_string(&config).unwrap();
+        assert!(
+            written.contains("jwt_secret = \"the-real-signing-key\""),
+            "{written}"
+        );
+        assert!(written.contains("longitude = 4.0"), "{written}");
+
+        // The notifications screen: channels echoed back masked.
+        let aot = json!({ "array_of_tables": { "section": "notify.channels", "items": [
+            { "name": "phone", "type": "pushover", "api_token": REDACTED_SECRET, "user_key": REDACTED_SECRET }
+        ] } });
+        let (st, body) = call(&app, "PUT", &admin, aot).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let written = std::fs::read_to_string(&config).unwrap();
+        assert!(
+            written.contains("PUSH-TOKEN") && written.contains("PUSH-USER"),
+            "{written}"
+        );
+    }
+
+    /// A mask with no stored value behind it is refused, never written as
+    /// the secret itself.
+    #[tokio::test]
+    async fn a_mask_with_nothing_behind_it_is_refused() {
+        let (config, app, admin) = setup().await;
+        let raw = format!("{CONFIG}\n[influx]\ntoken = \"{REDACTED_SECRET}\"\n");
+        let (st, body) = call(&app, "PUT", &admin, json!({ "raw": raw })).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), CONFIG);
     }
 }

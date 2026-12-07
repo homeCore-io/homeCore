@@ -9739,6 +9739,11 @@ paths:
         **Admin role required.**  Returns both the raw file text (for the raw
         editor) and a parsed JSON view (for structured per-section forms).
         `parsed` is `null` if the file does not parse as TOML.
+
+        Secrets in both (`jwt_secret`, broker client password hashes,
+        notification tokens and passwords, anything named like a password,
+        token or key) come back as `__redacted__`. Send that back unchanged
+        in a PUT to keep the stored value.
       tags: [system]
       security:
         - bearerAuth: []
@@ -9794,7 +9799,12 @@ paths:
           Replaces an entire `[[section]]` array.
 
         The result is validated as parseable TOML before an atomic write.
-        `restart_required` is always `true` in the response.
+        `restart_required` is always `true` in the response, and its `raw` is
+        masked like the GET's.
+
+        A `__redacted__` value sent back, in any mode, keeps the value stored
+        at the same place. One with no stored value behind it is a 422 rather
+        than being written as the secret.
       tags: [system]
       security:
         - bearerAuth: []
