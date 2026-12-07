@@ -23,6 +23,7 @@
 pub mod broadcast_layer;
 pub mod config;
 pub mod filter;
+mod redact;
 mod rotating_writer;
 pub mod syslog_layer;
 pub mod warn_file;
@@ -354,26 +355,42 @@ fn build_stderr_layer(
     filter: tracing_subscriber::EnvFilter,
     timer: HcTimer,
 ) -> DynLayer {
+    stderr_layer_to(cfg, filter, timer, std::io::stderr)
+}
+
+/// [`build_stderr_layer`] writing to `writer`, so a test can read it.
+fn stderr_layer_to<W>(
+    cfg: &StderrConfig,
+    filter: tracing_subscriber::EnvFilter,
+    timer: HcTimer,
+    writer: W,
+) -> DynLayer
+where
+    W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
+{
     let ansi = cfg.ansi;
     match cfg.format {
         OutputFormat::Json => tracing_subscriber::fmt::layer()
             .with_timer(timer)
             .json()
-            .with_writer(std::io::stderr)
+            .map_event_format(redact::Redacting)
+            .with_writer(writer)
             .with_ansi(ansi)
             .with_filter(filter)
             .boxed(),
         OutputFormat::Compact => tracing_subscriber::fmt::layer()
             .with_timer(timer)
             .compact()
-            .with_writer(std::io::stderr)
+            .map_event_format(redact::Redacting)
+            .with_writer(writer)
             .with_ansi(ansi)
             .with_filter(filter)
             .boxed(),
         OutputFormat::Pretty => tracing_subscriber::fmt::layer()
             .with_timer(timer)
             .pretty()
-            .with_writer(std::io::stderr)
+            .map_event_format(redact::Redacting)
+            .with_writer(writer)
             .with_ansi(ansi)
             .with_filter(filter)
             .boxed(),
@@ -401,6 +418,7 @@ fn build_file_layer(
         OutputFormat::Json => tracing_subscriber::fmt::layer()
             .with_timer(timer)
             .json()
+            .map_event_format(redact::Redacting)
             .with_writer(non_blocking)
             .with_ansi(false)
             .with_filter(filter)
@@ -408,6 +426,7 @@ fn build_file_layer(
         OutputFormat::Compact => tracing_subscriber::fmt::layer()
             .with_timer(timer)
             .compact()
+            .map_event_format(redact::Redacting)
             .with_writer(non_blocking)
             .with_ansi(false)
             .with_filter(filter)
@@ -415,6 +434,7 @@ fn build_file_layer(
         OutputFormat::Pretty => tracing_subscriber::fmt::layer()
             .with_timer(timer)
             .pretty()
+            .map_event_format(redact::Redacting)
             .with_writer(non_blocking)
             .with_ansi(false)
             .with_filter(filter)
@@ -501,5 +521,72 @@ mod reader_tests {
         let kept: Vec<String> = warn_file.read().into_iter().map(|l| l.message).collect();
         assert_eq!(kept, vec!["a warning", "shown now"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+    use crate::redact::tests::{assert_masked, log_two_secrets, Buf};
+
+    const FORMATS: [OutputFormat; 3] = [
+        OutputFormat::Json,
+        OutputFormat::Compact,
+        OutputFormat::Pretty,
+    ];
+
+    /// The console masks a secret-named field and a bearer token, in every
+    /// format.
+    #[test]
+    fn stderr_masks_secrets_in_every_format() {
+        for format in FORMATS {
+            let buf = Buf::default();
+            let cfg = StderrConfig {
+                enabled: true,
+                format: format.clone(),
+                ansi: false,
+            };
+            let layer = stderr_layer_to(
+                &cfg,
+                tracing_subscriber::EnvFilter::new("info"),
+                HcTimer { utc: true },
+                buf.clone(),
+            );
+            tracing::subscriber::with_default(Registry::default().with(layer), log_two_secrets);
+            assert_masked(&buf.text());
+        }
+    }
+
+    /// The log file masks them too, in every format.
+    #[test]
+    fn the_log_file_masks_secrets_in_every_format() {
+        for format in FORMATS {
+            let dir = std::env::temp_dir().join(format!(
+                "hc-logging-redact-{}-{}",
+                std::process::id(),
+                chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let cfg = FileConfig {
+                dir: dir.to_string_lossy().into_owned(),
+                format: format.clone(),
+                ..FileConfig::default()
+            };
+            let (layer, guard) = build_file_layer(
+                &cfg,
+                tracing_subscriber::EnvFilter::new("info"),
+                HcTimer { utc: true },
+            )
+            .unwrap();
+            tracing::subscriber::with_default(Registry::default().with(layer), log_two_secrets);
+            drop(guard); // flushes the writer thread
+
+            let mut out = String::new();
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                out.push_str(&std::fs::read_to_string(entry.unwrap().path()).unwrap());
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_masked(&out);
+        }
     }
 }

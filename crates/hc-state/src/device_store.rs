@@ -88,12 +88,15 @@ impl DeviceStore {
         let read_txn = self.db.begin_read()?;
         let table = read_txn.open_table(DEVICES)?;
         let mut out = Vec::new();
+        let mut bad = Vec::new();
         for entry in table.iter()? {
-            let (_, v): (_, _) = entry?;
-            let state: DeviceState =
-                serde_json::from_str(v.value()).context("device state deserialisation failed")?;
-            out.push(state);
+            let (k, v): (_, _) = entry?;
+            match serde_json::from_str::<DeviceState>(v.value()) {
+                Ok(state) => out.push(state),
+                Err(_) => bad.push(k.value().to_string()),
+            }
         }
+        crate::warn_unreadable("device", &bad);
         Ok(out)
     }
 
@@ -176,5 +179,31 @@ mod forgotten_tests {
         assert_eq!(store.list_forgotten().unwrap(), vec![f]);
         assert!(store.unforget("hue_lamp").unwrap());
         assert!(!store.is_forgotten("hue_lamp").unwrap());
+    }
+}
+
+#[cfg(test)]
+mod unreadable_tests {
+    use super::*;
+
+    /// One record that no longer deserializes must not hide every device.
+    #[test]
+    fn a_corrupt_device_record_is_skipped_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::create(dir.path().join("d.redb")).unwrap());
+        let store = DeviceStore::new(Arc::clone(&db)).unwrap();
+        store
+            .upsert(&DeviceState::new("lamp", "Lamp", "plugin.test"))
+            .unwrap();
+        let w = db.begin_write().unwrap();
+        w.open_table(DEVICES)
+            .unwrap()
+            .insert("broken", "{not json")
+            .unwrap();
+        w.commit().unwrap();
+
+        let listed = store.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].device_id, "lamp");
     }
 }

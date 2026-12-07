@@ -44,6 +44,7 @@ token_expiry_hours = 24
 
 [storage]
 # Defaults: data/state.redb, data/history.db (relative to --home)
+# history_retention_days = 30   # days of device history kept; 0 = forever
 
 [rules]
 # dir = "rules" (default, relative to --home)

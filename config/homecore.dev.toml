@@ -72,6 +72,7 @@ whitelist = [
 [storage]
 # state_db_path   = "data/state.redb"
 # history_db_path = "data/history.db"
+# history_retention_days = 30    # days of device history kept; 0 = forever
 
 # ---------------------------------------------------------------------------
 # Rules  (defaults to {base_dir}/rules/)

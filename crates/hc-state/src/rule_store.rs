@@ -62,10 +62,15 @@ impl RuleStore {
         let read_txn = self.db.begin_read()?;
         let table = read_txn.open_table(RULES)?;
         let mut out = Vec::new();
+        let mut bad = Vec::new();
         for entry in table.iter()? {
-            let (_, v): (_, _) = entry?;
-            out.push(serde_json::from_str(v.value())?);
+            let (k, v): (_, _) = entry?;
+            match serde_json::from_str(v.value()) {
+                Ok(rule) => out.push(rule),
+                Err(_) => bad.push(k.value().to_string()),
+            }
         }
+        crate::warn_unreadable("rule", &bad);
         Ok(out)
     }
 
@@ -106,10 +111,15 @@ impl RuleStore {
         let read_txn = self.db.begin_read()?;
         let table = read_txn.open_table(SCENES)?;
         let mut out = Vec::new();
+        let mut bad = Vec::new();
         for entry in table.iter()? {
-            let (_, v): (_, _) = entry?;
-            out.push(serde_json::from_str(v.value())?);
+            let (k, v): (_, _) = entry?;
+            match serde_json::from_str(v.value()) {
+                Ok(scene) => out.push(scene),
+                Err(_) => bad.push(k.value().to_string()),
+            }
         }
+        crate::warn_unreadable("scene", &bad);
         Ok(out)
     }
 
@@ -150,10 +160,41 @@ impl RuleStore {
         let read_txn = self.db.begin_read()?;
         let table = read_txn.open_table(AREAS)?;
         let mut out = Vec::new();
+        let mut bad = Vec::new();
         for entry in table.iter()? {
-            let (_, v): (_, _) = entry?;
-            out.push(serde_json::from_str(v.value())?);
+            let (k, v): (_, _) = entry?;
+            match serde_json::from_str(v.value()) {
+                Ok(area) => out.push(area),
+                Err(_) => bad.push(k.value().to_string()),
+            }
         }
+        crate::warn_unreadable("area", &bad);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A corrupt rule, scene or area record is left out of its listing
+    /// rather than failing it.
+    #[test]
+    fn corrupt_records_are_skipped_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::create(dir.path().join("r.redb")).unwrap());
+        let store = RuleStore::new(Arc::clone(&db)).unwrap();
+        let w = db.begin_write().unwrap();
+        for table in [RULES, SCENES, AREAS] {
+            w.open_table(table)
+                .unwrap()
+                .insert("broken", "{not json")
+                .unwrap();
+        }
+        w.commit().unwrap();
+
+        assert!(store.list_rules().unwrap().is_empty());
+        assert!(store.list_scenes().unwrap().is_empty());
+        assert!(store.list_areas().unwrap().is_empty());
     }
 }
