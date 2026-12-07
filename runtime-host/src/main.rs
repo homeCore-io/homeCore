@@ -126,6 +126,8 @@ fn platform_abi(raw: &str) -> String {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Listen for a stop from now on, so none is missed between waits.
+    let _ = stopping();
     tracing_subscriber::fmt()
         // Also kept for the runtime's page; plain text reads there and in a
         // container log alike.
@@ -463,27 +465,66 @@ fn restart_self() -> Result<()> {
 }
 
 /// Resolve when the operator, or the container runtime, asks this to stop.
+///
+/// The signals are listened for from the first call to the end of the
+/// process, not only while something awaits this: tokio drops a signal no
+/// listener holds, and this used to listen afresh on each wait. A SIGTERM
+/// that arrived during a check-in or a reconcile pass, between two waits,
+/// was lost, and the container was killed at the end of its stop timeout,
+/// hosted plugins and all, instead of stopping them.
 async fn terminate() {
+    let _ = stopping().wait_for(|s| *s).await;
+}
+
+/// The process's one stop listener, started on first use; `main` starts it
+/// first thing.
+fn stopping() -> tokio::sync::watch::Receiver<bool> {
+    static STOP: std::sync::OnceLock<tokio::sync::watch::Receiver<bool>> =
+        std::sync::OnceLock::new();
+    STOP.get_or_init(listen_for_stop).clone()
+}
+
+/// A receiver that turns true at the first SIGTERM or SIGINT from now on.
+/// The signals are registered before this returns, so none is missed.
+fn listen_for_stop() -> tokio::sync::watch::Receiver<bool> {
+    let (tx, rx) = tokio::sync::watch::channel(false);
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
-        let mut term = match signal(SignalKind::terminate()) {
-            Ok(s) => s,
-            // Nothing to do about it, and it must not take the host down.
-            Err(e) => {
-                tracing::warn!(error = %e, "could not listen for SIGTERM");
-                return std::future::pending().await;
+        match (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+        ) {
+            (Ok(mut term), Ok(mut int)) => {
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = term.recv() => {}
+                        _ = int.recv() => {}
+                    }
+                    let _ = tx.send(true);
+                    // Kept, so a receiver waiting still sees true.
+                    std::future::pending::<()>().await;
+                });
             }
-        };
-        tokio::select! {
-            _ = term.recv() => {}
-            _ = tokio::signal::ctrl_c() => {}
+            // Nothing to do about it, and it must not take the host down.
+            (Err(e), _) | (_, Err(e)) => {
+                tracing::warn!(error = %e, "could not listen for SIGTERM");
+                tokio::spawn(async move {
+                    let _keep = tx;
+                    std::future::pending::<()>().await;
+                });
+            }
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            let _ = tx.send(true);
+            std::future::pending::<()>().await;
+        });
     }
+    rx
 }
 
 #[cfg(test)]
@@ -494,5 +535,20 @@ mod tests {
     fn an_abi_left_over_from_an_older_image_becomes_its_platform() {
         assert_eq!(platform_abi("cp312-manylinux_2_28"), "manylinux_2_28");
         assert_eq!(platform_abi("manylinux_2_28"), "manylinux_2_28");
+    }
+    /// A SIGTERM that arrives while nothing is waiting for it (during a
+    /// check-in or a reconcile pass) is still seen by the next wait.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_between_waits_is_not_lost() {
+        let mut stop = listen_for_stop();
+        nix::sys::signal::kill(nix::unistd::Pid::this(), nix::sys::signal::Signal::SIGTERM)
+            .unwrap();
+        // Busy elsewhere for a while, not waiting.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), stop.wait_for(|s| *s))
+            .await
+            .expect("the SIGTERM was lost")
+            .unwrap();
     }
 }
