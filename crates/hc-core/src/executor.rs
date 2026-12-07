@@ -321,10 +321,7 @@ async fn publish_device_command(
     }
     if let Some(why) = unwell_plugin(ctx, device_id).await {
         warn!(device_id, why = %why, "device command sent to a failing plugin");
-        let mut w = ctx.warnings.lock().unwrap();
-        if !w.contains(&why) {
-            w.push(why);
-        }
+        warn_step(ctx, why);
     }
 
     // Emit DeviceCommandSent event for troubleshooting visibility.
@@ -341,6 +338,15 @@ async fn publish_device_command(
     }
 
     Ok(())
+}
+
+/// Mark the step running now with a warning (once per message): it ran,
+/// but not as asked.
+fn warn_step(ctx: &ExecutorContext, why: String) {
+    let mut w = ctx.warnings.lock().unwrap();
+    if !w.contains(&why) {
+        w.push(why);
+    }
 }
 
 /// The commands a scene's entry for one device stands for: each item of
@@ -2164,12 +2170,17 @@ fn run_single_action(
                     return Ok(());
                 };
 
+                // A scene that is gone or unreadable is a warning on the
+                // step, not a quiet "ok" in the run's history: the log line
+                // alone left the operator thinking the scene had played.
                 match state_store.get_scene(sid).await {
                     Ok(None) => {
-                        warn!(rule = %ctx.rule_name, scene_id = %sid, "action: ActivateScenePerMode — scene not found")
+                        warn!(rule = %ctx.rule_name, scene_id = %sid, "action: ActivateScenePerMode — scene not found");
+                        warn_step(&ctx, format!("scene {sid} not found — nothing activated"));
                     }
                     Err(e) => {
-                        warn!(rule = %ctx.rule_name, scene_id = %sid, error = %e, "action: ActivateScenePerMode — error loading scene")
+                        warn!(rule = %ctx.rule_name, scene_id = %sid, error = %e, "action: ActivateScenePerMode — error loading scene");
+                        warn_step(&ctx, format!("scene {sid} could not be read: {e}"));
                     }
                     Ok(Some(scene)) => {
                         info!(rule = %ctx.rule_name, scene_id = %sid, scene_name = %scene.name, "action: ActivateScenePerMode — activating");
@@ -3963,5 +3974,45 @@ mod unwell_plugin_tests {
                 ),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod scene_step_tests {
+    use super::*;
+
+    /// A rule whose scene was deleted showed its step as "ok": the only
+    /// sign was a log line, so the run looked as if the scene had played.
+    #[tokio::test]
+    async fn a_missing_scene_is_a_warning_on_its_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateStore::open(
+            dir.path().join("state.redb").to_str().unwrap(),
+            dir.path().join("history.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut ctx = Arc::try_unwrap(ExecutorContext::for_test()).ok().unwrap();
+        ctx.state = Some(state);
+        let trace = Arc::new(std::sync::Mutex::new(Vec::new()));
+        ctx.trace = Some(Arc::clone(&trace));
+        let gone = Uuid::new_v4();
+        execute_actions(
+            vec![tests::ra(Action::ActivateScenePerMode {
+                modes: vec![],
+                default_scene_id: Some(gone),
+            })],
+            Arc::new(ctx),
+            Arc::new(HashMap::new()),
+        )
+        .await
+        .unwrap();
+        let trace = trace.lock().unwrap();
+        match &trace[0].outcome {
+            ActionOutcome::Warning { message } => {
+                assert!(message.contains("not found"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }
