@@ -1012,15 +1012,25 @@ fn run_single_action(
                     let notify_handle = Arc::new(tokio::sync::Notify::new());
                     ctx.delay_registry
                         .insert(key.clone(), Arc::clone(&notify_handle));
+                    // A run told to stop (its rule switched off, restarted
+                    // or exited) stops waiting too, cancellable or not.
+                    let sleep = until_exit(
+                        &ctx.exit_flag,
+                        tokio::time::sleep(Duration::from_secs(duration_secs)),
+                    );
                     tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(duration_secs)) => {}
+                        _ = sleep => {}
                         _ = notify_handle.notified() => {
                             debug!(key, "action: Delay — cancelled early");
                         }
                     }
                     ctx.delay_registry.remove(&key);
                 } else {
-                    tokio::time::sleep(Duration::from_secs(duration_secs)).await;
+                    until_exit(
+                        &ctx.exit_flag,
+                        tokio::time::sleep(Duration::from_secs(duration_secs)),
+                    )
+                    .await;
                 }
                 debug!(duration_secs, "action: Delay — done");
             }
