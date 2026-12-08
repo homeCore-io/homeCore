@@ -2188,7 +2188,7 @@ dependencies = [
 
 [[package]]
 name = "homecore"
-version = "0.1.136"
+version = "0.1.137"
 dependencies = [
  "anyhow",
  "base64 0.23.0",

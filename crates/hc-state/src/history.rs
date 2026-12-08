@@ -123,9 +123,79 @@ pub fn downsample(points: Vec<HistoryEntry>, target: usize) -> Vec<HistoryEntry>
     out
 }
 
+/// Compact the history file at start when at least this much of it is empty.
+const COMPACT_MIN_FREE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// **SQLite never gives deleted space back.** When retention first ran on the
+/// house it removed months of history, leaving a 3.1 GB file holding about
+/// 150 MB — read in full by every backup. Space freed by the hourly prune is
+/// reused by new rows, so this only finds work after a big deletion: at the
+/// start after one, when the file is more than half empty and the empty part
+/// is at least `min_free_bytes`. It holds the database while it runs, before
+/// anything else uses it, and needs free disk about the size of what is kept.
+/// A failure is logged and the file is used as it is.
+fn compact_if_mostly_empty(conn: &Connection, min_free_bytes: u64) -> bool {
+    let pragma = |name: &str| conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, i64>(0));
+    let (Ok(pages), Ok(free), Ok(page_size)) = (
+        pragma("page_count"),
+        pragma("freelist_count"),
+        pragma("page_size"),
+    ) else {
+        return false;
+    };
+    let free_bytes = free.max(0) as u64 * page_size.max(0) as u64;
+    if free_bytes < min_free_bytes || free * 2 < pages {
+        return false;
+    }
+    let before = pages.max(0) as u64 * page_size.max(0) as u64;
+    tracing::info!(
+        file_bytes = before,
+        empty_bytes = free_bytes,
+        "Compacting the history database (mostly empty space)…"
+    );
+    let started = std::time::Instant::now();
+    match conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);") {
+        Ok(()) => {
+            let after = pragma("page_count").unwrap_or(0).max(0) as u64 * page_size.max(0) as u64;
+            tracing::info!(
+                before_bytes = before,
+                after_bytes = after,
+                secs = started.elapsed().as_secs(),
+                "History database compacted"
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "Could not compact the history database; using it as it is");
+            false
+        }
+    }
+}
+
+/// A consistent copy of the history database at `dest`, compacted — for a
+/// backup. Copying the file itself would miss what is still in its WAL, and
+/// could catch a write half done.
+pub fn snapshot(src: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+    let _ = std::fs::remove_file(dest);
+    let conn = Connection::open_with_flags(src, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .context("history snapshot: could not open the database")?;
+    conn.execute("VACUUM INTO ?1", params![dest.to_string_lossy()])
+        .context("history snapshot failed")?;
+    Ok(())
+}
+
 impl HistoryStore {
     pub fn open(path: &str) -> Result<Self> {
         let conn = Connection::open(path).context("failed to open history DB")?;
+        // **WAL, synced at checkpoints.** The default rollback journal wrote
+        // each report's few rows three times over — a journal file made,
+        // synced and deleted around every commit — about 52 KB a report.
+        // WAL appends to one file: about 19 KB. NORMAL may lose the last
+        // commits in a power cut, never the database; for history that is
+        // the right trade, and it is what the audit log already does.
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .context("history DB: could not switch to WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS state_history (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -148,6 +218,7 @@ impl HistoryStore {
                 ON rule_fire_history (rule_id, fired_at);",
         )
         .context("history DB migration failed")?;
+        compact_if_mostly_empty(&conn, COMPACT_MIN_FREE_BYTES);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -554,5 +625,91 @@ mod tests {
             p.value = json!(if i % 2 == 0 { "playing" } else { "paused" });
         }
         assert_eq!(downsample(points, 3).len(), 6);
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn fill(store: &HistoryStore, rows: usize, at: DateTime<Utc>) {
+        let entries: Vec<(String, JsonValue)> = (0..rows)
+            .map(|i| (format!("attr_{i}"), json!("x".repeat(200))))
+            .collect();
+        store.append_batch("dev", &entries, at).unwrap();
+    }
+
+    #[test]
+    fn history_is_kept_in_wal_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::open(dir.path().join("h.db").to_str().unwrap()).unwrap();
+        let mode: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+    }
+
+    #[test]
+    fn a_mostly_empty_file_is_compacted_and_a_full_one_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h.db");
+        let old = Utc::now() - chrono::Duration::days(400);
+        {
+            let store = HistoryStore::open(path.to_str().unwrap()).unwrap();
+            fill(&store, 20_000, old);
+            fill(&store, 100, Utc::now());
+            store
+                .prune_before(Utc::now() - chrono::Duration::days(30), 10_000)
+                .unwrap();
+        }
+        let conn = Connection::open(&path).unwrap();
+        let pages = |c: &Connection| {
+            c.query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        let before = pages(&conn);
+        assert!(
+            !compact_if_mostly_empty(&conn, u64::MAX),
+            "under the size floor"
+        );
+        assert!(compact_if_mostly_empty(&conn, 0));
+        let after = pages(&conn);
+        assert!(after * 10 < before, "{before} pages → {after}");
+        assert!(
+            !compact_if_mostly_empty(&conn, 0),
+            "nothing more to give back"
+        );
+
+        drop(conn);
+        let store = HistoryStore::open(path.to_str().unwrap()).unwrap();
+        let kept = store
+            .query(
+                "dev",
+                Utc::now() - chrono::Duration::days(1),
+                Utc::now(),
+                None,
+                5000,
+            )
+            .unwrap();
+        assert_eq!(kept.len(), 100, "what was kept survives");
+    }
+
+    #[test]
+    fn a_snapshot_holds_what_is_still_in_the_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h.db");
+        let store = HistoryStore::open(path.to_str().unwrap()).unwrap();
+        fill(&store, 3, Utc::now());
+        let snap = dir.path().join("snap.db");
+        snapshot(&path, &snap).unwrap();
+        let copy = Connection::open(&snap).unwrap();
+        let n: i64 = copy
+            .query_row("SELECT COUNT(*) FROM state_history", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 3);
     }
 }

@@ -1,9 +1,11 @@
 //! redb-backed device registry: get, upsert, list.
 
 use anyhow::{Context, Result};
-use hc_types::device::DeviceState;
+use chrono::{DateTime, Utc};
+use hc_types::device::{DeviceChange, DeviceState};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 const DEVICES: TableDefinition<&str, &str> = TableDefinition::new("devices");
 /// Plugin devices a person removed: kept out when their plugin reports them
@@ -33,6 +35,26 @@ pub enum DeviceWrite {
 
 pub struct DeviceStore {
     db: Arc<Database>,
+    /// When each device was last heard from, by reports that changed nothing
+    /// else, not yet on disk. See [`DeviceStore::note_seen`].
+    seen: Mutex<HashMap<String, Seen>>,
+}
+
+/// A report that changed nothing but when the device was last heard, and the
+/// report's provenance.
+#[derive(Debug, Clone)]
+struct Seen {
+    last_seen: DateTime<Utc>,
+    last_change: Option<DeviceChange>,
+}
+
+impl Seen {
+    fn apply(&self, state: &mut DeviceState) {
+        if self.last_seen >= state.last_seen {
+            state.last_seen = self.last_seen;
+            state.last_change = self.last_change.clone();
+        }
+    }
 }
 
 impl DeviceStore {
@@ -41,7 +63,68 @@ impl DeviceStore {
         write_txn.open_table(DEVICES)?;
         write_txn.open_table(FORGOTTEN)?;
         write_txn.commit()?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            seen: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Note that a device reported, changing nothing but when it was last
+    /// heard and the report's provenance — without writing to disk.
+    ///
+    /// **Most reports change nothing.** Hue re-sends every scene about once a
+    /// minute, and every plugin repeats itself; written straight away, each
+    /// was a whole device record and a sync to disk — on the house, most of
+    /// ~800 MB an hour of writes. Reads see a noted report at once; disk
+    /// catches up at [`flush_seen`](Self::flush_seen), all in one commit. A
+    /// crash loses at most that long of "last heard" times, nothing else.
+    pub fn note_seen(
+        &self,
+        device_id: &str,
+        last_seen: DateTime<Utc>,
+        last_change: Option<DeviceChange>,
+    ) {
+        self.seen.lock().unwrap().insert(
+            device_id.to_string(),
+            Seen {
+                last_seen,
+                last_change,
+            },
+        );
+    }
+
+    /// Write the noted reports to disk in one commit. Returns how many.
+    pub fn flush_seen(&self) -> Result<usize> {
+        let pending = std::mem::take(&mut *self.seen.lock().unwrap());
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let write_txn = self.db.begin_write()?;
+        let mut written = 0;
+        {
+            let mut table = write_txn.open_table(DEVICES)?;
+            for (id, seen) in &pending {
+                let Some(json) = table.get(id.as_str())?.map(|g| g.value().to_string()) else {
+                    continue; // removed since
+                };
+                let Ok(mut state) = serde_json::from_str::<DeviceState>(&json) else {
+                    continue;
+                };
+                seen.apply(&mut state);
+                let json = serde_json::to_string(&state)?;
+                table.insert(id.as_str(), json.as_str())?;
+                written += 1;
+            }
+        }
+        write_txn.commit()?;
+        Ok(written)
+    }
+
+    fn with_seen(&self, mut state: DeviceState) -> DeviceState {
+        if let Some(seen) = self.seen.lock().unwrap().get(&state.device_id) {
+            seen.apply(&mut state);
+        }
+        state
     }
 
     pub fn get(&self, device_id: &str) -> Result<Option<DeviceState>> {
@@ -51,7 +134,7 @@ impl DeviceStore {
             Some(guard) => {
                 let state: DeviceState = serde_json::from_str(guard.value())
                     .context("device state deserialisation failed")?;
-                Ok(Some(state))
+                Ok(Some(self.with_seen(state)))
             }
             None => Ok(None),
         }
@@ -81,6 +164,15 @@ impl DeviceStore {
             kind
         };
         write_txn.commit()?;
+        // What was just written is at least as new as a noted report, unless
+        // one arrived while the caller was working.
+        let mut seen = self.seen.lock().unwrap();
+        if seen
+            .get(&state.device_id)
+            .is_some_and(|s| s.last_seen <= state.last_seen)
+        {
+            seen.remove(&state.device_id);
+        }
         Ok(kind)
     }
 
@@ -92,7 +184,7 @@ impl DeviceStore {
         for entry in table.iter()? {
             let (k, v): (_, _) = entry?;
             match serde_json::from_str::<DeviceState>(v.value()) {
-                Ok(state) => out.push(state),
+                Ok(state) => out.push(self.with_seen(state)),
                 Err(_) => bad.push(k.value().to_string()),
             }
         }
@@ -108,6 +200,7 @@ impl DeviceStore {
             result
         };
         write_txn.commit()?;
+        self.seen.lock().unwrap().remove(device_id);
         Ok(removed)
     }
 
@@ -205,5 +298,79 @@ mod unreadable_tests {
         let listed = store.list().unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].device_id, "lamp");
+    }
+}
+
+#[cfg(test)]
+mod seen_tests {
+    use super::*;
+    use chrono::Duration;
+
+    fn store() -> (tempfile::TempDir, Arc<Database>, DeviceStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::create(dir.path().join("d.redb")).unwrap());
+        let store = DeviceStore::new(db.clone()).unwrap();
+        (dir, db, store)
+    }
+
+    /// What is on disk, bypassing the in-memory notes.
+    fn on_disk(db: &Database, id: &str) -> DeviceState {
+        let txn = db.begin_read().unwrap();
+        let table = txn.open_table(DEVICES).unwrap();
+        serde_json::from_str(table.get(id).unwrap().unwrap().value()).unwrap()
+    }
+
+    #[test]
+    fn a_report_that_changed_nothing_is_seen_at_once_and_written_at_the_flush() {
+        let (_dir, db, store) = store();
+        let lamp = DeviceState::new("lamp", "Lamp", "plugin.x");
+        store.upsert(&lamp).unwrap();
+        let later = lamp.last_seen + Duration::seconds(30);
+
+        store.note_seen("lamp", later, None);
+        assert_eq!(store.get("lamp").unwrap().unwrap().last_seen, later);
+        assert_eq!(store.list().unwrap()[0].last_seen, later);
+        assert_eq!(
+            on_disk(&db, "lamp").last_seen,
+            lamp.last_seen,
+            "not written yet"
+        );
+
+        assert_eq!(store.flush_seen().unwrap(), 1);
+        assert_eq!(on_disk(&db, "lamp").last_seen, later);
+        assert_eq!(store.flush_seen().unwrap(), 0, "nothing left to write");
+    }
+
+    #[test]
+    fn a_newer_full_write_wins_and_an_older_one_does_not() {
+        let (_dir, db, store) = store();
+        let mut lamp = DeviceState::new("lamp", "Lamp", "plugin.x");
+        store.upsert(&lamp).unwrap();
+        let noted = lamp.last_seen + Duration::seconds(30);
+        store.note_seen("lamp", noted, None);
+
+        // Written by someone holding a copy from before the note.
+        store.upsert(&lamp).unwrap();
+        assert_eq!(store.get("lamp").unwrap().unwrap().last_seen, noted);
+
+        lamp.last_seen = noted + Duration::seconds(5);
+        store.upsert(&lamp).unwrap();
+        assert_eq!(
+            store.flush_seen().unwrap(),
+            0,
+            "the full write superseded it"
+        );
+        assert_eq!(on_disk(&db, "lamp").last_seen, lamp.last_seen);
+    }
+
+    #[test]
+    fn a_removed_device_is_not_brought_back_by_the_flush() {
+        let (_dir, _db, store) = store();
+        let lamp = DeviceState::new("lamp", "Lamp", "plugin.x");
+        store.upsert(&lamp).unwrap();
+        store.note_seen("lamp", lamp.last_seen + Duration::seconds(1), None);
+        store.delete("lamp").unwrap();
+        assert_eq!(store.flush_seen().unwrap(), 0);
+        assert!(store.get("lamp").unwrap().is_none());
     }
 }
