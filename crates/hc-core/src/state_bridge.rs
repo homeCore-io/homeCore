@@ -214,7 +214,11 @@ impl StateBridge {
                     // and are lost ("lagged").
                     let took = started.elapsed();
                     if took >= SLOW_MESSAGE {
-                        warn!(topic, took_ms = took.as_millis() as u64, "State bridge: one message took long");
+                        warn!(
+                            topic,
+                            took_ms = took.as_millis() as u64,
+                            "State bridge: one message took long"
+                        );
                     }
                 }
                 Ok(_) => {}

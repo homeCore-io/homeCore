@@ -906,7 +906,11 @@ mod tests {
         // A rotated key has a new hash, so even its old token is checked again.
         assert!(!verified_before(id, "$argon2id$two", "hc_sk_right"));
         // Another key never matches this one's entry.
-        assert!(!verified_before(uuid::Uuid::new_v4(), "$argon2id$one", "hc_sk_right"));
+        assert!(!verified_before(
+            uuid::Uuid::new_v4(),
+            "$argon2id$one",
+            "hc_sk_right"
+        ));
     }
 
     #[tokio::test]

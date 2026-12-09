@@ -501,7 +501,9 @@ mod tests {
         lamp.attributes.insert("on".into(), json!(true));
         state.upsert_device(&lamp).await.unwrap();
         let mut group = glue("group_kitchen", "group");
-        group.attributes.insert("member_ids".into(), json!(["kitchen.lamp"]));
+        group
+            .attributes
+            .insert("member_ids".into(), json!(["kitchen.lamp"]));
         group.attributes.insert("attribute".into(), json!("on"));
         group.attributes.insert("on".into(), json!(false));
         state.upsert_device(&group).await.unwrap();
@@ -534,7 +536,11 @@ mod tests {
             }
         }
         task.abort();
-        assert_eq!(on, Some(json!(true)), "the group took in its member's change");
+        assert_eq!(
+            on,
+            Some(json!(true)),
+            "the group took in its member's change"
+        );
     }
 
     #[tokio::test]

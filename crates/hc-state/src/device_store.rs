@@ -180,7 +180,12 @@ impl DeviceStore {
     }
 
     pub fn get(&self, device_id: &str) -> Result<Option<DeviceState>> {
-        Ok(self.cache.read().unwrap().get(device_id).map(|s| DeviceState::clone(s)))
+        Ok(self
+            .cache
+            .read()
+            .unwrap()
+            .get(device_id)
+            .map(|s| DeviceState::clone(s)))
     }
 
     /// Every device, shared with the store's memory rather than copied: for
@@ -194,7 +199,10 @@ impl DeviceStore {
         self.cache
             .read()
             .unwrap()
-            .range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
+            .range::<str, _>((
+                std::ops::Bound::Included(prefix),
+                std::ops::Bound::Unbounded,
+            ))
             .take_while(|(id, _)| id.starts_with(prefix))
             .map(|(_, state)| DeviceState::clone(state))
             .collect()
@@ -209,11 +217,7 @@ impl DeviceStore {
     /// noted meanwhile (and marking it for the next [`flush_seen`]).
     ///
     /// [`flush_seen`]: Self::flush_seen
-    fn cache_insert(
-        &self,
-        cache: &mut BTreeMap<String, Arc<DeviceState>>,
-        state: &DeviceState,
-    ) {
+    fn cache_insert(&self, cache: &mut BTreeMap<String, Arc<DeviceState>>, state: &DeviceState) {
         let mut state = state.clone();
         let mut newer_seen = false;
         if let Some(previous) = cache.get(&state.device_id) {
@@ -289,7 +293,11 @@ impl DeviceStore {
     /// Every device, each an owned copy. Readers that only look should use
     /// [`list_shared`](Self::list_shared), which copies nothing.
     pub fn list(&self) -> Result<Vec<DeviceState>> {
-        Ok(self.list_shared().iter().map(|s| DeviceState::clone(s)).collect())
+        Ok(self
+            .list_shared()
+            .iter()
+            .map(|s| DeviceState::clone(s))
+            .collect())
     }
 
     pub fn delete(&self, device_id: &str) -> Result<bool> {
@@ -492,7 +500,10 @@ mod cache_tests {
         let db = Arc::new(Database::create(&path).unwrap());
         let store = DeviceStore::new(Arc::clone(&db)).unwrap();
         let mut lamp = DeviceState::new("lamp", "Lamp", "plugin.test");
-        assert!(!store.upsert_state_only(&lamp), "a new device is written at once");
+        assert!(
+            !store.upsert_state_only(&lamp),
+            "a new device is written at once"
+        );
         store.upsert(&lamp).unwrap();
 
         lamp.attributes.insert("on".into(), serde_json::json!(true));
@@ -510,11 +521,17 @@ mod cache_tests {
         };
         assert_eq!(on_disk().attributes.get("on"), None, "not on disk yet");
         assert_eq!(store.flush().unwrap(), 1);
-        assert_eq!(on_disk().attributes.get("on"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            on_disk().attributes.get("on"),
+            Some(&serde_json::json!(true))
+        );
         assert_eq!(store.flush().unwrap(), 0, "nothing left to write");
 
         lamp.name = "Desk lamp".into();
-        assert!(!store.upsert_state_only(&lamp), "metadata is written at once");
+        assert!(
+            !store.upsert_state_only(&lamp),
+            "metadata is written at once"
+        );
     }
 
     /// Reads come from memory, so they must follow every write and survive a
