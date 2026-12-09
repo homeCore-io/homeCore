@@ -375,7 +375,7 @@ pub struct AppState {
     /// gauges refreshed on every `/metrics` scrape.
     pub metrics: std::sync::Arc<MetricsCollector>,
     /// File paths required to produce a backup archive.
-    pub backup_paths: Option<BackupPaths>,
+    pub backup_paths: Option<Arc<BackupPaths>>,
 
     /// The notification channels, so an operator can prove one works.
     ///
@@ -419,7 +419,7 @@ pub struct AppState {
     /// Policy for who may enroll as a plugin runtime. Carried on state rather
     /// than read per-request so the gate cannot drift from what the
     /// Configuration screen shows. The records themselves live in `store`.
-    pub plugin_runtimes_config: hc_config::PluginRuntimesSection,
+    pub plugin_runtimes_config: Arc<hc_config::PluginRuntimesSection>,
     /// How core reaches the broker as itself, to push a removed runtime and its
     /// plugins off at once. `None` in tests, where nothing is connected.
     pub mqtt_takeover: Option<Arc<hc_mqtt_client::MqttClientConfig>>,
@@ -953,7 +953,7 @@ impl AppState {
             plugin_commands: Arc::new(RwLock::new(HashMap::new())),
             managed_plugins: None,
             plugin_install: None,
-            plugin_runtimes_config: hc_config::PluginRuntimesSection::default(),
+            plugin_runtimes_config: Arc::default(),
             mqtt_takeover: None,
             plugin_spawn: None,
             registry: None,
@@ -1132,7 +1132,7 @@ impl AppState {
     }
 
     pub fn with_backup_paths(mut self, paths: BackupPaths) -> Self {
-        self.backup_paths = Some(paths);
+        self.backup_paths = Some(Arc::new(paths));
         self
     }
 
@@ -1220,7 +1220,7 @@ impl AppState {
     /// Policy for plugin-runtime enrollment. The records live in the state
     /// store, so only the policy needs threading here.
     pub fn with_plugin_runtimes(mut self, config: hc_config::PluginRuntimesSection) -> Self {
-        self.plugin_runtimes_config = config;
+        self.plugin_runtimes_config = Arc::new(config);
         self
     }
 

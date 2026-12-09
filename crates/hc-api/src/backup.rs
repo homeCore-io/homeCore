@@ -626,7 +626,7 @@ pub async fn restore_kept_handler(
 async fn restore_from(
     state: &AppState,
     claims: &hc_auth::Claims,
-    paths: BackupPaths,
+    paths: std::sync::Arc<BackupPaths>,
     body: Bytes,
     check: bool,
     from: Option<String>,
