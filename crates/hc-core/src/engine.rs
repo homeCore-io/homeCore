@@ -595,9 +595,27 @@ impl RuleEngine {
         }
 
         // ── 2. Snapshot rules ─────────────────────────────────────────────────
+        // A copy, so no lock is held across the awaits below. For anything
+        // but the engine's own `Custom` events (which look rules up by id),
+        // only the rules this kind of event can start are copied: this runs
+        // for every device report and every MQTT message, and copying every
+        // rule with its whole action tree each time was wasted work.
         let rules_snapshot: Vec<Rule> = {
             let guard = self.rules.read().await;
-            guard.clone()
+            if matches!(event, Event::Custom { .. }) {
+                guard.clone()
+            } else {
+                guard
+                    .iter()
+                    .filter(|rule| {
+                        rule.enabled
+                            && rule
+                                .all_triggers()
+                                .any(|t| trigger_kind_can_match_event(t, event))
+                    })
+                    .cloned()
+                    .collect()
+            }
         };
 
         // ── 3. Scheduler tick (pass-through to fire_rule) ─────────────────────
@@ -2624,6 +2642,12 @@ fn trigger_type(trigger: &Trigger) -> &'static str {
 
 /// Log key fields from the incoming event.
 async fn log_incoming_event(state: &StateStore, event: &Event) {
+    // Every device report comes through here. Building these lines (a device
+    // read and every changed value formatted) is wasted when debug logging is
+    // off, as it nearly always is.
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
     match event {
         Event::DeviceStateChanged {
             device_id,
