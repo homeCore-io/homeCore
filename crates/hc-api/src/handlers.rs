@@ -277,7 +277,7 @@ pub async fn system_status(State(s): State<AppState>) -> impl IntoResponse {
         (0, 0)
     };
 
-    let devices_total = s.store.list_devices().await.map(|d| d.len()).unwrap_or(0);
+    let devices_total = s.store.device_count();
 
     let plugins_active = {
         let map = s.plugins.read().await;
@@ -436,28 +436,51 @@ pub async fn list_devices(
         headers.insert("X-Total-Count", v);
     }
 
+    // Serialized straight from the structs: a `json!` Value in between was a
+    // second copy of the whole list, about half the time of this request.
     if !params.include_schema {
-        return (StatusCode::OK, headers, Json(json!(page))).into_response();
+        return (StatusCode::OK, headers, Json(page)).into_response();
     }
 
-    // Build augmented list with optional schema field.
-    let mut out: Vec<serde_json::Value> = Vec::with_capacity(page.len());
-    for device in page {
-        let mut entry = serde_json::to_value(&device).unwrap_or(json!({}));
-        let schema = s
-            .store
-            .get_device_schema(&device.device_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|mut schema| {
+    let schemas = match s.store.list_device_schemas().await {
+        Ok(list) => list.into_iter().collect::<HashMap<_, _>>(),
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                HeaderMap::new(),
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let out = with_schemas(page, &schemas);
+    (StatusCode::OK, headers, Json(out)).into_response()
+}
+
+/// A device as `GET /devices?include_schema=true` and the event stream's
+/// snapshot show it: the device's own fields plus `schema` (or `null`).
+#[derive(serde::Serialize)]
+pub(crate) struct DeviceWithSchema {
+    #[serde(flatten)]
+    device: DeviceState,
+    schema: Option<hc_types::DeviceSchema>,
+}
+
+/// Each device with its schema, from one read of all schemas.
+pub(crate) fn with_schemas(
+    devices: Vec<DeviceState>,
+    schemas: &HashMap<String, hc_types::DeviceSchema>,
+) -> Vec<DeviceWithSchema> {
+    devices
+        .into_iter()
+        .map(|device| {
+            let schema = schemas.get(&device.device_id).cloned().map(|mut schema| {
                 schema.fill_primary(device.device_type.as_deref());
                 schema
             });
-        entry["schema"] = serde_json::to_value(&schema).unwrap_or(serde_json::Value::Null);
-        out.push(entry);
-    }
-    (StatusCode::OK, headers, Json(json!(out))).into_response()
+            DeviceWithSchema { device, schema }
+        })
+        .collect()
 }
 
 pub async fn get_device(

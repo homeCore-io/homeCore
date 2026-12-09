@@ -308,23 +308,19 @@ pub(crate) async fn snapshot(
             .await?
             .into_iter()
             .collect();
-        let devices: Vec<serde_json::Value> = state
+        let devices: Vec<_> = state
             .store
             .list_devices()
             .await?
             .into_iter()
             .map(crate::handlers::normalize_native_device_type)
-            .map(|device| {
-                let schema = schemas.get(&device.device_id).cloned().map(|mut schema| {
-                    schema.fill_primary(device.device_type.as_deref());
-                    schema
-                });
-                let mut entry = serde_json::to_value(&device).unwrap_or(json!({}));
-                entry["schema"] = serde_json::to_value(&schema).unwrap_or(serde_json::Value::Null);
-                entry
-            })
             .collect();
-        out.insert("devices".into(), json!(devices));
+        // One conversion of the whole list: building a Value per device and
+        // then `json!` of the Vec copied every device twice.
+        out.insert(
+            "devices".into(),
+            serde_json::to_value(crate::handlers::with_schemas(devices, &schemas))?,
+        );
     }
     if claims.has_scope("areas:read") {
         out.insert(

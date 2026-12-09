@@ -1,14 +1,22 @@
 //! redb-backed device schema registry: upsert and get.
+//!
+//! Every schema is also held in memory, written through on each change, so
+//! reads never parse records: the app's device list reads them all.
 
 use anyhow::{Context, Result};
 use hc_types::DeviceSchema;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, RwLock};
 
 pub const DEVICE_SCHEMAS: TableDefinition<&str, &[u8]> = TableDefinition::new("device_schemas");
 
 pub struct SchemaStore {
     db: Arc<Database>,
+    /// Every readable schema on disk, by device id.
+    cache: RwLock<BTreeMap<String, Arc<DeviceSchema>>>,
+    /// Held across each write and its cache update.
+    writing: Mutex<()>,
 }
 
 impl SchemaStore {
@@ -16,43 +24,26 @@ impl SchemaStore {
         let write_txn = db.begin_write()?;
         write_txn.open_table(DEVICE_SCHEMAS)?;
         write_txn.commit()?;
-        Ok(Self { db })
+        let cache = RwLock::new(Self::load(&db)?);
+        Ok(Self {
+            db,
+            cache,
+            writing: Mutex::new(()),
+        })
     }
 
-    pub fn upsert(&self, device_id: &str, schema: &DeviceSchema) -> Result<()> {
-        let bytes = serde_json::to_vec(schema).context("device schema serialisation failed")?;
-        let write_txn = self.db.begin_write()?;
-        {
-            let mut table = write_txn.open_table(DEVICE_SCHEMAS)?;
-            table.insert(device_id, bytes.as_slice())?;
-        }
-        write_txn.commit()?;
-        Ok(())
-    }
-
-    pub fn get(&self, device_id: &str) -> Result<Option<DeviceSchema>> {
-        let read_txn = self.db.begin_read()?;
+    fn load(db: &Database) -> Result<BTreeMap<String, Arc<DeviceSchema>>> {
+        let read_txn = db.begin_read()?;
         let table = read_txn.open_table(DEVICE_SCHEMAS)?;
-        match table.get(device_id)? {
-            Some(guard) => {
-                let schema: DeviceSchema = serde_json::from_slice(guard.value())
-                    .context("device schema deserialisation failed")?;
-                Ok(Some(schema))
-            }
-            None => Ok(None),
-        }
-    }
-
-    pub fn list(&self) -> Result<Vec<(String, DeviceSchema)>> {
-        let read_txn = self.db.begin_read()?;
-        let table = read_txn.open_table(DEVICE_SCHEMAS)?;
-        let mut results = Vec::new();
+        let mut results = BTreeMap::new();
         let mut bad = Vec::new();
         for entry in table.iter()? {
             let (key, value) = entry?;
             let device_id = key.value().to_string();
             match serde_json::from_slice::<DeviceSchema>(value.value()) {
-                Ok(schema) => results.push((device_id, schema)),
+                Ok(schema) => {
+                    results.insert(device_id, Arc::new(schema));
+                }
                 Err(_) => bad.push(device_id),
             }
         }
@@ -60,7 +51,43 @@ impl SchemaStore {
         Ok(results)
     }
 
+    pub fn upsert(&self, device_id: &str, schema: &DeviceSchema) -> Result<()> {
+        let bytes = serde_json::to_vec(schema).context("device schema serialisation failed")?;
+        let _writing = self.writing.lock().unwrap();
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(DEVICE_SCHEMAS)?;
+            table.insert(device_id, bytes.as_slice())?;
+        }
+        write_txn.commit()?;
+        self.cache
+            .write()
+            .unwrap()
+            .insert(device_id.to_string(), Arc::new(schema.clone()));
+        Ok(())
+    }
+
+    pub fn get(&self, device_id: &str) -> Result<Option<DeviceSchema>> {
+        Ok(self
+            .cache
+            .read()
+            .unwrap()
+            .get(device_id)
+            .map(|s| DeviceSchema::clone(s)))
+    }
+
+    pub fn list(&self) -> Result<Vec<(String, DeviceSchema)>> {
+        Ok(self
+            .cache
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(id, s)| (id.clone(), DeviceSchema::clone(s)))
+            .collect())
+    }
+
     pub fn delete(&self, device_id: &str) -> Result<bool> {
+        let _writing = self.writing.lock().unwrap();
         let write_txn = self.db.begin_write()?;
         let removed = {
             let mut table = write_txn.open_table(DEVICE_SCHEMAS)?;
@@ -68,6 +95,7 @@ impl SchemaStore {
             removed
         };
         write_txn.commit()?;
+        self.cache.write().unwrap().remove(device_id);
         Ok(removed)
     }
 }

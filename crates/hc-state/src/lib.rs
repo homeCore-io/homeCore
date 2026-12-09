@@ -536,10 +536,9 @@ impl StateStore {
 
     // --- Device registry ---
 
+    /// From memory: no disk read, so no blocking thread.
     pub async fn get_device(&self, device_id: &str) -> Result<Option<DeviceState>> {
-        let store = Arc::clone(&self.devices);
-        let id = device_id.to_string();
-        tokio::task::spawn_blocking(move || store.get(&id)).await?
+        self.devices.get(device_id)
     }
 
     pub async fn upsert_device(&self, state: &DeviceState) -> Result<()> {
@@ -622,9 +621,14 @@ impl StateStore {
         Ok(removed)
     }
 
+    /// From memory: no disk read, so no blocking thread.
     pub async fn list_devices(&self) -> Result<Vec<DeviceState>> {
-        let store = Arc::clone(&self.devices);
-        tokio::task::spawn_blocking(move || store.list()).await?
+        self.devices.list()
+    }
+
+    /// How many devices there are, without copying them.
+    pub fn device_count(&self) -> usize {
+        self.devices.count()
     }
 
     // --- Device schemas ---
@@ -644,14 +648,11 @@ impl StateStore {
         &self,
         device_id: &str,
     ) -> Result<Option<hc_types::DeviceSchema>> {
-        let store = Arc::clone(&self.schemas);
-        let id = device_id.to_string();
-        tokio::task::spawn_blocking(move || store.get(&id)).await?
+        self.schemas.get(device_id)
     }
 
     pub async fn list_device_schemas(&self) -> Result<Vec<(String, hc_types::DeviceSchema)>> {
-        let store = Arc::clone(&self.schemas);
-        tokio::task::spawn_blocking(move || store.list()).await?
+        self.schemas.list()
     }
 
     pub async fn delete_device_schema(&self, device_id: &str) -> Result<bool> {
