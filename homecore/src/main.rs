@@ -1684,10 +1684,8 @@ async fn main() -> Result<()> {
     tokio::pin!(shutdown_wait);
 
     let mut shutdown_requested = false;
-    tokio::select! {
-        result = &mut api_task => {
-            result??;
-        }
+    let api_result: anyhow::Result<()> = tokio::select! {
+        result = &mut api_task => (|| { result??; Ok(()) })(),
         _ = &mut shutdown_wait => {
             shutdown_requested = true;
             match tokio::time::timeout(
@@ -1696,9 +1694,7 @@ async fn main() -> Result<()> {
             )
             .await
             {
-                Ok(result) => {
-                    result??;
-                }
+                Ok(result) => (|| { result??; Ok(()) })(),
                 Err(_) => {
                     warn!(
                         drain_timeout_secs,
@@ -1706,23 +1702,30 @@ async fn main() -> Result<()> {
                     );
                     api_task.abort();
                     let _ = api_task.await;
+                    Ok(())
                 }
             }
         }
-    }
+    };
 
-    if shutdown_requested {
+    if shutdown_requested && api_result.is_ok() {
         // Each plugin's supervisor began stopping it when shutdown was
         // signalled; exiting before they finish leaves plugins running.
         if !plugin_manager::wait_for_supervisors(plugin_manager::STOP_ALL_WITHIN).await {
             warn!("Not every plugin had stopped when homeCore exited");
         }
-        if let Err(e) = seen_store.flush_devices().await {
-            warn!(error = %e, "could not save device state");
-        }
-        if let Err(e) = seen_store.flush_seen().await {
-            warn!(error = %e, "could not save when devices were last heard");
-        }
+    }
+    // Saved however the API stopped: device state changed in the last second
+    // and "last heard" times live only in memory until flushed.
+    if let Err(e) = seen_store.flush_devices().await {
+        warn!(error = %e, "could not save device state");
+    }
+    if let Err(e) = seen_store.flush_seen().await {
+        warn!(error = %e, "could not save when devices were last heard");
+    }
+    api_result?;
+
+    if shutdown_requested {
         if restart_requested.load(std::sync::atomic::Ordering::SeqCst) {
             // A clean 0 here leaves homeCore stopped under systemd's
             // Restart=on-failure; ask the supervisor to start it again.

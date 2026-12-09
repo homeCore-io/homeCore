@@ -230,11 +230,16 @@ const LAST_USED_EVERY: chrono::Duration = chrono::Duration::seconds(60);
 /// tokens are 256-bit random, so a SHA-256 match is as good a check. The
 /// record is still read from the store on every request, so a revoked,
 /// expired or narrowed key takes effect at once, and a rotated key's new hash
-/// misses here and is verified again. Only keys that passed are kept, so the
-/// map holds at most one entry per real key.
+/// misses here and is verified again. Only keys that passed are kept, one
+/// entry per key — but plugin keys are made anew at every plugin start and
+/// their entries never come out, so past [`VERIFIED_MAX`] the map starts over
+/// (the keys still in use pay Argon2 once more).
 static VERIFIED: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<uuid::Uuid, (String, [u8; 32])>>,
 > = std::sync::LazyLock::new(Default::default);
+
+/// Far more keys than a house uses at once.
+const VERIFIED_MAX: usize = 4096;
 
 fn token_fingerprint(full_token: &str) -> [u8; 32] {
     use sha2::{Digest, Sha256};
@@ -255,6 +260,9 @@ fn verified_before(id: uuid::Uuid, stored_hash: &str, full_token: &str) -> bool 
 fn remember_verified(id: uuid::Uuid, stored_hash: &str, full_token: &str) {
     let fp = token_fingerprint(full_token);
     if let Ok(mut m) = VERIFIED.lock() {
+        if m.len() >= VERIFIED_MAX && !m.contains_key(&id) {
+            m.clear();
+        }
         m.insert(id, (stored_hash.to_string(), fp));
     }
 }

@@ -167,16 +167,28 @@ impl DeviceStore {
             let cache = self.cache.read().unwrap();
             ids.iter().filter_map(|id| cache.get(id).cloned()).collect()
         };
-        let write_txn = self.db.begin_write()?;
-        {
-            let mut table = write_txn.open_table(DEVICES)?;
+        let written = (|| -> Result<usize> {
+            let write_txn = self.db.begin_write()?;
+            {
+                let mut table = write_txn.open_table(DEVICES)?;
+                for state in &states {
+                    let json = serde_json::to_string(&**state)?;
+                    table.insert(state.device_id.as_str(), json.as_str())?;
+                }
+            }
+            write_txn.commit()?;
+            Ok(states.len())
+        })();
+        if written.is_err() {
+            // Nothing reached disk: mark them all again, or each one's newest
+            // state would live only in memory until it next changed, and a
+            // restart would bring the older one back.
+            let mut dirty = self.dirty.lock().unwrap();
             for state in &states {
-                let json = serde_json::to_string(&**state)?;
-                table.insert(state.device_id.as_str(), json.as_str())?;
+                dirty.insert(state.device_id.clone());
             }
         }
-        write_txn.commit()?;
-        Ok(states.len())
+        written
     }
 
     pub fn get(&self, device_id: &str) -> Result<Option<DeviceState>> {
@@ -258,8 +270,10 @@ impl DeviceStore {
                 _ => return false,
             }
             self.cache_insert(&mut cache, state);
+            // Marked under the cache lock, where `upsert` unmarks: otherwise
+            // an `upsert` finishing in between could unmark this newer state.
+            self.dirty.lock().unwrap().insert(state.device_id.clone());
         }
-        self.dirty.lock().unwrap().insert(state.device_id.clone());
         true
     }
 
@@ -290,7 +304,10 @@ impl DeviceStore {
             kind
         };
         write_txn.commit()?;
-        self.cache_insert(&mut self.cache.write().unwrap(), state);
+        let mut cache = self.cache.write().unwrap();
+        self.cache_insert(&mut cache, state);
+        // Unmarked under the cache lock: a state-only change landing after
+        // this marks its device again, and the next flush writes it.
         self.dirty.lock().unwrap().remove(&state.device_id);
         Ok(kind)
     }
