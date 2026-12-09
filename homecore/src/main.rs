@@ -657,8 +657,12 @@ async fn main() -> Result<()> {
     //   Subscribers: state_bridge, timer_manager, glue, mode_manager, engine.
     // pub_bus: carries all typed events (DeviceStateChanged, RuleFired, etc.).
     //   Subscribers: engine, hc-api (event log, WS stream, plugin registry).
-    let internal_bus = EventBus::new(1024);
-    let pub_bus = EventBus::new(1024);
+    // Sized for bursts: a subscriber that falls further behind than this
+    // loses the oldest messages ("lagged"). The state bridge takes a few
+    // thousand reports a second, so 8,192 rides out a burst several times the
+    // size of a house's start-up; a few MB of memory.
+    let internal_bus = EventBus::new(8192);
+    let pub_bus = EventBus::new(4096);
 
     // Devices and scenes added, edited or removed — by anything — are
     // announced from the store, so no edit path can forget to.

@@ -316,8 +316,14 @@ pub async fn grant_api_access(
 
     let mut record = None;
     for _ in 0..3 {
-        let key = match hc_auth::api_key::generate() {
-            Ok(k) => k,
+        // Hashing the key is Argon2 (~40 ms of CPU): off the async workers,
+        // which every plugin starting at once would otherwise hold up.
+        let key = match tokio::task::spawn_blocking(hc_auth::api_key::generate).await {
+            Ok(Ok(k)) => k,
+            Ok(Err(e)) => {
+                warn!(plugin_id, error = %e, "could not make a plugin key");
+                return None;
+            }
             Err(e) => {
                 warn!(plugin_id, error = %e, "could not make a plugin key");
                 return None;

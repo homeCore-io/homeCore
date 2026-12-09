@@ -87,7 +87,10 @@ pub struct MqttClient {
 impl MqttClient {
     /// Build the client.  Returns `(MqttClient, broadcast::Receiver<Event>)`.
     pub fn new(config: MqttClientConfig) -> (Self, broadcast::Receiver<Event>) {
-        let (tx, rx) = broadcast::channel(1024);
+        // Room for a burst (every plugin re-sending every device at start)
+        // while the state bridge catches up; a receiver that falls further
+        // behind loses the oldest messages.
+        let (tx, rx) = broadcast::channel(8192);
 
         let mut opts = MqttOptions::new(&config.client_id, &config.broker_host, config.broker_port);
         opts.set_keep_alive(std::time::Duration::from_secs(30));
