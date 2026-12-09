@@ -61,10 +61,13 @@ impl Ledger {
     ) -> Result<(), ClientError> {
         let _turn = self.send.lock().await;
         self.book().queued.push_back(topic.to_string());
+        // Taken back if the request is never queued: it failed, or the
+        // caller stopped waiting (a timeout, a `select!`) while the queue was
+        // full. Left in, every later answer would be pinned one topic off.
+        let mut unsent = Unsent(Some(self));
         let sent = client.subscribe(topic, qos).await;
-        if sent.is_err() {
-            // Never queued: nothing will go out for it.
-            self.book().queued.pop_back();
+        if sent.is_ok() {
+            unsent.0 = None;
         }
         sent
     }
@@ -81,6 +84,12 @@ impl Ledger {
         pending: &VecDeque<Request>,
     ) -> Vec<Answer> {
         let mut book = self.book();
+        if event.is_ok() && !matches!(event, Ok(Event::Incoming(Packet::ConnAck(_)))) {
+            // On a resumed session rumqttc sends what it set aside from
+            // `pending`; counted only at ConnAck, the next failure would take
+            // those still waiting as new, and set aside the wrong topics.
+            book.counted = count_subscribes(pending);
+        }
         match event {
             Ok(Event::Incoming(Packet::ConnAck(ack))) => {
                 let set_aside = std::mem::take(&mut book.set_aside);
@@ -129,6 +138,18 @@ impl Ledger {
                 Vec::new()
             }
             Ok(_) => Vec::new(),
+        }
+    }
+}
+
+/// Takes the newest queued topic back out unless disarmed. `send` is held
+/// throughout, so the newest is this request's own.
+struct Unsent<'a>(Option<&'a Ledger>);
+
+impl Drop for Unsent<'_> {
+    fn drop(&mut self) {
+        if let Some(ledger) = self.0 {
+            ledger.book().queued.pop_back();
         }
     }
 }
@@ -250,5 +271,59 @@ mod tests {
             ledger.observe(&suback(5, false), &none),
             [Answer::Refused("c".into())]
         );
+    }
+
+    #[tokio::test]
+    async fn a_failure_after_a_resumed_session_sets_aside_the_right_topics() {
+        let ledger = Ledger::default();
+        let _rx = queue(&ledger, &["a", "b"]).await;
+        let none = VecDeque::new();
+        ledger.observe(&connack(false), &none);
+        let both = VecDeque::from([sub("a"), sub("b")]);
+        ledger.observe(&failed(), &both);
+        ledger.observe(&connack(true), &both);
+        // rumqttc sends the two it set aside, emptying `pending`.
+        ledger.observe(&out(1), &VecDeque::from([sub("b")]));
+        ledger.observe(&out(2), &none);
+        // Two more, still unsent when this connection fails too.
+        let _rx2 = queue(&ledger, &["c", "d"]).await;
+        let waiting = VecDeque::from([sub("c"), sub("d")]);
+        ledger.observe(&failed(), &waiting);
+        // A new session drops them; the next subscribe is its own.
+        ledger.observe(&connack(false), &none);
+        let _rx3 = queue(&ledger, &["e"]).await;
+        ledger.observe(&out(1), &none);
+        assert_eq!(
+            ledger.observe(&suback(1, false), &none),
+            [Answer::Refused("e".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_subscribe_given_up_while_waiting_leaves_no_topic_behind() {
+        let ledger = Ledger::default();
+        // Room for one request, already taken: the next waits.
+        let (tx, _rx) = flume::bounded(1);
+        let client = AsyncClient::from_senders(tx);
+        ledger
+            .subscribe(&client, "a", QoS::AtLeastOnce)
+            .await
+            .unwrap();
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            ledger.subscribe(&client, "lost", QoS::AtLeastOnce),
+        )
+        .await;
+        assert!(waited.is_err(), "the full queue should have made it wait");
+        let none = VecDeque::new();
+        ledger.observe(&connack(false), &none);
+        ledger.observe(&out(1), &none);
+        assert_eq!(
+            ledger.observe(&suback(1, true), &none),
+            [Answer::Accepted("a".into())]
+        );
+        // Nothing else is queued, so a foreign SUBSCRIBE names no topic.
+        ledger.observe(&out(2), &none);
+        assert!(ledger.observe(&suback(2, false), &none).is_empty());
     }
 }

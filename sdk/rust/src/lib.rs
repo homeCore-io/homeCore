@@ -300,6 +300,13 @@ pub struct PluginNotices {
     wake: Arc<tokio::sync::Notify>,
 }
 
+/// The notices the SDK raises and clears itself.
+const SDK_NOTICES: [&str; 3] = [
+    telemetry::NOTICE_REPLACED,
+    telemetry::NOTICE_LOGIN_REFUSED,
+    telemetry::NOTICE_SUBSCRIPTION_REFUSED,
+];
+
 impl PluginNotices {
     /// Create a detached handle for use in unit tests.
     ///
@@ -362,9 +369,22 @@ impl PluginNotices {
 
     /// Replace the entire set. For plugins that recompute every condition in
     /// one pass and would rather state the result than diff it.
-    pub fn set(&self, notices: Vec<PluginNotice>) {
+    ///
+    /// The notices the SDK raises about the connection itself (a refused
+    /// login or subscription, the connection taken over) are kept unless
+    /// `notices` has its own of that code: the plugin doesn't know them, and
+    /// the SDK raises some only when the broker next answers.
+    pub fn set(&self, mut notices: Vec<PluginNotice>) {
         let changed = {
             let mut set = self.inner.lock().unwrap();
+            for kept in set
+                .iter()
+                .filter(|n| SDK_NOTICES.contains(&n.code.as_str()))
+            {
+                if !notices.iter().any(|n| n.code == kept.code) {
+                    notices.push(kept.clone());
+                }
+            }
             let changed = *set != notices;
             *set = notices;
             changed
@@ -374,7 +394,8 @@ impl PluginNotices {
         }
     }
 
-    /// Drop every notice.
+    /// Drop every notice the plugin raised (the SDK's own about the
+    /// connection stay; see [`set`](Self::set)).
     pub fn clear_all(&self) {
         self.set(Vec::new());
     }
@@ -1575,6 +1596,7 @@ impl PluginClient {
         let plugin_id = plugin_id.into();
         let (host, port) = options.broker_address();
         let live = telemetry::claim(&plugin_id, &host, port)?;
+        supervised::watch(&plugin_id);
         let (client, mut eventloop) = AsyncClient::new(options, queue_capacity.max(1));
         let mut network = rumqttc::NetworkOptions::new();
         network.set_tcp_nodelay(true);
@@ -4087,6 +4109,35 @@ mod robustness_tests {
         tokio::time::timeout(Duration::from_millis(100), n.wake.notified())
             .await
             .expect("clear wakes");
+    }
+
+    #[test]
+    fn a_plugin_setting_its_notices_keeps_the_sdks_own() {
+        let n = PluginNotices::test_instance();
+        n.raise(PluginNotice::error(
+            telemetry::NOTICE_SUBSCRIPTION_REFUSED,
+            "refused",
+        ));
+        n.raise(PluginNotice::error("sensor_stale", "old"));
+        n.set(vec![PluginNotice::error("bridge_down", "down")]);
+        let mut codes: Vec<String> = n
+            .inner
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|x| x.code.clone())
+            .collect();
+        codes.sort();
+        assert_eq!(codes, ["bridge_down", "subscription_refused"]);
+        n.clear_all();
+        let codes: Vec<String> = n
+            .inner
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|x| x.code.clone())
+            .collect();
+        assert_eq!(codes, ["subscription_refused"]);
     }
 
     /// Heartbeats the client sends, read back from its request queue.

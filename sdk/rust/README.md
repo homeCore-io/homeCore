@@ -279,6 +279,12 @@ notices refused logins and subscriptions, waits longer after a refused
 login, and `start_heartbeat` sends the usual heartbeat. Management actions
 (`manage/cmd`) are answered only by `run_managed`.
 
+Subscribe to your own topics with `session.subscribe(topic, qos)`, never
+straight on the client. The broker answers subscriptions by packet id only,
+and the session pins each answer on a topic in the order it asked; one
+subscribe it didn't see shifts every answer after it, and a refusal is
+reported against the wrong topic.
+
 ## Heartbeat fields, dropped commands, diagnostics
 
 Each heartbeat carries `instance_id` (random per process), `pid`,

@@ -59,6 +59,9 @@ impl Session {
     /// (`rumqttc::NetworkOptions::set_tcp_nodelay`): without it, messages
     /// sent faster than ~20 a second wait in batches up to 40 ms apart.
     pub fn attach(client: AsyncClient, plugin_id: impl Into<String>) -> Self {
+        let plugin_id = plugin_id.into();
+        // Started by homeCore, it goes when homeCore does (see `supervised`).
+        crate::supervised::watch(&plugin_id);
         let telemetry = telemetry::Telemetry::new();
         let notices = PluginNotices {
             inner: Arc::new(Mutex::new(Vec::new())),
@@ -67,7 +70,7 @@ impl Session {
         Self {
             publisher: DevicePublisher {
                 client,
-                plugin_id: plugin_id.into(),
+                plugin_id,
                 subscriptions: Arc::new(Mutex::new(HashSet::new())),
                 devices: Arc::new(Mutex::new(DeviceTrackerInner::default())),
                 alerts: Arc::new(Mutex::new(Default::default())),
@@ -98,6 +101,24 @@ impl Session {
 
     pub fn plugin_id(&self) -> &str {
         &self.publisher.plugin_id
+    }
+
+    /// Subscribe to one of the service's own topics on this session's
+    /// client. **Every** subscribe on that client must go through here (or
+    /// the publisher's `subscribe_*`): the broker answers each by packet id
+    /// only, and the session matches answers to topics in the order it asked.
+    /// One sent straight on the client shifts every answer after it, so a
+    /// refusal is pinned on the wrong topic.
+    ///
+    /// Not asked again on reconnect; subscribe from your connect handling,
+    /// as before.
+    pub async fn subscribe(&self, topic: &str, qos: rumqttc::QoS) -> anyhow::Result<()> {
+        let p = &self.publisher;
+        p.telemetry
+            .subscriptions
+            .subscribe(&p.client, topic, qos)
+            .await?;
+        Ok(())
     }
 
     /// Declare the plugin's manifest: published now and on every connect.
