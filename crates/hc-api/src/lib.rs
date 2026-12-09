@@ -50,6 +50,7 @@ pub mod managed_plugins;
 pub mod management_rpc;
 pub mod metrics;
 pub mod mode_definition_store;
+pub mod mosquitto_logins;
 pub mod mqtt_logins;
 pub mod placement;
 pub mod plugin_access;
@@ -474,6 +475,9 @@ pub struct AppState {
     pub profiles: Option<Arc<hc_core::profiles::ProfileSet>>,
     /// Logins for devices that connect to the broker themselves.
     pub mqtt_logins: Option<Arc<mqtt_logins::DeviceLogins>>,
+    /// With an external Mosquitto: core's logins kept there (runtimes and
+    /// device logins are put in when made, since core keeps only hashes).
+    pub mosquitto_logins: Option<Arc<mosquitto_logins::MosquittoLogins>>,
     /// Sender on the graceful-shutdown channel. Held by AppState so
     /// the `POST /system/restart` handler can request a clean exit;
     /// the runtime supervisor (systemd / docker / hand-rolled) is
@@ -971,6 +975,7 @@ impl AppState {
             homecore_config_path: None,
             profiles: None,
             mqtt_logins: None,
+            mosquitto_logins: None,
             shutdown_tx: None,
             restart_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
@@ -1142,6 +1147,15 @@ impl AppState {
     /// Logins for devices that connect to the broker themselves.
     pub fn with_mqtt_logins(mut self, logins: Arc<mqtt_logins::DeviceLogins>) -> Self {
         self.mqtt_logins = Some(logins);
+        self
+    }
+
+    /// Core's logins in an external Mosquitto, when there is one.
+    pub fn with_mosquitto_logins(
+        mut self,
+        logins: Option<Arc<mosquitto_logins::MosquittoLogins>>,
+    ) -> Self {
+        self.mosquitto_logins = logins;
         self
     }
 

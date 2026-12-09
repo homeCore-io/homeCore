@@ -663,6 +663,11 @@ async fn main() -> Result<()> {
     // size of a house's start-up; a few MB of memory.
     let internal_bus = EventBus::new(8192);
     let pub_bus = EventBus::new(4096);
+    // With an external broker, core keeps its own logins there (Mosquitto's
+    // dynamic security): see `hc_api::mosquitto_logins`.
+    let mosquitto_logins = external_broker.is_some().then(|| {
+        hc_api::mosquitto_logins::MosquittoLogins::start(publish_handle.clone(), &internal_bus)
+    });
 
     // Devices and scenes added, edited or removed — by anything — are
     // announced from the store, so no edit path can forget to.
@@ -882,6 +887,11 @@ async fn main() -> Result<()> {
     // profiles: the broker checks them live, the app makes them.
     let device_logins = Arc::new(hc_api::mqtt_logins::DeviceLogins::new(&config.profiles.dir));
     mqtt_client.add_subscription("#");
+    // The broker's answers about the logins core keeps there (`#` does not
+    // reach `$` topics).
+    if external_broker.is_some() {
+        mqtt_client.add_subscription(hc_api::mosquitto_logins::RESPONSE_TOPIC);
+    }
     core = core.with_profiles(Arc::clone(&profile_set));
 
     // ── 13. MQTT forwarder → internal bus ──────────────────────────────────
@@ -976,6 +986,15 @@ async fn main() -> Result<()> {
             })
             .collect(),
     });
+    if let (Some(m), Some(logins)) = (&mosquitto_logins, live_logins.get()) {
+        let (m, logins, store, bus) = (
+            Arc::clone(m),
+            logins.clone(),
+            store.clone(),
+            pub_bus.clone(),
+        );
+        tokio::spawn(async move { m.take_over(logins, store, &bus).await });
+    }
     // A device login takes no name a configured client or a plugin logs in with.
     {
         let fixed: Vec<String> = config.broker.clients.iter().map(|c| c.id.clone()).collect();
@@ -1398,6 +1417,7 @@ async fn main() -> Result<()> {
     .with_backup_paths(backup_paths)
     .with_profiles(Arc::clone(&profile_set))
     .with_mqtt_logins(Arc::clone(&device_logins))
+    .with_mosquitto_logins(mosquitto_logins.clone())
     .with_fire_history(fire_history)
     .with_hub_vars(hub_vars)
     .with_pauses(pauses)
