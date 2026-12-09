@@ -84,10 +84,11 @@ impl Ledger {
         pending: &VecDeque<Request>,
     ) -> Vec<Answer> {
         let mut book = self.book();
-        if event.is_ok() && !matches!(event, Ok(Event::Incoming(Packet::ConnAck(_)))) {
-            // On a resumed session rumqttc sends what it set aside from
-            // `pending`; counted only at ConnAck, the next failure would take
-            // those still waiting as new, and set aside the wrong topics.
+        if event.is_ok() {
+            // What `pending` holds now, so the next failure can tell what it
+            // added. Counted on every event, not just ConnAck: on a resumed
+            // session rumqttc sends the set-aside from `pending`, and a stale
+            // count would take those still waiting as new.
             book.counted = count_subscribes(pending);
         }
         match event {
@@ -99,7 +100,6 @@ impl Ledger {
                         book.queued.push_front(topic);
                     }
                 }
-                book.counted = count_subscribes(pending);
                 Vec::new()
             }
             Ok(Event::Outgoing(Outgoing::Subscribe(pkid))) => {

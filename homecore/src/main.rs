@@ -1685,7 +1685,7 @@ async fn main() -> Result<()> {
 
     let mut shutdown_requested = false;
     let api_result: anyhow::Result<()> = tokio::select! {
-        result = &mut api_task => (|| { result??; Ok(()) })(),
+        result = &mut api_task => result.unwrap_or_else(|join| Err(join.into())),
         _ = &mut shutdown_wait => {
             shutdown_requested = true;
             match tokio::time::timeout(
@@ -1694,7 +1694,7 @@ async fn main() -> Result<()> {
             )
             .await
             {
-                Ok(result) => (|| { result??; Ok(()) })(),
+                Ok(result) => result.unwrap_or_else(|join| Err(join.into())),
                 Err(_) => {
                     warn!(
                         drain_timeout_secs,

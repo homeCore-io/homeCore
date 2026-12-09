@@ -167,25 +167,36 @@ impl DeviceStore {
             let cache = self.cache.read().unwrap();
             ids.iter().filter_map(|id| cache.get(id).cloned()).collect()
         };
+        // Serialised first: a failed write is retried below, so one record
+        // that can't be must not hold back the rest at every flush.
+        let records: Vec<(&str, String)> = states
+            .iter()
+            .filter_map(|s| match serde_json::to_string(&**s) {
+                Ok(json) => Some((s.device_id.as_str(), json)),
+                Err(e) => {
+                    tracing::warn!(device_id = %s.device_id, error = %e, "device state not saved: it can't be serialised");
+                    None
+                }
+            })
+            .collect();
         let written = (|| -> Result<usize> {
             let write_txn = self.db.begin_write()?;
             {
                 let mut table = write_txn.open_table(DEVICES)?;
-                for state in &states {
-                    let json = serde_json::to_string(&**state)?;
-                    table.insert(state.device_id.as_str(), json.as_str())?;
+                for (id, json) in &records {
+                    table.insert(*id, json.as_str())?;
                 }
             }
             write_txn.commit()?;
-            Ok(states.len())
+            Ok(records.len())
         })();
         if written.is_err() {
             // Nothing reached disk: mark them all again, or each one's newest
             // state would live only in memory until it next changed, and a
             // restart would bring the older one back.
             let mut dirty = self.dirty.lock().unwrap();
-            for state in &states {
-                dirty.insert(state.device_id.clone());
+            for (id, _) in &records {
+                dirty.insert((*id).to_string());
             }
         }
         written
