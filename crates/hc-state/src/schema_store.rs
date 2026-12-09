@@ -54,6 +54,19 @@ impl SchemaStore {
     pub fn upsert(&self, device_id: &str, schema: &DeviceSchema) -> Result<()> {
         let bytes = serde_json::to_vec(schema).context("device schema serialisation failed")?;
         let _writing = self.writing.lock().unwrap();
+        // Every plugin sends every device's schema again each time it starts,
+        // nearly always unchanged: a synced commit each held the state bridge
+        // up at exactly the moment every device was reporting.
+        let unchanged = self
+            .cache
+            .read()
+            .unwrap()
+            .get(device_id)
+            .and_then(|cached| serde_json::to_vec(&**cached).ok())
+            .is_some_and(|cached| cached == bytes);
+        if unchanged {
+            return Ok(());
+        }
         let write_txn = self.db.begin_write()?;
         {
             let mut table = write_txn.open_table(DEVICE_SCHEMAS)?;

@@ -1626,6 +1626,21 @@ async fn main() -> Result<()> {
             }
         });
     }
+    // Device state that changed only in memory (most reports), written each
+    // second in one commit instead of one synced commit per report.
+    {
+        let store = seen_store.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                if let Err(e) = store.flush_devices().await {
+                    warn!(error = %e, "could not save device state");
+                }
+            }
+        });
+    }
 
     let restart_flag = app_state.restart_requested.clone();
     let mut api_task = tokio::spawn(async move {
@@ -1677,6 +1692,9 @@ async fn main() -> Result<()> {
         // signalled; exiting before they finish leaves plugins running.
         if !plugin_manager::wait_for_supervisors(plugin_manager::STOP_ALL_WITHIN).await {
             warn!("Not every plugin had stopped when homeCore exited");
+        }
+        if let Err(e) = seen_store.flush_devices().await {
+            warn!(error = %e, "could not save device state");
         }
         if let Err(e) = seen_store.flush_seen().await {
             warn!(error = %e, "could not save when devices were last heard");

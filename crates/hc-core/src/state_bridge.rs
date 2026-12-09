@@ -42,6 +42,9 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
+/// How long one MQTT message may take the bridge before it says so.
+const SLOW_MESSAGE: std::time::Duration = std::time::Duration::from_millis(250);
+
 pub struct StateBridge {
     bus: EventBus,
     pub_bus: EventBus,
@@ -202,8 +205,16 @@ impl StateBridge {
             };
             match received {
                 Ok(Event::MqttMessage { topic, payload, .. }) => {
+                    let started = std::time::Instant::now();
                     if let Err(e) = self.handle_mqtt(&topic, &payload).await {
                         warn!(topic, error = %e, "State bridge error");
+                    }
+                    // Messages are handled one at a time, and the bus holds
+                    // 1,024: one that takes this long is how reports pile up
+                    // and are lost ("lagged").
+                    let took = started.elapsed();
+                    if took >= SLOW_MESSAGE {
+                        warn!(topic, took_ms = took.as_millis() as u64, "State bridge: one message took long");
                     }
                 }
                 Ok(_) => {}

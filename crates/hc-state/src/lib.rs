@@ -542,6 +542,12 @@ impl StateStore {
     }
 
     pub async fn upsert_device(&self, state: &DeviceState) -> Result<()> {
+        // Most writes change only what a known device reports: kept in memory
+        // and written at the next flush (see `DeviceStore::upsert_state_only`),
+        // with nothing to announce.
+        if self.devices.upsert_state_only(state) {
+            return Ok(());
+        }
         let store = Arc::clone(&self.devices);
         let s = state.clone();
         let kind = tokio::task::spawn_blocking(move || store.upsert(&s)).await??;
@@ -576,6 +582,14 @@ impl StateStore {
     pub async fn flush_seen(&self) -> Result<usize> {
         let store = Arc::clone(&self.devices);
         tokio::task::spawn_blocking(move || store.flush_seen()).await?
+    }
+
+    /// Put device state changed only in memory on disk, in one commit (see
+    /// `DeviceStore::upsert_state_only`). Run every second, at shutdown and
+    /// before a backup.
+    pub async fn flush_devices(&self) -> Result<usize> {
+        let store = Arc::clone(&self.devices);
+        tokio::task::spawn_blocking(move || store.flush()).await?
     }
 
     // --- Removed plugin devices ---
