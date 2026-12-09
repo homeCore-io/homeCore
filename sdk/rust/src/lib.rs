@@ -842,17 +842,37 @@ impl DevicePublisher {
     ///
     /// Caller is responsible for not invoking this when an upstream
     /// fetch failed — a partial live set would otherwise wipe legit
-    /// devices behind a temporarily-unreachable upstream. Typical
-    /// pattern: track an `all_bridges_succeeded` flag, only call
-    /// `reconcile_devices` when true.
+    /// devices behind a temporarily-unreachable upstream. With several
+    /// upstreams, use [`reconcile_devices_in_scope`](Self::reconcile_devices_in_scope)
+    /// and leave out the devices of the ones that didn't answer.
     ///
     /// New devices in `live` that the plugin hasn't yet registered
     /// are reported in `unknown_in_live` but otherwise ignored — call
     /// `register_device_full` for them first to bring them into the
     /// tracker.
     pub async fn reconcile_devices(&self, live: HashSet<String>) -> Result<ReconcileReport> {
+        self.reconcile_devices_in_scope(live, |_| true).await
+    }
+
+    /// [`reconcile_devices`](Self::reconcile_devices) for part of the
+    /// plugin's devices: `live` is authoritative only for the devices
+    /// `in_scope` says belong to it, and the rest are left alone.
+    ///
+    /// For a plugin with several upstreams (bridges, gateways): reconcile
+    /// each one that answered against its own devices, so one that is
+    /// unreachable keeps its devices without holding up the others'
+    /// clean-up.
+    pub async fn reconcile_devices_in_scope(
+        &self,
+        live: HashSet<String>,
+        in_scope: impl Fn(&str) -> bool,
+    ) -> Result<ReconcileReport> {
         let known = self.devices.lock().unwrap().snapshot();
-        let stale: Vec<String> = known.difference(&live).cloned().collect();
+        let stale: Vec<String> = known
+            .difference(&live)
+            .filter(|id| in_scope(id))
+            .cloned()
+            .collect();
         let unknown_in_live: Vec<String> = live.difference(&known).cloned().collect();
         let mut unregistered = Vec::with_capacity(stale.len());
         for id in &stale {
@@ -3932,6 +3952,43 @@ mod robustness_tests {
             gone,
             "the heartbeat task should end and let go of the client's state"
         );
+    }
+
+    /// A scoped reconcile retires only the stale devices in its scope: the
+    /// devices behind another bridge stay, whatever `live` says.
+    #[tokio::test]
+    async fn a_scoped_reconcile_leaves_other_bridges_devices_alone() {
+        let (tx, rx) = flume::unbounded();
+        let mut p = DevicePublisher::test_instance("plugin.hue");
+        p.client = AsyncClient::from_senders(tx);
+        for id in ["hue_a_1", "hue_a_2", "hue_b_1"] {
+            p.register_device_full(id, id, None, None, None)
+                .await
+                .unwrap();
+        }
+        while rx.try_recv().is_ok() {}
+
+        // Bridge a answered with only one of its devices; b didn't answer.
+        let live: HashSet<String> = ["hue_a_1".to_string()].into();
+        let report = p
+            .reconcile_devices_in_scope(live, |id| id.starts_with("hue_a_"))
+            .await
+            .unwrap();
+        assert_eq!(report.stale_unregistered, ["hue_a_2"]);
+        let known = p.devices.lock().unwrap().snapshot();
+        assert!(known.contains("hue_a_1") && known.contains("hue_b_1"));
+        assert!(!known.contains("hue_a_2"));
+        let unregistered: Vec<String> = rx
+            .try_iter()
+            .filter_map(|r| match r {
+                rumqttc::Request::Publish(p) if p.topic.ends_with("/unregister") => {
+                    serde_json::from_slice::<Value>(&p.payload).ok()
+                }
+                _ => None,
+            })
+            .filter_map(|v| v["device_id"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(unregistered, ["hue_a_2"]);
     }
 
     #[tokio::test]
