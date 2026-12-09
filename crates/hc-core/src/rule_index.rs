@@ -30,7 +30,7 @@ pub(crate) enum EventClass {
     SystemStarted,
     ModeChanged,
     Custom,
-    /// An event no moment is written for: any moment may look at it.
+    /// An event no moment waits for: it starts no rule.
     Other,
 }
 
@@ -92,7 +92,7 @@ pub(crate) fn trigger_class(trigger: &Trigger) -> Option<EventClass> {
 pub(crate) fn can_match(trigger: &Trigger, event: &Event) -> bool {
     match (trigger_class(trigger), event_class(event)) {
         (None, _) => false,
-        (Some(_), EventClass::Other) => true,
+        (Some(_), EventClass::Other) => false,
         (Some(t), e) => t == e,
     }
 }
@@ -145,25 +145,20 @@ pub(crate) struct RuleIndex {
     by_device: HashMap<EventClass, HashMap<String, Vec<usize>>>,
     /// Switched-on rules with a moment of this kind naming no device.
     by_class: HashMap<EventClass, Vec<usize>>,
-    /// Switched-on rules with any moment an event can start.
-    any: Vec<usize>,
 }
 
 impl RuleIndex {
     pub fn build(rules: &[Rule], edits: u64) -> Self {
         let mut by_device: HashMap<EventClass, HashMap<String, Vec<usize>>> = HashMap::new();
         let mut by_class: HashMap<EventClass, Vec<usize>> = HashMap::new();
-        let mut any = Vec::new();
         for (i, rule) in rules.iter().enumerate() {
             if !rule.enabled {
                 continue;
             }
-            let mut started_by_events = false;
             for trigger in rule.all_triggers() {
                 let Some(class) = trigger_class(trigger) else {
                     continue;
                 };
-                started_by_events = true;
                 match trigger_devices(trigger) {
                     Some(devices) => {
                         let map = by_device.entry(class).or_default();
@@ -173,9 +168,6 @@ impl RuleIndex {
                     }
                     None => by_class.entry(class).or_default().push(i),
                 }
-            }
-            if started_by_events {
-                any.push(i);
             }
         }
         // A rule with several moments naming the same device is filed once.
@@ -192,7 +184,6 @@ impl RuleIndex {
             rules: rules.iter().cloned().map(Arc::new).collect(),
             by_device,
             by_class,
-            any,
         }
     }
 
@@ -206,8 +197,11 @@ impl RuleIndex {
     /// and the device); a rule left out cannot.
     pub fn candidates(&self, event: &Event) -> Vec<Arc<Rule>> {
         let class = event_class(event);
+        // No moment matches an event of another kind (a rule's run, a device
+        // added, …); offering them every rule cost a pass over all of them
+        // for each rule that ran.
         let positions: Vec<usize> = if class == EventClass::Other {
-            self.any.clone()
+            Vec::new()
         } else {
             let general = self.by_class.get(&class).map(Vec::as_slice).unwrap_or(&[]);
             let named = event_device(event)
@@ -320,5 +314,16 @@ mod tests {
             payload: serde_json::json!({}),
         };
         assert_eq!(names(index.candidates(&custom)), ["custom"]);
+        // A rule's run is no moment's event.
+        let ran = Event::RuleFired {
+            timestamp: Utc::now(),
+            rule_id: Uuid::new_v4().to_string(),
+            rule_name: "r".into(),
+            trigger_type: "DeviceStateChanged".into(),
+            action_count: 1,
+            elapsed_ms: None,
+            correlation_id: None,
+        };
+        assert!(index.candidates(&ran).is_empty());
     }
 }
