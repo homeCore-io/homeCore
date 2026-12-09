@@ -104,7 +104,13 @@ impl MqttClient {
             opts.set_credentials(u, p);
         }
 
-        let (client, eventloop) = AsyncClient::new(opts, 256);
+        let (client, mut eventloop) = AsyncClient::new(opts, 256);
+        // Commands go out as soon as a rule sends them. With Nagle on, a
+        // command sent while the one before was still unacknowledged waited
+        // for that ack, and delayed acks made it up to 40 ms.
+        let mut network = rumqttc::NetworkOptions::new();
+        network.set_tcp_nodelay(true);
+        eventloop.set_network_options(network);
         (
             Self {
                 config,

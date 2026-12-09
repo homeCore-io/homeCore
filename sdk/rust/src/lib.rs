@@ -1510,7 +1510,13 @@ impl PluginClient {
             opts.set_credentials(&config.plugin_id, &config.password);
         }
 
-        let (client, eventloop) = AsyncClient::new(opts, 64);
+        let (client, mut eventloop) = AsyncClient::new(opts, 64);
+        // Reports go out as soon as they are made. With Nagle on, a report
+        // sent while the one before was still unacknowledged waited for that
+        // ack, and the broker's delayed acks made it up to 40 ms.
+        let mut network = rumqttc::NetworkOptions::new();
+        network.set_tcp_nodelay(true);
+        eventloop.set_network_options(network);
         info!(plugin_id = %config.plugin_id, "Plugin connecting");
         Ok(Self {
             client,
