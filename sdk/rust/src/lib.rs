@@ -35,6 +35,7 @@ pub mod mqtt_log_layer;
 mod not_answering;
 mod stopping;
 pub mod streaming;
+mod sub_acks;
 pub mod supervised;
 mod telemetry;
 pub mod ui;
@@ -907,8 +908,9 @@ impl DevicePublisher {
     /// from spawned tasks that only hold a `DevicePublisher` handle.
     pub async fn subscribe_commands(&self, device_id: &str) -> Result<()> {
         let topic = format!("homecore/devices/{device_id}/cmd");
-        self.client
-            .subscribe(&topic, QoS::AtLeastOnce)
+        self.telemetry
+            .subscriptions
+            .subscribe(&self.client, &topic, QoS::AtLeastOnce)
             .await
             .context("DevicePublisher::subscribe_commands failed")?;
         self.subscriptions.lock().unwrap().insert(topic);
@@ -922,12 +924,14 @@ impl DevicePublisher {
     pub async fn subscribe_state(&self, device_id: &str) -> Result<()> {
         let topic_full = format!("homecore/devices/{device_id}/state");
         let topic_partial = format!("homecore/devices/{device_id}/state/partial");
-        self.client
-            .subscribe(&topic_full, QoS::AtLeastOnce)
+        self.telemetry
+            .subscriptions
+            .subscribe(&self.client, &topic_full, QoS::AtLeastOnce)
             .await
             .context("DevicePublisher::subscribe_state (full) failed")?;
-        self.client
-            .subscribe(&topic_partial, QoS::AtLeastOnce)
+        self.telemetry
+            .subscriptions
+            .subscribe(&self.client, &topic_partial, QoS::AtLeastOnce)
             .await
             .context("DevicePublisher::subscribe_state (partial) failed")?;
         let mut subs = self.subscriptions.lock().unwrap();
@@ -954,8 +958,9 @@ impl DevicePublisher {
     /// reconnect restores it.
     pub async fn subscribe_availability(&self, device_id: &str) -> Result<()> {
         let topic = format!("homecore/devices/{device_id}/availability");
-        self.client
-            .subscribe(&topic, QoS::AtLeastOnce)
+        self.telemetry
+            .subscriptions
+            .subscribe(&self.client, &topic, QoS::AtLeastOnce)
             .await
             .context("DevicePublisher::subscribe_availability failed")?;
         self.subscriptions.lock().unwrap().insert(topic);
@@ -976,8 +981,9 @@ impl DevicePublisher {
     /// restores it.
     pub async fn subscribe_schema(&self, device_id: &str) -> Result<()> {
         let topic = format!("homecore/devices/{device_id}/schema");
-        self.client
-            .subscribe(&topic, QoS::AtLeastOnce)
+        self.telemetry
+            .subscriptions
+            .subscribe(&self.client, &topic, QoS::AtLeastOnce)
             .await
             .context("DevicePublisher::subscribe_schema failed")?;
         self.subscriptions.lock().unwrap().insert(topic);
@@ -1969,8 +1975,9 @@ impl PluginClient {
     ) -> Result<ManagementHandle> {
         // Track management subscription for reconnect.
         let mgmt_topic = format!("homecore/plugins/{}/manage/cmd", self.config.plugin_id);
-        self.client
-            .subscribe(&mgmt_topic, QoS::AtLeastOnce)
+        self.telemetry
+            .subscriptions
+            .subscribe(&self.client, &mgmt_topic, QoS::AtLeastOnce)
             .await
             .context("subscribe management/cmd failed")?;
         self.subscriptions.lock().unwrap().insert(mgmt_topic);
@@ -2064,8 +2071,9 @@ impl PluginClient {
     /// (clean_session=true loses subscriptions on disconnect).
     pub async fn subscribe_commands(&self, device_id: &str) -> Result<()> {
         let topic = format!("homecore/devices/{device_id}/cmd");
-        self.client
-            .subscribe(&topic, QoS::AtLeastOnce)
+        self.telemetry
+            .subscriptions
+            .subscribe(&self.client, &topic, QoS::AtLeastOnce)
             .await
             .context("subscribe_commands failed")?;
         self.subscriptions.lock().unwrap().insert(topic);
@@ -2086,12 +2094,14 @@ impl PluginClient {
     pub async fn subscribe_state(&self, device_id: &str) -> Result<()> {
         let topic_full = format!("homecore/devices/{device_id}/state");
         let topic_partial = format!("homecore/devices/{device_id}/state/partial");
-        self.client
-            .subscribe(&topic_full, QoS::AtLeastOnce)
+        self.telemetry
+            .subscriptions
+            .subscribe(&self.client, &topic_full, QoS::AtLeastOnce)
             .await
             .context("subscribe_state (full) failed")?;
-        self.client
-            .subscribe(&topic_partial, QoS::AtLeastOnce)
+        self.telemetry
+            .subscriptions
+            .subscribe(&self.client, &topic_partial, QoS::AtLeastOnce)
             .await
             .context("subscribe_state (partial) failed")?;
         {
@@ -2123,8 +2133,9 @@ impl PluginClient {
     /// See [`DevicePublisher::subscribe_availability`].
     pub async fn subscribe_availability(&self, device_id: &str) -> Result<()> {
         let topic = format!("homecore/devices/{device_id}/availability");
-        self.client
-            .subscribe(&topic, QoS::AtLeastOnce)
+        self.telemetry
+            .subscriptions
+            .subscribe(&self.client, &topic, QoS::AtLeastOnce)
             .await
             .context("subscribe_availability failed")?;
         self.subscriptions.lock().unwrap().insert(topic);
@@ -2247,6 +2258,8 @@ impl PluginClient {
                     std::process::exit(0);
                 }
             }
+            // Which subscription each broker answer is for, and any refused.
+            telemetry.on_subscriptions(&event, &self.eventloop.pending, &notices);
             match event {
                 Ok(rumqttc::Event::Incoming(Packet::ConnAck(_))) => {
                     info!("Plugin connected to broker");
@@ -2261,6 +2274,7 @@ impl PluginClient {
                     let client = self.client.clone();
                     let subs = Arc::clone(&subs);
                     let held_alerts = Arc::clone(&held_alerts);
+                    let tele = Arc::clone(&telemetry);
                     let mgmt = mgmt.clone();
                     tokio::spawn(async move {
                         // Subscribe to the system-wide TZ topic. Retained, so the
@@ -2269,15 +2283,17 @@ impl PluginClient {
                         // tracing init runs before this point, so the very first
                         // log lines render in UTC and auto-swap once the message
                         // lands. Use QoS 0 — late delivery is fine.
-                        if let Err(e) = client
-                            .subscribe("homecore/system/tz", QoS::AtMostOnce)
+                        if let Err(e) = tele
+                            .subscriptions
+                            .subscribe(&client, "homecore/system/tz", QoS::AtMostOnce)
                             .await
                         {
                             warn!(error = %e, "Failed to subscribe homecore/system/tz");
                         }
                         // Where the house is (retained), for `house_location`.
-                        if let Err(e) = client
-                            .subscribe(hc_types::location::TOPIC, QoS::AtMostOnce)
+                        if let Err(e) = tele
+                            .subscriptions
+                            .subscribe(&client, hc_types::location::TOPIC, QoS::AtMostOnce)
                             .await
                         {
                             warn!(error = %e, "Failed to subscribe {}", hc_types::location::TOPIC);
@@ -2286,7 +2302,10 @@ impl PluginClient {
                         // With clean_session=true, subscriptions are lost on reconnect.
                         let topics: Vec<String> = subs.lock().unwrap().iter().cloned().collect();
                         for topic in &topics {
-                            if let Err(e) = client.subscribe(topic.as_str(), QoS::AtLeastOnce).await
+                            if let Err(e) = tele
+                                .subscriptions
+                                .subscribe(&client, topic.as_str(), QoS::AtLeastOnce)
+                                .await
                             {
                                 error!(topic, error = %e, "Failed to re-subscribe on reconnect");
                             }
@@ -2370,7 +2389,11 @@ impl PluginClient {
                             // Learned-state: subscribe to the retained doc core owns.
                             if mgmt.state_handler.is_some() {
                                 let topic = format!("homecore/plugins/{}/state", mgmt.plugin_id);
-                                if let Err(e) = client.subscribe(&topic, QoS::AtLeastOnce).await {
+                                if let Err(e) = tele
+                                    .subscriptions
+                                    .subscribe(&client, &topic, QoS::AtLeastOnce)
+                                    .await
+                                {
                                     warn!(error = %e, "Failed to subscribe plugin state");
                                 }
                             }
