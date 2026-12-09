@@ -220,6 +220,45 @@ pub(crate) async fn validate_query_token(
 /// Validate a bearer token with the `hc_sk_` prefix against the api_keys
 /// store. On success, returns synthetic `Claims` carrying the API key's
 /// owner identity and granted scopes.
+/// How often a key's `last_used_at` is written: at most once a minute, so a
+/// busy key is not a store write with every request.
+const LAST_USED_EVERY: chrono::Duration = chrono::Duration::seconds(60);
+
+/// Keys whose secret already passed Argon2, by key id: the stored hash it
+/// passed against and a SHA-256 of the token presented. Argon2 costs ~40 ms
+/// of CPU and 19 MiB, and every request with a key used to pay it; a key's
+/// tokens are 256-bit random, so a SHA-256 match is as good a check. The
+/// record is still read from the store on every request, so a revoked,
+/// expired or narrowed key takes effect at once, and a rotated key's new hash
+/// misses here and is verified again. Only keys that passed are kept, so the
+/// map holds at most one entry per real key.
+static VERIFIED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<uuid::Uuid, (String, [u8; 32])>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn token_fingerprint(full_token: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(full_token.as_bytes()).into()
+}
+
+fn verified_before(id: uuid::Uuid, stored_hash: &str, full_token: &str) -> bool {
+    let fp = token_fingerprint(full_token);
+    VERIFIED
+        .lock()
+        .map(|m| {
+            m.get(&id)
+                .is_some_and(|(hash, seen)| hash == stored_hash && *seen == fp)
+        })
+        .unwrap_or(false)
+}
+
+fn remember_verified(id: uuid::Uuid, stored_hash: &str, full_token: &str) {
+    let fp = token_fingerprint(full_token);
+    if let Ok(mut m) = VERIFIED.lock() {
+        m.insert(id, (stored_hash.to_string(), fp));
+    }
+}
+
 async fn verify_api_key(
     state: &AppState,
     full_token: &str,
@@ -266,13 +305,22 @@ async fn verify_api_key(
             .into());
     }
 
-    // Hash verification is CPU-bound — run on a blocking thread.
-    let stored_hash = record.hash.clone();
     let cidrs = record.allowed_cidrs.clone();
-    let token_owned = full_token.to_string();
-    let ok = tokio::task::spawn_blocking(move || api_key::verify_token(&token_owned, &stored_hash))
-        .await
-        .unwrap_or(false);
+    let ok = if verified_before(record.id, &record.hash, full_token) {
+        true
+    } else {
+        // Hash verification is CPU-bound — run on a blocking thread.
+        let stored_hash = record.hash.clone();
+        let token_owned = full_token.to_string();
+        let ok =
+            tokio::task::spawn_blocking(move || api_key::verify_token(&token_owned, &stored_hash))
+                .await
+                .unwrap_or(false);
+        if ok {
+            remember_verified(record.id, &record.hash, full_token);
+        }
+        ok
+    };
     if !ok {
         return Err((
             StatusCode::UNAUTHORIZED,
@@ -294,14 +342,21 @@ async fn verify_api_key(
             .into());
     }
 
-    // Fire-and-forget: update last_used_at without blocking the request.
-    let store_handle = state.store.clone();
-    let id = record.id;
-    tokio::spawn(async move {
-        if let Err(e) = store_handle.touch_api_key_last_used(id).await {
-            tracing::debug!(error = %e, "touch_api_key_last_used failed");
-        }
-    });
+    // Fire-and-forget: update last_used_at without blocking the request, at
+    // most once a minute per key. It is a store write, which would otherwise
+    // come with every request and queue behind device state writes.
+    if record
+        .last_used_at
+        .is_none_or(|t| now.signed_duration_since(t) >= LAST_USED_EVERY)
+    {
+        let store_handle = state.store.clone();
+        let id = record.id;
+        tokio::spawn(async move {
+            if let Err(e) = store_handle.touch_api_key_last_used(id).await {
+                tracing::debug!(error = %e, "touch_api_key_last_used failed");
+            }
+        });
+    }
 
     Ok(Claims {
         sub: format!("api_key:{}", record.label),
@@ -838,6 +893,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn a_remembered_key_matches_only_its_own_token_and_stored_hash() {
+        let id = uuid::Uuid::new_v4();
+        assert!(!verified_before(id, "$argon2id$one", "hc_sk_right"));
+        remember_verified(id, "$argon2id$one", "hc_sk_right");
+        assert!(verified_before(id, "$argon2id$one", "hc_sk_right"));
+        // Another token for the same key is verified properly, not waved through.
+        assert!(!verified_before(id, "$argon2id$one", "hc_sk_wrong"));
+        // A rotated key has a new hash, so even its old token is checked again.
+        assert!(!verified_before(id, "$argon2id$two", "hc_sk_right"));
+        // Another key never matches this one's entry.
+        assert!(!verified_before(
+            uuid::Uuid::new_v4(),
+            "$argon2id$one",
+            "hc_sk_right"
+        ));
     }
 
     #[tokio::test]

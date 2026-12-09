@@ -105,7 +105,7 @@ fn points_at(device: &DeviceState, room: &Area) -> (bool, bool) {
     )
 }
 
-fn with_devices(mut room: Area, devices: &[DeviceState]) -> Area {
+fn with_devices<D: std::ops::Deref<Target = DeviceState>>(mut room: Area, devices: &[D]) -> Area {
     room.device_ids = devices
         .iter()
         .filter(|d| {
@@ -122,11 +122,12 @@ fn with_devices(mut room: Area, devices: &[DeviceState]) -> Area {
 /// Every room, with the devices in it, in name order.
 pub async fn list(store: &StateStore) -> Result<Vec<Area>> {
     let rooms = store.list_areas().await?;
-    let devices = store.list_devices().await?;
+    // Shared, not copied: the app reads rooms often.
+    let devices = store.list_devices_shared();
     Ok(collect(rooms, &devices))
 }
 
-fn collect(rooms: Vec<Area>, devices: &[DeviceState]) -> Vec<Area> {
+fn collect<D: std::ops::Deref<Target = DeviceState>>(rooms: Vec<Area>, devices: &[D]) -> Vec<Area> {
     let mut rooms: Vec<Area> = rooms
         .into_iter()
         .filter(|r| !r.slug.is_empty())
@@ -339,7 +340,7 @@ pub async fn create(
     let _held = ROOMS.lock().await;
     let rooms = store.list_areas().await?;
     if let Some(room) = room_for(&rooms, &s) {
-        let room = with_devices(room.clone(), &store.list_devices().await?);
+        let room = with_devices(room.clone(), &store.list_devices_shared());
         return Ok((room, false));
     }
     let room = Area {
@@ -374,7 +375,7 @@ pub async fn rename(
         .cloned()
         .ok_or(RoomError::NotFound)?;
     if let Some(other) = rooms.iter().find(|r| r.id != id && r.answers_to(&s)) {
-        let other = with_devices(other.clone(), &store.list_devices().await?);
+        let other = with_devices(other.clone(), &store.list_devices_shared());
         return Err(RoomError::Taken(Box::new(other)));
     }
 

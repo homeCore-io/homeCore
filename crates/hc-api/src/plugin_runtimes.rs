@@ -231,6 +231,40 @@ impl BrokerLogins {
             || self.config_for(id).is_some_and(|p| p.exists())
     }
 
+    /// Every plugin login [`Self::accepts`] takes by its config file: the
+    /// plugins listed in homecore.toml and those in `config/plugins`, with
+    /// their passwords. For an external broker, which must be told them.
+    pub fn plugin_passwords(&self) -> Vec<(String, String)> {
+        let mut found: Vec<(String, String)> = self
+            .listed
+            .iter()
+            .filter_map(|(id, path)| password_in(path).map(|p| (id.clone(), p)))
+            .collect();
+        let in_dir = std::fs::read_dir(&self.config_plugins_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                let id = path
+                    .file_name()?
+                    .to_str()?
+                    .strip_suffix(".toml")?
+                    .to_string();
+                // The same file `accepts` would read for that name, and no other.
+                (self.config_for(&id).as_deref() == Some(path.as_path()))
+                    .then(|| password_in(&path).map(|p| (id, p)))
+                    .flatten()
+            });
+        for (id, p) in in_dir {
+            if !found.iter().any(|(f, _)| f == &id) {
+                found.push((id, p));
+            }
+        }
+        found.sort();
+        found
+    }
+
     fn config_for(&self, plugin_id: &str) -> Option<PathBuf> {
         if let Some((_, path)) = self.listed.iter().find(|(id, _)| id == plugin_id) {
             return Some(path.clone());
@@ -345,6 +379,33 @@ mod tests {
             config_plugins_dir: dir.join("plugins"),
             listed: vec![("plugin.listed".into(), dir.join("listed.toml"))],
             devices: None,
+        }
+    }
+
+    /// The plugin logins an external broker is told are the ones the
+    /// embedded broker takes: listed and installed, each with its password,
+    /// and no file `accepts` wouldn't read.
+    #[test]
+    fn the_plugin_logins_are_the_ones_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = logins(dir.path());
+        std::fs::create_dir_all(dir.path().join("plugins")).unwrap();
+        let cfg = |pw: &str| format!("[homecore]\nplugin_id = \"x\"\npassword = \"{pw}\"\n");
+        std::fs::write(dir.path().join("listed.toml"), cfg("l-pw")).unwrap();
+        std::fs::write(dir.path().join("plugins/plugin.hue.toml"), cfg("h-pw")).unwrap();
+        std::fs::write(dir.path().join("plugins/plugin.none.toml"), "[homecore]\n").unwrap();
+        std::fs::write(dir.path().join("plugins/.hidden.toml"), cfg("no")).unwrap();
+        std::fs::write(dir.path().join("plugins/notes.txt"), cfg("no")).unwrap();
+        let found = l.plugin_passwords();
+        assert_eq!(
+            found,
+            [
+                ("plugin.hue".to_string(), "h-pw".to_string()),
+                ("plugin.listed".to_string(), "l-pw".to_string()),
+            ]
+        );
+        for (id, pw) in &found {
+            assert!(l.accepts(id, pw));
         }
     }
 

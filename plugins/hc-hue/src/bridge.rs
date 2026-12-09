@@ -372,23 +372,32 @@ impl Bridge {
 
     /// Reconcile the SDK's persisted device_id snapshot against the
     /// in-memory registry and unregister anything that's gone stale
-    /// (registered before but not currently live). Skipped when
-    /// `all_bridges_succeeded` is false — partial failures could
-    /// otherwise wipe live devices belonging to a temporarily
-    /// unreachable bridge.
-    async fn reconcile_published_ids(&self, all_bridges_succeeded: bool) {
-        if !all_bridges_succeeded {
-            // Skipping is the safe choice, but a bridge that fails every sync
-            // means stale devices are never cleaned up and nothing says so.
-            warn!(
-                "Skipping cross-restart reconcile — not all bridges responded. \
-                 Devices dropped from config stay registered in homeCore until a \
-                 sync in which every bridge succeeds."
+    /// (registered before but not currently live), except the devices of
+    /// the bridges in `unanswered`: what the registry holds for a bridge
+    /// that didn't answer is no evidence its devices are gone.
+    ///
+    /// This used to be all or nothing: one bridge that never answered (say,
+    /// unplugged for good) stopped stale devices on every other bridge from
+    /// ever being cleaned up.
+    async fn reconcile_published_ids(&self, unanswered: &[BridgeTarget]) {
+        // Every id this plugin publishes for a bridge starts `hue_<bridge>_`.
+        let kept: Vec<String> = unanswered
+            .iter()
+            .map(|t| bridge_id_prefix(&t.device_id()))
+            .collect();
+        if !kept.is_empty() {
+            let bridges: Vec<&str> = unanswered.iter().map(|t| t.bridge_id.as_str()).collect();
+            info!(
+                ?bridges,
+                "Keeping the devices of bridges that didn't answer; reconciling the rest"
             );
-            return;
         }
         let live = self.registry.all_device_ids();
-        match self.publisher.reconcile_devices(live).await {
+        match self
+            .publisher
+            .reconcile_devices_in_scope(live, |id| !kept.iter().any(|p| id.starts_with(p)))
+            .await
+        {
             Ok(report) => {
                 if !report.stale_unregistered.is_empty() {
                     info!(
@@ -483,18 +492,17 @@ impl Bridge {
             }
         }
 
-        let mut all_bridges_succeeded = true;
+        let mut unanswered = Vec::new();
         for api in self.apis.clone() {
             if let Err(e) = self.refresh(&api).await {
                 warn!(bridge = %api.target().bridge_id, error = %e, "Initial bridge refresh failed");
-                all_bridges_succeeded = false;
+                unanswered.push(api.target().clone());
             }
         }
-        // Cross-restart cleanup runs once after the startup sync. If a
-        // bridge was unreachable we hold off — better to leave a few
-        // ghosts in homeCore than risk wiping legit devices that just
-        // happened to be temporarily offline.
-        self.reconcile_published_ids(all_bridges_succeeded).await;
+        // Cross-restart cleanup runs once after the startup sync. A bridge
+        // that was unreachable keeps its devices: better a few ghosts in
+        // homeCore than wiping devices that were only offline for a while.
+        self.reconcile_published_ids(&unanswered).await;
 
         let mut resync_tick = tokio::time::interval(Duration::from_secs(
             self.cfg.hue.resync_interval_secs.max(5),
@@ -522,14 +530,14 @@ impl Bridge {
                     self.handle_signal(signal).await;
                 }
                 _ = resync_tick.tick() => {
-                    let mut all_ok = true;
+                    let mut unanswered = Vec::new();
                     for api in self.apis.clone() {
                         if let Err(e) = self.refresh(&api).await {
                             warn!(bridge = %api.target().bridge_id, error = %e, "Resync refresh failed");
-                            all_ok = false;
+                            unanswered.push(api.target().clone());
                         }
                     }
-                    self.reconcile_published_ids(all_ok).await;
+                    self.reconcile_published_ids(&unanswered).await;
                 }
                 sig = refresh_rx.recv() => {
                     match sig {
@@ -543,6 +551,7 @@ impl Bridge {
                             }
                             let mut ok_count = 0usize;
                             let mut failed_count = 0usize;
+                            let mut unanswered = Vec::new();
                             let total = self.apis.len();
                             if let Some(p) = &progress {
                                 let _ = p
@@ -568,7 +577,12 @@ impl Bridge {
                                     Ok(()) => (true, None),
                                     Err(e) => (false, Some(e.to_string())),
                                 };
-                                if ok { ok_count += 1; } else { failed_count += 1; }
+                                if ok {
+                                    ok_count += 1;
+                                } else {
+                                    failed_count += 1;
+                                    unanswered.push(target.clone());
+                                }
                                 if let Err(e) = result {
                                     warn!(bridge = %target.bridge_id, error = %e, "Manual refresh failed for bridge");
                                 }
@@ -584,7 +598,7 @@ impl Bridge {
                                         .await;
                                 }
                             }
-                            self.reconcile_published_ids(failed_count == 0).await;
+                            self.reconcile_published_ids(&unanswered).await;
                             if let Some(p) = progress {
                                 let _ = p
                                     .send(RefreshEvent::AllDone {
@@ -728,7 +742,7 @@ impl Bridge {
                         );
                         // Reconcile so the SDK unregisters the now-absent devices
                         // from homeCore and persists the smaller published set.
-                        self.reconcile_published_ids(true).await;
+                        self.reconcile_published_ids(&[]).await;
                         let _ = req.resp.send(UnpairOutcome {
                             matched: idx.is_some(),
                             devices_removed,
@@ -2157,5 +2171,48 @@ mod tests {
             ..Default::default()
         };
         assert!(Bridge::validate_grouped_light_command(&unsupported).is_err());
+    }
+}
+
+/// What every device id of a bridge starts with, from its own device id
+/// (`hue_<bridge>_bridge` → `hue_<bridge>_`).
+fn bridge_id_prefix(bridge_device_id: &str) -> String {
+    bridge_device_id
+        .strip_suffix("bridge")
+        .unwrap_or(bridge_device_id)
+        .to_string()
+}
+
+#[cfg(test)]
+mod bridge_prefix_tests {
+    use super::bridge_id_prefix;
+    use crate::hue::models::BridgeTarget;
+
+    /// A bridge's prefix covers its lights, groups, scenes and sensors, and
+    /// no other bridge's (one id may not be the start of another's).
+    #[test]
+    fn a_bridges_prefix_covers_its_devices_only() {
+        let target = |id: &str| BridgeTarget {
+            name: id.into(),
+            bridge_id: id.into(),
+            host: "h".into(),
+            app_key: None,
+            verify_tls: false,
+            allow_self_signed: false,
+        };
+        let a = target("001788FFFE68");
+        let longer = target("001788FFFE6841");
+        let prefix = bridge_id_prefix(&a.device_id());
+        assert_eq!(prefix, "hue_001788fffe68_");
+        for id in [
+            a.device_id(),
+            a.light_device_id("L1"),
+            a.group_device_id("g"),
+            a.scene_device_id("s"),
+            a.aux_device_id("motion", "m"),
+        ] {
+            assert!(id.starts_with(&prefix), "{id}");
+        }
+        assert!(!longer.light_device_id("L1").starts_with(&prefix));
     }
 }

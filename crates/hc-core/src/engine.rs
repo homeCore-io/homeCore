@@ -1,16 +1,18 @@
 //! Rule engine — listens on the event bus, evaluates rules, dispatches actions.
 //!
 //! # In-memory device cache
-//! A `DashMap<device_id, attributes>` is populated at startup from the state
-//! store and updated synchronously on every `DeviceStateChanged` event *before*
-//! rule evaluation begins.  Condition checks never call `spawn_blocking` or
-//! touch redb — they read directly from the DashMap.
+//! [`LiveDevices`] is populated at startup from the state store and updated
+//! synchronously on every `DeviceStateChanged` event *before* rule evaluation
+//! begins. Condition checks never call `spawn_blocking` or touch redb. A
+//! firing takes the devices as they are by reference count, not by copying
+//! them (see `hc_scripting::DeviceSnapshot`).
 //!
-//! # Early RwLock release
-//! The rules `RwLock` is held only long enough to clone the current `Vec<Rule>`
-//! into a local snapshot.  All trigger matching and condition evaluation run
-//! against the snapshot after the lock is released, so hot-reload is never
-//! blocked while rules are being evaluated.
+//! # Rules, indexed
+//! The rules are filed by the kind of event their moments wait for and the
+//! devices they name ([`crate::rule_index`]), shared rather than copied, and
+//! refiled only after the list is edited. An event looks at the rules it can
+//! start and no others, so dispatch does not slow down as rules are added.
+//! No lock is held while rules are evaluated, so hot-reload is never blocked.
 //!
 //! # Advanced rule features
 //! - `required_expression` — Rhai gate evaluated before trigger fires
@@ -26,12 +28,15 @@
 use crate::calendar_store::CalendarHandle;
 use crate::command_confirm::StepConfirmation;
 use crate::executor::{execute_actions, ActionOutcome, ActionTrace, ExecutorContext};
+use crate::live_devices::LiveDevices;
+use crate::rule_index::RuleIndex;
 use crate::EventBus;
+use crate::RuleSet;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use hc_notify::NotificationService;
-use hc_scripting::{ScriptRuntime, AST};
+use hc_scripting::{DeviceSnapshot, ScriptRuntime, AST};
 use hc_state::StateStore;
 use hc_types::event::Event;
 use hc_types::rule::{
@@ -43,25 +48,19 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
-use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 pub const HISTORY_RING_SIZE: usize = 20;
 
 async fn device_log_name(state: &StateStore, device_id: &str) -> String {
-    match state.get_device(device_id).await {
-        Ok(Some(device)) => device
+    match state.get_device_shared(device_id) {
+        Some(device) => device
             .canonical_name
-            .or({
-                if device.name.is_empty() {
-                    None
-                } else {
-                    Some(device.name)
-                }
-            })
+            .clone()
+            .or_else(|| (!device.name.is_empty()).then(|| device.name.clone()))
             .unwrap_or_else(|| device_id.to_string()),
-        _ => device_id.to_string(),
+        None => device_id.to_string(),
     }
 }
 
@@ -141,13 +140,15 @@ fn forget_unsettled(firing: &mut RuleFiring) {
 pub struct RuleEngine {
     internal_bus: EventBus,
     pub_bus: EventBus,
-    rules: Arc<RwLock<Vec<Rule>>>,
+    rules: Arc<RuleSet>,
+    /// The rules filed for dispatch, rebuilt after the list is edited.
+    rule_index: Arc<std::sync::Mutex<Option<Arc<RuleIndex>>>>,
     state: StateStore,
     publish: Option<hc_mqtt_client::PublishHandle>,
     notify: Option<Arc<NotificationService>>,
     plugin_files: crate::pictures::PluginFilesSlot,
     /// In-memory device attribute cache.
-    device_cache: Arc<DashMap<String, HashMap<String, JsonValue>>>,
+    device_cache: Arc<LiveDevices>,
     /// Per-attribute last-changed timestamps for `Condition::TimeElapsed`.
     attr_changed_at: Arc<DashMap<String, HashMap<String, DateTime<Utc>>>>,
     /// Per-rule ring buffer of the last `HISTORY_RING_SIZE` evaluation attempts.
@@ -219,12 +220,13 @@ impl RuleEngine {
         Self {
             internal_bus,
             pub_bus,
-            rules: Arc::new(RwLock::new(rules)),
+            rules: Arc::new(RuleSet::new(rules)),
+            rule_index: Default::default(),
             state,
             publish,
             notify,
             plugin_files: Default::default(),
-            device_cache: Arc::new(DashMap::new()),
+            device_cache: Arc::new(LiveDevices::new()),
             attr_changed_at: Arc::new(DashMap::new()),
             fire_history: Arc::new(DashMap::new()),
             in_flight: Arc::new(AtomicUsize::new(0)),
@@ -243,6 +245,19 @@ impl RuleEngine {
             deferred: Arc::new(DashMap::new()),
             deferred_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    /// The rules filed for dispatch, as of the list's latest edit.
+    async fn rule_index(&self) -> Arc<RuleIndex> {
+        let edits = self.rules.edits();
+        if let Some(index) = self.rule_index.lock().unwrap().as_ref() {
+            if index.edits == edits {
+                return Arc::clone(index);
+            }
+        }
+        let index = Arc::new(RuleIndex::build(&self.rules.read().await, edits));
+        *self.rule_index.lock().unwrap() = Some(Arc::clone(&index));
+        index
     }
 
     /// Get-or-compile a script AST, caching the result for later reuse.
@@ -304,7 +319,7 @@ impl RuleEngine {
     }
 
     /// Returns a handle to update the live rule set without restart.
-    pub fn rules_handle(&self) -> Arc<RwLock<Vec<Rule>>> {
+    pub fn rules_handle(&self) -> Arc<RuleSet> {
         Arc::clone(&self.rules)
     }
 
@@ -594,11 +609,10 @@ impl RuleEngine {
             });
         }
 
-        // ── 2. Snapshot rules ─────────────────────────────────────────────────
-        let rules_snapshot: Vec<Rule> = {
-            let guard = self.rules.read().await;
-            guard.clone()
-        };
+        // ── 2. The rules, indexed ─────────────────────────────────────────────
+        // Shared, so no lock is held across the awaits below and nothing is
+        // copied: this runs for every device report and every MQTT message.
+        let index = self.rule_index().await;
 
         // ── 3. Scheduler tick (pass-through to fire_rule) ─────────────────────
         if let Event::Custom {
@@ -610,9 +624,7 @@ impl RuleEngine {
             if event_type == "scheduler_tick" {
                 if let Some(rule_id_str) = payload.get("rule_id").and_then(|v| v.as_str()) {
                     if let Ok(rule_id) = Uuid::parse_str(rule_id_str) {
-                        if let Some(rule) =
-                            rules_snapshot.iter().find(|r| r.id == rule_id && r.enabled)
-                        {
+                        if let Some(rule) = index.rule(rule_id).filter(|r| r.enabled) {
                             debug!(rule_name = %rule.name, rule_id = %rule.id, "rule.trigger: scheduler_tick matched");
                             // An alert that has lasted long enough rides along.
                             let tctx = match payload
@@ -640,9 +652,7 @@ impl RuleEngine {
                     .get("rule_id")
                     .and_then(|v| v.as_str())
                     .and_then(|v| Uuid::parse_str(v).ok());
-                if let Some(rule) =
-                    rule_id.and_then(|id| rules_snapshot.iter().find(|r| r.id == id))
-                {
+                if let Some(rule) = rule_id.and_then(|id| index.rule(id)) {
                     let checks = payload
                         .get("checks")
                         .and_then(|v| v.as_bool())
@@ -670,9 +680,7 @@ impl RuleEngine {
             if event_type == "deferred_rule_fire" {
                 if let Some(rule_id_str) = payload.get("rule_id").and_then(|v| v.as_str()) {
                     if let Ok(rule_id) = Uuid::parse_str(rule_id_str) {
-                        if let Some(rule) =
-                            rules_snapshot.iter().find(|r| r.id == rule_id && r.enabled)
-                        {
+                        if let Some(rule) = index.rule(rule_id).filter(|r| r.enabled) {
                             debug!(rule_name = %rule.name, rule_id = %rule.id, "rule.trigger: deferred_rule_fire — re-checking");
                             let index = payload
                                 .get("trigger_index")
@@ -703,7 +711,8 @@ impl RuleEngine {
 
         // ── 4. Trigger matching ────────────────────────────────────────────────
         let mut matching: Vec<(&Rule, TriggerContext, bool /* deferred */)> = Vec::new();
-        for rule in rules_snapshot.iter() {
+        let candidates = index.candidates(event);
+        for rule in candidates.iter().map(|r| r.as_ref()) {
             if !rule.enabled {
                 debug!(rule_name = %rule.name, "rule.trigger: SKIP (disabled)");
                 continue;
@@ -1300,7 +1309,7 @@ impl RuleEngine {
             // device states as they are when its turn comes.
             let (_turn, snapshot) = if queued {
                 let turn = Arc::clone(&runs_spawn.queue).acquire_owned().await.ok();
-                (turn, snapshot_of(&device_cache))
+                (turn, device_cache.snapshot())
             } else {
                 (None, snapshot)
             };
@@ -1409,7 +1418,7 @@ impl RuleEngine {
     async fn evaluate_conditions(
         &self,
         rule: &Rule,
-        snapshot: &Arc<HashMap<String, JsonValue>>,
+        snapshot: &DeviceSnapshot,
         trig: Option<&str>,
     ) -> Result<Vec<ConditionTrace>> {
         if rule.conditions.is_empty() {
@@ -1459,7 +1468,7 @@ impl RuleEngine {
         idx: usize,
         total: usize,
         condition: &Condition,
-        snapshot: &Arc<HashMap<String, JsonValue>>,
+        snapshot: &DeviceSnapshot,
         trig: Option<&str>,
     ) -> Result<(bool, ConditionTrace)> {
         let cond_label = format!("{}/{}", idx + 1, total);
@@ -2036,36 +2045,11 @@ impl RuleEngine {
         }
     }
 
-    /// Convert the DashMap cache to a `HashMap<device_id, {attrs}>` for Rhai scripts.
-    ///
-    /// Wrapped in `Arc` so multiple script evaluations within a single rule
-    /// firing share the same allocation instead of each cloning the full map.
-    fn snapshot_from_cache(&self) -> Arc<HashMap<String, JsonValue>> {
-        snapshot_of(&self.device_cache)
+    /// Every device as it is now, for a firing to keep: shared, not copied.
+    fn snapshot_from_cache(&self) -> DeviceSnapshot {
+        self.device_cache.snapshot()
     }
 }
-
-/// Device states as scripts see them.
-fn snapshot_of(
-    cache: &DashMap<String, HashMap<String, JsonValue>>,
-) -> Arc<HashMap<String, JsonValue>> {
-    Arc::new(
-        cache
-            .iter()
-            .map(|entry| {
-                let attrs = JsonValue::Object(
-                    entry
-                        .value()
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect(),
-                );
-                (entry.key().clone(), attrs)
-            })
-            .collect(),
-    )
-}
-
 /// A rule's runs in flight: how many, the newest one's stop flag (for
 /// `Restart`), and the turn that `Queued` runs take one at a time.
 struct RuleRuns {
@@ -2517,7 +2501,7 @@ fn trigger_for_duration(trigger: &Trigger) -> Option<u64> {
 /// `for_duration_secs` delay has elapsed.
 fn still_matches_for_duration(
     trigger: &Trigger,
-    device_cache: &DashMap<String, HashMap<String, JsonValue>>,
+    device_cache: &LiveDevices,
     changed: Option<&str>,
 ) -> bool {
     match trigger {
@@ -2624,6 +2608,12 @@ fn trigger_type(trigger: &Trigger) -> &'static str {
 
 /// Log key fields from the incoming event.
 async fn log_incoming_event(state: &StateStore, event: &Event) {
+    // Every device report comes through here. Building these lines (a device
+    // read and every changed value formatted) is wasted when debug logging is
+    // off, as it nearly always is.
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
     match event {
         Event::DeviceStateChanged {
             device_id,
@@ -2683,51 +2673,7 @@ enum TriggerResult {
 /// incoming event. Should remain conservative: return `true` on any uncertainty
 /// so rules that could match never get silently dropped.
 fn trigger_kind_can_match_event(trigger: &Trigger, event: &Event) -> bool {
-    // Scheduler-only triggers (TimeOfDay, SunEvent, Cron, Periodic) never
-    // match a dispatched event — the scheduler fires them via `scheduler_tick`
-    // which is short-circuited before this function is reached.
-    // ManualTrigger is API-only and also never matches here.
-    match trigger {
-        Trigger::TimeOfDay { .. }
-        | Trigger::SunEvent { .. }
-        | Trigger::Cron { .. }
-        | Trigger::Periodic { .. }
-        | Trigger::AlertActiveFor { .. }
-        | Trigger::ManualTrigger => return false,
-        _ => {}
-    }
-    match event {
-        Event::DeviceStateChanged { .. } => matches!(
-            trigger,
-            Trigger::DeviceStateChanged { .. }
-                | Trigger::ButtonEvent { .. }
-                | Trigger::NumericThreshold { .. }
-        ),
-        Event::DeviceAvailabilityChanged { .. } => {
-            matches!(trigger, Trigger::DeviceAvailabilityChanged { .. })
-        }
-        Event::DeviceBatteryLow { .. } => {
-            matches!(trigger, Trigger::DeviceBatteryLow { .. })
-        }
-        Event::DeviceBatteryRecovered { .. } => {
-            matches!(trigger, Trigger::DeviceBatteryRecovered { .. })
-        }
-        Event::AlertRaised { .. } => matches!(trigger, Trigger::AlertRaised { .. }),
-        Event::AlertCleared { .. } => matches!(trigger, Trigger::AlertCleared { .. }),
-        Event::AlertAcknowledged { .. } => matches!(trigger, Trigger::AlertAcknowledged { .. }),
-        Event::MqttMessage { .. } => matches!(trigger, Trigger::MqttMessage { .. }),
-        Event::Custom { event_type, .. } => match event_type.as_str() {
-            "webhook" => matches!(trigger, Trigger::WebhookReceived { .. }),
-            "hub_variable_changed" => matches!(trigger, Trigger::HubVariableChanged { .. }),
-            "calendar_event" => matches!(trigger, Trigger::CalendarEvent { .. }),
-            "system_started" => matches!(trigger, Trigger::SystemStarted),
-            "mode_changed" => matches!(trigger, Trigger::ModeChanged { .. }),
-            // Unknown or user-emitted events can only match CustomEvent triggers.
-            _ => matches!(trigger, Trigger::CustomEvent { .. }),
-        },
-        // Unknown event variants: don't filter — preserve existing behavior.
-        _ => true,
-    }
+    crate::rule_index::can_match(trigger, event)
 }
 
 /// Check whether an event matches a trigger.
@@ -3178,7 +3124,7 @@ mod tests {
             "for_duration_secs": 300
         }}))
         .unwrap();
-        let cache: DashMap<String, HashMap<String, JsonValue>> = DashMap::new();
+        let cache = LiveDevices::new();
         cache.insert(
             "front_door".into(),
             HashMap::from([("open".into(), json!(false))]),
@@ -4059,5 +4005,202 @@ mod tests {
             engine.rule_vars.get(&key).map(|v| v.clone()),
             Some(json!(9))
         );
+    }
+
+    /// The engine files its rules for dispatch; an edit to the list must be
+    /// what the very next event sees, whoever made it.
+    #[tokio::test]
+    async fn an_edit_to_the_rules_is_seen_by_the_next_event() {
+        let rule = |id: &str, device: &str, event: &str| -> Rule {
+            ron::from_str(&format!(
+                r#"Rule(id: "{id}", name: "{event}", enabled: true, priority: 0,
+                trigger: DeviceStateChanged(device_id: "{device}", attribute: Some("open")),
+                actions: [RuleAction(enabled: true, action: FireEvent(event_type: "{event}", payload: {{}}))])"#
+            ))
+            .unwrap()
+        };
+        let a = "6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d1c60";
+        let (engine, _dir) = an_engine(&[]).await;
+        let mut rx = engine.pub_bus.subscribe();
+        let fired = |rx: &mut tokio::sync::broadcast::Receiver<Event>| {
+            let mut names = Vec::new();
+            while let Ok(e) = rx.try_recv() {
+                if let Event::Custom { event_type, .. } = e {
+                    if event_type.starts_with("ev_") {
+                        names.push(event_type);
+                    }
+                }
+            }
+            names
+        };
+        let open = |n: i64| dsc_event("door", "open", json!(n), json!(n + 1));
+        let settle = || tokio::time::sleep(Duration::from_millis(100));
+
+        engine.handle_event(&open(0)).await.unwrap();
+        settle().await;
+        assert!(fired(&mut rx).is_empty());
+
+        engine.rules.write().await.push(rule(a, "door", "ev_first"));
+        engine.handle_event(&open(1)).await.unwrap();
+        settle().await;
+        assert_eq!(fired(&mut rx), ["ev_first"]);
+
+        // Moved to another device: the door no longer starts it.
+        *engine.rules.write().await = vec![rule(a, "window", "ev_first")];
+        engine.handle_event(&open(2)).await.unwrap();
+        settle().await;
+        assert!(fired(&mut rx).is_empty());
+
+        // Switched off where it stands.
+        engine.rules.write().await[0] = rule(a, "door", "ev_second");
+        engine.rules.write().await[0].enabled = false;
+        engine.handle_event(&open(3)).await.unwrap();
+        settle().await;
+        assert!(fired(&mut rx).is_empty());
+
+        engine.rules.write().await[0].enabled = true;
+        engine.handle_event(&open(4)).await.unwrap();
+        settle().await;
+        assert_eq!(fired(&mut rx), ["ev_second"]);
+    }
+
+    /// How dispatch scales with the house: `cargo test -p hc-core --release
+    /// --lib -- --ignored --nocapture automation_scaling`. For each size it
+    /// reports the time to take in a report no rule wants, and the time from
+    /// a report to its rule's action (a `FireEvent`) arriving on the bus.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore]
+    async fn automation_scaling() {
+        for (devices, rules, script) in [
+            (230, 10, false),
+            (1000, 500, false),
+            (2000, 2000, false),
+            (5000, 5000, false),
+            (2000, 2000, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = StateStore::open(
+                dir.path().join("state.redb").to_str().unwrap(),
+                dir.path().join("history.db").to_str().unwrap(),
+            )
+            .await
+            .unwrap();
+            let rule_list: Vec<Rule> = (0..rules)
+                .map(|i| {
+                    let other = (i + 1) % devices;
+                    let cond = if script {
+                        format!(r#"ScriptExpression(script: "device_state(\"dev{other}\").on == true")"#)
+                    } else {
+                        format!(r#"DeviceState(device_id: "dev{other}", attribute: "on", op: Eq, value: true)"#)
+                    };
+                    ron::from_str(&format!(
+                        r#"Rule(id: "{}", name: "r{i}", enabled: true, priority: 0,
+                        trigger: DeviceStateChanged(device_id: "dev{i}", attribute: Some("motion"), to: Some(true)),
+                        conditions: [{cond}],
+                        actions: [RuleAction(enabled: true, action: FireEvent(event_type: "done{i}", payload: {{}}))])"#,
+                        Uuid::new_v4()
+                    ))
+                    .unwrap()
+                })
+                .collect();
+            let engine = RuleEngine::new(
+                crate::EventBus::new(8192),
+                crate::EventBus::new(8192),
+                rule_list,
+                state,
+                None,
+                None,
+            );
+            let full = |motion: bool, temp: f64| -> HashMap<String, JsonValue> {
+                let mut m: HashMap<String, JsonValue> = (0..10)
+                    .map(|k| (format!("attr_{k}"), json!(format!("value number {k}"))))
+                    .collect();
+                m.insert("on".into(), json!(true));
+                m.insert("motion".into(), json!(motion));
+                m.insert("temp".into(), json!(temp));
+                m
+            };
+            let report =
+                |id: String,
+                 previous: HashMap<String, JsonValue>,
+                 current: HashMap<String, JsonValue>| Event::DeviceStateChanged {
+                    timestamp: Utc::now(),
+                    device_id: id,
+                    device_name: None,
+                    previous,
+                    current,
+                    changed: vec![],
+                    change: DeviceChange::unknown(),
+                };
+            for d in 0..devices {
+                engine
+                    .handle_event(&report(
+                        format!("dev{d}"),
+                        HashMap::new(),
+                        full(false, 20.0),
+                    ))
+                    .await
+                    .unwrap();
+            }
+
+            // Reports no rule wants: a temperature change.
+            let n = 5000;
+            let t = Instant::now();
+            for k in 0..n {
+                let d = k % devices;
+                engine
+                    .handle_event(&report(
+                        format!("dev{d}"),
+                        full(false, 20.0 + k as f64),
+                        full(false, 21.0 + k as f64),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            let unwanted_us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+
+            // Reports that start a rule: time to its action.
+            let mut rx = engine.pub_bus.subscribe();
+            let mut lat = Vec::new();
+            let mut disp = Vec::new();
+            for k in 0..200 {
+                let d = (k * 7) % rules;
+                let want = format!("done{d}");
+                let t = Instant::now();
+                engine
+                    .handle_event(&report(
+                        format!("dev{d}"),
+                        full(false, 20.0),
+                        full(true, 20.0),
+                    ))
+                    .await
+                    .unwrap();
+                disp.push(t.elapsed().as_secs_f64() * 1e6);
+                loop {
+                    match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+                        Ok(Ok(Event::Custom { event_type, .. })) if event_type == want => break,
+                        Ok(_) => continue,
+                        Err(_) => panic!("no action for {want}"),
+                    }
+                }
+                lat.push(t.elapsed().as_secs_f64() * 1e6);
+                engine
+                    .handle_event(&report(
+                        format!("dev{d}"),
+                        full(true, 20.0),
+                        full(false, 20.0),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            lat.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            disp.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!(
+                "devices {devices:5} rules {rules:5} script {script:5}: unwanted report {unwanted_us:8.1} us; report -> action p50 {:8.1} us p99 {:8.1} us; dispatch p50 {:8.1} us",
+                lat[lat.len() / 2],
+                lat[lat.len() * 99 / 100],
+                disp[disp.len() / 2]
+            );
+        }
     }
 }

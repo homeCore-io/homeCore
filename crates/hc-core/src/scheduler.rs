@@ -17,6 +17,7 @@
 
 use crate::calendar_store::CalendarHandle;
 use crate::EventBus;
+use crate::RuleSet;
 use chrono::{Datelike, NaiveTime, Offset, Timelike};
 use cron::Schedule;
 use dashmap::DashMap;
@@ -25,7 +26,6 @@ use hc_types::rule::{PeriodicUnit, Rule, SunEventType, Trigger};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -35,7 +35,7 @@ pub struct Scheduler {
     longitude: f64,
     /// Shared rule set — reads the live handle each tick so hot-reloaded
     /// time-based rules take effect immediately without a restart.
-    rules: Arc<RwLock<Vec<Rule>>>,
+    rules: Arc<RuleSet>,
     /// How many minutes back from now to search for missed triggers on startup.
     /// Set to 0 to disable catch-up entirely.
     catchup_window_minutes: u32,
@@ -55,7 +55,7 @@ impl Scheduler {
         pub_bus: EventBus,
         latitude: f64,
         longitude: f64,
-        rules: Arc<RwLock<Vec<Rule>>>,
+        rules: Arc<RuleSet>,
         catchup_window_minutes: u32,
     ) -> Self {
         Self {
@@ -153,25 +153,29 @@ impl Scheduler {
 
             debug!(current_time = %current_time, "Scheduler tick");
 
-            // Hold the read lock only for the duration of the tick evaluation.
-            {
-                let rules = self.rules.read().await;
-                for rule in rules.iter() {
-                    if !rule.enabled {
-                        continue;
-                    }
-                    let time_of_day_due = fired_at.get(&rule.id) != Some(&this_minute)
-                        && rule.all_triggers().any(|trigger| match trigger {
-                            Trigger::TimeOfDay { time, days } => {
-                                let on =
-                                    |day: chrono::Weekday| days.is_empty() || days.contains(&day);
-                                (times_match(*time, current_time) && on(current_day))
-                                    || skipped_over(*time, prev_minute, this_minute)
-                                        .is_some_and(|at| on(at.weekday()))
-                            }
-                            _ => false,
-                        });
-                    let fires = rule.all_triggers().any(|trigger| match trigger {
+            // A minute is looked at once: waking a hair early by the wall
+            // clock would otherwise look at the one before again.
+            if prev_minute != Some(this_minute) {
+                // Hold the read lock only for the duration of the tick evaluation.
+                {
+                    let rules = self.rules.read().await;
+                    for rule in rules.iter() {
+                        if !rule.enabled {
+                            continue;
+                        }
+                        let time_of_day_due = fired_at.get(&rule.id) != Some(&this_minute)
+                            && rule.all_triggers().any(|trigger| match trigger {
+                                Trigger::TimeOfDay { time, days } => {
+                                    let on = |day: chrono::Weekday| {
+                                        days.is_empty() || days.contains(&day)
+                                    };
+                                    (times_match(*time, current_time) && on(current_day))
+                                        || skipped_over(*time, prev_minute, this_minute)
+                                            .is_some_and(|at| on(at.weekday()))
+                                }
+                                _ => false,
+                            });
+                        let fires = rule.all_triggers().any(|trigger| match trigger {
                         Trigger::TimeOfDay { .. } => time_of_day_due,
                         Trigger::SunEvent {
                             event,
@@ -211,100 +215,108 @@ impl Scheduler {
                         _ => false,
                     });
 
-                    if fires {
-                        if time_of_day_due {
-                            fired_at.insert(rule.id, this_minute);
-                        }
-                        if rule
-                            .all_triggers()
-                            .any(|t| matches!(t, Trigger::Periodic { .. }))
-                        {
-                            self.last_periodic_fire.insert(rule.id, Instant::now());
-                        }
-                        debug!(rule_id = %rule.id, "Scheduler firing time trigger");
-                        // Emit a synthetic Custom event that the engine interprets as
-                        // a manual fire for this specific rule.
-                        let _ = self.pub_bus.publish(Event::Custom {
-                            timestamp: chrono::Utc::now(),
-                            event_type: "scheduler_tick".into(),
-                            payload: serde_json::json!({ "rule_id": rule.id }),
-                        });
-                    }
-                }
-
-                // ── AlertActiveFor triggers ───────────────────────────────────
-                self.fire_alerts_active_for(&rules);
-
-                // ── CalendarEvent triggers ────────────────────────────────────
-                if let Some(cal_handle) = &self.calendar {
-                    let calendars = cal_handle.read().await;
-                    let utc_now = chrono::Utc::now();
-
-                    for rule in rules.iter() {
-                        if !rule.enabled {
-                            continue;
-                        }
-                        // Every calendar moment the rule has: the first event any
-                        // of them matches this minute fires it, once.
-                        let matched = rule.all_triggers().find_map(|t| {
-                            let Trigger::CalendarEvent {
-                                calendar_id,
-                                title_contains,
-                                offset_minutes,
-                            } = t
-                            else {
-                                return None;
-                            };
-                            // The event start that would fire it now, after the offset.
-                            let target =
-                                utc_now - chrono::Duration::minutes(*offset_minutes as i64);
-                            calendars
-                                .iter()
-                                .filter(|cal| calendar_id.as_deref().is_none_or(|id| id == cal.id))
-                                .flat_map(|cal| {
-                                    cal.events.iter().map(move |ev| (cal.id.as_str(), ev))
-                                })
-                                .find(|(_, ev)| {
-                                    let start = ev.start;
-                                    start.date_naive() == target.date_naive()
-                                        && start.hour() == target.hour()
-                                        && start.minute() == target.minute()
-                                        && title_contains.as_ref().is_none_or(|f| {
-                                            ev.summary.to_lowercase().contains(&f.to_lowercase())
-                                        })
-                                })
-                        });
-
-                        if let Some((cal_id, ev)) = matched {
-                            debug!(
-                                rule_id = %rule.id,
-                                cal_id,
-                                summary = %ev.summary,
-                                "Scheduler: CalendarEvent matched"
-                            );
-                            let payload = serde_json::json!({
-                                "rule_id":       rule.id,
-                                "calendar_id":   cal_id,
-                                "event_summary": ev.summary,
-                                "event_start":   ev.start,
-                            });
-                            debug!(rule_id = %rule.id, "Scheduler firing CalendarEvent trigger");
+                        if fires {
+                            if time_of_day_due {
+                                fired_at.insert(rule.id, this_minute);
+                            }
+                            if rule
+                                .all_triggers()
+                                .any(|t| matches!(t, Trigger::Periodic { .. }))
+                            {
+                                self.last_periodic_fire.insert(rule.id, Instant::now());
+                            }
+                            debug!(rule_id = %rule.id, "Scheduler firing time trigger");
+                            // Emit a synthetic Custom event that the engine interprets as
+                            // a manual fire for this specific rule.
                             let _ = self.pub_bus.publish(Event::Custom {
                                 timestamp: chrono::Utc::now(),
                                 event_type: "scheduler_tick".into(),
-                                payload,
+                                payload: serde_json::json!({ "rule_id": rule.id }),
                             });
                         }
                     }
-                }
-            } // read lock released here
 
-            prev_minute = Some(this_minute);
+                    // ── AlertActiveFor triggers ───────────────────────────────────
+                    self.fire_alerts_active_for(&rules);
 
-            // Sleep until the start of the next minute, waking early on shutdown.
-            let secs_until_next_minute = 60 - now.second() as u64;
+                    // ── CalendarEvent triggers ────────────────────────────────────
+                    if let Some(cal_handle) = &self.calendar {
+                        let calendars = cal_handle.read().await;
+                        let utc_now = chrono::Utc::now();
+
+                        for rule in rules.iter() {
+                            if !rule.enabled {
+                                continue;
+                            }
+                            // Every calendar moment the rule has: the first event any
+                            // of them matches this minute fires it, once.
+                            let matched = rule.all_triggers().find_map(|t| {
+                                let Trigger::CalendarEvent {
+                                    calendar_id,
+                                    title_contains,
+                                    offset_minutes,
+                                } = t
+                                else {
+                                    return None;
+                                };
+                                // The event start that would fire it now, after the offset.
+                                let target =
+                                    utc_now - chrono::Duration::minutes(*offset_minutes as i64);
+                                calendars
+                                    .iter()
+                                    .filter(|cal| {
+                                        calendar_id.as_deref().is_none_or(|id| id == cal.id)
+                                    })
+                                    .flat_map(|cal| {
+                                        cal.events.iter().map(move |ev| (cal.id.as_str(), ev))
+                                    })
+                                    .find(|(_, ev)| {
+                                        let start = ev.start;
+                                        start.date_naive() == target.date_naive()
+                                            && start.hour() == target.hour()
+                                            && start.minute() == target.minute()
+                                            && title_contains.as_ref().is_none_or(|f| {
+                                                ev.summary
+                                                    .to_lowercase()
+                                                    .contains(&f.to_lowercase())
+                                            })
+                                    })
+                            });
+
+                            if let Some((cal_id, ev)) = matched {
+                                debug!(
+                                    rule_id = %rule.id,
+                                    cal_id,
+                                    summary = %ev.summary,
+                                    "Scheduler: CalendarEvent matched"
+                                );
+                                let payload = serde_json::json!({
+                                    "rule_id":       rule.id,
+                                    "calendar_id":   cal_id,
+                                    "event_summary": ev.summary,
+                                    "event_start":   ev.start,
+                                });
+                                debug!(rule_id = %rule.id, "Scheduler firing CalendarEvent trigger");
+                                let _ = self.pub_bus.publish(Event::Custom {
+                                    timestamp: chrono::Utc::now(),
+                                    event_type: "scheduler_tick".into(),
+                                    payload,
+                                });
+                            }
+                        }
+                    }
+                } // read lock released here
+
+                prev_minute = Some(this_minute);
+            }
+
+            // Sleep until just after the next minute starts, waking early on
+            // shutdown. Whole seconds kept the fraction of a second the
+            // process started at, so times of day, sun times and cron fired
+            // up to a second late.
+            let until_next_minute = until_next_minute(&hc_time::now_local());
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(secs_until_next_minute)) => {}
+                _ = tokio::time::sleep(until_next_minute) => {}
                 changed = shutdown.changed() => {
                     match changed {
                         Ok(()) if *shutdown.borrow() => {
@@ -315,7 +327,7 @@ impl Scheduler {
                         Err(_) => {
                             // Sender dropped — no more shutdown signals.
                             // Sleep out the rest of the minute normally.
-                            tokio::time::sleep(Duration::from_secs(secs_until_next_minute)).await;
+                            tokio::time::sleep(until_next_minute).await;
                         }
                     }
                 }
@@ -627,6 +639,16 @@ pub(crate) fn solar_event_time(
     NaiveTime::from_hms_opt(h, m, 0)
 }
 
+/// How long from `now` until just after the next minute begins: a few
+/// milliseconds past it, so a tick never lands at the end of the minute
+/// before by the wall clock.
+fn until_next_minute(now: &impl Timelike) -> Duration {
+    // A leap second shows as nanoseconds past one billion.
+    let into_minute = Duration::from_secs(u64::from(now.second()))
+        + Duration::from_nanos(u64::from(now.nanosecond().min(999_999_999)));
+    Duration::from_secs(60).saturating_sub(into_minute) + Duration::from_millis(5)
+}
+
 /// Whether a periodic trigger last fired `elapsed` ago is due again.
 ///
 /// Ticks come once a minute, so the tick a firing is due on can land a hair
@@ -675,6 +697,30 @@ mod cron_tests {
         let jul = NaiveDate::from_ymd_opt(2027, 7, 15).unwrap();
         assert_eq!(super::utc_offset_on(ny, jan), -300.0);
         assert_eq!(super::utc_offset_on(ny, jul), -240.0);
+    }
+
+    /// Ticks land just after the minute begins, not at whatever fraction of
+    /// a second the process happened to start at.
+    #[test]
+    fn a_tick_waits_until_just_after_the_minute() {
+        let at = |s, ms| {
+            NaiveDate::from_ymd_opt(2027, 3, 14)
+                .unwrap()
+                .and_hms_milli_opt(12, 0, s, ms)
+                .unwrap()
+        };
+        assert_eq!(
+            super::until_next_minute(&at(0, 700)),
+            Duration::from_millis(59_305)
+        );
+        assert_eq!(
+            super::until_next_minute(&at(59, 999)),
+            Duration::from_millis(6)
+        );
+        assert_eq!(
+            super::until_next_minute(&at(0, 0)),
+            Duration::from_millis(60_005)
+        );
     }
 
     /// Clocks going forward: 01:59 then 03:00, so 02:30 is never a tick.

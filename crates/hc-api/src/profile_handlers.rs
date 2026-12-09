@@ -511,6 +511,9 @@ pub async fn add_login(
     .await
     {
         Ok(Ok((user, password))) => {
+            if let Some(m) = s.mosquitto_logins.as_ref() {
+                m.put_device_login(&user, &password).await;
+            }
             Json(json!({ "user": user, "password": password })).into_response()
         }
         Ok(Err(e)) => err(StatusCode::BAD_REQUEST, format!("{e:#}")),
@@ -532,6 +535,9 @@ pub async fn reset_login(
     let who = user.clone();
     match tokio::task::spawn_blocking(move || l.reset(&who)).await {
         Ok(Ok(password)) => {
+            if let Some(m) = s.mosquitto_logins.as_ref() {
+                m.put_device_login(&user, &password).await;
+            }
             // Connected with the old password, it stays connected until pushed off.
             push_off(&s, &logins, &user).await;
             Json(json!({ "password": password })).into_response()
@@ -555,6 +561,9 @@ pub async fn remove_login(
     let who = user.clone();
     match tokio::task::spawn_blocking(move || l.remove(&who)).await {
         Ok(Ok(())) => {
+            if let Some(m) = s.mosquitto_logins.as_ref() {
+                m.remove_device_login(&user).await;
+            }
             push_off(&s, &logins, &user).await;
             Json(json!({ "ok": true })).into_response()
         }

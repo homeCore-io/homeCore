@@ -124,6 +124,17 @@ fn kept_list(dir: &Path) -> Vec<(String, u64, chrono::DateTime<Utc>)> {
     out
 }
 
+/// Put what is kept in memory on disk first, so a backup has the house as it
+/// is now, not as of the last flush.
+async fn flush_for_backup(store: &hc_state::StateStore) {
+    if let Err(e) = store.flush_devices().await {
+        warn!(error = %e, "could not save device state before a backup");
+    }
+    if let Err(e) = store.flush_seen().await {
+        warn!(error = %e, "could not save when devices were last heard before a backup");
+    }
+}
+
 /// Make one backup into the folder and drop the oldest past `keep`.
 fn make_kept(paths: &BackupPaths, kept: &KeptBackups) -> anyhow::Result<(String, usize)> {
     std::fs::create_dir_all(&kept.dir)?;
@@ -153,6 +164,7 @@ pub fn spawn_schedule(state: AppState) {
     let Some(kept) = paths.kept.clone().filter(|k| k.every_hours > 0) else {
         return;
     };
+    let store = state.store.clone();
     tokio::spawn(async move {
         let every = chrono::Duration::hours(i64::from(kept.every_hours));
         loop {
@@ -167,6 +179,7 @@ pub fn spawn_schedule(state: AppState) {
                 .map(|at| (at + every - Utc::now()).to_std().unwrap_or_default())
                 .unwrap_or_default();
             tokio::time::sleep(wait).await;
+            flush_for_backup(&store).await;
             let (p, k) = (paths.clone(), kept.clone());
             match tokio::task::spawn_blocking(move || make_kept(&p, &k)).await {
                 Ok(Ok((name, bytes))) => {
@@ -322,6 +335,7 @@ pub async fn backup_handler(State(state): State<AppState>, AuthUser(claims): Aut
     let timestamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
     let filename = format!("homecore-backup-{timestamp}.zip");
 
+    flush_for_backup(&state.store).await;
     let result = tokio::task::spawn_blocking(move || build_zip(&paths)).await;
 
     match result {
@@ -612,7 +626,7 @@ pub async fn restore_kept_handler(
 async fn restore_from(
     state: &AppState,
     claims: &hc_auth::Claims,
-    paths: BackupPaths,
+    paths: std::sync::Arc<BackupPaths>,
     body: Bytes,
     check: bool,
     from: Option<String>,

@@ -15,10 +15,10 @@ use axum::{
 /// with larger archives can edit this constant.
 const RESTORE_BODY_LIMIT_BYTES: usize = 500 * 1024 * 1024;
 use hc_auth::JwtService;
+use hc_core::RuleSet;
 use hc_core::{CalendarHandle, EventBus};
 use hc_mqtt_client::PublishHandle;
 use hc_state::StateStore;
-use hc_types::rule::Rule;
 use ipnet::IpNet;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -50,6 +50,7 @@ pub mod managed_plugins;
 pub mod management_rpc;
 pub mod metrics;
 pub mod mode_definition_store;
+pub mod mosquitto_logins;
 pub mod mqtt_logins;
 pub mod placement;
 pub mod plugin_access;
@@ -327,12 +328,12 @@ pub struct AppState {
     pub raw_bus: EventBus,
     pub publish: Option<PublishHandle>,
     /// Live source rule set exactly as authored on disk/API input.
-    pub source_rules_handle: Option<Arc<RwLock<Vec<Rule>>>>,
+    pub source_rules_handle: Option<Arc<RuleSet>>,
     /// Live rule set — source of truth for the rule engine and all API reads.
     /// Updated atomically by the API and by the hot-reload watcher.
     /// This handle contains compiled rules with device references resolved to
     /// concrete device IDs for execution.
-    pub rules_handle: Option<Arc<RwLock<Vec<Rule>>>>,
+    pub rules_handle: Option<Arc<RuleSet>>,
     /// Write-through file store for automation rules.
     pub rule_file_store: Option<RuleFileStore>,
     /// In-memory plugin registry (plugin_id → record).
@@ -375,7 +376,7 @@ pub struct AppState {
     /// gauges refreshed on every `/metrics` scrape.
     pub metrics: std::sync::Arc<MetricsCollector>,
     /// File paths required to produce a backup archive.
-    pub backup_paths: Option<BackupPaths>,
+    pub backup_paths: Option<Arc<BackupPaths>>,
 
     /// The notification channels, so an operator can prove one works.
     ///
@@ -419,7 +420,7 @@ pub struct AppState {
     /// Policy for who may enroll as a plugin runtime. Carried on state rather
     /// than read per-request so the gate cannot drift from what the
     /// Configuration screen shows. The records themselves live in `store`.
-    pub plugin_runtimes_config: hc_config::PluginRuntimesSection,
+    pub plugin_runtimes_config: Arc<hc_config::PluginRuntimesSection>,
     /// How core reaches the broker as itself, to push a removed runtime and its
     /// plugins off at once. `None` in tests, where nothing is connected.
     pub mqtt_takeover: Option<Arc<hc_mqtt_client::MqttClientConfig>>,
@@ -474,6 +475,9 @@ pub struct AppState {
     pub profiles: Option<Arc<hc_core::profiles::ProfileSet>>,
     /// Logins for devices that connect to the broker themselves.
     pub mqtt_logins: Option<Arc<mqtt_logins::DeviceLogins>>,
+    /// With an external Mosquitto: core's logins kept there (runtimes and
+    /// device logins are put in when made, since core keeps only hashes).
+    pub mosquitto_logins: Option<Arc<mosquitto_logins::MosquittoLogins>>,
     /// Sender on the graceful-shutdown channel. Held by AppState so
     /// the `POST /system/restart` handler can request a clean exit;
     /// the runtime supervisor (systemd / docker / hand-rolled) is
@@ -802,8 +806,8 @@ pub struct AppStateParams {
     /// `event_bus`, which is what a single-bus test harness wants.
     pub raw_bus: Option<EventBus>,
     pub publish: Option<PublishHandle>,
-    pub source_rules_handle: Option<Arc<RwLock<Vec<Rule>>>>,
-    pub rules_handle: Option<Arc<RwLock<Vec<Rule>>>>,
+    pub source_rules_handle: Option<Arc<RuleSet>>,
+    pub rules_handle: Option<Arc<RuleSet>>,
     pub rule_file_store: Option<RuleFileStore>,
     pub whitelist: Vec<IpNet>,
     pub modes_path: Option<std::path::PathBuf>,
@@ -953,7 +957,7 @@ impl AppState {
             plugin_commands: Arc::new(RwLock::new(HashMap::new())),
             managed_plugins: None,
             plugin_install: None,
-            plugin_runtimes_config: hc_config::PluginRuntimesSection::default(),
+            plugin_runtimes_config: Arc::default(),
             mqtt_takeover: None,
             plugin_spawn: None,
             registry: None,
@@ -971,6 +975,7 @@ impl AppState {
             homecore_config_path: None,
             profiles: None,
             mqtt_logins: None,
+            mosquitto_logins: None,
             shutdown_tx: None,
             restart_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
@@ -1132,7 +1137,7 @@ impl AppState {
     }
 
     pub fn with_backup_paths(mut self, paths: BackupPaths) -> Self {
-        self.backup_paths = Some(paths);
+        self.backup_paths = Some(Arc::new(paths));
         self
     }
 
@@ -1142,6 +1147,15 @@ impl AppState {
     /// Logins for devices that connect to the broker themselves.
     pub fn with_mqtt_logins(mut self, logins: Arc<mqtt_logins::DeviceLogins>) -> Self {
         self.mqtt_logins = Some(logins);
+        self
+    }
+
+    /// Core's logins in an external Mosquitto, when there is one.
+    pub fn with_mosquitto_logins(
+        mut self,
+        logins: Option<Arc<mosquitto_logins::MosquittoLogins>>,
+    ) -> Self {
+        self.mosquitto_logins = logins;
         self
     }
 
@@ -1220,7 +1234,7 @@ impl AppState {
     /// Policy for plugin-runtime enrollment. The records live in the state
     /// store, so only the policy needs threading here.
     pub fn with_plugin_runtimes(mut self, config: hc_config::PluginRuntimesSection) -> Self {
-        self.plugin_runtimes_config = config;
+        self.plugin_runtimes_config = Arc::new(config);
         self
     }
 

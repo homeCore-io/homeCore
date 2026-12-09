@@ -1,0 +1,434 @@
+//! homeCore's device protocol on an MQTT session the plugin doesn't hand
+//! over to [`PluginClient::run`](crate::PluginClient::run).
+//!
+//! Two ways, with the same behaviour as a plugin the SDK runs:
+//!
+//! - **The service drives its own session** ([`Session::attach`]): it owns
+//!   the rumqttc client and event loop, and passes every event to
+//!   [`Session::observe`].
+//! - **The SDK drives the session, the service handles the messages**
+//!   ([`PluginClient::start_mqtt`](crate::PluginClient::start_mqtt)): the SDK
+//!   polls, reconnects and keeps the protocol, and hands each event on.
+//!
+//! Either way the session does what a plugin the SDK runs does: subscribe
+//! again to what it tracks on every connect, say its alerts again, publish
+//! its manifest, follow the house's time zone and location, say when the
+//! broker refuses a login or a subscription, wait longer after a refused
+//! login, send heartbeats with the plugin's notices and connection health,
+//! and mark its devices offline when it stops. Publishing goes through a
+//! [`DevicePublisher`], so the size check, device tracking and alerts are the
+//! usual ones.
+
+use crate::{
+    after_failure, apply_house_topic, manifest_of, on_connect, spawn_heartbeat, stopping,
+    telemetry, DevicePublisher, DeviceTrackerInner, PluginNotices,
+};
+use hc_types::alert::PluginAlertKind;
+use hc_types::plugin_ui::PluginUi;
+use rumqttc::{AsyncClient, ConnectionError, Event, Outgoing, Packet, Request};
+use serde_json::Value;
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tracing::info;
+
+/// What a plugin's manifest declares; see
+/// [`ManagementHandle`](crate::ManagementHandle) for each part.
+#[derive(Clone, Default)]
+pub struct Manifest {
+    pub capabilities: Option<hc_types::Capabilities>,
+    pub config_schema: Option<Value>,
+    pub config_descriptor: Option<Value>,
+    pub alert_kinds: Vec<PluginAlertKind>,
+    pub ui: Option<PluginUi>,
+}
+
+/// homeCore's protocol on a session the service drives itself. See the
+/// module docs.
+pub struct Session {
+    publisher: DevicePublisher,
+    notices: PluginNotices,
+    manifest: Mutex<Option<(String, Value)>>,
+}
+
+impl Session {
+    /// Use homeCore's protocol on the service's own session. Pass every
+    /// event of its event loop to [`observe`](Self::observe).
+    ///
+    /// Set `TCP_NODELAY` on that event loop
+    /// (`rumqttc::NetworkOptions::set_tcp_nodelay`): without it, messages
+    /// sent faster than ~20 a second wait in batches up to 40 ms apart.
+    pub fn attach(client: AsyncClient, plugin_id: impl Into<String>) -> Self {
+        let telemetry = telemetry::Telemetry::new();
+        let notices = PluginNotices {
+            inner: Arc::new(Mutex::new(Vec::new())),
+            wake: telemetry.wake_handle(),
+        };
+        Self {
+            publisher: DevicePublisher {
+                client,
+                plugin_id: plugin_id.into(),
+                subscriptions: Arc::new(Mutex::new(HashSet::new())),
+                devices: Arc::new(Mutex::new(DeviceTrackerInner::default())),
+                alerts: Arc::new(Mutex::new(Default::default())),
+                telemetry,
+            },
+            notices,
+            manifest: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn from_parts(publisher: DevicePublisher, notices: PluginNotices) -> Self {
+        Self {
+            publisher,
+            notices,
+            manifest: Mutex::new(None),
+        }
+    }
+
+    /// For registering devices, publishing their state and the rest.
+    pub fn publisher(&self) -> DevicePublisher {
+        self.publisher.clone()
+    }
+
+    /// The plugin's notices, shown on its page in homeCore.
+    pub fn notices(&self) -> PluginNotices {
+        self.notices.clone()
+    }
+
+    pub fn plugin_id(&self) -> &str {
+        &self.publisher.plugin_id
+    }
+
+    /// Declare the plugin's manifest: published now and on every connect.
+    pub async fn set_manifest(&self, manifest: Manifest) -> anyhow::Result<()> {
+        let built = manifest_of(
+            self.plugin_id(),
+            manifest.capabilities.as_ref(),
+            manifest.config_schema.as_ref(),
+            manifest.config_descriptor.as_ref(),
+            &manifest.alert_kinds,
+            manifest.ui.as_ref(),
+        )
+        .ok_or_else(|| anyhow::anyhow!("the manifest could not be serialised"))?;
+        let (_, value) = &built;
+        let topic = format!("homecore/plugins/{}/capabilities", self.plugin_id());
+        let bytes = serde_json::to_vec(value)?;
+        crate::check_fits(&topic, bytes.len())?;
+        self.publisher
+            .client
+            .publish(&topic, rumqttc::QoS::AtLeastOnce, true, bytes)
+            .await?;
+        *self.manifest.lock().unwrap() = Some(built);
+        Ok(())
+    }
+
+    /// Send heartbeats every `interval_secs` (and soon after a notice
+    /// changes) until the client is gone. `version` is the plugin's own.
+    pub fn start_heartbeat(&self, interval_secs: u64, version: Option<String>) {
+        spawn_heartbeat(
+            self.publisher.client.clone(),
+            self.plugin_id().to_string(),
+            version,
+            Arc::clone(&self.publisher.devices),
+            self.notices(),
+            Arc::clone(&self.publisher.telemetry),
+            interval_secs,
+        );
+    }
+
+    /// Follow one event of the session's event loop. `pending` is the event
+    /// loop's `pending` queue as the event left it.
+    ///
+    /// After a failed poll, returns how long to wait before polling again
+    /// (longer after a refused login); a service that polls again at once
+    /// reconnects in a tight loop.
+    pub fn observe(
+        &self,
+        event: &Result<Event, ConnectionError>,
+        pending: &VecDeque<Request>,
+    ) -> Option<Duration> {
+        let p = &self.publisher;
+        p.telemetry.on_subscriptions(event, pending, &self.notices);
+        match event {
+            Ok(Event::Incoming(Packet::ConnAck(_))) => {
+                info!(plugin_id = %p.plugin_id, "Connected to the broker");
+                p.telemetry
+                    .on_connack(std::time::Instant::now(), &self.notices);
+                tokio::spawn(on_connect(
+                    p.client.clone(),
+                    Arc::clone(&p.telemetry),
+                    Arc::clone(&p.subscriptions),
+                    Arc::clone(&p.alerts),
+                    self.manifest.lock().unwrap().clone(),
+                    None,
+                ));
+                None
+            }
+            Ok(Event::Incoming(Packet::Publish(publish))) => {
+                apply_house_topic(publish);
+                None
+            }
+            Err(e) => Some(after_failure(&p.telemetry, &self.notices, &p.plugin_id, e)),
+            Ok(_) => None,
+        }
+    }
+
+    /// Mark this session's devices and the plugin offline, then disconnect.
+    /// Keep polling the event loop until it reports the DISCONNECT sent.
+    pub async fn goodbye(&self) {
+        stopping::goodbye(
+            self.publisher.client.clone(),
+            self.plugin_id().to_string(),
+            Arc::clone(&self.publisher.devices),
+            None,
+        )
+        .await;
+    }
+}
+
+/// A device command, from a message on `homecore/devices/{id}/cmd`: the
+/// device id and the command.
+pub fn command_of(publish: &rumqttc::Publish) -> Option<(String, Value)> {
+    let mut parts = publish.topic.split('/');
+    let (Some("homecore"), Some("devices"), Some(id), Some("cmd"), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return None;
+    };
+    let command = serde_json::from_slice(&publish.payload).ok()?;
+    Some((id.to_string(), command))
+}
+
+/// A session the SDK drives: see
+/// [`PluginClient::start_mqtt`](crate::PluginClient::start_mqtt).
+pub struct MqttDriver {
+    task: tokio::task::JoinHandle<()>,
+    connected: tokio::sync::watch::Receiver<bool>,
+    session: Arc<Session>,
+    /// Holds the plugin id for this broker while the session runs.
+    _live: Option<telemetry::LiveIdGuard>,
+}
+
+impl MqttDriver {
+    pub(crate) fn start(
+        session: Session,
+        mut eventloop: rumqttc::EventLoop,
+        live: Option<telemetry::LiveIdGuard>,
+        mut on_event: impl FnMut(Result<Event, ConnectionError>) + Send + 'static,
+    ) -> Self {
+        let session = Arc::new(session);
+        let (online, connected) = tokio::sync::watch::channel(false);
+        let s = Arc::clone(&session);
+        let task = tokio::spawn(async move {
+            loop {
+                let event = eventloop.poll().await;
+                match &event {
+                    Ok(Event::Incoming(Packet::ConnAck(_))) => {
+                        online.send_replace(true);
+                    }
+                    Err(_) => {
+                        online.send_if_modified(|v| std::mem::replace(v, false));
+                    }
+                    _ => {}
+                }
+                let wait = s.observe(&event, &eventloop.pending);
+                let disconnecting = matches!(event, Ok(Event::Outgoing(Outgoing::Disconnect)));
+                on_event(event);
+                if disconnecting {
+                    // One more turn so the write is flushed, then stop.
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(100), eventloop.poll()).await;
+                    online.send_replace(false);
+                    break;
+                }
+                if let Some(wait) = wait {
+                    tokio::time::sleep(wait).await;
+                }
+            }
+        });
+        Self {
+            task,
+            connected,
+            session,
+            _live: live,
+        }
+    }
+
+    /// The session: its publisher, notices, manifest and heartbeat.
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    /// Whether the session is connected, updated on every connect and drop.
+    pub fn connected(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.connected.clone()
+    }
+
+    /// Mark the devices and the plugin offline, disconnect, and wait for the
+    /// session to end — at most the SDK's stop deadline, so an unreachable
+    /// broker can't hold up the service's shutdown.
+    pub async fn shutdown(mut self) {
+        let online = *self.connected.borrow();
+        if online {
+            let session = Arc::clone(&self.session);
+            let task = &mut self.task;
+            let finished = tokio::time::timeout(stopping::DEADLINE, async {
+                session.goodbye().await;
+                let _ = task.await;
+            })
+            .await;
+            if finished.is_ok() {
+                return;
+            }
+        }
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
+}
+
+impl Drop for MqttDriver {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[cfg(test)]
+// The tests build rumqttc's own `poll` result, whose error is large.
+#[allow(clippy::result_large_err)]
+mod tests {
+    use super::*;
+    use rumqttc::{ConnAck, ConnectReturnCode, QoS};
+    use serde_json::json;
+
+    fn captured(plugin_id: &str) -> (Session, flume::Receiver<Request>) {
+        let (tx, rx) = flume::unbounded();
+        (
+            Session::attach(AsyncClient::from_senders(tx), plugin_id),
+            rx,
+        )
+    }
+
+    fn published(rx: &flume::Receiver<Request>) -> Vec<rumqttc::Publish> {
+        rx.try_iter()
+            .filter_map(|r| match r {
+                Request::Publish(p) => Some(p),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The contract on a session the service drives: what goes out, where,
+    /// retained or not, at what QoS.
+    #[tokio::test]
+    async fn an_attached_session_speaks_the_device_protocol() {
+        let (session, rx) = captured("plugin.example");
+        let p = session.publisher();
+        p.register_device_full("tv", "TV", Some("media_player"), None, None)
+            .await
+            .unwrap();
+        p.publish_state("tv", &json!({"muted": false}))
+            .await
+            .unwrap();
+        p.publish_availability("tv", true).await.unwrap();
+        session
+            .set_manifest(Manifest {
+                config_schema: Some(json!({"type": "object"})),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let out: Vec<(String, bool, QoS)> = published(&rx)
+            .into_iter()
+            .map(|m| (m.topic, m.retain, m.qos))
+            .collect();
+        assert_eq!(
+            out,
+            [
+                (
+                    "homecore/plugins/plugin.example/register".to_string(),
+                    false,
+                    QoS::AtLeastOnce
+                ),
+                ("homecore/devices/tv/state".into(), true, QoS::AtLeastOnce),
+                (
+                    "homecore/devices/tv/availability".into(),
+                    true,
+                    QoS::AtLeastOnce
+                ),
+                (
+                    "homecore/plugins/plugin.example/capabilities".into(),
+                    true,
+                    QoS::AtLeastOnce
+                ),
+            ]
+        );
+    }
+
+    /// A manifest declared on a session carries the config schema, as a
+    /// managed plugin's does (PR #56's sent the bare capabilities).
+    #[tokio::test]
+    async fn the_manifest_carries_the_config_schema() {
+        let (session, rx) = captured("plugin.example");
+        session
+            .set_manifest(Manifest {
+                config_schema: Some(json!({"type": "object", "title": "Settings"})),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let m = published(&rx).pop().unwrap();
+        let v: Value = serde_json::from_slice(&m.payload).unwrap();
+        assert_eq!(v["plugin_id"], "plugin.example");
+        assert_eq!(v["config_schema"]["title"], "Settings");
+    }
+
+    /// On connect it subscribes again to what it tracks and publishes its
+    /// manifest; after a failure it says how long to wait.
+    #[tokio::test]
+    async fn a_connect_restores_the_session_and_a_failure_says_how_long_to_wait() {
+        let (session, rx) = captured("plugin.example");
+        session.publisher().subscribe_commands("tv").await.unwrap();
+        session.set_manifest(Manifest::default()).await.unwrap();
+        while rx.try_recv().is_ok() {}
+        let connack = Ok(Event::Incoming(Packet::ConnAck(ConnAck {
+            session_present: false,
+            code: ConnectReturnCode::Success,
+        })));
+        assert_eq!(session.observe(&connack, &VecDeque::new()), None);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let requests: Vec<Request> = rx.try_iter().collect();
+        assert!(requests.iter().any(|r| matches!(r,
+            Request::Subscribe(s) if s.filters.iter().any(|f| f.path == "homecore/devices/tv/cmd"))));
+        assert!(requests.iter().any(|r| matches!(r,
+            Request::Publish(p) if p.topic == "homecore/plugins/plugin.example/capabilities")));
+
+        let failed = Err(ConnectionError::MqttState(
+            rumqttc::StateError::AwaitPingResp,
+        ));
+        assert_eq!(
+            session.observe(&failed, &VecDeque::new()),
+            Some(Duration::from_secs(2))
+        );
+    }
+
+    #[test]
+    fn a_command_is_read_from_its_topic() {
+        let p = rumqttc::Publish::new(
+            "homecore/devices/tv/cmd",
+            QoS::AtLeastOnce,
+            br#"{"on":true}"#.to_vec(),
+        );
+        assert_eq!(command_of(&p), Some(("tv".into(), json!({"on": true}))));
+        let other = rumqttc::Publish::new(
+            "homecore/devices/tv/state",
+            QoS::AtLeastOnce,
+            b"{}".to_vec(),
+        );
+        assert_eq!(command_of(&other), None);
+    }
+}

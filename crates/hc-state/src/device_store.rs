@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use hc_types::device::{DeviceChange, DeviceState};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex, RwLock};
 
 const DEVICES: TableDefinition<&str, &str> = TableDefinition::new("devices");
 /// Plugin devices a person removed: kept out when their plugin reports them
@@ -35,25 +35,29 @@ pub enum DeviceWrite {
 
 pub struct DeviceStore {
     db: Arc<Database>,
-    /// When each device was last heard from, by reports that changed nothing
-    /// else, not yet on disk. See [`DeviceStore::note_seen`].
-    seen: Mutex<HashMap<String, Seen>>,
+    /// Every device, newest first: what is on disk, or newer for a device in
+    /// `dirty`. By id (in the table's order), so reads never parse records:
+    /// listing ~200 devices from disk took ~5 ms, and dozens of places list
+    /// them, some on every event.
+    cache: RwLock<BTreeMap<String, Arc<DeviceState>>>,
+    /// Held across each disk write and its cache update, so two writers can't
+    /// leave the cache or the disk holding the older of their two records.
+    writing: Mutex<()>,
+    /// Devices whose newest state is in `cache` only: changes to what a
+    /// device reports, written at the next [`flush`](Self::flush). See
+    /// [`upsert_state_only`](Self::upsert_state_only).
+    dirty: Mutex<HashSet<String>>,
+    /// Devices last heard from by reports that changed nothing else, whose
+    /// newer "last heard" is in `cache` only. See [`DeviceStore::note_seen`].
+    seen: Mutex<HashSet<String>>,
 }
 
-/// A report that changed nothing but when the device was last heard, and the
-/// report's provenance.
-#[derive(Debug, Clone)]
-struct Seen {
-    last_seen: DateTime<Utc>,
-    last_change: Option<DeviceChange>,
-}
-
-impl Seen {
-    fn apply(&self, state: &mut DeviceState) {
-        if self.last_seen >= state.last_seen {
-            state.last_seen = self.last_seen;
-            state.last_change = self.last_change.clone();
-        }
+/// Keep the newer "last heard" (and its provenance) of `previous` in `state`:
+/// a report noted while the caller was building `state` from an older read.
+fn keep_newer_seen(state: &mut DeviceState, previous: &DeviceState) {
+    if previous.last_seen > state.last_seen {
+        state.last_seen = previous.last_seen;
+        state.last_change = previous.last_change.clone();
     }
 }
 
@@ -63,10 +67,34 @@ impl DeviceStore {
         write_txn.open_table(DEVICES)?;
         write_txn.open_table(FORGOTTEN)?;
         write_txn.commit()?;
+        let cache = RwLock::new(Self::load(&db)?);
         Ok(Self {
             db,
-            seen: Mutex::new(HashMap::new()),
+            cache,
+            writing: Mutex::new(()),
+            dirty: Mutex::new(HashSet::new()),
+            seen: Mutex::new(HashSet::new()),
         })
+    }
+
+    /// Every readable device on disk. One that no longer parses is skipped
+    /// with a warning, not fatal.
+    fn load(db: &Database) -> Result<BTreeMap<String, Arc<DeviceState>>> {
+        let read_txn = db.begin_read()?;
+        let table = read_txn.open_table(DEVICES)?;
+        let mut out = BTreeMap::new();
+        let mut bad = Vec::new();
+        for entry in table.iter()? {
+            let (k, v) = entry?;
+            match serde_json::from_str::<DeviceState>(v.value()) {
+                Ok(state) => {
+                    out.insert(k.value().to_string(), Arc::new(state));
+                }
+                Err(_) => bad.push(k.value().to_string()),
+            }
+        }
+        crate::warn_unreadable("device", &bad);
+        Ok(out)
     }
 
     /// Note that a device reported, changing nothing but when it was last
@@ -78,121 +106,207 @@ impl DeviceStore {
     /// ~800 MB an hour of writes. Reads see a noted report at once; disk
     /// catches up at [`flush_seen`](Self::flush_seen), all in one commit. A
     /// crash loses at most that long of "last heard" times, nothing else.
+    ///
+    /// The cached device is replaced (one device copied), so reads that list
+    /// every device share the cache instead of copying each to lay the noted
+    /// report over it.
     pub fn note_seen(
         &self,
         device_id: &str,
         last_seen: DateTime<Utc>,
         last_change: Option<DeviceChange>,
     ) {
-        self.seen.lock().unwrap().insert(
-            device_id.to_string(),
-            Seen {
-                last_seen,
-                last_change,
-            },
-        );
+        {
+            let mut cache = self.cache.write().unwrap();
+            let Some(cached) = cache.get_mut(device_id) else {
+                return; // removed since
+            };
+            if last_seen < cached.last_seen {
+                return;
+            }
+            let state = Arc::make_mut(cached);
+            state.last_seen = last_seen;
+            state.last_change = last_change;
+        }
+        self.seen.lock().unwrap().insert(device_id.to_string());
     }
 
     /// Write the noted reports to disk in one commit. Returns how many.
     pub fn flush_seen(&self) -> Result<usize> {
-        let pending = std::mem::take(&mut *self.seen.lock().unwrap());
-        if pending.is_empty() {
+        let _writing = self.writing.lock().unwrap();
+        let ids: Vec<String> = self.seen.lock().unwrap().iter().cloned().collect();
+        self.persist(ids)
+    }
+
+    /// Write every device changed only in memory
+    /// ([`upsert_state_only`](Self::upsert_state_only)) to disk in one commit.
+    /// Returns how many.
+    pub fn flush(&self) -> Result<usize> {
+        let _writing = self.writing.lock().unwrap();
+        let ids: Vec<String> = self.dirty.lock().unwrap().iter().cloned().collect();
+        self.persist(ids)
+    }
+
+    /// Write these devices as they stand in memory in one commit; they are
+    /// then neither dirty nor noted. Call with `writing` held.
+    fn persist(&self, ids: Vec<String>) -> Result<usize> {
+        if ids.is_empty() {
             return Ok(0);
         }
+        // Unmarked first: a change made while this commits marks its device
+        // again, and the next flush writes it.
+        {
+            let mut dirty = self.dirty.lock().unwrap();
+            let mut seen = self.seen.lock().unwrap();
+            for id in &ids {
+                dirty.remove(id);
+                seen.remove(id);
+            }
+        }
+        let states: Vec<Arc<DeviceState>> = {
+            let cache = self.cache.read().unwrap();
+            ids.iter().filter_map(|id| cache.get(id).cloned()).collect()
+        };
         let write_txn = self.db.begin_write()?;
-        let mut written = 0;
         {
             let mut table = write_txn.open_table(DEVICES)?;
-            for (id, seen) in &pending {
-                let Some(json) = table.get(id.as_str())?.map(|g| g.value().to_string()) else {
-                    continue; // removed since
-                };
-                let Ok(mut state) = serde_json::from_str::<DeviceState>(&json) else {
-                    continue;
-                };
-                seen.apply(&mut state);
-                let json = serde_json::to_string(&state)?;
-                table.insert(id.as_str(), json.as_str())?;
-                written += 1;
+            for state in &states {
+                let json = serde_json::to_string(&**state)?;
+                table.insert(state.device_id.as_str(), json.as_str())?;
             }
         }
         write_txn.commit()?;
-        Ok(written)
-    }
-
-    fn with_seen(&self, mut state: DeviceState) -> DeviceState {
-        if let Some(seen) = self.seen.lock().unwrap().get(&state.device_id) {
-            seen.apply(&mut state);
-        }
-        state
+        Ok(states.len())
     }
 
     pub fn get(&self, device_id: &str) -> Result<Option<DeviceState>> {
-        let read_txn = self.db.begin_read()?;
-        let table = read_txn.open_table(DEVICES)?;
-        match table.get(device_id)? {
-            Some(guard) => {
-                let state: DeviceState = serde_json::from_str(guard.value())
-                    .context("device state deserialisation failed")?;
-                Ok(Some(self.with_seen(state)))
-            }
-            None => Ok(None),
+        Ok(self
+            .cache
+            .read()
+            .unwrap()
+            .get(device_id)
+            .map(|s| DeviceState::clone(s)))
+    }
+
+    /// One device, shared with the store's memory rather than copied.
+    pub fn get_shared(&self, device_id: &str) -> Option<Arc<DeviceState>> {
+        self.cache.read().unwrap().get(device_id).cloned()
+    }
+
+    /// Every device, shared with the store's memory rather than copied: for
+    /// readers that only look. See [`list`](Self::list) for owned copies.
+    pub fn list_shared(&self) -> Vec<Arc<DeviceState>> {
+        self.cache.read().unwrap().values().cloned().collect()
+    }
+
+    /// The devices whose id starts with `prefix`, without copying the rest.
+    pub fn list_prefix(&self, prefix: &str) -> Vec<DeviceState> {
+        self.cache
+            .read()
+            .unwrap()
+            .range::<str, _>((
+                std::ops::Bound::Included(prefix),
+                std::ops::Bound::Unbounded,
+            ))
+            .take_while(|(id, _)| id.starts_with(prefix))
+            .map(|(_, state)| DeviceState::clone(state))
+            .collect()
+    }
+
+    /// How many devices there are.
+    pub fn count(&self) -> usize {
+        self.cache.read().unwrap().len()
+    }
+
+    /// Put `state` in memory over `previous`, keeping a newer "last heard"
+    /// noted meanwhile (and marking it for the next [`flush_seen`]).
+    ///
+    /// [`flush_seen`]: Self::flush_seen
+    fn cache_insert(&self, cache: &mut BTreeMap<String, Arc<DeviceState>>, state: &DeviceState) {
+        let mut state = state.clone();
+        let mut newer_seen = false;
+        if let Some(previous) = cache.get(&state.device_id) {
+            newer_seen = previous.last_seen > state.last_seen;
+            keep_newer_seen(&mut state, previous);
         }
+        let mut seen = self.seen.lock().unwrap();
+        if newer_seen {
+            seen.insert(state.device_id.clone());
+        } else {
+            seen.remove(&state.device_id);
+        }
+        cache.insert(state.device_id.clone(), Arc::new(state));
+    }
+
+    /// Take in a change to what a known device reports — its attributes,
+    /// availability, when it was heard — in memory only, if that is all that
+    /// changed; disk catches up at the next [`flush`](Self::flush), all in one
+    /// commit. `false` when it is a new device or its metadata changed: those
+    /// go through [`upsert`](Self::upsert), written at once.
+    ///
+    /// **Why not write each one.** One synced commit per report took 1–40 ms,
+    /// and the state bridge handles reports one at a time: when commits slowed,
+    /// reports came in faster than it wrote them, the event bus overflowed and
+    /// reports were lost — at a steady 250 a second in the sandbox. Reads see
+    /// the change at once; a crash loses at most one flush interval of
+    /// readings, which plugins report again.
+    pub fn upsert_state_only(&self, state: &DeviceState) -> bool {
+        {
+            let mut cache = self.cache.write().unwrap();
+            match cache.get(&state.device_id) {
+                Some(previous) if previous.same_metadata(state) => {}
+                _ => return false,
+            }
+            self.cache_insert(&mut cache, state);
+        }
+        self.dirty.lock().unwrap().insert(state.device_id.clone());
+        true
     }
 
     /// Write a device, and say what kind of write it was — so the caller can
     /// announce a new device or changed metadata without a second read.
     ///
-    /// The previous record is read in the same transaction as the write, so
-    /// two writers racing on one device each compare against what the other
-    /// actually left.
+    /// The previous record is compared under `writing`, so two writers racing
+    /// on one device each compare against what the other actually left.
     pub fn upsert(&self, state: &DeviceState) -> Result<DeviceWrite> {
         let json = serde_json::to_string(state).context("device state serialisation failed")?;
+        let _writing = self.writing.lock().unwrap();
         let write_txn = self.db.begin_write()?;
         let kind = {
             let mut table = write_txn.open_table(DEVICES)?;
-            let kind = match table.get(state.device_id.as_str())? {
+            // Compared with the cache, which holds the newest record. A record
+            // on disk that no longer parses isn't cached: it is being replaced
+            // by one that does, a change worth telling clients about.
+            let previous = self.cache.read().unwrap().get(&state.device_id).cloned();
+            let kind = match previous {
+                Some(previous) if previous.same_metadata(state) => DeviceWrite::StateOnly,
+                Some(_) => DeviceWrite::MetadataChanged,
+                None if table.get(state.device_id.as_str())?.is_some() => {
+                    DeviceWrite::MetadataChanged
+                }
                 None => DeviceWrite::Added,
-                Some(previous) => match serde_json::from_str::<DeviceState>(previous.value()) {
-                    Ok(previous) if previous.same_metadata(state) => DeviceWrite::StateOnly,
-                    // A record that no longer parses is being replaced by one
-                    // that does: that is a change worth telling clients about.
-                    _ => DeviceWrite::MetadataChanged,
-                },
             };
             table.insert(state.device_id.as_str(), json.as_str())?;
             kind
         };
         write_txn.commit()?;
-        // What was just written is at least as new as a noted report, unless
-        // one arrived while the caller was working.
-        let mut seen = self.seen.lock().unwrap();
-        if seen
-            .get(&state.device_id)
-            .is_some_and(|s| s.last_seen <= state.last_seen)
-        {
-            seen.remove(&state.device_id);
-        }
+        self.cache_insert(&mut self.cache.write().unwrap(), state);
+        self.dirty.lock().unwrap().remove(&state.device_id);
         Ok(kind)
     }
 
+    /// Every device, each an owned copy. Readers that only look should use
+    /// [`list_shared`](Self::list_shared), which copies nothing.
     pub fn list(&self) -> Result<Vec<DeviceState>> {
-        let read_txn = self.db.begin_read()?;
-        let table = read_txn.open_table(DEVICES)?;
-        let mut out = Vec::new();
-        let mut bad = Vec::new();
-        for entry in table.iter()? {
-            let (k, v): (_, _) = entry?;
-            match serde_json::from_str::<DeviceState>(v.value()) {
-                Ok(state) => out.push(self.with_seen(state)),
-                Err(_) => bad.push(k.value().to_string()),
-            }
-        }
-        crate::warn_unreadable("device", &bad);
-        Ok(out)
+        Ok(self
+            .list_shared()
+            .iter()
+            .map(|s| DeviceState::clone(s))
+            .collect())
     }
 
     pub fn delete(&self, device_id: &str) -> Result<bool> {
+        let _writing = self.writing.lock().unwrap();
         let write_txn = self.db.begin_write()?;
         let removed = {
             let mut table = write_txn.open_table(DEVICES)?;
@@ -200,6 +314,8 @@ impl DeviceStore {
             result
         };
         write_txn.commit()?;
+        self.cache.write().unwrap().remove(device_id);
+        self.dirty.lock().unwrap().remove(device_id);
         self.seen.lock().unwrap().remove(device_id);
         Ok(removed)
     }
@@ -372,5 +488,82 @@ mod seen_tests {
         store.delete("lamp").unwrap();
         assert_eq!(store.flush_seen().unwrap(), 0);
         assert!(store.get("lamp").unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    /// A change to what a known device reports is read at once, reaches disk
+    /// at the next flush, and is not dirty after it; a new device or changed
+    /// metadata is not taken in memory only.
+    #[test]
+    fn state_only_changes_are_read_at_once_and_written_at_the_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.redb");
+        let db = Arc::new(Database::create(&path).unwrap());
+        let store = DeviceStore::new(Arc::clone(&db)).unwrap();
+        let mut lamp = DeviceState::new("lamp", "Lamp", "plugin.test");
+        assert!(
+            !store.upsert_state_only(&lamp),
+            "a new device is written at once"
+        );
+        store.upsert(&lamp).unwrap();
+
+        lamp.attributes.insert("on".into(), serde_json::json!(true));
+        assert!(store.upsert_state_only(&lamp));
+        assert_eq!(
+            store.get("lamp").unwrap().unwrap().attributes.get("on"),
+            Some(&serde_json::json!(true)),
+            "read at once"
+        );
+        let on_disk = || {
+            let txn = db.begin_read().unwrap();
+            let table = txn.open_table(DEVICES).unwrap();
+            let json = table.get("lamp").unwrap().unwrap().value().to_string();
+            serde_json::from_str::<DeviceState>(&json).unwrap()
+        };
+        assert_eq!(on_disk().attributes.get("on"), None, "not on disk yet");
+        assert_eq!(store.flush().unwrap(), 1);
+        assert_eq!(
+            on_disk().attributes.get("on"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(store.flush().unwrap(), 0, "nothing left to write");
+
+        lamp.name = "Desk lamp".into();
+        assert!(
+            !store.upsert_state_only(&lamp),
+            "metadata is written at once"
+        );
+    }
+
+    /// Reads come from memory, so they must follow every write and survive a
+    /// restart (a fresh store over the same file).
+    #[test]
+    fn reads_follow_writes_and_a_reopened_store_sees_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.redb");
+        {
+            let store = DeviceStore::new(Arc::new(Database::create(&path).unwrap())).unwrap();
+            let mut lamp = DeviceState::new("lamp", "Lamp", "plugin.test");
+            assert_eq!(store.upsert(&lamp).unwrap(), DeviceWrite::Added);
+            lamp.attributes.insert("on".into(), serde_json::json!(true));
+            assert_eq!(store.upsert(&lamp).unwrap(), DeviceWrite::StateOnly);
+            lamp.name = "Desk lamp".into();
+            assert_eq!(store.upsert(&lamp).unwrap(), DeviceWrite::MetadataChanged);
+            store
+                .upsert(&DeviceState::new("fan", "Fan", "plugin.test"))
+                .unwrap();
+            assert!(store.delete("fan").unwrap());
+            assert!(store.get("fan").unwrap().is_none());
+            assert_eq!(store.count(), 1);
+        }
+        let store = DeviceStore::new(Arc::new(Database::create(&path).unwrap())).unwrap();
+        let lamp = store.get("lamp").unwrap().unwrap();
+        assert_eq!(lamp.name, "Desk lamp");
+        assert_eq!(lamp.attributes.get("on"), Some(&serde_json::json!(true)));
+        assert_eq!(store.list().unwrap().len(), 1);
     }
 }

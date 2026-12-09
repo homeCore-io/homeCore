@@ -657,8 +657,17 @@ async fn main() -> Result<()> {
     //   Subscribers: state_bridge, timer_manager, glue, mode_manager, engine.
     // pub_bus: carries all typed events (DeviceStateChanged, RuleFired, etc.).
     //   Subscribers: engine, hc-api (event log, WS stream, plugin registry).
-    let internal_bus = EventBus::new(1024);
-    let pub_bus = EventBus::new(1024);
+    // Sized for bursts: a subscriber that falls further behind than this
+    // loses the oldest messages ("lagged"). The state bridge takes a few
+    // thousand reports a second, so 8,192 rides out a burst several times the
+    // size of a house's start-up; a few MB of memory.
+    let internal_bus = EventBus::new(8192);
+    let pub_bus = EventBus::new(4096);
+    // With an external broker, core keeps its own logins there (Mosquitto's
+    // dynamic security): see `hc_api::mosquitto_logins`.
+    let mosquitto_logins = external_broker.is_some().then(|| {
+        hc_api::mosquitto_logins::MosquittoLogins::start(publish_handle.clone(), &internal_bus)
+    });
 
     // Devices and scenes added, edited or removed — by anything — are
     // announced from the store, so no edit path can forget to.
@@ -771,7 +780,7 @@ async fn main() -> Result<()> {
         rules
     };
 
-    let source_rules_handle = Arc::new(tokio::sync::RwLock::new(rules.clone()));
+    let source_rules_handle = Arc::new(hc_core::RuleSet::new(rules.clone()));
     let rules = rule_resolver::compile_rules_for_store(&store, rules).await?;
 
     let modes_path = base_dir.join("config").join("modes.toml");
@@ -878,6 +887,11 @@ async fn main() -> Result<()> {
     // profiles: the broker checks them live, the app makes them.
     let device_logins = Arc::new(hc_api::mqtt_logins::DeviceLogins::new(&config.profiles.dir));
     mqtt_client.add_subscription("#");
+    // The broker's answers about the logins core keeps there (`#` does not
+    // reach `$` topics).
+    if external_broker.is_some() {
+        mqtt_client.add_subscription(hc_api::mosquitto_logins::RESPONSE_TOPIC);
+    }
     core = core.with_profiles(Arc::clone(&profile_set));
 
     // ── 13. MQTT forwarder → internal bus ──────────────────────────────────
@@ -972,6 +986,15 @@ async fn main() -> Result<()> {
             })
             .collect(),
     });
+    if let (Some(m), Some(logins)) = (&mosquitto_logins, live_logins.get()) {
+        let (m, logins, store, bus) = (
+            Arc::clone(m),
+            logins.clone(),
+            store.clone(),
+            pub_bus.clone(),
+        );
+        tokio::spawn(async move { m.take_over(logins, store, &bus).await });
+    }
     // A device login takes no name a configured client or a plugin logs in with.
     {
         let fixed: Vec<String> = config.broker.clients.iter().map(|c| c.id.clone()).collect();
@@ -1394,6 +1417,7 @@ async fn main() -> Result<()> {
     .with_backup_paths(backup_paths)
     .with_profiles(Arc::clone(&profile_set))
     .with_mqtt_logins(Arc::clone(&device_logins))
+    .with_mosquitto_logins(mosquitto_logins.clone())
     .with_fire_history(fire_history)
     .with_hub_vars(hub_vars)
     .with_pauses(pauses)
@@ -1626,6 +1650,21 @@ async fn main() -> Result<()> {
             }
         });
     }
+    // Device state that changed only in memory (most reports), written each
+    // second in one commit instead of one synced commit per report.
+    {
+        let store = seen_store.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                if let Err(e) = store.flush_devices().await {
+                    warn!(error = %e, "could not save device state");
+                }
+            }
+        });
+    }
 
     let restart_flag = app_state.restart_requested.clone();
     let mut api_task = tokio::spawn(async move {
@@ -1677,6 +1716,9 @@ async fn main() -> Result<()> {
         // signalled; exiting before they finish leaves plugins running.
         if !plugin_manager::wait_for_supervisors(plugin_manager::STOP_ALL_WITHIN).await {
             warn!("Not every plugin had stopped when homeCore exited");
+        }
+        if let Err(e) = seen_store.flush_devices().await {
+            warn!(error = %e, "could not save device state");
         }
         if let Err(e) = seen_store.flush_seen().await {
             warn!(error = %e, "could not save when devices were last heard");

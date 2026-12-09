@@ -245,6 +245,40 @@ The id is released when the client is dropped. Connect once; retry only what
 comes before connecting. A plugin whose runtime cannot continue should exit
 non-zero and let homeCore restart it.
 
+## A broker that refuses a subscription
+
+A broker that checks topics (Mosquitto with homeCore's permissions) may
+refuse a subscription; the plugin then never hears what it asked for. The
+SDK reads the broker's answer to every subscription it makes, and a refused
+one is logged and raised as a `subscription_refused` notice naming the
+topics. It clears once they are accepted.
+
+## Running the MQTT session yourself
+
+For a service that already handles its own MQTT messages (an integration
+running next to homeCore, say), two ways to keep homeCore's protocol
+without handing the session to `run`:
+
+- **The SDK drives the session, you handle the messages.**
+  `PluginClient::with_mqtt_options(plugin_id, options, queue)` takes your
+  `MqttOptions` as they are (client id, Last Will, credentials, session
+  settings), then `start_mqtt(on_event)` polls, reconnects and passes you
+  every event. `command_of(&publish)` reads a device command.
+  `driver.session().publisher()` publishes, and `driver.shutdown()` marks
+  your devices offline and disconnects within the stop deadline.
+- **You drive the session.** `Session::attach(client, plugin_id)` on your
+  own rumqttc client; pass every event of your event loop to
+  `session.observe(&event, &eventloop.pending)`, and wait as long as it
+  returns after a failed poll. Set `TCP_NODELAY` on your event loop.
+
+Either way the session behaves like a plugin `run` drives: it subscribes
+again to what it tracks on every connect, says its alerts again, publishes
+the manifest you give `set_manifest` (config schema, settings form, alert
+kinds and screens included), follows the house's time zone and location,
+notices refused logins and subscriptions, waits longer after a refused
+login, and `start_heartbeat` sends the usual heartbeat. Management actions
+(`manage/cmd`) are answered only by `run_managed`.
+
 ## Heartbeat fields, dropped commands, diagnostics
 
 Each heartbeat carries `instance_id` (random per process), `pid`,

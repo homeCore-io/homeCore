@@ -110,6 +110,14 @@ fn issue_key(state: &AppState, mut rec: RuntimeRecord) -> anyhow::Result<IssuedK
     let secret = hc_auth::api_key::generate()?;
     rec.key_hash = secret.hash;
     store(state).upsert(&rec)?;
+    // An external broker learns the secret now: core keeps only its hash.
+    if let Some(m) = state.mosquitto_logins.clone() {
+        let (user, secret) = (rec.plugin_id.clone(), secret.full_token.clone());
+        tokio::spawn(async move {
+            m.put_plugin(&user, &secret, crate::mosquitto_logins::Kind::Runtime)
+                .await
+        });
+    }
     let details = ConnectionKey {
         url: rec.homecore_url.clone(),
         broker_host: svc::broker_host_for_key(&install.broker_host, &rec.homecore_url),
@@ -399,6 +407,10 @@ pub async fn remove_runtime(
     // reconnect is refused.
     if let Err(e) = store.delete(&id) {
         return err(StatusCode::INTERNAL_SERVER_ERROR, format!("store: {e}"));
+    }
+    // And from an external broker, before the push-off below.
+    if let Some(m) = state.mosquitto_logins.as_ref() {
+        m.remove_plugin(&rec.plugin_id).await;
     }
     let mut removed_plugins = Vec::new();
     for p in &placed {

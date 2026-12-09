@@ -17,6 +17,7 @@
 //! reload (200 ms).  All files are re-parsed and validated before the live
 //! rule set is atomically replaced.
 
+use crate::RuleSet;
 use anyhow::{Context, Result};
 use hc_state::StateStore;
 use hc_types::rule::{Rule, RuleAction};
@@ -352,8 +353,8 @@ impl RuleWatcher {
     pub fn start(
         dir: PathBuf,
         store: StateStore,
-        source_handle: Arc<RwLock<Vec<Rule>>>,
-        handle: Arc<RwLock<Vec<Rule>>>,
+        source_handle: Arc<RuleSet>,
+        handle: Arc<RuleSet>,
         on_reload: Option<RulesReloadCallback>,
     ) -> Result<Self> {
         // Watcher sends `WatchSignal` messages — either targeted path changes
@@ -524,8 +525,8 @@ fn scan_paths(dir: &Path) -> HashMap<PathBuf, uuid::Uuid> {
 async fn surgical_reload(
     changed: &HashSet<PathBuf>,
     store: &StateStore,
-    source_handle: &Arc<RwLock<Vec<Rule>>>,
-    handle: &Arc<RwLock<Vec<Rule>>>,
+    source_handle: &Arc<RuleSet>,
+    handle: &Arc<RuleSet>,
     path_index: &Arc<RwLock<HashMap<PathBuf, uuid::Uuid>>>,
     on_reload: &Option<RulesReloadCallback>,
 ) -> bool {
@@ -665,8 +666,8 @@ mod watcher_tests {
         _dir: tempfile::TempDir,
         rules: PathBuf,
         store: StateStore,
-        source: Arc<RwLock<Vec<Rule>>>,
-        live: Arc<RwLock<Vec<Rule>>>,
+        source: Arc<RuleSet>,
+        live: Arc<RuleSet>,
         index: Arc<RwLock<HashMap<PathBuf, uuid::Uuid>>>,
     }
 
@@ -686,8 +687,8 @@ mod watcher_tests {
             .unwrap();
             let loaded = load_all(&rules).unwrap();
             Self {
-                source: Arc::new(RwLock::new(loaded.clone())),
-                live: Arc::new(RwLock::new(loaded)),
+                source: Arc::new(RuleSet::new(loaded.clone())),
+                live: Arc::new(RuleSet::new(loaded)),
                 index: Arc::new(RwLock::new(scan_paths(&rules))),
                 _dir: dir,
                 rules,

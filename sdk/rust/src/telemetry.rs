@@ -43,6 +43,7 @@ pub(crate) const REPLACED_QUIET: Duration = Duration::from_secs(5 * 60);
 
 pub(crate) const NOTICE_REPLACED: &str = "connection_replaced";
 pub(crate) const NOTICE_LOGIN_REFUSED: &str = "login_refused";
+pub(crate) const NOTICE_SUBSCRIPTION_REFUSED: &str = "subscription_refused";
 
 /// How often a dropped command is logged at most (the count always goes up).
 const DROPPED_WARN_EVERY: Duration = Duration::from_secs(30);
@@ -306,6 +307,10 @@ pub(crate) struct Telemetry {
     /// Wakes the heartbeat task so a changed notice goes out now, not at the
     /// next interval.
     pub(crate) wake: Arc<Notify>,
+    /// Which subscription each broker answer is for (see `sub_acks`).
+    pub(crate) subscriptions: crate::sub_acks::Ledger,
+    /// Topics the broker refused on this connection.
+    refused: Mutex<std::collections::BTreeSet<String>>,
 }
 
 #[derive(Debug, Default)]
@@ -321,6 +326,54 @@ impl Telemetry {
 
     pub(crate) fn wake_handle(&self) -> Arc<Notify> {
         Arc::clone(&self.wake)
+    }
+
+    /// Follow the event loop's subscriptions: say so, on the plugin page and
+    /// in the log, while the broker refuses any. A refused subscription is
+    /// otherwise silent — the plugin just never hears what it asked for.
+    pub(crate) fn on_subscriptions(
+        &self,
+        event: &Result<rumqttc::Event, rumqttc::ConnectionError>,
+        pending: &VecDeque<rumqttc::Request>,
+        notices: &PluginNotices,
+    ) {
+        if matches!(
+            event,
+            Ok(rumqttc::Event::Incoming(rumqttc::Packet::ConnAck(_)))
+        ) {
+            // Every subscription is asked for again on a new connection; the
+            // notice stays until their answers say otherwise.
+            self.refused
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+        let answers = self.subscriptions.observe(event, pending);
+        if answers.is_empty() {
+            return;
+        }
+        let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        for answer in answers {
+            match answer {
+                crate::sub_acks::Answer::Refused(topic) => {
+                    if refused.insert(topic.clone()) {
+                        tracing::error!(
+                            topic,
+                            "The broker refused this plugin's subscription: nothing on that \
+                             topic will arrive. Check the broker's permissions for this plugin"
+                        );
+                    }
+                }
+                crate::sub_acks::Answer::Accepted(topic) => {
+                    refused.remove(&topic);
+                }
+            }
+        }
+        if refused.is_empty() {
+            notices.clear(NOTICE_SUBSCRIPTION_REFUSED);
+        } else {
+            notices.raise(subscription_refused_notice(&refused));
+        }
     }
 
     /// A ConnAck arrived.
@@ -388,6 +441,24 @@ impl Telemetry {
     pub(crate) fn diagnostics_snapshot(&self) -> Map<String, Value> {
         self.diagnostics.lock().unwrap().clone()
     }
+}
+
+fn subscription_refused_notice(topics: &std::collections::BTreeSet<String>) -> PluginNotice {
+    let listed: Vec<&str> = topics.iter().take(5).map(String::as_str).collect();
+    let more = topics.len().saturating_sub(listed.len());
+    let mut message = format!(
+        "The broker refused this plugin's subscription to {}",
+        listed.join(", ")
+    );
+    if more > 0 {
+        message.push_str(&format!(" and {more} more"));
+    }
+    message.push_str(": nothing on those topics reaches the plugin.");
+    PluginNotice::error(NOTICE_SUBSCRIPTION_REFUSED, message).with_remedy(
+        "Check the broker's permissions for this plugin. With homeCore's Mosquitto \
+         setup a plugin may subscribe to its own homecore/plugins/<plugin id>/ topics \
+         and to device topics, and hears commands only for its own devices.",
+    )
 }
 
 fn login_refused_notice(reason: &str) -> PluginNotice {

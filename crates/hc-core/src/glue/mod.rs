@@ -167,7 +167,13 @@ impl GlueManager {
     /// Drive the glue device event loop. Dispatches commands to type-specific handlers
     /// and recalculates reactive devices (groups, thresholds) on state changes.
     pub async fn start(self) {
+        // Commands arrive as raw MQTT on the internal bus; device changes are
+        // announced on the public bus, so groups and thresholds follow their
+        // members from there. (They used to be looked for on the internal
+        // bus, which never carries them, so groups and thresholds never
+        // followed their members.)
         let mut rx = self.internal_bus.subscribe();
+        let mut changes = self.pub_bus.subscribe();
 
         // Schedule tick — check schedule devices every 30 seconds.
         let mut schedule_tick = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -207,7 +213,9 @@ impl GlueManager {
             tokio::select! {
                 event = rx.recv() => {
                     match event {
-                        Ok(Event::MqttMessage { topic, payload, .. }) => {
+                        // Only commands concern glue here: every state report
+                        // comes through too, and its payload isn't parsed.
+                        Ok(Event::MqttMessage { topic, payload, .. }) if topic.ends_with("/cmd") => {
                             let payload = action_as_command(&payload);
                             // Command dispatch by device ID prefix.
                             // Timer: handled by TimerManager (complex async countdown tasks).
@@ -230,6 +238,15 @@ impl GlueManager {
                                 group::handle_cmd(&self.state, &self.pub_bus, &device_id, &payload).await;
                             }
                         }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                            warn!("GlueManager lagged by {n} events");
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                event = changes.recv() => {
+                    match event {
                         Ok(Event::DeviceStateChanged { device_id, .. }) => {
                             // Reactive recalculation: when any device's state changes,
                             // check if it's a member of a group or source of a threshold.
@@ -243,7 +260,7 @@ impl GlueManager {
                         }
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                            warn!("GlueManager lagged by {n} events");
+                            warn!("GlueManager lagged by {n} device changes");
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
@@ -268,12 +285,26 @@ impl GlueManager {
 
     /// Recalculate groups and thresholds that depend on a changed device.
     async fn recalculate_dependents(&self, changed_device_id: &str) {
-        // Scan for group and threshold devices that reference this device.
-        // This is a linear scan — acceptable for small numbers of glue devices.
-        let devices = match self.state.list_devices().await {
-            Ok(d) => d,
-            Err(_) => return,
-        };
+        // Scan the group and threshold devices only (a key range in the
+        // store's memory), not every device: this runs on every change.
+        let mut devices = self.state.list_devices_with_prefix(group::GROUP_ID_PREFIX);
+        devices.extend(
+            self.state
+                .list_devices_with_prefix(threshold::THRESHOLD_ID_PREFIX),
+        );
+
+        if devices.is_empty() {
+            return;
+        }
+        // A group member may be recorded under its canonical name (the UI
+        // picks that form), as `group::recalculate` resolves it.
+        let canonical = self
+            .state
+            .get_device(changed_device_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|d| d.canonical_name);
 
         for dev in &devices {
             if dev.device_id.starts_with(group::GROUP_ID_PREFIX) {
@@ -281,7 +312,13 @@ impl GlueManager {
                     .attributes
                     .get("member_ids")
                     .and_then(|v| v.as_array())
-                    .map(|a| a.iter().any(|v| v.as_str() == Some(changed_device_id)))
+                    .map(|a| {
+                        a.iter().any(|v| {
+                            v.as_str().is_some_and(|m| {
+                                m == changed_device_id || canonical.as_deref() == Some(m)
+                            })
+                        })
+                    })
                     .unwrap_or(false);
                 if is_member {
                     group::recalculate(&self.state, &self.pub_bus, &dev.device_id).await;
@@ -301,14 +338,11 @@ impl GlueManager {
 
     /// Tick all schedule devices to update their active state.
     async fn tick_schedules(&self) {
-        let devices = match self.state.list_devices().await {
-            Ok(d) => d,
-            Err(_) => return,
-        };
-        for dev in &devices {
-            if dev.device_id.starts_with(schedule::SCHEDULE_ID_PREFIX) {
-                schedule::recalculate(&self.state, &self.pub_bus, &dev.device_id).await;
-            }
+        for dev in self
+            .state
+            .list_devices_with_prefix(schedule::SCHEDULE_ID_PREFIX)
+        {
+            schedule::recalculate(&self.state, &self.pub_bus, &dev.device_id).await;
         }
     }
 }
@@ -436,6 +470,7 @@ pub async fn recalculate_all_groups(state: &StateStore, pub_bus: &EventBus) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     async fn store() -> StateStore {
         let tmp = std::env::temp_dir().join(format!("hc_glue_schema_{}", uuid::Uuid::new_v4()));
@@ -452,6 +487,60 @@ mod tests {
         let mut dev = DeviceState::new(device_id, device_id, GLUE_PLUGIN_ID);
         dev.device_type = Some(device_type.to_string());
         dev
+    }
+
+    /// A member's change is announced on the public bus; the group must
+    /// follow it from there. It used to listen for it on the internal bus,
+    /// which never carries it, so groups never followed their members. The
+    /// member is recorded by canonical name, as the app records it.
+    #[tokio::test]
+    async fn a_group_follows_its_members_changes() {
+        let state = store().await;
+        let mut lamp = DeviceState::new("hue_lamp_1", "Lamp", "plugin.hue");
+        lamp.canonical_name = Some("kitchen.lamp".into());
+        lamp.attributes.insert("on".into(), json!(true));
+        state.upsert_device(&lamp).await.unwrap();
+        let mut group = glue("group_kitchen", "group");
+        group
+            .attributes
+            .insert("member_ids".into(), json!(["kitchen.lamp"]));
+        group.attributes.insert("attribute".into(), json!("on"));
+        group.attributes.insert("on".into(), json!(false));
+        state.upsert_device(&group).await.unwrap();
+
+        let internal = EventBus::new(16);
+        let public = EventBus::new(16);
+        let manager = GlueManager::new(internal, public.clone(), state.clone());
+        let task = tokio::spawn(manager.start());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        public
+            .publish(Event::DeviceStateChanged {
+                timestamp: chrono::Utc::now(),
+                device_id: "hue_lamp_1".into(),
+                device_name: None,
+                previous: [("on".to_string(), json!(false))].into(),
+                current: [("on".to_string(), json!(true))].into(),
+                changed: vec!["on".into()],
+                change: DeviceChange::homecore("test"),
+            })
+            .unwrap();
+
+        let mut on = None;
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let g = state.get_device("group_kitchen").await.unwrap().unwrap();
+            on = g.attributes.get("on").cloned();
+            if on == Some(json!(true)) {
+                break;
+            }
+        }
+        task.abort();
+        assert_eq!(
+            on,
+            Some(json!(true)),
+            "the group took in its member's change"
+        );
     }
 
     #[tokio::test]

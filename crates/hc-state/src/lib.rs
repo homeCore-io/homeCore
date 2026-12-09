@@ -536,13 +536,18 @@ impl StateStore {
 
     // --- Device registry ---
 
+    /// From memory: no disk read, so no blocking thread.
     pub async fn get_device(&self, device_id: &str) -> Result<Option<DeviceState>> {
-        let store = Arc::clone(&self.devices);
-        let id = device_id.to_string();
-        tokio::task::spawn_blocking(move || store.get(&id)).await?
+        self.devices.get(device_id)
     }
 
     pub async fn upsert_device(&self, state: &DeviceState) -> Result<()> {
+        // Most writes change only what a known device reports: kept in memory
+        // and written at the next flush (see `DeviceStore::upsert_state_only`),
+        // with nothing to announce.
+        if self.devices.upsert_state_only(state) {
+            return Ok(());
+        }
         let store = Arc::clone(&self.devices);
         let s = state.clone();
         let kind = tokio::task::spawn_blocking(move || store.upsert(&s)).await??;
@@ -577,6 +582,14 @@ impl StateStore {
     pub async fn flush_seen(&self) -> Result<usize> {
         let store = Arc::clone(&self.devices);
         tokio::task::spawn_blocking(move || store.flush_seen()).await?
+    }
+
+    /// Put device state changed only in memory on disk, in one commit (see
+    /// `DeviceStore::upsert_state_only`). Run every second, at shutdown and
+    /// before a backup.
+    pub async fn flush_devices(&self) -> Result<usize> {
+        let store = Arc::clone(&self.devices);
+        tokio::task::spawn_blocking(move || store.flush()).await?
     }
 
     // --- Removed plugin devices ---
@@ -622,9 +635,32 @@ impl StateStore {
         Ok(removed)
     }
 
+    /// From memory: no disk read, so no blocking thread.
     pub async fn list_devices(&self) -> Result<Vec<DeviceState>> {
-        let store = Arc::clone(&self.devices);
-        tokio::task::spawn_blocking(move || store.list()).await?
+        self.devices.list()
+    }
+
+    /// Every device, shared with the store's memory instead of copied: for
+    /// readers that only look (listing every device copied ~200 records).
+    pub fn list_devices_shared(&self) -> Vec<Arc<DeviceState>> {
+        self.devices.list_shared()
+    }
+
+    /// One device, shared with the store's memory instead of copied: for
+    /// readers that only look, such as a rule naming a device in its log.
+    pub fn get_device_shared(&self, device_id: &str) -> Option<Arc<DeviceState>> {
+        self.devices.get_shared(device_id)
+    }
+
+    /// The devices whose id starts with `prefix` (glue's `group_`, …), from
+    /// memory, without copying the others.
+    pub fn list_devices_with_prefix(&self, prefix: &str) -> Vec<DeviceState> {
+        self.devices.list_prefix(prefix)
+    }
+
+    /// How many devices there are, without copying them.
+    pub fn device_count(&self) -> usize {
+        self.devices.count()
     }
 
     // --- Device schemas ---
@@ -644,14 +680,11 @@ impl StateStore {
         &self,
         device_id: &str,
     ) -> Result<Option<hc_types::DeviceSchema>> {
-        let store = Arc::clone(&self.schemas);
-        let id = device_id.to_string();
-        tokio::task::spawn_blocking(move || store.get(&id)).await?
+        self.schemas.get(device_id)
     }
 
     pub async fn list_device_schemas(&self) -> Result<Vec<(String, hc_types::DeviceSchema)>> {
-        let store = Arc::clone(&self.schemas);
-        tokio::task::spawn_blocking(move || store.list()).await?
+        self.schemas.list()
     }
 
     pub async fn delete_device_schema(&self, device_id: &str) -> Result<bool> {

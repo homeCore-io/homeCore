@@ -62,7 +62,7 @@ services:
     image: eclipse-mosquitto:2
     profiles: ["setup"]
     entrypoint: ["/bin/sh", "-c"]
-    command: "bash /mosquitto/config/passwd.setup.sh"
+    command: "sh /mosquitto/config/passwd.setup.sh"
     volumes:
       - ./mosquitto-config:/mosquitto/config
 
