@@ -10892,7 +10892,6 @@ mod system_status_tests {
 mod hold_rules_tests {
     use super::*;
     use std::sync::Arc;
-    use tokio::sync::RwLock;
 
     fn rule(id: Uuid, name: &str) -> Rule {
         serde_json::from_value(json!({
@@ -10917,8 +10916,8 @@ mod hold_rules_tests {
         .unwrap();
         let id = Uuid::new_v4();
         let loaded = rule(id, "Garage close");
-        let source = Arc::new(RwLock::new(vec![loaded.clone()]));
-        let live = Arc::new(RwLock::new(vec![loaded.clone()]));
+        let source = Arc::new(hc_core::RuleSet::new(vec![loaded.clone()]));
+        let live = Arc::new(hc_core::RuleSet::new(vec![loaded.clone()]));
         let s = AppState::new(crate::AppStateParams {
             source_rules_handle: Some(Arc::clone(&source)),
             rules_handle: Some(Arc::clone(&live)),

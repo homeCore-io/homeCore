@@ -8,12 +8,11 @@ use hc_api::rule_file_store::RuleFileStore;
 use hc_api::{AppState, AppStateParams};
 use hc_auth::{JwtService, Role};
 use hc_core::EventBus;
+use hc_core::RuleSet;
 use hc_state::StateStore;
 use hc_types::device::DeviceState;
-use hc_types::rule::Rule;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
 fn free_port() -> u16 {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -23,8 +22,8 @@ fn free_port() -> u16 {
 struct Harness {
     base: String,
     token: String,
-    source: Arc<RwLock<Vec<Rule>>>,
-    compiled: Arc<RwLock<Vec<Rule>>>,
+    source: Arc<RuleSet>,
+    compiled: Arc<RuleSet>,
     _rules_dir: tempfile::TempDir,
     _db: tempfile::TempDir,
     _shutdown: tokio::sync::watch::Sender<bool>,
@@ -106,8 +105,8 @@ async fn harness() -> anyhow::Result<Harness> {
     let token = jwt.issue(&uid.to_string(), "root", Role::Admin, 0)?;
 
     let rules_dir = tempfile::tempdir()?;
-    let source: Arc<RwLock<Vec<Rule>>> = Arc::new(RwLock::new(Vec::new()));
-    let compiled: Arc<RwLock<Vec<Rule>>> = Arc::new(RwLock::new(Vec::new()));
+    let source: Arc<RuleSet> = Arc::new(RuleSet::new(Vec::new()));
+    let compiled: Arc<RuleSet> = Arc::new(RuleSet::new(Vec::new()));
     let state = AppState::new(AppStateParams {
         source_rules_handle: Some(Arc::clone(&source)),
         rules_handle: Some(Arc::clone(&compiled)),

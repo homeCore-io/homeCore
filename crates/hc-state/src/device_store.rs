@@ -188,6 +188,11 @@ impl DeviceStore {
             .map(|s| DeviceState::clone(s)))
     }
 
+    /// One device, shared with the store's memory rather than copied.
+    pub fn get_shared(&self, device_id: &str) -> Option<Arc<DeviceState>> {
+        self.cache.read().unwrap().get(device_id).cloned()
+    }
+
     /// Every device, shared with the store's memory rather than copied: for
     /// readers that only look. See [`list`](Self::list) for owned copies.
     pub fn list_shared(&self) -> Vec<Arc<DeviceState>> {

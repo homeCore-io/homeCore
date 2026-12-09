@@ -775,7 +775,7 @@ async fn main() -> Result<()> {
         rules
     };
 
-    let source_rules_handle = Arc::new(tokio::sync::RwLock::new(rules.clone()));
+    let source_rules_handle = Arc::new(hc_core::RuleSet::new(rules.clone()));
     let rules = rule_resolver::compile_rules_for_store(&store, rules).await?;
 
     let modes_path = base_dir.join("config").join("modes.toml");

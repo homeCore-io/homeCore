@@ -21,12 +21,13 @@
 //! `execute_actions_inner` checks the flag before dispatching the next action.
 //! This propagates through all nested loops and recursive calls.
 
+use crate::live_devices::LiveDevices;
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use dashmap::DashMap;
 use hc_mqtt_client::PublishHandle;
 use hc_notify::NotificationService;
-use hc_scripting::{EffectsBuf, ScriptRuntime, ScriptSideEffect};
+use hc_scripting::{DeviceSnapshot, EffectsBuf, ScriptRuntime, ScriptSideEffect};
 use hc_state::StateStore;
 use hc_types::device::{with_command_change_metadata, DeviceChange};
 use hc_types::event::Event;
@@ -38,7 +39,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
 use tracing::{debug, error, info, trace, warn};
 use uuid::Uuid;
 
@@ -127,18 +127,13 @@ async fn device_log_name(state: Option<&StateStore>, device_id: &str) -> String 
         return device_id.to_string();
     };
 
-    match store.get_device(device_id).await {
-        Ok(Some(device)) => device
+    match store.get_device_shared(device_id) {
+        Some(device) => device
             .canonical_name
-            .or({
-                if device.name.is_empty() {
-                    None
-                } else {
-                    Some(device.name)
-                }
-            })
+            .clone()
+            .or_else(|| (!device.name.is_empty()).then(|| device.name.clone()))
             .unwrap_or_else(|| device_id.to_string()),
-        _ => device_id.to_string(),
+        None => device_id.to_string(),
     }
 }
 
@@ -401,7 +396,7 @@ pub type CaptureStore = Arc<DashMap<(Uuid, String), HashMap<String, HashMap<Stri
 pub type Judge = Arc<
     dyn Fn(
             Condition,
-            Arc<HashMap<String, JsonValue>>,
+            DeviceSnapshot,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send>>
         + Send
         + Sync,
@@ -420,7 +415,7 @@ pub struct ExecutorContext {
     pub event_bus: Option<EventBus>,
     /// Live device attribute cache — used by `WaitForExpression` for fresh reads
     /// and by `RunRuleActions` to build a current snapshot for the called rule.
-    pub device_cache: Arc<DashMap<String, HashMap<String, JsonValue>>>,
+    pub device_cache: Arc<LiveDevices>,
     /// Registry of active cancellable delays.
     /// Key format: `"{rule_id}/{cancel_key}#{uuid}"`, or `"{rule_id}/auto_{uuid}"`.
     pub delay_registry: Arc<DashMap<String, Arc<tokio::sync::Notify>>>,
@@ -431,7 +426,7 @@ pub struct ExecutorContext {
     /// Private boolean store.  Key: `(rule_id, boolean_name)`.
     pub priv_bools: Arc<DashMap<(Uuid, String), bool>>,
     /// Live rule set — used by `RunRuleActions` to locate target rules.
-    pub rules_handle: Arc<RwLock<Vec<hc_types::rule::Rule>>>,
+    pub rules_handle: Arc<crate::RuleSet>,
     /// Context extracted from the triggering event.
     pub trigger_ctx: TriggerContext,
     /// ID of the rule currently executing.
@@ -480,7 +475,7 @@ impl ExecutorContext {
             notify: None,
             plugin_files: Default::default(),
             event_bus: None,
-            device_cache: Arc::new(DashMap::new()),
+            device_cache: Arc::new(LiveDevices::new()),
             delay_registry: Arc::new(DashMap::new()),
             pause_state: Arc::new(DashMap::new()),
             rule_vars: Arc::new(DashMap::new()),
@@ -488,7 +483,7 @@ impl ExecutorContext {
             capture_store: Arc::new(DashMap::new()),
             hub_vars: Arc::new(DashMap::new()),
             state: None,
-            rules_handle: Arc::new(RwLock::new(vec![])),
+            rules_handle: Arc::new(crate::RuleSet::new(vec![])),
             trigger_ctx: TriggerContext::default(),
             rule_id: Uuid::nil(),
             rule_name: "test".into(),
@@ -509,33 +504,6 @@ impl ExecutorContext {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Build a script-ready device snapshot from the live DashMap cache.
-///
-/// Called by `WaitForExpression` and `RunRuleActions` when they need a fresh
-/// view of device state rather than the snapshot built at rule-fire time.
-///
-/// Returns an `Arc` so the snapshot can be shared cheaply between the async
-/// task that builds it and the `spawn_blocking` tasks that read it.
-fn snapshot_from_cache(
-    cache: &DashMap<String, HashMap<String, JsonValue>>,
-) -> Arc<HashMap<String, JsonValue>> {
-    Arc::new(
-        cache
-            .iter()
-            .map(|entry| {
-                let attrs = JsonValue::Object(
-                    entry
-                        .value()
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect(),
-                );
-                (entry.key().clone(), attrs)
-            })
-            .collect(),
-    )
-}
-
 /// Promote an f64 to the most compact JSON number type.
 fn to_json_number(f: f64) -> JsonValue {
     if f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
@@ -555,7 +523,7 @@ fn to_json_number(f: f64) -> JsonValue {
 ///
 /// `snapshot` is a frozen-at-fire-time view of device state used by Rhai
 /// scripts.  It stays consistent across all script evaluations within one
-/// rule firing. `ctx.device_cache` (the live DashMap) is used by
+/// rule firing. `ctx.device_cache` (the devices as they are now) is used by
 /// `WaitForExpression`, `RunRuleActions` and the repeat loops, which need
 /// device states as they are now.
 ///
@@ -564,7 +532,7 @@ fn to_json_number(f: f64) -> JsonValue {
 pub async fn execute_actions(
     actions: Vec<RuleAction>,
     ctx: Arc<ExecutorContext>,
-    snapshot: Arc<HashMap<String, JsonValue>>,
+    snapshot: DeviceSnapshot,
 ) -> Result<()> {
     execute_actions_at(actions, ctx, snapshot, 0).await
 }
@@ -574,7 +542,7 @@ pub async fn execute_actions(
 async fn execute_actions_at(
     actions: Vec<RuleAction>,
     ctx: Arc<ExecutorContext>,
-    snapshot: Arc<HashMap<String, JsonValue>>,
+    snapshot: DeviceSnapshot,
     call_depth: u32,
 ) -> Result<()> {
     let total = actions.len();
@@ -650,12 +618,12 @@ fn mirrored(state: &JsonValue, trigger: &TriggerContext) -> JsonValue {
 /// as they were when the rule fired.
 async fn if_passes(
     check: &IfCheck,
-    snapshot: &Arc<HashMap<String, JsonValue>>,
+    snapshot: &DeviceSnapshot,
     judge: Option<&Judge>,
 ) -> Result<bool> {
     match check {
         IfCheck::Script(script) => {
-            let snap = Arc::clone(snapshot);
+            let snap = snapshot.clone();
             let script = script.clone();
             tokio::task::spawn_blocking(move || {
                 ScriptRuntime::new_with_devices(snap).eval_condition(&script)
@@ -663,7 +631,7 @@ async fn if_passes(
             .await?
         }
         IfCheck::Check(cond) => match judge {
-            Some(judge) => judge((**cond).clone(), Arc::clone(snapshot)).await,
+            Some(judge) => judge((**cond).clone(), snapshot.clone()).await,
             None => check_passes(cond, snapshot),
         },
     }
@@ -671,7 +639,7 @@ async fn if_passes(
 
 /// A structured check inside if/otherwise (E3). The kinds that need only the
 /// devices and the clock; the rest belong in a rule's own conditions.
-fn check_passes(cond: &Condition, snapshot: &Arc<HashMap<String, JsonValue>>) -> Result<bool> {
+fn check_passes(cond: &Condition, snapshot: &DeviceSnapshot) -> Result<bool> {
     Ok(match cond {
         Condition::DeviceState {
             device_id,
@@ -699,7 +667,7 @@ fn check_passes(cond: &Condition, snapshot: &Arc<HashMap<String, JsonValue>>) ->
             }
         }
         Condition::ScriptExpression { script } => {
-            ScriptRuntime::new_with_devices(Arc::clone(snapshot)).eval_condition(script)?
+            ScriptRuntime::new_with_devices(snapshot.clone()).eval_condition(script)?
         }
         Condition::And { conditions } => {
             for c in conditions {
@@ -742,7 +710,7 @@ fn check_passes(cond: &Condition, snapshot: &Arc<HashMap<String, JsonValue>>) ->
 fn execute_actions_inner(
     actions: Vec<Action>,
     ctx: Arc<ExecutorContext>,
-    snapshot: Arc<HashMap<String, JsonValue>>,
+    snapshot: DeviceSnapshot,
     call_depth: u32,
 ) -> BoxFut {
     Box::pin(async move {
@@ -771,7 +739,7 @@ async fn execute_one(
     idx: usize,
     total: usize,
     ctx: Arc<ExecutorContext>,
-    snapshot: Arc<HashMap<String, JsonValue>>,
+    snapshot: DeviceSnapshot,
     call_depth: u32,
 ) -> Result<()> {
     let label = format!("action[{}/{}]", idx + 1, total);
@@ -977,7 +945,7 @@ async fn run_room_lights(ctx: &Arc<ExecutorContext>, name: &str, on: bool) -> Re
 fn run_single_action(
     action: Action,
     ctx: Arc<ExecutorContext>,
-    snapshot: Arc<HashMap<String, JsonValue>>,
+    snapshot: DeviceSnapshot,
     call_depth: u32,
 ) -> BoxFut {
     Box::pin(async move {
@@ -1064,12 +1032,12 @@ fn run_single_action(
                     execute_actions_inner(
                         actions.clone(),
                         Arc::clone(&ctx),
-                        snapshot_from_cache(&ctx.device_cache),
+                        ctx.device_cache.snapshot(),
                         call_depth,
                     )
                     .await?;
                     let cond_script = condition.clone();
-                    let snap = snapshot_from_cache(&ctx.device_cache);
+                    let snap = ctx.device_cache.snapshot();
                     let done = tokio::task::spawn_blocking(move || {
                         ScriptRuntime::new_with_devices(snap).eval_condition(&cond_script)
                     })
@@ -1116,10 +1084,10 @@ fn run_single_action(
                         break;
                     }
                     // Device states as they are now, not when the rule fired.
-                    let snap = snapshot_from_cache(&ctx.device_cache);
+                    let snap = ctx.device_cache.snapshot();
                     let cond = condition.clone();
                     let passes = tokio::task::spawn_blocking({
-                        let snap = Arc::clone(&snap);
+                        let snap = snap.clone();
                         move || ScriptRuntime::new_with_devices(snap).eval_condition(&cond)
                     })
                     .await??;
@@ -1636,7 +1604,7 @@ fn run_single_action(
                             warnings: ctx.warnings.clone(),
                             confirm: ctx.confirm.clone(),
                         });
-                        let sub_snapshot = snapshot_from_cache(&ctx.device_cache);
+                        let sub_snapshot = ctx.device_cache.snapshot();
                         // Use execute_actions so per-action enabled flags are respected.
                         execute_actions_at(target_actions, sub_ctx, sub_snapshot, call_depth + 1)
                             .await?;
@@ -2353,7 +2321,7 @@ fn run_single_action(
                 let wait_fut = async move {
                     let mut hold_start: Option<Instant> = None;
                     loop {
-                        let snap = snapshot_from_cache(&device_cache);
+                        let snap = device_cache.snapshot();
                         let expr = expression.clone();
                         let result = tokio::task::spawn_blocking(move || {
                             ScriptRuntime::new_with_devices(snap).eval_condition(&expr)
@@ -2848,7 +2816,7 @@ mod alert_step_tests {
             },
             actions: vec![Action::PressAlert { alert_id: None }],
         };
-        execute_actions_inner(vec![step], Arc::clone(&ctx), Arc::new(HashMap::new()), 0)
+        execute_actions_inner(vec![step], Arc::clone(&ctx), DeviceSnapshot::new(), 0)
             .await
             .unwrap();
         let sent = commands(&mut rx);
@@ -2869,7 +2837,7 @@ mod alert_step_tests {
         execute_actions_inner(
             vec![Action::PressAlert { alert_id: None }],
             Arc::clone(&ctx),
-            Arc::new(HashMap::new()),
+            DeviceSnapshot::new(),
             0,
         )
         .await
@@ -2893,7 +2861,7 @@ mod alert_step_tests {
             timeout_secs: 0,
             otherwise: vec![Action::ExitRule],
         };
-        execute_actions_inner(vec![step], Arc::clone(&ctx), Arc::new(HashMap::new()), 0)
+        execute_actions_inner(vec![step], Arc::clone(&ctx), DeviceSnapshot::new(), 0)
             .await
             .unwrap();
         assert!(
@@ -2908,7 +2876,7 @@ mod alert_step_tests {
             timeout_secs: 5,
             otherwise: vec![Action::ExitRule],
         };
-        execute_actions_inner(vec![step], Arc::clone(&ctx), Arc::new(HashMap::new()), 0)
+        execute_actions_inner(vec![step], Arc::clone(&ctx), DeviceSnapshot::new(), 0)
             .await
             .unwrap();
         assert!(!ctx.exit_flag.load(Ordering::SeqCst));
@@ -2926,7 +2894,7 @@ mod alert_step_tests {
         let run = tokio::spawn(execute_actions_inner(
             vec![step],
             Arc::clone(&ctx),
-            Arc::new(HashMap::new()),
+            DeviceSnapshot::new(),
             0,
         ));
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2953,7 +2921,7 @@ mod alert_step_tests {
         execute_actions_inner(
             vec![Action::AcknowledgeAlert { alert_id: None }],
             Arc::clone(&ctx),
-            Arc::new(HashMap::new()),
+            DeviceSnapshot::new(),
             0,
         )
         .await
@@ -2975,8 +2943,8 @@ mod alert_step_tests {
 mod tests {
     use super::*;
 
-    pub(super) fn empty_snapshot() -> Arc<HashMap<String, JsonValue>> {
-        Arc::new(HashMap::new())
+    pub(super) fn empty_snapshot() -> DeviceSnapshot {
+        DeviceSnapshot::new()
     }
 
     fn check(json: serde_json::Value) -> IfCheck {
@@ -2985,7 +2953,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_if_asks_checks_as_well_as_scripts() {
-        let snap = Arc::new(HashMap::from([
+        let snap = DeviceSnapshot::from(HashMap::from([
             (
                 "door".to_string(),
                 serde_json::json!({ "open": true, "battery": 40 }),
@@ -2993,7 +2961,7 @@ mod tests {
             ("mode_night".to_string(), serde_json::json!({ "on": false })),
         ]));
         let yes = |j| {
-            let s = Arc::clone(&snap);
+            let s = snap.clone();
             async move { if_passes(&check(j), &s, None).await.unwrap() }
         };
         assert!(yes(serde_json::json!({ "DeviceState": { "device_id": "door", "attribute": "open", "op": "Eq", "value": true } })).await);
@@ -3064,7 +3032,7 @@ mod tests {
                 })
             })
         });
-        let snap = Arc::new(HashMap::new());
+        let snap = DeviceSnapshot::new();
         let ask = |v: &str| {
             serde_json::from_value::<IfCheck>(serde_json::json!(
                 { "HubVariable": { "name": "alarm", "op": "Eq", "value": v } }
@@ -3205,7 +3173,7 @@ mod tests {
         .unwrap();
         let actions = rule.actions.clone();
         let ctx = Arc::new(ExecutorContext {
-            rules_handle: Arc::new(RwLock::new(vec![rule])),
+            rules_handle: Arc::new(crate::RuleSet::new(vec![rule])),
             ..Arc::try_unwrap(ExecutorContext::for_test()).ok().unwrap()
         });
         tokio::time::timeout(
@@ -3610,7 +3578,7 @@ mod picture_tests {
         execute_actions_inner(
             vec![notify(Some("cam"))],
             Arc::clone(&ctx),
-            Arc::new(HashMap::new()),
+            DeviceSnapshot::new(),
             0,
         )
         .await
@@ -3634,7 +3602,7 @@ mod picture_tests {
         execute_actions_inner(
             vec![notify(Some("cam"))],
             Arc::clone(&ctx),
-            Arc::new(HashMap::new()),
+            DeviceSnapshot::new(),
             0,
         )
         .await
@@ -3692,7 +3660,7 @@ mod room_step_tests {
                 room: "living room".into(),
             }],
             Arc::clone(&ctx),
-            Arc::new(HashMap::new()),
+            DeviceSnapshot::new(),
             0,
         )
         .await
@@ -3749,7 +3717,7 @@ mod room_step_tests {
                 },
             ],
             Arc::clone(&ctx),
-            Arc::new(HashMap::new()),
+            DeviceSnapshot::new(),
             0,
         )
         .await
@@ -4005,7 +3973,7 @@ mod scene_step_tests {
                 default_scene_id: Some(gone),
             })],
             Arc::new(ctx),
-            Arc::new(HashMap::new()),
+            DeviceSnapshot::new(),
         )
         .await
         .unwrap();

@@ -44,6 +44,9 @@ use tracing::debug;
 /// Re-export of `rhai::AST` so downstream crates can cache compiled scripts
 /// without taking a direct dependency on the `rhai` crate.
 pub use rhai::AST;
+pub use snapshot::DeviceSnapshot;
+
+mod snapshot;
 
 // ---------------------------------------------------------------------------
 // Side-effect collection — bridges sync Rhai → async executor
@@ -79,6 +82,29 @@ pub type EffectsBuf = Arc<Mutex<Vec<ScriptSideEffect>>>;
 // ScriptRuntime
 // ---------------------------------------------------------------------------
 
+/// Rhai's standard library, built once. `Engine::new` builds it afresh for
+/// every engine, and a runtime is made for every script a rule evaluates:
+/// that was most of a script condition's cost.
+static STANDARD_LIBRARY: std::sync::LazyLock<rhai::Shared<rhai::Module>> =
+    std::sync::LazyLock::new(|| {
+        use rhai::packages::Package;
+        rhai::packages::StandardPackage::new().as_shared_module()
+    });
+
+/// An engine as `Engine::new` makes one, sharing the standard library.
+fn base_engine() -> Engine {
+    let mut engine = Engine::new_raw();
+    engine.register_global_module(STANDARD_LIBRARY.clone());
+    engine.set_module_resolver(rhai::module_resolvers::FileModuleResolver::new());
+    engine.on_print(|text| println!("{text}"));
+    engine.on_debug(|text, source, pos| match (source, pos.is_none()) {
+        (Some(source), _) => println!("{source} @ {pos:?} | {text}"),
+        (None, true) => println!("{text}"),
+        (None, false) => println!("{pos:?} | {text}"),
+    });
+    engine
+}
+
 /// A configured Rhai engine ready to evaluate homeCore scripts.
 pub struct ScriptRuntime {
     engine: Engine,
@@ -87,34 +113,26 @@ pub struct ScriptRuntime {
 impl ScriptRuntime {
     /// Runtime without device state or side-effect support.
     pub fn new() -> Self {
-        Self::new_with_devices(Arc::new(HashMap::new()))
+        Self::new_with_devices(DeviceSnapshot::new())
     }
 
     /// Runtime with a device-state snapshot injected as `device_state(id)`.
     ///
-    /// Takes the snapshot by `Arc` so callers that fire several rules off the
-    /// same snapshot (or nest script evaluations during action execution) can
-    /// share one allocation instead of cloning the full device map each time.
-    pub fn new_with_devices(devices: Arc<HashMap<String, JsonValue>>) -> Self {
-        let mut engine = Engine::new();
+    /// A device is turned into a Rhai map only when a script asks for it:
+    /// converting the whole house for every evaluation cost time in
+    /// proportion to the number of devices, for scripts that read one or two.
+    pub fn new_with_devices(devices: DeviceSnapshot) -> Self {
+        let mut engine = base_engine();
         engine.set_max_operations(100_000);
         engine.set_max_call_levels(32);
         engine.set_max_string_size(1024 * 64);
         engine.set_max_array_size(4096);
         engine.set_max_map_size(1024);
 
-        // Build Rhai-native device snapshot for zero-copy lookups.
-        let rhai_devices: Arc<rhai::Map> = Arc::new(
-            devices
-                .iter()
-                .map(|(id, attrs)| (id.clone().into(), json_to_dynamic(attrs.clone())))
-                .collect(),
-        );
-
         engine.register_fn("device_state", move |id: &str| -> rhai::Map {
-            rhai_devices
+            devices
                 .get(id)
-                .and_then(|d| d.clone().try_cast::<rhai::Map>())
+                .and_then(|d| json_to_dynamic(d.clone()).try_cast::<rhai::Map>())
                 .unwrap_or_default()
         });
 
@@ -543,7 +561,7 @@ mod tests {
             "yolink_abc".to_string(),
             json!({ "locked": true, "battery": 75 }),
         );
-        let rt = ScriptRuntime::new_with_devices(Arc::new(devices));
+        let rt = ScriptRuntime::new_with_devices(devices.into());
         assert!(rt
             .eval_condition(r#"device_state("yolink_abc")["locked"] == true"#)
             .unwrap());
@@ -554,7 +572,7 @@ mod tests {
 
     #[test]
     fn device_state_unknown_returns_empty_map() {
-        let rt = ScriptRuntime::new_with_devices(Arc::new(HashMap::new()));
+        let rt = ScriptRuntime::new_with_devices(DeviceSnapshot::new());
         assert!(rt
             .eval_condition(r#"device_state("no_such_device").is_empty()"#)
             .unwrap());
@@ -577,7 +595,7 @@ mod tests {
     #[test]
     fn side_effects_collected() {
         let buf: EffectsBuf = Arc::new(Mutex::new(Vec::new()));
-        let rt = ScriptRuntime::new_with_devices(Arc::new(HashMap::new()))
+        let rt = ScriptRuntime::new_with_devices(DeviceSnapshot::new())
             .with_side_effects(Arc::clone(&buf));
         let _ = rt
             .run_action(

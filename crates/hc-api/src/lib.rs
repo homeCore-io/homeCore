@@ -15,10 +15,10 @@ use axum::{
 /// with larger archives can edit this constant.
 const RESTORE_BODY_LIMIT_BYTES: usize = 500 * 1024 * 1024;
 use hc_auth::JwtService;
+use hc_core::RuleSet;
 use hc_core::{CalendarHandle, EventBus};
 use hc_mqtt_client::PublishHandle;
 use hc_state::StateStore;
-use hc_types::rule::Rule;
 use ipnet::IpNet;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -327,12 +327,12 @@ pub struct AppState {
     pub raw_bus: EventBus,
     pub publish: Option<PublishHandle>,
     /// Live source rule set exactly as authored on disk/API input.
-    pub source_rules_handle: Option<Arc<RwLock<Vec<Rule>>>>,
+    pub source_rules_handle: Option<Arc<RuleSet>>,
     /// Live rule set — source of truth for the rule engine and all API reads.
     /// Updated atomically by the API and by the hot-reload watcher.
     /// This handle contains compiled rules with device references resolved to
     /// concrete device IDs for execution.
-    pub rules_handle: Option<Arc<RwLock<Vec<Rule>>>>,
+    pub rules_handle: Option<Arc<RuleSet>>,
     /// Write-through file store for automation rules.
     pub rule_file_store: Option<RuleFileStore>,
     /// In-memory plugin registry (plugin_id → record).
@@ -802,8 +802,8 @@ pub struct AppStateParams {
     /// `event_bus`, which is what a single-bus test harness wants.
     pub raw_bus: Option<EventBus>,
     pub publish: Option<PublishHandle>,
-    pub source_rules_handle: Option<Arc<RwLock<Vec<Rule>>>>,
-    pub rules_handle: Option<Arc<RwLock<Vec<Rule>>>>,
+    pub source_rules_handle: Option<Arc<RuleSet>>,
+    pub rules_handle: Option<Arc<RuleSet>>,
     pub rule_file_store: Option<RuleFileStore>,
     pub whitelist: Vec<IpNet>,
     pub modes_path: Option<std::path::PathBuf>,
