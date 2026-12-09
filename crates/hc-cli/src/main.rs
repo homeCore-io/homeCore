@@ -733,6 +733,11 @@ fn cmd_broker_gen_mosquitto(
          listener {listener_port}\n\
          protocol mqtt\n\
          \n\
+         # Send each message at once. Off (Mosquitto's default), messages\n\
+         # arriving faster than ~20 a second waited up to 40 ms for the one\n\
+         # before to be acknowledged, and automations with them.\n\
+         set_tcp_nodelay true\n\
+         \n\
          # Require authn. Anonymous connections are rejected.\n\
          allow_anonymous false\n\
          password_file /mosquitto/config/passwd\n\
@@ -1439,5 +1444,29 @@ mod truncate_tests {
         assert_eq!(truncate("Salle à manger lumière", 10), "Salle à m…");
         assert_eq!(truncate("short", 10), "short");
         assert_eq!(truncate("ééééé", 5), "ééééé");
+    }
+}
+
+#[cfg(test)]
+mod mosquitto_tests {
+    /// The generated broker sends each message at once: Mosquitto's default
+    /// (Nagle on) held messages arriving faster than ~20 a second for up to
+    /// 40 ms, and every automation they started with them.
+    #[test]
+    fn the_generated_broker_sends_each_message_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("homecore.toml");
+        std::fs::write(
+            &config,
+            "[broker]\n[[broker.clients]]\nid = \"internal.core\"\npassword = \"x\"\nallow_pub = [\"homecore/#\"]\nallow_sub = [\"homecore/#\"]\n",
+        )
+        .unwrap();
+        let out = dir.path().join("out");
+        super::cmd_broker_gen_mosquitto(&config, &out, 1883, false).unwrap();
+        let conf = std::fs::read_to_string(out.join("mosquitto.conf")).unwrap();
+        assert!(
+            conf.lines().any(|l| l.trim() == "set_tcp_nodelay true"),
+            "{conf}"
+        );
     }
 }
