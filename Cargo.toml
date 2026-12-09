@@ -10,6 +10,9 @@
 
 [workspace]
 resolver = "2"
+# vendor/ holds patched copies of dependencies (see [patch.crates-io] below):
+# not ours to test or lint.
+exclude = ["vendor"]
 members = [
     "homecore",
     "sdk/rust",
@@ -109,3 +112,11 @@ codegen-units = 1
 # 'expected hc_types::Capabilities, found Capabilities'. The patch forced them
 # together. Now every one of those edges is a path dependency inside this
 # workspace, so there is nothing to unify.
+
+# The one patch since then is a different kind: a fix to a dependency, not a
+# second copy of our own code. rumqttd never sets TCP_NODELAY, so messages
+# arriving faster than ~20/s waited in batches up to 40 ms apart — automations
+# included. vendor/rumqttd is 0.20.0 with that one change; see its HOMECORE.md
+# for the numbers and when to drop it.
+[patch.crates-io]
+rumqttd = { path = "vendor/rumqttd" }
