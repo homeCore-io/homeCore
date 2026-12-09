@@ -2129,7 +2129,7 @@ pub async fn list_modes(State(s): State<AppState>, _: DevicesRead) -> impl IntoR
             );
         }
     };
-    let devices = s.store.list_devices().await.unwrap_or_default();
+    let devices = s.store.list_devices_shared();
     let definitions = match load_mode_definitions(&s) {
         Ok(definitions) => definitions,
         Err(e) => {
@@ -2142,7 +2142,7 @@ pub async fn list_modes(State(s): State<AppState>, _: DevicesRead) -> impl IntoR
     let result: Vec<Value> = configs
         .into_iter()
         .map(|cfg| {
-            let state = devices.iter().find(|d| d.device_id == cfg.id);
+            let state = devices.iter().find(|d| d.device_id == cfg.id).map(|d| &**d);
             let definition = definitions.iter().find(|def| def.mode_id == cfg.id);
             json!({ "config": cfg, "state": state, "definition": definition })
         })
@@ -2868,16 +2868,21 @@ pub async fn list_automations(
     _: AutomationsRead,
     Query(params): Query<AutomationListQuery>,
 ) -> impl IntoResponse {
-    let devices = match s.store.list_devices().await {
-        Ok(devices) => devices,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                HeaderMap::new(),
-                Json(json!({ "error": e.to_string() })),
-            )
-                .into_response();
+    // Only the `device_id` filter needs the devices.
+    let devices = if params.device_id.is_some() {
+        match s.store.list_devices().await {
+            Ok(devices) => devices,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    HeaderMap::new(),
+                    Json(json!({ "error": e.to_string() })),
+                )
+                    .into_response();
+            }
         }
+    } else {
+        Vec::new()
     };
 
     match &s.source_rules_handle {

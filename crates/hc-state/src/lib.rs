@@ -640,6 +640,12 @@ impl StateStore {
         self.devices.list()
     }
 
+    /// Every device, shared with the store's memory instead of copied: for
+    /// readers that only look (listing every device copied ~200 records).
+    pub fn list_devices_shared(&self) -> Vec<Arc<DeviceState>> {
+        self.devices.list_shared()
+    }
+
     /// The devices whose id starts with `prefix` (glue's `group_`, …), from
     /// memory, without copying the others.
     pub fn list_devices_with_prefix(&self, prefix: &str) -> Vec<DeviceState> {
