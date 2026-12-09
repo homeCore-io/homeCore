@@ -626,6 +626,12 @@ impl StateStore {
         self.devices.list()
     }
 
+    /// The devices whose id starts with `prefix` (glue's `group_`, …), from
+    /// memory, without copying the others.
+    pub fn list_devices_with_prefix(&self, prefix: &str) -> Vec<DeviceState> {
+        self.devices.list_prefix(prefix)
+    }
+
     /// How many devices there are, without copying them.
     pub fn device_count(&self) -> usize {
         self.devices.count()

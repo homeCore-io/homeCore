@@ -171,6 +171,19 @@ impl DeviceStore {
         Ok(cached.map(|state| self.with_seen(&state)))
     }
 
+    /// The devices whose id starts with `prefix`, without copying the rest.
+    pub fn list_prefix(&self, prefix: &str) -> Vec<DeviceState> {
+        let cached: Vec<Arc<DeviceState>> = self
+            .cache
+            .read()
+            .unwrap()
+            .range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
+            .take_while(|(id, _)| id.starts_with(prefix))
+            .map(|(_, state)| Arc::clone(state))
+            .collect();
+        cached.iter().map(|state| self.with_seen(state)).collect()
+    }
+
     /// How many devices there are.
     pub fn count(&self) -> usize {
         self.cache.read().unwrap().len()
