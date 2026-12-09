@@ -33,6 +33,7 @@ pub mod conformance;
 pub mod device_actions;
 pub mod mqtt_log_layer;
 mod not_answering;
+mod session;
 mod stopping;
 pub mod streaming;
 mod sub_acks;
@@ -121,6 +122,7 @@ use tracing::{debug, error, info, warn};
 
 pub use api_access::{ApiAccess, Caller};
 pub use not_answering::NotAnswering;
+pub use session::{command_of, Manifest, MqttDriver, Session};
 pub use stopping::{StopFuture, StopHandler};
 pub use streaming::{StreamContext, StreamingAction};
 pub use supervised::SUPERVISED_ENV;
@@ -1557,6 +1559,64 @@ impl PluginClient {
         })
     }
 
+    /// Connect with the service's own MQTT options: its client id, Last
+    /// Will, keep-alive, credentials or session settings, which are used as
+    /// given. The SDK adds only `TCP_NODELAY`, and claims the plugin id for
+    /// that broker as [`connect`](Self::connect) does (two clients with one
+    /// id in a process push each other off the broker).
+    ///
+    /// For a service that handles its own messages, go on with
+    /// [`start_mqtt`](Self::start_mqtt).
+    pub fn with_mqtt_options(
+        plugin_id: impl Into<String>,
+        options: MqttOptions,
+        queue_capacity: usize,
+    ) -> Result<Self> {
+        let plugin_id = plugin_id.into();
+        let (host, port) = options.broker_address();
+        let live = telemetry::claim(&plugin_id, &host, port)?;
+        let (client, mut eventloop) = AsyncClient::new(options, queue_capacity.max(1));
+        let mut network = rumqttc::NetworkOptions::new();
+        network.set_tcp_nodelay(true);
+        eventloop.set_network_options(network);
+        info!(plugin_id = %plugin_id, "Plugin connecting");
+        Ok(Self {
+            client,
+            eventloop,
+            config: PluginConfig {
+                broker_host: host,
+                broker_port: port,
+                plugin_id,
+                password: String::new(),
+            },
+            subscriptions: Arc::new(Mutex::new(HashSet::new())),
+            devices: Arc::new(Mutex::new(DeviceTrackerInner::default())),
+            notices: Arc::new(Mutex::new(Vec::new())),
+            alerts: Arc::new(Mutex::new(Default::default())),
+            telemetry: telemetry::Telemetry::new(),
+            _live: live,
+        })
+    }
+
+    /// Run the session with the service handling every message itself: the
+    /// SDK polls, reconnects (waiting longer after a refused login) and keeps
+    /// homeCore's protocol — see [`Session`] — and passes each event to
+    /// `on_event`, which must return promptly (it runs in the event loop; a
+    /// callback waiting on the publish queue would wait on itself).
+    ///
+    /// Devices registered, topics subscribed and notices raised before this
+    /// carry on. Use [`MqttDriver::session`] to publish, and
+    /// [`MqttDriver::shutdown`] to stop.
+    pub fn start_mqtt(
+        self,
+        on_event: impl FnMut(std::result::Result<rumqttc::Event, rumqttc::ConnectionError>)
+            + Send
+            + 'static,
+    ) -> MqttDriver {
+        let session = Session::from_parts(self.device_publisher(), self.notices());
+        MqttDriver::start(session, self.eventloop, Some(self._live), on_event)
+    }
+
     /// Return the plugin ID.
     pub fn plugin_id(&self) -> &str {
         &self.config.plugin_id
@@ -1983,60 +2043,15 @@ impl PluginClient {
         self.subscriptions.lock().unwrap().insert(mgmt_topic);
 
         // Spawn heartbeat publisher.
-        let hb_client = self.client.clone();
-        let hb_plugin_id = self.config.plugin_id.clone();
-        let hb_version = version.clone();
-        let hb_devices = Arc::clone(&self.devices);
-        let hb_notices = self.notices();
-        let hb_telemetry = Arc::clone(&self.telemetry);
-        let wake = self.telemetry.wake_handle();
-        let started_at = std::time::Instant::now();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
-            let mut last_sent: Option<tokio::time::Instant> = None;
-            loop {
-                tokio::select! {
-                    _ = interval.tick() => {}
-                    _ = wake.notified() => {
-                        // A notice changed: send now, but no more than once a
-                        // second, so a burst of changes is one beat.
-                        let soonest = last_sent
-                            .map(|t| t + Duration::from_secs(1))
-                            .unwrap_or_else(tokio::time::Instant::now);
-                        tokio::time::sleep_until(soonest).await;
-                    }
-                }
-                // `connection_replaced` clears after five quiet minutes, which
-                // no connection event will say: look on every beat.
-                hb_telemetry.evaluate(std::time::Instant::now(), &hb_notices);
-                let device_count = hb_devices.lock().unwrap().len() as u64;
-                let payload = telemetry::heartbeat_payload(
-                    hb_version.as_deref(),
-                    started_at.elapsed().as_secs(),
-                    device_count,
-                    &hb_notices.current(),
-                    &hb_telemetry,
-                );
-                let topic = format!("homecore/plugins/{hb_plugin_id}/heartbeat");
-                let sent = hb_client
-                    .publish(
-                        &topic,
-                        QoS::AtMostOnce,
-                        false,
-                        serde_json::to_vec(&payload).unwrap_or_default(),
-                    )
-                    .await;
-                if sent.is_err() {
-                    // Only fails once the client's event loop is gone: the
-                    // client was dropped. A heartbeat for a client that no
-                    // longer exists would tell core a plugin is alive when
-                    // nothing is reading its commands.
-                    debug!(plugin_id = %hb_plugin_id, "Client gone; heartbeat stopping");
-                    break;
-                }
-                last_sent = Some(tokio::time::Instant::now());
-            }
-        });
+        spawn_heartbeat(
+            self.client.clone(),
+            self.config.plugin_id.clone(),
+            version.clone(),
+            Arc::clone(&self.devices),
+            self.notices(),
+            Arc::clone(&self.telemetry),
+            interval_secs,
+        );
 
         info!(plugin_id = %self.config.plugin_id, "Management protocol enabled (heartbeat every {interval_secs}s)");
         Ok(ManagementHandle {
@@ -2271,169 +2286,22 @@ impl PluginClient {
                     // re-subscribing them all from inside the loop then fills
                     // the queue and the loop waits on itself for ever — no
                     // message is read again (hc-thermostat, every core restart).
-                    let client = self.client.clone();
-                    let subs = Arc::clone(&subs);
-                    let held_alerts = Arc::clone(&held_alerts);
-                    let tele = Arc::clone(&telemetry);
-                    let mgmt = mgmt.clone();
-                    tokio::spawn(async move {
-                        // Subscribe to the system-wide TZ topic. Retained, so the
-                        // payload arrives within ms of connect; the message
-                        // handler below applies it via `hc_time::init`. Plugin
-                        // tracing init runs before this point, so the very first
-                        // log lines render in UTC and auto-swap once the message
-                        // lands. Use QoS 0 — late delivery is fine.
-                        if let Err(e) = tele
-                            .subscriptions
-                            .subscribe(&client, "homecore/system/tz", QoS::AtMostOnce)
-                            .await
-                        {
-                            warn!(error = %e, "Failed to subscribe homecore/system/tz");
-                        }
-                        // Where the house is (retained), for `house_location`.
-                        if let Err(e) = tele
-                            .subscriptions
-                            .subscribe(&client, hc_types::location::TOPIC, QoS::AtMostOnce)
-                            .await
-                        {
-                            warn!(error = %e, "Failed to subscribe {}", hc_types::location::TOPIC);
-                        }
-                        // Re-subscribe to all tracked topics on every (re)connect.
-                        // With clean_session=true, subscriptions are lost on reconnect.
-                        let topics: Vec<String> = subs.lock().unwrap().iter().cloned().collect();
-                        for topic in &topics {
-                            if let Err(e) = tele
-                                .subscriptions
-                                .subscribe(&client, topic.as_str(), QoS::AtLeastOnce)
-                                .await
-                            {
-                                error!(topic, error = %e, "Failed to re-subscribe on reconnect");
-                            }
-                        }
-                        if !topics.is_empty() {
-                            info!(
-                                count = topics.len(),
-                                "Re-subscribed to {} topics",
-                                topics.len()
-                            );
-                        }
-                        // Say the alerts again: a restarted core's broker has
-                        // forgotten them.
-                        let alerts: Vec<(String, Vec<u8>)> = held_alerts
-                            .lock()
-                            .unwrap()
-                            .iter()
-                            .map(|(t, p)| (t.clone(), p.clone()))
-                            .collect();
-                        for (topic, payload) in alerts {
-                            if let Err(e) = client
-                                .publish(&topic, QoS::AtLeastOnce, true, payload)
-                                .await
-                            {
-                                warn!(topic, error = %e, "Failed to republish alerts on reconnect");
-                            }
-                        }
-                        // Republish capability manifest retained, if declared.
-                        // Retained so late-joining core instances still see it.
-                        if let Some(ref mgmt) = mgmt {
-                            // Publish the manifest when the plugin declared capabilities
-                            // OR a config schema — the schema rides on the manifest, so a
-                            // schema-only plugin (no actions) still needs it published.
-                            if mgmt.capabilities.is_some()
-                                || mgmt.config_schema.is_some()
-                                || mgmt.config_descriptor.is_some()
-                                || !mgmt.alert_kinds.is_empty()
-                                || mgmt.ui.is_some()
-                            {
-                                let topic =
-                                    format!("homecore/plugins/{}/capabilities", mgmt.plugin_id);
-                                // Synthesize an empty manifest for a schema-only plugin.
-                                let synthesized;
-                                let caps = match mgmt.capabilities {
-                                    Some(ref c) => c,
-                                    None => {
-                                        synthesized = hc_types::Capabilities {
-                                            spec: "1".into(),
-                                            plugin_id: mgmt.plugin_id.clone(),
-                                            actions: Vec::new(),
-                                            api_scopes: Vec::new(),
-                                        };
-                                        &synthesized
-                                    }
-                                };
-                                // The config schema rides on the manifest JSON (core
-                                // extracts it from the raw payload).
-                                let manifest = build_capability_manifest(
-                                    caps,
-                                    mgmt.config_schema.as_ref(),
-                                    mgmt.config_descriptor.as_ref(),
-                                    &mgmt.alert_kinds,
-                                    mgmt.ui.as_ref(),
-                                );
-                                if !manifest.is_null() {
-                                    let bytes = serde_json::to_vec(&manifest).unwrap_or_default();
-                                    if check_fits(&topic, bytes.len()).is_err() {
-                                        // Said, naming the topic. Sending it
-                                        // would cost the connection, on every
-                                        // reconnect.
-                                    } else if let Err(e) =
-                                        client.publish(&topic, QoS::AtLeastOnce, true, bytes).await
-                                    {
-                                        warn!(error = %e, "Failed to publish capabilities");
-                                    }
-                                } else {
-                                    warn!("Failed to serialise capabilities");
-                                }
-                            }
-
-                            // Learned-state: subscribe to the retained doc core owns.
-                            if mgmt.state_handler.is_some() {
-                                let topic = format!("homecore/plugins/{}/state", mgmt.plugin_id);
-                                if let Err(e) = tele
-                                    .subscriptions
-                                    .subscribe(&client, &topic, QoS::AtLeastOnce)
-                                    .await
-                                {
-                                    warn!(error = %e, "Failed to subscribe plugin state");
-                                }
-                            }
-                        }
-                    });
+                    tokio::spawn(on_connect(
+                        self.client.clone(),
+                        Arc::clone(&telemetry),
+                        Arc::clone(&subs),
+                        Arc::clone(&held_alerts),
+                        mgmt.as_ref().and_then(manifest_for),
+                        mgmt.as_ref()
+                            .filter(|m| m.state_handler.is_some())
+                            .map(|m| m.plugin_id.clone()),
+                    ));
                 }
                 Ok(rumqttc::Event::Incoming(Packet::Publish(p))) => {
                     let parts: Vec<&str> = p.topic.split('/').collect();
 
-                    // homecore/system/tz — retained IANA zone name from
-                    // core. Apply via hc_time::init so the tracing
-                    // subscriber's ConfiguredTzTime formatter starts
-                    // emitting in the operator's zone on the next log
-                    // event (no subscriber rebuild needed — hc-time uses
-                    // a RwLock<Tz> updated in place).
-                    if p.topic == "homecore/system/tz" {
-                        match std::str::from_utf8(&p.payload) {
-                            Ok(name) => {
-                                let trimmed = name.trim();
-                                match hc_time::parse_iana(trimmed) {
-                                    Ok(tz) => {
-                                        hc_time::init(tz);
-                                        info!(tz = trimmed, "Applied TZ from homecore/system/tz");
-                                    }
-                                    Err(e) => {
-                                        warn!(payload = trimmed, error = %e, "Bad TZ in homecore/system/tz")
-                                    }
-                                }
-                            }
-                            Err(e) => warn!(error = %e, "Non-UTF8 homecore/system/tz payload"),
-                        }
-                        continue;
-                    }
-
-                    // homecore/system/location: the house's coordinates.
-                    if p.topic == hc_types::location::TOPIC {
-                        match HouseLocation::from_payload(&p.payload) {
-                            Some(here) => set_house_location(here),
-                            None => warn!("Bad position in {}", hc_types::location::TOPIC),
-                        }
+                    // The house's time zone and location (retained).
+                    if apply_house_topic(&p) {
                         continue;
                     }
 
@@ -2584,69 +2452,308 @@ impl PluginClient {
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    let now = std::time::Instant::now();
-                    let failure = telemetry::PollFailure::of(&e);
-                    match telemetry.on_failure(now, failure, &notices) {
-                        telemetry::Verdict::LoginRefused {
-                            reason,
-                            wait,
-                            log,
-                            attempts,
-                        } => {
-                            // Wrong credentials do not fix themselves in two
-                            // seconds. Say so on the plugin page (it reaches
-                            // core once a login succeeds) and keep trying,
-                            // slower.
-                            if log {
-                                warn!(
-                                    plugin_id = %plugin_id,
-                                    reason,
-                                    attempts,
-                                    retry_in_secs = wait.as_secs(),
-                                    error = %e,
-                                    "homeCore's broker refused this plugin's login; check its broker \
-                                     password. Retrying, more slowly"
-                                );
-                            } else {
-                                debug!(reason, attempts, retry_in_secs = wait.as_secs(), error = %e, "Login refused again");
-                            }
-                            // Not connected, so there is nobody to say goodbye
-                            // to: a stop asked for meanwhile just stops.
-                            tokio::select! {
-                                _ = tokio::time::sleep(wait) => {}
-                                _ = &mut stop_signal, if stop_by.is_none() => {
-                                    info!(plugin_id = %plugin_id, "Plugin stopped");
-                                    std::process::exit(0);
-                                }
-                            }
-                            continue;
+                    let wait = after_failure(&telemetry, &notices, &plugin_id, &e);
+                    // Not connected, so there is nobody to say goodbye to: a
+                    // stop asked for meanwhile just stops.
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = &mut stop_signal, if stop_by.is_none() => {
+                            info!(plugin_id = %plugin_id, "Plugin stopped");
+                            std::process::exit(0);
                         }
-                        telemetry::Verdict::Replaced => warn!(
-                            error = %e,
-                            "Pushed off the broker seconds after connecting; another client may be using this plugin's id"
-                        ),
-                        telemetry::Verdict::Failed => match &e {
-                            rumqttc::ConnectionError::MqttState(
-                                rumqttc::StateError::Deserialization(
-                                    rumqttc::mqttbytes::Error::OutgoingPacketTooLarge {
-                                        pkt_size,
-                                        max,
-                                    },
-                                ),
-                            ) => error!(
-                                size = pkt_size,
-                                limit = max,
-                                "A message was larger than homeCore's broker accepts and was not \
-                                 sent; reconnecting"
-                            ),
-                            _ => error!(error = %e, "Plugin MQTT error; retrying"),
-                        },
                     }
-                    tokio::time::sleep(Duration::from_secs(2)).await;
                 }
             }
         }
     }
+}
+
+/// Apply the house's time zone or location from a message on its topic.
+/// Whether it was one.
+pub(crate) fn apply_house_topic(p: &rumqttc::Publish) -> bool {
+    // homecore/system/tz — retained IANA zone name from core. Applied via
+    // hc_time::init, so log lines switch to the operator's zone at once.
+    if p.topic == "homecore/system/tz" {
+        match std::str::from_utf8(&p.payload) {
+            Ok(name) => {
+                let trimmed = name.trim();
+                match hc_time::parse_iana(trimmed) {
+                    Ok(tz) => {
+                        hc_time::init(tz);
+                        info!(tz = trimmed, "Applied TZ from homecore/system/tz");
+                    }
+                    Err(e) => warn!(payload = trimmed, error = %e, "Bad TZ in homecore/system/tz"),
+                }
+            }
+            Err(e) => warn!(error = %e, "Non-UTF8 homecore/system/tz payload"),
+        }
+        return true;
+    }
+    // homecore/system/location: the house's coordinates.
+    if p.topic == hc_types::location::TOPIC {
+        match HouseLocation::from_payload(&p.payload) {
+            Some(here) => set_house_location(here),
+            None => warn!("Bad position in {}", hc_types::location::TOPIC),
+        }
+        return true;
+    }
+    false
+}
+
+/// What a plugin does on every connect, run by itself or by a service that
+/// drives its own session ([`Session`]): subscribe to the house's time zone
+/// and location, subscribe again to everything it tracks (a new session
+/// starts with none), say its alerts again, publish its manifest, and
+/// subscribe to its learned state.
+///
+/// On a task of its own, never in the event loop: all of it goes through the
+/// client's request queue, which only the loop drains.
+pub(crate) async fn on_connect(
+    client: AsyncClient,
+    tele: Arc<telemetry::Telemetry>,
+    subs: SubscriptionTracker,
+    held_alerts: AlertTracker,
+    manifest: Option<(String, Value)>,
+    learned_state_of: Option<String>,
+) {
+    // The house's zone, retained, so it arrives within ms; the message
+    // handler applies it via `hc_time::init`. QoS 0: late is fine.
+    if let Err(e) = tele
+        .subscriptions
+        .subscribe(&client, "homecore/system/tz", QoS::AtMostOnce)
+        .await
+    {
+        warn!(error = %e, "Failed to subscribe homecore/system/tz");
+    }
+    // Where the house is (retained), for `house_location`.
+    if let Err(e) = tele
+        .subscriptions
+        .subscribe(&client, hc_types::location::TOPIC, QoS::AtMostOnce)
+        .await
+    {
+        warn!(error = %e, "Failed to subscribe {}", hc_types::location::TOPIC);
+    }
+    // Re-subscribe to all tracked topics on every (re)connect.
+    // With clean_session=true, subscriptions are lost on reconnect.
+    let topics: Vec<String> = subs.lock().unwrap().iter().cloned().collect();
+    for topic in &topics {
+        if let Err(e) = tele
+            .subscriptions
+            .subscribe(&client, topic.as_str(), QoS::AtLeastOnce)
+            .await
+        {
+            error!(topic, error = %e, "Failed to re-subscribe on reconnect");
+        }
+    }
+    if !topics.is_empty() {
+        info!(
+            count = topics.len(),
+            "Re-subscribed to {} topics",
+            topics.len()
+        );
+    }
+    // Say the alerts again: a restarted core's broker has forgotten them.
+    let alerts: Vec<(String, Vec<u8>)> = held_alerts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(t, p)| (t.clone(), p.clone()))
+        .collect();
+    for (topic, payload) in alerts {
+        if let Err(e) = client
+            .publish(&topic, QoS::AtLeastOnce, true, payload)
+            .await
+        {
+            warn!(topic, error = %e, "Failed to republish alerts on reconnect");
+        }
+    }
+    // The capability manifest, retained so a core that starts later sees it.
+    if let Some((plugin_id, manifest)) = manifest {
+        let topic = format!("homecore/plugins/{plugin_id}/capabilities");
+        let bytes = serde_json::to_vec(&manifest).unwrap_or_default();
+        if check_fits(&topic, bytes.len()).is_err() {
+            // Said, naming the topic. Sending it would cost the
+            // connection, on every reconnect.
+        } else if let Err(e) = client.publish(&topic, QoS::AtLeastOnce, true, bytes).await {
+            warn!(error = %e, "Failed to publish capabilities");
+        }
+    }
+    // Learned state: subscribe to the retained doc core owns.
+    if let Some(plugin_id) = learned_state_of {
+        let topic = format!("homecore/plugins/{plugin_id}/state");
+        if let Err(e) = tele
+            .subscriptions
+            .subscribe(&client, &topic, QoS::AtLeastOnce)
+            .await
+        {
+            warn!(error = %e, "Failed to subscribe plugin state");
+        }
+    }
+}
+
+/// The manifest a management handle declares, with its plugin id: the
+/// capabilities (or an empty set) with the config schema, settings form,
+/// alert kinds and screens riding on it. `None` when it declares none.
+pub(crate) fn manifest_for(mgmt: &ManagementHandle) -> Option<(String, Value)> {
+    let declared = mgmt.capabilities.is_some()
+        || mgmt.config_schema.is_some()
+        || mgmt.config_descriptor.is_some()
+        || !mgmt.alert_kinds.is_empty()
+        || mgmt.ui.is_some();
+    if !declared {
+        return None;
+    }
+    manifest_of(
+        &mgmt.plugin_id,
+        mgmt.capabilities.as_ref(),
+        mgmt.config_schema.as_ref(),
+        mgmt.config_descriptor.as_ref(),
+        &mgmt.alert_kinds,
+        mgmt.ui.as_ref(),
+    )
+}
+
+/// Build a manifest from its parts; `None` (and a warning) when it can't be
+/// serialised.
+pub(crate) fn manifest_of(
+    plugin_id: &str,
+    capabilities: Option<&hc_types::Capabilities>,
+    config_schema: Option<&Value>,
+    config_descriptor: Option<&Value>,
+    alert_kinds: &[hc_types::alert::PluginAlertKind],
+    ui: Option<&hc_types::plugin_ui::PluginUi>,
+) -> Option<(String, Value)> {
+    // A schema-only plugin (no actions) still gets a manifest.
+    let synthesized;
+    let caps = match capabilities {
+        Some(c) => c,
+        None => {
+            synthesized = hc_types::Capabilities {
+                spec: "1".into(),
+                plugin_id: plugin_id.to_string(),
+                actions: Vec::new(),
+                api_scopes: Vec::new(),
+            };
+            &synthesized
+        }
+    };
+    let manifest =
+        build_capability_manifest(caps, config_schema, config_descriptor, alert_kinds, ui);
+    if manifest.is_null() {
+        warn!("Failed to serialise capabilities");
+        return None;
+    }
+    Some((plugin_id.to_string(), manifest))
+}
+
+/// Make sense of a failed poll: count it, say what it means (a refused
+/// login, another client with this id, an oversize message), and how long to
+/// wait before trying again — longer after a refused login, which doesn't
+/// fix itself in two seconds.
+pub(crate) fn after_failure(
+    telemetry: &telemetry::Telemetry,
+    notices: &PluginNotices,
+    plugin_id: &str,
+    e: &rumqttc::ConnectionError,
+) -> Duration {
+    let now = std::time::Instant::now();
+    let failure = telemetry::PollFailure::of(e);
+    match telemetry.on_failure(now, failure, notices) {
+        telemetry::Verdict::LoginRefused {
+            reason,
+            wait,
+            log,
+            attempts,
+        } => {
+            if log {
+                warn!(
+                    plugin_id = %plugin_id,
+                    reason,
+                    attempts,
+                    retry_in_secs = wait.as_secs(),
+                    error = %e,
+                    "homeCore's broker refused this plugin's login; check its broker \
+                     password. Retrying, more slowly"
+                );
+            } else {
+                debug!(reason, attempts, retry_in_secs = wait.as_secs(), error = %e, "Login refused again");
+            }
+            return wait;
+        }
+        telemetry::Verdict::Replaced => warn!(
+            error = %e,
+            "Pushed off the broker seconds after connecting; another client may be using this plugin's id"
+        ),
+        telemetry::Verdict::Failed => match e {
+            rumqttc::ConnectionError::MqttState(rumqttc::StateError::Deserialization(
+                rumqttc::mqttbytes::Error::OutgoingPacketTooLarge { pkt_size, max },
+            )) => error!(
+                size = pkt_size,
+                limit = max,
+                "A message was larger than homeCore's broker accepts and was not sent; reconnecting"
+            ),
+            _ => error!(error = %e, "Plugin MQTT error; retrying"),
+        },
+    }
+    Duration::from_secs(2)
+}
+
+/// Send a heartbeat every `interval_secs`, and soon after a notice changes.
+/// Stops when the client is gone.
+pub(crate) fn spawn_heartbeat(
+    client: AsyncClient,
+    plugin_id: String,
+    version: Option<String>,
+    devices: DeviceTracker,
+    notices: PluginNotices,
+    telemetry: Arc<telemetry::Telemetry>,
+    interval_secs: u64,
+) {
+    let wake = telemetry.wake_handle();
+    let started_at = std::time::Instant::now();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
+        let mut last_sent: Option<tokio::time::Instant> = None;
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {}
+                _ = wake.notified() => {
+                    // A changed notice goes out now, but at most one extra
+                    // beat a second however often notices change.
+                    let soonest = last_sent
+                        .map(|t| t + Duration::from_secs(1))
+                        .unwrap_or_else(tokio::time::Instant::now);
+                    tokio::time::sleep_until(soonest).await;
+                }
+            }
+            telemetry.evaluate(std::time::Instant::now(), &notices);
+            let device_count = devices.lock().unwrap().len() as u64;
+            let payload = telemetry::heartbeat_payload(
+                version.as_deref(),
+                started_at.elapsed().as_secs(),
+                device_count,
+                &notices.current(),
+                &telemetry,
+            );
+            let topic = format!("homecore/plugins/{plugin_id}/heartbeat");
+            let sent = client
+                .publish(
+                    &topic,
+                    QoS::AtMostOnce,
+                    false,
+                    serde_json::to_vec(&payload).unwrap_or_default(),
+                )
+                .await;
+            if sent.is_err() {
+                // Only fails once the client's event loop is gone: a heartbeat
+                // for a client that no longer exists would tell core a plugin
+                // is alive when nothing reads its commands.
+                debug!(plugin_id = %plugin_id, "Client gone; heartbeat stopping");
+                break;
+            }
+            last_sent = Some(tokio::time::Instant::now());
+        }
+    });
 }
 
 /// The largest MQTT packet this client sends. Matches homeCore's broker,
@@ -3778,6 +3885,87 @@ mod robustness_tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// A service that handles its own messages: the SDK drives the session,
+    /// the service hears a command for its device, and a shutdown marks the
+    /// device offline before the session ends.
+    #[tokio::test]
+    async fn a_session_the_sdk_drives_carries_commands_and_says_goodbye() {
+        let port = real_broker();
+        let mut opts = MqttOptions::new("plugin.driven", "127.0.0.1", port);
+        opts.set_credentials("plugin.driven", "pw");
+        opts.set_keep_alive(Duration::from_secs(5));
+        let client = PluginClient::with_mqtt_options("plugin.driven", opts, 64).unwrap();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let h = Arc::clone(&heard);
+        let driver = client.start_mqtt(move |event| {
+            if let Ok(rumqttc::Event::Incoming(Packet::Publish(p))) = event {
+                if let Some(cmd) = command_of(&p) {
+                    h.lock().unwrap().push(cmd);
+                }
+            }
+        });
+        let mut connected = driver.connected();
+        tokio::time::timeout(Duration::from_secs(10), connected.wait_for(|c| *c))
+            .await
+            .expect("connected")
+            .unwrap();
+        let publisher = driver.session().publisher();
+        publisher
+            .register_device_full("driven_1", "Driven", Some("switch"), None, None)
+            .await
+            .unwrap();
+        publisher.subscribe_commands("driven_1").await.unwrap();
+        publisher
+            .publish_availability("driven_1", true)
+            .await
+            .unwrap();
+
+        // A watcher as homeCore: send a command, then see the goodbye.
+        let mut wopts = MqttOptions::new("internal.core", "127.0.0.1", port);
+        wopts.set_credentials("internal.core", "core-pw");
+        let (watcher, mut wloop) = AsyncClient::new(wopts, 16);
+        watcher
+            .subscribe("homecore/devices/driven_1/availability", QoS::AtLeastOnce)
+            .await
+            .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let s = Arc::clone(&seen);
+        let wtask = tokio::spawn(async move {
+            while let Ok(e) = wloop.poll().await {
+                if let rumqttc::Event::Incoming(Packet::Publish(p)) = e {
+                    s.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&p.payload).into_owned());
+                }
+            }
+        });
+        wait_for("the watcher to see online", 10, || {
+            seen.lock().unwrap().iter().any(|v| v == "online")
+        })
+        .await;
+        watcher
+            .publish(
+                "homecore/devices/driven_1/cmd",
+                QoS::AtLeastOnce,
+                false,
+                br#"{"on":true}"#.to_vec(),
+            )
+            .await
+            .unwrap();
+        wait_for("the command", 10, || !heard.lock().unwrap().is_empty()).await;
+        assert_eq!(
+            heard.lock().unwrap()[0],
+            ("driven_1".to_string(), json!({"on": true}))
+        );
+
+        driver.shutdown().await;
+        wait_for("the goodbye", 10, || {
+            seen.lock().unwrap().last().map(String::as_str) == Some("offline")
+        })
+        .await;
+        wtask.abort();
     }
 
     #[tokio::test]
