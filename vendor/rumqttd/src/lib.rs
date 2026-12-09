@@ -1,3 +1,6 @@
+// homeCore: built here as a path dependency, so cargo shows its own
+// warnings (it caps lints only for registry crates). Not ours to fix.
+#![allow(warnings)]
 use std::fmt;
 use std::future::IntoFuture;
 use std::net::SocketAddr;

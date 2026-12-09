@@ -5,9 +5,11 @@ https://github.com/bytebeamio/rumqtt), modified by homeCore as described below,
 used through `[patch.crates-io]` in core's `Cargo.toml`. It is excluded from the
 workspace, so `cargo test --workspace` and clippy leave it alone.
 
-## The one change
+## The change
 
 `src/server/broker.rs`: every accepted connection gets `TCP_NODELAY`.
+(Also `#![allow(warnings)]` at the top of `src/lib.rs`: as a path dependency
+its own warnings showed in every homeCore build.)
 
 rumqttd never set it. Whenever messages came faster than about 20 a second (a
 plugin's rapid reports, a scene's commands to one plugin, a busy sensor),
