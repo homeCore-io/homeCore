@@ -1920,7 +1920,7 @@ dependencies = [
 
 [[package]]
 name = "hc-runtime-host"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
@@ -2000,7 +2000,7 @@ dependencies = [
 
 [[package]]
 name = "hc-thermostat"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2189,7 +2189,7 @@ dependencies = [
 
 [[package]]
 name = "homecore"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64 0.23.0",
