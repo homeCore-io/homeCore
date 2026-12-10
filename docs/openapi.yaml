@@ -3260,9 +3260,10 @@ paths:
         the operator's config and leaves a plugin that was turned off, off.
         `{path}` (a local `.tar.zst`) installs without the registry.
 
-        An install must come from the publisher of what it installs over: the
-        registry signing key it was installed from, or `local` for an uploaded
-        package. A package from anyone else that uses the same id is refused
+        An install must come from the publisher of what it installs over:
+        homeCore for a plugin from the homeCore registry (recorded as the
+        registry key that signed it, e.g. `prod-1`), or `local` for an
+        uploaded package. A package from anyone else that uses the same id is refused
         with 409, since it would take over that plugin's login and devices.
         A registry package must also say it is the id it is listed as.
         Plugins installed before publishers were kept take the publisher of

@@ -142,12 +142,16 @@ impl std::fmt::Display for PublisherConflict {
 
 impl std::error::Error for PublisherConflict {}
 
+/// A publisher as a person reads it. Everything in the registry is homeCore's:
+/// one project key signs the index, and the key id names which of its keys
+/// (`prod-1`). When other publishers sign their own plugins, the index will
+/// name them, and so will this.
 fn describe_publisher(p: &str) -> String {
     match p {
         "local" => "an uploaded package".into(),
         "declared" => "homecore.toml (by hand)".into(),
-        "runtime" => "the registry, on a plugin runtime".into(),
-        key => format!("the registry (key `{key}`)"),
+        "runtime" => "homeCore, on a plugin runtime".into(),
+        key => format!("homeCore (registry key `{key}`)"),
     }
 }
 
@@ -364,6 +368,10 @@ mod tests {
         let refused = check_publisher("plugin.hue", &pinned, &local, false).unwrap_err();
         assert_eq!(refused.installed, "prod-1");
         assert_eq!(refused.offered, "local");
+        assert!(
+            refused.to_string().contains("installed from homeCore"),
+            "{refused}"
+        );
         assert!(check_publisher("plugin.hue", &pinned, &other_key, false).is_err());
         // Only on purpose.
         assert!(check_publisher("plugin.hue", &pinned, &local, true).is_ok());
