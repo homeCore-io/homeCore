@@ -73,9 +73,124 @@ pub struct InstallOutcome {
     pub reinstall: bool,
 }
 
+/// Where a package came from, and so who published it.
+#[derive(Debug, Clone)]
+pub struct InstallOrigin {
+    /// `registry` | `local`.
+    pub source: String,
+    /// The registry's signing key id, or `local`.
+    pub publisher: String,
+    /// The id the package was asked for by. A registry entry's artifact must
+    /// install under the id it is listed as, never another plugin's.
+    pub expected_id: Option<String>,
+}
+
+impl InstallOrigin {
+    pub fn registry(id: &str, key_id: &str) -> Self {
+        Self {
+            source: "registry".into(),
+            publisher: key_id.to_string(),
+            expected_id: Some(id.to_string()),
+        }
+    }
+
+    pub fn local() -> Self {
+        Self {
+            source: "local".into(),
+            publisher: "local".into(),
+            expected_id: None,
+        }
+    }
+}
+
+/// What already runs under an id, as far as its publisher goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Installed {
+    /// Nothing: a fresh install.
+    Nothing,
+    /// Installed before publishers were kept. The install sets it.
+    Unpinned,
+    /// Installed by core from this publisher.
+    Pinned(String),
+    /// Placed on a plugin runtime. Placements come only from the registry.
+    Placed,
+    /// Declared in `homecore.toml` by hand: core can't know its publisher.
+    Declared,
+}
+
+/// A package from another publisher offered under an installed plugin's id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublisherConflict {
+    pub id: String,
+    pub installed: String,
+    pub offered: String,
+}
+
+impl std::fmt::Display for PublisherConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "`{}` is installed from {}; this package is from {}. Installing it \
+             would hand it that plugin's login and devices, so it is refused \
+             unless you replace the publisher on purpose (`replace_publisher`)",
+            self.id,
+            describe_publisher(&self.installed),
+            describe_publisher(&self.offered),
+        )
+    }
+}
+
+impl std::error::Error for PublisherConflict {}
+
+/// A publisher as a person reads it. Everything in the registry is homeCore's:
+/// one project key signs the index, and the key id names which of its keys
+/// (`prod-1`). When other publishers sign their own plugins, the index will
+/// name them, and so will this.
+pub fn describe_publisher(p: &str) -> String {
+    match p {
+        "local" => "an uploaded package".into(),
+        "declared" => "homecore.toml (by hand)".into(),
+        "runtime" => "homeCore, on a plugin runtime".into(),
+        "runtime-host" => "homeCore (a plugin runtime)".into(),
+        key => format!("homeCore (registry key `{key}`)"),
+    }
+}
+
+/// May a package from `offered` install over what runs under `id`?
+/// `replace` is the operator choosing, on purpose, to change publisher.
+pub fn check_publisher(
+    id: &str,
+    installed: &Installed,
+    offered: &InstallOrigin,
+    replace: bool,
+) -> std::result::Result<(), PublisherConflict> {
+    let conflict = |installed: &str| PublisherConflict {
+        id: id.to_string(),
+        installed: installed.to_string(),
+        offered: offered.publisher.clone(),
+    };
+    match installed {
+        Installed::Nothing | Installed::Unpinned => Ok(()),
+        _ if replace => Ok(()),
+        Installed::Pinned(p) if *p == offered.publisher => Ok(()),
+        Installed::Pinned(p) => Err(conflict(p)),
+        Installed::Placed if offered.source == "registry" => Ok(()),
+        Installed::Placed => Err(conflict("runtime")),
+        Installed::Declared => Err(conflict("declared")),
+    }
+}
+
 /// Install a plugin from a local `.tar.zst`. Pure of the managed store (caller
 /// persists `record` via `ManagedPluginStore::install`) so it stays testable.
-pub fn install_from_archive(archive: &Path, ctx: &InstallContext) -> Result<InstallOutcome> {
+///
+/// `admit` is asked, with the package's id, before anything is written; an
+/// error from it refuses the install (the publisher check).
+pub fn install_from_archive(
+    archive: &Path,
+    ctx: &InstallContext,
+    origin: &InstallOrigin,
+    admit: &dyn Fn(&str) -> Result<()>,
+) -> Result<InstallOutcome> {
     // 1. Decompress + unpack to a temp dir.
     let tmp = tempfile::tempdir().context("creating temp dir for install")?;
     unpack_tar_zst(archive, tmp.path())
@@ -90,6 +205,15 @@ pub fn install_from_archive(archive: &Path, ctx: &InstallContext) -> Result<Inst
     if manifest.id.trim().is_empty() {
         bail!("plugin.toml: `id` is required");
     }
+    if let Some(expected) = origin.expected_id.as_deref() {
+        if manifest.id != expected {
+            bail!(
+                "the registry lists this package as `{expected}` but it says it is `{}`; refused",
+                manifest.id
+            );
+        }
+    }
+    admit(&manifest.id)?;
     let version = if manifest.version.trim().is_empty() {
         "0.0.0".to_string()
     } else {
@@ -159,7 +283,8 @@ pub fn install_from_archive(archive: &Path, ctx: &InstallContext) -> Result<Inst
         } else {
             manifest.name.clone()
         },
-        source: "local".into(),
+        source: origin.source.clone(),
+        publisher: origin.publisher.clone(),
         version,
         binary: dst_bin.to_string_lossy().into_owned(),
         config: config_store
@@ -229,6 +354,84 @@ fn make_executable(_p: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn admit_any(_: &str) -> Result<()> {
+        Ok(())
+    }
+
+    #[test]
+    fn a_package_from_another_publisher_is_never_an_upgrade() {
+        let registry = InstallOrigin::registry("plugin.hue", "prod-1");
+        let other_key = InstallOrigin::registry("plugin.hue", "someone-else");
+        let local = InstallOrigin::local();
+        let pinned = Installed::Pinned("prod-1".into());
+
+        assert!(check_publisher("plugin.hue", &pinned, &registry, false).is_ok());
+        let refused = check_publisher("plugin.hue", &pinned, &local, false).unwrap_err();
+        assert_eq!(refused.installed, "prod-1");
+        assert_eq!(refused.offered, "local");
+        assert!(
+            refused.to_string().contains("installed from homeCore"),
+            "{refused}"
+        );
+        assert!(check_publisher("plugin.hue", &pinned, &other_key, false).is_err());
+        // Only on purpose.
+        assert!(check_publisher("plugin.hue", &pinned, &local, true).is_ok());
+
+        // A local install is upgraded by local packages only.
+        let local_pin = Installed::Pinned("local".into());
+        assert!(check_publisher("plugin.hue", &local_pin, &local, false).is_ok());
+        assert!(check_publisher("plugin.hue", &local_pin, &registry, false).is_err());
+    }
+
+    #[test]
+    fn fresh_and_older_installs_take_the_package_s_publisher() {
+        let local = InstallOrigin::local();
+        assert!(check_publisher("plugin.x", &Installed::Nothing, &local, false).is_ok());
+        assert!(check_publisher("plugin.x", &Installed::Unpinned, &local, false).is_ok());
+    }
+
+    #[test]
+    fn hand_declared_and_runtime_plugins_are_replaced_only_on_purpose() {
+        let local = InstallOrigin::local();
+        let registry = InstallOrigin::registry("plugin.x", "prod-1");
+        assert!(check_publisher("plugin.x", &Installed::Declared, &registry, false).is_err());
+        assert!(check_publisher("plugin.x", &Installed::Declared, &local, true).is_ok());
+        assert!(check_publisher("plugin.x", &Installed::Placed, &registry, false).is_ok());
+        assert!(check_publisher("plugin.x", &Installed::Placed, &local, false).is_err());
+    }
+
+    #[test]
+    fn a_refused_package_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = make_fixture(tmp.path());
+        let ctx = ctx(tmp.path());
+        let refuse = |id: &str| -> Result<()> { anyhow::bail!("not {id}") };
+        let err = install_from_archive(&archive, &ctx, &InstallOrigin::local(), &refuse)
+            .err()
+            .expect("refused");
+        assert!(err.to_string().contains("not plugin.demo"), "{err:#}");
+        assert!(!tmp.path().join("plugins/plugin.demo").exists());
+        assert!(!tmp.path().join("config/plugins/plugin.demo.toml").exists());
+    }
+
+    #[test]
+    fn a_registry_package_installs_only_under_the_id_it_is_listed_as() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = make_fixture(tmp.path());
+        let ctx = ctx(tmp.path());
+        let listed_as_other = InstallOrigin::registry("plugin.other", "prod-1");
+        let err = install_from_archive(&archive, &ctx, &listed_as_other, &admit_any)
+            .err()
+            .expect("refused");
+        assert!(err.to_string().contains("plugin.other"), "{err:#}");
+        assert!(!tmp.path().join("plugins/plugin.demo").exists());
+
+        let listed = InstallOrigin::registry("plugin.demo", "prod-1");
+        let out = install_from_archive(&archive, &ctx, &listed, &admit_any).unwrap();
+        assert_eq!(out.record.source, "registry");
+        assert_eq!(out.record.publisher, "prod-1");
+    }
+
     /// Pack a minimal artifact (`plugin.toml` + binary + default config) into a
     /// real `.tar.zst`, returning its path.
     fn make_fixture(dir: &Path) -> PathBuf {
@@ -288,7 +491,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("ui")).unwrap();
         std::fs::write(dir.join("ui/old.js"), "x").unwrap();
 
-        install_from_archive(&archive, &ctx).unwrap();
+        install_from_archive(&archive, &ctx, &InstallOrigin::local(), &admit_any).unwrap();
         assert!(dir.join("ui/manifest.json").is_file());
         assert_eq!(
             std::fs::read_to_string(dir.join("ui/assets/a.css")).unwrap(),
@@ -304,7 +507,8 @@ mod tests {
         let archive = make_fixture(tmp.path());
         let ctx = ctx(tmp.path());
 
-        let out = install_from_archive(&archive, &ctx).unwrap();
+        let out =
+            install_from_archive(&archive, &ctx, &InstallOrigin::local(), &admit_any).unwrap();
         assert!(!out.reinstall);
         assert_eq!(out.record.id, "plugin.demo");
         assert_eq!(out.record.name, "Demo");
@@ -330,12 +534,13 @@ mod tests {
         let archive = make_fixture(tmp.path());
         let ctx = ctx(tmp.path());
 
-        install_from_archive(&archive, &ctx).unwrap();
+        install_from_archive(&archive, &ctx, &InstallOrigin::local(), &admit_any).unwrap();
         // Simulate an operator edit, then reinstall.
         let cfg_path = tmp.path().join("config/plugins/plugin.demo.toml");
         std::fs::write(&cfg_path, "edited = true\n").unwrap();
 
-        let out = install_from_archive(&archive, &ctx).unwrap();
+        let out =
+            install_from_archive(&archive, &ctx, &InstallOrigin::local(), &admit_any).unwrap();
         assert!(out.reinstall);
         assert_eq!(
             std::fs::read_to_string(&cfg_path).unwrap(),

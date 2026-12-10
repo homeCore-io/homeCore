@@ -32,11 +32,11 @@ Protocol adapters & plugins  (separate processes, any language)
   └── Communicate via MQTT topics or REST plugin SDK
 
 MQTT broker  (embedded rumqttd — core layer)
-  └── Topic schema: homecore/devices/+/state|cmd|availability
+  └── Topic schema: homecore/devices/<instance>/<local_id>/state|cmd|availability
   └── TLS, retained messages, QoS 0/1/2
-  └── ⚠ Embedded rumqttd enforces CONNECT authn only — NOT topic ACLs.
-      For per-plugin topic isolation, deploy with an external Mosquitto
-      broker (see `claude-notes/plans/originals/mqttAuthzPlan.md` + core/docker/docker-compose.external-broker.yml)
+  └── Topic checks per plugin (its own branch), on the embedded broker when
+      it asks for logins and on an external Mosquitto (fixed roles); see
+      "MQTT ACL model" below
 
 Rust core kernel
   ├── MQTT client (rumqttc) — bridges broker → internal event bus
@@ -60,22 +60,34 @@ API consumers  (not part of this repo)
 
 This is the canonical topic layout. All internal and external communication uses these topics.
 
+A plugin's device id is `<instance>.<local id>` (`hue.001788fffe6841b3_<rid>`,
+`lutron.72`): the instance is the plugin as installed (`plugin.hue` → `hue`),
+the local id is `[a-z0-9][a-z0-9_-]{0,63}`, taken from the device's permanent
+identity. Its topics are in the instance's branch. `hc_types::device_id` is
+the one parser/builder (`split`, `device_topic`, `parse_device_topic`,
+`command_topics`, `local_id`); never format a device topic by hand.
+
 ```
 # Device state  (adapter → broker → core)
-homecore/devices/{device_id}/state            # full state JSON, retained=true
-homecore/devices/{device_id}/state/partial    # partial update (JSON merge patch)
+homecore/devices/{instance}/{local_id}/state            # full state JSON, retained=true
+homecore/devices/{instance}/{local_id}/state/partial    # partial update (JSON merge patch)
 
-# Commands  (core → broker → adapter)
-homecore/devices/{device_id}/cmd              # {"brightness_pct":50} or {"action":"start",…}
+# Commands  (core → broker → adapter), and how each went
+homecore/devices/{instance}/{local_id}/cmd              # {"brightness_pct":50} or {"action":"start",…}
+homecore/devices/{instance}/{local_id}/cmd/result       # {"ok":bool,"code"?,"message"?}
 
 # Availability  (adapter heartbeat, retained)
-homecore/devices/{device_id}/availability     # "online" | "offline"
+homecore/devices/{instance}/{local_id}/availability     # "online" | "offline"
+
+# Schema and device alerts (retained)
+homecore/devices/{instance}/{local_id}/schema
+homecore/devices/{instance}/{local_id}/alerts
 
 # Events  (core → broker → any subscriber)
 homecore/events/{event_type}                  # rule_fired, scene_activated, etc.
 
 # Plugin registration
-homecore/plugins/{plugin_id}/register         # capability schema JSON
+homecore/plugins/{plugin_id}/register         # capability schema JSON (may carry previous_id)
 homecore/plugins/{plugin_id}/status           # "active" | "degraded" | "offline"
 
 # System
@@ -83,37 +95,57 @@ homecore/system/status                        # broker health, retained
 homecore/system/log                           # structured log stream (optional)
 ```
 
+<!-- TRANSITION(plugin-identity) -->
+**Transition:** ids without an instance (core's own `mode_…`/`timer_…`/
+`switch_…`, topic-mapper devices, plugins on old SDKs) still use the flat
+`homecore/devices/{device_id}/…`; core reads both shapes and sends a command
+for a dotted id on both (`command_topics`; `DeviceTopic::is_transition_copy`
+marks the flat copy, which core and the SDKs skip). A registration with
+`previous_id` renames that device and everything naming it
+(`rename_on_registration`). Both go a couple of releases on; grep
+`TRANSITION(plugin-identity)`.
+
 **Design rationale:**
 - Retained messages on `state` and `availability` → new subscribers get last-known state immediately
 - Separate `cmd` topics → state flows one direction, commands the other; core never writes to `state`
 - `state/partial` → high-frequency sensors send diffs, not full blobs
+- The instance in the topic → the broker can tell whose a device is from the topic alone, so permissions are per plugin, never per device
 
 ---
 
 ## MQTT ACL model
 
-Each plugin gets a unique client ID + credential, with **topic-level
-permissions declared per client** in `[[broker.clients]]`:
+A device id with an instance belongs to that instance's plugin, registered or
+not. Core refuses another plugin's registration of it (`plugin_refused`
+event, `refused` alert), and both brokers check topics against the login:
 
-- **With the embedded rumqttd broker (default):** CONNECT authn is enforced,
-  but `allow_pub` / `allow_sub` are metadata only. The broker does not
-  enforce them at publish or subscribe time.
-- **With an external Mosquitto broker (recommended for containers, remote
-  plugins, or third-party code):** the same `allow_pub` / `allow_sub`
-  patterns are converted to Mosquitto's ACL file and enforced at the
-  broker. A compromised plugin cannot affect topics outside its ACL.
-
-Generate the Mosquitto deployment from your config with
-`hc-cli broker generate-mosquitto-config`. Full plan lives in
-`claude-notes/plans/originals/mqttAuthzPlan.md` in the workspace root.
+- **Plugins, runtimes and device logins** (logins core makes): a plugin may
+  write its own `homecore/plugins/<plugin_id>/…`, events, and in its branch
+  `homecore/devices/<instance>/+/{state,state/partial,availability,schema,alerts,cmd/result}`;
+  subscribe to its branch's `cmd`, and read any device's state/partial/
+  availability/schema; never another plugin's commands. A device login may
+  use anything outside `homecore/`.
+  - **Embedded broker:** vendored rumqttd asks `hc_api::topic_access`
+    (`TopicGate`) on every publish, subscription and will, whenever the
+    broker asks for logins (any `[[broker.clients]]`). An anonymous
+    loopback-only broker has no identities to check.
+  - **External Mosquitto:** core keeps the logins in dynamic security with
+    fixed roles (`hc_api::mosquitto_logins`): `hc.plugin.<plugin_id>`
+    (own topics + branch) and the shared `hc.devices.read`, plus
+    `hc.device-login`. Nothing per device, so devices coming and going
+    disconnect no one. Flat device topics are not allowed there. The old
+    `hc.owned.<id>` / `hc.devices.any` roles are deleted at first start.
+- **`[[broker.clients]]` entries** (core's own `internal.core`, scripts):
+  unrestricted on the embedded broker; on Mosquitto their `allow_pub` /
+  `allow_sub` become the ACL file (`hc-cli broker generate-mosquitto-config`).
 
 ```toml
-# homecore.toml — broker ACL section
+# homecore.toml — a client homeCore doesn't know, such as a script
 [[broker.clients]]
-id       = "plugin.zigbee"
+id       = "script.energy"
 password = "{bcrypt_hash}"
-allow_pub = ["homecore/devices/zigbee_+/state", "homecore/plugins/zigbee/+"]
-allow_sub = ["homecore/devices/zigbee_+/cmd"]
+allow_pub = ["homecore/devices/energy/+/state"]
+allow_sub = ["homecore/devices/energy/+/cmd"]
 
 [[broker.clients]]
 id       = "internal.core"
@@ -121,6 +153,8 @@ password = "{bcrypt_hash}"
 allow_pub = ["homecore/#"]
 allow_sub = ["homecore/#"]
 ```
+
+See `claude-notes/plans/plugin_identity.md` §3–§5.
 
 ---
 
@@ -191,8 +225,8 @@ Each plugin registers its devices with a JSON Schema document describing attribu
 
 ```json
 {
-  "device_id": "light.living_room_main",
-  "plugin_id": "plugin.zigbee",
+  "device_id": "hue.001788fffe6841b3_019f9c7b-e17d-4bf0-86c6-30610690fd62",
+  "plugin_id": "plugin.hue",
   "name": "Living Room Main",
   "area": "living_room",
   "capabilities": {
@@ -287,7 +321,7 @@ GET    /api/v1/openapi.json
 {
   "type": "device_state_changed",
   "timestamp": "2025-11-14T10:32:00Z",
-  "device_id": "light.living_room_main",
+  "device_id": "hue.001788fffe6841b3_019f9c7b-e17d-4bf0-86c6-30610690fd62",
   "previous": { "on": false },
   "current":  { "on": true, "brightness_pct": 70 }
 }
@@ -496,7 +530,7 @@ homeCore/                          # container dir (no git)
 1. **MQTT is the device communication fabric** — never route device state through REST-only paths; MQTT is always the source of truth for device state.
 2. **Core is side-effect free in conditions** — rule conditions must only read state, never call external services. This makes them safe to evaluate speculatively and test with dry-run.
 3. **Rules are data, not code** — stored as RON files, created/modified via API. No recompile to add automations.
-4. **Plugin isolation at the MQTT layer** — each plugin has its own credentials and declared ACL patterns. Enforcement depends on broker: the embedded rumqttd only enforces CONNECT authn (convention + network boundary provides the rest); deploying against external Mosquitto enforces per-topic ACLs as described in `claude-notes/plans/originals/mqttAuthzPlan.md`. Choose the deployment that matches your trust model.
+4. **Plugin isolation at the MQTT layer** — each plugin has its own credentials, and its devices live in its own topic branch (`homecore/devices/<instance>/…`). Both brokers enforce it per plugin, never per device: the embedded broker through `hc_api::topic_access` once it asks for logins, an external Mosquitto through fixed dynamic-security roles. See "MQTT ACL model".
 5. **API-first** — every operation the system can perform is available via REST or WebSocket. The future web UI is just another API consumer.
 6. **No cloud dependency** — solar events computed locally from lat/lon config. All automation logic runs offline.
 

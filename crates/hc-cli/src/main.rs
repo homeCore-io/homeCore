@@ -817,6 +817,9 @@ fn cmd_broker_gen_mosquitto(
     pw.push_str("# `password = \"...\"` entry in your homecore.toml (plaintext). Plugins\n");
     pw.push_str("# send the plaintext on CONNECT; Mosquitto hashes + compares.\n");
     pw.push_str("#\n");
+    pw.push_str("# Keep each password inside its single quotes, so $, spaces, ; and the\n");
+    pw.push_str("# like are taken as they are. A single quote in a password is written '\\''.\n");
+    pw.push_str("#\n");
     pw.push_str("# Run this script from within a container that has mosquitto_passwd,\n");
     pw.push_str("# e.g.:  docker run --rm -v $(pwd):/out eclipse-mosquitto \\\n");
     pw.push_str("#                   /out/passwd.setup.sh\n");
@@ -825,9 +828,12 @@ fn cmd_broker_gen_mosquitto(
     pw.push_str(": > passwd\n\n");
     for c in &clients {
         pw.push_str(&format!(
-            "mosquitto_passwd -b passwd {} CHANGE_ME_{}\n",
-            c.id,
-            c.id.to_ascii_uppercase().replace('.', "_")
+            "mosquitto_passwd -b passwd {} {}\n",
+            sh_quote(&c.id),
+            sh_quote(&format!(
+                "CHANGE_ME_{}",
+                c.id.to_ascii_uppercase().replace('.', "_")
+            ))
         ));
     }
     pw.push_str("\necho \"passwd file written.\"\n");
@@ -862,6 +868,12 @@ fn wildcards_are_whole_levels(filter: &str) -> bool {
         "#" => i == levels.len() - 1,
         other => !other.contains(['+', '#']),
     })
+}
+
+/// `s` as one word for sh, whatever it holds: in single quotes, each single
+/// quote closed, escaped and reopened.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 fn write_file(path: &std::path::Path, contents: &str) -> Result<()> {
@@ -1486,6 +1498,14 @@ mod truncate_tests {
 
 #[cfg(test)]
 mod mosquitto_tests {
+    #[test]
+    fn a_password_is_one_word_for_sh_whatever_it_holds() {
+        use super::sh_quote;
+        assert_eq!(sh_quote("plain"), "'plain'");
+        assert_eq!(sh_quote("a $b; rm -rf"), "'a $b; rm -rf'");
+        assert_eq!(sh_quote("it's"), "'it'\\''s'");
+    }
+
     /// The generated broker sends each message at once: Mosquitto's default
     /// (Nagle on) held messages arriving faster than ~20 a second for up to
     /// 40 ms, and every automation they started with them.

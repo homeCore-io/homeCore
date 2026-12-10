@@ -13,7 +13,8 @@ use crate::lip::protocol::{
 
 pub struct DeviceEntry {
     pub config: DeviceConfig,
-    /// `lutron_{integration_id}`
+    /// The device id: `<instance>.<integration_id>` (`lutron.12`), from the
+    /// SDK's `device_id`.
     pub hc_id: String,
     /// The last level above zero the repeater reported, so `{"on": true}`
     /// restores it rather than jumping to full. LIP has no "on at last level"
@@ -50,8 +51,8 @@ pub fn command_fade_secs(cmd: &Value, default_secs: f64) -> f64 {
 }
 
 impl DeviceEntry {
-    pub fn new(config: DeviceConfig) -> Self {
-        let hc_id = format!("lutron_{}", config.integration_id);
+    /// `hc_id` is the device id the SDK built from `config.local_id()`.
+    pub fn new(config: DeviceConfig, hc_id: String) -> Self {
         Self {
             config,
             hc_id,
@@ -326,6 +327,7 @@ impl DeviceEntry {
 
 pub struct SceneEntry {
     pub config: SceneConfig,
+    /// The device id: `<instance>.scene_<repeater>_<button>`.
     pub hc_id: String,
     /// Whether this scene's phantom button has an LED that reports back.
     ///
@@ -345,8 +347,8 @@ pub struct SceneEntry {
 }
 
 impl SceneEntry {
-    pub fn new(config: SceneConfig) -> Self {
-        let hc_id = config.hc_id();
+    /// `hc_id` is the device id the SDK built from `config.local_id()`.
+    pub fn new(config: SceneConfig, hc_id: String) -> Self {
         Self {
             config,
             hc_id,
@@ -369,12 +371,13 @@ impl SceneEntry {
 
 pub struct TimeclockEntry {
     pub config: TimeclockConfig,
+    /// The device id: `<instance>.tc_<timeclock>_<event>`.
     pub hc_id: String,
 }
 
 impl TimeclockEntry {
-    pub fn new(config: TimeclockConfig) -> Self {
-        let hc_id = config.hc_id();
+    /// `hc_id` is the device id the SDK built from `config.local_id()`.
+    pub fn new(config: TimeclockConfig, hc_id: String) -> Self {
         Self { config, hc_id }
     }
 }
@@ -389,11 +392,14 @@ mod tests {
     /// retires the scene's `on`.
     #[test]
     fn a_scene_is_assumed_to_report_until_the_repeater_says_otherwise() {
-        let mut scene = SceneEntry::new(SceneConfig {
-            name: "Deck On".into(),
-            main_repeater_id: 1,
-            button_component: 5,
-        });
+        let mut scene = SceneEntry::new(
+            SceneConfig {
+                name: "Deck On".into(),
+                main_repeater_id: 1,
+                button_component: 5,
+            },
+            "lutron.scene_1_5".into(),
+        );
         assert!(scene.declares_status(), "unknown is not a denial");
 
         scene.reports_state = Some(false); // the repeater answered 255
@@ -406,18 +412,21 @@ mod tests {
     use crate::config::DeviceConfig;
 
     fn dev(kind: DeviceKind) -> DeviceEntry {
-        DeviceEntry::new(DeviceConfig {
-            integration_id: 7,
-            name: "Test".into(),
-            kind,
-            area: None,
-            fade_secs: None,
-            invert_position: false,
-            buttons: vec![],
-            all_buttons: vec![],
-            button_names: vec![],
-            ccis: vec![],
-        })
+        DeviceEntry::new(
+            DeviceConfig {
+                integration_id: 7,
+                name: "Test".into(),
+                kind,
+                area: None,
+                fade_secs: None,
+                invert_position: false,
+                buttons: vec![],
+                all_buttons: vec![],
+                button_names: vec![],
+                ccis: vec![],
+            },
+            "lutron.7".into(),
+        )
     }
 
     /// Bands from the Integration Guide's Maestro Fan Speed Control table.

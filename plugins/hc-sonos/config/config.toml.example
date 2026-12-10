@@ -71,9 +71,13 @@ callback_host = "192.168.1.10"
 # ---------------------------------------------------------------------------
 # Pre-configured speakers  (optional)
 #
-# Speakers discovered via SSDP that match a UUID here will use the specified
-# hc_id, name, and area instead of the auto-generated values.
-# Auto-generated hc_id = "sonos_{sanitized_room_name}" (e.g. "sonos_living_room").
+# A speaker's device id comes from its UUID (RINCON_347E5C3D12E401400 is
+# "sonos.rincon_347e5c3d12e401400"); it cannot be chosen here.
+#
+# TRANSITION(plugin-identity): `hc_id` is the id an earlier version gave the
+# speaker (a pin). It is sent to homeCore as the speaker's previous id, so the
+# device and its rules move to the new id. `name` and `area` are ignored: the
+# name follows Sonos; set name_override / area_override in homeCore.
 #
 # To find a speaker's UUID:  browse to http://{speaker_ip}:1400/xml/device_description.xml
 # and look for the <UDN> element (strip the "uuid:" prefix).

@@ -275,7 +275,6 @@ async fn publish_device_command(
     payload: JsonValue,
     change: DeviceChange,
 ) -> Result<()> {
-    let topic = format!("homecore/devices/{device_id}/cmd");
     // Held for confirmation before it goes, so a quick echo isn't missed —
     // the command as the step wrote it, against the device's state now.
     if let Some(commands) = ctx.alerts.as_ref().map(|a| a.commands()) {
@@ -311,7 +310,10 @@ async fn publish_device_command(
     }
     let payload = with_command_change_metadata(payload, &change);
     match &ctx.publish {
-        Some(ph) => ph.publish(&topic, serde_json::to_vec(&payload)?).await?,
+        Some(ph) => {
+            ph.publish_command(device_id, serde_json::to_vec(&payload)?)
+                .await?
+        }
         None => warn!(device_id, "device command dropped — no publish handle"),
     }
     if let Some(why) = unwell_plugin(ctx, device_id).await {
@@ -1777,12 +1779,18 @@ fn run_single_action(
                                     }
                                 }
                             };
+                            // A rule switched off stops waiting at once, as
+                            // its other waits do, rather than at the timeout.
+                            let wait = until_exit(&ctx.exit_flag, wait);
                             tokio::time::timeout(Duration::from_secs(timeout_secs), wait)
                                 .await
                                 .is_ok()
                         }
                     }
                 };
+                if ctx.exit_flag.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
                 debug!(rule = %ctx.rule_name, alert = %alert.id, cleared, "action: WaitAlertCleared");
                 if !cleared && !otherwise.is_empty() {
                     execute_actions_inner(otherwise, Arc::clone(&ctx), snapshot, call_depth)
@@ -2376,11 +2384,13 @@ async fn execute_script_effect(
         ScriptSideEffect::SetDeviceState { device_id, state } => {
             let device = device_log_name(state_store.as_ref(), &device_id).await;
             debug!(device = %device, payload = %state, "RunScript: set_device_state");
-            let topic = format!("homecore/devices/{device_id}/cmd");
             let change = DeviceChange::homecore("script").with_correlation_id(correlation_id);
             let payload = with_command_change_metadata(state, &change);
             match publish {
-                Some(ph) => ph.publish(&topic, serde_json::to_vec(&payload)?).await?,
+                Some(ph) => {
+                    ph.publish_command(&device_id, serde_json::to_vec(&payload)?)
+                        .await?
+                }
                 None => warn!(%device_id, "device command dropped — no publish handle"),
             }
         }
@@ -2911,6 +2921,34 @@ mod alert_step_tests {
             .unwrap()
             .unwrap();
         assert!(!ctx.exit_flag.load(Ordering::SeqCst));
+    }
+
+    /// Switched off (its device removed, say) while waiting: the run ends at
+    /// once instead of at the timeout, and `otherwise` doesn't run.
+    #[tokio::test]
+    async fn a_stopped_run_stops_waiting_for_an_alert() {
+        let a = update("a", "wled_1");
+        let (ctx, bus) = ctx_with(vec![a.clone()], Some(&a));
+        let mut rx = bus.subscribe();
+        let step = Action::WaitAlertCleared {
+            alert_id: None,
+            timeout_secs: 3600,
+            otherwise: vec![Action::PressAlert { alert_id: None }],
+        };
+        let run = tokio::spawn(execute_actions_inner(
+            vec![step],
+            Arc::clone(&ctx),
+            DeviceSnapshot::new(),
+            0,
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        ctx.exit_flag.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("stopped waiting")
+            .unwrap()
+            .unwrap();
+        assert!(commands(&mut rx).is_empty(), "otherwise ran");
     }
 
     #[tokio::test]

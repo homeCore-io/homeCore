@@ -54,10 +54,16 @@ The names are homeCore's shared device vocabulary (`hc_types::device_vocabulary`
   late; one that waited more than 30 s is not sent.
 - **Offline is offline.** Every device and scene is unavailable from startup
   until a session with the bridge exists, and whenever it drops.
-- **Scenes keep their id.** `caseta_scene_{slug}` of the name a phantom button
-  had when first seen; renaming it in the Lutron app keeps the id (and its
-  automations). Remembered in `.caseta-memory.json` beside the config, with
-  learned Pico layouts.
+- **Device ids** are the instance and the bridge's own numbers: a device is
+  `caseta.<integration ID>` (`caseta.9`), a scene the phantom button it lives
+  on, `caseta.scene_<bridge ID>_<button>` (`caseta.scene_1_3`), so renaming a
+  scene in the Lutron app keeps its id and its automations. One instance talks
+  to one bridge; a second bridge is a second instance (`caseta-2.9`). Devices
+  registered under the earlier ids (`caseta_9`, `caseta_scene_<name>`) are
+  renamed to these by homeCore, with their automations and history, the first
+  time this version registers them. Learned Pico layouts are kept in
+  `.caseta-memory.json` beside the config, with the scenes' earlier ids until
+  that rename is no longer needed.
 - **Scene activated (unverified on a real bridge).** When the bridge reports a
   phantom button pressed (`~DEVICE,1,N,3`), the plugin publishes
   `homecore/events/caseta_scene_activated` `{device_id, name, bridge_id, button}`

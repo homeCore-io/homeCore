@@ -41,19 +41,28 @@ is left out, never published as 0.
 
 | Device id | Attributes |
 |---|---|
-| `{prefix}_weather` | `temperature`, `humidity`, `dewpoint`, `windchill`, `feels_like`, `heat_index` (°C / %), `pressure` (relative), `pressure_absolute` (hPa), `wind_speed`, `wind_speed_avg10m`, `wind_gust`, `wind_gust_daily_max` (m/s), `wind_direction`, `wind_direction_avg10m` (°), `solar_radiation` (W/m²), `uvi`, `vpd` (kPa), `datetime` |
-| `{prefix}_indoor` | `temperature`, `humidity` |
-| `{prefix}_rain`, `{prefix}_piezo_rain` | `rain_rate_mm_hr` (mm/h), `rain_event_mm`, `rain_hourly_mm`, `rain_24h_mm`, `rain_daily_mm`, `rain_weekly_mm`, `rain_monthly_mm`, `rain_yearly_mm`, `rain_total_mm`; the piezo gauge also `raining` |
-| `{prefix}_temp_{n}` (WH31) | `temperature`, `humidity` |
-| `{prefix}_tf_{n}` (WN34 probe) | `temperature` |
-| `{prefix}_soil_{n}` (WH51) | `soil_moisture_pct`, `soil_moisture_raw` |
-| `{prefix}_ec_{n}` (WH52) | `temperature`, `soil_moisture_pct`, `ec` (µS/cm) |
-| `{prefix}_leaf_{n}` | `leaf_wetness_pct` |
-| `{prefix}_leak_{n}` | `water_detected` |
-| `{prefix}_lds_{n}` (WH54) | `air_gap_mm`, `depth_mm` |
-| `{prefix}_pm25_{n}` | `pm25`, `pm25_24h`, `pm25_aqi`, `pm25_24h_aqi` (µg/m³) |
-| `{prefix}_co2` | `co2`, `co2_24h` (ppm), `pm25`, `pm10`, …, `temperature`, `humidity` |
-| `{prefix}_lightning` | `distance_km`, `strike_count`, `last_strike` |
+| `ecowitt.gw_<mac>` | the console itself: its address, MAC, firmware and upload settings |
+| `ecowitt.weather` | `temperature`, `humidity`, `dewpoint`, `windchill`, `feels_like`, `heat_index` (°C / %), `pressure` (relative), `pressure_absolute` (hPa), `wind_speed`, `wind_speed_avg10m`, `wind_gust`, `wind_gust_daily_max` (m/s), `wind_direction`, `wind_direction_avg10m` (°), `solar_radiation` (W/m²), `uvi`, `vpd` (kPa), `datetime` |
+| `ecowitt.indoor` | `temperature`, `humidity` |
+| `ecowitt.rain`, `ecowitt.piezo_rain` | `rain_rate_mm_hr` (mm/h), `rain_event_mm`, `rain_hourly_mm`, `rain_24h_mm`, `rain_daily_mm`, `rain_weekly_mm`, `rain_monthly_mm`, `rain_yearly_mm`, `rain_total_mm`; the piezo gauge also `raining` |
+| `ecowitt.temp_{n}` (WH31) | `temperature`, `humidity` |
+| `ecowitt.tf_{n}` (WN34 probe) | `temperature` |
+| `ecowitt.soil_{n}` (WH51) | `soil_moisture_pct`, `soil_moisture_raw` |
+| `ecowitt.ec_{n}` (WH52) | `temperature`, `soil_moisture_pct`, `ec` (µS/cm) |
+| `ecowitt.leaf_{n}` | `leaf_wetness_pct` |
+| `ecowitt.leak_{n}` | `water_detected` |
+| `ecowitt.lds_{n}` (WH54) | `air_gap_mm`, `depth_mm` |
+| `ecowitt.pm25_{n}` | `pm25`, `pm25_24h`, `pm25_aqi`, `pm25_24h_aqi` (µg/m³) |
+| `ecowitt.co2` | `co2`, `co2_24h` (ppm), `pm25`, `pm10`, …, `temperature`, `humidity` |
+| `ecowitt.lightning` | `distance_km`, `strike_count`, `last_strike` |
+
+Device ids are `<instance>.<sensor>`: `ecowitt` is the plugin's instance
+(a second console gets an instance of its own), and the sensor part is the kind
+and, for a multi-channel sensor, its channel. Ids used to be
+`<device_prefix>_<sensor>` (`ecowitt_temp_1`); on its first report each device
+is moved to its new id, rules and history included, using the configured
+`device_prefix`, which is no longer part of any id and goes away in a later
+release.
 
 Plus the battery attributes below. Nothing is writable: Ecowitt gateways are
 receivers.

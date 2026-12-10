@@ -12,8 +12,12 @@ postal code and country, or its name.
 
 ## What it publishes
 
-One device per place, `weather_<id>` (`weather_home` for the house), of type
-`weather`. Nothing is writable. Names and units are homeCore's shared ones,
+One device per place, `<instance>.<id>` (`weather.home` for the house), of
+type `weather`. The id is the place's configured id, as it is: only `a-z`,
+`0-9`, `_` and `-`, or the place gets no device and a notice says what to use
+instead. Devices used to be `weather_<id>`; the first time the plugin
+registers one after the update, homeCore moves it to the new id with its
+rules and history. Nothing is writable. Names and units are homeCore's shared ones,
 and Ecowitt's where the app already reads them, so the app's **Weather card**
 shows this device like a weather station, with no screen of the plugin's own.
 

@@ -534,6 +534,9 @@ async fn main() -> Result<()> {
     // only `[[broker.clients]]` can log in, which is all that connects that early.
     let live_logins: Arc<std::sync::OnceLock<hc_api::plugin_runtimes::BrokerLogins>> =
         Arc::new(std::sync::OnceLock::new());
+    // What those logins may publish and subscribe to: set with them.
+    let topic_gate: Arc<std::sync::OnceLock<hc_api::topic_access::TopicGate>> =
+        Arc::new(std::sync::OnceLock::new());
     let broker_cfg = BrokerConfig {
         host: config.broker.host.clone(),
         port: config.broker.port,
@@ -545,6 +548,17 @@ async fn main() -> Result<()> {
             Arc::new(move |client_id, user, pass| {
                 live.get()
                     .is_some_and(|l| l.accepts_as(client_id, user, pass))
+            })
+        })),
+        topic_checks: Some(hc_broker::TopicChecks({
+            let gate = topic_gate.clone();
+            Arc::new(move |user, topic, access| {
+                let use_ = match access {
+                    hc_broker::Access::Publish => hc_api::topic_access::TopicUse::Publish,
+                    hc_broker::Access::Subscribe => hc_api::topic_access::TopicUse::Subscribe,
+                };
+                // Before core's state is open no such login can connect.
+                gate.get().is_some_and(|g| g.allows(user, topic, use_))
             })
         })),
         watch: broker_watch.clone(),
@@ -817,6 +831,8 @@ async fn main() -> Result<()> {
 
     // Alerts (H4): the engine runs inside core; the API serves what it keeps.
     let alerts = hc_core::alerts::AlertsHandle::new();
+    // Automations a removed device turned off are alerts until fixed.
+    alerts.watch_automations(Arc::clone(&source_rules_handle));
     plugin_health_watch::spawn(
         knocked_off.clone(),
         alerts.clone(),
@@ -986,14 +1002,16 @@ async fn main() -> Result<()> {
             })
             .collect(),
     });
-    if let (Some(m), Some(logins)) = (&mosquitto_logins, live_logins.get()) {
-        let (m, logins, store, bus) = (
-            Arc::clone(m),
+    if let Some(logins) = live_logins.get() {
+        let _ = topic_gate.set(hc_api::topic_access::TopicGate::new(
             logins.clone(),
             store.clone(),
-            pub_bus.clone(),
-        );
-        tokio::spawn(async move { m.take_over(logins, store, &bus).await });
+            Some(pub_bus.clone()),
+        ));
+    }
+    if let (Some(m), Some(logins)) = (&mosquitto_logins, live_logins.get()) {
+        let (m, logins) = (Arc::clone(m), logins.clone());
+        tokio::spawn(async move { m.take_over(logins).await });
     }
     // A device login takes no name a configured client or a plugin logs in with.
     {
@@ -1339,6 +1357,14 @@ async fn main() -> Result<()> {
     }
 
     let rule_file_store = RuleFileStore::new(&rules_dir);
+    // Rules follow a device out however it goes: removed in the app, by its
+    // plugin, or with its mode.
+    rule_file_store.follow_removals(&pub_bus, store.clone());
+    // TRANSITION(plugin-identity): mode definitions follow a renamed device.
+    hc_api::mode_definition_store::ModeDefinitionStore::new(
+        hc_api::mode_definition_store::mode_definitions_path(&modes_path),
+    )
+    .follow_renames(&pub_bus);
 
     let group_store = GroupStore::new(groups_path(&rules_dir));
     let groups = group_store.load().unwrap_or_else(|e| {

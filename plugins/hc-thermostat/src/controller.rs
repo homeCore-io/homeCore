@@ -306,6 +306,8 @@ struct Candidate {
 #[derive(Debug, Clone)]
 struct Thermo {
     cfg: ThermostatEntry,
+    /// Its device id, `<instance>.<id>` ([`device_id_of`]).
+    device_id: String,
     temperature: Option<f64>,
     /// The hysteresis call: wants the switch on.
     calling: bool,
@@ -352,9 +354,10 @@ struct Thermo {
 }
 
 impl Thermo {
-    fn new(cfg: ThermostatEntry) -> Self {
+    fn new(cfg: ThermostatEntry, device_id: String) -> Self {
         Self {
             cfg,
+            device_id,
             temperature: None,
             calling: false,
             stale: false,
@@ -459,9 +462,21 @@ impl Thermo {
     }
 }
 
+/// The device id of the thermostat with config id `id`: `<instance>.<id>`
+/// (`thermostat.office`), as the SDK's `device_id` builds it. Every id that
+/// runs passed the local-id rule when the config was read
+/// ([`crate::config::id_problem`]); only a plugin id that names no instance
+/// leaves it empty, and then the SDK refuses its registration too.
+pub fn device_id_of(plugin_id: &str, id: &str) -> String {
+    hc_types::device_id::device_id_for(plugin_id, id).unwrap_or_default()
+}
+
 /// The plugin's thermostats and everything they read.
 pub struct Controller {
     started: bool,
+    /// This plugin's id (`plugin.thermostat`), which names the instance its
+    /// devices are under.
+    plugin_id: String,
     therms: BTreeMap<String, Thermo>,
     /// Each thermostat as the config file had it — what a runtime change is
     /// kept relative to.
@@ -487,15 +502,20 @@ pub struct Controller {
 
 impl Controller {
     pub fn new(loaded: Loaded) -> Self {
+        let plugin_id = loaded.config.homecore.plugin_id.clone();
         let therms = loaded
             .config
             .thermostats
             .iter()
             .cloned()
-            .map(|t| (t.id.clone(), Thermo::new(t)))
+            .map(|t| {
+                let device_id = device_id_of(&plugin_id, &t.id);
+                (t.id.clone(), Thermo::new(t, device_id))
+            })
             .collect();
         let mut c = Self {
             started: false,
+            plugin_id,
             therms,
             file_entries: loaded
                 .config
@@ -570,14 +590,27 @@ impl Controller {
     }
 
     pub fn own_ids(&self) -> Vec<String> {
-        self.therms.values().map(|t| t.cfg.device_id()).collect()
+        self.therms.values().map(|t| t.device_id.clone()).collect()
     }
 
-    /// One of our devices: matched by id, never by the `thermostat_` prefix
-    /// another plugin's device might have.
-    fn own_id<'a>(&self, device_id: &'a str) -> Option<&'a str> {
-        let id = device_id.strip_prefix("thermostat_")?;
-        self.therms.contains_key(id).then_some(id)
+    /// The device id of thermostat `id`, configured or not.
+    pub fn device_id_of(&self, id: &str) -> String {
+        device_id_of(&self.plugin_id, id)
+    }
+
+    /// One of our devices, by its device id: the thermostat's config id.
+    fn own_id(&self, device_id: &str) -> Option<String> {
+        self.therms
+            .iter()
+            .find(|(_, t)| t.device_id == device_id)
+            .map(|(id, _)| id.clone())
+    }
+
+    /// Whether a device is this plugin instance's, so a thermostat: told by
+    /// the instance in its id, which no other plugin's device can have.
+    pub fn is_ours(&self, device_id: &str) -> bool {
+        let instance = hc_types::device_id::instance_of(&self.plugin_id);
+        hc_types::device_id::split(device_id).is_some_and(|(i, _)| i == instance)
     }
 
     pub fn taken(&self, id: &str) -> bool {
@@ -618,9 +651,14 @@ impl Controller {
         for id in &ids {
             let t = &self.therms[id];
             self.fx.push(Effect::Register(Box::new(t.cfg.clone())));
-            self.fx.push(Effect::UnsubscribeOwn(t.cfg.device_id()));
+            self.fx.push(Effect::UnsubscribeOwn(t.device_id.clone()));
         }
-        self.fx.push(Effect::Reconcile(self.own_ids()));
+        let mut live = self.own_ids();
+        // TRANSITION(plugin-identity): each thermostat's old id stays live
+        // until its registration (above, sent first) has core rename it; one
+        // whose registration failed is renamed next start, not retired.
+        live.extend(ids.iter().map(|id| crate::config::previous_id(id)));
+        self.fx.push(Effect::Reconcile(live));
         for id in &ids {
             let observed = self.observed(id);
             let t = self.therms.get_mut(id).expect("listed");
@@ -781,7 +819,6 @@ impl Controller {
     ) {
         if let Some(id) = self.own_id(device_id) {
             if !self.started {
-                let id = id.to_string();
                 self.heard(device_id);
                 self.own_restored.insert(id.clone());
                 self.restore_own(&id, payload, now);
@@ -1215,7 +1252,7 @@ impl Controller {
         if t.published.as_ref() != Some(&state) {
             t.published = Some(state.clone());
             fx.push(Effect::PublishState {
-                device_id: t.cfg.device_id(),
+                device_id: t.device_id.clone(),
                 state,
             });
         }
@@ -1224,7 +1261,7 @@ impl Controller {
         if t.alerts_sent.as_ref() != Some(&key) {
             t.alerts_sent = Some(key);
             fx.push(Effect::Alerts {
-                device_id: t.cfg.device_id(),
+                device_id: t.device_id.clone(),
                 alerts,
             });
         }
@@ -1298,7 +1335,7 @@ impl Controller {
         }
         t.last_command_error = result.as_ref().err().cloned();
         self.fx.push(Effect::CommandResult {
-            device_id: t.cfg.device_id(),
+            device_id: t.device_id.clone(),
             operation: operation.to_string(),
             error: result.err(),
         });
@@ -1306,7 +1343,7 @@ impl Controller {
 
     /// A command on one of our devices.
     pub fn on_command(&mut self, device_id: &str, payload: &Value, now: DateTime<Utc>) {
-        let Some(id) = self.own_id(device_id).map(str::to_string) else {
+        let Some(id) = self.own_id(device_id) else {
             warn!(
                 device_id,
                 "Command for a thermostat this plugin doesn't have"
@@ -1556,7 +1593,7 @@ impl Controller {
             self.switch_to(id, String::new(), now);
             return Ok(Outcome::Done { changed: true });
         }
-        if new.starts_with("thermostat_") {
+        if self.is_ours(&new) {
             return Err("a thermostat can't switch a thermostat".into());
         }
         if t.cfg.sensor_device_ids.contains(&new) {
@@ -1655,7 +1692,7 @@ impl Controller {
         let before = self.used_ids();
         let id = entry.id.clone();
         self.file_entries.insert(id.clone(), entry.clone());
-        let mut t = Thermo::new(entry.clone());
+        let mut t = Thermo::new(entry.clone(), self.device_id_of(&id));
         t.force = t.active();
         t.grace_until = Some(now + Duration::seconds(FIRST_READING_SECS));
         t.day_start = Some(local_midnight(now));
@@ -1695,7 +1732,7 @@ impl Controller {
                     .unwrap_or(json!({"on": false})),
             });
         }
-        let device_id = t.cfg.device_id();
+        let device_id = t.device_id.clone();
         self.therms.remove(id);
         self.file_entries.remove(id);
         self.fx.push(Effect::Alerts {
@@ -1788,7 +1825,7 @@ impl Controller {
             "skipped": self.skipped,
             "thermostats": self.therms.values().map(|t| json!({
                 "id": t.cfg.id,
-                "device_id": t.cfg.device_id(),
+                "device_id": t.device_id.clone(),
                 "name": t.cfg.name,
                 "kind": t.kind().as_str(),
                 "custom_payloads": t.cfg.actuator_on_cmd.is_some() || t.cfg.actuator_off_cmd.is_some(),
@@ -2019,7 +2056,7 @@ pub fn sample_state_payload() -> Value {
     }))
     .expect("minimal thermostat entry deserialises");
     state_payload(
-        &Thermo::new(cfg),
+        &Thermo::new(cfg, "thermostat.t1".into()),
         &HashMap::new(),
         &HashMap::new(),
         Utc::now(),
@@ -2168,13 +2205,13 @@ actuator_device_id = "den_ac"
         switch(&mut c, "den_ac", true, 0);
         temp(&mut c, "den_temp", 30.0, 0);
         c.on_command(
-            "thermostat_mbr",
+            "thermostat.mbr",
             &json!({"action": "set_setpoint", "value": 21.0}),
             at(0),
         );
         let fx = c.take_effects();
         assert!(cmds(&fx).is_empty(), "{fx:?}");
-        assert!(last_state(&fx, "thermostat_mbr").is_none());
+        assert!(last_state(&fx, "thermostat.mbr").is_none());
 
         c.start(at(1));
         let fx = c.take_effects();
@@ -2188,7 +2225,7 @@ actuator_device_id = "den_ac"
             .unwrap();
         let pubd = fx
             .iter()
-            .position(|e| matches!(e, Effect::PublishState { device_id, .. } if device_id == "thermostat_mbr"))
+            .position(|e| matches!(e, Effect::PublishState { device_id, .. } if device_id == "thermostat.mbr"))
             .unwrap();
         assert!(reg < pubd);
     }
@@ -2218,13 +2255,13 @@ actuator_device_id = "den_ac"
         c.tick(at(7210));
         let fx = c.take_effects();
         assert_eq!(sent(&fx, "mbr_ac"), [false]);
-        let s = last_state(&fx, "thermostat_mbr").unwrap();
+        let s = last_state(&fx, "thermostat.mbr").unwrap();
         assert_eq!(s["sensors_stale"], json!(true));
         assert_eq!(s["reason"], json!("sensors_stale"));
         assert_eq!(s["sensor_readings"]["mbr_temp"]["stale"], json!(true));
         assert_eq!(s["temperature"], Value::Null);
         assert_eq!(
-            alert_topics(&fx, "thermostat_mbr").unwrap(),
+            alert_topics(&fx, "thermostat.mbr").unwrap(),
             ["sensors_stale"]
         );
         switch(&mut c, "mbr_ac", false, 7215);
@@ -2232,7 +2269,7 @@ actuator_device_id = "den_ac"
         let fx = c.take_effects();
         assert_eq!(sent(&fx, "mbr_ac"), [true]);
         assert_eq!(
-            alert_topics(&fx, "thermostat_mbr").unwrap(),
+            alert_topics(&fx, "thermostat.mbr").unwrap(),
             Vec::<String>::new()
         );
     }
@@ -2243,21 +2280,21 @@ actuator_device_id = "den_ac"
         let mut c = started(25.0);
         c.take_effects();
         c.on_availability("mbr_temp", false, at(10));
-        let s = last_state(&c.take_effects(), "thermostat_mbr").unwrap();
+        let s = last_state(&c.take_effects(), "thermostat.mbr").unwrap();
         assert_eq!(s["sensors_stale"], json!(true));
         assert_eq!(s["sensor_readings"]["mbr_temp"]["online"], json!(false));
         c.on_availability("mbr_temp", true, at(20));
         assert_eq!(
-            last_state(&c.take_effects(), "thermostat_mbr").unwrap()["sensors_stale"],
+            last_state(&c.take_effects(), "thermostat.mbr").unwrap()["sensors_stale"],
             json!(false)
         );
         c.on_state("mbr_temp", &json!({"temperature": null}), at(30));
         assert_eq!(
-            last_state(&c.take_effects(), "thermostat_mbr").unwrap()["sensors_stale"],
+            last_state(&c.take_effects(), "thermostat.mbr").unwrap()["sensors_stale"],
             json!(true)
         );
         temp(&mut c, "mbr_temp", 85.0, 40);
-        assert!(last_state(&c.take_effects(), "thermostat_mbr").is_none());
+        assert!(last_state(&c.take_effects(), "thermostat.mbr").is_none());
         assert!(c.t("mbr").stale);
     }
 
@@ -2274,7 +2311,7 @@ actuator_device_id = "den_ac"
         temp(&mut c, "mbr_temp", 77.0, 10);
         let fx = c.take_effects();
         assert_eq!(sent(&fx, "mbr_ac"), [true]);
-        let s = last_state(&fx, "thermostat_mbr").unwrap();
+        let s = last_state(&fx, "thermostat.mbr").unwrap();
         assert_eq!(s["temperature"], json!(25.0));
 
         // Back to °C: the same number is read as it is, and is impossible.
@@ -2283,7 +2320,7 @@ actuator_device_id = "den_ac"
             &json!({"attributes": {"temperature": {"kind": "float", "unit": "°C"}}}),
         );
         temp(&mut c, "mbr_temp", 77.0, 20);
-        assert!(last_state(&c.take_effects(), "thermostat_mbr").is_none());
+        assert!(last_state(&c.take_effects(), "thermostat.mbr").is_none());
     }
 
     /// H1: `on_stale = "hold"` keeps the switch as it is, still said.
@@ -2303,7 +2340,7 @@ actuator_device_id = "den_ac"
         let fx = c.take_effects();
         assert!(cmds(&fx).is_empty());
         assert_eq!(
-            last_state(&fx, "thermostat_a").unwrap()["reason"],
+            last_state(&fx, "thermostat.a").unwrap()["reason"],
             json!("sensors_stale")
         );
     }
@@ -2314,7 +2351,7 @@ actuator_device_id = "den_ac"
     fn a_reading_keeps_its_age_across_a_restart() {
         let mut c = house();
         c.on_state(
-            "thermostat_mbr",
+            "thermostat.mbr",
             &json!({"sensor_readings": {"mbr_temp": {"temperature": 25.0, "at": "2026-10-21T10:00:00Z"}}}),
             at(0),
         );
@@ -2323,7 +2360,7 @@ actuator_device_id = "den_ac"
         c.start(at(0));
         let fx = c.take_effects();
         assert_eq!(
-            last_state(&fx, "thermostat_mbr").unwrap()["sensors_stale"],
+            last_state(&fx, "thermostat.mbr").unwrap()["sensors_stale"],
             json!(true)
         );
         assert!(cmds(&fx).contains(&("mbr_ac".to_string(), false)));
@@ -2339,7 +2376,7 @@ actuator_device_id = "den_ac"
         temp(&mut c, "mbr_temp", 25.0, 10);
         let fx = c.take_effects();
         assert_eq!(sent(&fx, "mbr_ac"), [true]);
-        let s = last_state(&fx, "thermostat_mbr").unwrap();
+        let s = last_state(&fx, "thermostat.mbr").unwrap();
         assert_eq!(s["actuator_confirmed"], json!(false));
         assert_eq!(
             s["hvac_action"],
@@ -2352,11 +2389,11 @@ actuator_device_id = "den_ac"
         let fx = c.take_effects();
         assert_eq!(sent(&fx, "mbr_ac"), [true]);
         assert_eq!(
-            alert_topics(&fx, "thermostat_mbr").unwrap(),
+            alert_topics(&fx, "thermostat.mbr").unwrap(),
             ["actuator_not_responding"]
         );
         assert_eq!(
-            last_state(&fx, "thermostat_mbr").unwrap()["reason"],
+            last_state(&fx, "thermostat.mbr").unwrap()["reason"],
             json!("actuator_not_responding")
         );
         // Next try 60 s later, not 30.
@@ -2366,11 +2403,11 @@ actuator_device_id = "den_ac"
         assert_eq!(sent(&c.take_effects(), "mbr_ac").len(), 1);
         switch(&mut c, "mbr_ac", true, 105);
         let fx = c.take_effects();
-        let s = last_state(&fx, "thermostat_mbr").unwrap();
+        let s = last_state(&fx, "thermostat.mbr").unwrap();
         assert_eq!(s["actuator_confirmed"], json!(true));
         assert_eq!(s["hvac_action"], json!("cooling"));
         assert_eq!(
-            alert_topics(&fx, "thermostat_mbr").unwrap(),
+            alert_topics(&fx, "thermostat.mbr").unwrap(),
             Vec::<String>::new()
         );
         assert!(
@@ -2388,11 +2425,11 @@ actuator_device_id = "den_ac"
         c.on_availability("mbr_ac", false, at(5));
         let fx = c.take_effects();
         assert_eq!(
-            last_state(&fx, "thermostat_mbr").unwrap()["actuator_online"],
+            last_state(&fx, "thermostat.mbr").unwrap()["actuator_online"],
             json!(false)
         );
         assert_eq!(
-            alert_topics(&fx, "thermostat_mbr").unwrap(),
+            alert_topics(&fx, "thermostat.mbr").unwrap(),
             ["actuator_not_responding"]
         );
         temp(&mut c, "mbr_temp", 25.0, 10);
@@ -2416,11 +2453,11 @@ actuator_device_id = "den_ac"
         switch(&mut c, "mbr_ac", false, 100);
         let fx = c.take_effects();
         assert!(sent(&fx, "mbr_ac").is_empty());
-        let s = last_state(&fx, "thermostat_mbr").unwrap();
+        let s = last_state(&fx, "thermostat.mbr").unwrap();
         assert_eq!(s["reason"], json!("override"));
         assert_eq!(s["override_until"], json!("2026-10-21T15:01:40Z"));
         assert_eq!(
-            alert_topics(&fx, "thermostat_mbr").unwrap(),
+            alert_topics(&fx, "thermostat.mbr").unwrap(),
             ["manual_override"]
         );
         c.tick(at(3000));
@@ -2432,7 +2469,7 @@ actuator_device_id = "den_ac"
         switch(&mut c, "mbr_ac", true, 3705);
         switch(&mut c, "mbr_ac", false, 3800);
         c.take_effects();
-        c.on_command("thermostat_mbr", &json!({"setpoint": 19.5}), at(3810));
+        c.on_command("thermostat.mbr", &json!({"setpoint": 19.5}), at(3810));
         assert_eq!(sent(&c.take_effects(), "mbr_ac"), [true]);
     }
 
@@ -2442,7 +2479,7 @@ actuator_device_id = "den_ac"
         let mut c = started(25.0);
         switch(&mut c, "mbr_ac", true, 1);
         c.take_effects();
-        c.on_command("thermostat_mbr", &json!({"hvac_mode": "off"}), at(10));
+        c.on_command("thermostat.mbr", &json!({"hvac_mode": "off"}), at(10));
         let fx = c.take_effects();
         assert_eq!(sent(&fx, "mbr_ac"), [false]);
         assert_eq!(results(&fx), vec![("hvac_mode".to_string(), None)]);
@@ -2451,7 +2488,7 @@ actuator_device_id = "den_ac"
         c.tick(at(400));
         let fx = c.take_effects();
         assert!(sent(&fx, "mbr_ac").is_empty());
-        let s = last_state(&fx, "thermostat_mbr").unwrap();
+        let s = last_state(&fx, "thermostat.mbr").unwrap();
         assert_eq!(s["hvac_action"], json!("off"));
         assert_eq!(
             s["override_until"],
@@ -2469,10 +2506,10 @@ actuator_device_id = "den_ac"
         temp(&mut c, "office_temp", 18.0, 60);
         let fx = c.take_effects();
         assert!(sent(&fx, "office_ac").is_empty());
-        let s = last_state(&fx, "thermostat_office").unwrap();
+        let s = last_state(&fx, "thermostat.office").unwrap();
         assert_eq!(s["reason"], json!("waiting_min_on"));
         assert_eq!(s["lockout_until"], json!("2026-10-21T14:05:00Z"));
-        c.on_command("thermostat_office", &json!({"action": "resync"}), at(70));
+        c.on_command("thermostat.office", &json!({"action": "resync"}), at(70));
         assert!(sent(&c.take_effects(), "office_ac").is_empty());
         c.tick(at(301));
         assert_eq!(sent(&c.take_effects(), "office_ac"), [false]);
@@ -2480,11 +2517,11 @@ actuator_device_id = "den_ac"
         switch(&mut c, "office_ac", false, 302);
         temp(&mut c, "office_temp", 25.0, 310);
         assert_eq!(
-            last_state(&c.take_effects(), "thermostat_office").unwrap()["reason"],
+            last_state(&c.take_effects(), "thermostat.office").unwrap()["reason"],
             json!("waiting_min_off")
         );
         c.on_command(
-            "thermostat_office",
+            "thermostat.office",
             &json!({"action": "start_now"}),
             at(320),
         );
@@ -2502,7 +2539,7 @@ actuator_device_id = "den_ac"
         assert!(c.remove("mbr"));
         let fx = c.take_effects();
         assert_eq!(sent(&fx, "mbr_ac"), [false]);
-        assert!(fx.contains(&Effect::Unregister("thermostat_mbr".into())));
+        assert!(fx.contains(&Effect::Unregister("thermostat.mbr".into())));
         assert!(fx.contains(&Effect::Unsubscribe("mbr_ac".into())));
         assert!(c.remove("den"));
         assert!(sent(&c.take_effects(), "den_ac").is_empty());
@@ -2515,7 +2552,7 @@ actuator_device_id = "den_ac"
         switch(&mut c, "mbr_ac", true, 1);
         c.take_effects();
         c.on_command(
-            "thermostat_mbr",
+            "thermostat.mbr",
             &json!({"action": "set_actuator", "device_id": "front_door"}),
             at(10),
         );
@@ -2533,16 +2570,16 @@ actuator_device_id = "den_ac"
         assert_eq!(c.t("mbr").cfg.actuator_device_id, "mbr_ac");
 
         for bad in [
-            json!({"action": "set_actuator", "device_id": "thermostat_office"}),
+            json!({"action": "set_actuator", "device_id": "thermostat.office"}),
             json!({"action": "set_actuator", "device_id": "mbr_temp"}),
             json!({"action": "set_actuator", "device_id": "x", "on_cmd": {"open": true}}),
         ] {
-            c.on_command("thermostat_mbr", &bad, at(12));
+            c.on_command("thermostat.mbr", &bad, at(12));
             assert!(results(&c.take_effects())[0].1.is_some(), "{bad}");
         }
 
         c.on_command(
-            "thermostat_mbr",
+            "thermostat.mbr",
             &json!({"action": "set_actuator", "device_id": "plug_2"}),
             at(20),
         );
@@ -2557,7 +2594,7 @@ actuator_device_id = "den_ac"
 
         // One that never answers is refused after 10 s.
         c.on_command(
-            "thermostat_mbr",
+            "thermostat.mbr",
             &json!({"action": "set_actuator", "device_id": "ghost"}),
             at(30),
         );
@@ -2569,7 +2606,7 @@ actuator_device_id = "den_ac"
             .as_ref()
             .unwrap()
             .contains("didn't report"));
-        let s = last_state(&fx, "thermostat_mbr").unwrap();
+        let s = last_state(&fx, "thermostat.mbr").unwrap();
         assert!(s["last_command_error"].as_str().unwrap().contains("ghost"));
     }
 
@@ -2579,7 +2616,7 @@ actuator_device_id = "den_ac"
         let mut c = started(25.0);
         c.take_effects();
         c.on_command(
-            "thermostat_mbr",
+            "thermostat.mbr",
             &json!({"action": "set_mode", "value": "heat"}),
             at(5),
         );
@@ -2587,9 +2624,9 @@ actuator_device_id = "den_ac"
         let e = results(&fx)[0].1.clone().unwrap();
         assert!(e.contains("An AC only cools"), "{e}");
         assert_eq!(c.t("mbr").cfg.mode, "cool");
-        let s = last_state(&fx, "thermostat_mbr").unwrap();
+        let s = last_state(&fx, "thermostat.mbr").unwrap();
         assert_eq!(s["last_command_error"], json!(e));
-        c.on_command("thermostat_garage", &json!({"hvac_mode": "cool"}), at(6));
+        c.on_command("thermostat.garage", &json!({"hvac_mode": "cool"}), at(6));
         assert!(results(&c.take_effects())[0]
             .1
             .as_ref()
@@ -2597,18 +2634,18 @@ actuator_device_id = "den_ac"
             .contains("heats"));
         // A good command clears the error.
         c.on_command(
-            "thermostat_mbr",
+            "thermostat.mbr",
             &json!({"action": "set_setpoint", "value": 21.0}),
             at(7),
         );
         let fx = c.take_effects();
         assert_eq!(
-            last_state(&fx, "thermostat_mbr").unwrap()["last_command_error"],
+            last_state(&fx, "thermostat.mbr").unwrap()["last_command_error"],
             Value::Null
         );
         // °F is refused, not obeyed.
         c.on_command(
-            "thermostat_mbr",
+            "thermostat.mbr",
             &json!({"action": "set_setpoint", "value": 68}),
             at(8),
         );
@@ -2632,17 +2669,17 @@ actuator_device_id = "den_ac"
         let fx = c.take_effects();
         assert!(cmds(&fx).contains(&("heater".to_string(), false)));
         assert_eq!(
-            last_state(&fx, "thermostat_garage").unwrap()["reason"],
+            last_state(&fx, "thermostat.garage").unwrap()["reason"],
             json!("max_run_exceeded")
         );
         assert_eq!(
-            alert_topics(&fx, "thermostat_garage").unwrap(),
+            alert_topics(&fx, "thermostat.garage").unwrap(),
             ["max_run_exceeded"]
         );
         switch(&mut c, "heater", false, 4 * 3600 + 6);
         c.take_effects();
         c.on_command(
-            "thermostat_garage",
+            "thermostat.garage",
             &json!({"action": "resume"}),
             at(4 * 3600 + 60),
         );
@@ -2675,7 +2712,7 @@ actuator_device_id = "den_ac"
         c.tick(at(7210));
         let fx = c.take_effects();
         assert_eq!(sent(&fx, "heater"), [false]);
-        let s = last_state(&fx, "thermostat_garage").unwrap();
+        let s = last_state(&fx, "thermostat.garage").unwrap();
         assert_eq!(s["sensors_stale"], json!(true));
         assert!(!c.t("garage").calling);
     }
@@ -2727,13 +2764,13 @@ actuator_device_id = "den_ac"
         let mut c = started(19.8);
         c.take_effects();
         c.on_command(
-            "thermostat_mbr",
+            "thermostat.mbr",
             &json!({"action": "hold", "setpoint": 19.0, "for_secs": 3600}),
             at(10),
         );
         let fx = c.take_effects();
         assert_eq!(sent(&fx, "mbr_ac"), [true]);
-        let s = last_state(&fx, "thermostat_mbr").unwrap();
+        let s = last_state(&fx, "thermostat.mbr").unwrap();
         assert_eq!(s["hold_setpoint"], json!(19.0));
         assert_eq!(s["hold_until"], json!("2026-10-21T15:00:10Z"));
         switch(&mut c, "mbr_ac", true, 11);
@@ -2744,12 +2781,12 @@ actuator_device_id = "den_ac"
         let fx = c.take_effects();
         assert_eq!(sent(&fx, "mbr_ac"), [false]);
         assert_eq!(
-            last_state(&fx, "thermostat_mbr").unwrap()["hold_until"],
+            last_state(&fx, "thermostat.mbr").unwrap()["hold_until"],
             Value::Null
         );
         // Refused: too short, or °F.
         c.on_command(
-            "thermostat_mbr",
+            "thermostat.mbr",
             &json!({"action": "hold", "setpoint": 19.0, "for_secs": 5}),
             at(4000),
         );
@@ -2763,9 +2800,9 @@ actuator_device_id = "den_ac"
         c.take_effects();
         temp(&mut c, "mbr_temp", 19.0, 60);
         c.tick(at(70));
-        assert!(last_state(&c.take_effects(), "thermostat_mbr").is_none());
+        assert!(last_state(&c.take_effects(), "thermostat.mbr").is_none());
         temp(&mut c, "mbr_temp", 19.0, 400);
-        assert!(last_state(&c.take_effects(), "thermostat_mbr").is_some());
+        assert!(last_state(&c.take_effects(), "thermostat.mbr").is_some());
     }
 
     /// Today's figures, from what the switch reported.
@@ -2775,10 +2812,10 @@ actuator_device_id = "den_ac"
         switch(&mut c, "mbr_ac", true, 10);
         switch(&mut c, "mbr_ac", false, 610);
         c.take_effects();
-        c.on_command("thermostat_mbr", &json!({"action": "resume"}), at(700));
+        c.on_command("thermostat.mbr", &json!({"action": "resume"}), at(700));
         switch(&mut c, "mbr_ac", true, 701);
         switch(&mut c, "mbr_ac", false, 1001);
-        let s = last_state(&c.take_effects(), "thermostat_mbr").unwrap();
+        let s = last_state(&c.take_effects(), "thermostat.mbr").unwrap();
         assert_eq!(s["cycles_today"], json!(2));
         assert_eq!(s["run_secs_today"], json!(900));
         assert_eq!(s["longest_run_secs_today"], json!(600));
@@ -2790,7 +2827,7 @@ actuator_device_id = "den_ac"
     fn own_retained_state_is_used_at_start_and_ignored_after() {
         let mut c = house();
         c.on_state(
-            "thermostat_office",
+            "thermostat.office",
             &json!({"actuator_last_change": "2026-10-21T13:58:00Z",
                     "hold_until": "2026-10-21T16:00:00Z", "hold_setpoint": 19.0}),
             at(0),
@@ -2800,13 +2837,48 @@ actuator_device_id = "den_ac"
         c.start(at(0));
         let fx = c.take_effects();
         assert!(!cmds(&fx).iter().any(|(a, _)| a == "office_ac"), "{fx:?}");
-        let s = last_state(&fx, "thermostat_office").unwrap();
+        let s = last_state(&fx, "thermostat.office").unwrap();
         assert_eq!(s["reason"], json!("waiting_min_off"));
         assert_eq!(s["hold_setpoint"], json!(19.0));
-        c.on_state("thermostat_office", &json!({"hold_until": null}), at(5));
+        c.on_state("thermostat.office", &json!({"hold_until": null}), at(5));
         assert!(c.t("office").hold.is_some());
         // An id that only looks like ours is someone else's device.
-        assert!(c.own_id("thermostat_nobody").is_none());
+        assert!(c.own_id("thermostat.nobody").is_none());
+    }
+
+    /// Its devices are `<instance>.<id>`, told apart by the instance, never a
+    /// prefix; at start each is registered before the reconcile, which keeps
+    /// the old ids live (TRANSITION) so they are renamed, not retired.
+    #[test]
+    fn device_ids_carry_the_instance() {
+        let mut c = house();
+        assert_eq!(c.device_id_of("office"), "thermostat.office");
+        assert_eq!(c.own_id("thermostat.office").as_deref(), Some("office"));
+        assert!(c.own_id("thermostat_office").is_none(), "the old id");
+        assert!(c.is_ours("thermostat.anything"));
+        assert!(!c.is_ours("thermostat_office"));
+        assert!(!c.is_ours("thermostat-2.office"));
+        assert!(!c.is_ours("zwave.39"));
+        c.start(at(0));
+        let fx = c.take_effects();
+        let reconcile = fx
+            .iter()
+            .position(|e| matches!(e, Effect::Reconcile(_)))
+            .unwrap();
+        assert!(fx[..reconcile]
+            .iter()
+            .any(|e| matches!(e, Effect::Register(t) if t.id == "office")));
+        let Effect::Reconcile(live) = &fx[reconcile] else {
+            unreachable!()
+        };
+        for id in [
+            "thermostat.office",
+            "thermostat_office",
+            "thermostat.mbr",
+            "thermostat_mbr",
+        ] {
+            assert!(live.iter().any(|l| l == id), "{id} in {live:?}");
+        }
     }
 
     /// What a homeCore restart would lose (our own retained state with it) is
@@ -2816,7 +2888,7 @@ actuator_device_id = "den_ac"
         let mut c = started(19.8);
         c.take_effects();
         c.on_command(
-            "thermostat_mbr",
+            "thermostat.mbr",
             &json!({"action": "hold", "setpoint": 19.0, "for_secs": 3600}),
             at(10),
         );
@@ -2855,12 +2927,12 @@ actuator_device_id = "den_ac"
         c.start(at(0));
         let fx = c.take_effects();
         assert!(!cmds(&fx).iter().any(|(a, _)| a == "office_ac"), "{fx:?}");
-        let s = last_state(&fx, "thermostat_office").unwrap();
+        let s = last_state(&fx, "thermostat.office").unwrap();
         assert_eq!(s["reason"], json!("waiting_min_off"));
         assert_eq!(s["hold_setpoint"], json!(19.0));
 
         let mut c = house();
-        c.on_state("thermostat_office", &json!({"hold_until": null}), at(0));
+        c.on_state("thermostat.office", &json!({"hold_until": null}), at(0));
         c.apply_learned(&runtime, at(0));
         assert!(c.t("office").hold.is_none());
     }
@@ -2871,7 +2943,7 @@ actuator_device_id = "den_ac"
     fn todays_figures_survive_a_restart_and_end_at_midnight() {
         let mut c = house();
         c.on_state(
-            "thermostat_mbr",
+            "thermostat.mbr",
             &json!({"today_from": "2026-10-21T00:00:00Z", "run_secs_today": 600,
                     "cycles_today": 2, "longest_run_secs_today": 400}),
             at(0),
@@ -2879,26 +2951,26 @@ actuator_device_id = "den_ac"
         temp(&mut c, "mbr_temp", 19.0, 0);
         switch(&mut c, "mbr_ac", false, 0);
         c.start(at(0));
-        let s = last_state(&c.take_effects(), "thermostat_mbr").unwrap();
+        let s = last_state(&c.take_effects(), "thermostat.mbr").unwrap();
         assert_eq!(
             (s["cycles_today"].clone(), s["run_secs_today"].clone()),
             (json!(2), json!(600))
         );
         temp(&mut c, "mbr_temp", 19.0, 11 * 3600 - 60);
         c.tick(at(11 * 3600));
-        let s = last_state(&c.take_effects(), "thermostat_mbr").unwrap();
+        let s = last_state(&c.take_effects(), "thermostat.mbr").unwrap();
         assert_eq!(s["cycles_today"], json!(0));
         assert_eq!(s["today_from"], json!("2026-10-22T00:00:00Z"));
         // A day that ended long ago isn't today's.
         let mut c = house();
         c.on_state(
-            "thermostat_mbr",
+            "thermostat.mbr",
             &json!({"today_from": "2026-10-19T00:00:00Z", "cycles_today": 7}),
             at(0),
         );
         c.start(at(0));
         assert_eq!(
-            last_state(&c.take_effects(), "thermostat_mbr").unwrap()["cycles_today"],
+            last_state(&c.take_effects(), "thermostat.mbr").unwrap()["cycles_today"],
             json!(0)
         );
     }
@@ -2949,7 +3021,7 @@ actuator_device_id = "den_ac"
         let fx = c.take_effects();
         assert!(sent(&fx, "n_ac").is_empty());
         assert_eq!(
-            alert_topics(&fx, "thermostat_new").unwrap(),
+            alert_topics(&fx, "thermostat.new").unwrap(),
             Vec::<String>::new()
         );
         temp(&mut c, "n_temp", 25.0, 6);
@@ -2964,7 +3036,7 @@ actuator_device_id = "den_ac"
         c.tick(at(30));
         let fx = c.take_effects();
         assert_eq!(
-            alert_topics(&fx, "thermostat_mute").unwrap(),
+            alert_topics(&fx, "thermostat.mute").unwrap(),
             ["sensors_stale"]
         );
     }
@@ -2981,7 +3053,7 @@ actuator_device_id = "den_ac"
         let fx = c.take_effects();
         assert!(sent(&fx, "mbr_ac").is_empty(), "{fx:?}");
         assert_eq!(
-            alert_topics(&fx, "thermostat_mbr").unwrap(),
+            alert_topics(&fx, "thermostat.mbr").unwrap(),
             Vec::<String>::new()
         );
         c.tick(at(60));
@@ -2990,7 +3062,7 @@ actuator_device_id = "den_ac"
         let fx = c.take_effects();
         assert_eq!(sent(&fx, "mbr_ac"), [false]);
         assert_eq!(
-            alert_topics(&fx, "thermostat_mbr").unwrap(),
+            alert_topics(&fx, "thermostat.mbr").unwrap(),
             ["sensors_stale"]
         );
     }

@@ -155,6 +155,8 @@ async fn start(
         &cfg.logging.log_forward_level,
     );
     let publisher = client.device_publisher();
+    // Every device id is this instance's: set it before any is made.
+    hue::ids::init(&publisher)?;
     // Conditions for the plugin page, not only the log.
     let client_notices = client.notices();
     let (cmd_tx, cmd_rx) = mpsc::channel::<(String, serde_json::Value)>(256);
@@ -347,12 +349,14 @@ pub(crate) async fn register_bridge_device(
 ) {
     let bridge_device_id = bridge.device_id();
     if let Err(e) = publisher
-        .register_device_full(
+        .register_device_detailed(
             &bridge_device_id,
             &format!("Hue Bridge {}", bridge.name),
             Some("bridge"),
             None,
             None,
+            // TRANSITION(plugin-identity): say the old id so core renames it.
+            Some(&plugin_sdk_rs::DeviceHardware::new().previously(bridge.previous_device_id())),
         )
         .await
     {

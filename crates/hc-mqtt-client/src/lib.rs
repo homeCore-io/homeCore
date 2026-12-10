@@ -48,6 +48,26 @@ impl PublishHandle {
             .context("MQTT publish failed")
     }
 
+    /// Send a command to a device, on every topic it may be listening on
+    /// ([`hc_types::device_id::command_topics`]).
+    ///
+    /// Boxed: the rule executor awaits this inside its recursive step
+    /// future, where every byte counts against the stack of a rule that
+    /// runs another (see the Delay step's boxing there).
+    // TRANSITION(plugin-identity): loops over the doubled topics; one publish after.
+    pub fn publish_command<'a>(
+        &'a self,
+        device_id: &'a str,
+        payload: Vec<u8>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            for topic in hc_types::device_id::command_topics(device_id) {
+                self.publish(&topic, payload.clone()).await?;
+            }
+            Ok(())
+        })
+    }
+
     /// Publish a retained message at QoS 1.
     pub async fn publish_retained(&self, topic: &str, payload: Vec<u8>) -> Result<()> {
         self.client

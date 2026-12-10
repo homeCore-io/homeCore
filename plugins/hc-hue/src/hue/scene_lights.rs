@@ -506,7 +506,7 @@ mod tests {
     use super::*;
 
     fn device_id(rid: &str) -> String {
-        format!("hue_b1_light_{rid}")
+        format!("hue.b1_{rid}")
     }
 
     /// A scene as `GET /clip/v2/resource/scene` has it: three lights, one
@@ -556,7 +556,7 @@ mod tests {
             lights[0],
             SceneLight {
                 light_rid: "l1".into(),
-                device_id: "hue_b1_light_l1".into(),
+                device_id: "hue.b1_l1".into(),
                 on: Some(true),
                 brightness_pct: Some(56.3),
                 mirek: Some(447),
@@ -748,7 +748,7 @@ mod tests {
         HueScene {
             bridge_id: "b1".into(),
             resource_id: rid.into(),
-            device_id: format!("hue_b1_scene_{rid}"),
+            device_id: format!("hue.b1_{rid}"),
             name: name.into(),
             area: None,
             group_kind: Some("room".into()),
@@ -798,7 +798,7 @@ mod tests {
         assert_eq!(
             m.light_showing("l1"),
             Some(Showing {
-                device_id: "hue_b1_scene_s2".into(),
+                device_id: "hue.b1_s2".into(),
                 name: "Relax".into()
             })
         );
@@ -820,7 +820,7 @@ mod tests {
         );
         assert_eq!(
             patch,
-            Some(json!({ "scene": "hue_b1_scene_s1", "scene_name": "Read" }))
+            Some(json!({ "scene": "hue.b1_s1", "scene_name": "Read" }))
         );
         assert_eq!(m.on_light_event("unknown", &json!({})), None);
     }
@@ -840,8 +840,8 @@ mod tests {
         assert_eq!(
             changes.lights,
             vec![(
-                "hue_b1_light_l1".to_string(),
-                json!({ "scene": "hue_b1_scene_s1", "scene_name": "Alpha" })
+                "hue.b1_l1".to_string(),
+                json!({ "scene": "hue.b1_s1", "scene_name": "Alpha" })
             )]
         );
         assert_eq!(
@@ -868,7 +868,7 @@ mod tests {
             changes.groups,
             vec![(
                 "r1".to_string(),
-                json!({ "scene": "hue_b1_scene_s1", "scene_name": "Read" })
+                json!({ "scene": "hue.b1_s1", "scene_name": "Read" })
             )]
         );
         m.on_scene_event("s2", &json!({ "status": { "active": "inactive" } }));
@@ -884,8 +884,8 @@ mod tests {
         assert_eq!(
             changes.lights,
             vec![(
-                "hue_b1_light_l1".to_string(),
-                json!({ "scene": "hue_b1_scene_s1", "scene_name": "Relax" })
+                "hue.b1_l1".to_string(),
+                json!({ "scene": "hue.b1_s1", "scene_name": "Relax" })
             )]
         );
     }

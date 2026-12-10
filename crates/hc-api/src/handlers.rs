@@ -761,13 +761,13 @@ pub(crate) async fn publish_device_command(
     body: Value,
     change: DeviceChange,
 ) -> anyhow::Result<()> {
-    let topic = format!("homecore/devices/{device_id}/cmd");
+    let topic = hc_types::device_id::device_topic(device_id, "cmd");
     track_command(s, device_id, &body, &change).await;
     let body = with_command_change_metadata(body, &change);
     let payload = serde_json::to_vec(&body)?;
 
     if let Some(ph) = &s.publish {
-        ph.publish(&topic, payload.clone()).await?;
+        ph.publish_command(device_id, payload.clone()).await?;
     }
 
     let ev = hc_types::event::Event::MqttMessage {
@@ -1023,6 +1023,20 @@ pub async fn list_removed_devices(State(s): State<AppState>, _: DevicesRead) -> 
     }
 }
 
+/// `GET /api/v1/devices/renamed` — TRANSITION(plugin-identity): devices that
+/// moved to a new id (`hue_abc` → `hue.abc`) when their plugin said so, for
+/// clients keeping ids of their own (pages, cards, scripts) to follow.
+pub async fn list_renamed_devices(State(s): State<AppState>, _: DevicesRead) -> impl IntoResponse {
+    match s.store.list_renamed_devices().await {
+        Ok(list) => Json(json!(list)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 /// `DELETE /api/v1/devices/removed/{id}` — stop keeping a removed device
 /// out: it comes back the next time its plugin reports it, history and all.
 pub async fn bring_back_device(
@@ -1081,16 +1095,9 @@ pub async fn delete_device(
     }
 
     // Nullify references to this device in all rule files, then return a summary.
-    let affected_rules = if let Some(rfs) = &s.rule_file_store {
-        match crate::rule_file_store::nullify_device_refs(&rfs.dir, &id, &devices_before_delete) {
-            Ok(names) => names,
-            Err(e) => {
-                tracing::warn!(device_id = %id, error = %e, "delete_device: failed to nullify rule refs");
-                vec![]
-            }
-        }
-    } else {
-        vec![]
+    let affected_rules = match &s.rule_file_store {
+        Some(rfs) => rfs.device_removed(&id, devices_before_delete).await,
+        None => vec![],
     };
 
     (
@@ -1255,20 +1262,9 @@ pub async fn bulk_delete_devices(
             Ok(true) => {
                 deleted += 1;
                 if let Some(rfs) = &s.rule_file_store {
-                    match crate::rule_file_store::nullify_device_refs(
-                        &rfs.dir,
-                        id,
-                        &devices_before_delete,
-                    ) {
-                        Ok(names) => {
-                            for name in names {
-                                if !affected_rules.contains(&name) {
-                                    affected_rules.push(name);
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(device_id = %id, error = %e, "bulk_delete_devices: failed to nullify rule refs")
+                    for name in rfs.device_removed(id, devices_before_delete.clone()).await {
+                        if !affected_rules.contains(&name) {
+                            affected_rules.push(name);
                         }
                     }
                 }
@@ -3659,14 +3655,13 @@ pub async fn activate_scene(
             .with_actor(Some(id.to_string()), Some(scene.name.clone()))
             .with_correlation_id(Some(Uuid::new_v4().to_string()));
         for (device_id, desired) in &scene.states {
-            let topic = format!("homecore/devices/{device_id}/cmd");
             // If payload is {"actions":[...]}, publish each item in sequence.
             for item in hc_core::executor::scene_commands(desired) {
                 track_command(&s, device_id, item, &change).await;
                 let payload =
                     serde_json::to_vec(&with_command_change_metadata(item.clone(), &change))
                         .unwrap_or_else(|_| item.to_string().into_bytes());
-                if let Err(e) = ph.publish(&topic, payload).await {
+                if let Err(e) = ph.publish_command(device_id, payload).await {
                     return (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         Json(json!({ "error": e.to_string() })),
@@ -4699,15 +4694,26 @@ pub async fn import_automations(
 
 pub async fn list_plugins(State(s): State<AppState>, _: PluginsRead) -> impl IntoResponse {
     let hosted = crate::plugin_runtime_handlers::hosted_plugin_ids(&s);
+    // Who published each: the registry key, an upload, a runtime placement
+    // or homecore.toml. Empty for one installed before publishers were kept.
+    let publishers = match &s.managed_plugins {
+        Some(mp) => Some(InstalledPublishers::take(&s, mp).await),
+        None => None,
+    };
     let map = s.plugins.read().await;
     let list: Vec<_> = map
         .values()
         .map(|r| {
-            with_health(
-                &s,
-                &r.plugin_id,
-                json!(crate::plugin_runtime_handlers::as_seen(r, &hosted)),
-            )
+            let mut seen = json!(crate::plugin_runtime_handlers::as_seen(r, &hosted));
+            if let Some(p) = publishers.as_ref().map(|p| p.publisher_of(&r.plugin_id)) {
+                seen["publisher_label"] = json!(if p.is_empty() {
+                    String::new()
+                } else {
+                    crate::plugin_install::describe_publisher(&p)
+                });
+                seen["publisher"] = json!(p);
+            }
+            with_health(&s, &r.plugin_id, seen)
         })
         .collect();
     (StatusCode::OK, Json(json!(list)))
@@ -4981,13 +4987,9 @@ async fn remove_plugin_devices(s: &AppState, plugin_id: &str) -> (usize, Vec<Str
                     }),
                 });
                 if let Some(rfs) = &s.rule_file_store {
-                    if let Ok(names) =
-                        crate::rule_file_store::nullify_device_refs(&rfs.dir, id, &devices_before)
-                    {
-                        for name in names {
-                            if !affected_rules.contains(&name) {
-                                affected_rules.push(name);
-                            }
+                    for name in rfs.device_removed(id, devices_before.clone()).await {
+                        if !affected_rules.contains(&name) {
+                            affected_rules.push(name);
                         }
                     }
                 }
@@ -4999,6 +5001,73 @@ async fn remove_plugin_devices(s: &AppState, plugin_id: &str) -> (usize, Vec<Str
         }
     }
     (deleted, target_ids, affected_rules)
+}
+
+/// `GET /api/v1/plugins/{id}/removal` — what uninstalling the plugin would
+/// do, before anyone confirms it: the devices it deletes and the automations
+/// that use them, which are turned off and left with a placeholder to point
+/// at another device. Changes nothing.
+pub async fn plugin_removal_preview(
+    State(s): State<AppState>,
+    _: PluginsRead,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let devices = match s.store.list_devices().await {
+        Ok(d) => d,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let its: Vec<&DeviceState> = devices.iter().filter(|d| d.plugin_id == id).collect();
+    let known = s.plugins.read().await.contains_key(&id);
+    if !known && its.is_empty() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "plugin not found" })),
+        )
+            .into_response();
+    }
+    let ids: Vec<String> = its.iter().map(|d| d.device_id.clone()).collect();
+    let automations = match &s.rule_file_store {
+        Some(rfs) => {
+            let (dir, ids, all) = (rfs.dir.clone(), ids.clone(), devices.clone());
+            match tokio::task::spawn_blocking(move || {
+                crate::rule_file_store::rules_naming(&dir, &ids, &all)
+            })
+            .await
+            {
+                Ok(Ok(found)) => found,
+                Ok(Err(e)) => {
+                    tracing::warn!(plugin_id = %id, error = %e, "removal preview: rules not read");
+                    Vec::new()
+                }
+                Err(e) => {
+                    tracing::warn!(plugin_id = %id, error = %e, "removal preview: rules not read");
+                    Vec::new()
+                }
+            }
+        }
+        None => Vec::new(),
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "plugin_id": id,
+            "devices": its
+                .iter()
+                .map(|d| json!({ "device_id": d.device_id, "name": d.effective_name() }))
+                .collect::<Vec<_>>(),
+            "automations": automations
+                .into_iter()
+                .map(|(rule_id, name, enabled)| json!({ "id": rule_id, "name": name, "enabled": enabled }))
+                .collect::<Vec<_>>(),
+        })),
+    )
+        .into_response()
 }
 
 /// `DELETE /api/v1/plugins/:id` — **full uninstall** (Phase A).
@@ -5242,6 +5311,91 @@ pub async fn get_registry_plugin(
 /// `HOMECORE_HOME/plugins/`, mints an MQTT credential + seeds operator config,
 /// records a managed entry (clearing any uninstall tombstone), and dynamically
 /// spawns it (no restart).
+/// Who published what runs under each plugin id, taken once per install so
+/// the publisher check can run where the package's id is first known.
+struct InstalledPublishers {
+    /// Core's install records: id → publisher (empty before publishers were kept).
+    records: HashMap<String, String>,
+    placed: HashSet<String>,
+    /// Runtime hosts: plugin ids that are runtimes, not plugins.
+    runtimes: HashSet<String>,
+    /// Every plugin core knows of: declared, installed, placed or connected.
+    known: HashSet<String>,
+}
+
+impl InstalledPublishers {
+    async fn take(s: &AppState, mp: &crate::managed_plugins::ManagedPluginStore) -> Self {
+        Self {
+            records: mp
+                .records()
+                .into_iter()
+                .map(|r| (r.id, r.publisher))
+                .collect(),
+            placed: s
+                .store
+                .plugin_runtimes()
+                .all_placements()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| p.plugin_id)
+                .collect(),
+            runtimes: s
+                .store
+                .plugin_runtimes()
+                .list()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| r.plugin_id)
+                .collect(),
+            known: s.plugins.read().await.keys().cloned().collect(),
+        }
+    }
+
+    /// Who published what runs under `id`, as `GET /plugins` shows it: the
+    /// registry key (`prod-1`), `local`, `runtime`, `declared`, or
+    /// `runtime-host` for a plugin runtime itself; empty for
+    /// one installed before publishers were kept.
+    fn publisher_of(&self, id: &str) -> String {
+        use crate::plugin_install::Installed;
+        if self.runtimes.contains(id) {
+            return "runtime-host".into();
+        }
+        match self.of(id) {
+            Installed::Pinned(p) => p,
+            Installed::Placed => "runtime".into(),
+            Installed::Declared => "declared".into(),
+            Installed::Unpinned | Installed::Nothing => String::new(),
+        }
+    }
+
+    fn of(&self, id: &str) -> crate::plugin_install::Installed {
+        use crate::plugin_install::Installed;
+        match self.records.get(id) {
+            Some(p) if p.is_empty() => Installed::Unpinned,
+            Some(p) => Installed::Pinned(p.clone()),
+            None if self.placed.contains(id) => Installed::Placed,
+            None if self.known.contains(id) => Installed::Declared,
+            None => Installed::Nothing,
+        }
+    }
+}
+
+fn publisher_conflict_response(
+    c: &crate::plugin_install::PublisherConflict,
+) -> axum::response::Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": c.to_string(),
+            "plugin_id": c.id,
+            "installed_publisher": c.installed,
+            "offered_publisher": c.offered,
+            "hint": "repeat the request with replace_publisher: true to replace it on purpose",
+        })),
+    )
+        .into_response()
+}
+
 pub async fn install_plugin(
     State(s): State<AppState>,
     _: PluginsWrite,
@@ -5255,9 +5409,18 @@ pub async fn install_plugin(
             .into_response();
     };
 
+    // A package must come from the publisher of what it installs over, unless
+    // the operator replaces the publisher on purpose.
+    let replace_publisher = body
+        .get("replace_publisher")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let installed = InstalledPublishers::take(&s, &mp).await;
+
     // Resolve the artifact path: registry `{id, version?}` or local `{path}`.
     // A downloaded temp file must outlive the blocking install that reads it.
     let mut _download_guard: Option<tempfile::NamedTempFile> = None;
+    let origin;
     let archive_path = if let Some(id) = body.get("id").and_then(Value::as_str) {
         let Some(reg) = s.registry.clone() else {
             return (
@@ -5377,6 +5540,15 @@ pub async fn install_plugin(
                     )
                         .into_response();
                 };
+                let offered = crate::plugin_install::InstallOrigin::registry(id, &art.key_id);
+                if let Err(c) = crate::plugin_install::check_publisher(
+                    id,
+                    &installed.of(id),
+                    &offered,
+                    replace_publisher,
+                ) {
+                    return publisher_conflict_response(&c);
+                }
 
                 if let Err(e) = crate::plugin_runtime_handlers::place_on_runtime(
                     &s,
@@ -5454,12 +5626,14 @@ pub async fn install_plugin(
         };
         let p = f.path().to_string_lossy().into_owned();
         _download_guard = Some(f);
+        origin = crate::plugin_install::InstallOrigin::registry(id, &art.key_id);
         p
     } else if let Some(p) = body
         .get("path")
         .and_then(Value::as_str)
         .filter(|p| !p.trim().is_empty())
     {
+        origin = crate::plugin_install::InstallOrigin::local();
         p.to_string()
     } else {
         return (
@@ -5471,14 +5645,32 @@ pub async fn install_plugin(
 
     // Unpack + copy + write config off the async runtime.
     let ctx_inner = (*ctx).clone();
+    let origin_inner = origin.clone();
     let result = tokio::task::spawn_blocking(move || {
-        crate::plugin_install::install_from_archive(std::path::Path::new(&archive_path), &ctx_inner)
+        let admit = |id: &str| -> anyhow::Result<()> {
+            crate::plugin_install::check_publisher(
+                id,
+                &installed.of(id),
+                &origin_inner,
+                replace_publisher,
+            )
+            .map_err(anyhow::Error::new)
+        };
+        crate::plugin_install::install_from_archive(
+            std::path::Path::new(&archive_path),
+            &ctx_inner,
+            &origin_inner,
+            &admit,
+        )
     })
     .await;
 
     let outcome = match result {
         Ok(Ok(o)) => o,
         Ok(Err(e)) => {
+            if let Some(c) = e.downcast_ref::<crate::plugin_install::PublisherConflict>() {
+                return publisher_conflict_response(c);
+            }
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": format!("install failed: {e:#}") })),
@@ -5496,6 +5688,17 @@ pub async fn install_plugin(
 
     let mut record = outcome.record;
     record.installed_at = chrono::Utc::now().to_rfc3339();
+    if let Some(before) = mp
+        .record(&record.id)
+        .filter(|r| !r.publisher.is_empty() && r.publisher != record.publisher)
+    {
+        tracing::warn!(
+            plugin_id = %record.id,
+            from = %before.publisher,
+            to = %record.publisher,
+            "Plugin publisher replaced on purpose; it keeps its login and devices"
+        );
+    }
     // Reinstalling or updating a plugin someone turned off leaves it off.
     if let Some(was) = mp.enabled_of(&record.id) {
         record.enabled = was;
@@ -5636,21 +5839,10 @@ pub async fn delete_plugin_devices(
             Ok(true) => {
                 deleted += 1;
                 if let Some(rfs) = &s.rule_file_store {
-                    if let Ok(names) = crate::rule_file_store::nullify_device_refs(
-                        &rfs.dir,
-                        id,
-                        &devices_before_delete,
-                    ) {
-                        for name in names {
-                            if !affected_rules.contains(&name) {
-                                affected_rules.push(name);
-                            }
+                    for name in rfs.device_removed(id, devices_before_delete.clone()).await {
+                        if !affected_rules.contains(&name) {
+                            affected_rules.push(name);
                         }
-                    } else {
-                        tracing::warn!(
-                            device_id = %id,
-                            "delete_plugin_devices: failed to nullify rule refs"
-                        );
                     }
                 }
             }

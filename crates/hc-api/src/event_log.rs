@@ -175,6 +175,7 @@ pub fn event_device_id(event: &Event) -> Option<&str> {
         | Event::DeviceBatteryLow { device_id, .. }
         | Event::DeviceBatteryRecovered { device_id, .. }
         | Event::DeviceRemoved { device_id, .. }
+        | Event::DeviceRenamed { to: device_id, .. }
         | Event::AlertCleared { device_id, .. } => Some(device_id),
         Event::AlertRaised { alert, .. } => Some(&alert.device_id),
         Event::DeviceAdded { device, .. } | Event::DeviceMetadataChanged { device, .. } => {
@@ -195,6 +196,7 @@ pub fn event_type_name(event: &Event) -> &'static str {
         Event::SceneActivated { .. } => "scene_activated",
         Event::PluginRegistered { .. } => "plugin_registered",
         Event::PluginOffline { .. } => "plugin_offline",
+        Event::PluginRefused { .. } => "plugin_refused",
         Event::PluginHeartbeat { .. } => "plugin_heartbeat",
         Event::PluginStatusChanged { .. } => "plugin_status_changed",
         Event::DeviceNameChanged { .. } => "device_name_changed",
@@ -212,6 +214,7 @@ pub fn event_type_name(event: &Event) -> &'static str {
         Event::DeviceBatteryRecovered { .. } => "device_battery_recovered",
         Event::DeviceAdded { .. } => "device_added",
         Event::DeviceRemoved { .. } => "device_removed",
+        Event::DeviceRenamed { .. } => "device_renamed",
         Event::DeviceMetadataChanged { .. } => "device_metadata_changed",
         Event::RoomChanged { .. } => "room_changed",
         Event::RoomRemoved { .. } => "room_removed",

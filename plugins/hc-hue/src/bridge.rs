@@ -9,6 +9,7 @@ use tracing::{debug, info, warn};
 use crate::commands::{parse_homecore_command, PluginCommand};
 use crate::config::HuePluginConfig;
 use crate::hue::api::{EventstreamSignal, HueApiClient};
+use crate::hue::ids;
 use crate::hue::models::{AccessoryCommand, BridgeTarget, LightCommand};
 use crate::hue::registry::{
     HueRegistry, RegisteredAux, RegisteredGroup, RegisteredLight, RegisteredScene,
@@ -25,10 +26,6 @@ const FALLBACK_REFRESH_COOLDOWN_SECS: u64 = 3;
 /// An event stream down this long, on a bridge that answers requests, raises
 /// a warning.
 const STREAM_DOWN_WARN_AFTER: Duration = Duration::from_secs(5 * 60);
-
-/// Prefix shared by every device_id this plugin publishes
-/// (`hue_{bridge_id}_{kind}_{rid}` — see `BridgeTarget` in `hue::models`).
-const HUE_DEVICE_ID_PREFIX: &str = "hue_";
 
 /// Request sent by the management `refresh_devices` (or
 /// `cleanup_stale_devices`) action. Carries an optional progress
@@ -380,10 +377,15 @@ impl Bridge {
     /// unplugged for good) stopped stale devices on every other bridge from
     /// ever being cleaned up.
     async fn reconcile_published_ids(&self, unanswered: &[BridgeTarget]) {
-        // Every id this plugin publishes for a bridge starts `hue_<bridge>_`.
-        let kept: Vec<String> = unanswered
+        // Every id this plugin publishes for a bridge is the bridge's own or
+        // starts with it (`hue.<bridge>_<rid>`).
+        let kept: Vec<String> = unanswered.iter().map(|t| t.device_id()).collect();
+        // TRANSITION(plugin-identity): and the ids from before, `hue_<bridge>_…`,
+        // not yet renamed: one removed here would lose its rules and history
+        // instead of being renamed when the bridge answers.
+        let kept_previous: Vec<String> = unanswered
             .iter()
-            .map(|t| bridge_id_prefix(&t.device_id()))
+            .map(|t| ids::previous_bridge_prefix(&t.bridge_id))
             .collect();
         if !kept.is_empty() {
             let bridges: Vec<&str> = unanswered.iter().map(|t| t.bridge_id.as_str()).collect();
@@ -395,7 +397,10 @@ impl Bridge {
         let live = self.registry.all_device_ids();
         match self
             .publisher
-            .reconcile_devices_in_scope(live, |id| !kept.iter().any(|p| id.starts_with(p)))
+            .reconcile_devices_in_scope(live, |id| {
+                !kept.iter().any(|b| ids::belongs_to_bridge(id, b))
+                    && !kept_previous.iter().any(|p| id.starts_with(p))
+            })
             .await
         {
             Ok(report) => {
@@ -1013,11 +1018,7 @@ impl Bridge {
             ) => {
                 let scene_rid = match (&target, scene_id) {
                     // The Hue scene's own id, or its homeCore device id.
-                    (_, Some(id)) => self
-                        .registry
-                        .get_scene_binding(&id)
-                        .map(|b| b.scene_rid.clone())
-                        .unwrap_or(id),
+                    (_, Some(id)) => self.registry.scene_rid_for(&id).unwrap_or(id),
                     (Target::Scene(b), None) => b.scene_rid.clone(),
                     _ => {
                         let r = Err(anyhow::anyhow!("missing scene_id"));
@@ -1050,11 +1051,7 @@ impl Bridge {
                     None => Err(anyhow::anyhow!("missing scene_id")),
                     Some(id) => {
                         // The Hue scene's own id, or its homeCore device id.
-                        let scene_rid = self
-                            .registry
-                            .get_scene_binding(&id)
-                            .map(|b| b.scene_rid.clone())
-                            .unwrap_or(id);
+                        let scene_rid = self.registry.scene_rid_for(&id).unwrap_or(id);
                         let part = self
                             .registry
                             .scene_matcher(&binding.bridge_id)
@@ -1302,7 +1299,7 @@ impl Bridge {
 
     /// A command for a device with our prefix but no binding.
     async fn report_unrouted(&self, device_id: &str) {
-        // A device_id carrying our own `hue_` prefix but with no registry
+        // A device id of this instance's but with no registry
         // binding — we published it at some point and have since stopped
         // managing it. Dropping it as "not ours" makes the command vanish with
         // no error anywhere, so say so loudly. It cannot catch a device
@@ -1570,11 +1567,12 @@ impl Bridge {
         }
     }
 
-    /// Whether `device_id` is one this plugin publishes.  True even for devices
-    /// it no longer has a registry binding for — that gap is exactly what makes
-    /// an unroutable command worth reporting rather than silently dropping.
+    /// Whether `device_id` is one this plugin publishes: this instance's,
+    /// whichever bridge. True even for devices it no longer has a registry
+    /// binding for — that gap is exactly what makes an unroutable command
+    /// worth reporting rather than silently dropping.
     fn is_own_device_id(device_id: &str) -> bool {
-        device_id.starts_with(HUE_DEVICE_ID_PREFIX)
+        ids::is_own(device_id)
     }
 
     fn classify_command_error(error: Option<&str>) -> Option<&'static str> {
@@ -2013,14 +2011,19 @@ mod tests {
         // A grouped light dropped from config keeps its registration in
         // homeCore and still routes commands here.  It must be recognized as
         // ours so the command is reported rather than silently discarded.
+        // Any bridge of this instance's.
+        assert!(Bridge::is_own_device_id("hue.001788fffe6841b3"));
         assert!(Bridge::is_own_device_id(
-            "hue_001788fffe6841b3_group_f891081e"
+            "hue.001788fffe6841b3_03113f8a-204d-4887-b9a0-00d385620886"
         ));
-        assert!(Bridge::is_own_device_id(
+        assert!(Bridge::is_own_device_id("hue.ecb5fafffe0a1b2c_f891081e"));
+        assert!(!Bridge::is_own_device_id("hue-2.001788fffe6841b3"));
+        assert!(!Bridge::is_own_device_id("lutron.72"));
+        assert!(!Bridge::is_own_device_id("caseta_10"));
+        // An old id is not routed here any more: the SDK subscribes the new.
+        assert!(!Bridge::is_own_device_id(
             "hue_001788fffe6841b3_light_03113f8a"
         ));
-        assert!(!Bridge::is_own_device_id("lutron_72"));
-        assert!(!Bridge::is_own_device_id("caseta_10"));
     }
 
     #[test]
@@ -2174,24 +2177,16 @@ mod tests {
     }
 }
 
-/// What every device id of a bridge starts with, from its own device id
-/// (`hue_<bridge>_bridge` → `hue_<bridge>_`).
-fn bridge_id_prefix(bridge_device_id: &str) -> String {
-    bridge_device_id
-        .strip_suffix("bridge")
-        .unwrap_or(bridge_device_id)
-        .to_string()
-}
-
 #[cfg(test)]
-mod bridge_prefix_tests {
-    use super::bridge_id_prefix;
+mod bridge_scope_tests {
+    use crate::hue::ids;
     use crate::hue::models::BridgeTarget;
 
-    /// A bridge's prefix covers its lights, groups, scenes and sensors, and
-    /// no other bridge's (one id may not be the start of another's).
+    /// A bridge's devices are its own id and those starting with it, and no
+    /// other bridge's on the same instance (one bridge id may be the start of
+    /// another's). Ids from before are told apart by their old prefix.
     #[test]
-    fn a_bridges_prefix_covers_its_devices_only() {
+    fn a_bridges_devices_are_its_own_only() {
         let target = |id: &str| BridgeTarget {
             name: id.into(),
             bridge_id: id.into(),
@@ -2202,17 +2197,30 @@ mod bridge_prefix_tests {
         };
         let a = target("001788FFFE68");
         let longer = target("001788FFFE6841");
-        let prefix = bridge_id_prefix(&a.device_id());
-        assert_eq!(prefix, "hue_001788fffe68_");
-        for id in [
-            a.device_id(),
-            a.light_device_id("L1"),
-            a.group_device_id("g"),
-            a.scene_device_id("s"),
-            a.aux_device_id("motion", "m"),
-        ] {
-            assert!(id.starts_with(&prefix), "{id}");
+        let bridge = a.device_id();
+        assert_eq!(bridge, "hue.001788fffe68");
+        for rid in ["L1", "g", "s", "m"] {
+            let id = a.resource_device_id(rid);
+            assert!(ids::belongs_to_bridge(&id, &bridge), "{id}");
+            assert!(!ids::belongs_to_bridge(
+                &longer.resource_device_id(rid),
+                &bridge
+            ));
         }
-        assert!(!longer.light_device_id("L1").starts_with(&prefix));
+        assert!(ids::belongs_to_bridge(&bridge, &bridge));
+        assert!(!ids::belongs_to_bridge(&longer.device_id(), &bridge));
+
+        let old = ids::previous_bridge_prefix(&a.bridge_id);
+        assert_eq!(old, "hue_001788fffe68_");
+        for id in [
+            a.previous_device_id(),
+            a.previous_resource_id("light", "L1"),
+            a.previous_resource_id("group", "g"),
+            a.previous_resource_id("scene", "s"),
+            a.previous_resource_id("motion", "m"),
+        ] {
+            assert!(id.starts_with(&old), "{id}");
+        }
+        assert!(!longer.previous_resource_id("light", "L1").starts_with(&old));
     }
 }

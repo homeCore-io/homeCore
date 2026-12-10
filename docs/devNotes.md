@@ -217,7 +217,12 @@ plugins/hc-*     plugin-sdk-rs (every Rust plugin)
 
 ## Current integration notes
 
-- `homecore/devices/{id}/state/partial` is treated as a JSON merge-patch for top-level attributes.
+- Device ids are `<instance>.<local id>` and their topics `homecore/devices/<instance>/<local id>/…`
+  (`hc_types::device_id`; plan in `claude-notes/plans/plugin_identity.md`). Build ids with the SDK
+  helpers. <!-- TRANSITION(plugin-identity) --> Ids without an instance keep the flat
+  `homecore/devices/<id>/…` topics until the transition ends, and a registration may carry
+  `previous_id` to rename an existing device with its rules and history.
+- A device's `state/partial` is treated as a JSON merge-patch for top-level attributes.
   A partial payload value of `null` removes that attribute from stored device state instead of
   storing a literal JSON null.
 - `hc-hue` compacts Hue sensor facets onto the primary motion device when possible. That now
@@ -923,10 +928,14 @@ allow_pub = ["homecore/devices/+/state", "homecore/plugins/wled/+"]
 allow_sub = ["homecore/devices/+/cmd"]
 ```
 
-The `allow_pub` / `allow_sub` fields are **metadata only** — they are stored
-for documentation and for generating external broker config, but the embedded
-rumqttd broker does not enforce per-topic ACL.  Connection-level credentials
-(username + password) are enforced.
+The `allow_pub` / `allow_sub` fields of a `[[broker.clients]]` entry are
+**not** checked by the embedded broker; they are exported to Mosquitto's ACL
+file. Plugins homeCore installs don't need an entry at all, and their topics
+**are** checked on both brokers, per plugin (its branch
+`homecore/devices/<instance>/…`), never per device: see "MQTT ACL model" in
+`CLAUDE.md`, `hc_api::topic_access` and `hc_api::mosquitto_logins`. (The
+`zigbee_+` patterns above are the old flat ids; a plugin now owns
+`homecore/devices/<instance>/+/…`.)
 
 #### Plugin config when auth is enabled
 
@@ -1038,9 +1047,10 @@ allow_sub = ["homecore/devices/zigbee_+/cmd"]
 
 ### Topic ACL limitation
 
-The embedded rumqttd 0.19 broker enforces **connection-level** credentials
-(username + password) but does **not** enforce per-topic publish/subscribe
-ACL.  A plugin that authenticates successfully can technically publish to any
+The embedded broker (vendored rumqttd) checks every publish, subscription and
+will of a login homeCore makes (plugins, runtimes, device logins) through
+`hc_api::topic_access` once it asks for logins; it does **not** check
+`[[broker.clients]]` entries (`internal.core`, scripts), which may use any
 topic.
 
 The `allow_pub` / `allow_sub` fields serve two purposes:
@@ -1135,7 +1145,7 @@ plugin stopped publishing.
 
 This is nastier than a deleted device, because **nothing fails**:
 
-- Plugins subscribe to command topics **per-device** (`homecore/devices/{id}/cmd`),
+- Plugins subscribe to command topics **per-device** (the device's `cmd`, `homecore/devices/<instance>/<local id>/cmd`),
   only for devices they registered. There is no wildcard subscription. So a
   command published for an orphan has **no subscriber** and the broker drops it.
   The plugin never sees it; no error is raised anywhere; the rule engine still

@@ -36,9 +36,11 @@ alerts_interval_secs      = 120
 # meteoalarm_url  = "https://feeds.meteoalarm.org/api/v1/warnings"
 
 # ── Places ──────────────────────────────────────────────────────────────────
-# With none, the plugin reports the house (device `weather_home`), at the
+# With none, the plugin reports the house (device `weather.home`), at the
 # coordinates in homeCore's own [location]. Add one for anywhere else. Its id
-# names its device, `weather_<id>`, for good.
+# names its device, `<instance>.<id>` (`weather.cabin`), for good: only a-z,
+# 0-9, _ and -. A place with any other id gets no device (a notice says what
+# to use instead).
 #
 # [[weather.locations]]
 # id        = "cabin"

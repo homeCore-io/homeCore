@@ -22,7 +22,8 @@ log_forward_level  = "info"       # minimum level forwarded to homeCore via MQTT
 # ── Thermostats ────────────────────────────────────────────────────────────
 #
 # One [[thermostat]] per room. Each becomes a `thermostat` device,
-# thermostat_<id>. The plugin page's "+ Add a thermostat" writes these for you.
+# `<instance>.<id>` (`thermostat.office_ac`), so its id is a-z, 0-9, _ and -.
+# The plugin page's "+ Add a thermostat" writes these for you.
 #
 # An entry that can't run (a missing field, a target that looks like °F, a
 # heater set to cool…) is left out and said on the plugin page; the others run.

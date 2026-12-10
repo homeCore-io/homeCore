@@ -38,8 +38,8 @@ cargo run -- config/config.toml
 With a homeCore running on `127.0.0.1:1883`, the device appears immediately:
 
 ```sh
-curl localhost:8080/api/v1/devices/template_light_1
-curl -X PATCH localhost:8080/api/v1/devices/template_light_1/state \
+curl localhost:8080/api/v1/devices/template.light_1
+curl -X PATCH localhost:8080/api/v1/devices/template.light_1/state \
   -H 'Content-Type: application/json' -d '{"brightness_pct": 80}'
 ```
 
@@ -80,7 +80,8 @@ per-plugin workflow to copy. Releasing is one tag, `hc-mything-v0.1.0`.
 7. **Spawn `run_managed` — before registering anything.** See
    [Why the event loop starts first](#why-the-event-loop-starts-first). This is
    the one ordering in the file that is not interchangeable.
-8. **Register devices, then subscribe to their commands.** These are two
+8. **Register devices under ids the SDK builds, then subscribe to their
+   commands.** See [Device ids](#device-ids). Registering and subscribing are two
    separate calls, and the classic first bug is doing only the first: the
    device shows up in homeCore, its state updates, and every command silently
    goes nowhere, because nothing is subscribed to its `cmd` topic.
@@ -92,6 +93,34 @@ per-plugin workflow to copy. Releasing is one tag, `hc-mything-v0.1.0`.
    devices arrive.
 10. **Consume commands**, applying each one and publishing what actually
     happened. This loop owns the process from then on.
+
+## Device ids
+
+A device id is `<instance>.<local id>`. The instance is your plugin as
+homeCore installed it (`template`; a second install is an instance of its
+own); the local id is yours, unique within the instance. Build the id with
+`publisher.device_id(local)` (or `client.device_id`), never by formatting a
+prefix: the SDK adds the instance, refuses an invalid local id, and puts the
+device's topics in its instance's branch (`homecore/devices/template/light_1/…`),
+which is where the broker checks that the device is yours.
+
+- A local id is `a-z 0-9 _ -`, starts with a letter or digit, at most 64
+  characters. No prefix of your own: the instance already says whose it is.
+- Take it from the device's permanent identity (a serial, a MAC, a
+  hub-assigned number), never a display name or the order devices were found
+  in. `plugin_sdk_rs::local_id(&[hub, serial])` builds a valid one from parts:
+  lower-cased, anything else made `_`. Add the hub when one instance can talk
+  to more than one.
+- A configured id (this template's `[[template.devices]] id`) is checked, not
+  rewritten: a silent fix-up would move its rules and history to a different
+  device the day the rule changed. The template raises a notice for one the
+  SDK refuses and leaves that device out.
+- Never reuse a local id.
+
+Moving a plugin that already has devices under other ids: register each with
+`DeviceHardware::new().previously(old_id)` and `register_device_detailed`, and
+homeCore renames the device, with its rules and history, the first time it
+sees it.
 
 ## Why the event loop starts first
 
@@ -225,8 +254,9 @@ the only thing the SDK cannot see — it lives inside your `match`.
 ## The state contract
 
 homeCore never writes device state. A command arrives on
-`homecore/devices/{id}/cmd`, you do whatever the device needs, and you publish
-what *actually happened* on `homecore/devices/{id}/state`.
+`homecore/devices/<instance>/<local id>/cmd`, you do whatever the device needs,
+and you publish what *actually happened* on its `…/state`. The SDK builds
+both topics from the device id.
 
 That is why the UI can correctly show a light as off after a failed command,
 and why `publish_state_for_command` is worth using: it attaches provenance, so

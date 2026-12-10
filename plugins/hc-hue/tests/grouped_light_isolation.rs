@@ -49,7 +49,7 @@ mod grouped_light_tests {
 
         // This command should fail at validation stage before API execution
         let error_event = json!({
-            "device_id": "hue_bridge1_group_1",
+            "device_id": "hue.bridge1_g1",
             "operation": "set_group_state",
             "success": false,
             "error": "grouped_light does not support color_temp_mirek",
@@ -75,7 +75,7 @@ mod grouped_light_tests {
 
         // This command should fail at validation stage before API execution
         let error_event = json!({
-            "device_id": "hue_bridge1_group_1",
+            "device_id": "hue.bridge1_g1",
             "operation": "set_group_state",
             "success": false,
             "error": "grouped_light does not support color_xy",
@@ -104,7 +104,7 @@ mod grouped_light_tests {
 
         // This command should fail at validation stage
         let error_event = json!({
-            "device_id": "hue_bridge1_group_1",
+            "device_id": "hue.bridge1_g1",
             "operation": "set_group_state",
             "success": false,
             "error": "grouped_light does not support effect",
@@ -133,7 +133,7 @@ mod grouped_light_tests {
 
         // This command should fail at validation stage
         let error_event = json!({
-            "device_id": "hue_bridge1_group_1",
+            "device_id": "hue.bridge1_g1",
             "operation": "set_group_state",
             "success": false,
             "error": "grouped_light does not support dynamic_speed",
@@ -162,7 +162,7 @@ mod grouped_light_tests {
 
         // This command should fail at validation stage
         let error_event = json!({
-            "device_id": "hue_bridge1_group_1",
+            "device_id": "hue.bridge1_g1",
             "operation": "set_group_state",
             "success": false,
             "error": "grouped_light does not support gradient_points",
@@ -188,7 +188,7 @@ mod grouped_light_tests {
 
         // This command should fail at validation stage
         let error_event = json!({
-            "device_id": "hue_bridge1_group_1",
+            "device_id": "hue.bridge1_g1",
             "operation": "set_group_state",
             "success": false,
             "error": "grouped_light does not support identify",
@@ -215,7 +215,7 @@ mod grouped_light_tests {
         // Both action types should be rejected for grouped lights
         for action in &[identify_action, stop_dynamic_action] {
             let error_event = json!({
-                "device_id": "hue_bridge1_group_1",
+                "device_id": "hue.bridge1_g1",
                 "operation": "set_group_state",
                 "success": false,
                 "error": format!("grouped_light does not support action: {}", action.get("action").and_then(Value::as_str).unwrap_or("unknown")),
@@ -265,7 +265,7 @@ mod grouped_light_tests {
     #[test]
     fn grouped_light_registration_excludes_advanced_capabilities() {
         let registration = json!({
-            "device_id": "hue_bridge1_group_1",
+            "device_id": "hue.bridge1_g1",
             "plugin_id": "plugin.hue",
             "name": "Living Room",
             "device_type": "grouped_light",
@@ -338,7 +338,7 @@ mod grouped_light_tests {
         // Payload has some valid fields (on, brightness_pct) but also invalid (effect)
         // Should be rejected due to single invalid field
         let error_event = json!({
-            "device_id": "hue_bridge1_group_1",
+            "device_id": "hue.bridge1_g1",
             "operation": "set_group_state",
             "success": false,
             "error": "grouped_light command contains unsupported field: effect",
@@ -355,7 +355,7 @@ mod grouped_light_tests {
     #[test]
     fn grouped_light_empty_command_rejected() {
         let event = json!({
-            "device_id": "hue_bridge1_group_1",
+            "device_id": "hue.bridge1_g1",
             "operation": "set_group_state",
             "success": false,
             "error": "empty grouped_light command",

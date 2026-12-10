@@ -410,7 +410,12 @@ impl Default for RokuGlobalConfig {
 pub struct DeviceConfig {
     /// IP address or hostname of the Roku.
     pub host: String,
-    /// Stable homeCore device ID.
+    /// TRANSITION(plugin-identity): the device id an earlier version gave this
+    /// Roku (a pin, e.g. "roku_living_room"). A Roku's id now comes from its
+    /// serial (`roku.yk00xf435811`); this is sent as its previous id, so
+    /// homeCore renames that device with its rules. Optional; leave it out
+    /// for a Roku added now.
+    #[serde(default)]
     pub hc_id: String,
     /// Human-readable display name.
     pub name: String,
@@ -515,7 +520,7 @@ mod tests {
                 // reach this file's [[devices]] array. What remains there is
                 // either written by discovery or is a rare escape hatch:
                 //
-                //   host, hc_id        — discovered address and pinned identity
+                //   host, hc_id        — address, and the id it had before (TRANSITION)
                 //   port               — non-default ECP port (port-forwarding)
                 //   poll_interval_secs — per-device override; the global one
                 //                        covers every normal case

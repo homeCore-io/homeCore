@@ -28,8 +28,8 @@ describe('the step', () => {
 	it('stores numbers, in the shape the plugin takes', () => {
 		expect(stateOf('press', 3, 1)).toEqual({ action: 'press_button', button: 3 });
 		expect(stateOf('led', 3, 2)).toEqual({ action: 'set_led', button: 3, state: 2 });
-		expect(build(['lutron_73'], stateOf('press', 3))).toEqual({
-			SetDeviceState: { device_id: 'lutron_73', state: { action: 'press_button', button: 3 }, track_event_value: false }
+		expect(build(['lutron.73'], stateOf('press', 3))).toEqual({
+			SetDeviceState: { device_id: 'lutron.73', state: { action: 'press_button', button: 3 }, track_event_value: false }
 		});
 		expect(build(['a', 'b'], { action: 'press_button', button: 1 }).Parallel.actions).toHaveLength(2);
 	});
@@ -60,20 +60,20 @@ describe('a keypad', () => {
 
 	it('finds the automations a button starts', () => {
 		const rules = [
-			{ id: 'a', trigger: { DeviceStateChanged: { device_id: 'lutron_72', attribute: 'button_3', to: 'press' } } },
-			{ id: 'b', trigger: { DeviceStateChanged: { device_id: 'x', device_ids: ['x', 'lutron_72'], attribute: 'button_3' } } },
-			{ id: 'c', trigger: { DeviceStateChanged: { device_id: 'lutron_72', attribute: 'button_4' } } }
+			{ id: 'a', trigger: { DeviceStateChanged: { device_id: 'lutron.72', attribute: 'button_3', to: 'press' } } },
+			{ id: 'b', trigger: { DeviceStateChanged: { device_id: 'x', device_ids: ['x', 'lutron.72'], attribute: 'button_3' } } },
+			{ id: 'c', trigger: { DeviceStateChanged: { device_id: 'lutron.72', attribute: 'button_4' } } }
 		];
-		expect(automationsOn(rules, 'lutron_72', 3).map((r) => r.id)).toEqual(['a', 'b']);
+		expect(automationsOn(rules, 'lutron.72', 3).map((r) => r.id)).toEqual(['a', 'b']);
 	});
 
 	it('finds the automations a button trigger starts, for that button or any', () => {
 		const rules = [
-			{ id: 'a', trigger: { ButtonEvent: { device_id: 'caseta_6', button_number: 2, event: 'Pushed' } } },
-			{ id: 'b', trigger: { ButtonEvent: { device_id: 'caseta_6', event: 'Held' } } },
-			{ id: 'c', trigger: { ButtonEvent: { device_id: 'caseta_6', button_number: 4, event: 'Pushed' } } },
-			{ id: 'd', trigger: { ButtonEvent: { device_id: 'caseta_9', button_number: 2, event: 'Pushed' } } }
+			{ id: 'a', trigger: { ButtonEvent: { device_id: 'caseta.6', button_number: 2, event: 'Pushed' } } },
+			{ id: 'b', trigger: { ButtonEvent: { device_id: 'caseta.6', event: 'Held' } } },
+			{ id: 'c', trigger: { ButtonEvent: { device_id: 'caseta.6', button_number: 4, event: 'Pushed' } } },
+			{ id: 'd', trigger: { ButtonEvent: { device_id: 'caseta.9', button_number: 2, event: 'Pushed' } } }
 		];
-		expect(automationsOn(rules, 'caseta_6', 2).map((r) => r.id)).toEqual(['a', 'b']);
+		expect(automationsOn(rules, 'caseta.6', 2).map((r) => r.id)).toEqual(['a', 'b']);
 	});
 });

@@ -128,17 +128,17 @@ keys, `find_remote` only where the Roku can find its remote.
 
 ```bash
 # Turn on and open Netflix (power first, whatever the order)
-curl -X PATCH localhost:8080/api/v1/devices/roku_yk00xf435811/state \
+curl -X PATCH localhost:8080/api/v1/devices/roku.yk00xf435811/state \
   -H "Authorization: Bearer $TOKEN" \
   -d '{"source": "Netflix", "on": true}'
 
 # Switch a TV to HDMI 1
-curl -X PATCH localhost:8080/api/v1/devices/roku_yk00xf435811/state \
+curl -X PATCH localhost:8080/api/v1/devices/roku.yk00xf435811/state \
   -H "Authorization: Bearer $TOKEN" \
   -d '{"action": "select_source", "source": "HDMI 1"}'
 
 # Type into a search box and submit
-curl -X PATCH localhost:8080/api/v1/devices/roku_yn00ab123456/state \
+curl -X PATCH localhost:8080/api/v1/devices/roku.yn00ab123456/state \
   -H "Authorization: Bearer $TOKEN" \
   -d '{"action": "text", "text": "the expanse", "submit": true}'
 ```
@@ -168,12 +168,23 @@ A Roku that stops answering is homeCore's own Offline alert.
 Install it from the registry — Plugins › Add — and set the broker connection.
 Rokus on the network register themselves within a few seconds.
 
-`[[devices]]` in its settings is optional: to pin a device id, to reach a Roku
-across a VLAN, or with `discovery_enabled = false` (then the listed Rokus are
-the whole list).
+`[[devices]]` in its settings is optional: to reach a Roku across a VLAN, or
+with `discovery_enabled = false` (then the listed Rokus are the whole list).
+A listed Roku is added once it says its serial: its id comes from the serial,
+not the address.
 
 ## Moving, swapping, unplugging
 
+- **Its device id is its serial**: the plugin's instance and the serial in
+  lower case (`roku.yk00xf435811`). A Roku that hasn't said its serial yet
+  (listed, but not answering since it was added) is not registered until it
+  does.
+- **Moving from the old ids.** Earlier versions used `roku_<serial>`, a
+  `[[devices]]` `hc_id` pin, or (with no serial) the address. This version
+  moves what it remembers to the new ids and tells homeCore each Roku's old
+  id when it registers it (the pin first, else the remembered id, else
+  `roku_<serial>`), which renames the device with its rules and history. A
+  pin no longer chooses the id; actions still accept an old id.
 - **A Roku is its serial number.** What the plugin learns about each — its id,
   address, MACs, model, capabilities, channels and launch counts — is kept in
   homeCore, so after a restart every known Roku is there at once (a TV that is

@@ -1,6 +1,6 @@
 //! hc-weather: the weather for a place, as a homeCore device.
 //!
-//! One device per place, `weather_<id>`: the weather now, today's figures,
+//! One device per place, `<instance>.<id>` (`weather.home`): the weather now, today's figures,
 //! seven days (`forecast`, which the app's Weather card draws), the next 24
 //! hours (`forecast_hourly`, for automations) and the air, from Open-Meteo;
 //! and the national weather service's warnings as homeCore alerts, with
@@ -92,6 +92,7 @@ impl Source {
 /// What the plugin's page shows for a place.
 #[derive(Debug, Clone, Default)]
 struct PlaceStatus {
+    device_id: String,
     name: String,
     latitude: f64,
     longitude: f64,
@@ -264,7 +265,7 @@ async fn read(shared: &Shared, place: &Place, source: Source) -> Result<Map<Stri
                     alerts::parse_meteoalarm(&v, area, now)
                 }
             };
-            let id = place.device_id();
+            let id = place.device_id.clone();
             let changed = {
                 let mut said = shared.said.lock().expect("said");
                 let before = said.get(&id);
@@ -300,7 +301,7 @@ fn retry_after(failed: u32, every: Duration) -> Duration {
 /// Read one source for one place, now and then every `every`, or sooner
 /// when someone asks for a refresh or the last read failed.
 async fn poll(shared: Arc<Shared>, place: Place, source: Source, every: Duration) {
-    let id = place.device_id();
+    let id = place.device_id.clone();
     let mut misses = 0u32;
     let mut failed = 0u32;
     let mut online = false;
@@ -462,6 +463,24 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
 
     let mut places = Vec::new();
     for e in &entries {
+        // The configured id is the device's local id, as it is. One that
+        // can't be is refused, not rewritten: the place gets no device until
+        // its id is changed, and as places.len() then falls short, nothing
+        // is reconciled away either.
+        let code = format!("place_id_invalid_{}", e.id);
+        let device_id = match locations::device_id(&publisher, &e.id) {
+            Ok(id) => {
+                notices.clear(&code);
+                id
+            }
+            Err(why) => {
+                notices.raise(
+                    PluginNotice::warning(code, format!("{} has no device: {why}", e.name))
+                        .with_remedy("Change the place's id in this plugin's settings."),
+                );
+                continue;
+            }
+        };
         let code = format!("place_not_found_{}", e.id);
         let (lat, lon, country) =
             match locations::resolve(e, &mut cache, &http, &shared.cfg.geocoding_url).await {
@@ -499,6 +518,7 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
         };
         places.push(Place {
             id: e.id.clone(),
+            device_id,
             name: e.name.clone(),
             latitude: lat,
             longitude: lon,
@@ -515,14 +535,19 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
         .map(|k| (k.clone(), Value::Null))
         .collect();
     for p in &places {
-        let id = p.device_id();
+        let id = p.device_id.clone();
+        // TRANSITION(plugin-identity): the id it had before ids carried the
+        // instance; core moves it, rules and history included.
+        let hardware =
+            plugin_sdk_rs::DeviceHardware::new().previously(locations::previous_id(&p.id));
         publisher
-            .register_device_full(
+            .register_device_detailed(
                 &id,
                 &format!("{} weather", p.name),
                 Some("weather"),
                 None,
                 None,
+                Some(&hardware),
             )
             .await?;
         publisher.register_device_schema(&id, &schema).await?;
@@ -538,6 +563,7 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
         shared.status.lock().expect("status").insert(
             p.id.clone(),
             PlaceStatus {
+                device_id: id.clone(),
                 name: p.name.clone(),
                 latitude: p.latitude,
                 longitude: p.longitude,
@@ -552,7 +578,7 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
         );
         info!(device_id = %id, lat = p.latitude, lon = p.longitude, "place");
     }
-    let live: HashSet<String> = places.iter().map(Place::device_id).collect();
+    let live: HashSet<String> = places.iter().map(|p| p.device_id.clone()).collect();
     // Only once every place is placed: a lookup that failed this time must
     // not retire a device that is fine.
     if places.len() == entries.len() && !entries.is_empty() {
@@ -590,7 +616,7 @@ fn status_of(shared: &Shared) -> Value {
         .map(|(id, s)| {
             json!({
                 "id": id,
-                "device_id": format!("weather_{id}"),
+                "device_id": s.device_id,
                 "name": s.name,
                 "latitude": s.latitude,
                 "longitude": s.longitude,
@@ -598,7 +624,7 @@ fn status_of(shared: &Shared) -> Value {
                 "warnings_from": s.warnings_from,
                 "updated": s.updated.iter().map(|(k, t)| (k.to_string(), json!(t.to_rfc3339()))).collect::<Map<_, _>>(),
                 "failing": s.failing,
-                "warnings": said.get(&format!("weather_{id}")).map(|w| warnings_json(w)).unwrap_or_default(),
+                "warnings": said.get(&s.device_id).map(|w| warnings_json(w)).unwrap_or_default(),
             })
         })
         .collect();

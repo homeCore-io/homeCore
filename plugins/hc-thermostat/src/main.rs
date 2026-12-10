@@ -28,6 +28,7 @@ mod config;
 mod control;
 mod controller;
 mod schema;
+mod switch;
 
 use bridge::{Bridge, Event, Mgmt};
 use controller::Controller;
@@ -231,11 +232,14 @@ async fn run(
         None => mgmt,
     };
 
+    // Switches are commanded through homeCore's REST API, with the key it
+    // sends after every start (`api_scopes` in the manifest).
+    let switcher = switch::Switcher::spawn(mgmt.api_access_updates(), client.notices());
     let publisher = client.device_publisher();
     let mut bridge = Bridge::new(
         Controller::new(loaded),
         publisher,
-        client.mqtt_client(),
+        switcher,
         client.state_writer(),
         client.notices(),
         config_path,
@@ -472,7 +476,9 @@ fn capabilities() -> plugin_sdk_rs::types::Capabilities {
                 false,
             ),
         ],
-        api_scopes: Vec::new(),
+        // Its switches are other plugins' devices: commanded through
+        // homeCore's API, so homeCore checks, records and confirms each one.
+        api_scopes: vec![switch::SCOPE.into()],
     }
 }
 

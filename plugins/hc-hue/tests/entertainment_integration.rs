@@ -90,7 +90,7 @@ mod tests {
     fn rejects_blank_entertainment_config_id_with_missing_required_field() {
         let event = json!({
             "plugin_id": "plugin.hue",
-            "device_id": "hue_bridge1_entertainment_configuration_1",
+            "device_id": "hue.bridge1_e1",
             "operation": "set_entertainment_active",
             "success": false,
             "error": "missing entertainment config_id",
@@ -108,7 +108,7 @@ mod tests {
     fn rejects_entertainment_command_on_wrong_resource_type() {
         let event = json!({
             "plugin_id": "plugin.hue",
-            "device_id": "hue_bridge1_motion_1",
+            "device_id": "hue.bridge1_m1",
             "operation": "set_entertainment_active",
             "success": false,
             "error": "entertainment command is only supported for entertainment_configuration resources (target type: motion)",
@@ -126,7 +126,7 @@ mod tests {
     fn publishes_entertainment_action_applied_on_success() {
         let event = json!({
             "plugin_id": "plugin.hue",
-            "device_id": "hue_bridge1_entertainment_configuration_1",
+            "device_id": "hue.bridge1_e1",
             "config_id": "cfg-1",
             "active": true,
             "action": "start",
@@ -141,7 +141,7 @@ mod tests {
     fn publishes_passive_entertainment_status_changed_event_from_patch() {
         let event = json!({
             "plugin_id": "plugin.hue",
-            "device_id": "hue_bridge1_entertainment_configuration_1",
+            "device_id": "hue.bridge1_e1",
             "config_id": "cfg-1",
             "active": false,
             "status": "idle",
@@ -164,7 +164,7 @@ mod tests {
     fn command_result_event_contains_entertainment_error_code() {
         let event = json!({
             "plugin_id": "plugin.hue",
-            "device_id": "hue_bridge1_entertainment_configuration_1",
+            "device_id": "hue.bridge1_e1",
             "operation": "set_entertainment_active",
             "success": false,
             "error": "missing entertainment config_id",

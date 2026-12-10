@@ -75,6 +75,7 @@ pub fn audience(event: &Event) -> Audience {
         | Event::DeviceNameChanged { .. }
         | Event::DeviceAdded { .. }
         | Event::DeviceRemoved { .. }
+        | Event::DeviceRenamed { .. }
         | Event::DeviceMetadataChanged { .. }
         | Event::DeviceSchemaChanged { .. }
         | Event::DeviceBatteryLow { .. }
@@ -124,6 +125,7 @@ pub fn audience(event: &Event) -> Audience {
         // Version, uptime and the plugin's notices about itself:
         // GET /plugins/status.
         Event::PluginHeartbeat { .. } => Audience::Scope(PLUGINS),
+        Event::PluginRefused { .. } => Audience::Scope(PLUGINS),
 
         Event::PluginCapabilities { .. } => Audience::PluginManifest,
 
@@ -383,6 +385,7 @@ pub(crate) mod tests {
                 Event::DeviceRemoved {
                     timestamp: now(),
                     device_id: "light.kitchen".into(),
+                    removed: None,
                 },
             ),
             (

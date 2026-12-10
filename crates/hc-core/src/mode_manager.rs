@@ -430,7 +430,7 @@ impl ModeManager {
                         Ok(Event::MqttMessage { topic, payload, .. }) => {
                             if let Some(mode_id) = parse_mode_cmd_topic(&topic) {
                                 if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&crate::glue::action_as_command(&payload)) {
-                                    self.handle_mode_cmd(mode_id, &v, &mut modes).await;
+                                    self.handle_mode_cmd(&mode_id, &v, &mut modes).await;
                                 }
                             }
                         }
@@ -757,15 +757,8 @@ impl ModeManager {
 
 // ── Topic parsing ──────────────────────────────────────────────────────────
 
-fn parse_mode_cmd_topic(topic: &str) -> Option<&str> {
-    // homecore/devices/mode_{id}/cmd
-    let rest = topic.strip_prefix("homecore/devices/")?;
-    let id = rest.strip_suffix("/cmd")?;
-    if id.starts_with("mode_") {
-        Some(id)
-    } else {
-        None
-    }
+fn parse_mode_cmd_topic(topic: &str) -> Option<String> {
+    hc_types::device_id::cmd_for_prefix(topic, "mode_")
 }
 
 // ── Formatting ─────────────────────────────────────────────────────────────

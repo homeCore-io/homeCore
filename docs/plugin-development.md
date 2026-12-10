@@ -100,6 +100,60 @@ handler of your own; it races the SDK's.
 
 ## 4. Devices
 
+### Device ids and topics
+
+A device id is `<instance>.<local id>` (`hue.001788fffe6841b3_<rid>`,
+`lutron.72`, `zwave-2.5`). The instance is the plugin as core installed it
+(`plugin.hue` → `hue`, `hc_types::device_id::instance_of`); the local id is
+the plugin's, unique within the instance. The device's topics follow the id:
+`homecore/devices/<instance>/<local id>/state|state/partial|availability|schema|alerts|cmd|cmd/result`.
+`hc_types::device_id` is the one parser and builder (`split`,
+`device_topic`, `parse_device_topic`, `local_id`); the SDKs mirror it.
+
+- **Build every id with the SDK**, never by formatting a prefix:
+  `publisher.device_id(local)?` (or `client.device_id`), and
+  `plugin_sdk_rs::local_id(&[hub, serial])` for a local id from parts
+  (lower-cased, anything outside `a-z 0-9 _ -` made `_`, `None` rather than
+  cut past 64). Python `device_id()` / `local_id(*parts)`, JS `deviceId()` /
+  `localId([...])`, .NET `DeviceId()` / `DeviceIds.LocalId(...)`. The SDK
+  adds the instance, refuses an invalid local id, and puts every topic in the
+  plugin's branch.
+- **A local id** is `a-z 0-9 _ -`, starts with a letter or digit, at most
+  64; no prefix of the plugin's own. Take it from the device's **permanent
+  identity** (serial, MAC, hub-assigned UUID or number), never a display
+  name, an address or discovery order. Add the hub only where one instance
+  serves several (Hue bridges, Reolink NVRs); where an instance talks to one
+  hub (Lutron, Caséta, Z-Wave) a second hub is a second instance. Never
+  reuse one. A configured id is checked, not rewritten.
+- **Ownership:** a dotted id is its instance's, registered or not. Core
+  refuses another plugin's registration of it (`plugin_refused` event,
+  `refused` alert), and both brokers refuse another login writing in the
+  branch or subscribing to its commands (embedded: `hc_api::topic_access`,
+  when the broker asks for logins; Mosquitto: fixed roles
+  `hc.plugin.<plugin_id>` + `hc.devices.read`, `hc_api::mosquitto_logins`).
+  Reading any device's state/availability/schema is allowed.
+- A plugin id with `_` (`plugin.hello_node`) has no valid instance until
+  core names instances itself: use `-`.
+
+<!-- TRANSITION(plugin-identity) -->
+**Moving devices that have old ids.** Register each under its new id with
+the old one as `previous_id`: Rust
+`register_device_detailed(…, DeviceHardware::new().previously(old))`,
+Python `previous_id=`, JS `previousId`, .NET `previousId:`. Core renames the
+device on first sight (`rename_on_registration`: store, history, rule files,
+scenes, rotations, room lights, alert rules, mode definitions, parent ids)
+and clears the old id's retained topics; the SDK drops the old id from its
+known set. Register before reconciling, or the old id is unregistered
+first. Migrate the plugin's own files that hold old ids (memory files,
+rosters, config `hc_id`s) at the same time, also marked TRANSITION. Until
+the transition ends core also reads the flat topics
+(`homecore/devices/<id>/…`) for ids without an instance and sends each
+command to a dotted id on the flat topic too (the SDKs ignore that copy);
+Mosquitto allows only the branch. Dashboard card settings holding device ids
+are not followed yet (app work).
+
+### Registering, state and commands
+
 - **Register** with `register_device_full(id, name, device_type, area,
   capabilities)` and a **schema** (`register_device_schema` /
   `_json`). `device_type` matters: clients choose cards and controls by it.

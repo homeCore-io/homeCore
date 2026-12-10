@@ -335,6 +335,15 @@ fn alert_kinds() -> Vec<PluginAlertKind> {
             default_on: true,
         },
         PluginAlertKind {
+            topic: "no_serial".into(),
+            label: "A camera or NVR didn't say its serial number".into(),
+            description: Some(
+                "Its cameras' device ids are made from it, so they aren't added until it does.".into(),
+            ),
+            severity: AlertSeverity::Warning,
+            default_on: true,
+        },
+        PluginAlertKind {
             topic: "go2rtc_unreachable".into(),
             label: "go2rtc isn't answering".into(),
             description: Some("Cameras still report what they see; there's no live video.".into()),

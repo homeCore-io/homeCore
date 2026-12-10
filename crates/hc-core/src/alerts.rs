@@ -66,6 +66,8 @@ pub struct AlertsHandle {
     wake: Arc<Notify>,
     /// Commands awaiting confirmation: see [`crate::command_confirm`].
     commands: crate::command_confirm::CommandConfirm,
+    /// The automations as written, for those a removed device turned off.
+    automations: Arc<std::sync::OnceLock<Arc<crate::RuleSet>>>,
 }
 
 impl Default for AlertsHandle {
@@ -81,6 +83,7 @@ impl Default for AlertsHandle {
             ),
             plugins,
             wake,
+            automations: Default::default(),
         }
     }
 }
@@ -120,6 +123,19 @@ pub struct PluginAlerts {
     /// The plugins homeCore runs itself (its `[[plugins]]`), so health can
     /// say whether homeCore restarts one or someone else has to.
     pub runs: std::collections::BTreeSet<String>,
+    /// Plugins refused something that isn't theirs lately, by plugin id: see
+    /// [`refusals`].
+    pub refused: BTreeMap<String, Refusal>,
+}
+
+/// A plugin refused something that isn't its own: the latest, and since when.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Refusal {
+    pub since: DateTime<Utc>,
+    pub last: DateTime<Utc>,
+    pub what: String,
+    pub owner: Option<String>,
+    pub count: u64,
 }
 
 /// A plugin that is down: since when, and its last status ("offline",
@@ -141,6 +157,30 @@ impl PluginAlerts {
     /// Take in a plugin event. Whether it changed anything.
     pub fn absorb(&mut self, e: &Event) -> bool {
         match e {
+            Event::PluginRefused {
+                timestamp,
+                plugin_id,
+                what,
+                owner,
+            } => {
+                let r = self.refused.entry(plugin_id.clone()).or_insert(Refusal {
+                    since: *timestamp,
+                    last: *timestamp,
+                    what: what.clone(),
+                    owner: owner.clone(),
+                    count: 0,
+                });
+                // After a quiet spell it is a new run of refusals.
+                if timestamp.signed_duration_since(r.last) > REFUSED_FOR {
+                    r.since = *timestamp;
+                    r.count = 0;
+                }
+                r.last = *timestamp;
+                r.what = what.clone();
+                r.owner = owner.clone();
+                r.count += 1;
+                true
+            }
             Event::PluginCapabilities {
                 plugin_id,
                 alert_kinds,
@@ -288,6 +328,13 @@ impl AlertsHandle {
                 .then(b.raised_at.cmp(&a.raised_at))
         });
         out
+    }
+
+    /// Watch these automations (as written) for ones a removed device turned
+    /// off: see [`automations_off`].
+    pub fn watch_automations(&self, rules: Arc<crate::RuleSet>) {
+        let _ = self.automations.set(rules);
+        self.wake.notify_one();
     }
 
     /// The time rules changed: work the alerts out again now.
@@ -572,6 +619,10 @@ async fn run(
         after.extend(from_plugins(&devices, &plugins, &topics, &before, now));
         after.extend(plugins_down(&plugins.down, &before, now));
         after.extend(crate::plugin_health::alerts(&plugins, &before, now));
+        after.extend(refusals(&plugins.refused, now));
+        if let Some(automations) = handle.automations.get() {
+            after.extend(automations_off(&automations.read().await, &before, now));
+        }
         unignored(&mut after, &ignores, now);
         if let Ok(mut acks) = handle.acks.write() {
             acks.retain(|id, _| after.contains_key(id));
@@ -980,6 +1031,107 @@ pub fn from_plugins(
     out
 }
 
+/// How long after its last refusal a plugin's `refused` alert lasts.
+pub const REFUSED_FOR: chrono::Duration = chrono::Duration::minutes(10);
+
+/// One alert per plugin refused something that isn't its own (another
+/// plugin's device, or a topic its login may not use), while it keeps
+/// happening: until [`REFUSED_FOR`] after the last refusal.
+pub fn refusals(
+    refused: &BTreeMap<String, Refusal>,
+    now: DateTime<Utc>,
+) -> BTreeMap<String, Alert> {
+    let mut out = BTreeMap::new();
+    for (plugin_id, r) in refused {
+        if now.signed_duration_since(r.last) > REFUSED_FOR {
+            continue;
+        }
+        let name = plugin_name(plugin_id);
+        let whose = match &r.owner {
+            Some(owner) => format!(", which belongs to {}", plugin_name(owner)),
+            None => String::new(),
+        };
+        let times = if r.count == 1 {
+            String::new()
+        } else {
+            format!(" ({} times)", r.count)
+        };
+        let reason = format!("Refused {}{whose}{times}", r.what);
+        let id = format!("refused:{plugin_id}");
+        out.insert(
+            id.clone(),
+            Alert {
+                id,
+                kind: AlertKind::Refused,
+                device_id: plugin_id.clone(),
+                rule_id: None,
+                message: format!("{name}: {}", lower_first(&reason)),
+                reason,
+                severity: AlertSeverity::Warning,
+                raised_at: r.since,
+                acknowledged: None,
+                plugin_id: Some(plugin_id.clone()),
+                topic: None,
+                key: None,
+                action: None,
+                device_plugin_id: Some(plugin_id.clone()),
+            },
+        );
+    }
+    out
+}
+
+/// Automations a removed device turned off: each names the device by a
+/// `DELETED:<id>` placeholder (see `hc_api::rule_file_store`) until someone
+/// points it at another device or deletes it, and is off until then. One
+/// alert per automation, kept from when it was first raised.
+pub fn automations_off(
+    rules: &[hc_types::rule::Rule],
+    active: &BTreeMap<String, Alert>,
+    now: DateTime<Utc>,
+) -> BTreeMap<String, Alert> {
+    let mut out = BTreeMap::new();
+    for rule in rules {
+        let mut gone: Vec<String> = Vec::new();
+        for r in crate::rule_resolver::device_refs(rule) {
+            if let Some(id) = r.strip_prefix(hc_types::alert::DELETED_RULE) {
+                if !gone.iter().any(|g| g == id) {
+                    gone.push(id.to_string());
+                }
+            }
+        }
+        let Some(first) = gone.first().cloned() else {
+            continue;
+        };
+        let which = match gone.as_slice() {
+            [one] => format!("{one}, which was removed"),
+            many => format!("{}, which were removed", many.join(", ")),
+        };
+        let reason = format!("Off: it used {which}. Choose another device for it, or delete it.");
+        let id = format!("automation:{}", rule.id);
+        out.insert(
+            id.clone(),
+            Alert {
+                raised_at: active.get(&id).map(|a| a.raised_at).unwrap_or(now),
+                id,
+                kind: AlertKind::Automation,
+                device_id: first,
+                rule_id: None,
+                message: format!("{} is off: it used {which}", rule.name),
+                reason,
+                severity: AlertSeverity::Warning,
+                acknowledged: None,
+                plugin_id: None,
+                topic: None,
+                key: Some(rule.id.to_string()),
+                action: None,
+                device_plugin_id: None,
+            },
+        );
+    }
+    out
+}
+
 /// A plugin's name for a person, from its id: `plugin.wled` → `WLED` would
 /// need a registry; `Wled` is what can be said without one.
 pub fn plugin_name(plugin_id: &str) -> String {
@@ -1022,6 +1174,86 @@ fn lower_first(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plugin_refused_lately_is_an_alert_until_it_stops() {
+        let mut plugins = PluginAlerts::default();
+        let t0 = Utc::now();
+        for i in 0..3 {
+            plugins.absorb(&Event::PluginRefused {
+                timestamp: t0 + chrono::Duration::seconds(i),
+                plugin_id: "plugin.copycat".into(),
+                what: format!("registering hue_{i}"),
+                owner: Some("plugin.hue".into()),
+            });
+        }
+        let out = refusals(&plugins.refused, t0 + chrono::Duration::minutes(1));
+        let a = &out["refused:plugin.copycat"];
+        assert_eq!(a.kind, AlertKind::Refused);
+        assert_eq!(a.raised_at, t0);
+        assert_eq!(
+            a.reason,
+            "Refused registering hue_2, which belongs to Hue (3 times)"
+        );
+        // Quiet for longer than REFUSED_FOR: gone.
+        let later = t0 + REFUSED_FOR + chrono::Duration::minutes(1);
+        assert!(refusals(&plugins.refused, later).is_empty());
+        // A new run starts its own count and time.
+        plugins.absorb(&Event::PluginRefused {
+            timestamp: later,
+            plugin_id: "plugin.copycat".into(),
+            what: "registering hue_9".into(),
+            owner: Some("plugin.hue".into()),
+        });
+        let a = refusals(&plugins.refused, later)["refused:plugin.copycat"].clone();
+        assert_eq!(a.raised_at, later);
+        assert_eq!(a.reason, "Refused registering hue_9, which belongs to Hue");
+    }
+
+    #[test]
+    fn an_automation_a_removed_device_turned_off_is_an_alert_until_fixed() {
+        let rule = |name: &str, devices: &[&str]| -> hc_types::rule::Rule {
+            serde_json::from_value(serde_json::json!({
+                "id": uuid::Uuid::new_v4(),
+                "name": name,
+                "enabled": false,
+                "priority": 0,
+                "trigger": { "DeviceStateChanged": { "device_id": devices[0], "attribute": "on" } },
+                "conditions": devices[1..].iter().map(|d| serde_json::json!({
+                    "DeviceState": { "device_id": d, "attribute": "on", "op": "Eq", "value": true }
+                })).collect::<Vec<_>>(),
+                "actions": [],
+            }))
+            .unwrap()
+        };
+        let broken = rule(
+            "Hall at night",
+            &["DELETED:lamp_1", "DELETED:lamp_2", "DELETED:lamp_1"],
+        );
+        let fine = rule("Porch", &["porch_1"]);
+        let now = Utc::now();
+        let out = automations_off(&[broken.clone(), fine], &BTreeMap::new(), now);
+        assert_eq!(out.len(), 1);
+        let a = &out[&format!("automation:{}", broken.id)];
+        assert_eq!(a.kind, AlertKind::Automation);
+        assert_eq!(a.device_id, "lamp_1");
+        assert_eq!(a.key.as_deref(), Some(broken.id.to_string().as_str()));
+        assert!(
+            a.message
+                .starts_with("Hall at night is off: it used lamp_1, lamp_2, which were removed"),
+            "{}",
+            a.message
+        );
+
+        // Kept from when it was raised.
+        let later = now + chrono::Duration::minutes(5);
+        let again = automations_off(std::slice::from_ref(&broken), &out, later);
+        assert_eq!(again[&a.id].raised_at, now);
+
+        // Pointed at another device: gone.
+        let fixed = rule("Hall at night", &["lamp_3"]);
+        assert!(automations_off(&[fixed], &out, later).is_empty());
+    }
     use chrono::Duration as Span;
     use hc_types::alert::same;
     use serde_json::json;

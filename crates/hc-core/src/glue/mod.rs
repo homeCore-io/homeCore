@@ -128,16 +128,7 @@ pub(crate) fn action_as_command(payload: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 
 /// Parse a command topic: `homecore/devices/{id}/cmd` → Some(device_id).
 fn parse_glue_cmd_topic(topic: &str, prefix: &str) -> Option<String> {
-    let mut parts = topic.splitn(4, '/');
-    let p0 = parts.next()?;
-    let p1 = parts.next()?;
-    let p2 = parts.next()?;
-    let p3 = parts.next()?;
-    if p0 == "homecore" && p1 == "devices" && p2.starts_with(prefix) && p3 == "cmd" {
-        Some(p2.to_string())
-    } else {
-        None
-    }
+    hc_types::device_id::cmd_for_prefix(topic, prefix)
 }
 
 // ── GlueManager ──────────────────────────────────────────────────────────────

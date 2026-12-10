@@ -33,7 +33,7 @@
 //!
 //! **The PIN is not logged** and goes nowhere but zwave-js.
 
-use crate::bridge::{self, node_device_id, Shared};
+use crate::bridge::{self, Shared};
 use crate::types::{NodeState, RawEvent};
 use anyhow::Result;
 use plugin_sdk_rs::{ManagementHandle, StreamContext, StreamingAction};
@@ -299,7 +299,7 @@ async fn include_node(ctx: StreamContext, params: Value, s: Arc<Shared>) -> Resu
     let replace = params
         .get("replace_device_id")
         .and_then(Value::as_str)
-        .and_then(bridge::node_of_device);
+        .and_then(|id| s.node_of(id));
     let mut events = s.events.subscribe();
     let start = match replace {
         Some(node_id) => json!({
@@ -461,7 +461,7 @@ async fn include_node(ctx: StreamContext, params: Value, s: Arc<Shared>) -> Resu
                         model = n.model_name();
                         ctx.item_add(json!({
                             "node_id": node_id,
-                            "device_id": node_device_id(node_id),
+                            "device_id": s.device_id(node_id),
                             "status": "added",
                             "model": model,
                             "low_security": low_security,
@@ -555,7 +555,7 @@ async fn name_step(
     suggested: Option<String>,
     model: Option<String>,
 ) -> Result<()> {
-    let device_id = node_device_id(node_id);
+    let device_id = s.device_id(node_id);
     ctx.emit_awaiting_user_with_schema(
         "Name it and put it in a room.",
         json!({
@@ -673,7 +673,7 @@ async fn exclude_node(ctx: StreamContext, _params: Value, s: Arc<Shared>) -> Res
                 };
                 match ev {
                     ControllerEvent::NodeRemoved { node_id, name, reason } => {
-                        let device_id = node_device_id(node_id);
+                        let device_id = s.device_id(node_id);
                         ctx.item_remove(json!({ "node_id": node_id, "device_id": device_id, "name": name, "reason": reason })).await?;
                         return ctx
                             .complete(json!({ "nodes_removed": [node_id], "device_id": device_id, "name": name }))

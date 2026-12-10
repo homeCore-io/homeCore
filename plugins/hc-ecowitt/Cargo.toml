@@ -1,12 +1,14 @@
 [package]
 name        = "hc-ecowitt"
-version     = "0.1.32"
+version     = "0.1.33"
 edition     = "2021"
 license     = "MIT OR Apache-2.0"
 description = "Ecowitt weather stations, with sensors discovered from the gateway's data stream"
 repository  = "https://github.com/homeCore-io/homeCore"
 
 [package.metadata.homecore]
+# The oldest homeCore it runs on (0.3.0: device ids carry their instance).
+min_core = "0.3.0"
 # The name people see in the Catalog (the registry index).
 name = "Ecowitt"
 # Where the web app's Catalog groups it.

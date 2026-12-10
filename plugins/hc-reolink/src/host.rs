@@ -121,7 +121,16 @@ impl Ctx {
 /// A camera as the plugin keeps it.
 #[derive(Clone, Debug)]
 pub struct Cam {
+    /// Its device id: the instance and its local id.
     pub id: String,
+    /// Its local id: its serial, or its NVR's serial and its uid.
+    pub local: String,
+    /// Its spotlight's and siren's device ids (used only if it has them).
+    pub spotlight: String,
+    pub siren: String,
+    /// TRANSITION(plugin-identity): its id before (`reolink_<host>[_<n>]`),
+    /// from the configured host id; its spotlight and siren add their suffix.
+    pub previous: String,
     pub channel: u32,
     pub name: String,
     pub model: String,
@@ -138,10 +147,10 @@ impl Cam {
     pub fn device_ids(&self) -> Vec<String> {
         let mut ids = vec![self.id.clone()];
         if self.features.spotlight {
-            ids.push(camera::spotlight_id(&self.id));
+            ids.push(self.spotlight.clone());
         }
         if self.features.siren {
-            ids.push(camera::siren_id(&self.id));
+            ids.push(self.siren.clone());
         }
         ids
     }
@@ -214,6 +223,7 @@ pub async fn run(ctx: Arc<Ctx>, host: Arc<Host>) {
         match connect(&ctx, &host).await {
             Ok(()) => {
                 ctx.alert("host_unreachable", &host.entry.id, None).await;
+                ctx.alert("no_serial", &host.entry.id, None).await;
                 ctx.alert("login_refused", &host.entry.id, None).await;
                 wait = Duration::from_secs(5);
                 if let Err(e) = watch(&ctx, &host).await {
@@ -238,7 +248,16 @@ pub async fn run(ctx: Arc<Ctx>, host: Arc<Host>) {
 
 async fn went_offline(ctx: &Ctx, host: &Host, e: &anyhow::Error) {
     let refused = e.downcast_ref::<api::LoginRefused>().is_some();
-    let (topic, reason) = if refused {
+    let no_serial = e.downcast_ref::<api::NoSerial>().is_some();
+    let (topic, reason) = if no_serial {
+        (
+            "no_serial",
+            format!(
+                "{} didn't report its serial number, which its cameras' device ids are made from; they're added once it does.",
+                host.label()
+            ),
+        )
+    } else if refused {
         (
             "login_refused",
             format!(
@@ -265,6 +284,10 @@ async fn went_offline(ctx: &Ctx, host: &Host, e: &anyhow::Error) {
 async fn connect(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
     let e = &host.entry;
     let dev = api::parse_dev_info(&host.api.one(api::cmd("GetDevInfo", json!({}))).await?);
+    // Its cameras' ids are made from its serial: none, no cameras yet.
+    if camera::usable_serial(&dev.serial).is_none() {
+        return Err(anyhow::Error::new(api::NoSerial));
+    }
     let own_name = if e.name.is_empty() {
         dev.name.clone()
     } else {
@@ -300,9 +323,30 @@ async fn connect(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
         .await
         .unwrap_or(Value::Null);
 
+    // What each channel was this run, for a camera whose uid the NVR leaves
+    // out now (it does, for one that is off).
+    let before: HashMap<u32, String> = host
+        .cams
+        .lock()
+        .await
+        .iter()
+        .map(|c| (c.channel, c.local.clone()))
+        .collect();
     let mut cams = Vec::new();
+    let mut unnamed = Vec::new();
     for ch in channels {
-        let id = camera::camera_id(&e.id, dev.hub.then_some(ch.channel));
+        let local = camera::camera_local(&dev.serial, dev.hub.then_some(ch.uid.as_str()))
+            .or_else(|| before.get(&ch.channel).cloned());
+        let ids = local.as_deref().and_then(|l| device_ids(&ctx.publisher, l));
+        let (Some(local), Some((id, spotlight, siren))) = (local, ids) else {
+            // An NVR's camera with no uid yet (off since the plugin started):
+            // registered once the NVR says it.
+            warn!(host = %e.id, channel = ch.channel + 1, name = %ch.name, "camera has no uid yet; not added until it has");
+            unnamed.push(ch.channel);
+            continue;
+        };
+        // TRANSITION(plugin-identity): the id it had, from the host's id.
+        let previous = camera::old_camera_id(&e.id, dev.hub.then_some(ch.channel));
         let mut f = api::parse_abilities(&api::ability_for(&ability, ch.channel));
         let (seen, sees) = read_events(host, ch.channel).await.unwrap_or_default();
         f.person = sees.person;
@@ -338,6 +382,10 @@ async fn connect(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
         };
         cams.push(Cam {
             id,
+            local,
+            spotlight,
+            siren,
+            previous,
             channel: ch.channel,
             name,
             model,
@@ -383,7 +431,13 @@ async fn connect(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
     .await;
     let live: std::collections::HashSet<String> = cams.iter().flat_map(Cam::device_ids).collect();
     *host.cams.lock().await = cams;
-    ctx.answered(&e.id, live).await;
+    // A camera not added yet still has its device in homeCore (under an
+    // id this run doesn't know): nothing is retired until it is placed.
+    if unnamed.is_empty() {
+        ctx.answered(&e.id, live).await;
+    } else {
+        info!(host = %e.id, channels = ?unnamed, "not retiring anything while a camera has no id");
+    }
     Ok(())
 }
 
@@ -420,8 +474,18 @@ async fn read_events(host: &Host, channel: u32) -> Result<(Detections, Features)
 
 async fn register(ctx: &Ctx, host: &Arc<Host>, c: &Cam) -> Result<()> {
     let p = &ctx.publisher;
-    p.register_device_full(&c.id, &c.name, Some("camera"), None, None)
-        .await?;
+    // TRANSITION(plugin-identity): each device with the id it had before, so
+    // core renames it (rules, history, scenes) to the new one.
+    let was = |old: String| plugin_sdk_rs::DeviceHardware::new().previously(old);
+    p.register_device_detailed(
+        &c.id,
+        &c.name,
+        Some("camera"),
+        None,
+        None,
+        Some(&was(c.previous.clone())),
+    )
+    .await?;
     p.register_device_schema_json(&c.id, &camera::camera_schema(&c.features, &c.presets))
         .await?;
     p.subscribe_commands(&c.id).await?;
@@ -429,7 +493,7 @@ async fn register(ctx: &Ctx, host: &Arc<Host>, c: &Cam) -> Result<()> {
     state["model"] = json!(c.model);
     if let Some(g) = &ctx.go2rtc {
         let (sub, hd) = if ctx.cfg.go2rtc.add_streams {
-            let (s, h) = camera::stream_names(&c.id);
+            let (s, h) = camera::stream_names(&c.local);
             (Some(s), Some(h))
         } else {
             // Names someone set up in go2rtc, by the camera's place in the list.
@@ -461,7 +525,10 @@ async fn register(ctx: &Ctx, host: &Arc<Host>, c: &Cam) -> Result<()> {
         state["pushed"] = Value::Null;
     }
     // Its newest still from before a restart, so its card isn't blank until it sees something.
-    if let Some((rel, ms)) = newest_snapshot(&ctx.files_dir.join("snap"), &c.id).await {
+    let snaps = ctx.files_dir.join("snap");
+    // TRANSITION(plugin-identity): stills kept under the old id move to the new name.
+    rename_snapshots(&snaps, &c.previous, &c.local).await;
+    if let Some((rel, ms)) = newest_snapshot(&snaps, &c.local).await {
         state["snapshot"] = json!(rel);
         if let Some(at) = chrono::DateTime::from_timestamp_millis(ms) {
             state["snapshot_at"] = json!(at.to_rfc3339());
@@ -482,13 +549,14 @@ async fn register(ctx: &Ctx, host: &Arc<Host>, c: &Cam) -> Result<()> {
     let mut targets = vec![(c.id.clone(), Kind::Camera)];
 
     if c.features.spotlight {
-        let id = camera::spotlight_id(&c.id);
-        p.register_device_full(
+        let id = c.spotlight.clone();
+        p.register_device_detailed(
             &id,
             &format!("{} spotlight", c.name),
             Some("light"),
             None,
             None,
+            Some(&was(camera::old_child_id(&c.previous, "spotlight"))),
         )
         .await?;
         p.register_device_schema(&id, &camera::spotlight_schema())
@@ -513,9 +581,16 @@ async fn register(ctx: &Ctx, host: &Arc<Host>, c: &Cam) -> Result<()> {
         targets.push((id, Kind::Spotlight));
     }
     if c.features.siren {
-        let id = camera::siren_id(&c.id);
-        p.register_device_full(&id, &format!("{} siren", c.name), Some("siren"), None, None)
-            .await?;
+        let id = c.siren.clone();
+        p.register_device_detailed(
+            &id,
+            &format!("{} siren", c.name),
+            Some("siren"),
+            None,
+            None,
+            Some(&was(camera::old_child_id(&c.previous, "siren"))),
+        )
+        .await?;
         p.register_device_schema_json(&id, &camera::siren_schema())
             .await?;
         p.subscribe_commands(&id).await?;
@@ -725,7 +800,7 @@ async fn light_now(
             .iter()
             .find(|c| c.channel == channel && c.features.spotlight)
         {
-            Some(c) => camera::spotlight_id(&c.id),
+            Some(c) => c.spotlight.clone(),
             None => return,
         }
     };
@@ -788,8 +863,7 @@ async fn heard_sirens(ctx: &Ctx, host: &Arc<Host>, list: &[(u32, bool)]) {
             .iter()
             .find(|c| c.channel == *channel && c.features.siren)
         {
-            ctx.sirens
-                .heard(host, *channel, &camera::siren_id(&c.id), *on);
+            ctx.sirens.heard(host, *channel, &c.siren, *on);
         }
     }
 }
@@ -836,11 +910,11 @@ async fn seen(ctx: &Ctx, host: &Arc<Host>, channel: u32, d: Detections) {
 pub async fn snapshot(ctx: &Ctx, host: &Host, cam: &Cam) -> Result<String> {
     let bytes = host.api.snap(cam.channel).await?;
     let at = chrono::Utc::now();
-    let rel = format!("snap/{}-{}.jpg", cam.id, at.timestamp_millis());
+    let rel = format!("snap/{}-{}.jpg", cam.local, at.timestamp_millis());
     let dir = ctx.files_dir.join("snap");
     tokio::fs::create_dir_all(&dir).await?;
     tokio::fs::write(ctx.files_dir.join(&rel), &bytes).await?;
-    prune(&dir, &cam.id, ctx.cfg.snapshots_kept.max(1)).await;
+    prune(&dir, &cam.local, ctx.cfg.snapshots_kept.max(1)).await;
     ctx.publisher
         .publish_state_partial(
             &cam.id,
@@ -875,6 +949,18 @@ async fn snapshots_of(dir: &std::path::Path, camera: &str) -> Vec<(i64, std::pat
 async fn newest_snapshot(dir: &std::path::Path, camera: &str) -> Option<(String, i64)> {
     let (ms, _) = snapshots_of(dir, camera).await.pop()?;
     Some((format!("snap/{camera}-{ms}.jpg"), ms))
+}
+
+/// TRANSITION(plugin-identity): a camera's stills, kept under its old id
+/// (`reolink_driveway-<ms>.jpg`), renamed to its local id. Nothing to do
+/// once they have been.
+async fn rename_snapshots(dir: &std::path::Path, old: &str, local: &str) {
+    if old == local {
+        return;
+    }
+    for (ms, path) in snapshots_of(dir, old).await {
+        let _ = tokio::fs::rename(&path, dir.join(format!("{local}-{ms}.jpg"))).await;
+    }
 }
 
 /// The camera's snapshots past the newest `keep`, removed.
@@ -994,6 +1080,13 @@ pub async fn command(ctx: &Ctx, device_id: &str, payload: &Value) -> Result<()> 
     Ok(())
 }
 
+/// A camera's device id and its spotlight's and siren's, from its local id.
+fn device_ids(p: &DevicePublisher, local: &str) -> Option<(String, String, String)> {
+    let id = p.device_id(local).ok()?;
+    let child = |kind| camera::child_local(local, kind).and_then(|c| p.device_id(&c).ok());
+    Some((id, child("spotlight")?, child("siren")?))
+}
+
 async fn cam_of(h: &Host, id: &str) -> Result<Cam> {
     h.cams
         .lock()
@@ -1043,5 +1136,65 @@ mod tests {
             left,
             vec!["reolink_a-3.jpg", "reolink_a-4.jpg", "reolink_b-1.jpg"]
         );
+    }
+
+    /// A camera's devices: the house's driveway camera (a camera on its own;
+    /// the serial is made up, the house's isn't in the replica), and a
+    /// camera behind an NVR — TRANSITION(plugin-identity): with the ids they
+    /// had, from the configured host id.
+    #[test]
+    fn a_cameras_ids_new_and_previous() {
+        let p = DevicePublisher::test_instance("plugin.reolink");
+        let local = camera::camera_local("C1234ABCD5678", None).unwrap();
+        assert_eq!(
+            device_ids(&p, &local),
+            Some((
+                "reolink.c1234abcd5678".to_string(),
+                "reolink.c1234abcd5678_spotlight".to_string(),
+                "reolink.c1234abcd5678_siren".to_string(),
+            ))
+        );
+        let old = camera::old_camera_id("driveway", None);
+        assert_eq!(old, "reolink_driveway");
+        assert_eq!(
+            camera::old_child_id(&old, "spotlight"),
+            "reolink_driveway_spotlight"
+        );
+
+        let local = camera::camera_local("N0000ABCD9999", Some("95270008A6281Y33")).unwrap();
+        assert_eq!(
+            device_ids(&p, &local).unwrap().0,
+            "reolink.n0000abcd9999_95270008a6281y33"
+        );
+        assert_eq!(camera::old_camera_id("nvr", Some(0)), "reolink_nvr_1");
+        // Its streams in go2rtc keep the prefix this plugin owns.
+        assert_eq!(
+            camera::stream_names(&local).0,
+            "reolink_n0000abcd9999_95270008a6281y33"
+        );
+    }
+
+    /// TRANSITION(plugin-identity): stills kept under the old id are found
+    /// under the new one; another camera's are left alone.
+    #[tokio::test]
+    async fn old_stills_move_to_the_new_name() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in [
+            "reolink_driveway-5.jpg",
+            "reolink_driveway-12.jpg",
+            "reolink_garden-7.jpg",
+        ] {
+            std::fs::write(dir.path().join(n), b"x").unwrap();
+        }
+        rename_snapshots(dir.path(), "reolink_driveway", "c1234abcd5678").await;
+        assert_eq!(
+            newest_snapshot(dir.path(), "c1234abcd5678").await,
+            Some(("snap/c1234abcd5678-12.jpg".to_string(), 12))
+        );
+        assert_eq!(newest_snapshot(dir.path(), "reolink_driveway").await, None);
+        assert!(dir.path().join("reolink_garden-7.jpg").exists());
+        // Again: nothing left to move.
+        rename_snapshots(dir.path(), "reolink_driveway", "c1234abcd5678").await;
+        assert_eq!(snapshots_of(dir.path(), "c1234abcd5678").await.len(), 2);
     }
 }

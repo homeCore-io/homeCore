@@ -316,6 +316,20 @@ impl HueRegistry {
         self.scenes_by_device_id.get(device_id)
     }
 
+    /// The Hue scene a command names by its homeCore device id.
+    pub fn scene_rid_for(&self, device_id: &str) -> Option<String> {
+        if let Some(b) = self.scenes_by_device_id.get(device_id) {
+            return Some(b.scene_rid.clone());
+        }
+        // TRANSITION(plugin-identity): a command still naming a scene by its
+        // old id (`hue_<bridge>_scene_<rid>`), from somewhere core's rename
+        // didn't reach.
+        self.scenes_by_device_id
+            .values()
+            .find(|b| super::ids::previous_id(&b.bridge_id, "scene", &b.scene_rid) == device_id)
+            .map(|b| b.scene_rid.clone())
+    }
+
     pub fn scene_count(&self) -> usize {
         self.scenes_by_device_id.len()
     }
@@ -652,6 +666,29 @@ mod tests {
         }
     }
 
+    /// A command names a scene by its device id; one still carrying the old id
+    /// (the house's "Read" scene) finds it too, until the transition ends.
+    #[test]
+    fn a_scene_by_its_device_id_or_its_old_one() {
+        let mut registry = HueRegistry::default();
+        let rid = "35643f80-6f9b-4069-8cc1-44959cf0cc29";
+        let mut s = scene(
+            "hue.001788fffe6841b3_35643f80-6f9b-4069-8cc1-44959cf0cc29",
+            None,
+        );
+        s.bridge_id = "001788FFFE6841B3".into();
+        s.resource_id = rid.into();
+        registry.ensure_scene(&s);
+        assert_eq!(registry.scene_rid_for(&s.device_id).as_deref(), Some(rid));
+        assert_eq!(
+            registry
+                .scene_rid_for("hue_001788fffe6841b3_scene_35643f80_6f9b_4069_8cc1_44959cf0cc29")
+                .as_deref(),
+            Some(rid)
+        );
+        assert_eq!(registry.scene_rid_for("hue.001788fffe6841b3_other"), None);
+    }
+
     /// **The button somebody presses when a device looks wrong.** Publication
     /// is gated on first sighting, so a refresh republished nothing and a
     /// schema core had lost could only be restored by restarting the plugin.
@@ -754,16 +791,16 @@ mod tests {
         let mut registry = HueRegistry::default();
         let mut a = crate::hue::models::HueLight::sample();
         a.bridge_id = "AAAA".into();
-        a.device_id = "hue_aaaa_light_1".into();
+        a.device_id = "hue.aaaa_1".into();
         let mut b = crate::hue::models::HueLight::sample();
         b.bridge_id = "bbbb".into();
-        b.device_id = "hue_bbbb_light_1".into();
+        b.device_id = "hue.bbbb_1".into();
         registry.ensure_light(&a);
         registry.ensure_light(&b);
 
         let removed = registry.prune_lights_not_in("bbbb", &HashSet::new());
-        assert_eq!(removed, vec!["hue_bbbb_light_1".to_string()]);
-        assert!(registry.get_light_binding("hue_aaaa_light_1").is_some());
+        assert_eq!(removed, vec!["hue.bbbb_1".to_string()]);
+        assert!(registry.get_light_binding("hue.aaaa_1").is_some());
     }
 
     #[test]
@@ -779,7 +816,7 @@ mod tests {
         registry.upsert_aux(&aux_b, "pub-b");
         // The bridge's own device row for bridge-1.
         registry.upsert_bridge(
-            "hue_aabbcc_bridge".to_string(),
+            "hue.aabbcc".to_string(),
             BridgeSnapshot {
                 online: true,
                 summary: json!({}),
@@ -788,11 +825,11 @@ mod tests {
 
         // Request lowercase — must still match the uppercase-stored bridge_id.
         let removed: HashSet<String> = registry
-            .remove_all_for_bridge("aabbcc", "hue_aabbcc_bridge")
+            .remove_all_for_bridge("aabbcc", "hue.aabbcc")
             .into_iter()
             .collect();
 
-        assert!(removed.contains("hue_aabbcc_bridge")); // bridge device
+        assert!(removed.contains("hue.aabbcc")); // bridge device
         assert!(removed.contains("aux-a")); // its aux device
         assert!(removed.contains("pub-a")); // its aux compact-publish target
         assert_eq!(removed.len(), 3);

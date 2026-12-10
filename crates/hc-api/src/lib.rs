@@ -66,6 +66,7 @@ pub mod room_lights_handlers;
 pub mod rotation_handlers;
 pub mod rule_file_store;
 pub mod streaming;
+pub mod topic_access;
 pub mod ws;
 
 use auth_middleware::require_auth;
@@ -1438,6 +1439,8 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
         )
         .route("/broker/deny/{id}", delete(broker_handlers::remove_deny))
         .route("/devices/removed", get(handlers::list_removed_devices))
+        // TRANSITION(plugin-identity)
+        .route("/devices/renamed", get(handlers::list_renamed_devices))
         .route("/devices/removed/{id}", delete(handlers::bring_back_device))
         .route(
             "/devices/{id}",
@@ -1688,6 +1691,10 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
             get(handlers::get_plugin)
                 .delete(handlers::deregister_plugin)
                 .patch(handlers::patch_plugin),
+        )
+        .route(
+            "/plugins/{id}/removal",
+            get(handlers::plugin_removal_preview),
         )
         .route("/plugins/{id}/start", post(handlers::start_plugin))
         .route("/plugins/{id}/stop", post(handlers::stop_plugin))

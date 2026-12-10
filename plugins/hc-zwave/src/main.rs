@@ -138,6 +138,7 @@ async fn try_start(
         &cfg.logging.log_forward_level,
     );
     let publisher = client.device_publisher();
+    bridge::check_instance(&publisher)?;
     // Conditions for the plugin page, not only the log.
     let notices = client.notices();
     let (cmd_tx, cmd_rx) = mpsc::channel::<(String, serde_json::Value)>(256);

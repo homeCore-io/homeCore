@@ -30,9 +30,17 @@ pub struct ManagedRecord {
     pub id: String,
     #[serde(default)]
     pub name: String,
-    /// `registry` | `manual` | `imported`.
+    /// `registry` | `local`.
     #[serde(default)]
     pub source: String,
+    /// Who published what is installed: the registry's signing key id for a
+    /// registry install (`prod-1`), `local` for an uploaded package. An
+    /// install over this plugin must come from the same publisher, so a
+    /// package that merely uses the same id can't take over its login and
+    /// devices. Empty on records made before publishers were kept: the next
+    /// install over it sets it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub publisher: String,
     #[serde(default)]
     pub version: String,
     /// Absolute path to the plugin binary.
@@ -86,6 +94,17 @@ impl ManagedPluginStore {
     /// Runtime-added plugin records (installed / manually added).
     pub fn records(&self) -> Vec<ManagedRecord> {
         self.doc.read().unwrap().records.clone()
+    }
+
+    /// The managed record for `id`, if any.
+    pub fn record(&self, id: &str) -> Option<ManagedRecord> {
+        self.doc
+            .read()
+            .unwrap()
+            .records
+            .iter()
+            .find(|r| r.id == id)
+            .cloned()
     }
 
     /// Mark a plugin uninstalled: drop any managed record + tombstone the id so a
@@ -323,6 +342,7 @@ mod tests {
                 id: "plugin.hue".into(),
                 name: "Hue".into(),
                 source: "registry".into(),
+                publisher: "prod-1".into(),
                 version: "1.0.0".into(),
                 binary: "/opt/hue".into(),
                 config: "/cfg/hue.toml".into(),

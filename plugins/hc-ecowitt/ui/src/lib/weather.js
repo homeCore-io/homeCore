@@ -109,7 +109,7 @@ export function battery(a, low = a.battery_low === true) {
 
 /** The rain gauge to show: the piezo one where there is one, else the bucket. */
 export const rainGauge = (devices) =>
-	devices.find((d) => d.device_type === 'rain_sensor' && d.device_id.endsWith('_piezo_rain')) ??
+	devices.find((d) => d.device_type === 'rain_sensor' && /[._]piezo_rain$/.test(d.device_id)) ??
 	devices.find((d) => d.device_type === 'rain_sensor');
 
 /** Raining now: the piezo sensor says so, or the rate is above nothing. */

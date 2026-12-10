@@ -319,8 +319,10 @@ impl Default for SonosSection {
 
 /// A pre-configured speaker entry, matched to a discovered speaker by UUID.
 ///
-/// **Only `hc_id` still takes effect.** It pins the speaker's homeCore device
-/// id, which must stay stable because rules and dashboards reference it.
+/// TRANSITION(plugin-identity): **only `hc_id` still takes effect, and only as
+/// the speaker's previous id.** It used to pin the speaker's device id; ids
+/// now come from the UUID (`sonos.rincon_…`), and a pinned id is sent to
+/// homeCore as the id the device had, so it is renamed with its rules.
 ///
 /// `name` and `area` are **ignored**: the label now follows what Sonos itself
 /// reports, so renaming a speaker in the Sonos app reaches homeCore instead of
@@ -333,8 +335,9 @@ impl Default for SonosSection {
 pub struct DeviceConfig {
     /// Sonos speaker UUID (e.g. "RINCON_347E5C3D12E401400").
     pub uuid: String,
-    /// homeCore device ID (e.g. "sonos_living_room"). The only field still
-    /// applied — it pins identity, which must stay stable for rules.
+    /// TRANSITION(plugin-identity): the device id an earlier version gave this
+    /// speaker (e.g. "sonos_living_room"), sent as its previous id so homeCore
+    /// renames that device to the UUID one.
     pub hc_id: String,
     /// Ignored. Retained so existing config files keep parsing; the label now
     /// follows what Sonos reports. Pin one via homeCore's `name_override`.

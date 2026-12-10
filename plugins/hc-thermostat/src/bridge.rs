@@ -8,18 +8,19 @@
 
 use crate::config::{self, AddRequest, Config};
 use crate::controller::{Controller, Effect};
+use crate::switch::Switcher;
 use chrono::Utc;
-use plugin_sdk_rs::types::{with_command_change_metadata, DeviceChange};
 use plugin_sdk_rs::{DevicePublisher, PluginNotices, PluginStateWriter};
-use rumqttc::{AsyncClient, QoS};
 use serde_json::{json, Value};
-use std::collections::HashSet;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 /// How often holds, quiet sensors, guards and retries are looked at.
 pub const TICK: Duration = Duration::from_secs(10);
+/// How long stopping waits for the last switch commands (a heater's OFF) to
+/// reach homeCore, which kills a plugin 2 s after asking it to stop.
+pub const STOP_DRAIN: Duration = Duration::from_millis(1500);
 
 /// One input for the actor.
 pub enum Event {
@@ -110,7 +111,7 @@ pub const MGMT_ACTIONS: &[&str] = &[
 pub struct Bridge {
     ctl: Controller,
     publisher: DevicePublisher,
-    mqtt: AsyncClient,
+    switcher: Switcher,
     state_writer: PluginStateWriter,
     notices: PluginNotices,
     config_path: String,
@@ -120,7 +121,7 @@ impl Bridge {
     pub fn new(
         ctl: Controller,
         publisher: DevicePublisher,
-        mqtt: AsyncClient,
+        switcher: Switcher,
         state_writer: PluginStateWriter,
         notices: PluginNotices,
         config_path: &str,
@@ -128,7 +129,7 @@ impl Bridge {
         Self {
             ctl,
             publisher,
-            mqtt,
+            switcher,
             state_writer,
             notices,
             config_path: config_path.to_string(),
@@ -183,6 +184,8 @@ impl Bridge {
                     let Some(ev) = ev else { break };
                     if let Some(done) = self.handle(ev).await {
                         self.flush().await;
+                        // The heaters' OFFs reach homeCore before the plugin exits.
+                        self.switcher.drain(STOP_DRAIN).await;
                         let _ = done.send(());
                         break;
                     }
@@ -247,10 +250,7 @@ impl Bridge {
                     Ok(r) => r,
                     Err(e) => return err(format!("invalid thermostat: {e}")),
                 };
-                let own: HashSet<String> = self.ctl.own_ids().into_iter().collect();
-                if req.actuator_device_id.starts_with("thermostat_")
-                    || own.contains(&req.actuator_device_id)
-                {
+                if self.ctl.is_ours(&req.actuator_device_id) {
                     return err("a thermostat can't switch a thermostat".into());
                 }
                 if req.sensor_device_ids.contains(&req.actuator_device_id)
@@ -273,7 +273,7 @@ impl Bridge {
                 self.ctl.add(entry, now);
                 // homeCore restarts the plugin for the file it just changed;
                 // it is running already, so nothing waits on that.
-                json!({ "status": "ok", "id": id, "device_id": format!("thermostat_{id}") })
+                json!({ "status": "ok", "device_id": self.ctl.device_id_of(&id), "id": id })
             }
             Mgmt::Remove(id) => {
                 info!(id, "Management: remove_thermostat");
@@ -314,10 +314,22 @@ impl Bridge {
         let p = &self.publisher;
         let r: anyhow::Result<()> = match e {
             Effect::Register(entry) => {
-                let id = entry.device_id();
                 async {
-                    p.register_device_full(&id, &entry.name, Some("thermostat"), None, None)
-                        .await?;
+                    let id = p.device_id(&entry.id)?;
+                    // TRANSITION(plugin-identity): the id it had before ids
+                    // carried the instance; core moves it, rules and history
+                    // included.
+                    let hardware = plugin_sdk_rs::DeviceHardware::new()
+                        .previously(config::previous_id(&entry.id));
+                    p.register_device_detailed(
+                        &id,
+                        &entry.name,
+                        Some("thermostat"),
+                        None,
+                        None,
+                        Some(&hardware),
+                    )
+                    .await?;
                     // Retained: a client connecting later still knows what this
                     // device's attributes mean and which commands it takes.
                     crate::schema::publish(p, &id, entry.kind()).await?;
@@ -338,24 +350,18 @@ impl Bridge {
                     }
                 }),
             Effect::PublishState { device_id, state } => p.publish_state(&device_id, &state).await,
+            // The switch is another plugin's device, whose command topic this
+            // plugin may not publish to: through homeCore's API, on the
+            // switcher's own task, in order.
             Effect::Command { actuator, payload } => {
-                let payload =
-                    with_command_change_metadata(payload, &DeviceChange::homecore("thermostat"));
-                info!(actuator = %actuator, on = ?payload.get("on"), "Switch command");
-                let topic = format!("homecore/devices/{actuator}/cmd");
-                match serde_json::to_vec(&payload) {
-                    // At least once: a lost OFF is a heater left running.
-                    Ok(bytes) => self
-                        .mqtt
-                        .publish(topic, QoS::AtLeastOnce, false, bytes)
-                        .await
-                        .map_err(Into::into),
-                    Err(e) => Err(e.into()),
-                }
+                self.switcher.command(&actuator, payload);
+                Ok(())
             }
             Effect::Alerts { device_id, alerts } => p.set_alerts(&device_id, &alerts).await,
             Effect::PluginAlerts(alerts) => p.set_plugin_alerts(&alerts).await,
-            Effect::Notices(n) => {
+            Effect::Notices(mut n) => {
+                // The switcher's notice stands until the switcher clears it.
+                n.extend(self.switcher.notice());
                 self.notices.set(n);
                 Ok(())
             }

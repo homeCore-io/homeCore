@@ -12,7 +12,7 @@ use crate::hue::models::{BridgeSnapshot, HueAuxDevice, HueGroupedLight};
 use crate::hue::registry::HueRegistry;
 use crate::hue::scene_lights;
 use crate::translator;
-use plugin_sdk_rs::DevicePublisher;
+use plugin_sdk_rs::{DeviceHardware, DevicePublisher};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EventApplyOutcome {
@@ -140,7 +140,7 @@ pub async fn refresh_bridge_state(
             let renamed = registry.renamed(&light.device_id, &light.name, light.area.as_deref());
             if registry.ensure_light(light) || renamed {
                 publisher
-                    .register_device_full(
+                    .register_device_detailed(
                         &light.device_id,
                         &light.name,
                         Some("light"),
@@ -150,6 +150,10 @@ pub async fn refresh_bridge_state(
                         // `area_override` still wins.
                         light.area.as_deref(),
                         Some(translator::light_capabilities(light)),
+                        // TRANSITION(plugin-identity): the old id.
+                        Some(&previously(
+                            target.previous_resource_id("light", &light.resource_id),
+                        )),
                     )
                     .await?;
                 publisher.subscribe_commands(&light.device_id).await?;
@@ -216,12 +220,16 @@ pub async fn refresh_bridge_state(
 
                 if registry.ensure_group(&group) {
                     publisher
-                        .register_device_full(
+                        .register_device_detailed(
                             &group.device_id,
                             &group.name,
                             Some("group"),
                             group.area.as_deref(),
                             Some(translator::grouped_light_capabilities()),
+                            // TRANSITION(plugin-identity): the old id.
+                            Some(&previously(
+                                target.previous_resource_id("group", &group.resource_id),
+                            )),
                         )
                         .await?;
                     publisher.subscribe_commands(&group.device_id).await?;
@@ -263,12 +271,16 @@ pub async fn refresh_bridge_state(
             let renamed = registry.renamed(&scene.device_id, &scene.name, scene.area.as_deref());
             if registry.ensure_scene(&scene) || renamed {
                 publisher
-                    .register_device_full(
+                    .register_device_detailed(
                         &scene.device_id,
                         &scene.name,
                         Some("scene"),
                         scene.area.as_deref(),
                         Some(translator::scene_capabilities()),
+                        // TRANSITION(plugin-identity): the old id.
+                        Some(&previously(
+                            target.previous_resource_id("scene", &scene.resource_id),
+                        )),
                     )
                     .await?;
                 publisher.subscribe_commands(&scene.device_id).await?;
@@ -306,6 +318,7 @@ pub async fn refresh_bridge_state(
         }
 
         let aux_devices = api.aux_devices(&resources);
+        let previous_aux_ids = previous_aux_ids(target, &aux_devices);
         let primary_aux_owner_to_device = build_primary_aux_owner_map(&aux_devices);
         let aux_registration_specs = build_aux_registration_specs(
             &aux_devices,
@@ -356,7 +369,7 @@ pub async fn refresh_bridge_state(
             {
                 let registration = aux_registration_specs.get(&publish_device_id);
                 publisher
-                    .register_device_full(
+                    .register_device_detailed(
                         &publish_device_id,
                         registration
                             .map(|spec| spec.name.as_str())
@@ -370,6 +383,11 @@ pub async fn refresh_bridge_state(
                         registration
                             .map(|spec| Value::Object(spec.capabilities.clone()))
                             .or_else(|| Some(translator::aux_capabilities(&aux))),
+                        // TRANSITION(plugin-identity): the old id.
+                        previous_aux_ids
+                            .get(&publish_device_id)
+                            .map(|p| previously(p.clone()))
+                            .as_ref(),
                     )
                     .await?;
                 debug!(device_id = %publish_device_id, name = %aux.name, kind = %aux.resource_type, "Registered Hue auxiliary device");
@@ -488,6 +506,30 @@ pub async fn refresh_bridge_state(
     }
 
     Ok(())
+}
+
+// TRANSITION(plugin-identity): each sensor's old id, by its new one: a
+// compacted sensor is registered as one of its resources (the primary), and
+// its old id was that resource's.
+fn previous_aux_ids(
+    target: &crate::hue::models::BridgeTarget,
+    aux_devices: &[HueAuxDevice],
+) -> HashMap<String, String> {
+    aux_devices
+        .iter()
+        .map(|a| {
+            (
+                a.device_id.clone(),
+                target.previous_resource_id(&a.resource_type, &a.resource_id),
+            )
+        })
+        .collect()
+}
+
+// TRANSITION(plugin-identity): a registration that says the device's old id,
+// so core renames it (rules, history, scenes) to the new one.
+fn previously(previous_id: String) -> DeviceHardware {
+    DeviceHardware::new().previously(previous_id)
 }
 
 /// A light's full state with the scene it shows, if any.
@@ -1698,6 +1740,65 @@ mod tests {
         ] {
             assert!(attrs.get(gone).is_none(), "{gone} is not published");
         }
+    }
+
+    /// The house's Office Motion sensor, on new ids: its temperature, light
+    /// level and battery fold onto the motion resource's device, which says
+    /// the motion resource's old id. A second bridge on the same instance
+    /// with the same layout gets devices of its own.
+    #[test]
+    fn compacts_onto_the_primary_by_new_id_and_says_its_old_one() {
+        let target = |bridge: &str| crate::hue::models::BridgeTarget {
+            name: bridge.into(),
+            bridge_id: bridge.into(),
+            host: "h".into(),
+            app_key: None,
+            verify_tls: false,
+            allow_self_signed: false,
+        };
+        let aux = |t: &crate::hue::models::BridgeTarget, kind: &str, rid: &str| HueAuxDevice {
+            bridge_id: t.bridge_id.clone(),
+            area: None,
+            owner_rid: "office-motion-device".to_string(),
+            resource_type: kind.to_string(),
+            resource_id: rid.to_string(),
+            device_id: t.resource_device_id(rid),
+            name: "Office Motion".to_string(),
+            attributes: json!({}),
+        };
+        let motion_rid = "f8574a7d-4263-497e-95bb-373a302154a2";
+        let mut published = HashSet::new();
+        for bridge in ["001788FFFE6841B3", "ecb5fafffe0a1b2c"] {
+            let t = target(bridge);
+            let all = vec![
+                aux(&t, "motion", motion_rid),
+                aux(&t, "temperature", "5d0b6c2e-1111-4a5b-9c8d-0e1f2a3b4c5d"),
+                aux(&t, "light_level", "7a1e3f40-2222-4b6c-8d9e-1f2a3b4c5d6e"),
+                aux(&t, "device_power", "9c2f4a51-3333-4c7d-9e0f-2a3b4c5d6e7f"),
+            ];
+            let primary = build_primary_aux_owner_map(&all);
+            let previous = previous_aux_ids(&t, &all);
+            for a in &all {
+                let id = compact_publish_device_id(a, &primary, &HashMap::new());
+                assert_eq!(id, t.resource_device_id(motion_rid), "{}", a.resource_type);
+                published.insert(id.clone());
+                assert_eq!(
+                    previous.get(&id).map(String::as_str),
+                    Some(t.previous_resource_id("motion", motion_rid).as_str())
+                );
+            }
+        }
+        assert_eq!(
+            published,
+            HashSet::from([
+                "hue.001788fffe6841b3_f8574a7d-4263-497e-95bb-373a302154a2".to_string(),
+                "hue.ecb5fafffe0a1b2c_f8574a7d-4263-497e-95bb-373a302154a2".to_string(),
+            ])
+        );
+        assert_eq!(
+            target("001788FFFE6841B3").previous_resource_id("motion", motion_rid),
+            "hue_001788fffe6841b3_motion_f8574a7d_4263_497e_95bb_373a302154a2"
+        );
     }
 
     #[test]

@@ -47,6 +47,29 @@ pub type Cursor = (u64, u64);
 
 pub type ClientId = String;
 pub type AuthUser = String;
+
+/// homeCore: what a client is doing with a topic, for [`Authorizer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Publishing to a topic (a will counts, checked when the client connects).
+    Publish,
+    /// Subscribing to a filter.
+    Subscribe,
+}
+
+/// homeCore: decides whether a client may publish to a topic or subscribe to
+/// a filter: `(username, client_id, topic or filter, access)`. `username` is
+/// `None` for in-process links. A refused publish is dropped (still
+/// acknowledged, as MQTT 3.1.1 has no refusal), a refused subscription is
+/// answered with failure (0x80), and a refused will is dropped at connect.
+#[derive(Clone)]
+pub struct Authorizer(pub Arc<dyn Fn(Option<&str>, &str, &str, Access) -> bool + Send + Sync>);
+
+impl fmt::Debug for Authorizer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Authorizer")
+    }
+}
 pub type AuthPass = String;
 pub type AuthHandler = Arc<
     dyn Fn(ClientId, AuthUser, AuthPass) -> Pin<Box<dyn std::future::Future<Output = bool> + Send>>
@@ -205,6 +228,9 @@ pub struct RouterConfig {
     // defaults to Round Robin
     #[serde(default)]
     pub shared_subscriptions_strategy: Strategy,
+    /// homeCore: checks every publish, subscription and will; see [`Authorizer`].
+    #[serde(skip)]
+    pub authorizer: Option<Authorizer>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]

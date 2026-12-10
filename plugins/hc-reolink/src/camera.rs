@@ -18,9 +18,41 @@ use plugin_sdk_rs::types::schema::{
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-/// A camera's homeCore id: `reolink_<host>` on its own, `reolink_<host>_<n>`
-/// for an NVR's channel `n - 1` (people count channels from 1).
-pub fn camera_id(host: &str, channel: Option<u32>) -> String {
+/// A camera's local id, from the permanent identity of what it is: a camera
+/// on its own is its serial (`GetDevInfo`), an NVR's or Home Hub's camera
+/// the hub's serial and the camera's uid from the channel list. `None` when
+/// either is missing: such a camera can't be given an id yet.
+pub fn camera_local(serial: &str, channel_uid: Option<&str>) -> Option<String> {
+    let serial = usable_serial(serial)?;
+    match channel_uid {
+        None => plugin_sdk_rs::local_id(&[serial]),
+        Some(uid) => {
+            let uid = uid.trim();
+            if uid.is_empty() {
+                return None;
+            }
+            plugin_sdk_rs::local_id(&[serial, uid])
+        }
+    }
+}
+
+/// A serial worth an id: not empty, and not the all-zero placeholder some
+/// firmware answers with (two cameras would be one).
+pub fn usable_serial(serial: &str) -> Option<&str> {
+    let s = serial.trim();
+    (!s.is_empty() && !s.chars().all(|c| c == '0')).then_some(s)
+}
+
+/// A camera's spotlight or siren (`kind`), a device of its own:
+/// `<camera>_spotlight`, `<camera>_siren`.
+pub fn child_local(camera_local: &str, kind: &str) -> Option<String> {
+    plugin_sdk_rs::local_id(&[camera_local, kind])
+}
+
+/// TRANSITION(plugin-identity): the id earlier versions gave a camera:
+/// `reolink_<host>` on its own, `reolink_<host>_<n>` for an NVR's channel
+/// `n - 1`, from the configured host id. Sent as its previous id.
+pub fn old_camera_id(host: &str, channel: Option<u32>) -> String {
     let host = slug(host);
     match channel {
         Some(c) => format!("reolink_{host}_{}", c + 1),
@@ -28,12 +60,9 @@ pub fn camera_id(host: &str, channel: Option<u32>) -> String {
     }
 }
 
-pub fn spotlight_id(camera: &str) -> String {
-    format!("{camera}_spotlight")
-}
-
-pub fn siren_id(camera: &str) -> String {
-    format!("{camera}_siren")
+/// TRANSITION(plugin-identity): a spotlight's or siren's old id.
+pub fn old_child_id(old_camera: &str, kind: &str) -> String {
+    format!("{old_camera}_{kind}")
 }
 
 /// Lowercase letters, digits and `_`: safe in an MQTT topic and a go2rtc name.
@@ -47,9 +76,13 @@ pub fn slug(s: &str) -> String {
 }
 
 /// go2rtc's names for a camera's streams: the sub stream (H.264, for cards)
-/// and the main one, for HD.
-pub fn stream_names(camera: &str) -> (String, String) {
-    (camera.to_string(), format!("{camera}_hd"))
+/// and the main one, for HD. `reolink_` and the camera's local id — the
+/// device id's dot left out, and the prefix marks them as this plugin's.
+pub fn stream_names(camera_local: &str) -> (String, String) {
+    (
+        format!("reolink_{camera_local}"),
+        format!("reolink_{camera_local}_hd"),
+    )
 }
 
 /// Where go2rtc reads a channel from: RTSP, the sub stream as H.264 and the
@@ -340,12 +373,47 @@ mod tests {
         }
     }
 
+    /// A camera on its own is its serial; an NVR's is the NVR's serial and
+    /// the camera's uid (the uid from the channel-list fixture in api.rs).
     #[test]
-    fn names_cameras_for_good() {
-        assert_eq!(camera_id("Front-Door", None), "reolink_front_door");
-        assert_eq!(camera_id("nvr", Some(0)), "reolink_nvr_1");
-        assert_eq!(spotlight_id("reolink_nvr_2"), "reolink_nvr_2_spotlight");
-        assert_eq!(stream_names("reolink_nvr_2").1, "reolink_nvr_2_hd");
+    fn names_cameras_by_what_they_are() {
+        assert_eq!(
+            camera_local("C1234ABCD5678", None).as_deref(),
+            Some("c1234abcd5678")
+        );
+        assert_eq!(
+            camera_local("N0000ABCD9999", Some("95270008A6281Y33")).as_deref(),
+            Some("n0000abcd9999_95270008a6281y33")
+        );
+        assert_eq!(camera_local("N0000ABCD9999", Some("")), None);
+        assert_eq!(camera_local("", None), None);
+        assert_eq!(camera_local("00000000000000", None), None);
+        assert_eq!(
+            child_local("c1234abcd5678", "spotlight").as_deref(),
+            Some("c1234abcd5678_spotlight")
+        );
+        let (sub, hd) = stream_names("c1234abcd5678");
+        assert_eq!(
+            (sub.as_str(), hd.as_str()),
+            ("reolink_c1234abcd5678", "reolink_c1234abcd5678_hd")
+        );
+    }
+
+    /// TRANSITION(plugin-identity): the old ids, from the configured host id:
+    /// the house's `reolink_driveway` and its spotlight.
+    #[test]
+    fn the_old_ids_come_from_the_host_id() {
+        assert_eq!(old_camera_id("driveway", None), "reolink_driveway");
+        assert_eq!(old_camera_id("Front-Door", None), "reolink_front_door");
+        assert_eq!(old_camera_id("nvr", Some(0)), "reolink_nvr_1");
+        assert_eq!(
+            old_child_id("reolink_driveway", "spotlight"),
+            "reolink_driveway_spotlight"
+        );
+        assert_eq!(
+            old_child_id("reolink_nvr_2", "siren"),
+            "reolink_nvr_2_siren"
+        );
     }
 
     #[test]

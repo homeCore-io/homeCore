@@ -12,8 +12,8 @@ plugin_id    = "plugin.yolink"
 #   [[mqtt.clients]]
 #   id       = "plugin.yolink"
 #   password = "{bcrypt_hash}"
-#   allow_pub = ["homecore/devices/yolink_+/#", "homecore/plugins/plugin.yolink/#"]
-#   allow_sub = ["homecore/devices/yolink_+/cmd"]
+#   allow_pub = ["homecore/devices/yolink/#", "homecore/plugins/plugin.yolink/#"]
+#   allow_sub = ["homecore/devices/yolink/+/cmd"]
 password = "change_me"
 
 # ---------------------------------------------------------------------------

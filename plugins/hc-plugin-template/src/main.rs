@@ -23,7 +23,8 @@
 //!      connection, and publishes only queue (64 of them) until it runs. See
 //!      the comment at that call: this ordering is why a plugin that works
 //!      with three devices can hang at startup with seventeen.
-//!   8. Register devices, subscribe to their commands, publish state retained.
+//!   8. Register devices under ids built by the SDK's `device_id`, subscribe
+//!      to their commands, publish state retained.
 //!   9. Raise notices for conditions an operator can act on, and CLEAR them
 //!      when they stop being true.
 //!  10. Consume commands, applying each and publishing what actually happened.
@@ -243,9 +244,44 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
 
     let schema = device_schema_json();
 
+    let mut live: HashSet<String> = HashSet::new();
     for device in &cfg.template.devices {
+        // **Build the device id with the SDK, never by hand.** A device id is
+        // `<instance>.<local id>`: the instance is this plugin as homeCore
+        // installed it (`template`, or `template-2` for a second copy), and
+        // the local id is yours — here the configured `id`, so `light_1`
+        // becomes `template.light_1`. Its topics follow from it
+        // (`homecore/devices/template/light_1/…`), and core refuses a
+        // registration for an id under another plugin's instance.
+        //
+        // Take the local id from the device's permanent identity — a serial,
+        // a MAC, a hub-assigned number — never its display name or the order
+        // it was found in; `plugin_sdk_rs::local_id(&[hub, serial])` builds a
+        // valid one from parts. A configured id is checked, not rewritten:
+        // rules and history are keyed to it, so a silent fix-up would hand
+        // them to a different device the day the rule changes.
+        let device_id = match publisher.device_id(&device.id) {
+            Ok(id) => {
+                notices.clear(&format!("bad_device_id_{}", device.id));
+                id
+            }
+            Err(e) => {
+                notices.raise(
+                    PluginNotice::warning(
+                        format!("bad_device_id_{}", device.id),
+                        format!("{} is not published: {e}", device.name),
+                    )
+                    .with_remedy(
+                        "Give it an id of a-z, 0-9, _ and - in this plugin's configuration.",
+                    ),
+                );
+                continue;
+            }
+        };
+        live.insert(device_id.clone());
+
         publisher
-            .register_device_full(&device.id, &device.name, Some("light"), None, None)
+            .register_device_full(&device_id, &device.name, Some("light"), None, None)
             .await?;
 
         // **Say what the device is, not just that it exists.** Registration
@@ -255,29 +291,30 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
         // reference house were in that state, and every one of them was a
         // plugin that stopped at the line above.
         publisher
-            .register_device_schema_json(&device.id, &schema)
+            .register_device_schema_json(&device_id, &schema)
             .await?;
 
         // Registration and command subscription are SEPARATE, and forgetting
         // this line is the classic first bug: the device appears in homeCore,
         // its state updates, and every command silently goes nowhere, because
         // nothing is subscribed to its cmd topic.
-        publisher.subscribe_commands(&device.id).await?;
+        publisher.subscribe_commands(&device_id).await?;
 
         let light = Light::default();
         state
             .lock()
             .expect("state mutex")
-            .insert(device.id.clone(), light);
-        publisher.publish_state(&device.id, &light.state()).await?;
-        publisher.publish_availability(&device.id, true).await?;
+            .insert(device_id.clone(), light);
+        publisher.publish_state(&device_id, &light.state()).await?;
+        publisher.publish_availability(&device_id, true).await?;
 
-        info!(device_id = %device.id, "registered");
+        info!(device_id = %device_id, "registered");
     }
 
     // Retire anything homeCore still holds for us that is no longer live.
     //
-    // For this template the live set is simply what config lists, so the
+    // For this template the live set is simply what config lists (the ids
+    // built above; an entry whose id was refused has no device), so the
     // reconcile is safe to run unconditionally. A real plugin whose devices
     // come from a bridge or a cloud API must only do this after a sync it
     // trusts: on a partial fetch, reconcile unregisters devices that are
@@ -289,7 +326,6 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
     // quiet for hours — should keep the persistence and skip the reconcile
     // entirely. An operator can clear zombies with
     // `DELETE /api/v1/plugins/{id}/devices`.
-    let live: HashSet<String> = cfg.template.devices.iter().map(|d| d.id.clone()).collect();
     match publisher.reconcile_devices(live).await {
         Ok(report) => {
             for id in &report.stale_unregistered {

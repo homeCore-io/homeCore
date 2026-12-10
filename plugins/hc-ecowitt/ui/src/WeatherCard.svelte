@@ -27,7 +27,7 @@
 	const s = $derived(station?.attributes ?? {});
 	const rain = $derived(rainGauge(devices));
 	const r = $derived(rain?.attributes ?? {});
-	const indoor = $derived(devices.find((d) => d.device_id.endsWith('_indoor')));
+	const indoor = $derived(devices.find((d) => /[._]indoor$/.test(d.device_id)));
 	const lightning = $derived(devices.find((d) => d.device_type === 'lightning_sensor'));
 	const deg = $derived(unitFor(s, 'temperature'));
 	// Which way the pressure is going: the last three hours of it.

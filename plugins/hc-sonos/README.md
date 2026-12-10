@@ -67,13 +67,23 @@ subscriptions). A speaker known from before that is asleep when the plugin
 starts is said to be offline a minute later, rather than left showing
 whatever it last showed.
 
-Its **device id is decided once** and kept in
-`.sonos-speakers.<plugin_id>.json` beside the config, by Sonos UUID: a speaker
-renamed in the Sonos app keeps its id (its *name* in homeCore follows the new
-one, unless you set a name override), a speaker given a new address by DHCP
-keeps its id (it is followed to the new address and re-subscribed there), and
-so does one that sleeps for a week. Two speakers with the same name get
-`sonos_office` and `sonos_office_2`. A `[[devices]]` entry pins an id.
+Its **device id comes from its Sonos UUID** (`RINCON_<MAC>01400`, from the
+speaker's UDN), which never changes: `RINCON_347E5C3D12E401400` is
+`sonos.rincon_347e5c3d12e401400` (the plugin's instance, then the UUID in
+lower case). A speaker renamed in the Sonos app keeps its id (its *name* in
+homeCore follows the new one, unless you set a name override), a speaker
+given a new address by DHCP keeps its id (it is followed to the new address
+and re-subscribed there), and so does one that sleeps for a week. The plugin
+remembers every speaker in `.sonos-speakers.<plugin_id>.json` beside the
+config, so one asleep at start is still shown, offline.
+
+**Moving from the old ids.** Earlier versions made the id from the speaker's
+name (`sonos_office_1`) and kept it in that file, or took it from a
+`[[devices]]` `hc_id` pin. On its first start this version moves each
+speaker to its UUID id and tells homeCore the old one, which renames the
+device with its rules, history and scenes. A `[[devices]]` pin now only says
+which id the speaker had before; it no longer chooses its id. Actions that
+still name a speaker by its old id (a "group with" in a rule) are understood.
 
 **Satellites and a stereo pair's second speaker are not speakers.** A
 home-theatre set's surrounds and Sub, and the second half of a stereo pair,

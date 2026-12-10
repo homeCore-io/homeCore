@@ -4,6 +4,7 @@ import {
 	band,
 	cardLine,
 	choices,
+	configId,
 	diffText,
 	holdChips,
 	holdSaid,
@@ -34,7 +35,7 @@ const iso = (secsAgo) => new Date(NOW - secsAgo * 1000).toISOString();
 // As hc-thermostat publishes them: the MBR AC cooling, the office one whose
 // sensor went quiet, the garage heater idle.
 const mbr = {
-	device_id: 'thermostat_mbr',
+	device_id: 'thermostat.mbr',
 	device_type: 'thermostat',
 	available: true,
 	name: 'Master Bedroom AC Thermostat',
@@ -61,7 +62,7 @@ const mbr = {
 };
 const office = {
 	...mbr,
-	device_id: 'thermostat_office',
+	device_id: 'thermostat.office',
 	attributes: {
 		...mbr.attributes,
 		temperature: null,
@@ -248,7 +249,7 @@ describe('the house', () => {
 			attributes: { on: false, locked: true }
 		},
 		{
-			device_id: 'thermostat_mbr',
+			device_id: 'thermostat.mbr',
 			name: 'MBR',
 			device_type: 'thermostat',
 			plugin_id: 'plugin.thermostat',
@@ -278,6 +279,12 @@ describe('the house', () => {
 	it('offers plugs and switches only — not lights, locks, thermostats or flags', () => {
 		expect(house.filter(isSwitch).map((d) => d.device_id)).toEqual(['zwave_38', 'zwave_39']);
 		expect(house.filter(isSensor).map((d) => d.device_id)).toEqual(['yl_temp']);
+	});
+
+	it("reads a thermostat's settings id from its device id, new or old", () => {
+		expect(configId({ device_id: 'thermostat.office_ac' })).toBe('office_ac');
+		expect(configId({ device_id: 'thermostat-2.den' })).toBe('den');
+		expect(configId({ device_id: 'thermostat_office_ac' })).toBe('office_ac');
 	});
 
 	it('marks a plug already run by a thermostat, with rooms', () => {

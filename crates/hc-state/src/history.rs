@@ -224,6 +224,16 @@ impl HistoryStore {
         })
     }
 
+    /// TRANSITION(plugin-identity): a device's history, moved to its new id.
+    /// Returns the rows moved.
+    pub fn rename_device(&self, from: &str, to: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute(
+            "UPDATE state_history SET device_id = ?2 WHERE device_id = ?1",
+            params![from, to],
+        )?)
+    }
+
     /// Append a single attribute update, recorded now.
     pub fn append(&self, device_id: &str, attribute: &str, value: &JsonValue) -> Result<()> {
         self.append_batch(

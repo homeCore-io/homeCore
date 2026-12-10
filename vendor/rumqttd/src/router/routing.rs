@@ -50,6 +50,9 @@ pub enum RouterError {
     InvalidClientId(String),
     #[error("Disconnection (Reason: {0:?})")]
     Disconnect(DisconnectReasonCode),
+    /// homeCore: the client may not publish to this topic.
+    #[error("Not authorized to publish to {0}")]
+    NotAuthorized(String),
 }
 
 // TODO: set this to some appropriate value
@@ -347,6 +350,16 @@ impl Router {
             connection.events.events.pop_front();
         }
 
+        // homeCore: a will is a publish the client asks for now; refused, it
+        // is dropped rather than sent later on a topic the client may not use.
+        if let (Some(will), Some(auth)) = (&connection.last_will, &self.config.authorizer) {
+            let topic = String::from_utf8_lossy(&will.topic).into_owned();
+            if !(auth.0)(connection.username.as_deref(), &client_id, &topic, crate::Access::Publish) {
+                warn!(topic, "Will refused: not authorized to publish there");
+                connection.last_will = None;
+                connection.last_will_properties = None;
+            }
+        }
         if let Some(will) = connection.last_will.take() {
             self.last_wills.insert(
                 client_id.clone(),
@@ -615,12 +628,19 @@ impl Router {
                         &mut self.datalog,
                         &mut self.notifications,
                         &mut self.connections,
+                        self.config.authorizer.as_ref(),
                     ) {
                         Ok(_offset) => {
                             // Even if one of the data in the batch is appended to commitlog,
                             // set new data. This triggers notifications to wake waiters.
                             // Don't overwrite this flag to false if it is already true.
                             new_data = true;
+                        }
+                        // homeCore: refused, the publish is dropped and the
+                        // client stays connected.
+                        Err(RouterError::NotAuthorized(topic)) => {
+                            debug!(topic, "Publish refused: not authorized");
+                            self.router_meters.failed_publishes += 1;
                         }
                         Err(e) => {
                             // Disconnect on bad publishes
@@ -663,6 +683,22 @@ impl Router {
 
                             disconnect = true;
                             break;
+                        }
+
+                        // homeCore: only what this login may subscribe to;
+                        // refused, the filter is answered with failure.
+                        if let Some(auth) = &self.config.authorizer {
+                            let connection = self.connections.get(id).unwrap();
+                            if !(auth.0)(
+                                connection.username.as_deref(),
+                                &connection.client_id,
+                                &f.path,
+                                crate::Access::Subscribe,
+                            ) {
+                                debug!(filter = f.path, "Subscription refused: not authorized");
+                                return_codes.push(SubscribeReasonCode::Failure);
+                                continue;
+                            }
                         }
 
                         let mut filter = f.path.clone();
@@ -826,12 +862,19 @@ impl Router {
                         &mut self.datalog,
                         &mut self.notifications,
                         &mut self.connections,
+                        self.config.authorizer.as_ref(),
                     ) {
                         Ok(_offset) => {
                             // Even if one of the data in the batch is appended to commitlog,
                             // set new data. This triggers notifications to wake waiters.
                             // Don't overwrite this flag to false if it is already true.
                             new_data = true;
+                        }
+                        // homeCore: refused, the publish is dropped and the
+                        // client stays connected.
+                        Err(RouterError::NotAuthorized(topic)) => {
+                            debug!(topic, "Publish refused: not authorized");
+                            self.router_meters.failed_publishes += 1;
                         }
                         Err(e) => {
                             // Disconnect on bad publishes
@@ -1191,6 +1234,7 @@ fn append_to_commitlog(
     datalog: &mut DataLog,
     notifications: &mut VecDeque<(ConnectionId, DataRequest)>,
     connections: &mut Slab<Connection>,
+    authorizer: Option<&crate::Authorizer>,
 ) -> Result<Offset, RouterError> {
     let connection = connections.get_mut(id).unwrap();
 
@@ -1215,6 +1259,18 @@ fn append_to_commitlog(
     };
 
     let topic = std::str::from_utf8(&publish.topic)?;
+
+    // homeCore: only what this login may publish.
+    if let Some(auth) = authorizer {
+        if !(auth.0)(
+            connection.username.as_deref(),
+            &connection.client_id,
+            topic,
+            crate::Access::Publish,
+        ) {
+            return Err(RouterError::NotAuthorized(topic.to_owned()));
+        }
+    }
 
     // Ensure that only clients associated with a tenant can publish to tenant's topic
     #[cfg(feature = "validate-tenant-prefix")]

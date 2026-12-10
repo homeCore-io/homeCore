@@ -15,15 +15,15 @@
 //! Set `cert_path`, `key_path`, and `tls_port` to listen on a second TLS port
 //! in addition to the plain-text port.  Rustls is used (PEM certificate + key).
 //!
-//! ## Topic ACL note
+//! ## Topics
 //!
-//! `ClientAcl::allow_pub` and `allow_sub` are stored in config and surfaced as
-//! structured data (e.g. for generating external broker config), but **rumqttd
-//! does not enforce per-topic publish/subscribe ACL at the broker level**.
-//! Topic isolation is achieved instead through the plugin SDK, which only
-//! publishes to its own device topics by convention.  For strict topic ACL use
-//! an external broker (Mosquitto, EMQX) set as `[broker] external_url`, which
-//! then runs instead of this one.
+//! Every login homeCore made (plugins, runtimes, device logins) is checked on
+//! every publish, subscription and will through [`BrokerConfig::topic_checks`]
+//! (a check added to the vendored rumqttd, see `vendor/rumqttd/HOMECORE.md`):
+//! a plugin uses only its own topics and devices, a device login stays
+//! outside `homecore/`. `[[broker.clients]]` entries are not checked: their
+//! `allow_pub` / `allow_sub` are still only used to generate an external
+//! broker's config.
 
 pub mod connections;
 pub mod knocked;
@@ -175,6 +175,20 @@ impl std::fmt::Debug for LiveLogins {
     }
 }
 
+/// homeCore's check of every publish, subscription and will of a login it
+/// made: `(username, topic or filter, access) -> allowed`. Not asked for
+/// `[[broker.clients]]` entries (unrestricted, as before) or in-process links.
+#[derive(Clone)]
+pub struct TopicChecks(pub Arc<dyn Fn(&str, &str, Access) -> bool + Send + Sync>);
+
+impl std::fmt::Debug for TopicChecks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TopicChecks")
+    }
+}
+
+pub use rumqttd::Access;
+
 /// Configuration for the embedded broker.
 #[derive(Debug, Clone)]
 pub struct BrokerConfig {
@@ -196,6 +210,9 @@ pub struct BrokerConfig {
     /// required. Ignored while `clients` is empty: a broker with no clients
     /// asks for no login at all, as it always has.
     pub live_logins: Option<LiveLogins>,
+    /// What each of those logins may publish and subscribe to. Without it,
+    /// any login may use any topic (rumqttd's own behaviour).
+    pub topic_checks: Option<TopicChecks>,
     /// Who is connected, and who is refused. Refusing works only when the
     /// broker asks for logins (`clients` is non-empty).
     pub watch: BrokerWatch,
@@ -212,6 +229,7 @@ impl Default for BrokerConfig {
             key_path: None,
             clients: vec![],
             live_logins: None,
+            topic_checks: None,
             watch: BrokerWatch::default(),
         }
     }
@@ -232,7 +250,7 @@ impl Broker {
         // Checked by `validate_safety` before anything is bound.
         let host = self.bind_ip().unwrap_or(Ipv4Addr::LOCALHOST);
 
-        let router = RouterConfig {
+        let mut router = RouterConfig {
             max_connections: 1000,
             // Also the most retained messages a new QoS 0 subscription is
             // given (rumqttd drops the rest), so it is sized for a house, not
@@ -278,6 +296,20 @@ impl Broker {
                 .unwrap_or_else(|| LiveLogins(Arc::new(|_, _, _| false)));
             let watch = self.config.watch.clone();
             let fixed = Arc::new(fixed);
+            // Topics: `[[broker.clients]]` entries and in-process links as
+            // before; every login core made, as homeCore says.
+            if let Some(checks) = self.config.topic_checks.clone() {
+                let fixed = fixed.clone();
+                router.authorizer = Some(rumqttd::Authorizer(Arc::new(
+                    move |user: Option<&str>, _client_id: &str, topic: &str, access: Access| {
+                        match user {
+                            None => true,
+                            Some(u) if fixed.contains_key(u) => true,
+                            Some(u) => (checks.0)(u, topic, access),
+                        }
+                    },
+                )));
+            }
             connection_settings.set_auth_handler(
                 move |client_id: String, user: String, pass: String| {
                     let fixed = fixed.clone();
@@ -528,6 +560,7 @@ mod tests {
                 vec![]
             },
             live_logins: None,
+            topic_checks: None,
             watch: BrokerWatch::default(),
         }
     }

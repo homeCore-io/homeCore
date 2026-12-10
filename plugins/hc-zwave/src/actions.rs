@@ -9,7 +9,7 @@
 //! params are never logged or echoed; its answer never contains the code; an
 //! error about it says what went wrong in words of its own, not zwave-js's.
 
-use crate::bridge::{self, node_device_id, node_of_device, Shared};
+use crate::bridge::{self, Shared};
 use crate::lock;
 use crate::translator::Write;
 use crate::zwclient::{set_value_outcome, REQUEST_TIMEOUT};
@@ -46,10 +46,10 @@ where
     }
 }
 
-fn device_node(cmd: &Value) -> Result<u32, Value> {
+fn device_node(s: &Shared, cmd: &Value) -> Result<u32, Value> {
     cmd.get("device_id")
         .and_then(Value::as_str)
-        .and_then(node_of_device)
+        .and_then(|id| s.node_of(id))
         .ok_or_else(|| err("needs 'device_id' — one of this plugin's devices"))
 }
 
@@ -64,18 +64,18 @@ pub fn handle(s: &Arc<Shared>, cmd: &Value) -> Option<Value> {
     let action = cmd.get("action")?.as_str()?;
     let s = s.clone();
     Some(match action {
-        "status" => s.net().status(&s.cfg.server.url),
+        "status" => s.net().status(&s.cfg.server.url, &s.publisher),
         "rescan_nodes" => run(async move {
             match bridge::rescan(&s).await {
                 Ok(n) => ok(json!({ "nodes": n })),
                 Err(e) => err(e),
             }
         }),
-        "ping_node" => match device_node(cmd) {
+        "ping_node" => match device_node(&s, cmd) {
             Ok(n) => run(async move { ping_node(&s, n).await }),
             Err(e) => e,
         },
-        "rebuild_node_routes" => match device_node(cmd) {
+        "rebuild_node_routes" => match device_node(&s, cmd) {
             Ok(n) => run(async move {
                 node_command(
                     &s,
@@ -86,7 +86,7 @@ pub fn handle(s: &Arc<Shared>, cmd: &Value) -> Option<Value> {
             }),
             Err(e) => e,
         },
-        "reinterview_node" => match device_node(cmd) {
+        "reinterview_node" => match device_node(&s, cmd) {
             Ok(n) => run(async move {
                 node_command(
                     &s,
@@ -97,55 +97,55 @@ pub fn handle(s: &Arc<Shared>, cmd: &Value) -> Option<Value> {
             }),
             Err(e) => e,
         },
-        "remove_failed_node" => match device_node(cmd) {
+        "remove_failed_node" => match device_node(&s, cmd) {
             Ok(n) => run(async move { remove_failed_node(&s, n).await }),
             Err(e) => e,
         },
-        "forget_device" => match device_node(cmd) {
+        "forget_device" => match device_node(&s, cmd) {
             Ok(n) => run(async move { forget_device(&s, n).await }),
             Err(e) => e,
         },
-        "get_config_params" => match device_node(cmd) {
+        "get_config_params" => match device_node(&s, cmd) {
             Ok(n) => {
                 let refresh = cmd.get("refresh").and_then(Value::as_bool).unwrap_or(false);
                 run(async move { get_config_params(&s, n, refresh).await })
             }
             Err(e) => e,
         },
-        "set_config_param" => match device_node(cmd) {
+        "set_config_param" => match device_node(&s, cmd) {
             Ok(n) => {
                 let cmd = cmd.clone();
                 run(async move { set_config_param(&s, n, &cmd).await })
             }
             Err(e) => e,
         },
-        "reset_config_params" => match device_node(cmd) {
+        "reset_config_params" => match device_node(&s, cmd) {
             Ok(n) => run(async move { reset_config_params(&s, n).await }),
             Err(e) => e,
         },
-        "list_user_codes" => match device_node(cmd) {
+        "list_user_codes" => match device_node(&s, cmd) {
             Ok(n) => list_user_codes(&s, n),
             Err(e) => e,
         },
-        "set_user_code" => match device_node(cmd) {
+        "set_user_code" => match device_node(&s, cmd) {
             Ok(n) => {
                 let cmd = cmd.clone();
                 run(async move { set_user_code(&s, n, &cmd).await })
             }
             Err(e) => e,
         },
-        "clear_user_code" => match (device_node(cmd), u64_of(cmd.get("slot"))) {
+        "clear_user_code" => match (device_node(&s, cmd), u64_of(cmd.get("slot"))) {
             (Ok(n), Some(slot)) => run(async move { clear_user_code(&s, n, slot as u32).await }),
             (Err(e), _) => e,
             (_, None) => err("clear_user_code needs 'slot'"),
         },
         "set_code_enabled" => match (
-            device_node(cmd),
+            device_node(&s, cmd),
             u64_of(cmd.get("slot")),
             cmd.get("enabled").and_then(Value::as_bool),
         ) {
             (Ok(n), Some(slot), Some(enabled)) => run(async move {
-                let device_id = node_device_id(n);
+                let device_id = s.device_id(n);
                 let r = set_code_enabled(&s, n, slot as u32, enabled).await;
                 bridge::report(&s, &device_id, "set_code_enabled", r.clone()).await;
                 match r {
@@ -158,7 +158,7 @@ pub fn handle(s: &Arc<Shared>, cmd: &Value) -> Option<Value> {
         },
         "backup_nvm" => run(async move { backup_nvm(&s).await }),
         "backup_nvm_chunk" => backup_chunk(&s, cmd),
-        "check_firmware" => match device_node(cmd) {
+        "check_firmware" => match device_node(&s, cmd) {
             Ok(n) => run(async move { check_firmware(&s, n).await }),
             Err(e) => e,
         },
@@ -208,7 +208,7 @@ async fn remove_failed_node(s: &Shared, node_id: u32) -> Value {
         .await
     {
         // The `node removed` event that follows removes its device.
-        Ok(_) => ok(json!({ "removed": node_device_id(node_id) })),
+        Ok(_) => ok(json!({ "removed": s.device_id(node_id) })),
         Err(e) => err(e),
     }
 }
@@ -221,7 +221,7 @@ async fn forget_device(s: &Shared, node_id: u32) -> Value {
         return err("Z-Wave JS is not connected, so it can't be told whether the device is still in the network.");
     }
     match bridge::forget_node(s, node_id).await {
-        Ok(()) => ok(json!({ "removed": node_device_id(node_id) })),
+        Ok(()) => ok(json!({ "removed": s.device_id(node_id) })),
         Err(e) => err(e),
     }
 }
@@ -293,7 +293,7 @@ async fn get_config_params(s: &Shared, node_id: u32, refresh: bool) -> Value {
         }
     }
     match s.node(node_id) {
-        Some(n) => ok(json!({ "device_id": node_device_id(node_id), "params": config_params(&n) })),
+        Some(n) => ok(json!({ "device_id": s.device_id(node_id), "params": config_params(&n) })),
         None => err("Z-Wave JS does not know that device"),
     }
 }
@@ -427,7 +427,7 @@ pub fn user_code_slots(s: &Shared, node_id: u32) -> Option<Vec<Value>> {
 fn list_user_codes(s: &Shared, node_id: u32) -> Value {
     match user_code_slots(s, node_id) {
         Some(slots) if slots.is_empty() => err("This device has no user codes"),
-        Some(slots) => ok(json!({ "device_id": node_device_id(node_id), "slots": slots })),
+        Some(slots) => ok(json!({ "device_id": s.device_id(node_id), "slots": slots })),
         None => err("Z-Wave JS does not know that device"),
     }
 }
@@ -700,7 +700,7 @@ fn with(mut a: Action, params: Value, timeout_ms: u64) -> Action {
 }
 
 fn device_param() -> Value {
-    json!({ "device_id": { "type": "string", "description": "The device's id (zwave_N)" } })
+    json!({ "device_id": { "type": "string", "description": "The device's id: the instance and the node number (zwave.46)" } })
 }
 
 fn device_and(extra: Value) -> Value {
@@ -1133,7 +1133,7 @@ mod tests {
         let state = crate::bridge::tests_support::state_of(&node, &s.translator);
         let schema = crate::schema::node_schema(&node, &state, &s.translator, &s.names.of(46));
         let listed = list_user_codes(&s, 46);
-        let status = s.net().status("ws://x");
+        let status = s.net().status("ws://x", &s.publisher);
         for (what, text) in [
             ("state", state.to_string()),
             ("schema", format!("{schema:?}")),
