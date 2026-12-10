@@ -1,12 +1,14 @@
 [package]
 name        = "hc-nuheat"
-version     = "0.1.7"
+version     = "0.1.8"
 edition     = "2021"
 license     = "MIT OR Apache-2.0"
 description = "Nuheat Signature floor-heating thermostats, via the Nuheat OpenAPI"
 repository  = "https://github.com/homeCore-io/homeCore"
 
 [package.metadata.homecore]
+# The oldest homeCore it runs on (0.3.0: device ids carry their instance).
+min_core = "0.3.0"
 # The name people see in the Catalog (the registry index).
 name = "Nuheat Signature"
 # Where the web app's Catalog groups it.

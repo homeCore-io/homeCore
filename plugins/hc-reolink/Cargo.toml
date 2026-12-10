@@ -1,12 +1,14 @@
 [package]
 name        = "hc-reolink"
-version     = "0.1.11"
+version     = "0.1.12"
 edition     = "2021"
 license     = "MIT OR Apache-2.0"
 description = "Reolink cameras, NVRs and Home Hubs: detections, snapshots, spotlight, siren, PTZ, and live video through go2rtc"
 repository  = "https://github.com/homeCore-io/homeCore"
 
 [package.metadata.homecore]
+# The oldest homeCore it runs on (0.3.0: device ids carry their instance).
+min_core = "0.3.0"
 # The name people see in the Catalog (the registry index).
 name = "Reolink"
 # Where the web app's Catalog groups it.

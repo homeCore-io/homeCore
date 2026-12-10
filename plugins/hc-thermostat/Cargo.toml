@@ -1,12 +1,14 @@
 [package]
 name        = "hc-thermostat"
-version     = "0.1.27"
+version     = "0.1.28"
 edition     = "2021"
 license     = "MIT OR Apache-2.0"
 description = "Software thermostats that read temperature sensors and drive a switch to a setpoint"
 repository  = "https://github.com/homeCore-io/homeCore"
 
 [package.metadata.homecore]
+# The oldest homeCore it runs on (0.3.0: device ids carry their instance).
+min_core = "0.3.0"
 # The name people see in the Catalog (the registry index).
 name = "Thermostat"
 # Where the web app's Catalog groups it.
