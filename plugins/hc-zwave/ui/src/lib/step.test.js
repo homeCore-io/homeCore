@@ -27,7 +27,7 @@ describe('the lock step', () => {
 	});
 
 	it('builds one step or a parallel', () => {
-		expect(build(['zwave_46'], { locked: true })).toEqual({ SetDeviceState: { device_id: 'zwave_46', state: { locked: true }, track_event_value: false } });
+		expect(build(['zwave.46'], { locked: true })).toEqual({ SetDeviceState: { device_id: 'zwave.46', state: { locked: true }, track_event_value: false } });
 		expect(build(['a', 'b'], { locked: true }).Parallel.actions).toHaveLength(2);
 	});
 });

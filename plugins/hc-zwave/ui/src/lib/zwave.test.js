@@ -19,7 +19,7 @@ import {
 	slotLine
 } from './zwave.js';
 
-const lock = (a) => ({ device_id: 'zwave_46', device_type: 'lock', name: 'Lock - Living Room', attributes: a });
+const lock = (a) => ({ device_id: 'zwave.46', device_type: 'lock', name: 'Lock - Living Room', attributes: a });
 
 describe('words for the network', () => {
 	it('says what a device is doing', () => {
@@ -49,29 +49,29 @@ describe('words for the network', () => {
 		const status = {
 			connection: { state: 'connected' },
 			nodes: [
-				{ node_id: 1, device_id: 'zwave_1', is_controller: true },
-				{ node_id: 46, device_id: 'zwave_46', status: 'alive', battery_pct: 29, signal: 'good' },
-				{ node_id: 42, device_id: 'zwave_42', status: 'alive', signal: 'fair' },
-				{ node_id: 40, device_id: 'zwave_40', status: 'alive', signal: 'good' },
-				{ node_id: 44, device_id: 'zwave_44', status: 'dead', signal: 'poor' }
+				{ node_id: 1, device_id: 'zwave.1', is_controller: true },
+				{ node_id: 46, device_id: 'zwave.46', status: 'alive', battery_pct: 29, signal: 'good' },
+				{ node_id: 42, device_id: 'zwave.42', status: 'alive', signal: 'fair' },
+				{ node_id: 40, device_id: 'zwave.40', status: 'alive', signal: 'good' },
+				{ node_id: 44, device_id: 'zwave.44', status: 'dead', signal: 'poor' }
 			]
 		};
-		const devices = [lock({ battery_pct: 29 }), { device_id: 'zwave_42', name: 'Outlet - MBR Door', attributes: {} }, { device_id: 'zwave_40', name: 'x', attributes: {} }, { device_id: 'zwave_44', name: 'Door', attributes: {} }, { device_id: 'zwave_23', name: 'Old', attributes: {} }];
+		const devices = [lock({ battery_pct: 29 }), { device_id: 'zwave.42', name: 'Outlet - MBR Door', attributes: {} }, { device_id: 'zwave.40', name: 'x', attributes: {} }, { device_id: 'zwave.44', name: 'Door', attributes: {} }, { device_id: 'zwave.23', name: 'Old', attributes: {} }];
 		expect(attention(status, devices).map((x) => `${x.name}: ${x.what}`)).toEqual(['Lock - Living Room: battery 29%', 'Outlet - MBR Door: signal fair', 'Door: not answering']);
-		expect(gone(status, devices).map((d) => d.device_id)).toEqual(['zwave_23']);
+		expect(gone(status, devices).map((d) => d.device_id)).toEqual(['zwave.23']);
 		expect(gone({ ...status, connection: { state: 'disconnected' } }, devices)).toEqual([]);
 		expect(lowBattery({ battery_pct: 29 }, lock({}))).toBe(true);
 		expect(lowBattery({ battery_pct: 29 }, { device_type: 'motion_sensor', attributes: {} })).toBe(false);
 	});
 
 	it('says a battery is low when homeCore’s alerts do', () => {
-		const alerts = [{ device_id: 'zwave_45', kind: 'low_battery' }, { device_id: 'zwave_46', kind: 'offline' }];
+		const alerts = [{ device_id: 'zwave.45', kind: 'low_battery' }, { device_id: 'zwave.46', kind: 'offline' }];
 		// homeCore said nothing about the lock at 29 % (someone ignored it,
 		// say): neither does its screen.
 		expect(lowBattery({ battery_pct: 29 }, lock({}), alerts)).toBe(false);
-		expect(lowBattery({ battery_pct: 80 }, { device_id: 'zwave_45', attributes: {} }, alerts)).toBe(true);
-		expect(lowBattery({ device_id: 'zwave_45' }, undefined, alerts)).toBe(true);
-		expect(lowBattery({ battery_pct: 5 }, { device_id: 'zwave_46', attributes: {} }, [])).toBe(false);
+		expect(lowBattery({ battery_pct: 80 }, { device_id: 'zwave.45', attributes: {} }, alerts)).toBe(true);
+		expect(lowBattery({ device_id: 'zwave.45' }, undefined, alerts)).toBe(true);
+		expect(lowBattery({ battery_pct: 5 }, { device_id: 'zwave.46', attributes: {} }, [])).toBe(false);
 	});
 
 	it('describes a route', () => {

@@ -56,12 +56,43 @@ const POLL_DELAY: Duration = Duration::from_millis(200);
 // Ids
 // ---------------------------------------------------------------------------
 
-pub fn node_device_id(node_id: u32) -> String {
-    format!("zwave_{node_id}")
+/// A node's local id: its node number (`46`). One instance talks to one
+/// controller, so the number alone is unique; a second stick is a second
+/// instance (`zwave-2`).
+pub fn node_local_id(node_id: u32) -> String {
+    node_id.to_string()
 }
 
-pub fn node_of_device(device_id: &str) -> Option<u32> {
-    device_id.strip_prefix("zwave_")?.parse().ok()
+/// A node's device id: the instance and its node number (`zwave.46`).
+///
+/// A node number is always a valid local id, so this fails only for an
+/// instance that can't carry device ids, which [`check_instance`] refuses at
+/// startup; it is then empty rather than an id another device could have.
+pub fn node_device_id(publisher: &DevicePublisher, node_id: u32) -> String {
+    publisher
+        .device_id(&node_local_id(node_id))
+        .unwrap_or_default()
+}
+
+/// The node a device id names, when it is one of this instance's
+/// (`zwave.46` → 46). Anything else — another instance's, an old-style id, a
+/// number written another way (`zwave.046`) — is `None`.
+pub fn node_of_device(publisher: &DevicePublisher, device_id: &str) -> Option<u32> {
+    let (_, local) = device_id.split_once('.')?;
+    let node_id: u32 = local.parse().ok()?;
+    (node_device_id(publisher, node_id) == device_id).then_some(node_id)
+}
+
+/// Refuse to start under an instance that can't carry device ids.
+pub fn check_instance(publisher: &DevicePublisher) -> Result<()> {
+    publisher.device_id(&node_local_id(1)).map(|_| ())
+}
+
+// TRANSITION(plugin-identity): the id a node had before ids carried their
+// instance (`zwave_46`), sent as its previous id so core renames it. Goes
+// with the transition layer.
+pub fn previous_device_id(node_id: u32) -> String {
+    format!("zwave_{node_id}")
 }
 
 // ---------------------------------------------------------------------------
@@ -134,6 +165,16 @@ impl Shared {
         })
     }
 
+    /// A node's device id (`zwave.46`).
+    pub fn device_id(&self, node_id: u32) -> String {
+        node_device_id(&self.publisher, node_id)
+    }
+
+    /// The node one of this instance's device ids names.
+    pub fn node_of(&self, device_id: &str) -> Option<u32> {
+        node_of_device(&self.publisher, device_id)
+    }
+
     /// The command that caused a change to these attributes, if one was
     /// sent moments ago.
     fn cause(&self, node_id: u32, attrs: &[&str], any: bool) -> Option<Value> {
@@ -151,7 +192,7 @@ impl Shared {
         patch: &Value,
         cause: Option<Value>,
     ) -> Result<()> {
-        let device_id = node_device_id(node_id);
+        let device_id = self.device_id(node_id);
         match cause {
             Some(cmd) => {
                 self.publisher
@@ -373,13 +414,15 @@ fn display_name(node: &NodeState) -> String {
         .clone()
         .filter(|n| !n.trim().is_empty())
         .or_else(|| node.model_name())
-        .unwrap_or_else(|| node_device_id(node.node_id))
+        .unwrap_or_else(|| format!("Node {}", node.node_id))
 }
 
 /// Register a node, describe it and publish its state and availability.
 pub async fn publish_node(s: &Shared, node: &NodeState) -> Result<()> {
-    let device_id = node_device_id(node.node_id);
-    let mut hardware = plugin_sdk_rs::DeviceHardware::new();
+    let device_id = s.device_id(node.node_id);
+    // TRANSITION(plugin-identity): say the old id so core renames it.
+    let mut hardware =
+        plugin_sdk_rs::DeviceHardware::new().previously(previous_device_id(node.node_id));
     if let Some(v) = node.manufacturer_name() {
         hardware = hardware.manufacturer(v);
     }
@@ -443,7 +486,7 @@ pub async fn publish_schema(s: &Shared, node: &NodeState, state: &Value) -> Resu
     let names = s.names.of(node.node_id);
     if let Some(schema) = crate::schema::node_schema(node, state, &s.translator, &names) {
         s.publisher
-            .register_device_schema_json(&node_device_id(node.node_id), &schema)
+            .register_device_schema_json(&s.device_id(node.node_id), &schema)
             .await?;
     }
     Ok(())
@@ -623,7 +666,7 @@ async fn went_offline(s: &Shared, why: &str) {
     for id in ids {
         let _ = s
             .publisher
-            .publish_availability(&node_device_id(id), false)
+            .publish_availability(&s.device_id(id), false)
             .await;
     }
     s.notices.raise(
@@ -870,7 +913,7 @@ async fn on_controller_event(s: &Arc<Shared>, ev: &RawEvent) -> Result<()> {
 
 /// A node that left the network: its device goes from homeCore.
 pub async fn forget_node(s: &Shared, node_id: u32) -> Result<()> {
-    let device_id = node_device_id(node_id);
+    let device_id = s.device_id(node_id);
     s.net().nodes.remove(&node_id);
     s.translator.forget_node(node_id);
     s.names.forget_node(node_id);
@@ -890,7 +933,7 @@ async fn on_node_event(s: &Arc<Shared>, ev: &RawEvent) -> Result<()> {
     let Some(node_id) = ev.node_id else {
         return Ok(());
     };
-    let device_id = node_device_id(node_id);
+    let device_id = s.device_id(node_id);
     match ev.event.as_str() {
         "value updated" | "value added" | "value notification" => {
             if let Some(args) = &ev.args {
@@ -1078,7 +1121,7 @@ async fn on_value(s: &Arc<Shared>, node_id: u32, args: &Value) -> Result<()> {
     let cause = s.cause(node_id, &keys, false);
     let patch: Map<String, Value> = pairs.into_iter().collect();
     let patch = Value::Object(patch);
-    let device_id = node_device_id(node_id);
+    let device_id = s.device_id(node_id);
     s.publish_caused(node_id, &patch, cause).await?;
     update_alerts(s, &device_id, &patch).await;
     Ok(())
@@ -1101,7 +1144,7 @@ fn v1_alarm(s: &Shared, node_id: u32, a: &ValueUpdatedArgs) -> Option<LockEvent>
 }
 
 async fn publish_lock_event(s: &Shared, node_id: u32, e: LockEvent) -> Result<()> {
-    let device_id = node_device_id(node_id);
+    let device_id = s.device_id(node_id);
     let mut patch = e.patch(&Utc::now().to_rfc3339());
     match e.action {
         "jammed" => patch["jammed"] = json!(true),
@@ -1156,7 +1199,7 @@ async fn on_value_removed(s: &Shared, node_id: u32, args: &Value) -> Result<()> 
     }
     let patch: Map<String, Value> = names.into_iter().map(|k| (k, Value::Null)).collect();
     s.publisher
-        .publish_state_partial(&node_device_id(node_id), &Value::Object(patch))
+        .publish_state_partial(&s.device_id(node_id), &Value::Object(patch))
         .await?;
     Ok(())
 }
@@ -1250,7 +1293,7 @@ pub async fn set_value(s: &Shared, node_id: u32, w: &translator::Write) -> Resul
 }
 
 async fn execute_command(s: &Shared, device_id: &str, cmd: &Value) {
-    let Some(node_id) = node_of_device(device_id) else {
+    let Some(node_id) = s.node_of(device_id) else {
         return;
     };
     let Some(obj) = cmd.as_object() else {
@@ -1662,7 +1705,7 @@ mod tests {
         assert_eq!(display_name(&n), "Plug - Office AC");
         let unnamed = node(json!({ "nodeId": 4, "label": "ZEN15" }));
         assert_eq!(display_name(&unnamed), "ZEN15");
-        assert_eq!(display_name(&node(json!({ "nodeId": 4 }))), "zwave_4");
+        assert_eq!(display_name(&node(json!({ "nodeId": 4 }))), "Node 4");
     }
 
     #[test]
@@ -1731,10 +1774,39 @@ mod tests {
 
     #[test]
     fn device_ids_round_trip() {
-        assert_eq!(node_device_id(5), "zwave_5");
-        assert_eq!(node_of_device("zwave_5"), Some(5));
-        assert_eq!(node_of_device("hue_5"), None);
-        assert_eq!(node_of_device("zwave_x"), None);
+        let p = DevicePublisher::test_instance("plugin.zwave");
+        // House nodes: the controller (ZST39 LR), the living-room lock and the
+        // test motion sensor.
+        for (node, new, old) in [
+            (1, "zwave.1", "zwave_1"),
+            (23, "zwave.23", "zwave_23"),
+            (46, "zwave.46", "zwave_46"),
+        ] {
+            assert_eq!(node_local_id(node), node.to_string());
+            assert_eq!(node_device_id(&p, node), new);
+            assert_eq!(node_of_device(&p, new), Some(node));
+            assert_eq!(previous_device_id(node), old);
+        }
+        // Old ids, another instance's, and numbers written another way are
+        // not this instance's nodes.
+        for other in [
+            "zwave_5",
+            "zwave-2.5",
+            "hue.5",
+            "zwave.x",
+            "zwave.05",
+            "zwave.",
+            "5",
+        ] {
+            assert_eq!(node_of_device(&p, other), None, "{other}");
+        }
+        // A second stick is a second instance with the same node numbers.
+        let second = DevicePublisher::test_instance("plugin.zwave-2");
+        assert_eq!(node_device_id(&second, 5), "zwave-2.5");
+        assert_eq!(node_of_device(&second, "zwave-2.5"), Some(5));
+        assert_eq!(node_of_device(&second, "zwave.5"), None);
+        assert!(check_instance(&p).is_ok());
+        assert!(check_instance(&DevicePublisher::test_instance("plugin.bad_name")).is_err());
     }
 
     #[test]

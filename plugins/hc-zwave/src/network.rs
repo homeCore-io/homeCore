@@ -23,6 +23,7 @@
 
 use crate::types::NodeState;
 use chrono::{DateTime, Utc};
+use plugin_sdk_rs::DevicePublisher;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -182,7 +183,7 @@ fn value_of(node: &NodeState, cc: u32, property: &str) -> Option<Value> {
 }
 
 /// One node, for the status action and the Health tab.
-pub fn node_summary(node: &NodeState) -> Value {
+pub fn node_summary(node: &NodeState, publisher: &DevicePublisher) -> Value {
     let radio = Radio::from_statistics(node.statistics.as_ref());
     let dead = node.status == Some(3);
     let power = if node.is_controller_node == Some(true) || node.is_mains() {
@@ -206,7 +207,7 @@ pub fn node_summary(node: &NodeState) -> Value {
     let name = node.name.clone().filter(|n| !n.is_empty());
     json!({
         "node_id": node.node_id,
-        "device_id": crate::bridge::node_device_id(node.node_id),
+        "device_id": crate::bridge::node_device_id(publisher, node.node_id),
         "name": name,
         "location": node.location.clone().filter(|l| !l.is_empty()),
         "manufacturer": node.manufacturer_name(),
@@ -237,7 +238,7 @@ pub fn node_summary(node: &NodeState) -> Value {
 
 impl Network {
     /// The whole snapshot, as the `status` action answers.
-    pub fn status(&self, url: &str) -> Value {
+    pub fn status(&self, url: &str, publisher: &DevicePublisher) -> Value {
         let c = &self.controller;
         let home_id = c
             .get("homeId")
@@ -245,7 +246,11 @@ impl Network {
             .map(|h| format!("0x{h:08x}"));
         let own = c.get("ownNodeId").and_then(Value::as_u64);
         let controller_node = own.and_then(|n| self.nodes.get(&(n as u32)));
-        let nodes: Vec<Value> = self.nodes.values().map(node_summary).collect();
+        let nodes: Vec<Value> = self
+            .nodes
+            .values()
+            .map(|n| node_summary(n, publisher))
+            .collect();
         let devices = nodes
             .iter()
             .filter(|n| n["is_controller"] != json!(true))
@@ -405,8 +410,8 @@ mod tests {
             "values": [ { "commandClass": 128, "endpoint": 0, "property": "level", "value": 29 } ]
         }))
         .unwrap();
-        let s = node_summary(&n);
-        assert_eq!(s["device_id"], "zwave_5");
+        let s = node_summary(&n, &DevicePublisher::test_instance("plugin.zwave"));
+        assert_eq!(s["device_id"], "zwave.5");
         assert_eq!(s["power"], "flirs");
         assert_eq!(s["sleeps"], false);
         assert_eq!(s["battery_pct"], 29);
