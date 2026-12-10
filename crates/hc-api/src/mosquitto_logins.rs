@@ -4,18 +4,27 @@
 //! plugins, runtimes, device logins; see `plugin_runtimes::BrokerLogins`).
 //! Mosquitto can't ask core, so with `[broker] external_url` core keeps them
 //! in Mosquitto's dynamic-security plugin instead, over
-//! `$CONTROL/dynamic-security/v1`, with each plugin's topic permissions:
+//! `$CONTROL/dynamic-security/v1`, with each plugin's topic permissions.
+//!
+//! **Permissions are fixed per plugin instance**, never per device: a
+//! device coming or going changes nothing in the broker, so no plugin is
+//! disconnected for it (a role's permissions changing disconnects every
+//! login holding it). See `claude-notes/plans/plugin_identity.md` §4.
 //!
 //! - `hc.plugin.<id>`: its own `homecore/plugins/<id>/#`, `homecore/events/#`
-//!   and `homecore/system/#` (the time zone).
-//! - `hc.devices.any`: report any device and hear device topics. Shared, so a
-//!   new device reports at once — permissions added after it registered would
-//!   lose its first report (on a first install, every device's).
-//! - `hc.owned.<id>`: the devices `<id>` registered, refused to every other
-//!   plugin (written, or their commands delivered). Ranked above
-//!   `hc.devices.any`, and given to every plugin but `<id>`.
+//!   and `homecore/system/#` (the time zone); its devices' branch
+//!   `homecore/devices/<instance>/<local>/…` for what a plugin writes about
+//!   a device, and the commands sent there.
+//! - `hc.devices.read`: hear any device's state, availability and schema
+//!   (the thermostat reads other plugins' sensors), never another plugin's
+//!   commands. Ranked below `hc.plugin.<id>`.
 //! - `hc.device-login`: devices that connect themselves (Tasmota, Shelly, …):
 //!   any topic outside `homecore/`.
+//!
+//! Flat device topics (`homecore/devices/<id>/…`, from before instances) are
+//! not allowed on Mosquitto: they can't be told apart by owner without a
+//! rule per device. A plugin on an SDK from before instances works with the
+//! embedded broker only.
 //!
 //! Clients homeCore made carry a `textname` starting `homeCore:`, so a start
 //! can tell them from the broker's own and remove the ones no longer wanted.
@@ -25,6 +34,7 @@
 
 use hc_core::EventBus;
 use hc_mqtt_client::PublishHandle;
+use hc_types::device_id::{instance_of, valid_instance};
 use hc_types::event::Event;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
@@ -43,7 +53,10 @@ const RETRY_SLOW: Duration = Duration::from_secs(60);
 const RETRY_FIRST: Duration = Duration::from_secs(30);
 const RETRY_MAX: Duration = Duration::from_secs(600);
 
-const DEVICES_ANY: &str = "hc.devices.any";
+const DEVICES_READ: &str = "hc.devices.read";
+// TRANSITION(plugin-identity): the per-device layout's roles, removed at the
+// first start of this version (`hc.owned.<id>` and `hc.devices.any`).
+const LEGACY_DEVICES_ANY: &str = "hc.devices.any";
 const DEVICE_LOGIN: &str = "hc.device-login";
 const MADE_BY_US: &str = "homeCore:";
 /// What Mosquitto's first start makes: a login that reads and writes every
@@ -93,48 +106,53 @@ fn plugin_role(id: &str) -> String {
     format!("hc.plugin.{id}")
 }
 
+// TRANSITION(plugin-identity): only to remove the per-device layout's roles.
 fn owned_role(id: &str) -> String {
     format!("hc.owned.{id}")
 }
 
-/// A plugin's (or runtime's) own topics.
+/// A plugin's (or runtime's) own topics, and its devices' branch.
 pub fn plugin_acls(id: &str) -> Vec<Value> {
     let own = format!("homecore/plugins/{id}/#");
-    vec![
+    let mut acls = vec![
         acl("publishClientSend", own.clone(), true),
         acl("subscribePattern", own.clone(), true),
         acl("publishClientReceive", own, true),
         acl("publishClientSend", "homecore/events/#", true),
         acl("subscribePattern", "homecore/system/#", true),
         acl("publishClientReceive", "homecore/system/#", true),
-    ]
-}
-
-/// Any device, for any plugin: what `hc.owned.*` then takes away.
-pub fn devices_any_acls() -> Vec<Value> {
-    let mut acls: Vec<Value> = DEVICE_WRITES
-        .iter()
-        .map(|t| acl("publishClientSend", format!("homecore/devices/+/{t}"), true))
-        .collect();
-    acls.push(acl("subscribePattern", "homecore/devices/#", true));
-    acls.push(acl("publishClientReceive", "homecore/devices/#", true));
+    ];
+    let instance = instance_of(id);
+    if valid_instance(instance) {
+        let branch = format!("homecore/devices/{instance}/+");
+        acls.extend(
+            DEVICE_WRITES
+                .iter()
+                .map(|w| acl("publishClientSend", format!("{branch}/{w}"), true)),
+        );
+        acls.push(acl("subscribePattern", format!("{branch}/cmd"), true));
+        acls.push(acl("publishClientReceive", format!("{branch}/cmd"), true));
+    }
     acls
 }
 
-/// One device kept from every plugin but its own.
-pub fn owned_acls(device: &str) -> [Value; 2] {
-    [
-        acl(
-            "publishClientSend",
-            format!("homecore/devices/{device}/#"),
-            false,
-        ),
-        acl(
-            "publishClientReceive",
-            format!("homecore/devices/{device}/cmd"),
-            false,
-        ),
-    ]
+/// Any device's reports, for every plugin; no one's commands. A plugin's
+/// own commands are allowed by its own role, which ranks above this one.
+pub fn devices_read_acls() -> Vec<Value> {
+    let mut acls = Vec::new();
+    for kind in ["state", "state/partial", "availability", "schema"] {
+        let topic = format!("homecore/devices/+/+/{kind}");
+        acls.push(acl("subscribePattern", topic.clone(), true));
+        acls.push(acl("publishClientReceive", topic, true));
+    }
+    // Delivery is allowed unless refused: refuse every command, in either
+    // shape (core also sends a flat copy during the transition).
+    for topic in ["homecore/devices/+/cmd", "homecore/devices/+/+/cmd"] {
+        let mut deny = acl("publishClientReceive", topic, false);
+        deny["priority"] = json!(1);
+        acls.push(deny);
+    }
+    acls
 }
 
 /// A device that connects itself: anything but homeCore's own topics.
@@ -153,16 +171,12 @@ pub fn device_login_acls() -> Vec<Value> {
     acls
 }
 
-/// The roles of a plugin or runtime login, given every such login.
-fn plugin_client_roles(id: &str, all: &BTreeSet<String>) -> Vec<Value> {
-    let mut roles = vec![json!({ "rolename": plugin_role(id), "priority": 3 })];
-    roles.extend(
-        all.iter()
-            .filter(|other| other.as_str() != id)
-            .map(|other| json!({ "rolename": owned_role(other), "priority": 2 })),
-    );
-    roles.push(json!({ "rolename": DEVICES_ANY, "priority": 1 }));
-    roles
+/// The roles of a plugin or runtime login.
+fn plugin_client_roles(id: &str) -> Vec<Value> {
+    vec![
+        json!({ "rolename": plugin_role(id), "priority": 3 }),
+        json!({ "rolename": DEVICES_READ, "priority": 1 }),
+    ]
 }
 
 /// "Make it so" for a role: create it, or replace its permissions.
@@ -189,8 +203,6 @@ pub struct MosquittoLogins {
     publish: PublishHandle,
     pending: Pending,
     seq: AtomicU64,
-    /// Plugin and runtime logins in the broker, for `hc.owned.*`.
-    plugins: Mutex<BTreeSet<String>>,
     /// Each plugin login as last put in the broker (id → password), to
     /// tell what changed in `config/plugins`.
     applied: Mutex<HashMap<String, String>>,
@@ -207,7 +219,6 @@ impl MosquittoLogins {
             publish,
             pending: Arc::new(Mutex::new(HashMap::new())),
             seq: AtomicU64::new(0),
-            plugins: Mutex::new(BTreeSet::new()),
             applied: Mutex::new(HashMap::new()),
             on: std::sync::atomic::AtomicBool::new(false),
         });
@@ -371,11 +382,10 @@ impl MosquittoLogins {
     }
 
     /// Bring the broker in line with homeCore at start: the shared roles,
-    /// every plugin's login and devices, and nothing homeCore no longer has.
+    /// every plugin's login, and nothing homeCore no longer has.
     ///
     /// `plugins`: installed, placed and listed plugins with their passwords.
     /// `runtimes` and `device_logins`: ids only (core keeps hashes).
-    /// `devices`: device id → the plugin that registered it.
     ///
     /// `true` when the broker took every command.
     pub async fn reconcile(
@@ -383,7 +393,6 @@ impl MosquittoLogins {
         plugins: Vec<(String, String)>,
         runtimes: Vec<String>,
         device_logins: Vec<String>,
-        devices: Vec<(String, String)>,
     ) -> bool {
         let Some((existing, theirs)) = self.logins().await else {
             warn!("Mosquitto logins: the broker did not list its logins; not reconciled");
@@ -419,44 +428,22 @@ impl MosquittoLogins {
             .chain(runtimes.iter().cloned())
             .collect();
 
-        let mut by_plugin: HashMap<&str, Vec<&str>> = HashMap::new();
-        for (device, plugin) in &devices {
-            if topic_safe(device) {
-                by_plugin
-                    .entry(plugin.as_str())
-                    .or_default()
-                    .push(device.as_str());
-            }
-        }
-
         let mut commands = Vec::new();
-        commands.extend(put_role(DEVICES_ANY, devices_any_acls()));
+        commands.extend(put_role(DEVICES_READ, devices_read_acls()));
         commands.extend(put_role(DEVICE_LOGIN, device_login_acls()));
         for id in &all {
             commands.extend(put_role(&plugin_role(id), plugin_acls(id)));
-            let owned: Vec<Value> = by_plugin
-                .get(id.as_str())
-                .into_iter()
-                .flatten()
-                .flat_map(|d| owned_acls(d))
-                .collect();
-            commands.extend(put_role(&owned_role(id), owned));
         }
         for (id, password) in &plugins {
             commands.extend(put_client(
                 id,
                 Some(password),
                 Kind::Plugin,
-                plugin_client_roles(id, &all),
+                plugin_client_roles(id),
             ));
         }
         for id in &runtimes {
-            commands.extend(put_client(
-                id,
-                None,
-                Kind::Runtime,
-                plugin_client_roles(id, &all),
-            ));
+            commands.extend(put_client(id, None, Kind::Runtime, plugin_client_roles(id)));
         }
         let mut missing = Vec::new();
         for user in &device_logins {
@@ -484,11 +471,18 @@ impl MosquittoLogins {
             commands.push(json!({ "command": "deleteClient", "username": name }));
             if text == Kind::Plugin.textname() || text == Kind::Runtime.textname() {
                 commands.push(json!({ "command": "deleteRole", "rolename": plugin_role(name) }));
+            }
+        }
+        // TRANSITION(plugin-identity): the per-device layout's roles. Deleting
+        // a role a login holds disconnects it once; this layout never changes
+        // per device, so that is the last time. "not found" once they are gone.
+        commands.push(json!({ "command": "deleteRole", "rolename": LEGACY_DEVICES_ANY }));
+        for (name, text) in &existing {
+            if text == Kind::Plugin.textname() || text == Kind::Runtime.textname() {
                 commands.push(json!({ "command": "deleteRole", "rolename": owned_role(name) }));
             }
         }
         let ok = self.apply("reconcile", commands).await;
-        *self.plugins.lock().await = all.clone();
         info!(
             plugins = plugins.len(),
             runtimes = runtimes.len(),
@@ -517,12 +511,7 @@ impl MosquittoLogins {
     /// broker answers (no dynamic security yet, or core refused), every
     /// change is a no-op and it is asked again each minute; a reconcile the
     /// broker didn't fully take is tried again, less often each time.
-    pub async fn take_over(
-        self: &Arc<Self>,
-        logins: crate::plugin_runtimes::BrokerLogins,
-        state: hc_state::StateStore,
-        pub_bus: &EventBus,
-    ) {
+    pub async fn take_over(self: &Arc<Self>, logins: crate::plugin_runtimes::BrokerLogins) {
         // Core's client may still be connecting and subscribing: ~45 s of
         // quick asks (each waits 3 s), then one a minute.
         const QUICK: u32 = 15;
@@ -546,9 +535,8 @@ impl MosquittoLogins {
         if asked >= QUICK {
             info!("The external broker answers dynamic-security commands now; taking it over");
         }
-        let ok = self.reconcile_now(&logins, &state).await;
+        let ok = self.reconcile_now(&logins).await;
         self.on.store(true, Ordering::Release);
-        self.follow_devices(pub_bus);
         self.follow_plugin_configs(logins.clone());
         if !ok {
             let me = Arc::clone(self);
@@ -560,7 +548,7 @@ impl MosquittoLogins {
                         "Mosquitto logins: the broker didn't take every login; trying again"
                     );
                     tokio::time::sleep(wait).await;
-                    if me.reconcile_now(&logins, &state).await {
+                    if me.reconcile_now(&logins).await {
                         info!("Mosquitto logins: the broker took every login");
                         break;
                     }
@@ -571,11 +559,7 @@ impl MosquittoLogins {
     }
 
     /// Reconcile with what homeCore has now. `true` when the broker took it all.
-    async fn reconcile_now(
-        &self,
-        logins: &crate::plugin_runtimes::BrokerLogins,
-        state: &hc_state::StateStore,
-    ) -> bool {
+    async fn reconcile_now(&self, logins: &crate::plugin_runtimes::BrokerLogins) -> bool {
         let runtimes = logins
             .runtimes
             .list()
@@ -588,15 +572,9 @@ impl MosquittoLogins {
             .as_ref()
             .map(|d| d.list(None).into_iter().map(|l| l.user).collect())
             .unwrap_or_default();
-        let devices = state
-            .list_devices_shared()
-            .iter()
-            .filter(|d| !d.plugin_id.is_empty())
-            .map(|d| (d.device_id.clone(), d.plugin_id.clone()))
-            .collect();
         let plugins = logins.plugin_passwords();
         let ok = self
-            .reconcile(plugins.clone(), runtimes, device_logins, devices)
+            .reconcile(plugins.clone(), runtimes, device_logins)
             .await;
         *self.applied.lock().await = plugins.into_iter().collect();
         ok
@@ -676,29 +654,14 @@ impl MosquittoLogins {
         if self.foreign(id).await {
             return;
         }
-        let mut plugins = self.plugins.lock().await;
-        let new = plugins.insert(id.to_string());
         let mut commands = Vec::new();
         commands.extend(put_role(&plugin_role(id), plugin_acls(id)));
-        if new {
-            // Its devices, if it had any before, come back with them.
-            commands.push(json!({ "command": "createRole", "rolename": owned_role(id) }));
-        }
         commands.extend(put_client(
             id,
             Some(password),
             kind,
-            plugin_client_roles(id, &plugins),
+            plugin_client_roles(id),
         ));
-        if new {
-            for other in plugins.iter().filter(|o| o.as_str() != id) {
-                commands.push(json!({
-                    "command": "addClientRole", "username": other,
-                    "rolename": owned_role(id), "priority": 2,
-                }));
-            }
-        }
-        drop(plugins);
         self.apply("plugin login", commands).await;
     }
 
@@ -710,17 +673,10 @@ impl MosquittoLogins {
         if self.foreign(id).await {
             return;
         }
-        let mut plugins = self.plugins.lock().await;
-        plugins.remove(id);
-        let mut commands = vec![json!({ "command": "deleteClient", "username": id })];
-        for other in plugins.iter() {
-            commands.push(json!({
-                "command": "removeClientRole", "username": other, "rolename": owned_role(id),
-            }));
-        }
-        commands.push(json!({ "command": "deleteRole", "rolename": plugin_role(id) }));
-        commands.push(json!({ "command": "deleteRole", "rolename": owned_role(id) }));
-        drop(plugins);
+        let commands = vec![
+            json!({ "command": "deleteClient", "username": id }),
+            json!({ "command": "deleteRole", "rolename": plugin_role(id) }),
+        ];
         self.apply("plugin login removed", commands).await;
     }
 
@@ -752,48 +708,6 @@ impl MosquittoLogins {
             vec![json!({ "command": "deleteClient", "username": user })],
         )
         .await;
-    }
-
-    /// A device a plugin registered: kept from every other plugin.
-    pub async fn own_device(&self, plugin: &str, device: &str) {
-        if !self.is_on() {
-            return;
-        }
-        if !topic_safe(device) || !self.plugins.lock().await.contains(plugin) {
-            return;
-        }
-        let commands = owned_acls(device)
-            .into_iter()
-            .map(|a| {
-                let mut c = a;
-                c["command"] = json!("addRoleACL");
-                c["rolename"] = json!(owned_role(plugin));
-                c
-            })
-            .collect();
-        self.apply("device registered", commands).await;
-    }
-
-    /// Follow device registrations on the public bus.
-    fn follow_devices(self: &Arc<Self>, pub_bus: &EventBus) {
-        let me = Arc::clone(self);
-        let mut rx = pub_bus.subscribe();
-        tokio::spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(Event::DeviceAdded { device, .. }) => {
-                        if !device.plugin_id.is_empty() {
-                            me.own_device(&device.plugin_id, &device.device_id).await;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        warn!("Mosquitto logins: missed {n} events; devices registered meanwhile are kept from other plugins at the next start");
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        });
     }
 }
 
@@ -832,24 +746,70 @@ mod tests {
     }
 
     #[test]
-    fn a_plugin_is_kept_from_every_other_plugins_devices_but_not_its_own() {
-        let all: BTreeSet<String> = ["plugin.a", "plugin.b", "plugin.c"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let roles: Vec<String> = plugin_client_roles("plugin.a", &all)
+    fn a_plugins_roles_are_fixed_whatever_devices_there_are() {
+        let roles: Vec<String> = plugin_client_roles("plugin.a")
             .iter()
             .map(|r| format!("{}@{}", r["rolename"].as_str().unwrap(), r["priority"]))
             .collect();
+        assert_eq!(roles, ["hc.plugin.plugin.a@3", "hc.devices.read@1"]);
+    }
+
+    #[test]
+    fn a_plugin_writes_and_hears_commands_only_in_its_branch() {
+        let acls = plugin_acls("plugin.hue");
+        let of = |kind: &str| -> Vec<String> {
+            acls.iter()
+                .filter(|a| a["acltype"] == kind && a["allow"] == true)
+                .map(|a| a["topic"].as_str().unwrap().to_string())
+                .filter(|t| t.starts_with("homecore/devices/"))
+                .collect()
+        };
         assert_eq!(
-            roles,
+            of("publishClientSend"),
             [
-                "hc.plugin.plugin.a@3",
-                "hc.owned.plugin.b@2",
-                "hc.owned.plugin.c@2",
-                "hc.devices.any@1"
+                "homecore/devices/hue/+/state",
+                "homecore/devices/hue/+/state/partial",
+                "homecore/devices/hue/+/availability",
+                "homecore/devices/hue/+/schema",
+                "homecore/devices/hue/+/alerts",
+                "homecore/devices/hue/+/cmd/result",
             ]
         );
+        assert_eq!(of("subscribePattern"), ["homecore/devices/hue/+/cmd"]);
+        assert_eq!(of("publishClientReceive"), ["homecore/devices/hue/+/cmd"]);
+        // A login with no instance name gets no device topics at all.
+        assert!(plugin_acls("plugin.my_light").iter().all(|a| !a["topic"]
+            .as_str()
+            .unwrap()
+            .starts_with("homecore/devices/")));
+        // Everyone hears reports; no one hears commands from the shared role.
+        let read = devices_read_acls();
+        assert!(read
+            .iter()
+            .filter(|a| a["topic"].as_str().unwrap().contains("cmd"))
+            .all(|a| a["acltype"] == "publishClientReceive" && a["allow"] == false));
+    }
+
+    /// With `HC_MOSQUITTO_LAYOUT=<file>`, writes the commands a reconcile
+    /// would send for two plugins, to load into a real Mosquitto
+    /// (`claude-notes/plans/plugin_identity.md`: checked on 2.1.4).
+    #[test]
+    fn layout_for_a_real_broker() {
+        let Ok(path) = std::env::var("HC_MOSQUITTO_LAYOUT") else {
+            return;
+        };
+        let mut commands = Vec::new();
+        commands.extend(put_role(DEVICES_READ, devices_read_acls()));
+        for (id, pw) in [("plugin.hue", "huepw"), ("plugin.wled", "wledpw")] {
+            commands.extend(put_role(&plugin_role(id), plugin_acls(id)));
+            commands.extend(put_client(
+                id,
+                Some(pw),
+                Kind::Plugin,
+                plugin_client_roles(id),
+            ));
+        }
+        std::fs::write(path, json!({ "commands": commands }).to_string()).unwrap();
     }
 
     #[test]

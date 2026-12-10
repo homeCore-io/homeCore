@@ -1010,13 +1010,8 @@ async fn main() -> Result<()> {
         ));
     }
     if let (Some(m), Some(logins)) = (&mosquitto_logins, live_logins.get()) {
-        let (m, logins, store, bus) = (
-            Arc::clone(m),
-            logins.clone(),
-            store.clone(),
-            pub_bus.clone(),
-        );
-        tokio::spawn(async move { m.take_over(logins, store, &bus).await });
+        let (m, logins) = (Arc::clone(m), logins.clone());
+        tokio::spawn(async move { m.take_over(logins).await });
     }
     // A device login takes no name a configured client or a plugin logs in with.
     {
