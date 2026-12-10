@@ -13,7 +13,6 @@ use plugin_sdk_rs::types::{with_command_change_metadata, DeviceChange};
 use plugin_sdk_rs::{DevicePublisher, PluginNotices, PluginStateWriter};
 use rumqttc::{AsyncClient, QoS};
 use serde_json::{json, Value};
-use std::collections::HashSet;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
@@ -247,10 +246,7 @@ impl Bridge {
                     Ok(r) => r,
                     Err(e) => return err(format!("invalid thermostat: {e}")),
                 };
-                let own: HashSet<String> = self.ctl.own_ids().into_iter().collect();
-                if req.actuator_device_id.starts_with("thermostat_")
-                    || own.contains(&req.actuator_device_id)
-                {
+                if self.ctl.is_ours(&req.actuator_device_id) {
                     return err("a thermostat can't switch a thermostat".into());
                 }
                 if req.sensor_device_ids.contains(&req.actuator_device_id)
@@ -273,7 +269,7 @@ impl Bridge {
                 self.ctl.add(entry, now);
                 // homeCore restarts the plugin for the file it just changed;
                 // it is running already, so nothing waits on that.
-                json!({ "status": "ok", "id": id, "device_id": format!("thermostat_{id}") })
+                json!({ "status": "ok", "device_id": self.ctl.device_id_of(&id), "id": id })
             }
             Mgmt::Remove(id) => {
                 info!(id, "Management: remove_thermostat");
@@ -314,10 +310,22 @@ impl Bridge {
         let p = &self.publisher;
         let r: anyhow::Result<()> = match e {
             Effect::Register(entry) => {
-                let id = entry.device_id();
                 async {
-                    p.register_device_full(&id, &entry.name, Some("thermostat"), None, None)
-                        .await?;
+                    let id = p.device_id(&entry.id)?;
+                    // TRANSITION(plugin-identity): the id it had before ids
+                    // carried the instance; core moves it, rules and history
+                    // included.
+                    let hardware = plugin_sdk_rs::DeviceHardware::new()
+                        .previously(config::previous_id(&entry.id));
+                    p.register_device_detailed(
+                        &id,
+                        &entry.name,
+                        Some("thermostat"),
+                        None,
+                        None,
+                        Some(&hardware),
+                    )
+                    .await?;
                     // Retained: a client connecting later still knows what this
                     // device's attributes mean and which commands it takes.
                     crate::schema::publish(p, &id, entry.kind()).await?;
@@ -342,7 +350,7 @@ impl Bridge {
                 let payload =
                     with_command_change_metadata(payload, &DeviceChange::homecore("thermostat"));
                 info!(actuator = %actuator, on = ?payload.get("on"), "Switch command");
-                let topic = format!("homecore/devices/{actuator}/cmd");
+                let topic = switch_topic(&actuator);
                 match serde_json::to_vec(&payload) {
                     // At least once: a lost OFF is a heater left running.
                     Ok(bytes) => self
@@ -392,6 +400,13 @@ impl Bridge {
             warn!(error = %e, "Couldn't carry out a thermostat effect");
         }
     }
+}
+
+/// Where a switch's commands go. The switch is another plugin's device: its
+/// topic follows its id, in its instance's branch (`zwave.39` →
+/// `homecore/devices/zwave/39/cmd`) or flat for an id from before instances.
+pub fn switch_topic(actuator: &str) -> String {
+    hc_types::device_id::device_topic(actuator, "cmd")
 }
 
 /// A refusal's kind, for `plugin_command_result`.
@@ -455,6 +470,14 @@ mod tests {
                 "{a}"
             );
         }
+    }
+
+    /// A switch is commanded on its own topic: in its instance's branch for
+    /// a new id, flat for one from before instances.
+    #[test]
+    fn switch_commands_follow_the_switch_id() {
+        assert_eq!(switch_topic("zwave.39"), "homecore/devices/zwave/39/cmd");
+        assert_eq!(switch_topic("zwave_39"), "homecore/devices/zwave_39/cmd");
     }
 
     #[test]

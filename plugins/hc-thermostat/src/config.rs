@@ -64,7 +64,8 @@ pub fn config_descriptor() -> serde_json::Value {
                         .key_by("id")
                         .columns([
                             // Generated, never shown: it becomes the device id
-                            // `thermostat_<id>`, which must never change.
+                            // `<instance>.<id>` (`thermostat.office_ac`), which
+                            // must never change.
                             Field::text("id").label("ID").generated(),
                             Field::text("name").label("Name").prompt_when_empty(),
                             Field::select("kind")
@@ -502,9 +503,6 @@ impl ThermostatEntry {
     pub fn off_when_stale(&self) -> bool {
         self.on_stale.as_deref() != Some("hold")
     }
-    pub fn device_id(&self) -> String {
-        format!("thermostat_{}", self.id)
-    }
 
     /// Bring numbers past their sane maxima down to them. Returns what was
     /// changed, in words, for a notice.
@@ -642,21 +640,31 @@ pub fn setpoint_problem(setpoint: f64) -> Option<Problem> {
     })
 }
 
-/// Why `id` can't be a thermostat's id: it becomes the device id
-/// `thermostat_<id>` and an MQTT topic level, so no `/ + #`, no spaces.
+/// Why `id` can't be a thermostat's id: it is the device's local id
+/// (`<instance>.<id>`, `thermostat.office_ac`) and a topic level, so the
+/// local-id rule: `a-z 0-9 _ -`, starting with a letter or digit, at most 64.
+/// An entry with any other id is left out (with a notice naming the id to
+/// use), never renamed, since rules and history are keyed to its device.
 pub fn id_problem(id: &str) -> Option<String> {
     if id.is_empty() {
         return Some("it has no id".into());
     }
-    if !id
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    {
-        return Some(format!(
-            "its id \"{id}\" may hold only letters, digits, _ and - (no spaces, / + or #)"
-        ));
+    if !hc_types::device_id::valid_local_id(id) {
+        let rule = "lower-case letters, digits, _ and -, starting with a letter or digit, \
+                    at most 64";
+        return Some(match plugin_sdk_rs::local_id(&[id]) {
+            Some(s) => format!("its id \"{id}\" may hold only {rule}: use \"{s}\""),
+            None => format!("its id \"{id}\" may hold only {rule}"),
+        });
     }
     None
+}
+
+/// TRANSITION(plugin-identity): the id a thermostat's device had before ids
+/// carried the instance (`thermostat_office`), sent as `previous_id` so core
+/// renames it with its rules and history. Goes with the per-device rename.
+pub fn previous_id(id: &str) -> String {
+    format!("thermostat_{id}")
 }
 
 /// An id from a name: "Den Heater" → `den_heater`.
@@ -669,6 +677,8 @@ pub fn id_from_name(name: &str) -> String {
             out.push('_');
         }
     }
+    // A local id is at most 64; room is left for the `_2` a taken id gets.
+    out.truncate(56);
     let out = out.trim_end_matches('_').to_string();
     if out.is_empty() {
         "thermostat".into()
@@ -1087,11 +1097,32 @@ setpoint = 20.0
     #[test]
     fn ids_are_topic_safe() {
         assert!(id_problem("office_ac").is_none());
-        for bad in ["", "a b", "a/b", "a+b", "a#b"] {
+        assert!(id_problem("mbr-2").is_none());
+        for bad in ["", "a b", "a/b", "a+b", "a#b", "a.b", "Office", "_a"] {
             assert!(id_problem(bad).is_some(), "{bad}");
         }
         assert_eq!(id_from_name("Den Heater!"), "den_heater");
         assert_eq!(id_from_name("  "), "thermostat");
+        // An id the rule refuses says what to use.
+        assert!(id_problem("Den Heater").unwrap().contains("\"den_heater\""));
+        assert!(id_problem(&"a".repeat(65)).is_some());
+        assert!(id_problem(&id_from_name(&"Long ".repeat(20))).is_none());
+    }
+
+    /// The house has no thermostats of this plugin's; these are the config's
+    /// own examples.
+    #[test]
+    fn new_and_previous_ids() {
+        for id in ["office_ac", "mbr", "garage-heater"] {
+            assert!(id_problem(id).is_none(), "{id}");
+            assert_eq!(
+                plugin_sdk_rs::DevicePublisher::test_instance("plugin.thermostat")
+                    .device_id(id)
+                    .unwrap(),
+                format!("thermostat.{id}")
+            );
+            assert_eq!(previous_id(id), format!("thermostat_{id}"));
+        }
     }
 
     /// H8: no kind — it follows the mode, and an old entry keeps working.

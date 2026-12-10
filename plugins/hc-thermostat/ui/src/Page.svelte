@@ -13,6 +13,7 @@
 	import {
 		activeMode,
 		adopt,
+		configId,
 		ago,
 		attrs,
 		house,
@@ -109,7 +110,7 @@
 			danger: true
 		});
 		if (!ok) return;
-		const id = d.device_id.replace(/^thermostat_/, '');
+		const id = configId(d);
 		const r = await run(hc.action('remove_thermostat', { id }));
 		if (r?.ok && r.data?.status !== 'error') said = `${label(d)} was removed.`;
 	}

@@ -2006,6 +2006,7 @@ dependencies = [
  "chrono",
  "flate2",
  "hc-time",
+ "hc-types",
  "plugin-sdk-rs",
  "rumqttc",
  "schemars",

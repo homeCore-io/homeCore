@@ -538,8 +538,16 @@ export function isSensor(dev) {
 	return (
 		dev?.device_type !== 'thermostat' &&
 		num(a.temperature) !== undefined &&
-		!String(dev?.device_id ?? '').startsWith('thermostat_')
+		!String(dev?.plugin_id ?? '').startsWith('plugin.thermostat')
 	);
+}
+
+/** A thermostat's id in the settings, from its device id: `thermostat.office` → `office`. */
+export function configId(dev) {
+	const id = String(dev?.device_id ?? '');
+	const dot = id.indexOf('.');
+	// TRANSITION(plugin-identity): an id from before instances, `thermostat_office`.
+	return dot >= 0 ? id.slice(dot + 1) : id.replace(/^thermostat_/, '');
 }
 
 /** A house device's name, as the house shows it. */
