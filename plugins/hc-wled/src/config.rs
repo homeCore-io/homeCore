@@ -318,8 +318,25 @@ impl WledGlobalConfig {
 pub struct DeviceConfig {
     /// IP address or hostname of the WLED device.
     pub host: String,
-    /// Stable homeCore device ID.
-    pub hc_id: String,
+    /// The controller's local id: its full MAC, 12 lower-case hex digits
+    /// (`20500d54366c`), as `/json/info` reports it. Its homeCore device id
+    /// is the plugin's instance and this (`wled.20500d54366c`).
+    ///
+    /// TRANSITION(plugin-identity): earlier versions kept the whole device id
+    /// here (`wled_54366c`); the plugin rewrites it to the MAC on its first
+    /// start and keeps the old one in `previous_id`.
+    #[serde(rename = "hc_id")]
+    pub local_id: String,
+    /// TRANSITION(plugin-identity): the device id an earlier version gave this
+    /// controller (`wled_54366c`), sent at registration so homeCore renames
+    /// that device, with its rules and history, to the new id. Written by the
+    /// plugin; goes with the transition layer.
+    #[serde(default)]
+    pub previous_id: Option<String>,
+    /// Its homeCore device id (`wled.20500d54366c`), made from `local_id`
+    /// when the plugin starts. Not in the file.
+    #[serde(skip)]
+    pub device_id: String,
     /// Human-readable display name.
     pub name: String,
     #[serde(default)]
@@ -331,6 +348,14 @@ pub struct DeviceConfig {
     /// `[wled].catalog`, the default).
     #[serde(default)]
     pub catalog: Option<String>,
+}
+
+impl DeviceConfig {
+    /// Whether `id` names this controller: its device id or its local id —
+    /// or, TRANSITION(plugin-identity), the device id it had before.
+    pub fn is(&self, id: &str) -> bool {
+        self.device_id == id || self.local_id == id || self.previous_id.as_deref() == Some(id)
+    }
 }
 
 impl WledConfig {
@@ -385,7 +410,7 @@ mod tests {
                 // reach this file's [[devices]] array. What remains there is
                 // written by mDNS discovery and the Discover action:
                 //
-                //   host, hc_id          — discovered address and pinned identity
+                //   host, hc_id          — discovered address and identity (the MAC)
                 //   poll_interval_secs   — per-device override, TOML-only today
                 //
                 // The plugin does read them (bridge.rs, main.rs), so this is a
@@ -393,6 +418,9 @@ mod tests {
                 // stale host means editing TOML. Revisit if that bites.
                 "devices[].host",
                 "devices[].hc_id",
+                // TRANSITION(plugin-identity): written by the plugin when it
+                // moves a controller to its MAC id; not an operator setting.
+                "devices[].previous_id",
                 "devices[].poll_interval_secs",
                 // Set per controller by the `update_device` action, from its
                 // page; the default is `wled.catalog`.
@@ -510,6 +538,25 @@ pub mod devices {
         save(path, &doc)
     }
 
+    /// TRANSITION(plugin-identity): move a controller listed under an old
+    /// device id (`hc_id = "wled_54366c"`) to its MAC (`hc_id =
+    /// "20500d54366c"`), keeping the old id as `previous_id` for the rename.
+    /// Whether it was there.
+    pub fn move_to_mac(path: &str, old: &str, mac: &str) -> Result<bool> {
+        let mut doc = load(path)?;
+        let l = list(&mut doc);
+        let Some(i) = find(l, old) else {
+            return Ok(false);
+        };
+        let t = l.get_mut(i).expect("found");
+        t.insert("hc_id", value(mac));
+        if t.get("previous_id").is_none() {
+            t.insert("previous_id", value(old));
+        }
+        save(path, &doc)?;
+        Ok(true)
+    }
+
     /// Stop looking after a controller. Whether it was there.
     pub fn remove(path: &str, hc_id: &str) -> Result<bool> {
         let mut doc = load(path)?;
@@ -563,6 +610,15 @@ pub mod devices {
             assert_eq!(cfg.devices[1].area.as_deref(), Some("garage"));
             assert!(remove(path, "wled_garage").unwrap());
             assert!(!remove(path, "wled_garage").unwrap());
+            // TRANSITION(plugin-identity): the house's `wled_6ace04` moves to
+            // its MAC, the old id kept as its previous id.
+            assert!(move_to_mac(path, "wled_6ace04", "20e7c86ace04").unwrap());
+            assert!(!move_to_mac(path, "wled_6ace04", "20e7c86ace04").unwrap());
+            let cfg: crate::config::WledConfig =
+                toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(cfg.devices[0].local_id, "20e7c86ace04");
+            assert_eq!(cfg.devices[0].previous_id.as_deref(), Some("wled_6ace04"));
+            assert_eq!(cfg.devices[0].host, "192.168.1.74");
             let text = std::fs::read_to_string(path).unwrap();
             assert!(
                 text.contains("# my WLEDs") && text.contains("# half a minute"),

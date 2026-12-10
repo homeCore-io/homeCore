@@ -188,7 +188,7 @@ fn backup_file(rt: &Runtime, dev: &DeviceConfig, name: &str) -> Result<std::path
         .cfg
         .wled
         .backups_path(&rt.config_path)
-        .join(&dev.hc_id)
+        .join(&dev.local_id)
         .join(name))
 }
 
@@ -266,7 +266,7 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                 if rt
                     .publisher
                     .register_device_full(
-                        &dev.hc_id,
+                        &dev.device_id,
                         &dev.name,
                         Some("light"),
                         dev.area.as_deref(),
@@ -279,9 +279,9 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                 }
                 let _ = rt
                     .publisher
-                    .register_device_schema_json(&dev.hc_id, &rt.schema_for(&dev.hc_id))
+                    .register_device_schema_json(&dev.device_id, &rt.schema_for(&dev.device_id))
                     .await;
-                rt.wake(&dev.hc_id);
+                rt.wake(&dev.device_id);
                 republished += 1;
             }
             info!(republished, "Republished device registrations and schemas");
@@ -400,7 +400,7 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
             let mut per_device = serde_json::Map::new();
             for (d, effects, palettes) in results {
                 per_device.insert(
-                    d.hc_id.clone(),
+                    d.device_id.clone(),
                     json!({
                         "host": d.host,
                         "effects": effects,
@@ -424,7 +424,7 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
             let mut per_device = serde_json::Map::new();
             for (d, presets) in results {
                 per_device.insert(
-                    d.hc_id.clone(),
+                    d.device_id.clone(),
                     json!({
                         "host": d.host,
                         "presets": presets,
@@ -445,7 +445,7 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                 Err(e) => return Some(json!({ "status": "error", "error": e })),
             };
             let outcomes = futures_util::future::join_all(chosen.into_iter().map(|d| async move {
-                rt.expect_restart(&d.hc_id);
+                rt.expect_restart(&d.device_id);
                 let client = WledClient::new(&d.host);
                 (d, client.reboot().await)
             }))
@@ -498,10 +498,10 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
             }
             let restart = params.get("restart").and_then(Value::as_bool) == Some(true);
             if restart {
-                rt.expect_restart(&dev.hc_id);
+                rt.expect_restart(&dev.device_id);
                 let _ = WledClient::new(&dev.host).reboot().await;
             }
-            rt.wake(&dev.hc_id);
+            rt.wake(&dev.device_id);
             ok(json!({ "restarted": restart }))
         }
         "backup" => {
@@ -518,13 +518,13 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
         }
         "list_backups" => {
             let root = rt.cfg.wled.backups_path(&rt.config_path);
-            let only = rt.named(params).ok().map(|d| d.hc_id.clone());
+            let only = rt.named(params).ok().map(|d| d.device_id.clone());
             let mut out = Vec::new();
             for dev in &rt.cfg.devices {
-                if only.as_ref().is_some_and(|o| o != &dev.hc_id) {
+                if only.as_ref().is_some_and(|o| o != &dev.device_id) {
                     continue;
                 }
-                let Ok(rd) = std::fs::read_dir(root.join(&dev.hc_id)) else {
+                let Ok(rd) = std::fs::read_dir(root.join(&dev.local_id)) else {
                     continue;
                 };
                 for e in rd.flatten() {
@@ -533,7 +533,7 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                         continue;
                     }
                     let size = e.metadata().map(|m| m.len()).unwrap_or(0);
-                    out.push(json!({ "device_id": dev.hc_id, "file": name, "bytes": size }));
+                    out.push(json!({ "device_id": dev.device_id, "file": name, "bytes": size }));
                 }
             }
             out.sort_by(|a, b| b["file"].as_str().cmp(&a["file"].as_str()));
@@ -596,7 +596,7 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
             let _ = bridge::save_backup(rt, dev, "before-restore").await;
             match controller::restore(&dev.host, &backup, parts).await {
                 Ok(v) => {
-                    rt.wake(&dev.hc_id);
+                    rt.wake(&dev.device_id);
                     ok(v)
                 }
                 Err(e) => error(e),
@@ -612,7 +612,7 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                     "`from_device_id` and `to_device_id`: two of this plugin's controllers",
                 );
             };
-            if from.hc_id == to.hc_id {
+            if from.device_id == to.device_id {
                 return error("that's the same controller");
             }
             let file = match controller::presets_file(&from.host).await {
@@ -628,7 +628,7 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
             .await
             {
                 Ok(()) => {
-                    rt.wake(&to.hc_id);
+                    rt.wake(&to.device_id);
                     ok(json!({ "copied": crate::presets::list(&file).len() }))
                 }
                 Err(e) => error(format!("{}: {e}", to.name)),
@@ -650,7 +650,7 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                 Ok(f) => f,
                 Err(e) => return error(format!("{}: {e}", from.name)),
             };
-            let target = if from.hc_id == to.hc_id {
+            let target = if from.device_id == to.device_id {
                 source.clone()
             } else {
                 match controller::presets_file(&to.host).await {
@@ -663,7 +663,7 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                 &target,
                 id,
                 slot,
-                from.hc_id == to.hc_id,
+                from.device_id == to.device_id,
             ) {
                 Ok(x) => x,
                 Err(e) => return error(e),
@@ -677,7 +677,7 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
             .await
             {
                 Ok(()) => {
-                    rt.wake(&to.hc_id);
+                    rt.wake(&to.device_id);
                     ok(json!({ "preset_id": at }))
                 }
                 Err(e) => error(format!("{}: {e}", to.name)),
@@ -690,8 +690,11 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                 .devices
                 .iter()
                 .map(|d| {
-                    let v = all.get(&d.hc_id).map(|s| s.view()).unwrap_or(Value::Null);
-                    (d.hc_id.clone(), v)
+                    let v = all
+                        .get(&d.device_id)
+                        .map(|s| s.view())
+                        .unwrap_or(Value::Null);
+                    (d.device_id.clone(), v)
                 })
                 .collect();
             ok(json!({ "channel": rt.cfg.wled.firmware_channel, "devices": devices }))
@@ -703,8 +706,8 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
             };
             let mut errors = Vec::new();
             for d in &chosen {
-                if let Err(e) = firmware_check::check_now(rt, &d.hc_id, &d.host).await {
-                    errors.push(json!({ "device_id": d.hc_id, "error": e }));
+                if let Err(e) = firmware_check::check_now(rt, &d.device_id, &d.host).await {
+                    errors.push(json!({ "device_id": d.device_id, "error": e }));
                 }
             }
             let all = rt.firmware.lock().unwrap().clone();
@@ -712,8 +715,10 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                 .iter()
                 .map(|d| {
                     (
-                        d.hc_id.clone(),
-                        all.get(&d.hc_id).map(|s| s.view()).unwrap_or(Value::Null),
+                        d.device_id.clone(),
+                        all.get(&d.device_id)
+                            .map(|s| s.view())
+                            .unwrap_or(Value::Null),
                     )
                 })
                 .collect();
@@ -734,13 +739,13 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
             }
             {
                 let mut all = rt.firmware.lock().unwrap();
-                let s = all.entry(dev.hc_id.clone()).or_default();
+                let s = all.entry(dev.device_id.clone()).or_default();
                 s.installing = Some(version);
                 s.state = Some("installing".into());
                 s.failure = None;
             }
-            rt.expect_restart(&dev.hc_id);
-            rt.publish_firmware(&dev.hc_id).await;
+            rt.expect_restart(&dev.device_id);
+            rt.publish_firmware(&dev.device_id).await;
             ok(json!({ "host": dev.host }))
         }
         // A file sent through homeCore (the SDK's `file_path`): begin, send it,
@@ -808,7 +813,7 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
             };
             {
                 let mut all = rt.firmware.lock().unwrap();
-                let s = all.entry(dev.hc_id.clone()).or_default();
+                let s = all.entry(dev.device_id.clone()).or_default();
                 s.installing = None;
                 match &outcome {
                     Ok(v) => {
@@ -822,8 +827,8 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                     }
                 }
             }
-            rt.publish_firmware(&dev.hc_id).await;
-            rt.wake(&dev.hc_id);
+            rt.publish_firmware(&dev.device_id).await;
+            rt.wake(&dev.device_id);
             match outcome {
                 Ok(v) => ok(json!({ "running": v })),
                 Err(e) => error(e),
@@ -843,13 +848,16 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                 Ok(i) => i,
                 Err(e) => return error(format!("no WLED answered at {host}: {e}")),
             };
-            let mac = info.get("mac").and_then(Value::as_str).unwrap_or("");
-            if mac.len() < 6 {
+            // Its local id is its MAC; its device id, the instance and that.
+            let Some(mac) = crate::identity::mac_of(&info) else {
                 return error(format!(
                     "{host} didn't say its MAC, so it can't be given a lasting id"
                 ));
-            }
-            let hc_id = format!("wled_{}", mac[mac.len() - 6..].to_ascii_lowercase());
+            };
+            let hc_id = match rt.publisher.device_id(&mac) {
+                Ok(id) => id,
+                Err(e) => return error(e),
+            };
             let name = params
                 .get("name")
                 .and_then(Value::as_str)
@@ -858,7 +866,7 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                 .or_else(|| info.get("name").and_then(Value::as_str).map(str::to_string))
                 .unwrap_or_else(|| hc_id.clone());
             let area = params.get("area").and_then(Value::as_str);
-            match config::devices::add(&rt.config_path, &hc_id, host, &name, area) {
+            match config::devices::add(&rt.config_path, &mac, host, &name, area) {
                 Ok(()) => ok(json!({ "device_id": hc_id, "name": name, "restart_required": true })),
                 Err(e) => error(e),
             }
@@ -871,7 +879,7 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
             let host = params.get("host").and_then(Value::as_str);
             let poll = params.get("poll_interval_secs").map(|v| v.as_u64());
             let catalog = params.get("catalog").map(|v| v.as_str());
-            match config::devices::update(&rt.config_path, &dev.hc_id, host, poll, catalog) {
+            match config::devices::update(&rt.config_path, &dev.local_id, host, poll, catalog) {
                 Ok(()) => ok(json!({ "restart_required": true })),
                 Err(e) => error(e),
             }
@@ -881,9 +889,9 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                 Ok(d) => d.clone(),
                 Err(e) => return e,
             };
-            match config::devices::remove(&rt.config_path, &dev.hc_id) {
-                Ok(true) => ok(json!({ "removed": dev.hc_id, "restart_required": true })),
-                Ok(false) => error(format!("{} isn't in this plugin's config", dev.hc_id)),
+            match config::devices::remove(&rt.config_path, &dev.local_id) {
+                Ok(true) => ok(json!({ "removed": dev.device_id, "restart_required": true })),
+                Ok(false) => error(format!("{} isn't in this plugin's config", dev.device_id)),
                 Err(e) => error(e),
             }
         }
@@ -1059,7 +1067,7 @@ fn reboot_targets<'a>(
         .filter(|h| !h.is_empty());
     let chosen: Vec<_> = devices
         .iter()
-        .filter(|d| target.is_none_or(|t| d.host == t || d.hc_id == t))
+        .filter(|d| target.is_none_or(|t| d.host == t || d.is(t)))
         .collect();
     match target {
         Some(t) if chosen.is_empty() => Err(format!("no WLED device is {t}")),
@@ -1075,13 +1083,19 @@ mod tests {
     fn a_reboot_with_a_host_reaches_only_that_device() {
         let dev = |host: &str, id: &str| DeviceConfig {
             host: host.into(),
-            hc_id: id.into(),
+            local_id: id.into(),
+            previous_id: None,
+            device_id: format!("wled.{id}"),
             name: id.into(),
             area: None,
             poll_interval_secs: None,
             catalog: None,
         };
-        let devices = [dev("10.0.0.1", "wled_a"), dev("10.0.0.2", "wled_b")];
+        let mut devices = [
+            dev("10.0.0.1", "20500d54366c"),
+            dev("10.0.0.2", "20e7c86ace04"),
+        ];
+        devices[1].previous_id = Some("wled_6ace04".into());
         let hosts = |p: Value| -> Vec<String> {
             reboot_targets(&p, &devices)
                 .unwrap()
@@ -1093,7 +1107,10 @@ mod tests {
             hosts(json!({ "action": "reboot", "host": "10.0.0.2" })),
             ["10.0.0.2"]
         );
-        assert_eq!(hosts(json!({ "host": "wled_a" })), ["10.0.0.1"]);
+        assert_eq!(hosts(json!({ "host": "wled.20500d54366c" })), ["10.0.0.1"]);
+        assert_eq!(hosts(json!({ "host": "20500d54366c" })), ["10.0.0.1"]);
+        // TRANSITION(plugin-identity): by the id it had before.
+        assert_eq!(hosts(json!({ "host": "wled_6ace04" })), ["10.0.0.2"]);
         assert_eq!(hosts(json!({ "action": "reboot" })).len(), 2);
         assert_eq!(hosts(json!({ "host": " " })).len(), 2);
         assert!(reboot_targets(&json!({ "host": "10.9.9.9" }), &devices).is_err());
