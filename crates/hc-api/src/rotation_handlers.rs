@@ -304,9 +304,8 @@ pub async fn play_rotation(
     crate::handlers::track_command(&s, &c.device_id, &c.command, &change).await;
     let payload = with_command_change_metadata(c.command.clone(), &change);
     if let Some(ph) = &s.publish {
-        let topic = format!("homecore/devices/{}/cmd", c.device_id);
         let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-        if let Err(e) = ph.publish(&topic, bytes).await {
+        if let Err(e) = ph.publish_command(&c.device_id, bytes).await {
             // It didn't play: the rotation stays where it was, rather than
             // having moved on past a choice that never played.
             let _ = rotations::undo(&s.store, &c).await;

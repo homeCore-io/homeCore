@@ -761,13 +761,13 @@ pub(crate) async fn publish_device_command(
     body: Value,
     change: DeviceChange,
 ) -> anyhow::Result<()> {
-    let topic = format!("homecore/devices/{device_id}/cmd");
+    let topic = hc_types::device_id::device_topic(device_id, "cmd");
     track_command(s, device_id, &body, &change).await;
     let body = with_command_change_metadata(body, &change);
     let payload = serde_json::to_vec(&body)?;
 
     if let Some(ph) = &s.publish {
-        ph.publish(&topic, payload.clone()).await?;
+        ph.publish_command(device_id, payload.clone()).await?;
     }
 
     let ev = hc_types::event::Event::MqttMessage {
@@ -3641,14 +3641,13 @@ pub async fn activate_scene(
             .with_actor(Some(id.to_string()), Some(scene.name.clone()))
             .with_correlation_id(Some(Uuid::new_v4().to_string()));
         for (device_id, desired) in &scene.states {
-            let topic = format!("homecore/devices/{device_id}/cmd");
             // If payload is {"actions":[...]}, publish each item in sequence.
             for item in hc_core::executor::scene_commands(desired) {
                 track_command(&s, device_id, item, &change).await;
                 let payload =
                     serde_json::to_vec(&with_command_change_metadata(item.clone(), &change))
                         .unwrap_or_else(|_| item.to_string().into_bytes());
-                if let Err(e) = ph.publish(&topic, payload).await {
+                if let Err(e) = ph.publish_command(device_id, payload).await {
                     return (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         Json(json!({ "error": e.to_string() })),

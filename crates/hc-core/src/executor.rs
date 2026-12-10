@@ -275,7 +275,6 @@ async fn publish_device_command(
     payload: JsonValue,
     change: DeviceChange,
 ) -> Result<()> {
-    let topic = format!("homecore/devices/{device_id}/cmd");
     // Held for confirmation before it goes, so a quick echo isn't missed —
     // the command as the step wrote it, against the device's state now.
     if let Some(commands) = ctx.alerts.as_ref().map(|a| a.commands()) {
@@ -311,7 +310,10 @@ async fn publish_device_command(
     }
     let payload = with_command_change_metadata(payload, &change);
     match &ctx.publish {
-        Some(ph) => ph.publish(&topic, serde_json::to_vec(&payload)?).await?,
+        Some(ph) => {
+            ph.publish_command(device_id, serde_json::to_vec(&payload)?)
+                .await?
+        }
         None => warn!(device_id, "device command dropped — no publish handle"),
     }
     if let Some(why) = unwell_plugin(ctx, device_id).await {
@@ -2382,11 +2384,13 @@ async fn execute_script_effect(
         ScriptSideEffect::SetDeviceState { device_id, state } => {
             let device = device_log_name(state_store.as_ref(), &device_id).await;
             debug!(device = %device, payload = %state, "RunScript: set_device_state");
-            let topic = format!("homecore/devices/{device_id}/cmd");
             let change = DeviceChange::homecore("script").with_correlation_id(correlation_id);
             let payload = with_command_change_metadata(state, &change);
             match publish {
-                Some(ph) => ph.publish(&topic, serde_json::to_vec(&payload)?).await?,
+                Some(ph) => {
+                    ph.publish_command(&device_id, serde_json::to_vec(&payload)?)
+                        .await?
+                }
                 None => warn!(%device_id, "device command dropped — no publish handle"),
             }
         }

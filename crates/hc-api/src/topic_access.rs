@@ -14,7 +14,7 @@
 //!
 //! See `claude-notes/plans/plugin_identity.md` §3–§4.
 
-use hc_types::device_id::{instance_of, DEVICE_WRITES};
+use hc_types::device_id::{instance_of, owning_instance, DEVICE_WRITES};
 
 /// Publishing or subscribing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +98,10 @@ fn plugin_may(me: &str, topic: &str, use_: TopicUse, house: &impl Houses) -> boo
 /// Whether `device` is this plugin's to speak for: its own, or (on the flat
 /// topics) one no other plugin provides.
 fn is_mine_or_free(me: &str, device: &str, house: &impl Houses) -> bool {
+    // An id with an instance is that instance's, registered or not.
+    if let Some(instance) = owning_instance(device) {
+        return instance == instance_of(me);
+    }
     match house.owner_of(device) {
         None => true,
         Some(owner) if owner.is_empty() || owner == me => true,
@@ -402,6 +406,11 @@ mod tests {
         assert!(hue_may("homecore/devices/hue/x/state/partial", P));
         assert!(!hue_may("homecore/devices/wled/x/state", P));
         assert!(!hue_may("homecore/devices/hue/x/cmd", P));
+        // An id with an instance is that instance's, even unregistered and
+        // even on the flat topics.
+        assert!(hue_may("homecore/devices/hue.y/state", P));
+        assert!(!hue_may("homecore/devices/wled.y/state", P));
+        assert!(!hue_may("homecore/devices/wled.y/cmd/result", P));
     }
 
     #[test]
@@ -414,6 +423,8 @@ mod tests {
         assert!(hue_may("homecore/devices/hue_new/cmd", S));
         assert!(!hue_may("homecore/devices/wled_1/cmd", S));
         assert!(!hue_may("homecore/devices/+/cmd", S));
+        assert!(hue_may("homecore/devices/hue.y/cmd", S));
+        assert!(!hue_may("homecore/devices/wled.y/cmd", S));
         assert!(!hue_may("homecore/devices/wled_1/+", S));
         assert!(!hue_may("homecore/devices/#", S));
         assert!(!hue_may("homecore/devices/wled_1/#", S));

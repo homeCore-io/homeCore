@@ -34,6 +34,7 @@ use hc_types::device::{
     extract_change_from_command_payload, extract_change_from_state_payload, DeviceChange,
     DeviceState,
 };
+use hc_types::device_id::{instance_of, owning_instance, parse_device_topic};
 use hc_types::event::Event;
 use hc_types::LogLine;
 use serde_json::Value;
@@ -231,13 +232,17 @@ impl StateBridge {
     }
 
     async fn handle_mqtt(&self, topic: &str, payload: &[u8]) -> Result<()> {
-        if let Some(device_id) = parse_cmd_topic(topic) {
-            self.record_pending_command_change(device_id, payload);
+        let dev = parse_device_topic(topic);
+        let cmd = dev
+            .as_ref()
+            .filter(|t| t.kind == "cmd" && !t.is_transition_copy());
+        if let Some(t) = cmd {
+            self.record_pending_command_change(&t.device_id, payload);
         }
 
         // --- Outbound: relay mapped cmd topics to native device topics ---
         let router = self.router();
-        if topic.starts_with("homecore/devices/") && topic.ends_with("/cmd") {
+        if cmd.is_some() {
             if let Some(router) = &router {
                 match router.route_outbound(topic, payload) {
                     Ok(Some(results)) => {
@@ -322,14 +327,52 @@ impl StateBridge {
         // `/manage/cmd` need parts[4] to match correctly.
         let parts: Vec<&str> = topic.split('/').collect();
 
-        // homecore/devices/{id}/alerts — an empty payload clears them, so it
-        // is handled before the empty-payload guard below.
-        if parts.len() == 4
-            && parts[0] == "homecore"
-            && parts[1] == "devices"
-            && parts[3] == "alerts"
-        {
-            return self.handle_device_alerts(parts[2], payload).await;
+        // A device's own topics, flat (`homecore/devices/{id}/…`) or in its
+        // instance's branch (`homecore/devices/{instance}/{local}/…`).
+        if let Some(dt) = dev {
+            let device_id = dt.device_id.as_str();
+            // An empty payload clears a device's alerts.
+            if dt.kind == "alerts" {
+                return self.handle_device_alerts(device_id, payload).await;
+            }
+            if payload.is_empty() {
+                debug!(
+                    device_id,
+                    topic, "Ignoring empty payload for canonical device topic"
+                );
+                return Ok(());
+            }
+            match dt.kind {
+                "state" | "state/partial" => {
+                    let json: serde_json::Value = serde_json::from_slice(payload)?;
+                    return self
+                        .handle_state(device_id, &json, dt.kind == "state/partial")
+                        .await;
+                }
+                "availability" => {
+                    let available = matches!(
+                        std::str::from_utf8(payload).unwrap_or("").trim(),
+                        "online" | "Online" | "1" | "true"
+                    );
+                    return self.handle_availability(device_id, available).await;
+                }
+                "schema" => {
+                    return self.handle_device_schema(device_id, payload).await;
+                }
+                // The plugin saying how a command went (added in 0.1.133).
+                "cmd/result" => {
+                    match crate::command_confirm::parse_cmd_result(payload) {
+                        Some((ok, code, message)) => {
+                            if let Some(c) = &self.commands {
+                                c.cmd_result(device_id, ok, code, message);
+                            }
+                        }
+                        None => debug!(device_id, "Malformed cmd/result ignored"),
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
         }
         // homecore/plugins/{id}/alerts — the plugin's alerts about itself.
         if parts.len() == 4
@@ -345,64 +388,6 @@ impl StateBridge {
                 alerts: parse_plugin_alerts(payload, plugin_id),
             });
             return Ok(());
-        }
-
-        // homecore/devices/{id}/state | state/partial | availability | schema | cmd
-        if parts.len() >= 4 && parts[0] == "homecore" && parts[1] == "devices" {
-            let device_id = parts[2];
-            if payload.is_empty() {
-                debug!(
-                    device_id,
-                    topic, "Ignoring empty payload for canonical device topic"
-                );
-                return Ok(());
-            }
-            // Important: `parts` came from `topic.split('/')`, so
-            // `homecore/devices/{id}/state/partial` splits into FIVE parts
-            // (`state` and `partial` separately). Earlier code matched
-            // `parts[3]` against the literal `"state/partial"`, which never
-            // hit — every partial publish was silently routed through the
-            // full-replace `"state"` branch. That wiped device.attributes
-            // on every per-attribute partial, manifesting as devices with
-            // only the most-recent single attribute.
-            let tail = if parts.len() >= 5 {
-                Some(parts[4])
-            } else {
-                None
-            };
-            match (parts[3], tail) {
-                ("state", None) => {
-                    let json: serde_json::Value = serde_json::from_slice(payload)?;
-                    return self.handle_state(device_id, &json, false).await;
-                }
-                ("state", Some("partial")) => {
-                    let json: serde_json::Value = serde_json::from_slice(payload)?;
-                    return self.handle_state(device_id, &json, true).await;
-                }
-                ("availability", None) => {
-                    let available = matches!(
-                        std::str::from_utf8(payload).unwrap_or("").trim(),
-                        "online" | "Online" | "1" | "true"
-                    );
-                    return self.handle_availability(device_id, available).await;
-                }
-                ("schema", None) => {
-                    return self.handle_device_schema(device_id, payload).await;
-                }
-                // The plugin saying how a command went (added in 0.1.133).
-                ("cmd", Some("result")) => {
-                    match crate::command_confirm::parse_cmd_result(payload) {
-                        Some((ok, code, message)) => {
-                            if let Some(c) = &self.commands {
-                                c.cmd_result(device_id, ok, code, message);
-                            }
-                        }
-                        None => debug!(device_id, "Malformed cmd/result ignored"),
-                    }
-                    return Ok(());
-                }
-                _ => {}
-            }
         }
 
         // homecore/events/plugin_command_result: the older way plugins (hc-hue,
@@ -1121,6 +1106,26 @@ impl StateBridge {
         // registering its id is refused, never a silent take-over: the
         // register topic is the sender's own (the broker checks that), so
         // `plugin_id` here is who really sent it.
+        //
+        // An id with an instance (`hue.x`) is that instance's whether or not
+        // it exists yet: another plugin can't register it first.
+        if let Some(instance) = owning_instance(device_id) {
+            if instance != instance_of(plugin_id) {
+                warn!(
+                    device_id,
+                    plugin_id,
+                    owner = instance,
+                    "Registration refused: the id is another plugin's"
+                );
+                let _ = self.pub_bus.publish(Event::PluginRefused {
+                    timestamp: Utc::now(),
+                    plugin_id: plugin_id.to_string(),
+                    what: format!("registering {device_id}"),
+                    owner: Some(plugin_of_instance(instance)),
+                });
+                return Ok(());
+            }
+        }
         if let Some(existing) = self.store.get_device_shared(device_id) {
             if self.owned_by_another(&existing.plugin_id, plugin_id) {
                 warn!(
@@ -1718,12 +1723,14 @@ pub fn normalise_plugin_line(mut line: LogLine, received: chrono::DateTime<Utc>)
     line
 }
 
-fn parse_cmd_topic(topic: &str) -> Option<&str> {
-    let parts: Vec<&str> = topic.splitn(4, '/').collect();
-    if parts.len() == 4 && parts[0] == "homecore" && parts[1] == "devices" && parts[3] == "cmd" {
-        return Some(parts[2]);
+/// The plugin id an instance belongs to, until instances are named without
+/// the `plugin.` prefix: `hue` → `plugin.hue`, `core` → `core`.
+fn plugin_of_instance(instance: &str) -> String {
+    if instance == "core" {
+        instance.to_string()
+    } else {
+        format!("plugin.{instance}")
     }
-    None
 }
 
 fn apply_partial_merge_patch(
@@ -2218,6 +2225,73 @@ mod alert_tests {
             .await
             .unwrap();
         assert!(rx.try_recv().is_err());
+    }
+
+    /// A device with an instance: its branch topics reach it, and no other
+    /// plugin can register an id in that instance's name.
+    #[tokio::test]
+    async fn a_device_in_its_instances_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            &dir.path().join("s.redb").to_string_lossy(),
+            &dir.path().join("h.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let pub_bus = EventBus::new(64);
+        let mut rx = pub_bus.subscribe();
+        let bridge = StateBridge::new(EventBus::new(16), pub_bus, store.clone());
+
+        bridge
+            .handle_mqtt(
+                "homecore/plugins/plugin.hue/register",
+                br#"{"device_id":"hue.a","name":"Hall"}"#,
+            )
+            .await
+            .unwrap();
+        bridge
+            .handle_mqtt("homecore/devices/hue/a/state", br#"{"on":true}"#)
+            .await
+            .unwrap();
+        bridge
+            .handle_mqtt(
+                "homecore/devices/hue/a/state/partial",
+                br#"{"brightness_pct":40}"#,
+            )
+            .await
+            .unwrap();
+        bridge
+            .handle_mqtt("homecore/devices/hue/a/availability", b"offline")
+            .await
+            .unwrap();
+        let d = store.get_device("hue.a").await.unwrap().unwrap();
+        assert_eq!(d.plugin_id, "plugin.hue");
+        assert_eq!(d.attributes.get("on"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            d.attributes.get("brightness_pct"),
+            Some(&serde_json::json!(40))
+        );
+        assert!(!d.available);
+
+        // Another plugin can't register an id in hue's name, even a new one.
+        bridge
+            .handle_mqtt(
+                "homecore/plugins/plugin.copycat/register",
+                br#"{"device_id":"hue.b","name":"Mine"}"#,
+            )
+            .await
+            .unwrap();
+        assert!(store.get_device("hue.b").await.unwrap().is_none());
+        let mut refused = None;
+        while let Ok(e) = rx.try_recv() {
+            if let Event::PluginRefused { what, owner, .. } = e {
+                refused = Some((what, owner));
+            }
+        }
+        assert_eq!(
+            refused,
+            Some(("registering hue.b".into(), Some("plugin.hue".into())))
+        );
     }
 
     /// A device belongs to the plugin that provides it: another plugin

@@ -206,11 +206,12 @@ pub fn spawn_silence(
     });
 }
 
-/// `homecore/devices/{id}/cmd` → `id`. Not `cmd/result` or anything longer.
-fn commanded_device(topic: &str) -> Option<&str> {
-    let rest = topic.strip_prefix("homecore/devices/")?;
-    let id = rest.strip_suffix("/cmd")?;
-    (!id.is_empty() && !id.contains('/')).then_some(id)
+/// The device a command is for, in either topic shape. Not `cmd/result`,
+/// and not the flat copy of a command also sent in a branch.
+fn commanded_device(topic: &str) -> Option<String> {
+    hc_types::device_id::parse_device_topic(topic)
+        .filter(|t| t.kind == "cmd" && !t.is_transition_copy())
+        .map(|t| t.device_id)
 }
 
 /// Every silent plugin, from `(device id, plugin id, last seen)` for each
@@ -294,11 +295,16 @@ mod tests {
     fn only_a_devices_own_command_topic_counts() {
         assert_eq!(
             commanded_device("homecore/devices/hue_1/cmd"),
-            Some("hue_1")
+            Some("hue_1".into())
         );
         assert_eq!(commanded_device("homecore/devices/hue_1/cmd/result"), None);
         assert_eq!(commanded_device("homecore/devices/hue_1/state"), None);
         assert_eq!(commanded_device("homecore/devices//cmd"), None);
+        assert_eq!(
+            commanded_device("homecore/devices/hue/x/cmd"),
+            Some("hue.x".into())
+        );
+        assert_eq!(commanded_device("homecore/devices/hue.x/cmd"), None);
     }
 
     #[test]

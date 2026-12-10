@@ -739,17 +739,7 @@ async fn reset_for_repeat(device_id: &str, duration_secs: u64, state: &StateStor
 // ---------------------------------------------------------------------------
 
 fn parse_timer_cmd_topic(topic: &str) -> Option<String> {
-    // homecore/devices/timer_{slug}/cmd
-    let mut parts = topic.splitn(4, '/');
-    let p0 = parts.next()?;
-    let p1 = parts.next()?;
-    let p2 = parts.next()?;
-    let p3 = parts.next()?;
-    if p0 == "homecore" && p1 == "devices" && p2.starts_with(TIMER_ID_PREFIX) && p3 == "cmd" {
-        Some(p2.to_string())
-    } else {
-        None
-    }
+    hc_types::device_id::cmd_for_prefix(topic, TIMER_ID_PREFIX)
 }
 
 #[cfg(test)]
