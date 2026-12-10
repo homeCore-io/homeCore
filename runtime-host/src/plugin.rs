@@ -32,6 +32,7 @@ pub async fn connect_and_register(
     caps: &RuntimeCapabilities,
     host_version: &str,
     check_in: Arc<Notify>,
+    restarts: crate::reconcile::RestartRequests,
 ) -> Result<plugin_sdk_rs::PluginNotices> {
     let client = PluginClient::connect(PluginConfig {
         broker_host: broker_host.to_string(),
@@ -70,6 +71,26 @@ pub async fn connect_and_register(
                 check_in.notify_one();
                 Some(json!({ "status": "ok" }))
             }
+            // Left for the next pass, woken now: it stops the plugin and
+            // starts it again. Answered at once, as homeCore waits 5 s.
+            "restart_plugin" => {
+                let id = cmd["plugin_id"]
+                    .as_str()
+                    .or_else(|| cmd["params"]["plugin_id"].as_str())
+                    .unwrap_or("")
+                    .trim();
+                if id.is_empty() {
+                    return Some(
+                        json!({ "status": "error", "error": "restart_plugin needs `plugin_id`" }),
+                    );
+                }
+                if let Ok(mut set) = restarts.lock() {
+                    set.insert(id.to_string());
+                }
+                tracing::info!(plugin_id = %id, "homeCore asked for a restart");
+                check_in.notify_one();
+                Some(json!({ "status": "ok", "plugin_id": id }))
+            }
             _ => None,
         });
 
@@ -102,10 +123,10 @@ pub async fn connect_and_register(
 
 /// What an operator can do to this runtime from its page in homeCore.
 ///
-/// Declared now, in full, even though phase A implements none of them: the
+/// Declared in full: the
 /// manifest is what the UI renders and what hc-mcp exposes, and a runtime that
 /// advertised nothing would give an operator a plugin page with no way to act on
-/// it. Handlers arrive with placement.
+/// it. `check_in` and `restart_plugin` are handled in `connect_and_register`.
 fn capabilities(caps: &RuntimeCapabilities) -> Capabilities {
     Capabilities {
         spec: "1".into(),

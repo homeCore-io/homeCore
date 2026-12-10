@@ -63,6 +63,17 @@ pub fn hosted_plugin_ids(state: &AppState) -> std::collections::HashSet<String> 
     ids
 }
 
+/// The plugin id of the runtime a plugin is placed on (its runtime restarts
+/// it), or None when it isn't on one.
+pub fn runtime_plugin_of(state: &AppState, plugin_id: &str) -> Option<String> {
+    let runtimes = store(state);
+    let placement = runtimes.placement_of(plugin_id).ok()??;
+    runtimes
+        .get(&placement.runtime_id)
+        .ok()?
+        .map(|r| r.plugin_id)
+}
+
 /// `rec` as a client should see it: a hosted plugin reads as turned on.
 pub fn as_seen(
     rec: &crate::PluginRecord,

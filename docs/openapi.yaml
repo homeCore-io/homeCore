@@ -7481,11 +7481,14 @@ paths:
   /plugins/{id}/restart:
     post:
       operationId: restartPlugin
-      summary: Restart a locally managed plugin process
+      summary: Restart a plugin
       description: |
-        Sends a `Restart` command to the plugin's local supervisor task. Only
-        works for plugins core spawns and supervises itself; plugins that merely
-        connect over MQTT have no command channel and yield `404`.
+        Sends a `Restart` command to the plugin's local supervisor task, for
+        plugins core spawns and supervises itself. A plugin placed on a plugin
+        runtime is restarted by that runtime instead (its `restart_plugin`
+        action; `502` when the runtime refuses, `504` when it does not answer).
+        Plugins that merely connect over MQTT have no command channel and yield
+        `404`.
 
         The response is returned as soon as the command is queued on the
         supervisor channel — it does not confirm the process actually restarted.
