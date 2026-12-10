@@ -80,8 +80,11 @@ before using it, so a restart never finds a spent one.
 
 ## What it publishes
 
-On `homecore/devices/nuheat_<serial>/state`, in the shared names and units
-(`hc_types::device_vocabulary`). The app shows each person their own units.
+Each thermostat is the device `<instance>.<serial>` (`nuheat.1499664`), its
+state on `homecore/devices/nuheat/<serial>/state`, in the shared names and
+units (`hc_types::device_vocabulary`). Its id used to be `nuheat_<serial>`;
+the first time the plugin registers it after the update, homeCore moves it
+to the new id with its rules and history. The app shows each person their own units.
 
 | key | |
 |---|---|
@@ -104,15 +107,15 @@ both:
 ```sh
 # Set a target: a temporary hold by default; permanent if the thermostat is
 # already on a permanent hold, or if configured so
-curl -X PATCH localhost:8080/api/v1/devices/nuheat_12345678/state \
+curl -X PATCH localhost:8080/api/v1/devices/nuheat.12345678/state \
   -H 'Content-Type: application/json' -d '{"setpoint": 22.5}'
 
 # Back to the thermostat's own schedule
-curl -X PATCH localhost:8080/api/v1/devices/nuheat_12345678/state \
+curl -X PATCH localhost:8080/api/v1/devices/nuheat.12345678/state \
   -H 'Content-Type: application/json' -d '{"schedule_mode": "auto"}'
 
 # Hold 24 °C for three hours
-curl -X PATCH localhost:8080/api/v1/devices/nuheat_12345678/state \
+curl -X PATCH localhost:8080/api/v1/devices/nuheat.12345678/state \
   -H 'Content-Type: application/json' \
   -d '{"action": "hold_temperature", "setpoint": 24, "hours": 3}'
 ```

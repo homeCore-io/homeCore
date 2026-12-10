@@ -152,11 +152,18 @@ impl Runtime {
         self.only_serials.is_empty() || self.only_serials.contains(&serial.trim().to_lowercase())
     }
 
+    /// The device id for a thermostat serial: `nuheat.<serial>`. `None` for a
+    /// serial that makes no valid id.
+    fn device_id(&self, serial: &str) -> Option<String> {
+        let local = device::local_id(serial)?;
+        self.publisher.device_id(&local).ok()
+    }
+
     fn serial_for(&self, device_id: &str) -> Option<String> {
         let guard = self.known.lock().expect("known mutex");
         guard
             .keys()
-            .find(|serial| device::device_id(serial) == device_id)
+            .find(|serial| self.device_id(serial).as_deref() == Some(device_id))
             .cloned()
     }
 
@@ -261,7 +268,7 @@ impl Runtime {
         // is missing from it.
         let live: HashSet<String> = wanted
             .iter()
-            .map(|t| device::device_id(&t.serial_number))
+            .filter_map(|t| self.device_id(&t.serial_number))
             .collect();
         match self.publisher.reconcile_devices(live).await {
             Ok(report) => {
@@ -286,7 +293,9 @@ impl Runtime {
         t: &Thermostat,
         caused_by: Option<&Value>,
     ) -> anyhow::Result<ScaleCheck> {
-        let device_id = device::device_id(&t.serial_number);
+        let device_id = self
+            .device_id(&t.serial_number)
+            .ok_or_else(|| anyhow::anyhow!("serial {:?} makes no device id", t.serial_number))?;
         let name = t
             .name
             .as_deref()
@@ -300,13 +309,18 @@ impl Runtime {
         };
 
         if first_time {
+            // TRANSITION(plugin-identity): the id it had before ids carried
+            // the instance; core moves it, rules and history included.
+            let hardware = plugin_sdk_rs::DeviceHardware::new()
+                .previously(device::previous_id(&t.serial_number));
             self.publisher
-                .register_device_full(
+                .register_device_detailed(
                     &device_id,
                     name,
                     Some("thermostat"),
                     self.area.as_deref(),
                     None,
+                    Some(&hardware),
                 )
                 .await?;
             // Registration and command subscription are separate calls, and
@@ -555,7 +569,7 @@ impl Runtime {
             .iter()
             .map(|(serial, k)| {
                 serde_json::json!({
-                    "device_id": device::device_id(serial),
+                    "device_id": self.device_id(serial),
                     "name": k.name,
                     "serial": serial,
                     "fault": k.fault,
@@ -609,6 +623,20 @@ mod tests {
         let rt = runtime(NuHeatSection::default());
         assert!(rt.wanted("12345678"));
         assert!(rt.wanted("anything"));
+    }
+
+    /// Commands arrive on the new id (`nuheat.1499664`) and find their serial;
+    /// the old id finds nothing.
+    #[test]
+    fn a_command_finds_its_thermostat_by_the_new_id() {
+        let rt = runtime(NuHeatSection::default());
+        rt.known
+            .lock()
+            .unwrap()
+            .insert("1499664".into(), Known::default());
+        assert_eq!(rt.device_id("1499664").as_deref(), Some("nuheat.1499664"));
+        assert_eq!(rt.serial_for("nuheat.1499664").as_deref(), Some("1499664"));
+        assert_eq!(rt.serial_for("nuheat_1499664"), None);
     }
 
     #[test]
