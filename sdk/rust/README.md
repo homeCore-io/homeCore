@@ -78,12 +78,14 @@ async fn main() -> anyhow::Result<()> {
             .await
     });
 
+    // `<instance>.example_sensor` (`example.example_sensor` for plugin.example).
+    let id = publisher.device_id("example_sensor")?;
     publisher
-        .register_device_full("example_sensor", "Example Sensor", Some("sensor"), None, None)
+        .register_device_full(&id, "Example Sensor", Some("sensor"), None, None)
         .await?;
-    publisher.subscribe_commands("example_sensor").await?;
+    publisher.subscribe_commands(&id).await?;
     publisher
-        .publish_state("example_sensor", &serde_json::json!({ "temperature": 21.5 }))
+        .publish_state(&id, &serde_json::json!({ "temperature": 21.5 }))
         .await?;
 
     // Returns only when the loop stops.
@@ -139,6 +141,36 @@ Commands arrive as an attribute write, `{"on": true}`, or a declared action,
 `{"action": "toggle"}` — never `{"command": …}`; `{"on": true}` restores the
 last level. The whole of it is "Names and units" in
 `docs/plugin-development.md`.
+
+## Device ids
+
+A device id is `<instance>.<local id>`: the instance is your plugin as
+installed (`plugin.hue` → `hue`), the local id is yours. Build ids with the
+SDK, never by hand:
+
+```rust
+use plugin_sdk_rs::local_id;
+// From the device's permanent identity: a serial, a MAC, a hub-assigned
+// number. Never a display name or the order devices were found in.
+let local = local_id(&[&bridge_serial, &upstream_id])
+    .ok_or_else(|| anyhow::anyhow!("no usable id"))?;
+let id = publisher.device_id(&local)?; // "hue.001788fffe6841b3_…"
+```
+
+A local id is `a-z 0-9 _ -`, starting with a letter or digit, at most 64;
+`local_id` lower-cases and cleans each part and never cuts an id short
+(`None` instead, so two devices never end up one). Add the hub when one
+instance can serve more than one. Topics follow the id: a device's topics
+are in your plugin's branch, `homecore/devices/<instance>/<local>/…`, which
+the broker lets only your plugin write. A plugin id with `_` in it has no
+instance name, so `device_id` refuses it.
+
+<!-- TRANSITION(plugin-identity) -->
+**Moving existing devices to new ids:** register each with
+`DeviceHardware::new().previously(old_id)` (through
+`register_device_detailed`). homeCore renames the device, its automations,
+history and scenes, the first time it sees that. Register before you
+reconcile, or the old ids are unregistered instead of renamed.
 
 ## What it gives you
 
