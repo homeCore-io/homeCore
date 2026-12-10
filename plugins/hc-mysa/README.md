@@ -85,6 +85,11 @@ never logged.
 
 ## What it publishes
 
+Each thermostat is the device `<instance>.<mysa id>` (`mysa.30c922dd87a8`), its
+Mysa id lower-cased with anything outside `a-z 0-9 _ -` made `_`. Its id
+used to be `mysa_<mysa id>`; the first time the plugin registers it after the
+update, homeCore moves it to the new id with its rules and history.
+
 The shared names (`hc_types::device_vocabulary`), so the app's thermostat card
 draws it with no plugin code: `temperature`, `humidity`, `hvac_mode`,
 `heat_setpoint` and `cool_setpoint` in °C. In auto they are auto's band. Also
