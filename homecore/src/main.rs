@@ -817,6 +817,8 @@ async fn main() -> Result<()> {
 
     // Alerts (H4): the engine runs inside core; the API serves what it keeps.
     let alerts = hc_core::alerts::AlertsHandle::new();
+    // Automations a removed device turned off are alerts until fixed.
+    alerts.watch_automations(Arc::clone(&source_rules_handle));
     plugin_health_watch::spawn(
         knocked_off.clone(),
         alerts.clone(),
@@ -1339,6 +1341,9 @@ async fn main() -> Result<()> {
     }
 
     let rule_file_store = RuleFileStore::new(&rules_dir);
+    // Rules follow a device out however it goes: removed in the app, by its
+    // plugin, or with its mode.
+    rule_file_store.follow_removals(&pub_bus, store.clone());
 
     let group_store = GroupStore::new(groups_path(&rules_dir));
     let groups = group_store.load().unwrap_or_else(|e| {

@@ -7492,6 +7492,29 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /plugins/{id}/removal:
+    get:
+      operationId: previewPluginRemoval
+      summary: What uninstalling a plugin would do
+      description: |
+        Changes nothing. Lists the devices uninstalling the plugin deletes and
+        the automations that use them. Those automations are turned off on
+        uninstall, each left with a `DELETED:<device id>` placeholder and an
+        `automation` alert until it is pointed at another device
+        (`POST /automations/repoint`) or deleted.
+
+        Requires the `plugins:read` scope.
+      tags: [plugins]
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/PluginId"
+      responses:
+        "200":
+          description: "`{plugin_id, devices: [{device_id, name}], automations: [{id, name, enabled}]}`"
+        "404":
+          description: No such plugin, and no devices of it.
+
   /plugins/{id}/start:
     post:
       operationId: startPlugin
@@ -10952,10 +10975,15 @@ components:
       properties:
         id:
           type: string
-          description: Stable while the condition lasts — `wet:{device}`, `rule:{rule}:{device}`, `plugin:{plugin}:{topic}:{device}[:{key}]`.
+          description: Stable while the condition lasts — `wet:{device}`, `rule:{rule}:{device}`, `plugin:{plugin}:{topic}:{device}[:{key}]`, `automation:{automation}`.
         kind:
           type: string
-          enum: [wet, smoke, carbon_monoxide, offline, jammed, low_battery, rule, plugin]
+          enum: [wet, smoke, carbon_monoxide, offline, jammed, low_battery, rule, plugin, automation]
+          description: |
+            `automation`: an automation turned off because a device it used
+            was removed. `key` is the automation's id and `device_id` the
+            (first) removed device. It clears once the automation is pointed
+            at another device or deleted.
         device_id:
           type: string
         rule_id:
@@ -11099,7 +11127,7 @@ components:
       properties:
         kind:
           type: string
-          enum: [wet, smoke, carbon_monoxide, offline, jammed, low_battery, rule, plugin]
+          enum: [wet, smoke, carbon_monoxide, offline, jammed, low_battery, rule, plugin, automation]
         plugin_id:
           type: string
           description: |
@@ -11158,7 +11186,7 @@ components:
           readOnly: true
         kind:
           type: string
-          enum: [wet, smoke, carbon_monoxide, offline, jammed, low_battery, rule, plugin]
+          enum: [wet, smoke, carbon_monoxide, offline, jammed, low_battery, rule, plugin, automation]
           description: Only this kind; every kind when left out.
         device_id:
           type: string

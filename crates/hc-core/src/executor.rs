@@ -1777,12 +1777,18 @@ fn run_single_action(
                                     }
                                 }
                             };
+                            // A rule switched off stops waiting at once, as
+                            // its other waits do, rather than at the timeout.
+                            let wait = until_exit(&ctx.exit_flag, wait);
                             tokio::time::timeout(Duration::from_secs(timeout_secs), wait)
                                 .await
                                 .is_ok()
                         }
                     }
                 };
+                if ctx.exit_flag.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
                 debug!(rule = %ctx.rule_name, alert = %alert.id, cleared, "action: WaitAlertCleared");
                 if !cleared && !otherwise.is_empty() {
                     execute_actions_inner(otherwise, Arc::clone(&ctx), snapshot, call_depth)
@@ -2911,6 +2917,34 @@ mod alert_step_tests {
             .unwrap()
             .unwrap();
         assert!(!ctx.exit_flag.load(Ordering::SeqCst));
+    }
+
+    /// Switched off (its device removed, say) while waiting: the run ends at
+    /// once instead of at the timeout, and `otherwise` doesn't run.
+    #[tokio::test]
+    async fn a_stopped_run_stops_waiting_for_an_alert() {
+        let a = update("a", "wled_1");
+        let (ctx, bus) = ctx_with(vec![a.clone()], Some(&a));
+        let mut rx = bus.subscribe();
+        let step = Action::WaitAlertCleared {
+            alert_id: None,
+            timeout_secs: 3600,
+            otherwise: vec![Action::PressAlert { alert_id: None }],
+        };
+        let run = tokio::spawn(execute_actions_inner(
+            vec![step],
+            Arc::clone(&ctx),
+            DeviceSnapshot::new(),
+            0,
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        ctx.exit_flag.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("stopped waiting")
+            .unwrap()
+            .unwrap();
+        assert!(commands(&mut rx).is_empty(), "otherwise ran");
     }
 
     #[tokio::test]

@@ -1689,6 +1689,10 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
                 .delete(handlers::deregister_plugin)
                 .patch(handlers::patch_plugin),
         )
+        .route(
+            "/plugins/{id}/removal",
+            get(handlers::plugin_removal_preview),
+        )
         .route("/plugins/{id}/start", post(handlers::start_plugin))
         .route("/plugins/{id}/stop", post(handlers::stop_plugin))
         .route("/plugins/{id}/restart", post(handlers::restart_plugin))

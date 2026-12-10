@@ -1081,16 +1081,9 @@ pub async fn delete_device(
     }
 
     // Nullify references to this device in all rule files, then return a summary.
-    let affected_rules = if let Some(rfs) = &s.rule_file_store {
-        match crate::rule_file_store::nullify_device_refs(&rfs.dir, &id, &devices_before_delete) {
-            Ok(names) => names,
-            Err(e) => {
-                tracing::warn!(device_id = %id, error = %e, "delete_device: failed to nullify rule refs");
-                vec![]
-            }
-        }
-    } else {
-        vec![]
+    let affected_rules = match &s.rule_file_store {
+        Some(rfs) => rfs.device_removed(&id, devices_before_delete).await,
+        None => vec![],
     };
 
     (
@@ -1255,20 +1248,9 @@ pub async fn bulk_delete_devices(
             Ok(true) => {
                 deleted += 1;
                 if let Some(rfs) = &s.rule_file_store {
-                    match crate::rule_file_store::nullify_device_refs(
-                        &rfs.dir,
-                        id,
-                        &devices_before_delete,
-                    ) {
-                        Ok(names) => {
-                            for name in names {
-                                if !affected_rules.contains(&name) {
-                                    affected_rules.push(name);
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(device_id = %id, error = %e, "bulk_delete_devices: failed to nullify rule refs")
+                    for name in rfs.device_removed(id, devices_before_delete.clone()).await {
+                        if !affected_rules.contains(&name) {
+                            affected_rules.push(name);
                         }
                     }
                 }
@@ -4981,13 +4963,9 @@ async fn remove_plugin_devices(s: &AppState, plugin_id: &str) -> (usize, Vec<Str
                     }),
                 });
                 if let Some(rfs) = &s.rule_file_store {
-                    if let Ok(names) =
-                        crate::rule_file_store::nullify_device_refs(&rfs.dir, id, &devices_before)
-                    {
-                        for name in names {
-                            if !affected_rules.contains(&name) {
-                                affected_rules.push(name);
-                            }
+                    for name in rfs.device_removed(id, devices_before.clone()).await {
+                        if !affected_rules.contains(&name) {
+                            affected_rules.push(name);
                         }
                     }
                 }
@@ -4999,6 +4977,73 @@ async fn remove_plugin_devices(s: &AppState, plugin_id: &str) -> (usize, Vec<Str
         }
     }
     (deleted, target_ids, affected_rules)
+}
+
+/// `GET /api/v1/plugins/{id}/removal` — what uninstalling the plugin would
+/// do, before anyone confirms it: the devices it deletes and the automations
+/// that use them, which are turned off and left with a placeholder to point
+/// at another device. Changes nothing.
+pub async fn plugin_removal_preview(
+    State(s): State<AppState>,
+    _: PluginsRead,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let devices = match s.store.list_devices().await {
+        Ok(d) => d,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let its: Vec<&DeviceState> = devices.iter().filter(|d| d.plugin_id == id).collect();
+    let known = s.plugins.read().await.contains_key(&id);
+    if !known && its.is_empty() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "plugin not found" })),
+        )
+            .into_response();
+    }
+    let ids: Vec<String> = its.iter().map(|d| d.device_id.clone()).collect();
+    let automations = match &s.rule_file_store {
+        Some(rfs) => {
+            let (dir, ids, all) = (rfs.dir.clone(), ids.clone(), devices.clone());
+            match tokio::task::spawn_blocking(move || {
+                crate::rule_file_store::rules_naming(&dir, &ids, &all)
+            })
+            .await
+            {
+                Ok(Ok(found)) => found,
+                Ok(Err(e)) => {
+                    tracing::warn!(plugin_id = %id, error = %e, "removal preview: rules not read");
+                    Vec::new()
+                }
+                Err(e) => {
+                    tracing::warn!(plugin_id = %id, error = %e, "removal preview: rules not read");
+                    Vec::new()
+                }
+            }
+        }
+        None => Vec::new(),
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "plugin_id": id,
+            "devices": its
+                .iter()
+                .map(|d| json!({ "device_id": d.device_id, "name": d.effective_name() }))
+                .collect::<Vec<_>>(),
+            "automations": automations
+                .into_iter()
+                .map(|(rule_id, name, enabled)| json!({ "id": rule_id, "name": name, "enabled": enabled }))
+                .collect::<Vec<_>>(),
+        })),
+    )
+        .into_response()
 }
 
 /// `DELETE /api/v1/plugins/:id` — **full uninstall** (Phase A).
@@ -5743,21 +5788,10 @@ pub async fn delete_plugin_devices(
             Ok(true) => {
                 deleted += 1;
                 if let Some(rfs) = &s.rule_file_store {
-                    if let Ok(names) = crate::rule_file_store::nullify_device_refs(
-                        &rfs.dir,
-                        id,
-                        &devices_before_delete,
-                    ) {
-                        for name in names {
-                            if !affected_rules.contains(&name) {
-                                affected_rules.push(name);
-                            }
+                    for name in rfs.device_removed(id, devices_before_delete.clone()).await {
+                        if !affected_rules.contains(&name) {
+                            affected_rules.push(name);
                         }
-                    } else {
-                        tracing::warn!(
-                            device_id = %id,
-                            "delete_plugin_devices: failed to nullify rule refs"
-                        );
                     }
                 }
             }

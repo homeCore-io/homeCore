@@ -41,6 +41,10 @@ pub enum AlertKind {
     /// A plugin's, about one of its devices or itself; `plugin_id` and
     /// `topic` say which.
     Plugin,
+    /// An automation turned off because a device it used was removed.
+    /// `key` is the automation's id; `device_id` the (first) removed device.
+    /// Clears when it is pointed at another device, or deleted.
+    Automation,
 }
 
 impl AlertKind {
@@ -54,6 +58,7 @@ impl AlertKind {
             AlertKind::LowBattery => "low_battery",
             AlertKind::Rule => "rule",
             AlertKind::Plugin => "plugin",
+            AlertKind::Automation => "automation",
         }
     }
 }

@@ -383,6 +383,7 @@ pub(crate) mod tests {
                 Event::DeviceRemoved {
                     timestamp: now(),
                     device_id: "light.kitchen".into(),
+                    removed: None,
                 },
             ),
             (

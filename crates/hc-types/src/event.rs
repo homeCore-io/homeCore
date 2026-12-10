@@ -163,6 +163,10 @@ pub enum Event {
     DeviceRemoved {
         timestamp: DateTime<Utc>,
         device_id: String,
+        /// The record as it was, for what in core must follow it (rules
+        /// naming the device by name). Never sent to clients.
+        #[serde(skip)]
+        removed: Option<std::sync::Arc<DeviceState>>,
     },
     /// Something about a device other than what it reports changed: its name
     /// or name override, its room, its type, `ui_hint`, `security`, icon,

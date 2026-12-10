@@ -618,6 +618,8 @@ impl StateStore {
     }
 
     pub async fn delete_device(&self, device_id: &str) -> Result<bool> {
+        // As it was, for what follows the removal (rules naming it by name).
+        let record = self.devices.get_shared(device_id);
         let store = Arc::clone(&self.devices);
         let id = device_id.to_string();
         let removed = tokio::task::spawn_blocking(move || store.delete(&id)).await??;
@@ -630,6 +632,7 @@ impl StateStore {
             self.announce(|| Event::DeviceRemoved {
                 timestamp: chrono::Utc::now(),
                 device_id: device_id.to_string(),
+                removed: record,
             });
         }
         Ok(removed)

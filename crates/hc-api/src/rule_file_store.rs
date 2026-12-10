@@ -36,11 +36,98 @@ fn is_rule_file(path: &Path) -> bool {
 #[derive(Clone)]
 pub struct RuleFileStore {
     pub dir: PathBuf,
+    /// Recent device removals and the rules each turned off: see
+    /// [`RuleFileStore::device_removed`].
+    removals: std::sync::Arc<tokio::sync::Mutex<Removals>>,
 }
+
+/// Device id → when its rules were followed, and which were turned off.
+type Removals = std::collections::HashMap<String, (std::time::Instant, Vec<String>)>;
+
+/// How long a removal's answer is kept for the other caller of the pair.
+const REMOVAL_MEMORY: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl RuleFileStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            removals: Default::default(),
+        }
+    }
+
+    /// A device left: every rule naming it gets a `DELETED:<id>` placeholder,
+    /// is turned off and says why. Returns those rules, by name.
+    ///
+    /// Two callers can see one removal: the handler that removed the device
+    /// (which answers with the list) and [`Self::follow_removals`], which
+    /// covers every other way a device goes (a plugin unregistering it, a
+    /// mode deleted). Whichever comes second gets the first one's answer, so
+    /// the rewrite happens once and the handler's list is right either way.
+    /// `devices` is the house as it was, the device included, so a rule
+    /// naming it by name is found.
+    pub async fn device_removed(&self, device_id: &str, devices: Vec<DeviceState>) -> Vec<String> {
+        let mut removals = self.removals.lock().await;
+        removals.retain(|_, (at, _)| at.elapsed() < REMOVAL_MEMORY);
+        if let Some((_, names)) = removals.get(device_id) {
+            return names.clone();
+        }
+        let (dir, id) = (self.dir.clone(), device_id.to_string());
+        let names = match tokio::task::spawn_blocking(move || {
+            nullify_device_refs(&dir, &id, &devices)
+        })
+        .await
+        {
+            Ok(Ok(names)) => names,
+            Ok(Err(e)) => {
+                tracing::warn!(device_id, error = %e, "rules naming a removed device were not updated");
+                Vec::new()
+            }
+            Err(e) => {
+                tracing::warn!(device_id, error = %e, "rules naming a removed device were not updated");
+                Vec::new()
+            }
+        };
+        removals.insert(
+            device_id.to_string(),
+            (std::time::Instant::now(), names.clone()),
+        );
+        names
+    }
+
+    /// Follow every device removal announced on `bus`, whatever removed it.
+    pub fn follow_removals(&self, bus: &hc_core::EventBus, store: hc_state::StateStore) {
+        let me = self.clone();
+        let mut rx = bus.subscribe();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(hc_types::event::Event::DeviceRemoved {
+                        device_id, removed, ..
+                    }) => {
+                        let mut devices = store.list_devices().await.unwrap_or_default();
+                        if let Some(d) = removed {
+                            devices.push((*d).clone());
+                        }
+                        let off = me.device_removed(&device_id, devices).await;
+                        if !off.is_empty() {
+                            tracing::warn!(
+                                device_id = %device_id,
+                                rules = ?off,
+                                "Automations turned off: they used a device that was removed"
+                            );
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        tracing::warn!(
+                            "rules: missed {n} events; a rule naming a device removed meanwhile \
+                             is held off when it is next loaded, but keeps the device's id"
+                        );
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
     }
 
     /// Serialize `rule` and write it to the appropriate `.ron` file.
@@ -301,6 +388,41 @@ pub fn nullify_device_refs(
     }
 
     Ok(affected)
+}
+
+/// The rules that name any of `device_ids` (by id or by name), as
+/// `(id, name, enabled)`: what removing them would turn off. Reads only.
+pub fn rules_naming(
+    dir: &Path,
+    device_ids: &[String],
+    devices: &[DeviceState],
+) -> Result<Vec<(Uuid, String, bool)>> {
+    if !dir.exists() || device_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir)
+        .with_context(|| format!("scanning rules directory {}", dir.display()))?
+    {
+        let path = entry?.path();
+        if !is_rule_file(&path) {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(rule) = parse_rule_file(&path, &content) else {
+            continue;
+        };
+        if device_ids
+            .iter()
+            .any(|id| rule_references_device(&rule, id, devices))
+        {
+            out.push((rule.id, rule.name, rule.enabled));
+        }
+    }
+    out.sort_by(|a, b| a.1.cmp(&b.1));
+    Ok(out)
 }
 
 /// Point every rule that names `from` — as it is, or as the `DELETED:from`
@@ -609,5 +731,131 @@ mod tests {
                 other => panic!("unexpected {other:?}"),
             }
         }
+    }
+    /// A device removed outside the API (its plugin unregistering it, a mode
+    /// deleted) turns its rules off too, including one naming it by name,
+    /// and the API caller of the same removal gets the same list.
+    #[tokio::test]
+    async fn rules_follow_a_device_out_however_it_goes() {
+        use super::{Rule, RuleFileStore};
+        use hc_types::device::DeviceState;
+
+        let rule = |name: &str, device: &str| -> Rule {
+            serde_json::from_value(serde_json::json!({
+                "id": uuid::Uuid::new_v4(),
+                "name": name,
+                "enabled": true,
+                "priority": 0,
+                "tags": [],
+                "trigger": { "DeviceStateChanged": { "device_id": device, "attribute": "on" } },
+                "actions": [],
+            }))
+            .unwrap()
+        };
+        let base = std::env::temp_dir().join(format!("hc_rule_follow_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(base.join("rules")).unwrap();
+        let state = hc_state::StateStore::open(
+            &base.join("state.redb").to_string_lossy(),
+            &base.join("history.sqlite").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let bus = hc_core::EventBus::new(64);
+        {
+            let bus = bus.clone();
+            state.on_change(move |e| {
+                let _ = bus.publish(e);
+            });
+        }
+        let rules = RuleFileStore::new(base.join("rules"));
+        rules.write_rule(&rule("By id", "lamp_1")).unwrap();
+        rules.write_rule(&rule("By name", "Hall Lamp")).unwrap();
+        rules.write_rule(&rule("Unrelated", "fan_1")).unwrap();
+        state
+            .upsert_device(&DeviceState::new("lamp_1", "Hall Lamp", "plugin.demo"))
+            .await
+            .unwrap();
+        state
+            .upsert_device(&DeviceState::new("fan_1", "Fan", "plugin.demo"))
+            .await
+            .unwrap();
+        rules.follow_removals(&bus, state.clone());
+        // Let the listener subscribe.
+        tokio::task::yield_now().await;
+
+        // Removed the way a plugin's unregister does: the store only.
+        assert!(state.delete_device("lamp_1").await.unwrap());
+        let mut off = Vec::new();
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            off = hc_core::rule_loader::load_all(&rules.dir)
+                .unwrap()
+                .into_iter()
+                .filter(|r| !r.enabled)
+                .map(|r| r.name)
+                .collect::<Vec<_>>();
+            if off.len() == 2 {
+                break;
+            }
+        }
+        off.sort();
+        assert_eq!(off, ["By id", "By name"]);
+        let unrelated = hc_core::rule_loader::load_all(&rules.dir)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.name == "Unrelated")
+            .unwrap();
+        assert!(unrelated.enabled);
+
+        // The API's own call for the same removal gets the same answer,
+        // though the listener got there first.
+        let mut again = rules.device_removed("lamp_1", Vec::new()).await;
+        again.sort();
+        assert_eq!(again, ["By id", "By name"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    /// The uninstall preview lists the rules a plugin's devices would turn
+    /// off, by id or by name, and writes nothing.
+    #[test]
+    fn the_rules_a_removal_would_turn_off_are_listed_untouched() {
+        use super::{rules_naming, Rule, RuleFileStore};
+        use hc_types::device::DeviceState;
+
+        let rule = |name: &str, device: &str| -> Rule {
+            serde_json::from_value(serde_json::json!({
+                "id": uuid::Uuid::new_v4(),
+                "name": name,
+                "enabled": true,
+                "priority": 0,
+                "tags": [],
+                "trigger": { "DeviceStateChanged": { "device_id": device, "attribute": "on" } },
+                "actions": [],
+            }))
+            .unwrap()
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = RuleFileStore::new(dir.path());
+        store.write_rule(&rule("Zed", "hue_1")).unwrap();
+        store.write_rule(&rule("Alpha", "Desk Lamp")).unwrap();
+        store.write_rule(&rule("Other", "fan_1")).unwrap();
+        let devices = vec![
+            DeviceState::new("hue_1", "Hall", "plugin.hue"),
+            DeviceState::new("hue_2", "Desk Lamp", "plugin.hue"),
+            DeviceState::new("fan_1", "Fan", "plugin.other"),
+        ];
+        let before = hc_core::rule_loader::load_all(dir.path()).unwrap();
+        let found = rules_naming(
+            dir.path(),
+            &["hue_1".to_string(), "hue_2".to_string()],
+            &devices,
+        )
+        .unwrap();
+        let names: Vec<&str> = found.iter().map(|(_, n, _)| n.as_str()).collect();
+        assert_eq!(names, ["Alpha", "Zed"]);
+        let after = hc_core::rule_loader::load_all(dir.path()).unwrap();
+        assert_eq!(
+            before.iter().filter(|r| r.enabled).count(),
+            after.iter().filter(|r| r.enabled).count()
+        );
     }
 }

@@ -66,6 +66,8 @@ pub struct AlertsHandle {
     wake: Arc<Notify>,
     /// Commands awaiting confirmation: see [`crate::command_confirm`].
     commands: crate::command_confirm::CommandConfirm,
+    /// The automations as written, for those a removed device turned off.
+    automations: Arc<std::sync::OnceLock<Arc<crate::RuleSet>>>,
 }
 
 impl Default for AlertsHandle {
@@ -81,6 +83,7 @@ impl Default for AlertsHandle {
             ),
             plugins,
             wake,
+            automations: Default::default(),
         }
     }
 }
@@ -288,6 +291,13 @@ impl AlertsHandle {
                 .then(b.raised_at.cmp(&a.raised_at))
         });
         out
+    }
+
+    /// Watch these automations (as written) for ones a removed device turned
+    /// off: see [`automations_off`].
+    pub fn watch_automations(&self, rules: Arc<crate::RuleSet>) {
+        let _ = self.automations.set(rules);
+        self.wake.notify_one();
     }
 
     /// The time rules changed: work the alerts out again now.
@@ -572,6 +582,9 @@ async fn run(
         after.extend(from_plugins(&devices, &plugins, &topics, &before, now));
         after.extend(plugins_down(&plugins.down, &before, now));
         after.extend(crate::plugin_health::alerts(&plugins, &before, now));
+        if let Some(automations) = handle.automations.get() {
+            after.extend(automations_off(&automations.read().await, &before, now));
+        }
         unignored(&mut after, &ignores, now);
         if let Ok(mut acks) = handle.acks.write() {
             acks.retain(|id, _| after.contains_key(id));
@@ -980,6 +993,57 @@ pub fn from_plugins(
     out
 }
 
+/// Automations a removed device turned off: each names the device by a
+/// `DELETED:<id>` placeholder (see `hc_api::rule_file_store`) until someone
+/// points it at another device or deletes it, and is off until then. One
+/// alert per automation, kept from when it was first raised.
+pub fn automations_off(
+    rules: &[hc_types::rule::Rule],
+    active: &BTreeMap<String, Alert>,
+    now: DateTime<Utc>,
+) -> BTreeMap<String, Alert> {
+    let mut out = BTreeMap::new();
+    for rule in rules {
+        let mut gone: Vec<String> = Vec::new();
+        for r in crate::rule_resolver::device_refs(rule) {
+            if let Some(id) = r.strip_prefix(hc_types::alert::DELETED_RULE) {
+                if !gone.iter().any(|g| g == id) {
+                    gone.push(id.to_string());
+                }
+            }
+        }
+        let Some(first) = gone.first().cloned() else {
+            continue;
+        };
+        let which = match gone.as_slice() {
+            [one] => format!("{one}, which was removed"),
+            many => format!("{}, which were removed", many.join(", ")),
+        };
+        let reason = format!("Off: it used {which}. Choose another device for it, or delete it.");
+        let id = format!("automation:{}", rule.id);
+        out.insert(
+            id.clone(),
+            Alert {
+                raised_at: active.get(&id).map(|a| a.raised_at).unwrap_or(now),
+                id,
+                kind: AlertKind::Automation,
+                device_id: first,
+                rule_id: None,
+                message: format!("{} is off: it used {which}", rule.name),
+                reason,
+                severity: AlertSeverity::Warning,
+                acknowledged: None,
+                plugin_id: None,
+                topic: None,
+                key: Some(rule.id.to_string()),
+                action: None,
+                device_plugin_id: None,
+            },
+        );
+    }
+    out
+}
+
 /// A plugin's name for a person, from its id: `plugin.wled` → `WLED` would
 /// need a registry; `Wled` is what can be said without one.
 pub fn plugin_name(plugin_id: &str) -> String {
@@ -1022,6 +1086,51 @@ fn lower_first(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_automation_a_removed_device_turned_off_is_an_alert_until_fixed() {
+        let rule = |name: &str, devices: &[&str]| -> hc_types::rule::Rule {
+            serde_json::from_value(serde_json::json!({
+                "id": uuid::Uuid::new_v4(),
+                "name": name,
+                "enabled": false,
+                "priority": 0,
+                "trigger": { "DeviceStateChanged": { "device_id": devices[0], "attribute": "on" } },
+                "conditions": devices[1..].iter().map(|d| serde_json::json!({
+                    "DeviceState": { "device_id": d, "attribute": "on", "op": "Eq", "value": true }
+                })).collect::<Vec<_>>(),
+                "actions": [],
+            }))
+            .unwrap()
+        };
+        let broken = rule(
+            "Hall at night",
+            &["DELETED:lamp_1", "DELETED:lamp_2", "DELETED:lamp_1"],
+        );
+        let fine = rule("Porch", &["porch_1"]);
+        let now = Utc::now();
+        let out = automations_off(&[broken.clone(), fine], &BTreeMap::new(), now);
+        assert_eq!(out.len(), 1);
+        let a = &out[&format!("automation:{}", broken.id)];
+        assert_eq!(a.kind, AlertKind::Automation);
+        assert_eq!(a.device_id, "lamp_1");
+        assert_eq!(a.key.as_deref(), Some(broken.id.to_string().as_str()));
+        assert!(
+            a.message
+                .starts_with("Hall at night is off: it used lamp_1, lamp_2, which were removed"),
+            "{}",
+            a.message
+        );
+
+        // Kept from when it was raised.
+        let later = now + chrono::Duration::minutes(5);
+        let again = automations_off(std::slice::from_ref(&broken), &out, later);
+        assert_eq!(again[&a.id].raised_at, now);
+
+        // Pointed at another device: gone.
+        let fixed = rule("Hall at night", &["lamp_3"]);
+        assert!(automations_off(&[fixed], &out, later).is_empty());
+    }
     use chrono::Duration as Span;
     use hc_types::alert::same;
     use serde_json::json;
