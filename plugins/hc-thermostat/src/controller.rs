@@ -844,6 +844,64 @@ impl Controller {
         }
     }
 
+    /// Sensors with no reading yet and switches with no on/off yet. A plugin
+    /// that only sends partial updates (YoLink) leaves nothing retained on
+    /// the broker, so until its next report what homeCore holds is read
+    /// instead (`current.rs`).
+    pub fn unheard(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .used_ids()
+            .into_iter()
+            .filter(|id| !self.candidates.contains_key(id))
+            .filter(|id| {
+                let sensor = self.is_sensor(id);
+                let switch = self.is_actuator(id);
+                (sensor && self.readings.get(id).and_then(|r| r.at).is_none())
+                    || (switch && self.seen.get(id).and_then(|s| s.on).is_none())
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// What homeCore holds for a device this plugin hasn't heard from: its
+    /// attributes and when it last spoke (`last_seen`), which a reading keeps
+    /// as its age, so a sensor quiet for hours is still stale. Ignored once
+    /// the device has spoken over MQTT, which is newer.
+    pub fn on_current(
+        &mut self,
+        device_id: &str,
+        payload: &Value,
+        last_seen: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) {
+        if !self.unheard().iter().any(|id| id == device_id) {
+            return;
+        }
+        let has_reading = self
+            .therms
+            .values()
+            .filter(|t| t.cfg.sensor_device_ids.iter().any(|s| s == device_id))
+            .any(|t| payload.get(&t.cfg.sensor_attribute).is_some());
+        if has_reading {
+            if let Some(at) = last_seen.filter(|at| *at <= now) {
+                self.readings.entry(device_id.to_string()).or_default().at = Some(at);
+            }
+        }
+        // As a retained copy: its age is the one just set, not now.
+        self.on_state_retained(device_id, payload, true, now);
+    }
+
+    fn is_sensor(&self, id: &str) -> bool {
+        self.therms
+            .values()
+            .any(|t| t.cfg.sensor_device_ids.iter().any(|s| s == id))
+    }
+
+    fn is_actuator(&self, id: &str) -> bool {
+        self.therms.values().any(|t| t.cfg.actuator_device_id == id)
+    }
+
     fn on_sensor_state(
         &mut self,
         device_id: &str,
@@ -2756,6 +2814,51 @@ actuator_device_id = "den_ac"
         assert!(c.t("g").stale && !c.t("g").calling);
         c.tick(at(4 * 3600 + 5));
         assert_eq!(sent(&c.take_effects(), "h"), [false]);
+    }
+
+    /// A sensor that only sends partial updates leaves the broker nothing to
+    /// keep: what homeCore holds is taken, with the age it has there.
+    #[test]
+    fn a_sensor_the_broker_kept_nothing_for_is_read_from_homecore() {
+        let mut c = house();
+        assert!(c.unheard().contains(&"garage_temp".to_string()));
+        assert!(c.unheard().contains(&"heater".to_string()));
+        // Last spoke 10 minutes before now.
+        c.on_current(
+            "garage_temp",
+            &json!({"temperature": 3.0, "humidity": 50.0}),
+            Some(at(-600)),
+            at(0),
+        );
+        c.on_current("heater", &json!({"on": false}), Some(at(-60)), at(0));
+        assert!(!c.unheard().contains(&"garage_temp".to_string()));
+        assert!(!c.unheard().contains(&"heater".to_string()));
+        c.start(at(0));
+        assert!(!c.t("garage").stale);
+        assert_eq!(
+            sent(&c.take_effects(), "heater"),
+            [true],
+            "3 °C under 7 °C: heat"
+        );
+        // Its age is the one homeCore gave: stale 2 h after it last spoke,
+        // not 2 h after it was read.
+        c.tick(at(7200 - 600 + 5));
+        assert!(c.t("garage").stale);
+    }
+
+    /// Once a device has spoken over MQTT, what homeCore held is older news.
+    #[test]
+    fn what_mqtt_said_wins_over_homecore() {
+        let mut c = house();
+        temp(&mut c, "garage_temp", 9.0, 0);
+        c.on_current(
+            "garage_temp",
+            &json!({"temperature": 3.0}),
+            Some(at(-600)),
+            at(1),
+        );
+        assert_eq!(c.readings["garage_temp"].value, Some(9.0));
+        assert!(!c.unheard().contains(&"garage_temp".to_string()));
     }
 
     /// Hold: a different target for a while, then back by itself.
