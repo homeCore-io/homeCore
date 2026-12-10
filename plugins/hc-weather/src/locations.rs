@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, PartialEq)]
 pub struct Place {
     pub id: String,
+    /// Its device: `<instance>.<id>` (`weather.home`), from [`device_id`].
+    pub device_id: String,
     pub name: String,
     pub latitude: f64,
     pub longitude: f64,
@@ -25,10 +27,27 @@ pub struct Place {
     pub alerts: Alerts,
 }
 
-impl Place {
-    pub fn device_id(&self) -> String {
-        format!("weather_{}", self.id)
-    }
+/// A place's device id: the configured id is the local id, as it is
+/// (`home` → `weather.home`). An id outside the local-id rule (`a-z 0-9 _ -`,
+/// starting with a letter or digit, at most 64) is refused rather than
+/// rewritten, since rules and history are keyed to it: the error names the
+/// id to use instead, when there is one.
+pub fn device_id(publisher: &plugin_sdk_rs::DevicePublisher, id: &str) -> Result<String, String> {
+    publisher
+        .device_id(id)
+        .map_err(|_| match plugin_sdk_rs::local_id(&[id]) {
+            Some(s) => {
+                format!("its id \"{id}\" can't name a device (only a-z, 0-9, _ and -); use \"{s}\"")
+            }
+            None => format!("its id \"{id}\" can't name a device (only a-z, 0-9, _ and -)"),
+        })
+}
+
+/// TRANSITION(plugin-identity): the id a place's device had before ids
+/// carried the instance (`weather_home`), sent as `previous_id` so core
+/// renames it with its rules and history. Goes with the per-device rename.
+pub fn previous_id(id: &str) -> String {
+    format!("weather_{id}")
 }
 
 /// Which service's warnings, if any.
@@ -281,6 +300,30 @@ pub async fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The house's place (`sandbox/replica/house/devices.json`: `weather_home`).
+    #[test]
+    fn new_and_previous_ids_for_the_house() {
+        let publisher = plugin_sdk_rs::DevicePublisher::test_instance("plugin.weather");
+        assert_eq!(device_id(&publisher, "home").as_deref(), Ok("weather.home"));
+        assert_eq!(previous_id("home"), "weather_home");
+        assert_eq!(
+            device_id(&publisher, "lake-house_2").as_deref(),
+            Ok("weather.lake-house_2")
+        );
+    }
+
+    /// A configured id outside the local-id rule is refused, never rewritten,
+    /// and the refusal says what to use.
+    #[test]
+    fn an_id_that_cant_name_a_device_is_refused() {
+        let publisher = plugin_sdk_rs::DevicePublisher::test_instance("plugin.weather");
+        let e = device_id(&publisher, "Lake House").unwrap_err();
+        assert!(e.contains("\"lake_house\""), "{e}");
+        assert!(device_id(&publisher, "").is_err());
+        assert!(device_id(&publisher, "a.b").is_err());
+        assert!(device_id(&publisher, &"x".repeat(65)).is_err());
+    }
 
     #[test]
     fn a_name_found() {
