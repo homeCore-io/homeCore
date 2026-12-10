@@ -845,7 +845,11 @@ impl DevicePublisher {
             known.insert(device_id);
             // TRANSITION(plugin-identity): the old id is renamed by core, not
             // a device this plugin still has (reconcile would remove it).
-            if let Some(prev) = hardware.and_then(|h| h.previous_id.as_deref()) {
+            if let Some(prev) = hardware
+                .and_then(|h| h.previous_id.as_deref())
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && *p != device_id)
+            {
                 known.remove(prev);
             }
         }
@@ -1995,7 +1999,11 @@ impl PluginClient {
             known.insert(device_id);
             // TRANSITION(plugin-identity): the old id is renamed by core, not
             // a device this plugin still has (reconcile would remove it).
-            if let Some(prev) = hardware.and_then(|h| h.previous_id.as_deref()) {
+            if let Some(prev) = hardware
+                .and_then(|h| h.previous_id.as_deref())
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && *p != device_id)
+            {
                 known.remove(prev);
             }
         }
