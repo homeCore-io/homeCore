@@ -246,7 +246,7 @@ mod tests {
         // Example: unsupported effect error
         let event = json!({
             "plugin_id": "plugin.hue",
-            "device_id": "hue_bridge1_light_1",
+            "device_id": "hue.bridge1_l1",
             "operation": "set_light_state",
             "success": false,
             "error": "effect 'unknown' not supported for this light",
@@ -264,7 +264,7 @@ mod tests {
         // Example: gradient not supported
         let gradient_event = json!({
             "plugin_id": "plugin.hue",
-            "device_id": "hue_bridge1_light_2",
+            "device_id": "hue.bridge1_l2",
             "operation": "set_light_state",
             "success": false,
             "error": "gradient_points not supported for this light",
@@ -284,7 +284,7 @@ mod tests {
     fn validates_identify_field_value_semantics() {
         let invalid_event = json!({
             "plugin_id": "plugin.hue",
-            "device_id": "hue_bridge1_light_3",
+            "device_id": "hue.bridge1_l3",
             "operation": "set_light_state",
             "success": false,
             "error": "identify must be true when provided",
@@ -303,7 +303,7 @@ mod tests {
     #[test]
     fn validates_device_registration_payload() {
         let registration = json!({
-            "device_id": "hue_bridge1_light_1",
+            "device_id": "hue.bridge1_l1",
             "plugin_id": "plugin.hue",
             "name": "Bedroom Light",
             "device_type": "light",
@@ -347,7 +347,7 @@ mod tests {
     fn validates_empty_light_command_rejection() {
         let event = json!({
             "plugin_id": "plugin.hue",
-            "device_id": "hue_bridge1_light_1",
+            "device_id": "hue.bridge1_l1",
             "operation": "set_light_state",
             "success": false,
             "error": "empty light command",
@@ -368,7 +368,7 @@ mod tests {
     fn validates_grouped_light_rejects_advanced_fields() {
         let event = json!({
             "plugin_id": "plugin.hue",
-            "device_id": "hue_bridge1_group_1",
+            "device_id": "hue.bridge1_g1",
             "operation": "set_group_state",
             "success": false,
             "error": "grouped_light does not support advanced light fields",

@@ -337,14 +337,14 @@ mod tests {
     fn apply_scene_takes_the_scene_and_an_optional_fade() {
         match parse_homecore_command(json!({
             "action": "apply_scene",
-            "scene_id": "hue_b1_scene_s1",
+            "scene_id": "hue.b1_s1",
             "transition_ms": 800
         })) {
             PluginCommand::ApplySceneToLight {
                 scene_id,
                 transition_ms,
             } => {
-                assert_eq!(scene_id.as_deref(), Some("hue_b1_scene_s1"));
+                assert_eq!(scene_id.as_deref(), Some("hue.b1_s1"));
                 assert_eq!(transition_ms, Some(800));
             }
             other => panic!("expected ApplySceneToLight, got {other:?}"),

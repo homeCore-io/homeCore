@@ -1324,7 +1324,7 @@ mod scene_schema_tests {
         HueScene {
             bridge_id: "b1".into(),
             resource_id: "s1".into(),
-            device_id: "hue_b1_scene_s1".into(),
+            device_id: "hue.b1_s1".into(),
             name: "Relax".into(),
             area: Some("living_room".into()),
             group_kind: Some("room".into()),
@@ -1335,7 +1335,7 @@ mod scene_schema_tests {
             status: Some("inactive".into()),
             dynamic_capable: false,
             smart: false,
-            lights: parse_actions(&raw, |rid| format!("hue_b1_light_{rid}")),
+            lights: parse_actions(&raw, |rid| format!("hue.b1_{rid}")),
         }
     }
 
@@ -1346,7 +1346,7 @@ mod scene_schema_tests {
         let state = scene_state(&relax());
         let lights = state["lights"].as_array().expect("lights");
         assert_eq!(lights.len(), 3);
-        assert_eq!(lights[0]["device_id"], "hue_b1_light_l1");
+        assert_eq!(lights[0]["device_id"], "hue.b1_l1");
         assert_eq!(lights[0]["on"], true);
         assert_eq!(lights[0]["brightness_pct"], json!(56.3));
         assert_eq!(lights[0]["color_temp"], json!(2237));
@@ -1354,10 +1354,7 @@ mod scene_schema_tests {
         assert!(lights[0]["color_hex"].as_str().unwrap().starts_with('#'));
         assert_eq!(lights[1]["brightness_pct"], json!(1.0));
         assert_eq!(lights[1]["color_xy"], json!({ "x": 0.6, "y": 0.35 }));
-        assert_eq!(
-            lights[2],
-            json!({ "device_id": "hue_b1_light_l3", "on": false })
-        );
+        assert_eq!(lights[2], json!({ "device_id": "hue.b1_l3", "on": false }));
         let schema = scene_schema_for(&relax());
         assert_eq!(schema["attributes"]["lights"]["kind"], "json");
         plugin_sdk_rs::conformance::check_device_schema_json(&schema).assert_ok();
