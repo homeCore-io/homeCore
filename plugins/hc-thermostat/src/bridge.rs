@@ -8,10 +8,9 @@
 
 use crate::config::{self, AddRequest, Config};
 use crate::controller::{Controller, Effect};
+use crate::switch::Switcher;
 use chrono::Utc;
-use plugin_sdk_rs::types::{with_command_change_metadata, DeviceChange};
 use plugin_sdk_rs::{DevicePublisher, PluginNotices, PluginStateWriter};
-use rumqttc::{AsyncClient, QoS};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -19,6 +18,9 @@ use tracing::{debug, info, warn};
 
 /// How often holds, quiet sensors, guards and retries are looked at.
 pub const TICK: Duration = Duration::from_secs(10);
+/// How long stopping waits for the last switch commands (a heater's OFF) to
+/// reach homeCore, which kills a plugin 2 s after asking it to stop.
+pub const STOP_DRAIN: Duration = Duration::from_millis(1500);
 
 /// One input for the actor.
 pub enum Event {
@@ -109,7 +111,7 @@ pub const MGMT_ACTIONS: &[&str] = &[
 pub struct Bridge {
     ctl: Controller,
     publisher: DevicePublisher,
-    mqtt: AsyncClient,
+    switcher: Switcher,
     state_writer: PluginStateWriter,
     notices: PluginNotices,
     config_path: String,
@@ -119,7 +121,7 @@ impl Bridge {
     pub fn new(
         ctl: Controller,
         publisher: DevicePublisher,
-        mqtt: AsyncClient,
+        switcher: Switcher,
         state_writer: PluginStateWriter,
         notices: PluginNotices,
         config_path: &str,
@@ -127,7 +129,7 @@ impl Bridge {
         Self {
             ctl,
             publisher,
-            mqtt,
+            switcher,
             state_writer,
             notices,
             config_path: config_path.to_string(),
@@ -182,6 +184,8 @@ impl Bridge {
                     let Some(ev) = ev else { break };
                     if let Some(done) = self.handle(ev).await {
                         self.flush().await;
+                        // The heaters' OFFs reach homeCore before the plugin exits.
+                        self.switcher.drain(STOP_DRAIN).await;
                         let _ = done.send(());
                         break;
                     }
@@ -346,24 +350,18 @@ impl Bridge {
                     }
                 }),
             Effect::PublishState { device_id, state } => p.publish_state(&device_id, &state).await,
+            // The switch is another plugin's device, whose command topic this
+            // plugin may not publish to: through homeCore's API, on the
+            // switcher's own task, in order.
             Effect::Command { actuator, payload } => {
-                let payload =
-                    with_command_change_metadata(payload, &DeviceChange::homecore("thermostat"));
-                info!(actuator = %actuator, on = ?payload.get("on"), "Switch command");
-                let topic = switch_topic(&actuator);
-                match serde_json::to_vec(&payload) {
-                    // At least once: a lost OFF is a heater left running.
-                    Ok(bytes) => self
-                        .mqtt
-                        .publish(topic, QoS::AtLeastOnce, false, bytes)
-                        .await
-                        .map_err(Into::into),
-                    Err(e) => Err(e.into()),
-                }
+                self.switcher.command(&actuator, payload);
+                Ok(())
             }
             Effect::Alerts { device_id, alerts } => p.set_alerts(&device_id, &alerts).await,
             Effect::PluginAlerts(alerts) => p.set_plugin_alerts(&alerts).await,
-            Effect::Notices(n) => {
+            Effect::Notices(mut n) => {
+                // The switcher's notice stands until the switcher clears it.
+                n.extend(self.switcher.notice());
                 self.notices.set(n);
                 Ok(())
             }
@@ -400,13 +398,6 @@ impl Bridge {
             warn!(error = %e, "Couldn't carry out a thermostat effect");
         }
     }
-}
-
-/// Where a switch's commands go. The switch is another plugin's device: its
-/// topic follows its id, in its instance's branch (`zwave.39` →
-/// `homecore/devices/zwave/39/cmd`) or flat for an id from before instances.
-pub fn switch_topic(actuator: &str) -> String {
-    hc_types::device_id::device_topic(actuator, "cmd")
 }
 
 /// A refusal's kind, for `plugin_command_result`.
@@ -470,14 +461,6 @@ mod tests {
                 "{a}"
             );
         }
-    }
-
-    /// A switch is commanded on its own topic: in its instance's branch for
-    /// a new id, flat for one from before instances.
-    #[test]
-    fn switch_commands_follow_the_switch_id() {
-        assert_eq!(switch_topic("zwave.39"), "homecore/devices/zwave/39/cmd");
-        assert_eq!(switch_topic("zwave_39"), "homecore/devices/zwave_39/cmd");
     }
 
     #[test]

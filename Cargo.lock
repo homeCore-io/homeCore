@@ -2008,7 +2008,7 @@ dependencies = [
  "hc-time",
  "hc-types",
  "plugin-sdk-rs",
- "rumqttc",
+ "reqwest",
  "schemars",
  "serde",
  "serde_json",

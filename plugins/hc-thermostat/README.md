@@ -201,39 +201,29 @@ Numbers past their maximum are brought down to it (a notice says so).
 Edits from the page change only the `[[thermostat]]` list, in place — comments
 and the connection settings stay as they were.
 
-## MQTT access
+## How it switches
 
-A thermostat reads and switches devices it doesn't own. On the embedded broker
-these are informational; with an external Mosquitto they are enforced
-(`hc-cli broker generate-mosquitto-config`):
+A thermostat's switch is another plugin's device, and a plugin may not publish
+to another plugin's command topic on either broker. So it switches through
+homeCore's REST API, `PATCH /api/v1/devices/{switch}/state` with the on or off
+payload (`{"on": true}`, or the entry's `actuator_on_cmd` /
+`actuator_off_cmd`), and homeCore checks, records and confirms each command like
+any other. It shows in the event log as a command from the API made by the
+plugin's key.
 
-```toml
-[[broker.clients]]
-id        = "plugin.thermostat"
-password  = "{bcrypt_hash}"
-allow_pub = [
-  "homecore/devices/thermostat/#",            # its devices: state, availability, schema, alerts
-  "homecore/devices/+/+/cmd",                 # on and off to the switches
-  "homecore/devices/+/cmd",                   # ...and to switches with ids from before instances
-  "homecore/plugins/plugin.thermostat/#",     # register, status, heartbeat, capabilities, notices, alerts, logs, state/set
-  "homecore/events/plugin_command_result",
-]
-allow_sub = [
-  "homecore/devices/thermostat/+/cmd",        # its commands
-  "homecore/devices/thermostat/+/state",      # its own retained state, at start
-  "homecore/devices/+/+/state",               # the sensors and switches
-  "homecore/devices/+/+/state/partial",
-  "homecore/devices/+/+/availability",        # whether they are online
-  "homecore/devices/+/+/schema",              # the units their readings are in
-  "homecore/devices/+/state",                 # the same, for ids from before instances
-  "homecore/devices/+/state/partial",
-  "homecore/devices/+/availability",
-  "homecore/devices/+/schema",
-  "homecore/plugins/plugin.thermostat/manage/cmd",
-  "homecore/plugins/plugin.thermostat/state", # learned state
-  "homecore/system/tz",
-]
-```
+The plugin's manifest asks for one scope, `devices:command`: enough to command
+a device, not to rename, move or delete one. homeCore mints the key after
+every start of the plugin and sends it to the plugin; there is nothing to set
+up. Until the key has arrived (or if homeCore granted one without
+`devices:command`, or refused it), nothing is switched: the last on or off for
+each switch is kept, the `api_access_missing` notice says why, and the kept
+commands are sent as soon as access arrives. A command homeCore can't take
+(the switch unknown, homeCore not answering within 5 s) is logged, and the
+thermostat asks again like any switch that didn't confirm, raising
+`actuator_not_responding` after 30 s.
+
+Reading the sensors and switches stays on MQTT, which the login homeCore makes
+for every plugin allows on both brokers; it needs no `[[broker.clients]]` entry.
 
 ## Upgrading from 0.1.17
 
@@ -276,8 +266,9 @@ enabled = true
 
 Shown on the plugin page: `no_thermostats_configured`, one
 `config_entry_skipped:<id>` per entry that can't run (with the fix),
-`config_value_capped:<id>`, and `short_cycle_unguarded:<id>` for an AC with no
-guards.
+`config_value_capped:<id>`, `short_cycle_unguarded:<id>` for an AC with no
+guards, and `api_access_missing` while homeCore hasn't granted the API access
+it switches with (see How it switches).
 
 ## License
 

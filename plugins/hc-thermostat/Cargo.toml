@@ -19,11 +19,10 @@ path = "src/main.rs"
 [dependencies]
 schemars           = { version = "1", optional = true }
 plugin-sdk-rs      = { path = "../../sdk/rust" }
-# Device ids and topics of the sensors and switches it reads and commands
-# (`device_id::device_topic`), which belong to other plugins.
+# Device ids of the sensors and switches it reads and commands
+# (`hc_types::device_id`), which belong to other plugins.
 hc-types           = { path = "../../crates/hc-types" }
 tokio              = { version = "1",   features = ["full"] }
-rumqttc            = "0.25"
 serde              = { version = "1",   features = ["derive"] }
 serde_json         = "1"
 toml               = "1"
@@ -36,6 +35,8 @@ chrono             = { version = "0.4", features = ["serde"] }
 flate2             = "1"
 hc-time            = { path = "../../crates/hc-time" }
 toml_edit          = "0.22"
+# On and off to the switches go through homeCore's REST API (`src/switch.rs`).
+reqwest            = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
