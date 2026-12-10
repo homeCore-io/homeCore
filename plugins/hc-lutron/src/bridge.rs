@@ -22,7 +22,7 @@ use crate::lip::protocol::{
     PHANTOM_LED_COMPONENT_OFFSET,
 };
 use plugin_sdk_rs::types::PluginNotice;
-use plugin_sdk_rs::{DevicePublisher, PluginNotices, PluginStateWriter};
+use plugin_sdk_rs::{DeviceHardware, DevicePublisher, PluginNotices, PluginStateWriter};
 
 // ---------------------------------------------------------------------------
 // Bridge
@@ -709,7 +709,7 @@ impl Bridge {
             debug!(hc_id, button, "set_button_name: unchanged");
             return;
         }
-        let delta = crate::labels::delta(&hc_id, button, name.as_deref());
+        let delta = crate::labels::delta(&dev.config.local_id(), button, name.as_deref());
         if let Err(e) = self.state_writer.persist(&delta).await {
             // Said on the keypad anyway; it is lost at the next restart.
             warn!(hc_id, button, error = %e, "Failed to keep the button name");
@@ -722,10 +722,26 @@ impl Bridge {
     /// after start, then whenever it changes. Republishes each keypad whose
     /// names changed.
     async fn adopt_button_names(&mut self, doc: &serde_json::Value) {
+        // TRANSITION(plugin-identity): names kept under the old device ids
+        // move to the local ids, once. Used at once; core sends the document
+        // back with them moved.
+        let migrated;
+        let doc = match crate::labels::migrate_old_keys(doc) {
+            Some(change) => {
+                if let Err(e) = self.state_writer.persist(&change).await {
+                    warn!(error = %e, "Failed to move button names to the new device ids");
+                } else {
+                    info!("Button names moved to the new device ids");
+                }
+                migrated = crate::labels::merged(doc, &change);
+                &migrated
+            }
+            None => doc,
+        };
         let mut all = crate::labels::from_doc(doc);
         let mut changed = Vec::new();
         for (id, dev) in self.devices.iter_mut() {
-            let labels = all.remove(&dev.hc_id).unwrap_or_default();
+            let labels = all.remove(&dev.config.local_id()).unwrap_or_default();
             if labels != dev.button_labels {
                 dev.button_labels = labels;
                 changed.push(*id);
@@ -799,12 +815,14 @@ impl Bridge {
         for dev in self.devices.values() {
             if let Err(e) = self
                 .publisher
-                .register_device_full(
+                .register_device_detailed(
                     &dev.hc_id,
                     &dev.config.name,
                     Some(dev.homecore_device_type()),
                     dev.config.area.as_deref(),
                     None,
+                    // TRANSITION(plugin-identity): the id it had, for core to rename.
+                    Some(&DeviceHardware::new().previously(dev.config.previous_id())),
                 )
                 .await
             {
@@ -847,7 +865,15 @@ impl Bridge {
         for scene in &self.scenes {
             if let Err(e) = self
                 .publisher
-                .register_device_full(&scene.hc_id, &scene.config.name, Some("scene"), None, None)
+                .register_device_detailed(
+                    &scene.hc_id,
+                    &scene.config.name,
+                    Some("scene"),
+                    None,
+                    None,
+                    // TRANSITION(plugin-identity): the id it had, for core to rename.
+                    Some(&DeviceHardware::new().previously(scene.config.previous_id())),
+                )
                 .await
             {
                 warn!(hc_id = %scene.hc_id, error = %e, "Failed to re-register scene");
@@ -889,12 +915,14 @@ impl Bridge {
         for tc in &self.time_clocks {
             if let Err(e) = self
                 .publisher
-                .register_device_full(
+                .register_device_detailed(
                     &tc.hc_id,
                     &tc.config.name,
                     Some("timeclock_event"),
                     tc.config.area.as_deref(),
                     None,
+                    // TRANSITION(plugin-identity): the id it had, for core to rename.
+                    Some(&DeviceHardware::new().previously(tc.config.previous_id())),
                 )
                 .await
             {
@@ -1179,7 +1207,7 @@ mod action_style_tests {
             normalise_action_style(&json!({"action": "press_button", "button": "2"})),
             json!({"press_button": 2})
         );
-        let dev = DeviceEntry::new(cfg);
+        let dev = DeviceEntry::new(cfg, "lutron.72".into());
         let led = normalise_action_style(&json!({"action": "set_led", "button": 3, "state": "2"}));
         assert_eq!(dev.translate_command(&led, 0.0), vec!["#DEVICE,72,83,9,2"]);
         // The key form older automations used still works.

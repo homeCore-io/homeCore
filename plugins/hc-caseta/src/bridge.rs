@@ -109,7 +109,7 @@ impl Bridge {
         // A Pico's layout taught by an earlier press, unless its settings
         // have changed since.
         for dev in devices.iter_mut().filter(|d| d.kind == DeviceKind::Pico) {
-            if let Some(b) = memory.learned_for(&dev.hc_id, &dev.config.buttons) {
+            if let Some(b) = memory.learned_for(&dev.config.local_id(), &dev.config.buttons) {
                 dev.buttons = b;
             }
         }
@@ -183,7 +183,8 @@ impl Bridge {
                     Some(dev.homecore_device_type()),
                     dev.config.area.as_deref(),
                     None,
-                    Some(&hardware),
+                    // TRANSITION(plugin-identity): the id it had, for core to rename.
+                    Some(&hardware.clone().previously(dev.config.previous_id())),
                 )
                 .await
             {
@@ -220,7 +221,8 @@ impl Bridge {
                     Some("scene"),
                     scene.config.area.as_deref(),
                     None,
-                    Some(&hardware),
+                    // TRANSITION(plugin-identity): the id it had, for core to rename.
+                    Some(&hardware.clone().previously(scene.previous_id.clone())),
                 )
                 .await
             {
@@ -291,10 +293,13 @@ impl Bridge {
         if let Some(cat) = crate::schema::button_catalogue(dev) {
             let _ = self.publisher.publish_state_partial(&dev.hc_id, &cat).await;
         }
-        let learned = self.memory.learned_buttons.contains_key(&dev.hc_id)
+        let learned = self
+            .memory
+            .learned_buttons
+            .contains_key(&dev.config.local_id())
             && self
                 .memory
-                .learned_for(&dev.hc_id, &dev.config.buttons)
+                .learned_for(&dev.config.local_id(), &dev.config.buttons)
                 .is_some();
         let assumed = dev.config.buttons.is_empty() && !learned;
         let (hc_id, labels) = (dev.hc_id.clone(), dev.buttons_with_labels());
@@ -810,7 +815,7 @@ impl Bridge {
             }
             dev.buttons = next.clone();
             self.memory.learned_buttons.insert(
-                dev.hc_id.clone(),
+                dev.config.local_id(),
                 Learned {
                     buttons: next,
                     over: dev.config.buttons.clone(),
@@ -1302,16 +1307,19 @@ mod optimistic_tests {
     use serde_json::json;
 
     fn dev(kind: DeviceKind) -> DeviceEntry {
-        DeviceEntry::new(DeviceConfig {
-            integration_id: 7,
-            name: "Test".into(),
-            kind: Some(kind),
-            area: None,
-            fade_secs: None,
-            invert_position: false,
-            buttons: vec![],
-            button_names: vec![],
-        })
+        DeviceEntry::new(
+            DeviceConfig {
+                integration_id: 7,
+                name: "Test".into(),
+                kind: Some(kind),
+                area: None,
+                fade_secs: None,
+                invert_position: false,
+                buttons: vec![],
+                button_names: vec![],
+            },
+            "caseta.7".into(),
+        )
         .expect("a device")
     }
 

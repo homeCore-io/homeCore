@@ -11,7 +11,8 @@ use crate::lip::protocol::{cmd_set_level, cmd_shade_action};
 
 pub struct DeviceEntry {
     pub config: DeviceConfig,
-    /// `caseta_{integration_id}`
+    /// The device id: `<instance>.<integration_id>` (`caseta.9`), from the
+    /// SDK's `device_id`.
     pub hc_id: String,
     /// Resolved at construction — an entry only exists for a configured kind.
     pub kind: DeviceKind,
@@ -145,9 +146,9 @@ pub fn fan_speed_level(speed: &str) -> Option<f64> {
 impl DeviceEntry {
     /// `None` when the row has no `kind` yet — an imported device the operator
     /// has not classified. The caller reports it rather than failing outright.
-    pub fn new(config: DeviceConfig) -> Option<Self> {
+    /// `hc_id` is the device id the SDK built from `config.local_id()`.
+    pub fn new(config: DeviceConfig, hc_id: String) -> Option<Self> {
         let kind = config.kind.clone()?;
-        let hc_id = format!("caseta_{}", config.integration_id);
         let buttons = if kind == DeviceKind::Pico {
             configured_buttons(&config)
         } else {
@@ -383,14 +384,21 @@ impl DeviceEntry {
 /// A phantom button on the Smart Bridge, published to homeCore as a scene.
 pub struct SceneEntry {
     pub config: SceneConfig,
-    /// `caseta_scene_{name_slug}` — of the name it had when first seen; see
-    /// [`scene_ids`].
+    /// The device id: `<instance>.scene_<bridge>_<button>` (`caseta.scene_1_3`).
     pub hc_id: String,
+    /// TRANSITION(plugin-identity): the id it had before ids carried their
+    /// instance (see [`previous_scene_ids`]), sent as `previous_id`.
+    pub previous_id: String,
 }
 
 impl SceneEntry {
-    pub fn with_id(config: SceneConfig, hc_id: String) -> Self {
-        Self { config, hc_id }
+    /// `hc_id` is the device id the SDK built from `config.local_id()`.
+    pub fn new(config: SceneConfig, hc_id: String, previous_id: String) -> Self {
+        Self {
+            config,
+            hc_id,
+            previous_id,
+        }
     }
 }
 
@@ -399,18 +407,18 @@ pub fn scene_key(cfg: &SceneConfig) -> String {
     format!("{}:{}", cfg.bridge_id, cfg.button_component)
 }
 
-/// Each scene's device id, keyed by its phantom button rather than its name.
+/// TRANSITION(plugin-identity): each scene's id from before ids carried their
+/// instance, to send as `previous_id`, by exactly the old rule. Goes with the
+/// transition layer, and `Memory::scene_ids` with it.
 ///
-/// The id was always `caseta_scene_{slug of the name}`, so renaming a scene
-/// in the Lutron app (and re-importing) made a new device and stranded every
-/// automation on the old one. Now the id a button was first given is
-/// remembered (`known`, `bridge_id:button` → id) and kept through renames;
-/// a button seen for the first time gets the slug of its name, which is what
-/// every existing scene already has — so nothing changes id on upgrade. Two
-/// buttons whose names slug alike get the button number added to the second.
+/// The old id was `caseta_scene_{slug of the name}` of the name a phantom
+/// button had when the plugin first saw it, remembered (`known`,
+/// `bridge_id:button` → id) and kept through renames; a button seen for the
+/// first time got the slug of its name, and two buttons whose names slug
+/// alike got the button number added to the second.
 ///
 /// Returns the ids, in `scenes` order, and the map to remember.
-pub fn scene_ids(
+pub fn previous_scene_ids(
     scenes: &[SceneConfig],
     known: &std::collections::BTreeMap<String, String>,
 ) -> (Vec<String>, std::collections::BTreeMap<String, String>) {
@@ -429,7 +437,7 @@ pub fn scene_ids(
             let id = match known.get(&key) {
                 Some(id) => id.clone(),
                 None => {
-                    let mut id = s.hc_id();
+                    let mut id = s.old_slug_id();
                     if taken.contains(&id) {
                         id = format!("{id}_{}", s.button_component);
                     }
@@ -450,30 +458,36 @@ mod tests {
     use serde_json::json;
 
     fn dev(kind: DeviceKind) -> DeviceEntry {
-        DeviceEntry::new(DeviceConfig {
-            integration_id: 7,
-            name: "Test".into(),
-            kind: Some(kind),
-            area: None,
-            fade_secs: None,
-            invert_position: false,
-            buttons: vec![],
-            button_names: vec![],
-        })
+        DeviceEntry::new(
+            DeviceConfig {
+                integration_id: 7,
+                name: "Test".into(),
+                kind: Some(kind),
+                area: None,
+                fade_secs: None,
+                invert_position: false,
+                buttons: vec![],
+                button_names: vec![],
+            },
+            "caseta.7".into(),
+        )
         .expect("a device")
     }
 
     fn pico(buttons: Vec<u32>, names: Vec<&str>) -> DeviceEntry {
-        DeviceEntry::new(DeviceConfig {
-            integration_id: 9,
-            name: "Remote".into(),
-            kind: Some(DeviceKind::Pico),
-            area: None,
-            fade_secs: None,
-            invert_position: false,
-            buttons,
-            button_names: names.into_iter().map(String::from).collect(),
-        })
+        DeviceEntry::new(
+            DeviceConfig {
+                integration_id: 9,
+                name: "Remote".into(),
+                kind: Some(DeviceKind::Pico),
+                area: None,
+                fade_secs: None,
+                invert_position: false,
+                buttons,
+                button_names: names.into_iter().map(String::from).collect(),
+            },
+            "caseta.9".into(),
+        )
         .expect("a Pico")
     }
 
@@ -557,17 +571,38 @@ mod tests {
         }
     }
 
-    /// The house's four scenes keep the ids their automations use, and a
-    /// rename in the Lutron app keeps the id it had.
+    /// A scene's id is its phantom button, so a rename keeps it; a device's
+    /// is its integration ID. Both valid local ids as they are.
     #[test]
-    fn scene_ids_survive_upgrade_and_rename() {
+    fn ids_are_the_bridge_numbers() {
+        let s = scene("Sonos Play", 3);
+        assert_eq!(s.local_id(), "scene_1_3");
+        assert_eq!(scene("Speakers Play", 3).local_id(), "scene_1_3");
+        let other_bridge = SceneConfig {
+            bridge_id: 2,
+            ..scene("Sonos Play", 3)
+        };
+        assert_eq!(other_bridge.local_id(), "scene_2_3");
+        let d = pico(vec![], vec![]);
+        assert_eq!(d.config.local_id(), "9");
+        assert_eq!(d.config.previous_id(), "caseta_9");
+        for local in [s.local_id(), d.config.local_id()] {
+            assert_eq!(plugin_sdk_rs::local_id(&[&local]).as_deref(), Some(&*local));
+        }
+    }
+
+    /// TRANSITION(plugin-identity): the previous ids are exactly the old rule.
+    /// The house's four scenes get the ids their automations use, and a
+    /// rename in the Lutron app keeps the remembered one.
+    #[test]
+    fn previous_scene_ids_follow_the_old_rule() {
         let house = [
             scene("Solstice Lights Off", 2),
             scene("Solstice Lights On", 1),
             scene("Sonos Play", 3),
             scene("Sonos Stop", 4),
         ];
-        let (ids, known) = scene_ids(&house, &Default::default());
+        let (ids, known) = previous_scene_ids(&house, &Default::default());
         assert_eq!(
             ids,
             [
@@ -578,7 +613,7 @@ mod tests {
             ]
         );
         let renamed = [scene("Speakers Play", 3), scene("Sonos Play", 9)];
-        let (ids, _) = scene_ids(&renamed, &known);
+        let (ids, _) = previous_scene_ids(&renamed, &known);
         assert_eq!(
             ids[0], "caseta_scene_sonos_play",
             "renamed, same button, same id"

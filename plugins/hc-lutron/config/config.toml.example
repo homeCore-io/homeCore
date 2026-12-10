@@ -105,7 +105,8 @@ area           = "office"
 # main_repeater_id is almost always 1 — verify in RadioStar programming software.
 # button_component is the phantom button number assigned in RadioStar.
 #
-# homeCore device ID: lutron_scene_{name_slug}
+# homeCore device ID: lutron.scene_{main_repeater_id}_{button_component}
+# (the phantom button, so renaming the scene keeps its id)
 # ---------------------------------------------------------------------------
 [[scenes]]
 name             = "Movie Mode"

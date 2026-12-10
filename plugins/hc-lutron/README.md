@@ -18,6 +18,23 @@ Bridges Lutron RadioRA2 devices into homeCore via the Lutron Integration Protoco
 | `vcrx` | `vcrx` | VCRX receiver with button outputs and CCI contact closure inputs |
 | `cco_pulsed` | `scene` | Momentary contact closure output, `activate` only |
 
+## Device ids
+
+Every id is the plugin's instance and a local id built from the repeater's
+own numbers, so renaming anything in RadioStar keeps it:
+
+| Kind | Id | Example |
+|---|---|---|
+| device (dimmer, keypad, Pico, …) | `<instance>.<integration ID>` | `lutron.72` |
+| timeclock event | `<instance>.tc_<timeclock ID>_<event index>` | `lutron.tc_1_3` |
+| scene | `<instance>.scene_<main repeater ID>_<phantom button>` | `lutron.scene_1_5` |
+
+One instance talks to one main repeater; a second repeater is a second
+instance (`lutron-2.72`). Devices registered under the earlier ids
+(`lutron_72`, `lutron_tc_1_3`, `lutron_scene_<name>`) are renamed to these by
+homeCore, with their automations and history, the first time this version
+registers them; the household's button names move with them.
+
 ## What devices report and take
 
 The names are homeCore's shared device vocabulary (`hc_types::device_vocabulary`).

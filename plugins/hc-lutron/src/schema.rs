@@ -900,7 +900,7 @@ mod output_schema_tests {
             .collect();
         assert_eq!(offered, FAN_SPEEDS);
 
-        let dev = DeviceEntry::new(cfg(DeviceKind::FanControl));
+        let dev = DeviceEntry::new(cfg(DeviceKind::FanControl), "lutron.1".into());
         for speed in FAN_SPEEDS {
             assert!(
                 !dev.translate_command(&json!({ "speed": speed }), 0.0)
@@ -921,7 +921,7 @@ mod output_schema_tests {
         assert_eq!(attrs["speed_pct"]["unit"], "%");
         assert_eq!(attrs["on"]["writable"], true);
 
-        let dev = DeviceEntry::new(cfg(DeviceKind::FanControl));
+        let dev = DeviceEntry::new(cfg(DeviceKind::FanControl), "lutron.1".into());
         assert!(!dev
             .translate_command(&json!({ "speed_pct": 40 }), 0.0)
             .is_empty());
@@ -947,7 +947,7 @@ mod output_schema_tests {
             .collect();
         assert_eq!(ids, ["raise", "lower", "stop"]);
 
-        let dev = DeviceEntry::new(cfg(DeviceKind::Shade));
+        let dev = DeviceEntry::new(cfg(DeviceKind::Shade), "lutron.1".into());
         for verb in ids {
             assert!(
                 !dev.translate_command(&json!({ verb: true }), 0.0)
@@ -967,7 +967,7 @@ mod output_schema_tests {
         assert_eq!(attrs["occupied"]["writable"], false);
         assert_eq!(attrs["occupied"]["states"]["when_false"]["label"], "vacant");
 
-        let dev = DeviceEntry::new(cfg(DeviceKind::OccupancyGroup));
+        let dev = DeviceEntry::new(cfg(DeviceKind::OccupancyGroup), "lutron.1".into());
         let state = dev.translate_occupancy_state(true);
         assert_eq!(state, json!({"occupied": true}));
     }
@@ -990,7 +990,7 @@ mod output_schema_tests {
         assert_eq!(s["attributes"]["position"]["kind"], "float");
 
         // And every name a dimmer publishes is one it declares.
-        let dev = DeviceEntry::new(cfg(DeviceKind::Dimmer));
+        let dev = DeviceEntry::new(cfg(DeviceKind::Dimmer), "lutron.1".into());
         let state = dev.translate_output_state(42.0).unwrap();
         for k in state.as_object().unwrap().keys() {
             assert!(attrs.contains_key(k), "{k} is published but not declared");
@@ -1037,7 +1037,7 @@ mod output_schema_tests {
         assert!(v["attributes"].as_object().expect("attributes").is_empty());
         assert_eq!(v["actions"][0]["id"], "activate");
 
-        let dev = DeviceEntry::new(cfg(DeviceKind::CcoPulsed));
+        let dev = DeviceEntry::new(cfg(DeviceKind::CcoPulsed), "lutron.1".into());
         assert!(!dev
             .translate_command(&json!({ "activate": true }), 0.0)
             .is_empty());
