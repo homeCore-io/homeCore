@@ -266,10 +266,15 @@ impl Runtime {
 
         // Only now — after a fetch that succeeded — is it safe to retire what
         // is missing from it.
-        let live: HashSet<String> = wanted
+        let mut live: HashSet<String> = wanted
             .iter()
             .filter_map(|t| self.device_id(&t.serial_number))
             .collect();
+        // TRANSITION(plugin-identity): a thermostat whose registration under
+        // its new id failed this poll still has its old id in the SDK's
+        // persisted set; that one is renamed on registration, never retired
+        // as stale.
+        live.extend(wanted.iter().map(|t| device::previous_id(&t.serial_number)));
         match self.publisher.reconcile_devices(live).await {
             Ok(report) => {
                 for id in &report.stale_unregistered {
