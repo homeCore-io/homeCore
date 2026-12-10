@@ -261,13 +261,11 @@ mod tests {
             port: 23,
             ..Default::default()
         };
-        l.kinds.insert("caseta_2".into(), "switch".into());
-        l.kinds.insert("caseta_6".into(), "pico".into());
-        l.order = vec!["caseta_2".into(), "caseta_6".into()];
-        l.scenes.insert(
-            "caseta_scene_sonos_play".into(),
-            ("Sonos Play".into(), 1, 3),
-        );
+        l.kinds.insert("caseta.2".into(), "switch".into());
+        l.kinds.insert("caseta.6".into(), "pico".into());
+        l.order = vec!["caseta.2".into(), "caseta.6".into()];
+        l.scenes
+            .insert("caseta.scene_1_3".into(), ("Sonos Play".into(), 1, 3));
         l
     }
 
@@ -288,7 +286,7 @@ mod tests {
 
         with(&h, |s| {
             s.state = LinkState::Connected;
-            s.dims.insert("caseta_2".into(), 40.0);
+            s.dims.insert("caseta.2".into(), 40.0);
             s.heard.insert(
                 "12".into(),
                 Heard {

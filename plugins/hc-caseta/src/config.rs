@@ -420,9 +420,9 @@ fn default_hold_threshold_ms() -> u64 {
 /// as a physical button would be — the bridge then runs whatever the Lutron
 /// app programmed onto it.
 ///
-/// homeCore device ID: `caseta_scene_{name_slug}` of the name it had when the
-/// plugin first saw it — kept on a rename (see `crate::devices::scene_ids`),
-/// so automations survive the scene being renamed in the Lutron app.
+/// homeCore device ID: `<instance>.scene_{bridge_id}_{button_component}`, the
+/// phantom button, so automations survive the scene being renamed in the
+/// Lutron app.
 /// Commands accepted:  `{"action": "activate"}` (or `{ "activate": true }`)
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -442,8 +442,22 @@ fn default_bridge_id() -> u32 {
 }
 
 impl SceneConfig {
-    /// homeCore device ID: `caseta_scene_{name_slug}`.
-    pub fn hc_id(&self) -> String {
+    /// Local device id: `scene_{bridge_id}_{button_component}`, the phantom
+    /// button the scene lives on (`caseta.scene_1_3`), so renaming the scene
+    /// in the Lutron app keeps its id.
+    pub fn local_id(&self) -> String {
+        numeric_local_id(&[
+            "scene",
+            &self.bridge_id.to_string(),
+            &self.button_component.to_string(),
+        ])
+    }
+
+    /// TRANSITION(plugin-identity): the old id's formula,
+    /// `caseta_scene_{name_slug}`, for a scene whose old id isn't remembered
+    /// (see `crate::devices::previous_scene_ids`). Goes with the transition
+    /// layer.
+    pub fn old_slug_id(&self) -> String {
         let slug = self
             .name
             .to_lowercase()
@@ -526,6 +540,28 @@ pub struct DeviceConfig {
     pub button_names: Vec<String>,
 }
 
+impl DeviceConfig {
+    /// Local device id: the integration ID (`caseta.9`). One instance talks
+    /// to one Smart Bridge, so no hub part; a second bridge is a second
+    /// instance (`caseta-2.9`).
+    pub fn local_id(&self) -> String {
+        numeric_local_id(&[&self.integration_id.to_string()])
+    }
+
+    /// TRANSITION(plugin-identity): the id this device had before ids carried
+    /// their instance, `caseta_{integration_id}`, sent as `previous_id` so
+    /// core renames it. Goes with the transition layer.
+    pub fn previous_id(&self) -> String {
+        format!("caseta_{}", self.integration_id)
+    }
+}
+
+/// A local id made of a word and numbers, which [`plugin_sdk_rs::local_id`]
+/// always accepts.
+fn numeric_local_id(parts: &[&str]) -> String {
+    plugin_sdk_rs::local_id(parts).expect("words and numbers are a valid local id")
+}
+
 #[cfg(all(test, feature = "schema"))]
 mod tests {
 
@@ -598,7 +634,9 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert!(crate::devices::DeviceEntry::new(cfg.devices[0].clone()).is_none());
+        assert!(
+            crate::devices::DeviceEntry::new(cfg.devices[0].clone(), "caseta.2".into()).is_none()
+        );
     }
 
     /// A published descriptor is *authoritative* — the editor renders it

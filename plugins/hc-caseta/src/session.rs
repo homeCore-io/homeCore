@@ -284,11 +284,11 @@ mod tests {
     fn an_error_belongs_to_the_oldest_line_waiting() {
         let now = Instant::now();
         let mut f = InFlight::default();
-        f.push(Sent::command("caseta_99", "on", None), 1, now);
-        f.push(Sent::command("caseta_2", "on", None), 1, now);
+        f.push(Sent::command("caseta.99", "on", None), 1, now);
+        f.push(Sent::command("caseta.2", "on", None), 1, now);
         f.error("the bridge doesn't know that integration ID");
         let first = f.prompt().expect("answered");
-        assert_eq!(first.hc_id.as_deref(), Some("caseta_99"));
+        assert_eq!(first.hc_id.as_deref(), Some("caseta.99"));
         assert!(first.error.is_some());
         let second = f.prompt().expect("answered");
         assert!(second.error.is_none());
@@ -301,7 +301,7 @@ mod tests {
     fn a_command_of_two_lines_is_done_with_its_last() {
         let now = Instant::now();
         let mut f = InFlight::default();
-        f.push(Sent::command("caseta_scene_x", "activate", None), 2, now);
+        f.push(Sent::command("caseta.scene_1_9", "activate", None), 2, now);
         f.error("refused");
         assert!(f.prompt().is_none(), "one line still to go");
         let s = f.prompt().expect("done");
@@ -316,7 +316,7 @@ mod tests {
         let mut f = InFlight::default();
         f.push(Sent::keepalive(), 1, now);
         f.push(
-            Sent::command("caseta_2", "on", None),
+            Sent::command("caseta.2", "on", None),
             1,
             now + Duration::from_secs(2),
         );

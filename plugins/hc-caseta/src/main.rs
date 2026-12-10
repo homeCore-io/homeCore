@@ -186,35 +186,48 @@ async fn try_start(
     // Skipping it keeps the rest of the house working — the alternative, a hard
     // parse failure, took the whole plugin offline on the first save after an
     // import.
-    let devices: Vec<DeviceEntry> = cfg
-        .devices
-        .iter()
-        .filter_map(|d| {
-            let entry = DeviceEntry::new(d.clone());
-            if entry.is_none() {
-                warn!(
-                    integration_id = d.integration_id,
-                    name = %d.name,
-                    "Skipping device with no kind set — choose one in Devices to enable it"
-                );
-            }
-            entry
-        })
-        .collect();
+    //
+    // Every id is `<instance>.<local id>`, the instance from the SDK. A local
+    // id is made of numbers, so the only way this fails is an instance core
+    // can't use, and then nothing could be registered anyway.
+    let mut devices: Vec<DeviceEntry> = Vec::with_capacity(cfg.devices.len());
+    for d in &cfg.devices {
+        match DeviceEntry::new(d.clone(), publisher.device_id(&d.local_id())?) {
+            Some(entry) => devices.push(entry),
+            None => warn!(
+                integration_id = d.integration_id,
+                name = %d.name,
+                "Skipping device with no kind set — choose one in Devices to enable it"
+            ),
+        }
+    }
 
-    // Scenes keep the id their phantom button was first given, through
-    // renames in the Lutron app.
     let memory_path = memory::Memory::path_for(config_path);
     let mut memory = memory::Memory::load(&memory_path);
-    let (scene_ids, remembered) = devices::scene_ids(&cfg.scenes, &memory.scene_ids);
+    // TRANSITION(plugin-identity): Pico layouts learned under the old device
+    // ids move to the local ids, once; and each scene's old id, by the old
+    // rule (remembered through renames, else the slug of its name), is sent
+    // as `previous_id`.
+    if memory.migrate_old_ids() {
+        info!("Learned Pico layouts moved to the new device ids");
+    }
+    let (previous_ids, remembered) = devices::previous_scene_ids(&cfg.scenes, &memory.scene_ids);
     memory.scene_ids.extend(remembered);
     memory.save(&memory_path);
+    // A scene's id is its phantom button, so a rename in the Lutron app
+    // keeps it.
     let scenes: Vec<SceneEntry> = cfg
         .scenes
         .iter()
-        .zip(scene_ids)
-        .map(|(s, id)| SceneEntry::with_id(s.clone(), id))
-        .collect();
+        .zip(previous_ids)
+        .map(|(s, previous)| {
+            Ok(SceneEntry::new(
+                s.clone(),
+                publisher.device_id(&s.local_id())?,
+                previous,
+            ))
+        })
+        .collect::<Result<_>>()?;
 
     // What the page lists, from the settings: each device's kind and each
     // scene's button. Readable by anyone who can see devices, unlike the

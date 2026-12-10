@@ -349,7 +349,7 @@ mod output_schema_tests {
     }
 
     fn ent(kind: DeviceKind) -> DeviceEntry {
-        DeviceEntry::new(cfg(kind)).expect("a device")
+        DeviceEntry::new(cfg(kind), "caseta.5".into()).expect("a device")
     }
 
     /// The mirror of the declaration: every speed offered is one the command
@@ -365,7 +365,8 @@ mod output_schema_tests {
             .collect();
         assert_eq!(offered, FAN_SPEEDS);
 
-        let dev = DeviceEntry::new(cfg(DeviceKind::FanControl)).expect("a device");
+        let dev =
+            DeviceEntry::new(cfg(DeviceKind::FanControl), "caseta.5".into()).expect("a device");
         for speed in FAN_SPEEDS {
             assert!(
                 !dev.translate_command(&json!({ "speed": speed }), 0.0)
@@ -406,7 +407,7 @@ mod output_schema_tests {
             .collect();
         assert_eq!(ids, ["raise", "lower", "stop"]);
 
-        let dev = DeviceEntry::new(cfg(DeviceKind::Shade)).expect("a device");
+        let dev = DeviceEntry::new(cfg(DeviceKind::Shade), "caseta.5".into()).expect("a device");
         for verb in ids {
             assert!(
                 !dev.translate_command(&json!({ verb: true }), 0.0)
@@ -426,7 +427,8 @@ mod output_schema_tests {
         assert_eq!(attrs["occupied"]["writable"], false);
         assert_eq!(attrs["occupied"]["states"]["when_false"]["label"], "vacant");
 
-        let dev = DeviceEntry::new(cfg(DeviceKind::OccupancySensor)).expect("a device");
+        let dev = DeviceEntry::new(cfg(DeviceKind::OccupancySensor), "caseta.5".into())
+            .expect("a device");
         assert_eq!(
             dev.translate_occupancy_state(true),
             json!({"occupied": true})
@@ -443,7 +445,7 @@ mod output_schema_tests {
         assert_eq!(attrs["brightness_pct"]["kind"], "float");
         assert_eq!(attrs["transition_ms"]["unit"], "ms");
         assert_eq!(attrs["transition_ms"]["writable"], true);
-        let dev = DeviceEntry::new(cfg(DeviceKind::Dimmer)).expect("a device");
+        let dev = DeviceEntry::new(cfg(DeviceKind::Dimmer), "caseta.5".into()).expect("a device");
         for k in dev
             .translate_output_state(42.0)
             .unwrap()
@@ -489,16 +491,19 @@ mod tests {
     use super::*;
 
     fn pico(buttons: Vec<u32>) -> DeviceEntry {
-        DeviceEntry::new(DeviceConfig {
-            integration_id: 5,
-            name: "Kitchen Pico".into(),
-            kind: Some(DeviceKind::Pico),
-            area: None,
-            fade_secs: None,
-            invert_position: false,
-            buttons,
-            button_names: vec![],
-        })
+        DeviceEntry::new(
+            DeviceConfig {
+                integration_id: 5,
+                name: "Kitchen Pico".into(),
+                kind: Some(DeviceKind::Pico),
+                area: None,
+                fade_secs: None,
+                invert_position: false,
+                buttons,
+                button_names: vec![],
+            },
+            "caseta.5".into(),
+        )
         .expect("a Pico")
     }
 
