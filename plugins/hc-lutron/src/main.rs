@@ -9,7 +9,7 @@ mod ui_actions;
 
 use anyhow::Result;
 use plugin_sdk_rs::types::PluginNotice;
-use plugin_sdk_rs::{PluginClient, PluginConfig};
+use plugin_sdk_rs::{DeviceHardware, PluginClient, PluginConfig};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -269,23 +269,41 @@ async fn try_start(
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // --- Build device and scene registries -----------------------------------
+    // Every id is `<instance>.<local id>`, the instance from the SDK. A local
+    // id is made of numbers, so the only way this fails is an instance core
+    // can't use, and then nothing could be registered anyway.
     let devices: Vec<DeviceEntry> = cfg
         .devices
         .iter()
-        .map(|d| DeviceEntry::new(d.clone()))
-        .collect();
+        .map(|d| {
+            Ok(DeviceEntry::new(
+                d.clone(),
+                publisher.device_id(&d.local_id())?,
+            ))
+        })
+        .collect::<Result<_>>()?;
 
     let scenes: Vec<SceneEntry> = cfg
         .scenes
         .iter()
-        .map(|s| SceneEntry::new(s.clone()))
-        .collect();
+        .map(|s| {
+            Ok(SceneEntry::new(
+                s.clone(),
+                publisher.device_id(&s.local_id())?,
+            ))
+        })
+        .collect::<Result<_>>()?;
 
     let time_clocks: Vec<TimeclockEntry> = cfg
         .time_clocks
         .iter()
-        .map(|tc| TimeclockEntry::new(tc.clone()))
-        .collect();
+        .map(|tc| {
+            Ok(TimeclockEntry::new(
+                tc.clone(),
+                publisher.device_id(&tc.local_id())?,
+            ))
+        })
+        .collect::<Result<_>>()?;
     let current_ids: Vec<String> = devices
         .iter()
         .map(|dev| dev.hc_id.clone())
@@ -296,12 +314,14 @@ async fn try_start(
     // Registration uses DevicePublisher (not PluginClient, which is consumed).
     for dev in &devices {
         if let Err(e) = publisher
-            .register_device_full(
+            .register_device_detailed(
                 &dev.hc_id,
                 &dev.config.name,
                 Some(dev.homecore_device_type()),
                 dev.config.area.as_deref(),
                 None,
+                // TRANSITION(plugin-identity): the id it had, for core to rename.
+                Some(&DeviceHardware::new().previously(dev.config.previous_id())),
             )
             .await
         {
@@ -318,7 +338,15 @@ async fn try_start(
     // --- Register scenes with homeCore ---------------------------------------
     for scene in &scenes {
         if let Err(e) = publisher
-            .register_device_full(&scene.hc_id, &scene.config.name, Some("scene"), None, None)
+            .register_device_detailed(
+                &scene.hc_id,
+                &scene.config.name,
+                Some("scene"),
+                None,
+                None,
+                // TRANSITION(plugin-identity): the id it had, for core to rename.
+                Some(&DeviceHardware::new().previously(scene.config.previous_id())),
+            )
             .await
         {
             warn!(hc_id = %scene.hc_id, error = %e, "Failed to register scene");
@@ -334,12 +362,14 @@ async fn try_start(
     // --- Register timeclock events with homeCore -----------------------------
     for tc in &time_clocks {
         if let Err(e) = publisher
-            .register_device_full(
+            .register_device_detailed(
                 &tc.hc_id,
                 &tc.config.name,
                 Some("timeclock_event"),
                 tc.config.area.as_deref(),
                 None,
+                // TRANSITION(plugin-identity): the id it had, for core to rename.
+                Some(&DeviceHardware::new().previously(tc.config.previous_id())),
             )
             .await
         {

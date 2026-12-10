@@ -623,6 +623,28 @@ pub struct DeviceConfig {
     pub ccis: Vec<u32>,
 }
 
+impl DeviceConfig {
+    /// Local device id: the integration ID (`lutron.12`). One instance talks
+    /// to one main repeater, so no hub part; a second repeater is a second
+    /// instance (`lutron-2.12`).
+    pub fn local_id(&self) -> String {
+        numeric_local_id(&[&self.integration_id.to_string()])
+    }
+
+    /// TRANSITION(plugin-identity): the id this device had before ids carried
+    /// their instance, `lutron_{integration_id}`, sent as `previous_id` so
+    /// core renames it. Goes with the transition layer.
+    pub fn previous_id(&self) -> String {
+        format!("lutron_{}", self.integration_id)
+    }
+}
+
+/// A local id made of a word and numbers, which [`plugin_sdk_rs::local_id`]
+/// always accepts.
+fn numeric_local_id(parts: &[&str]) -> String {
+    plugin_sdk_rs::local_id(parts).expect("words and numbers are a valid local id")
+}
+
 // ---------------------------------------------------------------------------
 // Timeclock config
 // ---------------------------------------------------------------------------
@@ -634,7 +656,7 @@ pub struct DeviceConfig {
 ///   - Enable/Disable: `#TIMECLOCK,{id},6,{event_index},{1=Enable|2=Disable}`
 ///   - Execute (test trigger): `#TIMECLOCK,{id},5,{event_index}`
 ///
-/// homeCore device ID: `lutron_tc_{timeclock_id}_{event_index}`
+/// homeCore device ID: `<instance>.tc_{timeclock_id}_{event_index}`
 /// State published:    `{ "enabled": true|false }`
 /// Commands accepted:  `{ "enable": true|false }`, `{ "execute": true }`
 #[derive(Debug, Clone, Deserialize)]
@@ -651,7 +673,19 @@ pub struct TimeclockConfig {
 }
 
 impl TimeclockConfig {
-    pub fn hc_id(&self) -> String {
+    /// Local device id: `tc_{timeclock_id}_{event_index}` (`lutron.tc_1_3`).
+    pub fn local_id(&self) -> String {
+        numeric_local_id(&[
+            "tc",
+            &self.timeclock_id.to_string(),
+            &self.event_index.to_string(),
+        ])
+    }
+
+    /// TRANSITION(plugin-identity): the id this event had before ids carried
+    /// their instance, sent as `previous_id` so core renames it. Goes with the
+    /// transition layer.
+    pub fn previous_id(&self) -> String {
         format!("lutron_tc_{}_{}", self.timeclock_id, self.event_index)
     }
 }
@@ -677,8 +711,22 @@ fn default_main_repeater_id() -> u32 {
 }
 
 impl SceneConfig {
-    /// homeCore device ID: `lutron_scene_{name_slug}`.
-    pub fn hc_id(&self) -> String {
+    /// Local device id: `scene_{main_repeater_id}_{button_component}`, the
+    /// phantom button the scene lives on (`lutron.scene_1_5`), so renaming
+    /// the scene in RadioStar keeps its id.
+    pub fn local_id(&self) -> String {
+        numeric_local_id(&[
+            "scene",
+            &self.main_repeater_id.to_string(),
+            &self.button_component.to_string(),
+        ])
+    }
+
+    /// TRANSITION(plugin-identity): the id this scene had before ids carried
+    /// their instance, `lutron_scene_{slug of its name}` from the name it has
+    /// now, sent as `previous_id` so core renames it. Goes with the transition
+    /// layer.
+    pub fn previous_id(&self) -> String {
         let slug = self
             .name
             .to_lowercase()
@@ -850,6 +898,56 @@ mod load_tests {
         .unwrap();
         assert_eq!(cfg.devices.len(), 1);
         assert!(cfg.skipped_devices.is_empty());
+    }
+
+    /// Local ids from the repeater's numbers: a device by its integration ID,
+    /// a timeclock event by clock and event, a scene by the phantom button it
+    /// lives on (not its name, so a rename keeps it). Each is valid as it is,
+    /// and the previous ids are exactly the old formulas (TRANSITION).
+    #[test]
+    fn ids_new_and_previous() {
+        let cfg = Config::parse(
+            r#"
+            [[devices]]
+            integration_id = 72
+            name = "Hallway 6 Button"
+            kind = "keypad"
+
+            [[time_clocks]]
+            timeclock_id = 1
+            event_index = 3
+            name = "Sunset"
+
+            [[scenes]]
+            name = "Ext. Flash"
+            button_component = 5
+
+            [[scenes]]
+            name = "Deck On"
+            main_repeater_id = 2
+            button_component = 17
+            "#,
+        )
+        .unwrap();
+        let d = &cfg.devices[0];
+        assert_eq!(d.local_id(), "72");
+        assert_eq!(d.previous_id(), "lutron_72");
+        let tc = &cfg.time_clocks[0];
+        assert_eq!(tc.local_id(), "tc_1_3");
+        assert_eq!(tc.previous_id(), "lutron_tc_1_3");
+        assert_eq!(cfg.scenes[0].local_id(), "scene_1_5");
+        assert_eq!(cfg.scenes[0].previous_id(), "lutron_scene_ext__flash");
+        assert_eq!(cfg.scenes[1].local_id(), "scene_2_17");
+        assert_eq!(cfg.scenes[1].previous_id(), "lutron_scene_deck_on");
+        for local in [
+            d.local_id(),
+            tc.local_id(),
+            cfg.scenes[0].local_id(),
+            cfg.scenes[1].local_id(),
+        ] {
+            // Already as the SDK would build it: nothing for it to change.
+            assert_eq!(plugin_sdk_rs::local_id(&[&local]).as_deref(), Some(&*local));
+        }
     }
 
     /// The descriptor shows 1 for the repeater ID, so a scene that leaves it
