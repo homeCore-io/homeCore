@@ -12104,7 +12104,8 @@ components:
             Who published what runs under this id: the registry key that
             signed it (`prod-1`), `local` for an uploaded package, `runtime`
             for a placement on a plugin runtime, `declared` for one in
-            homecore.toml. Empty for one installed before publishers were
+            homecore.toml, `runtime-host` for a plugin runtime itself.
+            Empty for one installed before publishers were
             kept (the next install sets it). Absent where plugin install isn't
             configured.
         publisher_label:

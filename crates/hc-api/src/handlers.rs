@@ -5317,6 +5317,8 @@ struct InstalledPublishers {
     /// Core's install records: id → publisher (empty before publishers were kept).
     records: HashMap<String, String>,
     placed: HashSet<String>,
+    /// Runtime hosts: plugin ids that are runtimes, not plugins.
+    runtimes: HashSet<String>,
     /// Every plugin core knows of: declared, installed, placed or connected.
     known: HashSet<String>,
 }
@@ -5337,15 +5339,27 @@ impl InstalledPublishers {
                 .into_iter()
                 .map(|p| p.plugin_id)
                 .collect(),
+            runtimes: s
+                .store
+                .plugin_runtimes()
+                .list()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| r.plugin_id)
+                .collect(),
             known: s.plugins.read().await.keys().cloned().collect(),
         }
     }
 
     /// Who published what runs under `id`, as `GET /plugins` shows it: the
-    /// registry key (`prod-1`), `local`, `runtime` or `declared`; empty for
+    /// registry key (`prod-1`), `local`, `runtime`, `declared`, or
+    /// `runtime-host` for a plugin runtime itself; empty for
     /// one installed before publishers were kept.
     fn publisher_of(&self, id: &str) -> String {
         use crate::plugin_install::Installed;
+        if self.runtimes.contains(id) {
+            return "runtime-host".into();
+        }
         match self.of(id) {
             Installed::Pinned(p) => p,
             Installed::Placed => "runtime".into(),

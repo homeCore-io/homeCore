@@ -151,6 +151,7 @@ pub fn describe_publisher(p: &str) -> String {
         "local" => "an uploaded package".into(),
         "declared" => "homecore.toml (by hand)".into(),
         "runtime" => "homeCore, on a plugin runtime".into(),
+        "runtime-host" => "homeCore (a plugin runtime)".into(),
         key => format!("homeCore (registry key `{key}`)"),
     }
 }
