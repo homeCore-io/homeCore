@@ -1,7 +1,7 @@
 //! Parse Ecowitt `get_livedata_info` JSON response into homeCore device state maps.
 //!
 //! Each top-level key in the response (common_list, rain, co2, ch_aisle, etc.)
-//! produces one or more (device_id, device_type, state_json) entries — with the
+//! produces one or more (local id, device_type, state_json) entries — with the
 //! same device ids, attribute names and units as the custom-server upload
 //! (`form_parser`), so it does not matter to anything downstream which way the
 //! plugin hears its gateway.
@@ -11,17 +11,19 @@ use crate::id_map::{common_id, rain_id, Dest, Quantity};
 use crate::units;
 use serde_json::{json, Map, Value};
 
-/// A parsed device update ready to be published to homeCore.
+/// A parsed device update ready to be published to homeCore. `local_id` is
+/// the device's local id (`weather`, `temp_1`); the registry makes it the
+/// device id with the plugin's instance (`ecowitt.temp_1`).
 #[derive(Debug)]
 pub struct DeviceUpdate {
-    pub device_id: String,
+    pub local_id: String,
     pub device_type: &'static str,
     pub name: String,
     pub state: Value,
 }
 
 /// Parse the full `get_livedata_info` response into device updates.
-pub fn parse_livedata(data: &Value, prefix: &str) -> Vec<DeviceUpdate> {
+pub fn parse_livedata(data: &Value) -> Vec<DeviceUpdate> {
     let mut updates = Vec::new();
 
     let mut weather = Map::new();
@@ -49,7 +51,7 @@ pub fn parse_livedata(data: &Value, prefix: &str) -> Vec<DeviceUpdate> {
 
     if !weather.is_empty() {
         updates.push(DeviceUpdate {
-            device_id: format!("{prefix}_weather"),
+            local_id: "weather".to_string(),
             device_type: "weather_station",
             name: "Weather Station".to_string(),
             state: Value::Object(weather),
@@ -57,14 +59,14 @@ pub fn parse_livedata(data: &Value, prefix: &str) -> Vec<DeviceUpdate> {
     }
     if !indoor.is_empty() {
         updates.push(DeviceUpdate {
-            device_id: format!("{prefix}_indoor"),
+            local_id: "indoor".to_string(),
             device_type: "temperature_sensor",
             name: "Indoor Sensor".to_string(),
             state: Value::Object(indoor),
         });
     }
     if !rain.is_empty() {
-        updates.push(rain_update(prefix, "rain", rain));
+        updates.push(rain_update("rain", rain));
     }
 
     // piezoRain → piezo rain gauge (WS90/WS85)
@@ -72,14 +74,14 @@ pub fn parse_livedata(data: &Value, prefix: &str) -> Vec<DeviceUpdate> {
         let mut piezo = Map::new();
         parse_rain_array(items, &mut piezo);
         if !piezo.is_empty() {
-            updates.push(rain_update(prefix, "piezo_rain", piezo));
+            updates.push(rain_update("piezo_rain", piezo));
         }
     }
 
     // lightning
     if let Some(items) = data.get("lightning").and_then(|v| v.as_array()) {
         for item in items {
-            if let Some(u) = parse_lightning(item, prefix) {
+            if let Some(u) = parse_lightning(item) {
                 updates.push(u);
             }
         }
@@ -88,15 +90,15 @@ pub fn parse_livedata(data: &Value, prefix: &str) -> Vec<DeviceUpdate> {
     // co2
     if let Some(items) = data.get("co2").and_then(|v| v.as_array()) {
         for item in items {
-            if let Some(u) = parse_co2(item, prefix) {
+            if let Some(u) = parse_co2(item) {
                 updates.push(u);
             }
         }
     }
 
     // Multi-channel sensors. `ch_aisle` is the WH31 thermo-hygrometer, which
-    // the upload sends as `temp{n}f` — `{prefix}_temp_{n}` on both paths.
-    // `ch_temp` is the WN34 probe, the upload's `tf_ch{n}`: `{prefix}_tf_{n}`.
+    // the upload sends as `temp{n}f` — `temp_{n}` on both paths.
+    // `ch_temp` is the WN34 probe, the upload's `tf_ch{n}`: `tf_{n}`.
     for (key, slug, device_type) in [
         ("ch_aisle", "temp", "temperature_sensor"),
         ("ch_temp", "tf", "temperature_sensor"),
@@ -107,15 +109,15 @@ pub fn parse_livedata(data: &Value, prefix: &str) -> Vec<DeviceUpdate> {
         ("ch_lds", "lds", "level_sensor"),
         ("ch_ec", "ec", "ec_sensor"),
     ] {
-        parse_multi_channel(data, key, prefix, slug, device_type, &mut updates);
+        parse_multi_channel(data, key, slug, device_type, &mut updates);
     }
 
     updates
 }
 
-pub(crate) fn rain_update(prefix: &str, suffix: &str, state: Map<String, Value>) -> DeviceUpdate {
+pub(crate) fn rain_update(suffix: &str, state: Map<String, Value>) -> DeviceUpdate {
     DeviceUpdate {
-        device_id: format!("{prefix}_{suffix}"),
+        local_id: suffix.to_string(),
         device_type: "rain_sensor",
         name: if suffix == "piezo_rain" {
             "Piezo Rain Sensor".into()
@@ -244,7 +246,7 @@ fn parse_rain_array(items: &[Value], state: &mut Map<String, Value>) {
 // lightning
 // ---------------------------------------------------------------------------
 
-fn parse_lightning(item: &Value, prefix: &str) -> Option<DeviceUpdate> {
+fn parse_lightning(item: &Value) -> Option<DeviceUpdate> {
     let mut state = Map::new();
 
     if let Some((v, unit)) = item
@@ -276,7 +278,7 @@ fn parse_lightning(item: &Value, prefix: &str) -> Option<DeviceUpdate> {
     }
 
     (!state.is_empty()).then(|| DeviceUpdate {
-        device_id: format!("{prefix}_lightning"),
+        local_id: "lightning".to_string(),
         device_type: "lightning_sensor",
         name: "Lightning Sensor".to_string(),
         state: Value::Object(state),
@@ -287,7 +289,7 @@ fn parse_lightning(item: &Value, prefix: &str) -> Option<DeviceUpdate> {
 // co2 — air quality
 // ---------------------------------------------------------------------------
 
-fn parse_co2(item: &Value, prefix: &str) -> Option<DeviceUpdate> {
+fn parse_co2(item: &Value) -> Option<DeviceUpdate> {
     let mut state = Map::new();
 
     put(
@@ -331,7 +333,7 @@ fn parse_co2(item: &Value, prefix: &str) -> Option<DeviceUpdate> {
     }
 
     (!state.is_empty()).then(|| DeviceUpdate {
-        device_id: format!("{prefix}_co2"),
+        local_id: "co2".to_string(),
         device_type: "air_quality_sensor",
         name: "CO2 / Air Quality Sensor".to_string(),
         state: Value::Object(state),
@@ -345,7 +347,6 @@ fn parse_co2(item: &Value, prefix: &str) -> Option<DeviceUpdate> {
 fn parse_multi_channel(
     data: &Value,
     key: &str,
-    prefix: &str,
     slug: &str,
     device_type: &'static str,
     updates: &mut Vec<DeviceUpdate>,
@@ -446,7 +447,7 @@ fn parse_multi_channel(
         };
 
         updates.push(DeviceUpdate {
-            device_id: format!("{prefix}_{slug}_{channel}"),
+            local_id: format!("{slug}_{channel}"),
             device_type,
             name: display_name,
             state: Value::Object(state),
@@ -501,7 +502,7 @@ mod tests {
 
     fn find<'a>(u: &'a [DeviceUpdate], id: &str) -> &'a Map<String, Value> {
         u.iter()
-            .find(|d| d.device_id == id)
+            .find(|d| d.local_id == id)
             .unwrap_or_else(|| panic!("no {id}"))
             .state
             .as_object()
@@ -559,9 +560,8 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
-            "eco",
         );
-        let polled = parse_livedata(&imperial(), "eco");
+        let polled = parse_livedata(&imperial());
         for u in pushed.iter().chain(&polled) {
             let s = crate::schema::schema_for_state(u.state.as_object().unwrap());
             plugin_sdk_rs::conformance::check_temperatures(&s).assert_ok();
@@ -571,8 +571,8 @@ mod tests {
 
     #[test]
     fn readings_get_the_shared_names_in_homecores_units() {
-        let u = parse_livedata(&imperial(), "eco");
-        let w = find(&u, "eco_weather");
+        let u = parse_livedata(&imperial());
+        let w = find(&u, "weather");
         assert_eq!(w["temperature"], json!(20.0));
         assert_eq!(w["humidity"], json!(45.0));
         assert_eq!(w["dewpoint"], json!(10.0));
@@ -599,14 +599,14 @@ mod tests {
     /// `--` is a lost sensor, not a calm day.
     #[test]
     fn an_unreadable_value_is_skipped() {
-        let u = parse_livedata(&imperial(), "eco");
-        assert!(!find(&u, "eco_weather").contains_key("wind_gust"));
+        let u = parse_livedata(&imperial());
+        assert!(!find(&u, "weather").contains_key("wind_gust"));
     }
 
     #[test]
     fn indoor_rain_and_lightning() {
-        let u = parse_livedata(&imperial(), "eco");
-        let i = find(&u, "eco_indoor");
+        let u = parse_livedata(&imperial());
+        let i = find(&u, "indoor");
         assert_eq!(i["temperature"], json!(22.5));
         assert_eq!(i["humidity"], json!(40.0));
         assert!(
@@ -614,15 +614,15 @@ mod tests {
             "pressure goes with the weather"
         );
 
-        let r = find(&u, "eco_rain");
+        let r = find(&u, "rain");
         assert_eq!(r["rain_rate_mm_hr"], json!(12.7));
         assert_eq!(r["rain_daily_mm"], json!(25.4));
 
-        let p = find(&u, "eco_piezo_rain");
+        let p = find(&u, "piezo_rain");
         assert_eq!(p["raining"], json!(true));
         assert_eq!(p["rain_daily_mm"], json!(2.54));
 
-        let l = find(&u, "eco_lightning");
+        let l = find(&u, "lightning");
         assert_eq!(l["distance_km"], json!(8.05));
         assert_eq!(l["strike_count"], json!(3));
         assert_eq!(l["battery_pct"], json!(80.0));
@@ -631,8 +631,8 @@ mod tests {
     /// The same sensor gets the same device id as the upload gives it.
     #[test]
     fn channels_match_the_upload() {
-        let u = parse_livedata(&imperial(), "eco");
-        let wh31 = find(&u, "eco_temp_2");
+        let u = parse_livedata(&imperial());
+        let wh31 = find(&u, "temp_2");
         assert_eq!(wh31["temperature"], json!(0.0));
         assert_eq!(wh31["humidity"], json!(50.0));
         assert_eq!(wh31["battery_low"], json!(false));
@@ -641,19 +641,19 @@ mod tests {
             "a 0/1 flag is not a percentage"
         );
 
-        let probe = find(&u, "eco_tf_1");
+        let probe = find(&u, "tf_1");
         assert_eq!(probe["temperature"], json!(10.0));
         assert_eq!(probe["voltage"], json!(1.1));
         assert_eq!(probe["battery_low"], json!(true));
 
-        let soil = find(&u, "eco_soil_1");
+        let soil = find(&u, "soil_1");
         assert_eq!(soil["soil_moisture_pct"], json!(37.0));
         assert!(!soil.contains_key("humidity"));
 
-        assert_eq!(find(&u, "eco_leaf_1")["leaf_wetness_pct"], json!(12.0));
-        assert_eq!(find(&u, "eco_leak_1")["water_detected"], json!(true));
+        assert_eq!(find(&u, "leaf_1")["leaf_wetness_pct"], json!(12.0));
+        assert_eq!(find(&u, "leak_1")["water_detected"], json!(true));
 
-        let co2 = find(&u, "eco_co2");
+        let co2 = find(&u, "co2");
         assert_eq!(co2["temperature"], json!(21.11));
         assert_eq!(co2["co2"], json!(612.0));
         assert_eq!(co2["battery_pct"], json!(100.0));
@@ -670,11 +670,11 @@ mod tests {
             "wh25": [{ "intemp": "23.9", "unit": "C", "inhumi": "45%", "rel": "1011.9 hPa" }],
             "rain": [{ "id": "0x10", "val": "4.2 mm" }]
         });
-        let u = parse_livedata(&data, "eco");
-        let w = find(&u, "eco_weather");
+        let u = parse_livedata(&data);
+        let w = find(&u, "weather");
         assert_eq!(w["temperature"], json!(21.4));
         assert_eq!(w["wind_speed"], json!(3.2));
         assert_eq!(w["pressure"], json!(1011.9));
-        assert_eq!(find(&u, "eco_rain")["rain_daily_mm"], json!(4.2));
+        assert_eq!(find(&u, "rain")["rain_daily_mm"], json!(4.2));
     }
 }

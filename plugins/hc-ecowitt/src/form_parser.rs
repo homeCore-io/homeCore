@@ -30,54 +30,54 @@ const KNOWN_META: &[&str] = &[
 ];
 
 /// Parse form-encoded POST fields into device updates.
-pub fn parse_form_data(fields: &HashMap<String, String>, prefix: &str) -> Vec<DeviceUpdate> {
+pub fn parse_form_data(fields: &HashMap<String, String>) -> Vec<DeviceUpdate> {
     let mut updates = Vec::new();
     let mut consumed: HashSet<String> = HashSet::new();
 
     // Outdoor weather station (aggregated)
-    if let Some(u) = parse_outdoor(fields, prefix, &mut consumed) {
+    if let Some(u) = parse_outdoor(fields, &mut consumed) {
         updates.push(u);
     }
 
     // Indoor sensor
-    if let Some(u) = parse_indoor(fields, prefix, &mut consumed) {
+    if let Some(u) = parse_indoor(fields, &mut consumed) {
         updates.push(u);
     }
 
     // Rain gauges: the tipping bucket and the piezo (WS90/WS85).
-    updates.extend(parse_rain(fields, prefix, &mut consumed));
+    updates.extend(parse_rain(fields, &mut consumed));
 
     // Multi-channel temperature/humidity sensors (temp1f..temp8f, humidity1..humidity8)
-    parse_numbered_temp(fields, prefix, &mut consumed, &mut updates);
+    parse_numbered_temp(fields, &mut consumed, &mut updates);
 
     // Soil moisture sensors (soilmoisture1..soilmoisture16)
-    parse_soil_moisture(fields, prefix, &mut consumed, &mut updates);
+    parse_soil_moisture(fields, &mut consumed, &mut updates);
 
     // WN34 temperature probes (tf_ch1..tf_ch8)
-    parse_temp_probe(fields, prefix, &mut consumed, &mut updates);
+    parse_temp_probe(fields, &mut consumed, &mut updates);
 
     // Soil temp/EC sensors — WH52 3-in-1 (soilec_ch1..soilec_ch16)
-    parse_soil_ec(fields, prefix, &mut consumed, &mut updates);
+    parse_soil_ec(fields, &mut consumed, &mut updates);
 
     // Leaf wetness sensors (leafwetness_ch1..leafwetness_ch8)
-    parse_leaf_wetness(fields, prefix, &mut consumed, &mut updates);
+    parse_leaf_wetness(fields, &mut consumed, &mut updates);
 
     // Leak sensors (leak_ch1..leak_ch4)
-    parse_leak(fields, prefix, &mut consumed, &mut updates);
+    parse_leak(fields, &mut consumed, &mut updates);
 
     // Water level (WH54 LDS: lds_air_ch1..lds_air_ch4)
-    parse_lds(fields, prefix, &mut consumed, &mut updates);
+    parse_lds(fields, &mut consumed, &mut updates);
 
     // PM2.5 sensors (pm25_ch1..pm25_ch4)
-    parse_pm25(fields, prefix, &mut consumed, &mut updates);
+    parse_pm25(fields, &mut consumed, &mut updates);
 
     // Lightning
-    if let Some(u) = parse_lightning(fields, prefix, &mut consumed) {
+    if let Some(u) = parse_lightning(fields, &mut consumed) {
         updates.push(u);
     }
 
     // CO2 sensor
-    if let Some(u) = parse_co2(fields, prefix, &mut consumed) {
+    if let Some(u) = parse_co2(fields, &mut consumed) {
         updates.push(u);
     }
 
@@ -108,7 +108,6 @@ fn same(v: f64) -> f64 {
 
 fn parse_outdoor(
     fields: &HashMap<String, String>,
-    prefix: &str,
     consumed: &mut HashSet<String>,
 ) -> Option<DeviceUpdate> {
     let mut state = Map::new();
@@ -165,7 +164,7 @@ fn parse_outdoor(
     }
 
     Some(DeviceUpdate {
-        device_id: format!("{prefix}_weather"),
+        local_id: "weather".to_string(),
         device_type: "weather_station",
         name: "Weather Station".into(),
         state: Value::Object(state),
@@ -178,7 +177,6 @@ fn parse_outdoor(
 
 fn parse_indoor(
     fields: &HashMap<String, String>,
-    prefix: &str,
     consumed: &mut HashSet<String>,
 ) -> Option<DeviceUpdate> {
     let mut state = Map::new();
@@ -206,7 +204,7 @@ fn parse_indoor(
     }
 
     Some(DeviceUpdate {
-        device_id: format!("{prefix}_indoor"),
+        local_id: "indoor".to_string(),
         device_type: "temperature_sensor",
         name: "Indoor Sensor".into(),
         state: Value::Object(state),
@@ -217,12 +215,11 @@ fn parse_indoor(
 // Rain gauges
 // ---------------------------------------------------------------------------
 
-/// The tipping-bucket gauge (`{prefix}_rain`) and the piezo one
-/// (`{prefix}_piezo_rain`), as two devices with the same names — as the poll
+/// The tipping-bucket gauge (`rain`) and the piezo one
+/// (`piezo_rain`), as two devices with the same names — as the poll
 /// reports them. A station can have both, and each is its own instrument.
 fn parse_rain(
     fields: &HashMap<String, String>,
-    prefix: &str,
     consumed: &mut HashSet<String>,
 ) -> Vec<DeviceUpdate> {
     let mut out = Vec::new();
@@ -287,7 +284,7 @@ fn parse_rain(
                 break;
             }
         }
-        out.push(rain_update(prefix, suffix, state));
+        out.push(rain_update(suffix, state));
     }
     out
 }
@@ -298,7 +295,6 @@ fn parse_rain(
 
 fn parse_numbered_temp(
     fields: &HashMap<String, String>,
-    prefix: &str,
     consumed: &mut HashSet<String>,
     updates: &mut Vec<DeviceUpdate>,
 ) {
@@ -323,7 +319,7 @@ fn parse_numbered_temp(
         }
 
         updates.push(DeviceUpdate {
-            device_id: format!("{prefix}_temp_{ch}"),
+            local_id: format!("temp_{ch}"),
             device_type: "temperature_sensor",
             name: format!("Temp/Humidity Ch {ch}"),
             state: Value::Object(state),
@@ -337,7 +333,6 @@ fn parse_numbered_temp(
 
 fn parse_temp_probe(
     fields: &HashMap<String, String>,
-    prefix: &str,
     consumed: &mut HashSet<String>,
     updates: &mut Vec<DeviceUpdate>,
 ) {
@@ -357,7 +352,7 @@ fn parse_temp_probe(
         }
 
         updates.push(DeviceUpdate {
-            device_id: format!("{prefix}_tf_{ch}"),
+            local_id: format!("tf_{ch}"),
             device_type: "temperature_sensor",
             name: format!("Temperature Probe Ch {ch}"),
             state: Value::Object(state),
@@ -371,7 +366,6 @@ fn parse_temp_probe(
 
 fn parse_soil_moisture(
     fields: &HashMap<String, String>,
-    prefix: &str,
     consumed: &mut HashSet<String>,
     updates: &mut Vec<DeviceUpdate>,
 ) {
@@ -396,7 +390,7 @@ fn parse_soil_moisture(
         }
 
         updates.push(DeviceUpdate {
-            device_id: format!("{prefix}_soil_{ch}"),
+            local_id: format!("soil_{ch}"),
             device_type: "soil_sensor",
             name: format!("Soil Moisture Ch {ch}"),
             state: Value::Object(state),
@@ -410,7 +404,6 @@ fn parse_soil_moisture(
 
 fn parse_soil_ec(
     fields: &HashMap<String, String>,
-    prefix: &str,
     consumed: &mut HashSet<String>,
     updates: &mut Vec<DeviceUpdate>,
 ) {
@@ -432,7 +425,7 @@ fn parse_soil_ec(
         }
 
         updates.push(DeviceUpdate {
-            device_id: format!("{prefix}_ec_{ch}"),
+            local_id: format!("ec_{ch}"),
             device_type: "ec_sensor",
             name: format!("Soil EC Ch {ch}"),
             state: Value::Object(state),
@@ -446,7 +439,6 @@ fn parse_soil_ec(
 
 fn parse_leaf_wetness(
     fields: &HashMap<String, String>,
-    prefix: &str,
     consumed: &mut HashSet<String>,
     updates: &mut Vec<DeviceUpdate>,
 ) {
@@ -467,7 +459,7 @@ fn parse_leaf_wetness(
         }
 
         updates.push(DeviceUpdate {
-            device_id: format!("{prefix}_leaf_{ch}"),
+            local_id: format!("leaf_{ch}"),
             device_type: "leaf_sensor",
             name: format!("Leaf Wetness Ch {ch}"),
             state: Value::Object(state),
@@ -481,7 +473,6 @@ fn parse_leaf_wetness(
 
 fn parse_leak(
     fields: &HashMap<String, String>,
-    prefix: &str,
     consumed: &mut HashSet<String>,
     updates: &mut Vec<DeviceUpdate>,
 ) {
@@ -501,7 +492,7 @@ fn parse_leak(
         }
 
         updates.push(DeviceUpdate {
-            device_id: format!("{prefix}_leak_{ch}"),
+            local_id: format!("leak_{ch}"),
             device_type: "leak_sensor",
             name: format!("Leak Detector Ch {ch}"),
             state: Value::Object(state),
@@ -515,7 +506,6 @@ fn parse_leak(
 
 fn parse_lds(
     fields: &HashMap<String, String>,
-    prefix: &str,
     consumed: &mut HashSet<String>,
     updates: &mut Vec<DeviceUpdate>,
 ) {
@@ -539,7 +529,7 @@ fn parse_lds(
         }
 
         updates.push(DeviceUpdate {
-            device_id: format!("{prefix}_lds_{ch}"),
+            local_id: format!("lds_{ch}"),
             device_type: "level_sensor",
             name: format!("Level Sensor Ch {ch}"),
             state: Value::Object(state),
@@ -553,7 +543,6 @@ fn parse_lds(
 
 fn parse_pm25(
     fields: &HashMap<String, String>,
-    prefix: &str,
     consumed: &mut HashSet<String>,
     updates: &mut Vec<DeviceUpdate>,
 ) {
@@ -577,7 +566,7 @@ fn parse_pm25(
         }
 
         updates.push(DeviceUpdate {
-            device_id: format!("{prefix}_pm25_{ch}"),
+            local_id: format!("pm25_{ch}"),
             device_type: "air_quality_sensor",
             name: format!("PM2.5 Sensor Ch {ch}"),
             state: Value::Object(state),
@@ -591,7 +580,6 @@ fn parse_pm25(
 
 fn parse_lightning(
     fields: &HashMap<String, String>,
-    prefix: &str,
     consumed: &mut HashSet<String>,
 ) -> Option<DeviceUpdate> {
     let mut state = Map::new();
@@ -620,7 +608,7 @@ fn parse_lightning(
     }
 
     Some(DeviceUpdate {
-        device_id: format!("{prefix}_lightning"),
+        local_id: "lightning".to_string(),
         device_type: "lightning_sensor",
         name: "Lightning Sensor".into(),
         state: Value::Object(state),
@@ -633,7 +621,6 @@ fn parse_lightning(
 
 fn parse_co2(
     fields: &HashMap<String, String>,
-    prefix: &str,
     consumed: &mut HashSet<String>,
 ) -> Option<DeviceUpdate> {
     let mut state = Map::new();
@@ -669,7 +656,7 @@ fn parse_co2(
     }
 
     Some(DeviceUpdate {
-        device_id: format!("{prefix}_co2"),
+        local_id: "co2".to_string(),
         device_type: "air_quality_sensor",
         name: "CO2 / Air Quality Sensor".into(),
         state: Value::Object(state),
@@ -707,12 +694,12 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        parse_form_data(&f, "eco")
+        parse_form_data(&f)
     }
 
     fn find<'a>(u: &'a [DeviceUpdate], id: &str) -> &'a Map<String, Value> {
         u.iter()
-            .find(|d| d.device_id == id)
+            .find(|d| d.local_id == id)
             .unwrap_or_else(|| panic!("no {id}"))
             .state
             .as_object()
@@ -735,7 +722,7 @@ mod tests {
             ("baromabsin", "29.50"),
             ("wh65batt", "0"),
         ]);
-        let w = find(&u, "eco_weather");
+        let w = find(&u, "weather");
         assert_eq!(w["temperature"], json!(20.0));
         assert_eq!(w["humidity"], json!(45.0));
         assert_eq!(w["dewpoint"], json!(10.0));
@@ -762,7 +749,7 @@ mod tests {
     #[test]
     fn a_lost_reading_is_skipped_not_zero() {
         let u = upload(&[("tempf", "--"), ("humidity", "45")]);
-        let w = find(&u, "eco_weather");
+        let w = find(&u, "weather");
         assert!(!w.contains_key("temperature"));
         assert_eq!(w["humidity"], json!(45.0));
     }
@@ -776,11 +763,11 @@ mod tests {
             ("srain_piezo", "1"),
             ("wh40batt", "1.5"),
         ]);
-        let r = find(&u, "eco_rain");
+        let r = find(&u, "rain");
         assert_eq!(r["rain_rate_mm_hr"], json!(12.7));
         assert_eq!(r["rain_daily_mm"], json!(25.4));
         assert_eq!(r["voltage"], json!(1.5));
-        let p = find(&u, "eco_piezo_rain");
+        let p = find(&u, "piezo_rain");
         assert_eq!(p["rain_daily_mm"], json!(2.54));
         assert_eq!(p["raining"], json!(true));
         assert!(!p.contains_key("rain_day_piezo"));
@@ -807,7 +794,7 @@ mod tests {
             ("co2", "612"),
             ("co2_batt", "6"),
         ]);
-        let wh31 = find(&u, "eco_temp_2");
+        let wh31 = find(&u, "temp_2");
         assert_eq!(wh31["temperature"], json!(0.0));
         assert_eq!(wh31["humidity"], json!(50.0));
         assert_eq!(wh31["battery_low"], json!(true));
@@ -816,28 +803,28 @@ mod tests {
             "a 0/1 flag is not a percentage"
         );
 
-        let probe = find(&u, "eco_tf_1");
+        let probe = find(&u, "tf_1");
         assert_eq!(probe["temperature"], json!(10.0));
         assert_eq!(probe["voltage"], json!(1.1));
 
-        let soil = find(&u, "eco_soil_1");
+        let soil = find(&u, "soil_1");
         assert_eq!(soil["soil_moisture_pct"], json!(37.0));
         assert_eq!(soil["soil_moisture_raw"], json!(250.0));
         assert!(!soil.contains_key("moisture"));
 
-        assert_eq!(find(&u, "eco_leaf_1")["leaf_wetness_pct"], json!(12.0));
+        assert_eq!(find(&u, "leaf_1")["leaf_wetness_pct"], json!(12.0));
 
-        let leak = find(&u, "eco_leak_1");
+        let leak = find(&u, "leak_1");
         assert_eq!(leak["water_detected"], json!(true));
         assert_eq!(leak["battery_pct"], json!(100.0));
         assert!(!leak.contains_key("leak"));
 
-        let l = find(&u, "eco_lightning");
+        let l = find(&u, "lightning");
         assert_eq!(l["distance_km"], json!(8.0));
         assert_eq!(l["strike_count"], json!(3));
         assert_eq!(l["battery_pct"], json!(80.0));
 
-        let co2 = find(&u, "eco_co2");
+        let co2 = find(&u, "co2");
         assert_eq!(co2["temperature"], json!(21.11));
         assert_eq!(co2["battery_pct"], json!(100.0));
     }
@@ -860,31 +847,22 @@ mod tests {
             ("leafwetness_ch1", "12"),
             ("leak_ch1", "0"),
         ]);
-        let polled = crate::parser::parse_livedata(
-            &json!({
-                "common_list": [
-                    { "id": "0x02", "val": "68.0", "unit": "F" },
-                    { "id": "0x07", "val": "45%" },
-                    { "id": "0x0B", "val": "10.0 mph" },
-                    { "id": "0x15", "val": "512.30 W/m2" }
-                ],
-                "wh25": [{ "intemp": "72.5", "unit": "F", "inhumi": "40%", "rel": "29.92 inHg" }],
-                "rain": [{ "id": "0x10", "val": "1.00 in" }],
-                "ch_aisle": [{ "channel": "2", "temp": "32.0", "unit": "F", "humidity": "50%" }],
-                "ch_soil": [{ "channel": "1", "humidity": "37%" }],
-                "ch_leaf": [{ "channel": "1", "humidity": "12%" }],
-                "ch_leak": [{ "channel": "1", "status": "Normal" }]
-            }),
-            "eco",
-        );
+        let polled = crate::parser::parse_livedata(&json!({
+            "common_list": [
+                { "id": "0x02", "val": "68.0", "unit": "F" },
+                { "id": "0x07", "val": "45%" },
+                { "id": "0x0B", "val": "10.0 mph" },
+                { "id": "0x15", "val": "512.30 W/m2" }
+            ],
+            "wh25": [{ "intemp": "72.5", "unit": "F", "inhumi": "40%", "rel": "29.92 inHg" }],
+            "rain": [{ "id": "0x10", "val": "1.00 in" }],
+            "ch_aisle": [{ "channel": "2", "temp": "32.0", "unit": "F", "humidity": "50%" }],
+            "ch_soil": [{ "channel": "1", "humidity": "37%" }],
+            "ch_leaf": [{ "channel": "1", "humidity": "12%" }],
+            "ch_leak": [{ "channel": "1", "status": "Normal" }]
+        }));
         for id in [
-            "eco_weather",
-            "eco_indoor",
-            "eco_rain",
-            "eco_temp_2",
-            "eco_soil_1",
-            "eco_leaf_1",
-            "eco_leak_1",
+            "weather", "indoor", "rain", "temp_2", "soil_1", "leaf_1", "leak_1",
         ] {
             assert_eq!(find(&pushed, id), find(&polled, id), "{id}");
         }

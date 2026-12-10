@@ -31,7 +31,10 @@ const REPORT_BODY_LIMIT_BYTES: usize = 8 * 1024;
 /// Shared state for the HTTP server and poller.
 pub struct SharedState {
     pub registry: Mutex<DeviceRegistry>,
-    pub device_prefix: String,
+    /// TRANSITION(plugin-identity): the configured `device_prefix`, which
+    /// names devices' ids from before ids carried the instance (retire.rs
+    /// still recognises a device under its old id).
+    pub old_device_prefix: String,
     /// Source-IP allowlist. Empty = accept any (today's behavior); when
     /// populated, only requests whose peer IP is in the set are
     /// processed. Construction uses HashSet so per-request lookup is
@@ -100,7 +103,7 @@ async fn handle_report(
         "Received POST from Ecowitt gateway"
     );
 
-    let updates = parse_form_data(&fields, &state.device_prefix);
+    let updates = parse_form_data(&fields);
     if updates.is_empty() {
         warn!("POST contained no parseable sensor data");
         return StatusCode::OK;

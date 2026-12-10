@@ -707,9 +707,9 @@ mod tests {
     /// Every attribute either path reports, and every one the gateway does.
     fn every_emitted_attribute() -> std::collections::BTreeSet<String> {
         let mut names = std::collections::BTreeSet::new();
-        let updates = crate::form_parser::parse_form_data(&every_upload_field(), "eco")
+        let updates = crate::form_parser::parse_form_data(&every_upload_field())
             .into_iter()
-            .chain(crate::parser::parse_livedata(&every_poll_field(), "eco"));
+            .chain(crate::parser::parse_livedata(&every_poll_field()));
         for u in updates {
             names.extend(u.state.as_object().unwrap().keys().cloned());
         }
@@ -780,8 +780,8 @@ mod tests {
                 assert_eq!(unit_for(&n), None, "{n}");
             }
         }
-        let poll = crate::parser::parse_livedata(&every_poll_field(), "eco");
-        let upload = crate::form_parser::parse_form_data(&every_upload_field(), "eco");
+        let poll = crate::parser::parse_livedata(&every_poll_field());
+        let upload = crate::form_parser::parse_form_data(&every_upload_field());
         for u in poll.iter().chain(upload.iter()) {
             plugin_sdk_rs::conformance::check_state_temperatures(
                 &schema(u.state.clone()),

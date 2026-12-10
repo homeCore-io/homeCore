@@ -29,8 +29,9 @@ const EMPTY_SLOT: [&str; 2] = ["FFFFFFFF", "FFFFFFFE"];
 
 /// The sensor-slot types (`type` in `/get_sensors_info`) that can feed a
 /// device, or `None` for a device that is never retired.
-pub fn feeding_slots(device_id: &str, prefix: &str) -> Option<Vec<u32>> {
-    let rest = device_id.strip_prefix(prefix)?.strip_prefix('_')?;
+/// `local` is the device's local id (`temp_3`).
+pub fn feeding_slots(local: &str) -> Option<Vec<u32>> {
+    let rest = local;
     let channel = |slug: &str, first: u32, count: u32| -> Option<Vec<u32>> {
         let n: u32 = rest.strip_prefix(slug)?.strip_prefix('_')?.parse().ok()?;
         (1..=count).contains(&n).then(|| vec![first + n - 1])
@@ -75,22 +76,36 @@ pub fn slots(pages: &[Value]) -> Option<HashMap<u32, bool>> {
     (!out.is_empty()).then_some(out)
 }
 
-/// The devices among `known` with no sensor behind them now.
+/// A known device id's local id: `ecowitt.temp_3` → `temp_3`.
+/// TRANSITION(plugin-identity): or an id from before ids carried the
+/// instance, `{device_prefix}_temp_3`, for a device that has not reported
+/// since and so still has it. Goes with the per-device rename.
+fn local_of<'a>(device_id: &'a str, old_prefix: &str) -> Option<&'a str> {
+    match device_id.split_once('.') {
+        Some((_, local)) => Some(local),
+        None => device_id.strip_prefix(old_prefix)?.strip_prefix('_'),
+    }
+}
+
+/// The devices among `known` with no sensor behind them now. `old_prefix`
+/// is the configured `device_prefix` (TRANSITION, see [`local_of`]).
 pub fn unbacked(
     known: &HashSet<String>,
     reported: &HashSet<String>,
     slots: &HashMap<u32, bool>,
-    prefix: &str,
+    old_prefix: &str,
 ) -> HashSet<String> {
     known
         .iter()
         .filter(|id| !reported.contains(*id))
         .filter(|id| {
-            feeding_slots(id, prefix).is_some_and(|feeds| {
-                feeds
-                    .iter()
-                    .all(|t| slots.get(t).is_some_and(|paired| !paired))
-            })
+            local_of(id, old_prefix)
+                .and_then(feeding_slots)
+                .is_some_and(|feeds| {
+                    feeds
+                        .iter()
+                        .all(|t| slots.get(t).is_some_and(|paired| !paired))
+                })
         })
         .cloned()
         .collect()
@@ -163,10 +178,10 @@ mod tests {
     #[test]
     fn a_bucket_gauge_with_no_bucket_paired_has_nothing_behind_it() {
         let s = slots(&ws90_gateway()).unwrap();
-        let known = set(&["ecowitt_rain", "ecowitt_piezo_rain", "ecowitt_lightning"]);
+        let known = set(&["ecowitt.rain", "ecowitt.piezo_rain", "ecowitt.lightning"]);
         assert_eq!(
             unbacked(&known, &set(&[]), &s, "ecowitt"),
-            set(&["ecowitt_rain"])
+            set(&["ecowitt.rain"])
         );
     }
 
@@ -174,10 +189,10 @@ mod tests {
     fn a_paired_sensor_that_is_silent_keeps_its_device() {
         // CH2 has a sensor paired (a flat battery, say) but isn't reporting.
         let s = slots(&ws90_gateway()).unwrap();
-        let known = set(&["ecowitt_temp_2", "ecowitt_temp_8"]);
+        let known = set(&["ecowitt.temp_2", "ecowitt.temp_8"]);
         assert_eq!(
             unbacked(&known, &set(&[]), &s, "ecowitt"),
-            set(&["ecowitt_temp_8"])
+            set(&["ecowitt.temp_8"])
         );
     }
 
@@ -186,13 +201,13 @@ mod tests {
         let mut pages = ws90_gateway();
         pages.push(json!([{ "type": "0", "id": "EC" }]));
         let s = slots(&pages).unwrap();
-        assert!(unbacked(&set(&["ecowitt_rain"]), &set(&[]), &s, "ecowitt").is_empty());
+        assert!(unbacked(&set(&["ecowitt.rain"]), &set(&[]), &s, "ecowitt").is_empty());
     }
 
     #[test]
     fn a_device_reported_this_run_is_never_retired() {
         let s = slots(&ws90_gateway()).unwrap();
-        let known = set(&["ecowitt_rain"]);
+        let known = set(&["ecowitt.rain"]);
         assert!(unbacked(&known, &known, &s, "ecowitt").is_empty());
     }
 
@@ -200,25 +215,38 @@ mod tests {
     fn devices_not_mapped_or_with_slots_not_listed_are_kept() {
         let s = slots(&ws90_gateway()).unwrap();
         let known = set(&[
-            "ecowitt_weather",
-            "ecowitt_indoor",
-            "ecowitt_gw_7c87cebe93c4",
-            "ecowitt_co2",
-            "ecowitt_soil_1",
-            "ecowitt_leak_1", // its slot isn't in this list
+            "ecowitt.weather",
+            "ecowitt.indoor",
+            "ecowitt.gw_7c87cebe93c4",
+            "ecowitt.co2",
+            "ecowitt.soil_1",
+            "ecowitt.leak_1", // its slot isn't in this list
             "other_rain",
         ]);
         assert!(unbacked(&known, &set(&[]), &s, "ecowitt").is_empty());
     }
 
+    /// TRANSITION(plugin-identity): a device that has not reported since the
+    /// new ids still has its old one, under the configured prefix, and can
+    /// still be retired.
+    #[test]
+    fn devices_still_under_their_old_ids_are_judged_too() {
+        let s = slots(&ws90_gateway()).unwrap();
+        let known = set(&["wx_rain", "wx_temp_8", "wx_temp_2", "ecowitt_temp_8"]);
+        assert_eq!(
+            unbacked(&known, &set(&[]), &s, "wx"),
+            set(&["wx_rain", "wx_temp_8"])
+        );
+    }
+
     #[test]
     fn channels_map_to_their_slots() {
-        assert_eq!(feeding_slots("ecowitt_temp_1", "ecowitt"), Some(vec![6]));
-        assert_eq!(feeding_slots("ecowitt_temp_8", "ecowitt"), Some(vec![13]));
-        assert_eq!(feeding_slots("ecowitt_temp_9", "ecowitt"), None);
-        assert_eq!(feeding_slots("ecowitt_lds_4", "ecowitt"), Some(vec![69]));
-        assert_eq!(feeding_slots("ecowitt_tf_2", "ecowitt"), Some(vec![32]));
-        assert_eq!(feeding_slots("ecowitt_temp_x", "ecowitt"), None);
+        assert_eq!(feeding_slots("temp_1"), Some(vec![6]));
+        assert_eq!(feeding_slots("temp_8"), Some(vec![13]));
+        assert_eq!(feeding_slots("temp_9"), None);
+        assert_eq!(feeding_slots("lds_4"), Some(vec![69]));
+        assert_eq!(feeding_slots("tf_2"), Some(vec![32]));
+        assert_eq!(feeding_slots("temp_x"), None);
     }
 
     #[test]
@@ -230,7 +258,7 @@ mod tests {
     #[test]
     fn retired_only_after_a_day_unpaired_and_a_re_pair_resets_the_clock() {
         let mut since = BTreeMap::new();
-        let rain = set(&["ecowitt_rain"]);
+        let rain = set(&["ecowitt.rain"]);
         assert!(step(&mut since, &rain, 1_000).is_empty());
         assert!(step(&mut since, &rain, 1_000 + 3_600).is_empty());
         // Paired again (or reported): forgotten.
@@ -241,7 +269,7 @@ mod tests {
         assert!(step(&mut since, &rain, 10_000 + GRACE.as_secs() - 1).is_empty());
         assert_eq!(
             step(&mut since, &rain, 10_000 + GRACE.as_secs()),
-            vec!["ecowitt_rain"]
+            vec!["ecowitt.rain"]
         );
         assert!(since.is_empty());
     }
