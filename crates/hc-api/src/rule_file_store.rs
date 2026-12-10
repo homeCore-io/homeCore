@@ -117,6 +117,31 @@ impl RuleFileStore {
                             );
                         }
                     }
+                    // TRANSITION(plugin-identity): rules follow a device to
+                    // its new id.
+                    Ok(hc_types::event::Event::DeviceRenamed { from, to, .. }) => {
+                        let devices = store.list_devices().await.unwrap_or_default();
+                        let dir = me.dir.clone();
+                        let (f, t) = (from.clone(), to.clone());
+                        match tokio::task::spawn_blocking(move || {
+                            repoint_device_refs(&dir, &f, &t, &devices)
+                        })
+                        .await
+                        {
+                            Ok(Ok(rules)) if !rules.is_empty() => {
+                                tracing::info!(
+                                    from,
+                                    to,
+                                    ?rules,
+                                    "Automations follow a renamed device"
+                                )
+                            }
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => tracing::warn!(from, to, error = %e,
+                                "rules naming a renamed device were not updated"),
+                            Err(e) => tracing::warn!(error = %e, "rule rename task failed"),
+                        }
+                    }
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         tracing::warn!(

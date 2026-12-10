@@ -179,6 +179,16 @@ pub enum Event {
         #[serde(skip)]
         removed: Option<std::sync::Arc<DeviceState>>,
     },
+    /// TRANSITION(plugin-identity): a device moved to its new id (`hue_abc` →
+    /// `hue.abc`) when its plugin said so at registration. The store has
+    /// moved the record, its history, schema, scenes, rotations, saved room
+    /// lights and alert rules; what lives outside the store (rule files,
+    /// mode definitions, glue) follows this event.
+    DeviceRenamed {
+        timestamp: DateTime<Utc>,
+        from: String,
+        to: String,
+    },
     /// Something about a device other than what it reports changed: its name
     /// or name override, its room, its type, `ui_hint`, `security`, icon,
     /// button names,
@@ -480,6 +490,7 @@ impl Event {
             | Event::DeviceNameChanged { timestamp, .. }
             | Event::DeviceAdded { timestamp, .. }
             | Event::DeviceRemoved { timestamp, .. }
+            | Event::DeviceRenamed { timestamp, .. }
             | Event::PluginRefused { timestamp, .. }
             | Event::DeviceMetadataChanged { timestamp, .. }
             | Event::RoomChanged { timestamp, .. }

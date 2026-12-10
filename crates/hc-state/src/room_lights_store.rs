@@ -6,7 +6,7 @@
 
 use anyhow::Result;
 use hc_types::device::RoomLightsSnapshot;
-use redb::{Database, ReadableDatabase, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -33,6 +33,20 @@ impl RoomLightsStore {
             Some(v) => Ok(Some(serde_json::from_str(v.value())?)),
             None => Ok(None),
         }
+    }
+
+    /// Every room's saved lights. A record that no longer reads is skipped.
+    pub fn list(&self) -> Result<Vec<RoomLightsSnapshot>> {
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(ROOM_LIGHTS)?;
+        let mut out = Vec::new();
+        for row in table.iter()? {
+            let (_, v) = row?;
+            if let Ok(s) = serde_json::from_str(v.value()) {
+                out.push(s);
+            }
+        }
+        Ok(out)
     }
 
     /// Replace the room's saved lights.

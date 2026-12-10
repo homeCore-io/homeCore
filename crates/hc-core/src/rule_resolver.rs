@@ -162,6 +162,15 @@ fn visit_trigger(
     Ok(())
 }
 
+/// Every device reference in one condition, as [`visit_device_refs_mut`]
+/// visits a rule's: for conditions kept outside a rule (mode definitions).
+pub fn visit_condition_device_refs_mut(
+    condition: &mut Condition,
+    f: &mut dyn FnMut(&mut String) -> Result<()>,
+) -> Result<()> {
+    visit_condition(condition, f)
+}
+
 fn visit_condition(
     condition: &mut Condition,
     f: &mut dyn FnMut(&mut String) -> Result<()>,

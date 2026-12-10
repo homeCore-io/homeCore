@@ -82,9 +82,118 @@ impl ModeDefinitionStore {
     }
 }
 
+impl ModeDefinitionStore {
+    /// TRANSITION(plugin-identity): every condition naming `from` names `to`
+    /// instead. Returns the modes changed. The rules a mode made are in the
+    /// rules directory and follow on their own; this keeps the definition
+    /// they are made from in step, so editing the mode doesn't bring the old
+    /// id back.
+    pub fn repoint_device(&self, from: &str, to: &str) -> Result<Vec<String>> {
+        if !self.path.exists() {
+            return Ok(vec![]);
+        }
+        let mut defs = self.load()?;
+        let mut changed = Vec::new();
+        for d in &mut defs {
+            let mut hit = false;
+            let mut swap = |id: &mut String| -> Result<()> {
+                if id == from {
+                    *id = to.to_string();
+                    hit = true;
+                }
+                Ok(())
+            };
+            hc_core::rule_resolver::visit_condition_device_refs_mut(
+                &mut d.criteria.on_condition,
+                &mut swap,
+            )?;
+            if let Some(off) = d.criteria.off_condition.as_mut() {
+                hc_core::rule_resolver::visit_condition_device_refs_mut(off, &mut swap)?;
+            }
+            if hit {
+                changed.push(d.mode_id.clone());
+            }
+        }
+        if !changed.is_empty() {
+            self.save(&defs)?;
+        }
+        Ok(changed)
+    }
+
+    /// Follow every device rename announced on `bus`.
+    pub fn follow_renames(self, bus: &hc_core::EventBus) {
+        let mut rx = bus.subscribe();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(hc_types::event::Event::DeviceRenamed { from, to, .. }) => {
+                        let me = self.clone();
+                        let (f, t) = (from.clone(), to.clone());
+                        match tokio::task::spawn_blocking(move || me.repoint_device(&f, &t)).await {
+                            Ok(Ok(modes)) if !modes.is_empty() => {
+                                tracing::info!(from, to, ?modes, "Modes follow a renamed device")
+                            }
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => tracing::warn!(from, to, error = %e,
+                                "mode definitions naming a renamed device were not updated"),
+                            Err(e) => tracing::warn!(error = %e, "mode rename task failed"),
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        tracing::warn!(
+                            "modes: missed {n} events; a device renamed meanwhile is not followed"
+                        )
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+}
 pub fn mode_definitions_path(modes_path: &Path) -> PathBuf {
     modes_path
         .parent()
         .unwrap_or(modes_path)
         .join("mode_definitions.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hc_types::rule::CompareOp;
+
+    #[test]
+    fn a_renamed_device_is_renamed_in_mode_definitions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModeDefinitionStore::new(dir.path().join("mode_definitions.json"));
+        let cond = |id: &str| Condition::DeviceState {
+            device_id: id.to_string(),
+            attribute: "motion".to_string(),
+            op: CompareOp::Eq,
+            value: serde_json::json!(true),
+        };
+        let def = |mode: &str, id: &str| ModeDefinition {
+            mode_id: mode.to_string(),
+            criteria: CriteriaModeConfig {
+                on_condition: cond(id),
+                off_behavior: CriteriaOffBehavior::Inverse,
+                off_condition: Some(cond(id)),
+                reevaluate_every_n_minutes: 1,
+            },
+            generated_rule_ids: Vec::new(),
+        };
+        store
+            .save(&[def("mode_party", "hue_a"), def("mode_quiet", "other")])
+            .unwrap();
+        assert_eq!(
+            store.repoint_device("hue_a", "hue.a").unwrap(),
+            ["mode_party"]
+        );
+        let defs = store.load().unwrap();
+        assert_eq!(defs[0].criteria.on_condition, cond("hue.a"));
+        assert_eq!(defs[0].criteria.off_condition, Some(cond("hue.a")));
+        assert_eq!(defs[1].criteria.on_condition, cond("other"));
+        assert!(store.repoint_device("hue_a", "hue.a").unwrap().is_empty());
+    }
 }

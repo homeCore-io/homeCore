@@ -75,6 +75,7 @@ pub fn audience(event: &Event) -> Audience {
         | Event::DeviceNameChanged { .. }
         | Event::DeviceAdded { .. }
         | Event::DeviceRemoved { .. }
+        | Event::DeviceRenamed { .. }
         | Event::DeviceMetadataChanged { .. }
         | Event::DeviceSchemaChanged { .. }
         | Event::DeviceBatteryLow { .. }

@@ -1021,6 +1021,51 @@ impl StateBridge {
             || self.registered_plugins.lock().unwrap().contains(owner)
     }
 
+    /// TRANSITION(plugin-identity): move `previous` to `device_id` when the
+    /// plugin registering `device_id` says that is what it used to be. Only
+    /// its own device, and only to an id in its own instance (checked before
+    /// this is called); anything else is refused and said so.
+    async fn rename_on_registration(&self, plugin_id: &str, previous: &str, device_id: &str) {
+        let Some(old) = self.store.get_device_shared(previous) else {
+            // Already moved, or never here.
+            return;
+        };
+        let into_own = owning_instance(device_id) == Some(instance_of(plugin_id));
+        if !into_own || self.owned_by_another(&old.plugin_id, plugin_id) {
+            warn!(
+                plugin_id,
+                previous,
+                device_id,
+                owner = %old.plugin_id,
+                "Rename refused: not this plugin's device, or not into its own ids"
+            );
+            let _ = self.pub_bus.publish(Event::PluginRefused {
+                timestamp: Utc::now(),
+                plugin_id: plugin_id.to_string(),
+                what: format!("renaming {previous} to {device_id}"),
+                owner: Some(old.plugin_id.clone()),
+            });
+            return;
+        }
+        match self.store.rename_device(previous, device_id).await {
+            Ok(Some(moved)) => info!(
+                plugin_id,
+                previous,
+                device_id,
+                ?moved,
+                "Device renamed to its new id"
+            ),
+            Ok(None) => {}
+            Err(e) => warn!(
+                plugin_id,
+                previous,
+                device_id,
+                error = %e,
+                "Device rename failed; it registers under its new id without its old data"
+            ),
+        }
+    }
+
     async fn handle_device_registration(&self, plugin_id: &str, payload: &[u8]) -> Result<()> {
         let json: serde_json::Value = serde_json::from_slice(payload)?;
 
@@ -1126,6 +1171,17 @@ impl StateBridge {
                 });
                 return Ok(());
             }
+        }
+        // TRANSITION(plugin-identity): the per-device rename. A plugin on the
+        // new ids says what each device was called before (`hue_abc` →
+        // `hue.abc`); the device moves, with its rules, history and scenes.
+        if let Some(previous) = json["previous_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && *p != device_id)
+        {
+            self.rename_on_registration(plugin_id, previous, device_id)
+                .await;
         }
         if let Some(existing) = self.store.get_device_shared(device_id) {
             if self.owned_by_another(&existing.plugin_id, plugin_id) {
@@ -2227,6 +2283,58 @@ mod alert_tests {
             .await
             .unwrap();
         assert!(rx.try_recv().is_err());
+    }
+
+    /// TRANSITION(plugin-identity): a plugin on the new ids renames its own
+    /// devices by saying what they were; never another plugin's.
+    #[tokio::test]
+    async fn a_registration_renames_the_plugins_own_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            &dir.path().join("s.redb").to_string_lossy(),
+            &dir.path().join("h.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let mut lamp = DeviceState::new("hue_a", "Hall lamp", "plugin.hue");
+        lamp.area = Some("hall".into());
+        store.upsert_device(&lamp).await.unwrap();
+        store
+            .upsert_device(&DeviceState::new("wled_1", "Strip", "plugin.wled"))
+            .await
+            .unwrap();
+        let pub_bus = EventBus::new(64);
+        let mut rx = pub_bus.subscribe();
+        let bridge = StateBridge::new(EventBus::new(16), pub_bus, store.clone());
+
+        bridge
+            .handle_mqtt(
+                "homecore/plugins/plugin.hue/register",
+                br#"{"device_id":"hue.a","name":"Lamp","previous_id":"hue_a"}"#,
+            )
+            .await
+            .unwrap();
+        assert!(store.get_device("hue_a").await.unwrap().is_none());
+        let moved = store.get_device("hue.a").await.unwrap().unwrap();
+        assert_eq!(moved.plugin_id, "plugin.hue");
+        assert_eq!(moved.area.as_deref(), Some("hall"), "kept what was set");
+
+        // Hue can't take WLED's device by calling it its old id.
+        bridge
+            .handle_mqtt(
+                "homecore/plugins/plugin.hue/register",
+                br#"{"device_id":"hue.strip","name":"Strip","previous_id":"wled_1"}"#,
+            )
+            .await
+            .unwrap();
+        assert!(store.get_device("wled_1").await.unwrap().is_some());
+        let mut refused = None;
+        while let Ok(e) = rx.try_recv() {
+            if let Event::PluginRefused { what, .. } = e {
+                refused = Some(what);
+            }
+        }
+        assert_eq!(refused.as_deref(), Some("renaming wled_1 to hue.strip"));
     }
 
     /// A device with an instance: its branch topics reach it, and no other
