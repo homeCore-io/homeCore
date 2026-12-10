@@ -1048,13 +1048,26 @@ impl StateBridge {
             return;
         }
         match self.store.rename_device(previous, device_id).await {
-            Ok(Some(moved)) => info!(
-                plugin_id,
-                previous,
-                device_id,
-                ?moved,
-                "Device renamed to its new id"
-            ),
+            Ok(Some(moved)) => {
+                info!(
+                    plugin_id,
+                    previous,
+                    device_id,
+                    ?moved,
+                    "Device renamed to its new id"
+                );
+                // The broker still holds the old id's retained reports; read
+                // again at the next start they would bring the old device
+                // back. Clear them.
+                if let Some(ph) = &self.publish {
+                    for kind in ["state", "availability", "schema", "alerts"] {
+                        let topic = hc_types::device_id::device_topic(previous, kind);
+                        if let Err(e) = ph.publish_retained(&topic, Vec::new()).await {
+                            warn!(topic, error = %e, "Could not clear an old retained topic");
+                        }
+                    }
+                }
+            }
             Ok(None) => {}
             Err(e) => warn!(
                 plugin_id,
