@@ -46,7 +46,7 @@
 		if (e.stage === 'complete') {
 			rid = null;
 			const id = e.data?.device_id;
-			const name = known[id] ?? e.data?.name ?? (id ? `Node ${id.replace('zwave_', '')}` : 'the device');
+			const name = known[id] ?? e.data?.name ?? (id ? `Node ${id.split('.').pop()}` : 'the device');
 			removed = { name, automations: null, other: !known[id] };
 			removed = { ...removed, automations: id ? await turnOffAutomationsUsing(hc, id) : [] };
 		} else if (e.stage === 'error' || e.stage === 'timeout') {

@@ -12,7 +12,7 @@ mod e2e_smoke_tests {
     fn scenario_single_light_toggle_and_dimming() {
         // Step 1: Turn light on with 50% brightness
         let cmd1 = json!({
-            "device_id": "hue_bridge1_light_1",
+            "device_id": "hue.bridge1_l1",
             "on": true,
             "brightness_pct": 50.0
         });
@@ -30,7 +30,7 @@ mod e2e_smoke_tests {
 
         // Step 2: Increase brightness to 75%
         let cmd2 = json!({
-            "device_id": "hue_bridge1_light_1",
+            "device_id": "hue.bridge1_l1",
             "brightness_pct": 75.0
         });
 
@@ -46,7 +46,7 @@ mod e2e_smoke_tests {
 
         // Step 3: Turn light off
         let cmd3 = json!({
-            "device_id": "hue_bridge1_light_1",
+            "device_id": "hue.bridge1_l1",
             "on": false
         });
 
@@ -66,20 +66,20 @@ mod e2e_smoke_tests {
     fn scenario_light_color_workflow() {
         // Step 1: Adjust color temperature (warm)
         let cmd1 = json!({
-            "device_id": "hue_bridge1_light_2",
+            "device_id": "hue.bridge1_l2",
             "on": true,
             "color_temp_mirek": 400
         });
 
         // Step 2: Switch to warm white XY
         let cmd2 = json!({
-            "device_id": "hue_bridge1_light_2",
+            "device_id": "hue.bridge1_l2",
             "color_xy": { "x": 0.4, "y": 0.4 }
         });
 
         // Step 3: Switch back to color temp (cool)
         let _cmd3 = json!({
-            "device_id": "hue_bridge1_light_2",
+            "device_id": "hue.bridge1_l2",
             "color_temp_mirek": 250
         });
 
@@ -99,12 +99,12 @@ mod e2e_smoke_tests {
     fn scenario_light_effect_activation_and_stop() {
         // Step 1: Activate candle effect
         let cmd1 = json!({
-            "device_id": "hue_bridge1_light_3",
+            "device_id": "hue.bridge1_l3",
             "effect": "candle"
         });
 
         let event1 = json!({
-            "device_id": "hue_bridge1_light_3",
+            "device_id": "hue.bridge1_l3",
             "operation": "set_light_state",
             "success": true,
             "effect": "candle"
@@ -112,12 +112,12 @@ mod e2e_smoke_tests {
 
         // Step 2: Stop effect via stop_dynamic action
         let cmd2 = json!({
-            "device_id": "hue_bridge1_light_3",
+            "device_id": "hue.bridge1_l3",
             "action": "stop_dynamic"
         });
 
         let event2 = json!({
-            "device_id": "hue_bridge1_light_3",
+            "device_id": "hue.bridge1_l3",
             "operation": "set_light_state",
             "success": true,
             "effect": "no_effect"
@@ -141,25 +141,25 @@ mod e2e_smoke_tests {
     fn scenario_light_identify_and_normal_command() {
         // Step 1: Identify (locate) the light
         let cmd1 = json!({
-            "device_id": "hue_bridge1_light_4",
+            "device_id": "hue.bridge1_l4",
             "action": "identify"
         });
 
         let event1 = json!({
-            "device_id": "hue_bridge1_light_4",
+            "device_id": "hue.bridge1_l4",
             "operation": "identify_light",
             "success": true
         });
 
         // Step 2: Normal control after identification
         let cmd2 = json!({
-            "device_id": "hue_bridge1_light_4",
+            "device_id": "hue.bridge1_l4",
             "on": true,
             "brightness_pct": 60.0
         });
 
         let event2 = json!({
-            "device_id": "hue_bridge1_light_4",
+            "device_id": "hue.bridge1_l4",
             "operation": "set_light_state",
             "success": true,
             "on": true,
@@ -178,21 +178,21 @@ mod e2e_smoke_tests {
     fn scenario_grouped_light_then_individual_control() {
         // Step 1: Turn on entire room at 50%
         let cmd1 = json!({
-            "device_id": "hue_bridge1_group_1",
+            "device_id": "hue.bridge1_g1",
             "on": true,
             "brightness_pct": 50.0
         });
 
         // Step 2: Turn on individual light to 100%
         let cmd2 = json!({
-            "device_id": "hue_bridge1_light_1",
+            "device_id": "hue.bridge1_l1",
             "on": true,
             "brightness_pct": 100.0
         });
 
         // Step 3: Dim entire room to 25%
         let _cmd3 = json!({
-            "device_id": "hue_bridge1_group_1",
+            "device_id": "hue.bridge1_g1",
             "brightness_pct": 25.0
         });
 
@@ -213,12 +213,12 @@ mod e2e_smoke_tests {
     fn scenario_grouped_light_rejects_advanced_light_fields() {
         // Attempt to apply effect to grouped light
         let cmd = json!({
-            "device_id": "hue_bridge1_group_1",
+            "device_id": "hue.bridge1_g1",
             "effect": "candle"
         });
 
         let error_event = json!({
-            "device_id": "hue_bridge1_group_1",
+            "device_id": "hue.bridge1_g1",
             "operation": "set_group_state",
             "success": false,
             "error_code": "unsupported_field_for_resource",
@@ -237,26 +237,26 @@ mod e2e_smoke_tests {
     fn scenario_scene_activation_then_override() {
         // Step 1: Activate "Evening" scene
         let cmd1 = json!({
-            "device_id": "hue_bridge1_scene_1",
+            "device_id": "hue.bridge1_s1",
             "action": "activate_scene"
         });
 
         let event1 = json!({
             "type": "scene_activated",
-            "device_id": "hue_bridge1_scene_1",
+            "device_id": "hue.bridge1_s1",
             "success": true,
-            "target_lights": ["hue_bridge1_light_1", "hue_bridge1_light_2"]
+            "target_lights": ["hue.bridge1_l1", "hue.bridge1_l2"]
         });
 
         // Step 2: User manually overrides by brightening a light
         let cmd2 = json!({
-            "device_id": "hue_bridge1_light_1",
+            "device_id": "hue.bridge1_l1",
             "brightness_pct": 100.0
         });
 
         let event2 = json!({
             "type": "plugin_command_result",
-            "device_id": "hue_bridge1_light_1",
+            "device_id": "hue.bridge1_l1",
             "operation": "set_light_state",
             "success": true,
             "brightness_pct": 100.0
@@ -279,11 +279,11 @@ mod e2e_smoke_tests {
     #[test]
     fn scenario_rapid_command_sequence() {
         let commands = vec![
-            json!({ "device_id": "hue_bridge1_light_1", "on": true }),
-            json!({ "device_id": "hue_bridge1_light_1", "brightness_pct": 30.0 }),
-            json!({ "device_id": "hue_bridge1_light_1", "brightness_pct": 60.0 }),
-            json!({ "device_id": "hue_bridge1_light_1", "brightness_pct": 100.0 }),
-            json!({ "device_id": "hue_bridge1_light_1", "on": false }),
+            json!({ "device_id": "hue.bridge1_l1", "on": true }),
+            json!({ "device_id": "hue.bridge1_l1", "brightness_pct": 30.0 }),
+            json!({ "device_id": "hue.bridge1_l1", "brightness_pct": 60.0 }),
+            json!({ "device_id": "hue.bridge1_l1", "brightness_pct": 100.0 }),
+            json!({ "device_id": "hue.bridge1_l1", "on": false }),
         ];
 
         // Verify all commands are well-formed
@@ -303,11 +303,11 @@ mod e2e_smoke_tests {
     #[test]
     fn scenario_empty_light_command_rejected() {
         let cmd = json!({
-            "device_id": "hue_bridge1_light_1"
+            "device_id": "hue.bridge1_l1"
         });
 
         let error_event = json!({
-            "device_id": "hue_bridge1_light_1",
+            "device_id": "hue.bridge1_l1",
             "operation": "set_light_state",
             "success": false,
             "error_code": "empty_command",
@@ -330,7 +330,7 @@ mod e2e_smoke_tests {
     fn scenario_device_availability_transitions() {
         // Step 1: Light is reachable and state is current
         let state1 = json!({
-            "device_id": "hue_bridge1_light_1",
+            "device_id": "hue.bridge1_l1",
             "available": true,
             "on": true,
             "brightness_pct": 75.0
@@ -338,7 +338,7 @@ mod e2e_smoke_tests {
 
         // Step 2: Light becomes unreachable (network issue)
         let state2 = json!({
-            "device_id": "hue_bridge1_light_1",
+            "device_id": "hue.bridge1_l1",
             "available": false,
             "on": true,  // Last known state, but stale
             "brightness_pct": 75.0,
@@ -347,7 +347,7 @@ mod e2e_smoke_tests {
 
         // Step 3: Light comes back online
         let state3 = json!({
-            "device_id": "hue_bridge1_light_1",
+            "device_id": "hue.bridge1_l1",
             "available": true,
             "on": true,
             "brightness_pct": 80.0,  // State may have changed
@@ -368,12 +368,12 @@ mod e2e_smoke_tests {
     #[test]
     fn scenario_unsupported_effect_rejection() {
         let cmd = json!({
-            "device_id": "hue_bridge1_light_5",
+            "device_id": "hue.bridge1_l5",
             "effect": "unknown_effect"
         });
 
         let error_event = json!({
-            "device_id": "hue_bridge1_light_5",
+            "device_id": "hue.bridge1_l5",
             "operation": "set_light_state",
             "success": false,
             "error_code": "unsupported_field_for_resource",
@@ -395,7 +395,7 @@ mod e2e_smoke_tests {
     fn scenario_gradient_capability_validation() {
         // Step 1: Gradient on light that supports it
         let cmd1 = json!({
-            "device_id": "hue_bridge1_light_6",
+            "device_id": "hue.bridge1_l6",
             "gradient_points": [
                 { "x": 0.1, "y": 0.2 },
                 { "x": 0.4, "y": 0.5 }
@@ -403,21 +403,21 @@ mod e2e_smoke_tests {
         });
 
         let event1 = json!({
-            "device_id": "hue_bridge1_light_6",
+            "device_id": "hue.bridge1_l6",
             "operation": "set_light_state",
             "success": true
         });
 
         // Step 2: Gradient on light that doesn't support it
         let cmd2 = json!({
-            "device_id": "hue_bridge1_light_7",
+            "device_id": "hue.bridge1_l7",
             "gradient_points": [
                 { "x": 0.1, "y": 0.2 }
             ]
         });
 
         let error_event = json!({
-            "device_id": "hue_bridge1_light_7",
+            "device_id": "hue.bridge1_l7",
             "operation": "set_light_state",
             "success": false,
             "error_code": "unsupported_field_for_resource",
@@ -439,24 +439,24 @@ mod e2e_smoke_tests {
     fn scenario_identify_field_value_semantics() {
         // Step 1: identify=true is accepted
         let cmd1 = json!({
-            "device_id": "hue_bridge1_light_8",
+            "device_id": "hue.bridge1_l8",
             "identify": true
         });
 
         let event1 = json!({
-            "device_id": "hue_bridge1_light_8",
+            "device_id": "hue.bridge1_l8",
             "operation": "set_light_state",
             "success": true
         });
 
         // Step 2: identify=false is rejected
         let cmd2 = json!({
-            "device_id": "hue_bridge1_light_8",
+            "device_id": "hue.bridge1_l8",
             "identify": false
         });
 
         let error_event = json!({
-            "device_id": "hue_bridge1_light_8",
+            "device_id": "hue.bridge1_l8",
             "operation": "set_light_state",
             "success": false,
             "error_code": "invalid_field_value",

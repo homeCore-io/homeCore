@@ -18,41 +18,28 @@ pub struct BridgeTarget {
 }
 
 impl BridgeTarget {
+    /// The bridge's own device id: `hue.<bridge>`.
     pub fn device_id(&self) -> String {
-        format!("hue_{}_bridge", sanitize_id(&self.bridge_id))
+        super::ids::device_id(&self.bridge_id, None)
     }
 
-    pub fn light_device_id(&self, light_rid: &str) -> String {
-        format!(
-            "hue_{}_light_{}",
-            sanitize_id(&self.bridge_id),
-            sanitize_id(light_rid)
-        )
+    /// The device id of one of the bridge's resources — a light, a room's
+    /// grouped light, a scene, a sensor — by its Hue v2 resource id:
+    /// `hue.<bridge>_<rid>`.
+    pub fn resource_device_id(&self, rid: &str) -> String {
+        super::ids::device_id(&self.bridge_id, Some(rid))
     }
 
-    pub fn group_device_id(&self, group_rid: &str) -> String {
-        format!(
-            "hue_{}_group_{}",
-            sanitize_id(&self.bridge_id),
-            sanitize_id(group_rid)
-        )
+    /// TRANSITION(plugin-identity): the bridge's id before ids carried their
+    /// instance (`hue_<bridge>_bridge`).
+    pub fn previous_device_id(&self) -> String {
+        super::ids::previous_bridge_id(&self.bridge_id)
     }
 
-    pub fn scene_device_id(&self, scene_rid: &str) -> String {
-        format!(
-            "hue_{}_scene_{}",
-            sanitize_id(&self.bridge_id),
-            sanitize_id(scene_rid)
-        )
-    }
-
-    pub fn aux_device_id(&self, resource_type: &str, rid: &str) -> String {
-        format!(
-            "hue_{}_{}_{}",
-            sanitize_id(&self.bridge_id),
-            sanitize_id(resource_type),
-            sanitize_id(rid)
-        )
+    /// TRANSITION(plugin-identity): a resource's id before ids carried their
+    /// instance (`hue_<bridge>_<kind>_<rid>`).
+    pub fn previous_resource_id(&self, kind: &str, rid: &str) -> String {
+        super::ids::previous_id(&self.bridge_id, kind, rid)
     }
 }
 
@@ -215,19 +202,6 @@ pub struct HueAuxDevice {
     pub attributes: Value,
 }
 
-fn sanitize_id(input: &str) -> String {
-    input
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
 #[cfg(test)]
 impl HueLight {
     /// A colour lamp with everything, for tests.
@@ -237,7 +211,7 @@ impl HueLight {
             owner_rid: "d1".into(),
             area: Some("living_room".into()),
             resource_id: "l1".into(),
-            device_id: "hue_b1_light_l1".into(),
+            device_id: "hue.b1_l1".into(),
             name: "Floor lamp".into(),
             on: true,
             brightness_pct: Some(70.0),
@@ -275,14 +249,14 @@ impl HueGroupedLight {
         HueGroupedLight {
             bridge_id: "b1".into(),
             resource_id: "g1".into(),
-            device_id: "hue_b1_group_g1".into(),
+            device_id: "hue.b1_g1".into(),
             name: "Living Room".into(),
             area: Some("living_room".into()),
             group_kind: Some("room".into()),
             on: Some(true),
             brightness_pct: Some(60.0),
             owner_rid: Some("r1".into()),
-            light_ids: vec!["hue_b1_light_l1".into()],
+            light_ids: vec!["hue.b1_l1".into()],
             supports_color: true,
             supports_color_temp: true,
         }

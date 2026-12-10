@@ -94,11 +94,11 @@ describe('water', () => {
 	});
 	it('finds the automations that start on a leak sensor getting wet', () => {
 		const rules = [
-			{ name: 'Water Valve Off', enabled: true, trigger: { DeviceStateChanged: { device_ids: ['yolink_a'], attribute: 'water_detected', to: true } } },
-			{ name: 'Off', enabled: false, trigger: { DeviceStateChanged: { device_id: 'yolink_a', attribute: 'water_detected' } } },
-			{ name: 'Other', enabled: true, trigger: { DeviceStateChanged: { device_id: 'yolink_b', attribute: 'open' } } }
+			{ name: 'Water Valve Off', enabled: true, trigger: { DeviceStateChanged: { device_ids: ['yolink.a'], attribute: 'water_detected', to: true } } },
+			{ name: 'Off', enabled: false, trigger: { DeviceStateChanged: { device_id: 'yolink.a', attribute: 'water_detected' } } },
+			{ name: 'Other', enabled: true, trigger: { DeviceStateChanged: { device_id: 'yolink.b', attribute: 'open' } } }
 		];
-		expect(leakAutomations(rules, ['yolink_a']).map((r) => r.name)).toEqual(['Water Valve Off']);
+		expect(leakAutomations(rules, ['yolink.a']).map((r) => r.name)).toEqual(['Water Valve Off']);
 	});
 	it('finds the last wet spell and the door opening', () => {
 		const pts = [

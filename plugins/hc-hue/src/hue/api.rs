@@ -360,7 +360,7 @@ impl HueApiClient {
                     .map(Self::slugify)
                     .filter(|a| !a.is_empty()),
                 resource_id: rid.to_string(),
-                device_id: self.target.light_device_id(rid),
+                device_id: self.target.resource_device_id(rid),
                 name,
                 on: item
                     .get("on")
@@ -462,7 +462,7 @@ impl HueApiClient {
             groups.push(HueGroupedLight {
                 bridge_id: self.target.bridge_id.clone(),
                 resource_id: rid.to_string(),
-                device_id: self.target.group_device_id(rid),
+                device_id: self.target.resource_device_id(rid),
                 area: Some(Self::slugify(&name)).filter(|a| !a.is_empty()),
                 name,
                 group_kind: Some(kind.to_string()),
@@ -485,7 +485,7 @@ impl HueApiClient {
                     .any(|l| l.get("color_temperature").is_some()),
                 light_ids: light_rids
                     .iter()
-                    .map(|l| self.target.light_device_id(l))
+                    .map(|l| self.target.resource_device_id(l))
                     .collect(),
             });
         }
@@ -513,7 +513,7 @@ impl HueApiClient {
             scenes.push(HueScene {
                 bridge_id: self.target.bridge_id.clone(),
                 resource_id: rid.to_string(),
-                device_id: self.target.scene_device_id(rid),
+                device_id: self.target.resource_device_id(rid),
                 name: name_of(item).unwrap_or("Unnamed Scene").to_string(),
                 area: group_name.as_deref().map(Self::slugify),
                 group_kind: group.and_then(kind_of).map(str::to_string),
@@ -529,7 +529,7 @@ impl HueApiClient {
                     .is_some_and(|c| c.len() > 1),
                 smart: false,
                 lights: super::scene_lights::parse_actions(item, |l| {
-                    self.target.light_device_id(l)
+                    self.target.resource_device_id(l)
                 }),
             });
         }
@@ -571,7 +571,7 @@ impl HueApiClient {
             scenes.push(HueScene {
                 bridge_id: self.target.bridge_id.clone(),
                 resource_id: rid.to_string(),
-                device_id: self.target.scene_device_id(rid),
+                device_id: self.target.resource_device_id(rid),
                 name: name_of(item).unwrap_or("Smart scene").to_string(),
                 area: group_name.as_deref().map(Self::slugify),
                 group_kind: group.and_then(kind_of).map(str::to_string),
@@ -765,7 +765,7 @@ impl HueApiClient {
                     owner_rid: owner_rid.to_string(),
                     resource_type: resource_type.to_string(),
                     resource_id: rid.to_string(),
-                    device_id: self.target.aux_device_id(resource_type, rid),
+                    device_id: self.target.resource_device_id(rid),
                     name,
                     attributes,
                 });
@@ -795,11 +795,11 @@ impl HueApiClient {
                     "name": name_of(g).unwrap_or(rid),
                     "bridge_id": self.target.bridge_id,
                     "lights": r.lights_in(g).len(),
-                    "light_ids": r.lights_in(g).iter().map(|l| self.target.light_device_id(l)).collect::<Vec<_>>(),
+                    "light_ids": r.lights_in(g).iter().map(|l| self.target.resource_device_id(l)).collect::<Vec<_>>(),
                     "scenes": r.of("scene").iter().filter(|s| {
                         s.get("group").and_then(|g| g.get("rid")).and_then(|v| v.as_str()) == Some(rid)
                     }).count(),
-                    "device_id": grouped.map(|g| self.target.group_device_id(g)),
+                    "device_id": grouped.map(|g| self.target.resource_device_id(g)),
                 }));
             }
         }
@@ -1923,7 +1923,7 @@ mod tests {
         let scenes = client.scenes(&r);
         assert_eq!(scenes.len(), 1);
         let l = &scenes[0].lights[0];
-        assert_eq!(l.device_id, "hue_bridge_1_light_l_1");
+        assert_eq!(l.device_id, "hue.bridge-1_l-1");
         assert_eq!(l.light_rid, "L-1");
         assert_eq!(l.mirek, Some(400));
         assert_eq!(scenes[0].active, Some(true));

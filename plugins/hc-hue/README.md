@@ -60,6 +60,15 @@ Names and units are homeCore's shared vocabulary
 (`core/crates/hc-types/src/device_vocabulary.rs`); Hue's own scales are
 converted inside the plugin.
 
+Device ids are the plugin's instance, the bridge's id and the Hue v2
+resource id: `hue.001788fffe6841b3` for the bridge,
+`hue.001788fffe6841b3_019f9c7b-e17d-4bf0-86c6-30610690fd62` for a light,
+room, scene or sensor (a sensor is its motion, contact or button resource,
+with its other resources folded in). Several bridges on one instance never
+share an id. A device registered under the old id
+(`hue_001788fffe6841b3_light_019f9c7b_e17d_…`) is renamed to the new one,
+with its rules and history, the first time this version sees it.
+
 | Device | Publishes | Takes |
 |---|---|---|
 | Light | `on`, `brightness_pct` (0–100, at least 1 when above zero), `color_temp` (kelvin), `color_temp_min` / `color_temp_max`, `color_xy`, `color_mode`, `effect`, `dynamic_speed` (0–1), `gradient_points` | writes to the same names, plus `transition_ms`; `brightness_pct: 0` is off and any other level turns the light on; actions `identify`, `breathe`, `signal` (`kind`, `duration_secs`) |
