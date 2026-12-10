@@ -150,6 +150,7 @@ pub async fn refresh_bridge_state(
                         // `area_override` still wins.
                         light.area.as_deref(),
                         Some(translator::light_capabilities(light)),
+                        // TRANSITION(plugin-identity): the old id.
                         Some(&previously(
                             target.previous_resource_id("light", &light.resource_id),
                         )),
@@ -225,6 +226,7 @@ pub async fn refresh_bridge_state(
                             Some("group"),
                             group.area.as_deref(),
                             Some(translator::grouped_light_capabilities()),
+                            // TRANSITION(plugin-identity): the old id.
                             Some(&previously(
                                 target.previous_resource_id("group", &group.resource_id),
                             )),
@@ -275,6 +277,7 @@ pub async fn refresh_bridge_state(
                         Some("scene"),
                         scene.area.as_deref(),
                         Some(translator::scene_capabilities()),
+                        // TRANSITION(plugin-identity): the old id.
                         Some(&previously(
                             target.previous_resource_id("scene", &scene.resource_id),
                         )),
@@ -380,6 +383,7 @@ pub async fn refresh_bridge_state(
                         registration
                             .map(|spec| Value::Object(spec.capabilities.clone()))
                             .or_else(|| Some(translator::aux_capabilities(&aux))),
+                        // TRANSITION(plugin-identity): the old id.
                         previous_aux_ids
                             .get(&publish_device_id)
                             .map(|p| previously(p.clone()))
