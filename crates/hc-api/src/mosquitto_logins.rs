@@ -37,6 +37,12 @@ use tracing::{debug, info, warn};
 pub const CONTROL_TOPIC: &str = "$CONTROL/dynamic-security/v1";
 pub const RESPONSE_TOPIC: &str = "$CONTROL/dynamic-security/v1/response";
 
+/// Asking a broker that doesn't answer yet, after the first quick asks.
+const RETRY_SLOW: Duration = Duration::from_secs(60);
+/// Retrying a reconcile the broker didn't fully take: doubling up to the max.
+const RETRY_FIRST: Duration = Duration::from_secs(30);
+const RETRY_MAX: Duration = Duration::from_secs(600);
+
 const DEVICES_ANY: &str = "hc.devices.any";
 const DEVICE_LOGIN: &str = "hc.device-login";
 const MADE_BY_US: &str = "homeCore:";
@@ -165,6 +171,11 @@ fn put_role(name: &str, acls: Vec<Value>) -> [Value; 2] {
         json!({ "command": "createRole", "rolename": name, "acls": acls.clone() }),
         json!({ "command": "modifyRole", "rolename": name, "acls": acls }),
     ]
+}
+
+/// Whether a login's description marks it as one homeCore made.
+fn made_by_us(textname: Option<&str>) -> bool {
+    textname.is_some_and(|t| t.starts_with(MADE_BY_US))
 }
 
 fn harmless(error: &str) -> bool {
@@ -299,8 +310,41 @@ impl MosquittoLogins {
         matches!(answer.first(), Some(Some(a)) if a.get("error").is_none())
     }
 
-    /// The logins in the broker that homeCore made, by kind.
-    async fn ours(&self) -> Option<HashMap<String, String>> {
+    /// Whether `user` is a login in the broker that homeCore didn't make,
+    /// which core must neither change nor delete: a device login named
+    /// `admin` would otherwise take over Mosquitto's own admin. Also `true`
+    /// when the broker doesn't answer, since then it can't be told.
+    async fn foreign(&self, user: &str) -> bool {
+        let answer = self
+            .send(
+                vec![json!({ "command": "getClient", "username": user })],
+                Duration::from_secs(5),
+            )
+            .await
+            .pop()
+            .flatten();
+        let foreign = match answer {
+            None => true,
+            Some(a) => match a["data"]["client"].as_object() {
+                // Not there: homeCore may make it.
+                None => false,
+                Some(c) => !made_by_us(c.get("textname").and_then(Value::as_str)),
+            },
+        };
+        if foreign {
+            warn!(
+                user,
+                "Mosquitto logins: a login of this name is in the broker and homeCore didn't \
+                 make it (or the broker didn't answer), so it is left alone. Rename one of them."
+            );
+        }
+        foreign
+    }
+
+    /// The logins in the broker: the ones homeCore made, by kind (with
+    /// Mosquitto's demo login, which it removes), and the names of the rest,
+    /// which it never touches.
+    async fn logins(&self) -> Option<(HashMap<String, String>, BTreeSet<String>)> {
         let answer = self
             .send(
                 vec![json!({ "command": "listClients", "verbose": true })],
@@ -309,19 +353,21 @@ impl MosquittoLogins {
             .await
             .pop()
             .flatten()?;
-        Some(
-            answer["data"]["clients"]
-                .as_array()?
-                .iter()
-                .filter_map(|c| {
-                    let name = c["username"].as_str()?.to_string();
-                    let text = c["textname"].as_str().unwrap_or_default().to_string();
-                    (text.starts_with(MADE_BY_US)
-                        || (name == DEMO_CLIENT && text.starts_with(DEMO_TEXT)))
-                    .then_some((name, text))
-                })
-                .collect(),
-        )
+        let mut ours = HashMap::new();
+        let mut theirs = BTreeSet::new();
+        for c in answer["data"]["clients"].as_array()? {
+            let Some(name) = c["username"].as_str() else {
+                continue;
+            };
+            let text = c["textname"].as_str();
+            let demo = name == DEMO_CLIENT && text.is_some_and(|t| t.starts_with(DEMO_TEXT));
+            if made_by_us(text) || demo {
+                ours.insert(name.to_string(), text.unwrap_or_default().to_string());
+            } else {
+                theirs.insert(name.to_string());
+            }
+        }
+        Some((ours, theirs))
     }
 
     /// Bring the broker in line with homeCore at start: the shared roles,
@@ -330,24 +376,42 @@ impl MosquittoLogins {
     /// `plugins`: installed, placed and listed plugins with their passwords.
     /// `runtimes` and `device_logins`: ids only (core keeps hashes).
     /// `devices`: device id → the plugin that registered it.
+    ///
+    /// `true` when the broker took every command.
     pub async fn reconcile(
         &self,
         plugins: Vec<(String, String)>,
         runtimes: Vec<String>,
         device_logins: Vec<String>,
         devices: Vec<(String, String)>,
-    ) {
-        let Some(existing) = self.ours().await else {
+    ) -> bool {
+        let Some((existing, theirs)) = self.logins().await else {
             warn!("Mosquitto logins: the broker did not list its logins; not reconciled");
-            return;
+            return false;
+        };
+        // Logins of the same name that homeCore didn't make are left alone.
+        let not_theirs = |id: &str| {
+            let free = !theirs.contains(id);
+            if !free {
+                warn!(
+                    login = id,
+                    "Mosquitto logins: a login of this name is in the broker and homeCore \
+                     didn't make it, so it is left alone. Rename one of them."
+                );
+            }
+            free
         };
         let plugins: Vec<(String, String)> = plugins
             .into_iter()
-            .filter(|(id, _)| topic_safe(id))
+            .filter(|(id, _)| topic_safe(id) && not_theirs(id))
+            .collect();
+        let device_logins: Vec<String> = device_logins
+            .into_iter()
+            .filter(|u| not_theirs(u))
             .collect();
         let (runtimes, missing_runtimes): (Vec<String>, Vec<String>) = runtimes
             .into_iter()
-            .filter(|id| topic_safe(id))
+            .filter(|id| topic_safe(id) && not_theirs(id))
             .partition(|id| existing.contains_key(id));
         let all: BTreeSet<String> = plugins
             .iter()
@@ -440,6 +504,7 @@ impl MosquittoLogins {
                  a hash of their secret; reset each one's password to put it there"
             );
         }
+        ok
     }
 
     /// Whether core is keeping its logins in the broker.
@@ -448,33 +513,69 @@ impl MosquittoLogins {
     }
 
     /// Take the broker over: once it answers, bring it in line with homeCore,
-    /// then follow device registrations and `config/plugins`. A broker
-    /// without dynamic security (or that refuses core) is left alone, with
-    /// a warning, as before.
+    /// then follow device registrations and `config/plugins`. Until the
+    /// broker answers (no dynamic security yet, or core refused), every
+    /// change is a no-op and it is asked again each minute; a reconcile the
+    /// broker didn't fully take is tried again, less often each time.
     pub async fn take_over(
         self: &Arc<Self>,
         logins: crate::plugin_runtimes::BrokerLogins,
         state: hc_state::StateStore,
         pub_bus: &EventBus,
     ) {
-        // Core's client may still be connecting and subscribing.
-        let mut answered = false;
-        for _ in 0..15 {
-            if self.available().await {
-                answered = true;
-                break;
+        // Core's client may still be connecting and subscribing: ~45 s of
+        // quick asks (each waits 3 s), then one a minute.
+        const QUICK: u32 = 15;
+        let mut asked = 0u32;
+        while !self.available().await {
+            asked += 1;
+            if asked == QUICK {
+                warn!(
+                    "The external broker did not answer dynamic-security commands: homeCore \
+                     can't add its own logins there (installed plugins, runtimes, device \
+                     logins). Load Mosquitto's dynamic-security plugin and let internal.core \
+                     use $CONTROL/dynamic-security/# (`hc-cli broker generate-mosquitto-config` \
+                     does both), or add those logins to the broker yourself. homeCore keeps \
+                     asking once a minute."
+                );
+            }
+            if asked >= QUICK {
+                tokio::time::sleep(RETRY_SLOW).await;
             }
         }
-        if !answered {
-            warn!(
-                "The external broker did not answer dynamic-security commands: homeCore can't \
-                 add its own logins there (installed plugins, runtimes, device logins). Load \
-                 Mosquitto's dynamic-security plugin and let internal.core use \
-                 $CONTROL/dynamic-security/# (`hc-cli broker generate-mosquitto-config` does \
-                 both), or add those logins to the broker yourself."
-            );
-            return;
+        if asked >= QUICK {
+            info!("The external broker answers dynamic-security commands now; taking it over");
         }
+        let ok = self.reconcile_now(&logins, &state).await;
+        self.on.store(true, Ordering::Release);
+        self.follow_devices(pub_bus);
+        self.follow_plugin_configs(logins.clone());
+        if !ok {
+            let me = Arc::clone(self);
+            tokio::spawn(async move {
+                let mut wait = RETRY_FIRST;
+                loop {
+                    warn!(
+                        retry_in_secs = wait.as_secs(),
+                        "Mosquitto logins: the broker didn't take every login; trying again"
+                    );
+                    tokio::time::sleep(wait).await;
+                    if me.reconcile_now(&logins, &state).await {
+                        info!("Mosquitto logins: the broker took every login");
+                        break;
+                    }
+                    wait = (wait * 2).min(RETRY_MAX);
+                }
+            });
+        }
+    }
+
+    /// Reconcile with what homeCore has now. `true` when the broker took it all.
+    async fn reconcile_now(
+        &self,
+        logins: &crate::plugin_runtimes::BrokerLogins,
+        state: &hc_state::StateStore,
+    ) -> bool {
         let runtimes = logins
             .runtimes
             .list()
@@ -494,12 +595,11 @@ impl MosquittoLogins {
             .map(|d| (d.device_id.clone(), d.plugin_id.clone()))
             .collect();
         let plugins = logins.plugin_passwords();
-        self.reconcile(plugins.clone(), runtimes, device_logins, devices)
+        let ok = self
+            .reconcile(plugins.clone(), runtimes, device_logins, devices)
             .await;
         *self.applied.lock().await = plugins.into_iter().collect();
-        self.on.store(true, Ordering::Release);
-        self.follow_devices(pub_bus);
-        self.follow_plugin_configs(logins);
+        ok
     }
 
     /// Put plugin logins in line with their config files.
@@ -573,6 +673,9 @@ impl MosquittoLogins {
             warn!(id, "Mosquitto logins: not a usable login name");
             return;
         }
+        if self.foreign(id).await {
+            return;
+        }
         let mut plugins = self.plugins.lock().await;
         let new = plugins.insert(id.to_string());
         let mut commands = Vec::new();
@@ -604,6 +707,9 @@ impl MosquittoLogins {
         if !self.is_on() {
             return;
         }
+        if self.foreign(id).await {
+            return;
+        }
         let mut plugins = self.plugins.lock().await;
         plugins.remove(id);
         let mut commands = vec![json!({ "command": "deleteClient", "username": id })];
@@ -623,6 +729,9 @@ impl MosquittoLogins {
         if !self.is_on() {
             return;
         }
+        if self.foreign(user).await {
+            return;
+        }
         let roles = vec![json!({ "rolename": DEVICE_LOGIN })];
         self.apply(
             "device login",
@@ -633,6 +742,9 @@ impl MosquittoLogins {
 
     pub async fn remove_device_login(&self, user: &str) {
         if !self.is_on() {
+            return;
+        }
+        if self.foreign(user).await {
             return;
         }
         self.apply(
@@ -709,6 +821,15 @@ fn put_client(user: &str, password: Option<&str>, kind: Kind, roles: Vec<Value>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_logins_homecore_marked_are_its_own() {
+        assert!(made_by_us(Some(Kind::Plugin.textname())));
+        assert!(made_by_us(Some(Kind::DeviceLogin.textname())));
+        assert!(!made_by_us(Some("Admin")));
+        assert!(!made_by_us(Some("")));
+        assert!(!made_by_us(None));
+    }
 
     #[test]
     fn a_plugin_is_kept_from_every_other_plugins_devices_but_not_its_own() {

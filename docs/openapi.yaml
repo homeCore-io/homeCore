@@ -3259,6 +3259,14 @@ paths:
         Updating is installing again with a newer `version`. A reinstall keeps
         the operator's config and leaves a plugin that was turned off, off.
         `{path}` (a local `.tar.zst`) installs without the registry.
+
+        An install must come from the publisher of what it installs over: the
+        registry signing key it was installed from, or `local` for an uploaded
+        package. A package from anyone else that uses the same id is refused
+        with 409, since it would take over that plugin's login and devices.
+        A registry package must also say it is the id it is listed as.
+        Plugins installed before publishers were kept take the publisher of
+        their next install.
       tags: [plugins]
       security:
         - bearerAuth: []
@@ -3285,11 +3293,23 @@ paths:
                     when more than one could host it — a single match is chosen
                     automatically, and a plugin with a native artifact always
                     runs in core.
+                replace_publisher:
+                  type: boolean
+                  default: false
+                  description: |
+                    Install over a plugin from another publisher on purpose (a
+                    fork, or your own build replacing the registry's). It keeps
+                    the plugin's config, login and devices.
       responses:
         "409":
           description: |
             More than one runtime can host this plugin. The body lists them;
             repeat the request with `runtime_id`.
+
+            Or the package is from another publisher than the installed
+            plugin: `{error, plugin_id, installed_publisher,
+            offered_publisher, hint}`. Repeat with `replace_publisher: true`
+            to replace it on purpose.
         "422":
           description: |
             Nowhere to run it — no artifact for this machine, or the plugin needs

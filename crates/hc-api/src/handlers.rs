@@ -5242,6 +5242,64 @@ pub async fn get_registry_plugin(
 /// `HOMECORE_HOME/plugins/`, mints an MQTT credential + seeds operator config,
 /// records a managed entry (clearing any uninstall tombstone), and dynamically
 /// spawns it (no restart).
+/// Who published what runs under each plugin id, taken once per install so
+/// the publisher check can run where the package's id is first known.
+struct InstalledPublishers {
+    /// Core's install records: id → publisher (empty before publishers were kept).
+    records: HashMap<String, String>,
+    placed: HashSet<String>,
+    /// Every plugin core knows of: declared, installed, placed or connected.
+    known: HashSet<String>,
+}
+
+impl InstalledPublishers {
+    async fn take(s: &AppState, mp: &crate::managed_plugins::ManagedPluginStore) -> Self {
+        Self {
+            records: mp
+                .records()
+                .into_iter()
+                .map(|r| (r.id, r.publisher))
+                .collect(),
+            placed: s
+                .store
+                .plugin_runtimes()
+                .all_placements()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| p.plugin_id)
+                .collect(),
+            known: s.plugins.read().await.keys().cloned().collect(),
+        }
+    }
+
+    fn of(&self, id: &str) -> crate::plugin_install::Installed {
+        use crate::plugin_install::Installed;
+        match self.records.get(id) {
+            Some(p) if p.is_empty() => Installed::Unpinned,
+            Some(p) => Installed::Pinned(p.clone()),
+            None if self.placed.contains(id) => Installed::Placed,
+            None if self.known.contains(id) => Installed::Declared,
+            None => Installed::Nothing,
+        }
+    }
+}
+
+fn publisher_conflict_response(
+    c: &crate::plugin_install::PublisherConflict,
+) -> axum::response::Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": c.to_string(),
+            "plugin_id": c.id,
+            "installed_publisher": c.installed,
+            "offered_publisher": c.offered,
+            "hint": "repeat the request with replace_publisher: true to replace it on purpose",
+        })),
+    )
+        .into_response()
+}
+
 pub async fn install_plugin(
     State(s): State<AppState>,
     _: PluginsWrite,
@@ -5255,9 +5313,18 @@ pub async fn install_plugin(
             .into_response();
     };
 
+    // A package must come from the publisher of what it installs over, unless
+    // the operator replaces the publisher on purpose.
+    let replace_publisher = body
+        .get("replace_publisher")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let installed = InstalledPublishers::take(&s, &mp).await;
+
     // Resolve the artifact path: registry `{id, version?}` or local `{path}`.
     // A downloaded temp file must outlive the blocking install that reads it.
     let mut _download_guard: Option<tempfile::NamedTempFile> = None;
+    let origin;
     let archive_path = if let Some(id) = body.get("id").and_then(Value::as_str) {
         let Some(reg) = s.registry.clone() else {
             return (
@@ -5377,6 +5444,15 @@ pub async fn install_plugin(
                     )
                         .into_response();
                 };
+                let offered = crate::plugin_install::InstallOrigin::registry(id, &art.key_id);
+                if let Err(c) = crate::plugin_install::check_publisher(
+                    id,
+                    &installed.of(id),
+                    &offered,
+                    replace_publisher,
+                ) {
+                    return publisher_conflict_response(&c);
+                }
 
                 if let Err(e) = crate::plugin_runtime_handlers::place_on_runtime(
                     &s,
@@ -5454,12 +5530,14 @@ pub async fn install_plugin(
         };
         let p = f.path().to_string_lossy().into_owned();
         _download_guard = Some(f);
+        origin = crate::plugin_install::InstallOrigin::registry(id, &art.key_id);
         p
     } else if let Some(p) = body
         .get("path")
         .and_then(Value::as_str)
         .filter(|p| !p.trim().is_empty())
     {
+        origin = crate::plugin_install::InstallOrigin::local();
         p.to_string()
     } else {
         return (
@@ -5471,14 +5549,32 @@ pub async fn install_plugin(
 
     // Unpack + copy + write config off the async runtime.
     let ctx_inner = (*ctx).clone();
+    let origin_inner = origin.clone();
     let result = tokio::task::spawn_blocking(move || {
-        crate::plugin_install::install_from_archive(std::path::Path::new(&archive_path), &ctx_inner)
+        let admit = |id: &str| -> anyhow::Result<()> {
+            crate::plugin_install::check_publisher(
+                id,
+                &installed.of(id),
+                &origin_inner,
+                replace_publisher,
+            )
+            .map_err(anyhow::Error::new)
+        };
+        crate::plugin_install::install_from_archive(
+            std::path::Path::new(&archive_path),
+            &ctx_inner,
+            &origin_inner,
+            &admit,
+        )
     })
     .await;
 
     let outcome = match result {
         Ok(Ok(o)) => o,
         Ok(Err(e)) => {
+            if let Some(c) = e.downcast_ref::<crate::plugin_install::PublisherConflict>() {
+                return publisher_conflict_response(c);
+            }
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": format!("install failed: {e:#}") })),
@@ -5496,6 +5592,17 @@ pub async fn install_plugin(
 
     let mut record = outcome.record;
     record.installed_at = chrono::Utc::now().to_rfc3339();
+    if let Some(before) = mp
+        .record(&record.id)
+        .filter(|r| !r.publisher.is_empty() && r.publisher != record.publisher)
+    {
+        tracing::warn!(
+            plugin_id = %record.id,
+            from = %before.publisher,
+            to = %record.publisher,
+            "Plugin publisher replaced on purpose; it keeps its login and devices"
+        );
+    }
     // Reinstalling or updating a plugin someone turned off leaves it off.
     if let Some(was) = mp.enabled_of(&record.id) {
         record.enabled = was;
