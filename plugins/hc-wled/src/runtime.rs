@@ -48,7 +48,7 @@ impl Runtime {
         let refresh = cfg
             .devices
             .iter()
-            .map(|d| (d.hc_id.clone(), Arc::new(Notify::new())))
+            .map(|d| (d.device_id.clone(), Arc::new(Notify::new())))
             .collect();
         Self {
             cfg,
@@ -66,17 +66,17 @@ impl Runtime {
     /// Say whether `dev` answered: its availability, and the plugin-page
     /// warning listing the controllers that do not.
     pub async fn mark(&self, dev: &DeviceConfig, online: bool) {
-        let _ = self.publisher.set_available(&dev.hc_id, online).await;
+        let _ = self.publisher.set_available(&dev.device_id, online).await;
         if online {
-            self.not_answering.answered(&dev.hc_id);
+            self.not_answering.answered(&dev.device_id);
         } else {
             self.not_answering
-                .failed(&dev.hc_id, format!("{} ({})", dev.name, dev.host));
+                .failed(&dev.device_id, format!("{} ({})", dev.name, dev.host));
         }
     }
 
     pub fn device(&self, hc_id: &str) -> Option<&DeviceConfig> {
-        self.cfg.devices.iter().find(|d| d.hc_id == hc_id)
+        self.cfg.devices.iter().find(|d| d.device_id == hc_id)
     }
 
     /// The device a plugin action names by `device_id` (its homeCore id) or
@@ -93,7 +93,7 @@ impl Runtime {
                 .cfg
                 .devices
                 .iter()
-                .find(|d| d.hc_id == w || d.host == w)
+                .find(|d| d.host == w || d.is(w))
                 .ok_or_else(|| format!("no WLED controller is {w}")),
             None if self.cfg.devices.len() == 1 => Ok(&self.cfg.devices[0]),
             None => Err("say which controller: `device_id`".into()),

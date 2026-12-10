@@ -19,18 +19,20 @@ poll_interval_secs = 30
 # discovery_hosts = ["10.0.20.5", "10.0.30.5"]
 
 # Each WLED instance you want as a homeCore device gets its own block.
-# `host` is the WLED IP / hostname. Per-device `poll_interval_secs`
+# `host` is the WLED IP / hostname; `hc_id` is its full MAC (12 hex digits,
+# from http://<host>/json/info), which makes its device id (wled.<mac>).
+# The add_device action writes both. Per-device `poll_interval_secs`
 # overrides the global one.
 #[[devices]]
 #host  = "192.168.1.74"
-#hc_id = "wled_deck"
+#hc_id = "20500d54366c"
 #name  = "Deck LED Strip"
 #area  = "deck"
 # poll_interval_secs = 60
 
 # [[devices]]
 # host  = "192.168.1.75"
-# hc_id = "wled_kitchen"
+# hc_id = "20e7c86ace04"
 # name  = "Kitchen Toe-Kick"
 # area  = "kitchen"
 

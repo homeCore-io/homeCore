@@ -8,6 +8,7 @@ mod controller;
 mod discovery;
 mod firmware;
 mod firmware_check;
+mod identity;
 mod presets;
 mod runtime;
 mod schema;
@@ -114,6 +115,35 @@ async fn try_start(
     let publisher = client.device_publisher();
     // Conditions for the plugin page, not only the log.
     let notices = client.notices();
+
+    // Each controller's device id is the instance and its MAC.
+    // TRANSITION(plugin-identity): controllers listed under an old id are
+    // asked their MAC and moved to it; ones that don't answer are held
+    // (not registered) until they do.
+    let mut cfg = cfg.clone();
+    let held = identity::settle(&mut cfg, config_path, Duration::from_secs(5)).await;
+    identity::assign_ids(&mut cfg, &publisher);
+    if held.is_empty() {
+        notices.clear("controllers_held");
+    } else {
+        let names: Vec<String> = held
+            .iter()
+            .map(|d| format!("{} ({})", d.name, d.host))
+            .collect();
+        notices.raise(
+            PluginNotice::warning(
+                "controllers_held",
+                format!(
+                    "Not added until they answer, to read their MAC for their new id: {}.",
+                    names.join(", ")
+                ),
+            )
+            .with_remedy("Check each is powered and on the network; the plugin restarts itself once one answers."),
+        );
+    }
+    let held_ids: Vec<String> = held.iter().map(|d| d.local_id.clone()).collect();
+    identity::retry_held(held, cfg.clone(), config_path.to_string());
+    let cfg = &cfg;
     let (cmd_tx, cmd_rx) = mpsc::channel(256);
 
     // What the bridge, the refresher and the plugin's actions share.
@@ -231,9 +261,11 @@ async fn try_start(
     let schema = schema::schema_json();
     let capabilities = schema::capabilities();
     for dev in &cfg.devices {
+        // TRANSITION(plugin-identity): the id it had, for core to rename.
+        let hw = identity::with_previous(dev, plugin_sdk_rs::DeviceHardware::new());
         if let Err(e) = publisher
-            .register_device_full(
-                &dev.hc_id,
+            .register_device_detailed(
+                &dev.device_id,
                 &dev.name,
                 // A WLED controller is a light, and said so nowhere: it
                 // registered with no `device_type` at all, so every client
@@ -241,34 +273,41 @@ async fn try_start(
                 Some("light"),
                 dev.area.as_deref(),
                 Some(capabilities.clone()),
+                Some(&hw),
             )
             .await
         {
-            warn!(hc_id = %dev.hc_id, error = %e, "Failed to register device");
+            warn!(hc_id = %dev.device_id, error = %e, "Failed to register device");
         }
         if let Err(e) = publisher
-            .register_device_schema_json(&dev.hc_id, &schema)
+            .register_device_schema_json(&dev.device_id, &schema)
             .await
         {
-            warn!(hc_id = %dev.hc_id, error = %e, "Failed to publish schema");
+            warn!(hc_id = %dev.device_id, error = %e, "Failed to publish schema");
         }
         // Names this controller no longer publishes (`brightness`, `cct`,
         // `color`, …), removed from the stored state.
         if let Err(e) = publisher
-            .publish_state_partial(&dev.hc_id, &schema::retired_state())
+            .publish_state_partial(&dev.device_id, &schema::retired_state())
             .await
         {
-            warn!(hc_id = %dev.hc_id, error = %e, "Failed to clear retired state");
+            warn!(hc_id = %dev.device_id, error = %e, "Failed to clear retired state");
         }
-        if let Err(e) = publisher.subscribe_commands(&dev.hc_id).await {
-            error!(hc_id = %dev.hc_id, error = %e, "Failed to subscribe commands");
+        if let Err(e) = publisher.subscribe_commands(&dev.device_id).await {
+            error!(hc_id = %dev.device_id, error = %e, "Failed to subscribe commands");
         }
     }
 
     // Reconcile against the SDK-tracked set: anything from a prior
     // session that's no longer in `[[devices]]` gets unregistered.
-    let live: std::collections::HashSet<String> =
-        cfg.devices.iter().map(|d| d.hc_id.clone()).collect();
+    // TRANSITION(plugin-identity): a held controller is still there under its
+    // old id; reconciling must not remove it.
+    let live: std::collections::HashSet<String> = cfg
+        .devices
+        .iter()
+        .map(|d| d.device_id.clone())
+        .chain(held_ids)
+        .collect();
     if let Err(e) = publisher.reconcile_devices(live).await {
         warn!(error = %e, "reconcile_devices failed");
     }

@@ -35,18 +35,20 @@ pub fn spawn_per_device(rt: crate::runtime::Runtime) {
             let http = match Client::builder().timeout(Duration::from_secs(5)).build() {
                 Ok(c) => c,
                 Err(e) => {
-                    warn!(hc_id = %dev.hc_id, error = %e, "bridge_info reqwest build failed");
+                    warn!(hc_id = %dev.device_id, error = %e, "bridge_info reqwest build failed");
                     return;
                 }
             };
             let base = format!("http://{}", dev.host.trim_end_matches('/'));
-            let wake = rt.refresh.get(&dev.hc_id).cloned();
+            let wake = rt.refresh.get(&dev.device_id).cloned();
             let mut last_uptime: Option<u64> = None;
             let mut last_check: Option<std::time::Instant> = None;
             let mut last_schema: Option<Value> = None;
             loop {
                 match build_attrs(&http, &base).await {
                     Ok((mut attrs, hardware, info)) => {
+                        // TRANSITION(plugin-identity): with the id it had before.
+                        let hardware = crate::identity::with_previous(&dev, hardware);
                         // Re-register with what the controller says it is.
                         // Startup registration happens from config alone,
                         // before anything has been asked — this is the first
@@ -56,7 +58,7 @@ pub fn spawn_per_device(rt: crate::runtime::Runtime) {
                         if let Err(e) = rt
                             .publisher
                             .register_device_detailed(
-                                &dev.hc_id,
+                                &dev.device_id,
                                 &dev.name,
                                 None,
                                 None,
@@ -65,7 +67,7 @@ pub fn spawn_per_device(rt: crate::runtime::Runtime) {
                             )
                             .await
                         {
-                            debug!(hc_id = %dev.hc_id, error = %e, "identity re-register failed");
+                            debug!(hc_id = %dev.device_id, error = %e, "identity re-register failed");
                         }
                         // Where this plugin reaches it — the config's address, which
                         // the plugin page edits; not always the controller's own IP.
@@ -86,38 +88,38 @@ pub fn spawn_per_device(rt: crate::runtime::Runtime) {
                         if last_schema.as_ref() != Some(&named) {
                             match rt
                                 .publisher
-                                .register_device_schema_json(&dev.hc_id, &named)
+                                .register_device_schema_json(&dev.device_id, &named)
                                 .await
                             {
                                 Ok(()) => {
                                     rt.schemas
                                         .lock()
                                         .unwrap()
-                                        .insert(dev.hc_id.clone(), named.clone());
+                                        .insert(dev.device_id.clone(), named.clone());
                                     last_schema = Some(named);
                                 }
                                 Err(e) => {
-                                    debug!(hc_id = %dev.hc_id, error = %e, "schema publish failed")
+                                    debug!(hc_id = %dev.device_id, error = %e, "schema publish failed")
                                 }
                             }
                         }
                         if let Err(e) = rt
                             .publisher
-                            .publish_state_partial(&dev.hc_id, &Value::Object(attrs))
+                            .publish_state_partial(&dev.device_id, &Value::Object(attrs))
                             .await
                         {
-                            warn!(hc_id = %dev.hc_id, error = %e, "publish bridge info failed");
+                            warn!(hc_id = %dev.device_id, error = %e, "publish bridge info failed");
                         } else {
-                            debug!(hc_id = %dev.hc_id, "bridge info refreshed");
+                            debug!(hc_id = %dev.device_id, "bridge info refreshed");
                         }
 
                         // A restart nobody asked for: its uptime went back.
                         let uptime = info.get("uptime").and_then(Value::as_u64);
                         if let (Some(was), Some(now)) = (last_uptime, uptime) {
-                            if now < was && !rt.restart_was_expected(&dev.hc_id) {
-                                warn!(hc_id = %dev.hc_id, "Controller restarted by itself");
+                            if now < was && !rt.restart_was_expected(&dev.device_id) {
+                                warn!(hc_id = %dev.device_id, "Controller restarted by itself");
                                 rt.restarted.lock().unwrap().insert(
-                                    dev.hc_id.clone(),
+                                    dev.device_id.clone(),
                                     (std::time::Instant::now(), chrono::Utc::now().to_rfc3339()),
                                 );
                                 // It came back with its power-on preset, often
@@ -130,7 +132,7 @@ pub fn spawn_per_device(rt: crate::runtime::Runtime) {
                                     let _ = rt
                                         .publisher
                                         .publish_state_partial(
-                                            &dev.hc_id,
+                                            &dev.device_id,
                                             &crate::state::attributes(&st, info.as_ref()),
                                         )
                                         .await;
@@ -145,14 +147,14 @@ pub fn spawn_per_device(rt: crate::runtime::Runtime) {
                         let due = every > 0
                             && last_check
                                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(every * 3600));
-                        crate::firmware_check::refresh(&rt, &dev.hc_id, &info, due).await;
+                        crate::firmware_check::refresh(&rt, &dev.device_id, &info, due).await;
                         if due {
                             last_check = Some(std::time::Instant::now());
                         }
-                        rt.publish_firmware(&dev.hc_id).await;
+                        rt.publish_firmware(&dev.device_id).await;
                     }
                     Err(e) => {
-                        debug!(hc_id = %dev.hc_id, error = %e, "bridge info fetch failed");
+                        debug!(hc_id = %dev.device_id, error = %e, "bridge info fetch failed");
                     }
                 }
                 match &wake {

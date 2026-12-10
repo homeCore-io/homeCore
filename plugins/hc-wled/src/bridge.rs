@@ -49,9 +49,9 @@ pub async fn run(rt: Runtime, mut cmd_rx: mpsc::Receiver<(String, Value)>) {
         };
         let rt = rt.clone();
         tokio::spawn(async move {
-            debug!(hc_id = %dev.hc_id, cmd = ?cmd, "Executing command");
+            debug!(hc_id = %dev.device_id, cmd = ?cmd, "Executing command");
             if let Err(e) = handle_command(&rt, &dev, &cmd).await {
-                warn!(hc_id = %dev.hc_id, error = %e, "Command failed");
+                warn!(hc_id = %dev.device_id, error = %e, "Command failed");
             }
         });
     }
@@ -68,13 +68,17 @@ async fn publish_now(rt: &Runtime, dev: &DeviceConfig, cause: Option<&Value>) {
     let r = match cause {
         Some(cmd) => {
             rt.publisher
-                .publish_state_partial_for_command(&dev.hc_id, &attrs, cmd, "hc-wled")
+                .publish_state_partial_for_command(&dev.device_id, &attrs, cmd, "hc-wled")
                 .await
         }
-        None => rt.publisher.publish_state_partial(&dev.hc_id, &attrs).await,
+        None => {
+            rt.publisher
+                .publish_state_partial(&dev.device_id, &attrs)
+                .await
+        }
     };
     if let Err(e) = r {
-        warn!(hc_id = %dev.hc_id, error = %e, "Failed to publish state");
+        warn!(hc_id = %dev.device_id, error = %e, "Failed to publish state");
     }
 }
 
@@ -122,11 +126,11 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
                         client.post_state(&json!({ "ps": at })).await?;
                     }
                     publish_now(rt, dev, Some(cmd)).await;
-                    rt.wake(&dev.hc_id);
+                    rt.wake(&dev.device_id);
                     return Ok(());
                 }
                 Err(e) => {
-                    warn!(hc_id = %dev.hc_id, error = %e, "presets.json can't be written; saving through the state, which starts it");
+                    warn!(hc_id = %dev.device_id, error = %e, "presets.json can't be written; saving through the state, which starts it");
                     presets::save_playlist_body(at, name, view)
                         .context("a playlist needs at least one step")?
                 }
@@ -159,11 +163,11 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
             file[at.to_string()] = renamed;
             match rewrite_presets(dev, &file).await {
                 Ok(()) => {
-                    rt.wake(&dev.hc_id);
+                    rt.wake(&dev.device_id);
                     return Ok(());
                 }
                 Err(e) => {
-                    warn!(hc_id = %dev.hc_id, error = %e, "presets.json can't be written; renaming through the state, which applies it");
+                    warn!(hc_id = %dev.device_id, error = %e, "presets.json can't be written; renaming through the state, which applies it");
                     presets::rename_body(at, &existing, name, ql)
                 }
             }
@@ -176,11 +180,11 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
                 def["on"] = json!(on);
             }
             controller::apply_settings(&dev.host, &json!({ "def": def })).await?;
-            rt.wake(&dev.hc_id);
+            rt.wake(&dev.device_id);
             return Ok(());
         }
         Some("restart") => {
-            rt.expect_restart(&dev.hc_id);
+            rt.expect_restart(&dev.device_id);
             json!({ "rb": true })
         }
         _ => {
@@ -215,7 +219,7 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
     if presets_changed {
         // WLED writes the file after answering; give it a moment.
         tokio::time::sleep(Duration::from_millis(800)).await;
-        rt.wake(&dev.hc_id);
+        rt.wake(&dev.device_id);
     }
     Ok(())
 }
@@ -262,7 +266,7 @@ async fn identify(
 /// Install firmware `version` (the newest on offer when left out): back up,
 /// download, send, wait for it to come back, and check what it runs.
 async fn install(rt: &Runtime, dev: &DeviceConfig, version: Option<String>) {
-    let hc_id = dev.hc_id.clone();
+    let hc_id = dev.device_id.clone();
     // One at a time: the update alert stays up through an install, so its
     // button can be pressed again meanwhile.
     if let Some(v) = rt
@@ -351,7 +355,11 @@ async fn install(rt: &Runtime, dev: &DeviceConfig, version: Option<String>) {
 /// folder. Its file name, or why not.
 pub async fn save_backup(rt: &Runtime, dev: &DeviceConfig, why: &str) -> Result<String> {
     let backup = controller::backup(&dev.host).await?;
-    let dir = rt.cfg.wled.backups_path(&rt.config_path).join(&dev.hc_id);
+    let dir = rt
+        .cfg
+        .wled
+        .backups_path(&rt.config_path)
+        .join(&dev.local_id);
     std::fs::create_dir_all(&dir)?;
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
     let name = format!("{stamp}-{why}.json");
@@ -367,7 +375,7 @@ async fn startup_device(rt: &Runtime, dev: &DeviceConfig) -> bool {
     match client.get_info().await {
         Ok(info) => {
             info!(
-                hc_id    = %dev.hc_id,
+                hc_id    = %dev.device_id,
                 host     = %dev.host,
                 ver      = %info.ver,
                 leds     = info.leds.count,
@@ -381,7 +389,7 @@ async fn startup_device(rt: &Runtime, dev: &DeviceConfig) -> bool {
             info.ws >= 0
         }
         Err(e) => {
-            warn!(hc_id = %dev.hc_id, host = %dev.host, error = %e, "WLED unreachable at startup");
+            warn!(hc_id = %dev.device_id, host = %dev.host, error = %e, "WLED unreachable at startup");
             rt.mark(dev, false).await;
             // Try its WebSocket anyway: a controller that was off at startup
             // still has one when it comes up, and the loop below falls back
@@ -473,14 +481,14 @@ async fn run_websocket(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
     let client = WledClient::new(&dev.host);
     let url = client.ws_url();
     loop {
-        debug!(hc_id = %dev.hc_id, url = %url, "Connecting WebSocket");
+        debug!(hc_id = %dev.device_id, url = %url, "Connecting WebSocket");
         match connect_ws(&url, WS_CONNECT_TIMEOUT).await {
             Ok(mut ws) => {
-                info!(hc_id = %dev.hc_id, "WebSocket connected");
+                info!(hc_id = %dev.device_id, "WebSocket connected");
                 rt.mark(&dev, true).await;
                 let _ = rt
                     .publisher
-                    .publish_state_partial(&dev.hc_id, &json!({ "connection": "push" }))
+                    .publish_state_partial(&dev.device_id, &json!({ "connection": "push" }))
                     .await;
                 let mut live = Live::new(WS_PING_EVERY, WS_SILENT_AFTER);
                 let why = loop {
@@ -490,30 +498,33 @@ async fn run_websocket(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
                     };
                     if let Some((st, info)) = state::from_ws(&text) {
                         let attrs = state::attributes(&st, info.as_ref());
-                        if let Err(e) = rt.publisher.publish_state_partial(&dev.hc_id, &attrs).await
+                        if let Err(e) = rt
+                            .publisher
+                            .publish_state_partial(&dev.device_id, &attrs)
+                            .await
                         {
-                            warn!(hc_id = %dev.hc_id, error = %e, "Failed to publish WS state");
+                            warn!(hc_id = %dev.device_id, error = %e, "Failed to publish WS state");
                         }
                     }
                 };
-                warn!(hc_id = %dev.hc_id, why, "WebSocket lost; reconnecting");
+                warn!(hc_id = %dev.device_id, why, "WebSocket lost; reconnecting");
                 // Not unavailable yet: a poll says whether it is really gone.
                 if client.get_state().await.is_err() {
                     rt.mark(&dev, false).await;
                 }
             }
             Err(e) => {
-                debug!(hc_id = %dev.hc_id, error = %e, "WebSocket connect failed; polling");
+                debug!(hc_id = %dev.device_id, error = %e, "WebSocket connect failed; polling");
                 let _ = rt
                     .publisher
-                    .publish_state_partial(&dev.hc_id, &json!({ "connection": "poll" }))
+                    .publish_state_partial(&dev.device_id, &json!({ "connection": "poll" }))
                     .await;
                 match client.get_state_info().await {
                     Ok((st, info)) => {
                         let _ = rt
                             .publisher
                             .publish_state_partial(
-                                &dev.hc_id,
+                                &dev.device_id,
                                 &state::attributes(&st, info.as_ref()),
                             )
                             .await;
@@ -542,19 +553,23 @@ async fn run_poller(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
         match client.get_state_info().await {
             Ok((st, info)) => {
                 if !online {
-                    info!(hc_id = %dev.hc_id, "WLED device online");
+                    info!(hc_id = %dev.device_id, "WLED device online");
                     rt.mark(&dev, true).await;
                     online = true;
                 }
                 let mut attrs = state::attributes(&st, info.as_ref());
                 attrs["connection"] = json!("poll");
-                if let Err(e) = rt.publisher.publish_state_partial(&dev.hc_id, &attrs).await {
-                    warn!(hc_id = %dev.hc_id, error = %e, "Failed to publish state");
+                if let Err(e) = rt
+                    .publisher
+                    .publish_state_partial(&dev.device_id, &attrs)
+                    .await
+                {
+                    warn!(hc_id = %dev.device_id, error = %e, "Failed to publish state");
                 }
             }
             Err(e) => {
                 if online {
-                    warn!(hc_id = %dev.hc_id, host = %dev.host, error = %e, "WLED unreachable");
+                    warn!(hc_id = %dev.device_id, host = %dev.host, error = %e, "WLED unreachable");
                     rt.mark(&dev, false).await;
                     online = false;
                 }

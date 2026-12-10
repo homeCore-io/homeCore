@@ -22,14 +22,19 @@ siren_times = 3
 siren_max_secs = 60
 
 # Live video: go2rtc's API as the plugin reaches it. The plugin adds
-# reolink_<camera> (sub stream) and reolink_<camera>_hd (main stream) to it.
+# reolink_<camera local id> (sub stream) and reolink_<camera local id>_hd
+# (main stream) to it, e.g. reolink_c1234abcd5678.
 [reolink.go2rtc]
 url = "http://127.0.0.1:1984"
 add_streams = true
 
 # One block per address: a camera on its own, or an NVR or Home Hub, whose
-# cameras arrive as channels. `id` names its cameras in homeCore for good:
-# reolink_<id> for a camera, reolink_<id>_<channel> for an NVR's.
+# cameras arrive as channels. A camera's device id comes from its serial
+# number (reolink.<serial>), and an NVR's camera's from the NVR's serial and
+# the camera's uid (reolink.<nvr serial>_<uid>); its spotlight and siren add
+# _spotlight and _siren. TRANSITION(plugin-identity): `id` made the old ids
+# (reolink_<id>, reolink_<id>_<channel>), sent once so homeCore renames each
+# device; keep it as it is until this version has run.
 #[[reolink.hosts]]
 #id       = "driveway"
 #name     = "Driveway"
