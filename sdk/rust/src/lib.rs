@@ -121,6 +121,7 @@ use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
 pub use api_access::{ApiAccess, Caller};
+pub use hc_types::device_id::local_id;
 pub use not_answering::NotAnswering;
 pub use session::{command_of, Manifest, MqttDriver, Session};
 pub use stopping::{StopFuture, StopHandler};
@@ -442,6 +443,16 @@ impl DevicePublisher {
         &self.plugin_id
     }
 
+    /// The device id for one of this plugin's devices: its instance and the
+    /// local id (`abc` → `hue.abc`). Build the local id with [`local_id`]
+    /// from the device's permanent upstream identity. An error for a local
+    /// id outside `a-z 0-9 _ -` or longer than 64.
+    pub fn device_id(&self, local: &str) -> Result<String> {
+        hc_types::device_id::device_id_for(self.plugin_id(), local).with_context(|| {
+            format!("not a valid local device id: {local:?} (a-z 0-9 _ -, at most 64)")
+        })
+    }
+
     async fn clear_retained_topic(&self, topic: &str) -> Result<()> {
         self.client
             .publish(topic, QoS::AtLeastOnce, true, Vec::<u8>::new())
@@ -463,7 +474,7 @@ impl DevicePublisher {
         state: &Value,
         change: Option<&DeviceChange>,
     ) -> Result<()> {
-        let topic = format!("homecore/devices/{device_id}/state");
+        let topic = hc_types::device_id::device_topic(device_id, "state");
         let payload = match change {
             Some(change) => serde_json::to_vec(&with_state_change_metadata(state.clone(), change))?,
             None => serde_json::to_vec(state)?,
@@ -503,7 +514,7 @@ impl DevicePublisher {
         patch: &Value,
         change: Option<&DeviceChange>,
     ) -> Result<()> {
-        let topic = format!("homecore/devices/{device_id}/state/partial");
+        let topic = hc_types::device_id::device_topic(device_id, "state/partial");
         let payload = match change {
             Some(change) => serde_json::to_vec(&with_state_change_metadata(patch.clone(), change))?,
             None => serde_json::to_vec(patch)?,
@@ -532,7 +543,7 @@ impl DevicePublisher {
 
     /// Publish `"online"` or `"offline"` to the device's availability topic (retained).
     pub async fn set_available(&self, device_id: &str, available: bool) -> Result<()> {
-        let topic = format!("homecore/devices/{device_id}/availability");
+        let topic = hc_types::device_id::device_topic(device_id, "availability");
         let payload = if available { "online" } else { "offline" };
         self.client
             .publish(&topic, QoS::AtLeastOnce, true, payload.as_bytes())
@@ -554,8 +565,11 @@ impl DevicePublisher {
         device_id: &str,
         alerts: &[hc_types::alert::PluginAlert],
     ) -> Result<()> {
-        self.publish_alerts(format!("homecore/devices/{device_id}/alerts"), alerts)
-            .await
+        self.publish_alerts(
+            hc_types::device_id::device_topic(device_id, "alerts"),
+            alerts,
+        )
+        .await
     }
 
     /// The same for the plugin's alerts about itself — a login that expired,
@@ -605,7 +619,7 @@ impl DevicePublisher {
         device_id: &str,
         schema: &hc_types::DeviceSchema,
     ) -> Result<()> {
-        let topic = format!("homecore/devices/{device_id}/schema");
+        let topic = hc_types::device_id::device_topic(device_id, "schema");
         let payload = serde_json::to_vec(schema).context("serialising device schema")?;
         check_fits(&topic, payload.len())?;
         self.client
@@ -625,7 +639,7 @@ impl DevicePublisher {
     /// anything new. The `Value` costs compile-time checking of the shape,
     /// which the builders give back.
     pub async fn register_device_schema_json(&self, device_id: &str, schema: &Value) -> Result<()> {
-        let topic = format!("homecore/devices/{device_id}/schema");
+        let topic = hc_types::device_id::device_topic(device_id, "schema");
         let payload = serde_json::to_vec(schema).context("serialising device schema")?;
         check_fits(&topic, payload.len())?;
         self.client
@@ -643,14 +657,17 @@ impl DevicePublisher {
     /// can end them, and no longer held, so a reconnect does not say them
     /// again for a device that is gone.
     pub async fn unregister_device(&self, plugin_id: &str, device_id: &str) -> Result<()> {
-        let alerts_topic = format!("homecore/devices/{device_id}/alerts");
+        let alerts_topic = hc_types::device_id::device_topic(device_id, "alerts");
         self.alerts.lock().unwrap().remove(&alerts_topic);
         self.clear_retained_topic(&alerts_topic).await?;
-        self.clear_retained_topic(&format!("homecore/devices/{device_id}/state"))
+        self.clear_retained_topic(&hc_types::device_id::device_topic(device_id, "state"))
             .await?;
-        self.clear_retained_topic(&format!("homecore/devices/{device_id}/availability"))
-            .await?;
-        self.clear_retained_topic(&format!("homecore/devices/{device_id}/schema"))
+        self.clear_retained_topic(&hc_types::device_id::device_topic(
+            device_id,
+            "availability",
+        ))
+        .await?;
+        self.clear_retained_topic(&hc_types::device_id::device_topic(device_id, "schema"))
             .await?;
         self.client
             .publish(
@@ -682,7 +699,7 @@ impl DevicePublisher {
         device_id: &str,
         result: &CommandResult,
     ) -> Result<()> {
-        let topic = format!("homecore/devices/{device_id}/cmd/result");
+        let topic = hc_types::device_id::device_topic(device_id, "cmd/result");
         let bytes = serde_json::to_vec(result).context("serialise command result")?;
         self.client
             .publish(&topic, QoS::AtLeastOnce, false, bytes)
@@ -809,6 +826,8 @@ impl DevicePublisher {
                 ("model", &hw.model),
                 ("sw_version", &hw.sw_version),
                 ("parent_device_id", &hw.parent_device_id),
+                // TRANSITION(plugin-identity): the per-device rename.
+                ("previous_id", &hw.previous_id),
             ] {
                 if let Some(v) = value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     payload[key] = Value::String(v.to_string());
@@ -821,7 +840,15 @@ impl DevicePublisher {
             .publish(&topic, QoS::AtLeastOnce, false, bytes)
             .await
             .context("DevicePublisher::register_device_full failed")?;
-        self.devices.lock().unwrap().insert(device_id);
+        {
+            let mut known = self.devices.lock().unwrap();
+            known.insert(device_id);
+            // TRANSITION(plugin-identity): the old id is renamed by core, not
+            // a device this plugin still has (reconcile would remove it).
+            if let Some(prev) = hardware.and_then(|h| h.previous_id.as_deref()) {
+                known.remove(prev);
+            }
+        }
         Ok(())
     }
 
@@ -930,7 +957,7 @@ impl DevicePublisher {
     /// This mirrors [`PluginClient::subscribe_commands`] but can be called
     /// from spawned tasks that only hold a `DevicePublisher` handle.
     pub async fn subscribe_commands(&self, device_id: &str) -> Result<()> {
-        let topic = format!("homecore/devices/{device_id}/cmd");
+        let topic = hc_types::device_id::device_topic(device_id, "cmd");
         self.telemetry
             .subscriptions
             .subscribe(&self.client, &topic, QoS::AtLeastOnce)
@@ -945,8 +972,8 @@ impl DevicePublisher {
     ///
     /// Mirrors [`PluginClient::subscribe_state`].
     pub async fn subscribe_state(&self, device_id: &str) -> Result<()> {
-        let topic_full = format!("homecore/devices/{device_id}/state");
-        let topic_partial = format!("homecore/devices/{device_id}/state/partial");
+        let topic_full = hc_types::device_id::device_topic(device_id, "state");
+        let topic_partial = hc_types::device_id::device_topic(device_id, "state/partial");
         self.telemetry
             .subscriptions
             .subscribe(&self.client, &topic_full, QoS::AtLeastOnce)
@@ -965,8 +992,8 @@ impl DevicePublisher {
 
     /// Remove a subscription previously added with [`subscribe_state`].
     pub async fn unsubscribe_state(&self, device_id: &str) -> Result<()> {
-        let topic_full = format!("homecore/devices/{device_id}/state");
-        let topic_partial = format!("homecore/devices/{device_id}/state/partial");
+        let topic_full = hc_types::device_id::device_topic(device_id, "state");
+        let topic_partial = hc_types::device_id::device_topic(device_id, "state/partial");
         let _ = self.client.unsubscribe(&topic_full).await;
         let _ = self.client.unsubscribe(&topic_partial).await;
         let mut subs = self.subscriptions.lock().unwrap();
@@ -980,7 +1007,7 @@ impl DevicePublisher {
     /// [`ManagementHandle::with_availability_handler`]. Tracked, so a
     /// reconnect restores it.
     pub async fn subscribe_availability(&self, device_id: &str) -> Result<()> {
-        let topic = format!("homecore/devices/{device_id}/availability");
+        let topic = hc_types::device_id::device_topic(device_id, "availability");
         self.telemetry
             .subscriptions
             .subscribe(&self.client, &topic, QoS::AtLeastOnce)
@@ -992,7 +1019,7 @@ impl DevicePublisher {
 
     /// Remove a subscription added with [`subscribe_availability`].
     pub async fn unsubscribe_availability(&self, device_id: &str) -> Result<()> {
-        let topic = format!("homecore/devices/{device_id}/availability");
+        let topic = hc_types::device_id::device_topic(device_id, "availability");
         let _ = self.client.unsubscribe(&topic).await;
         self.subscriptions.lock().unwrap().remove(&topic);
         Ok(())
@@ -1003,7 +1030,7 @@ impl DevicePublisher {
     /// [`ManagementHandle::with_schema_handler`]. Tracked, so a reconnect
     /// restores it.
     pub async fn subscribe_schema(&self, device_id: &str) -> Result<()> {
-        let topic = format!("homecore/devices/{device_id}/schema");
+        let topic = hc_types::device_id::device_topic(device_id, "schema");
         self.telemetry
             .subscriptions
             .subscribe(&self.client, &topic, QoS::AtLeastOnce)
@@ -1015,7 +1042,7 @@ impl DevicePublisher {
 
     /// Remove a subscription added with [`subscribe_schema`].
     pub async fn unsubscribe_schema(&self, device_id: &str) -> Result<()> {
-        let topic = format!("homecore/devices/{device_id}/schema");
+        let topic = hc_types::device_id::device_topic(device_id, "schema");
         let _ = self.client.unsubscribe(&topic).await;
         self.subscriptions.lock().unwrap().remove(&topic);
         Ok(())
@@ -1431,6 +1458,11 @@ pub struct DeviceHardware {
     /// The device this one sits behind — a bulb's bridge, a node's
     /// controller, an outlet's strip. Advisory; nothing routes through it.
     pub parent_device_id: Option<String>,
+    /// TRANSITION(plugin-identity): the id this device had before ids carried
+    /// their instance (`hue_abc`, now `hue.abc`). Core renames the device,
+    /// its rules, history and scenes to the new id the first time it sees it.
+    /// Goes when every plugin is on the new ids.
+    pub previous_id: Option<String>,
 }
 
 impl DeviceHardware {
@@ -1453,6 +1485,12 @@ impl DeviceHardware {
     /// registers — a bridge, a controller, a strip.
     pub fn behind(mut self, device_id: impl Into<String>) -> Self {
         self.parent_device_id = Some(device_id.into());
+        self
+    }
+    /// TRANSITION(plugin-identity): the id this device was registered under
+    /// before ids carried their instance; core renames it to this one.
+    pub fn previously(mut self, device_id: impl Into<String>) -> Self {
+        self.previous_id = Some(device_id.into());
         self
     }
 }
@@ -1644,6 +1682,16 @@ impl PluginClient {
         &self.config.plugin_id
     }
 
+    /// The device id for one of this plugin's devices: its instance and the
+    /// local id (`abc` → `hue.abc`). Build the local id with [`local_id`]
+    /// from the device's permanent upstream identity. An error for a local
+    /// id outside `a-z 0-9 _ -` or longer than 64.
+    pub fn device_id(&self, local: &str) -> Result<String> {
+        hc_types::device_id::device_id_for(self.plugin_id(), local).with_context(|| {
+            format!("not a valid local device id: {local:?} (a-z 0-9 _ -, at most 64)")
+        })
+    }
+
     /// Return a clone of the underlying MQTT client handle.
     pub fn mqtt_client(&self) -> AsyncClient {
         self.client.clone()
@@ -1735,7 +1783,7 @@ impl PluginClient {
         state: &Value,
         change: Option<&DeviceChange>,
     ) -> Result<()> {
-        let topic = format!("homecore/devices/{device_id}/state");
+        let topic = hc_types::device_id::device_topic(device_id, "state");
         let payload = match change {
             Some(change) => serde_json::to_vec(&with_state_change_metadata(state.clone(), change))?,
             None => serde_json::to_vec(state)?,
@@ -1775,7 +1823,7 @@ impl PluginClient {
         patch: &Value,
         change: Option<&DeviceChange>,
     ) -> Result<()> {
-        let topic = format!("homecore/devices/{device_id}/state/partial");
+        let topic = hc_types::device_id::device_topic(device_id, "state/partial");
         let payload = match change {
             Some(change) => serde_json::to_vec(&with_state_change_metadata(patch.clone(), change))?,
             None => serde_json::to_vec(patch)?,
@@ -1804,7 +1852,7 @@ impl PluginClient {
 
     /// Publish `"online"` or `"offline"` to the device's availability topic.
     pub async fn set_available(&self, device_id: &str, available: bool) -> Result<()> {
-        let topic = format!("homecore/devices/{device_id}/availability");
+        let topic = hc_types::device_id::device_topic(device_id, "availability");
         let payload = if available { "online" } else { "offline" };
         self.client
             .publish(&topic, QoS::AtLeastOnce, true, payload.as_bytes())
@@ -1928,6 +1976,8 @@ impl PluginClient {
                 ("model", &hw.model),
                 ("sw_version", &hw.sw_version),
                 ("parent_device_id", &hw.parent_device_id),
+                // TRANSITION(plugin-identity): the per-device rename.
+                ("previous_id", &hw.previous_id),
             ] {
                 if let Some(v) = value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     payload[key] = serde_json::Value::String(v.to_string());
@@ -1940,7 +1990,15 @@ impl PluginClient {
             .publish(&topic, QoS::AtLeastOnce, false, bytes)
             .await
             .context("register_device_full failed")?;
-        self.devices.lock().unwrap().insert(device_id);
+        {
+            let mut known = self.devices.lock().unwrap();
+            known.insert(device_id);
+            // TRANSITION(plugin-identity): the old id is renamed by core, not
+            // a device this plugin still has (reconcile would remove it).
+            if let Some(prev) = hardware.and_then(|h| h.previous_id.as_deref()) {
+                known.remove(prev);
+            }
+        }
         info!(device_id, "Device registered");
         Ok(())
     }
@@ -1954,7 +2012,7 @@ impl PluginClient {
         device_id: &str,
         schema: &hc_types::DeviceSchema,
     ) -> Result<()> {
-        let topic = format!("homecore/devices/{device_id}/schema");
+        let topic = hc_types::device_id::device_topic(device_id, "schema");
         let payload = serde_json::to_vec(schema).context("serialising device schema")?;
         check_fits(&topic, payload.len())?;
         self.client
@@ -1974,7 +2032,7 @@ impl PluginClient {
     /// anything new. The `Value` costs compile-time checking of the shape,
     /// which the builders give back.
     pub async fn register_device_schema_json(&self, device_id: &str, schema: &Value) -> Result<()> {
-        let topic = format!("homecore/devices/{device_id}/schema");
+        let topic = hc_types::device_id::device_topic(device_id, "schema");
         let payload = serde_json::to_vec(schema).context("serialising device schema")?;
         check_fits(&topic, payload.len())?;
         self.client
@@ -2107,7 +2165,7 @@ impl PluginClient {
     /// The subscription is tracked and automatically restored on MQTT reconnect
     /// (clean_session=true loses subscriptions on disconnect).
     pub async fn subscribe_commands(&self, device_id: &str) -> Result<()> {
-        let topic = format!("homecore/devices/{device_id}/cmd");
+        let topic = hc_types::device_id::device_topic(device_id, "cmd");
         self.telemetry
             .subscriptions
             .subscribe(&self.client, &topic, QoS::AtLeastOnce)
@@ -2129,8 +2187,8 @@ impl PluginClient {
     ///
     /// Use [`run_managed_with_state`] to receive these messages in a callback.
     pub async fn subscribe_state(&self, device_id: &str) -> Result<()> {
-        let topic_full = format!("homecore/devices/{device_id}/state");
-        let topic_partial = format!("homecore/devices/{device_id}/state/partial");
+        let topic_full = hc_types::device_id::device_topic(device_id, "state");
+        let topic_partial = hc_types::device_id::device_topic(device_id, "state/partial");
         self.telemetry
             .subscriptions
             .subscribe(&self.client, &topic_full, QoS::AtLeastOnce)
@@ -2155,8 +2213,8 @@ impl PluginClient {
 
     /// Remove a subscription previously added with [`subscribe_state`].
     pub async fn unsubscribe_state(&self, device_id: &str) -> Result<()> {
-        let topic_full = format!("homecore/devices/{device_id}/state");
-        let topic_partial = format!("homecore/devices/{device_id}/state/partial");
+        let topic_full = hc_types::device_id::device_topic(device_id, "state");
+        let topic_partial = hc_types::device_id::device_topic(device_id, "state/partial");
         let _ = self.client.unsubscribe(&topic_full).await;
         let _ = self.client.unsubscribe(&topic_partial).await;
         let mut subs = self.subscriptions.lock().unwrap();
@@ -2169,7 +2227,7 @@ impl PluginClient {
     /// Subscribe to whether a device this plugin does **not** own is online.
     /// See [`DevicePublisher::subscribe_availability`].
     pub async fn subscribe_availability(&self, device_id: &str) -> Result<()> {
-        let topic = format!("homecore/devices/{device_id}/availability");
+        let topic = hc_types::device_id::device_topic(device_id, "availability");
         self.telemetry
             .subscriptions
             .subscribe(&self.client, &topic, QoS::AtLeastOnce)
@@ -2327,88 +2385,66 @@ impl PluginClient {
                         continue;
                     }
 
-                    // homecore/devices/{id}/cmd
-                    if parts.len() == 4
-                        && parts[0] == "homecore"
-                        && parts[1] == "devices"
-                        && parts[3] == "cmd"
-                    {
-                        let device_id = parts[2].to_string();
-                        match serde_json::from_slice::<Value>(&p.payload) {
-                            Ok(cmd) => on_command(device_id, cmd),
-                            Err(e) => warn!(topic = %p.topic, error = %e, "Non-JSON cmd payload"),
-                        }
-                        continue;
-                    }
-
-                    // homecore/devices/{id}/availability — another device's, for
-                    // a plugin that subscribed with `subscribe_availability`.
-                    if parts.len() == 4
-                        && parts[0] == "homecore"
-                        && parts[1] == "devices"
-                        && parts[3] == "availability"
-                    {
-                        if let Some(handler) =
-                            mgmt.as_ref().and_then(|m| m.availability_handler.as_ref())
-                        {
-                            match parse_availability(&p.payload) {
-                                Some(online) => handler(parts[2].to_string(), online),
-                                None => debug!(topic = %p.topic, "Unreadable availability payload"),
-                            }
-                        }
-                        continue;
-                    }
-
-                    // homecore/devices/{id}/schema — another device's, for a
-                    // plugin that subscribed with `subscribe_schema`.
-                    if parts.len() == 4
-                        && parts[0] == "homecore"
-                        && parts[1] == "devices"
-                        && parts[3] == "schema"
-                    {
-                        if let Some(handler) = mgmt.as_ref().and_then(|m| m.schema_handler.as_ref())
-                        {
-                            if !p.payload.is_empty() {
-                                match serde_json::from_slice::<Value>(&p.payload) {
-                                    Ok(schema) => handler(parts[2].to_string(), schema),
-                                    Err(e) => {
-                                        debug!(topic = %p.topic, error = %e, "Unreadable schema payload")
+                    // A device's topics, flat (`homecore/devices/{id}/…`) or
+                    // in its instance's branch (`…/{instance}/{local}/…`).
+                    if let Some(dt) = hc_types::device_id::parse_device_topic(&p.topic) {
+                        let copy = dt.is_transition_copy();
+                        let device_id = dt.device_id;
+                        match dt.kind {
+                            // A command for one of this plugin's devices. The
+                            // flat copy core also sends during the transition
+                            // is never ours to act on twice.
+                            // TRANSITION(plugin-identity): goes with the doubled commands.
+                            "cmd" if copy => {}
+                            "cmd" => match serde_json::from_slice::<Value>(&p.payload) {
+                                Ok(cmd) => on_command(device_id, cmd),
+                                Err(e) => {
+                                    warn!(topic = %p.topic, error = %e, "Non-JSON cmd payload")
+                                }
+                            },
+                            // Another device's, for a plugin that subscribed
+                            // with `subscribe_availability`.
+                            "availability" => {
+                                if let Some(handler) =
+                                    mgmt.as_ref().and_then(|m| m.availability_handler.as_ref())
+                                {
+                                    match parse_availability(&p.payload) {
+                                        Some(online) => handler(device_id, online),
+                                        None => {
+                                            debug!(topic = %p.topic, "Unreadable availability payload")
+                                        }
                                     }
                                 }
                             }
-                        }
-                        continue;
-                    }
-
-                    // homecore/devices/{id}/state (full state, for subscribe_state consumers)
-                    if parts.len() == 4
-                        && parts[0] == "homecore"
-                        && parts[1] == "devices"
-                        && parts[3] == "state"
-                    {
-                        let device_id = parts[2].to_string();
-                        match serde_json::from_slice::<Value>(&p.payload) {
-                            Ok(state) => on_state(device_id, state, p.retain),
-                            Err(e) => warn!(topic = %p.topic, error = %e, "Non-JSON state payload"),
-                        }
-                        continue;
-                    }
-
-                    // homecore/devices/{id}/state/partial (merge patch — delivered
-                    // to the same callback so cross-device consumers that read
-                    // specific attributes see updates between full-state pushes).
-                    if parts.len() == 5
-                        && parts[0] == "homecore"
-                        && parts[1] == "devices"
-                        && parts[3] == "state"
-                        && parts[4] == "partial"
-                    {
-                        let device_id = parts[2].to_string();
-                        match serde_json::from_slice::<Value>(&p.payload) {
-                            Ok(state) => on_state(device_id, state, p.retain),
-                            Err(e) => {
-                                warn!(topic = %p.topic, error = %e, "Non-JSON state/partial payload")
+                            // Another device's, for a plugin that subscribed
+                            // with `subscribe_schema`.
+                            "schema" => {
+                                if let Some(handler) =
+                                    mgmt.as_ref().and_then(|m| m.schema_handler.as_ref())
+                                {
+                                    if !p.payload.is_empty() {
+                                        match serde_json::from_slice::<Value>(&p.payload) {
+                                            Ok(schema) => handler(device_id, schema),
+                                            Err(e) => {
+                                                debug!(topic = %p.topic, error = %e, "Unreadable schema payload")
+                                            }
+                                        }
+                                    }
+                                }
                             }
+                            // Full state or a merge patch, for subscribe_state
+                            // consumers: both go to the same callback so a
+                            // cross-device consumer sees updates between full
+                            // pushes.
+                            "state" | "state/partial" => {
+                                match serde_json::from_slice::<Value>(&p.payload) {
+                                    Ok(state) => on_state(device_id, state, p.retain),
+                                    Err(e) => {
+                                        warn!(topic = %p.topic, error = %e, kind = dt.kind, "Non-JSON state payload")
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                         continue;
                     }
@@ -4266,7 +4302,7 @@ mod robustness_tests {
         .unwrap();
         match rx.try_recv().unwrap() {
             Request::Publish(pb) => {
-                assert_eq!(pb.topic, "homecore/devices/light.a/cmd/result");
+                assert_eq!(pb.topic, "homecore/devices/light/a/cmd/result");
                 assert_eq!(pb.qos, QoS::AtLeastOnce);
                 assert!(!pb.retain);
                 let v: Value = serde_json::from_slice(&pb.payload).unwrap();
@@ -4291,7 +4327,7 @@ mod robustness_tests {
             .alerts
             .lock()
             .unwrap()
-            .contains_key("homecore/devices/lock.a/alerts"));
+            .contains_key("homecore/devices/lock/a/alerts"));
         let _ = rx.drain();
 
         p.unregister_device("plugin.test", "lock.a").await.unwrap();
@@ -4300,7 +4336,7 @@ mod robustness_tests {
         assert!(p.alerts.lock().unwrap().is_empty());
         let cleared = rx.try_iter().any(|r| {
             matches!(r, Request::Publish(pb)
-                if pb.topic == "homecore/devices/lock.a/alerts" && pb.retain && pb.payload.is_empty())
+                if pb.topic == "homecore/devices/lock/a/alerts" && pb.retain && pb.payload.is_empty())
         });
         assert!(cleared, "the retained alerts must be cleared");
     }
@@ -4317,7 +4353,7 @@ mod robustness_tests {
             .unwrap();
         match req {
             Request::Publish(pb) => {
-                assert_eq!(pb.topic, "homecore/devices/light.a/cmd/result");
+                assert_eq!(pb.topic, "homecore/devices/light/a/cmd/result");
                 let v: Value = serde_json::from_slice(&pb.payload).unwrap();
                 assert_eq!(
                     v,

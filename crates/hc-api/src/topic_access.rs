@@ -97,6 +97,7 @@ fn plugin_may(me: &str, topic: &str, use_: TopicUse, house: &impl Houses) -> boo
 
 /// Whether `device` is this plugin's to speak for: its own, or (on the flat
 /// topics) one no other plugin provides.
+// TRANSITION(plugin-identity): only flat topics need this owner lookup; remove with them.
 fn is_mine_or_free(me: &str, device: &str, house: &impl Houses) -> bool {
     // An id with an instance is that instance's, registered or not.
     if let Some(instance) = owning_instance(device) {
@@ -118,6 +119,7 @@ fn may_write_device(me: &str, rest: &[&str], house: &impl Houses) -> bool {
     if rest.len() >= 3 && rest[0] == mine && is_write(&rest[2..]) {
         return true;
     }
+    // TRANSITION(plugin-identity): flat writes; remove with the flat topics.
     // Flat: `<device>/<write>`.
     rest.len() >= 2 && is_write(&rest[1..]) && is_mine_or_free(me, rest[0], house)
 }
@@ -154,6 +156,7 @@ fn may_read_devices(me: &str, rest: &[&str], house: &impl Houses) -> bool {
     if first == mine {
         return true;
     }
+    // TRANSITION(plugin-identity): flat command subscriptions; remove with the flat topics.
     // Otherwise only a flat device of its own: never a wildcard, never a
     // name that is another plugin's branch.
     if wild(first) || house.is_instance(first) || !is_mine_or_free(me, first, house) {

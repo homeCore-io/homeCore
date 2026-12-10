@@ -235,6 +235,7 @@ impl StateBridge {
         let dev = parse_device_topic(topic);
         let cmd = dev
             .as_ref()
+            // TRANSITION(plugin-identity): copy filter goes with the doubled commands.
             .filter(|t| t.kind == "cmd" && !t.is_transition_copy());
         if let Some(t) = cmd {
             self.record_pending_command_change(&t.device_id, payload);
@@ -1725,6 +1726,7 @@ pub fn normalise_plugin_line(mut line: LogLine, received: chrono::DateTime<Utc>)
 
 /// The plugin id an instance belongs to, until instances are named without
 /// the `plugin.` prefix: `hue` → `plugin.hue`, `core` → `core`.
+// TRANSITION(plugin-identity): goes when instances drop the `plugin.` prefix.
 fn plugin_of_instance(instance: &str) -> String {
     if instance == "core" {
         instance.to_string()

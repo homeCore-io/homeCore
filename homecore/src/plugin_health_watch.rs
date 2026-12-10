@@ -210,6 +210,7 @@ pub fn spawn_silence(
 /// and not the flat copy of a command also sent in a branch.
 fn commanded_device(topic: &str) -> Option<String> {
     hc_types::device_id::parse_device_topic(topic)
+        // TRANSITION(plugin-identity): copy filter goes with the doubled commands.
         .filter(|t| t.kind == "cmd" && !t.is_transition_copy())
         .map(|t| t.device_id)
 }

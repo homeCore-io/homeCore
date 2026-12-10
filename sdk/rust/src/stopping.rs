@@ -75,7 +75,7 @@ pub(crate) async fn goodbye(
     let mut ids: Vec<String> = devices.lock().unwrap().snapshot().into_iter().collect();
     ids.sort();
     for id in &ids {
-        let topic = format!("homecore/devices/{id}/availability");
+        let topic = hc_types::device_id::device_topic(id, "availability");
         let _ = client
             .publish(&topic, QoS::AtLeastOnce, true, "offline".as_bytes())
             .await;
@@ -159,8 +159,8 @@ mod tests {
             said(&rx),
             vec![
                 "homecore/devices/heat.a/cmd off retained=false",
-                "homecore/devices/light.a/availability offline retained=true",
-                "homecore/devices/light.b/availability offline retained=true",
+                "homecore/devices/light/a/availability offline retained=true",
+                "homecore/devices/light/b/availability offline retained=true",
                 "homecore/plugins/plugin.test/status offline retained=true",
                 "DISCONNECT",
             ]

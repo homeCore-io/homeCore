@@ -208,21 +208,16 @@ impl Session {
     }
 }
 
-/// A device command, from a message on `homecore/devices/{id}/cmd`: the
-/// device id and the command.
+/// A device command, from a message on its command topic in either shape
+/// (`homecore/devices/{id}/cmd`, or `…/{instance}/{local}/cmd` for `{instance}.{local}`):
+/// the device id and the command. Not the flat copy core also sends to a
+/// device with an instance during the transition.
 pub fn command_of(publish: &rumqttc::Publish) -> Option<(String, Value)> {
-    let mut parts = publish.topic.split('/');
-    let (Some("homecore"), Some("devices"), Some(id), Some("cmd"), None) = (
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-    ) else {
-        return None;
-    };
+    let t = hc_types::device_id::parse_device_topic(&publish.topic)
+        // TRANSITION(plugin-identity): copy filter goes with the doubled commands.
+        .filter(|t| t.kind == "cmd" && !t.is_transition_copy())?;
     let command = serde_json::from_slice(&publish.payload).ok()?;
-    Some((id.to_string(), command))
+    Some((t.device_id, command))
 }
 
 /// A session the SDK drives: see
@@ -451,5 +446,21 @@ mod tests {
             b"{}".to_vec(),
         );
         assert_eq!(command_of(&other), None);
+        let branch = rumqttc::Publish::new(
+            "homecore/devices/roku/tv/cmd",
+            QoS::AtLeastOnce,
+            br#"{"on":true}"#.to_vec(),
+        );
+        assert_eq!(
+            command_of(&branch),
+            Some(("roku.tv".into(), json!({"on": true})))
+        );
+        // The flat copy core also sends to `roku.tv` is not a second command.
+        let copy = rumqttc::Publish::new(
+            "homecore/devices/roku.tv/cmd",
+            QoS::AtLeastOnce,
+            br#"{"on":true}"#.to_vec(),
+        );
+        assert_eq!(command_of(&copy), None);
     }
 }

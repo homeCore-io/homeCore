@@ -54,6 +54,7 @@ impl PublishHandle {
     /// Boxed: the rule executor awaits this inside its recursive step
     /// future, where every byte counts against the stack of a rule that
     /// runs another (see the Delay step's boxing there).
+    // TRANSITION(plugin-identity): loops over the doubled topics; one publish after.
     pub fn publish_command<'a>(
         &'a self,
         device_id: &'a str,

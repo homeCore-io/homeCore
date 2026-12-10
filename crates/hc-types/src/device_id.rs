@@ -86,8 +86,52 @@ pub const DEVICE_TOPICS: [&str; 7] = [
 pub fn device_topic(device_id: &str, kind: &str) -> String {
     match split(device_id) {
         Some((instance, local)) => format!("homecore/devices/{instance}/{local}/{kind}"),
+        // TRANSITION(plugin-identity): flat topic for an id without an instance; remove with the flat topics.
         None => format!("homecore/devices/{device_id}/{kind}"),
     }
+}
+
+/// A local id built from parts (hub, kind, upstream id…), each made safe:
+/// lower-cased, anything outside `a-z 0-9 _ -` turned into `_`, runs of `_`
+/// collapsed and the ends trimmed; empty parts are skipped and the rest
+/// joined with `_`. `None` when nothing is left or the result is longer
+/// than [`LOCAL_ID_MAX`]: an id is never silently cut, which could make two
+/// devices one.
+///
+/// Build it from the device's permanent upstream identity (serial, MAC,
+/// hub-assigned number), never a display name; add the hub when one plugin
+/// can serve more than one.
+pub fn local_id(parts: &[&str]) -> Option<String> {
+    let mut out = String::new();
+    for part in parts {
+        let mut clean = String::with_capacity(part.len());
+        for c in part.chars().flat_map(char::to_lowercase) {
+            let c = if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' {
+                c
+            } else {
+                '_'
+            };
+            if !(c == '_' && clean.ends_with('_')) {
+                clean.push(c);
+            }
+        }
+        let clean = clean.trim_matches(['_', '-']);
+        if clean.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('_');
+        }
+        out.push_str(clean);
+    }
+    valid_local_id(&out).then_some(out)
+}
+
+/// The device id for a local id of this plugin's: `plugin.hue` and `abc` →
+/// `hue.abc`. `None` when the local id isn't valid ([`valid_local_id`]).
+pub fn device_id_for(plugin_id: &str, local: &str) -> Option<String> {
+    let instance = instance_of(plugin_id);
+    (valid_instance(instance) && valid_local_id(local)).then(|| format!("{instance}.{local}"))
 }
 
 /// A device topic read back: the device and what the topic is for.
@@ -105,6 +149,7 @@ impl DeviceTopic {
     /// The flat copy of a command [`command_topics`] also sends to a device
     /// with an instance. Core hears both; anything acting on a command acts
     /// on the branch one only.
+    // TRANSITION(plugin-identity): goes when commands stop being doubled (command_topics).
     pub fn is_transition_copy(&self) -> bool {
         !self.branch && split(&self.device_id).is_some()
     }
@@ -126,6 +171,7 @@ pub fn parse_device_topic(topic: &str) -> Option<DeviceTopic> {
         Some((middle, *kind))
     })?;
     match middle.split_once('/') {
+        // TRANSITION(plugin-identity): flat shape; remove with the flat topics (and `branch`).
         None if !middle.is_empty() => Some(DeviceTopic {
             device_id: middle.to_string(),
             kind,
@@ -153,6 +199,7 @@ pub fn owning_instance(device_id: &str) -> Option<&str> {
 /// too: an id that only looks like one (`light.kitchen`, from before
 /// instances) belongs to a plugin still listening there. The two shapes
 /// can't both match one subscription, so no plugin hears it twice.
+// TRANSITION(plugin-identity): the flat copy; becomes device_topic(id, "cmd") alone.
 pub fn command_topics(device_id: &str) -> Vec<String> {
     let flat = format!("homecore/devices/{device_id}/cmd");
     match split(device_id) {
@@ -166,6 +213,7 @@ pub fn command_topics(device_id: &str) -> Vec<String> {
 /// how core's own devices (`mode_…`, `timer_…`, `switch_…`) find their
 /// commands, before and after they move under the `core` instance.
 pub fn cmd_for_prefix(topic: &str, prefix: &str) -> Option<String> {
+    // TRANSITION(plugin-identity): drop the copy filter and the whole-id fallback below once core's devices are `core.…`.
     let t = parse_device_topic(topic).filter(|t| t.kind == "cmd" && !t.is_transition_copy())?;
     let local = split(&t.device_id).map_or(t.device_id.as_str(), |(_, l)| l);
     local.starts_with(prefix).then_some(t.device_id)
@@ -263,5 +311,31 @@ mod tests {
         }
         assert_eq!(owning_instance("hue-2.x"), Some("hue-2"));
         assert_eq!(owning_instance("hue_x"), None);
+    }
+
+    #[test]
+    fn a_local_id_is_built_safe_from_parts() {
+        assert_eq!(
+            local_id(&["Bridge 1", "light", "00:17:88"]).as_deref(),
+            Some("bridge_1_light_00_17_88")
+        );
+        assert_eq!(
+            local_id(&["RINCON_000E58", ""]).as_deref(),
+            Some("rincon_000e58")
+        );
+        assert_eq!(local_id(&["  --a//b--  "]).as_deref(), Some("a_b"));
+        assert_eq!(local_id(&["Ünï"]).as_deref(), Some("n"));
+        assert_eq!(local_id(&["", "  "]), None);
+        assert_eq!(local_id(&[&"a".repeat(LOCAL_ID_MAX + 1)]), None);
+        assert_eq!(
+            device_id_for("plugin.hue", "abc").as_deref(),
+            Some("hue.abc")
+        );
+        assert_eq!(
+            device_id_for("plugin.hue-2", "x").as_deref(),
+            Some("hue-2.x")
+        );
+        assert_eq!(device_id_for("plugin.hue", "A b"), None);
+        assert_eq!(device_id_for("plugin.Hue", "a"), None);
     }
 }
