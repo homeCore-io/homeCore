@@ -58,9 +58,10 @@ pub fn config_descriptor() -> serde_json::Value {
                         .key_by("id")
                         .columns([Field::text("name").label("Name")])
                         .help(
-                            "The id identifies the device to homeCore forever — \
-                             rules and history are keyed to it, so renaming the \
-                             row is safe but changing its id orphans both.",
+                            "The id identifies the device to homeCore forever \
+                             (`template.<id>`; a-z, 0-9, _ and -) — rules and \
+                             history are keyed to it, so renaming the row is safe \
+                             but changing its id orphans both.",
                         ),
                 ),
         )
@@ -167,8 +168,10 @@ pub struct TemplateSection {
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DeviceEntry {
-    /// homeCore device id. Stable — rules and history are keyed to it, so
-    /// changing it later orphans both.
+    /// The device's local id: its device id is `<instance>.<id>`
+    /// (`template.light_1`), built by the SDK's `device_id`. `a-z 0-9 _ -`,
+    /// starting with a letter or digit, at most 64. Stable — rules and history
+    /// are keyed to it, so changing it later orphans both.
     pub id: String,
     pub name: String,
 }
@@ -246,5 +249,23 @@ mod tests {
         assert_eq!(cfg.homecore.broker_port, 1883);
         assert_eq!(cfg.logging.forward_level, "info");
         assert!(cfg.template.devices.is_empty());
+    }
+
+    /// The example's ids are local ids as they are, so its devices are
+    /// `<instance>.<id>`: `template.light_1`. Copy the test with the template:
+    /// a configured id the SDK refuses is a device that never appears.
+    #[test]
+    fn the_examples_ids_make_device_ids() {
+        let cfg: Config = toml::from_str(include_str!("../config/config.toml.example"))
+            .expect("the example is a valid config");
+        assert!(!cfg.template.devices.is_empty());
+        let publisher = plugin_sdk_rs::DevicePublisher::test_instance(&cfg.homecore.plugin_id);
+        for d in &cfg.template.devices {
+            let id = publisher.device_id(&d.id).expect("a valid local id");
+            assert_eq!(id, format!("template.{}", d.id));
+        }
+        // Not rewritten: an id outside a-z 0-9 _ - is refused.
+        assert!(publisher.device_id("Light 1").is_err());
+        assert!(publisher.device_id("other.light_1").is_err());
     }
 }

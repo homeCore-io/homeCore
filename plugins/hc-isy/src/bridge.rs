@@ -39,7 +39,8 @@ use crate::device::{
     classify_node, cmd_to_isy, event_to_patch, node_to_state, DeviceKind, NodeContext,
 };
 use crate::isy::{
-    addr_to_device_id, is_auth_refused, is_auth_status, parse_event_xml, AuthRefused, IsyClient,
+    addr_to_local_id, addr_to_previous_id, is_auth_refused, is_auth_status, parse_event_xml,
+    AuthRefused, IsyClient,
 };
 
 /// First wait before reconnecting.
@@ -163,6 +164,12 @@ impl Default for Backoff {
 // ---------------------------------------------------------------------------
 // Device registry
 // ---------------------------------------------------------------------------
+
+/// The device id for an ISY address: `isy.13_a6_99_1`. `None` for an address
+/// that makes no valid local id.
+fn device_id_of(publisher: &DevicePublisher, addr: &str) -> Option<String> {
+    publisher.device_id(&addr_to_local_id(addr)?).ok()
+}
 
 /// Everything needed to translate between homeCore device IDs and ISY.
 struct Registry {
@@ -381,11 +388,20 @@ async fn run_once(
     notices.clear("auth_refused");
 
     // ── Register devices and build registry ───────────────────────────
-    let current_ids: std::collections::HashSet<String> = nodes
+    let mut current_ids: std::collections::HashSet<String> = nodes
         .iter()
         .filter(|node| node.enabled)
-        .map(|node| node.device_id())
+        .filter_map(|node| device_id_of(publisher, &node.address))
         .collect();
+    // TRANSITION(plugin-identity): reconcile runs before the registrations
+    // below, so a node's old id is still in the persisted set here; it is
+    // renamed by its registration, never retired as stale.
+    current_ids.extend(
+        nodes
+            .iter()
+            .filter(|node| node.enabled)
+            .map(|node| addr_to_previous_id(&node.address)),
+    );
 
     // SDK reconcile against the persisted set: anything from a prior
     // session that isn't in `current_ids` gets unregistered.
@@ -403,10 +419,24 @@ async fn run_once(
             continue;
         }
         let kind = classify_node(node);
-        let device_id = node.device_id();
+        let Some(device_id) = device_id_of(publisher, &node.address) else {
+            warn!(addr = %node.address, "ISY address makes no device id; node skipped");
+            continue;
+        };
 
+        // TRANSITION(plugin-identity): the id it had before ids carried the
+        // instance; core moves it, rules and history included.
+        let hardware =
+            plugin_sdk_rs::DeviceHardware::new().previously(addr_to_previous_id(&node.address));
         publisher
-            .register_device_full(&device_id, &node.name, Some(kind.as_str()), None, None)
+            .register_device_detailed(
+                &device_id,
+                &node.name,
+                Some(kind.as_str()),
+                None,
+                None,
+                Some(&hardware),
+            )
             .await?;
         // Retained, so a client connecting later still knows what this
         // device's attributes mean rather than inferring them.
@@ -602,7 +632,10 @@ async fn handle_ws_event(
             continue;
         }
 
-        let device_id = addr_to_device_id(&event.node_addr);
+        let Some(device_id) = device_id_of(publisher, &event.node_addr) else {
+            debug!(addr = %event.node_addr, control = %event.control, "Event for an address with no device id ignored");
+            continue;
+        };
         let Some(kind) = reg.kinds.get(&device_id) else {
             debug!(device_id, control = %event.control, "Event for unknown device ignored");
             continue;

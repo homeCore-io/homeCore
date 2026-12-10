@@ -8,7 +8,13 @@ The sensors and the plug can belong to any plugin.
 
 Each thermostat runs **an AC, a heater or a fan** (its `kind`): an AC or a fan
 cools (modes Cool and Off), a heater heats (Heat and Off). It is a `thermostat`
-device, `thermostat_<id>`.
+device, `<instance>.<id>` (`thermostat.office_ac`).
+
+Its id used to be `thermostat_<id>`; the first time the plugin registers it
+after the update, homeCore moves it to the new id with its rules and history.
+A thermostat's sensors and switch are other plugins' devices, named in the
+settings by their ids: when those plugins move to new ids, the ids here have
+to be changed by hand (the plugin does not follow other plugins' renames yet).
 
 ## Its screens
 
@@ -168,7 +174,7 @@ takes effect without a reload action (`reload_config` is gone).
 
 ```toml
 [[thermostat]]
-id                  = "office_ac"          # becomes thermostat_office_ac; letters, digits, _ and -
+id                  = "office_ac"          # becomes thermostat.office_ac; a-z, 0-9, _ and -, at most 64
 name                = "Office AC Thermostat"
 kind                = "ac"                 # ac | heater | fan; absent: heat → heater, else ac
 sensor_device_ids   = ["yolink_office"]
@@ -206,17 +212,23 @@ these are informational; with an external Mosquitto they are enforced
 id        = "plugin.thermostat"
 password  = "{bcrypt_hash}"
 allow_pub = [
-  "homecore/devices/thermostat_+/#",          # its devices: state, availability, schema, alerts
-  "homecore/devices/+/cmd",                   # on and off to the switches
+  "homecore/devices/thermostat/#",            # its devices: state, availability, schema, alerts
+  "homecore/devices/+/+/cmd",                 # on and off to the switches
+  "homecore/devices/+/cmd",                   # ...and to switches with ids from before instances
   "homecore/plugins/plugin.thermostat/#",     # register, status, heartbeat, capabilities, notices, alerts, logs, state/set
   "homecore/events/plugin_command_result",
 ]
 allow_sub = [
-  "homecore/devices/thermostat_+/cmd",        # its commands
-  "homecore/devices/thermostat_+/state",      # its own retained state, at start
-  "homecore/devices/+/state",                 # the sensors and switches
+  "homecore/devices/thermostat/+/cmd",        # its commands
+  "homecore/devices/thermostat/+/state",      # its own retained state, at start
+  "homecore/devices/+/+/state",               # the sensors and switches
+  "homecore/devices/+/+/state/partial",
+  "homecore/devices/+/+/availability",        # whether they are online
+  "homecore/devices/+/+/schema",              # the units their readings are in
+  "homecore/devices/+/state",                 # the same, for ids from before instances
   "homecore/devices/+/state/partial",
-  "homecore/devices/+/availability",          # whether they are online
+  "homecore/devices/+/availability",
+  "homecore/devices/+/schema",
   "homecore/plugins/plugin.thermostat/manage/cmd",
   "homecore/plugins/plugin.thermostat/state", # learned state
   "homecore/system/tz",

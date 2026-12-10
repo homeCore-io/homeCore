@@ -162,11 +162,18 @@ impl Runtime {
         self.only_devices.is_empty() || self.only_devices.iter().any(|d| d == id)
     }
 
+    /// The device id for a Mysa id: `mysa.<id>`. `None` for an id that makes
+    /// no valid local id.
+    fn device_id(&self, mysa_id: &str) -> Option<String> {
+        let local = device::local_id(mysa_id)?;
+        self.publisher.device_id(&local).ok()
+    }
+
     fn mysa_id_for(&self, device_id: &str) -> Option<String> {
         let guard = self.known.lock().expect("known mutex");
         guard
             .keys()
-            .find(|id| device::device_id(id) == device_id)
+            .find(|id| self.device_id(id).as_deref() == Some(device_id))
             .cloned()
     }
 
@@ -379,7 +386,15 @@ impl Runtime {
             );
         }
 
-        let live: HashSet<String> = wanted.iter().map(|d| device::device_id(&d.id)).collect();
+        let mut live: HashSet<String> = wanted
+            .iter()
+            .filter_map(|d| self.device_id(&d.id))
+            .collect();
+        // TRANSITION(plugin-identity): a thermostat not yet registered under
+        // its new id (no capabilities yet) still has its old one in the
+        // SDK's persisted set; that one is renamed on registration, never
+        // retired as stale.
+        live.extend(wanted.iter().map(|d| device::previous_id(&d.id)));
         match self.publisher.reconcile_devices(live).await {
             Ok(report) => {
                 for id in &report.stale_unregistered {
@@ -403,7 +418,9 @@ impl Runtime {
         state: Option<&State>,
         caused_by: Option<&Value>,
     ) -> anyhow::Result<bool> {
-        let device_id = device::device_id(&d.id);
+        let device_id = self
+            .device_id(&d.id)
+            .ok_or_else(|| anyhow::anyhow!("Mysa id {:?} makes no device id", d.id))?;
         let name = if d.name.trim().is_empty() {
             format!("Mysa {}", d.model.as_deref().unwrap_or(&d.id))
         } else {
@@ -429,13 +446,18 @@ impl Runtime {
         };
 
         if first_time {
+            // TRANSITION(plugin-identity): the id it had before ids carried
+            // the instance; core moves it, rules and history included.
+            let hardware =
+                plugin_sdk_rs::DeviceHardware::new().previously(device::previous_id(&d.id));
             self.publisher
-                .register_device_full(
+                .register_device_detailed(
                     &device_id,
                     &name,
                     Some("thermostat"),
                     self.area.as_deref(),
                     None,
+                    Some(&hardware),
                 )
                 .await?;
             self.publisher.subscribe_commands(&device_id).await?;
@@ -658,7 +680,7 @@ impl Runtime {
             .iter()
             .map(|(id, k)| {
                 serde_json::json!({
-                    "device_id": device::device_id(id),
+                    "device_id": self.device_id(id),
                     "mysa_id": id,
                     "name": k.name,
                     "model": k.model,
@@ -750,6 +772,42 @@ mod tests {
         rt.only_devices = vec!["bb-1".into()];
         assert!(rt.wanted("bb-1"));
         assert!(!rt.wanted("ac-1"));
+    }
+
+    /// Commands arrive on the new id (`mysa.30c922dd87a8`) and find their
+    /// thermostat; the old id finds nothing.
+    #[test]
+    fn a_command_finds_its_thermostat_by_the_new_id() {
+        let (api, http) = MysaApi::new(None).unwrap();
+        let auth = Arc::new(Auth::new(
+            &Default::default(),
+            http,
+            plugin_sdk_rs::PluginStateWriter::test_instance("plugin.mysa"),
+        ));
+        let rt = Runtime {
+            api,
+            auth,
+            publisher: DevicePublisher::test_instance("plugin.mysa"),
+            notices: PluginNotices::test_instance(),
+            area: None,
+            only_devices: vec![],
+            known: Mutex::new(HashMap::new()),
+            wait_until: Mutex::new(None),
+            writes: WriteBudget::default(),
+        };
+        rt.known
+            .lock()
+            .unwrap()
+            .insert("30C922DD87A8".into(), Known::default());
+        assert_eq!(
+            rt.device_id("30C922DD87A8").as_deref(),
+            Some("mysa.30c922dd87a8")
+        );
+        assert_eq!(
+            rt.mysa_id_for("mysa.30c922dd87a8").as_deref(),
+            Some("30C922DD87A8")
+        );
+        assert_eq!(rt.mysa_id_for("mysa_30c922dd87a8"), None);
     }
 
     #[tokio::test]

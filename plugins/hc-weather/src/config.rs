@@ -58,8 +58,9 @@ pub fn config_descriptor() -> serde_json::Value {
                                 .help("Its code (DE804) or part of its name"),
                         ])
                         .help(
-                            "The id names the place's device (weather_<id>) for good: \
-                             automations and history are keyed to it.",
+                            "The id names the place's device (weather.<id>) for good: \
+                             automations and history are keyed to it. Only a-z, \
+                             0-9, _ and -.",
                         ),
                 ),
         )
@@ -217,7 +218,9 @@ impl Default for WeatherSection {
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct LocationEntry {
-    /// Names its device, `weather_<id>`, for good.
+    /// Names its device, `<instance>.<id>` (`weather.home`), for good: only
+    /// `a-z 0-9 _ -`, starting with a letter or digit, at most 64. A place
+    /// with any other id gets no device, and a notice says what to use.
     pub id: String,
     pub name: String,
     #[serde(default)]

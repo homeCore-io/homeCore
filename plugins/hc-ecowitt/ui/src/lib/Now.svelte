@@ -11,7 +11,7 @@
 	const station = $derived(of('weather_station'));
 	const rain = $derived(rainGauge(devices));
 	const lightning = $derived(of('lightning_sensor'));
-	const indoor = $derived(devices.find((d) => d.device_id.endsWith('_indoor')));
+	const indoor = $derived(devices.find((d) => /[._]indoor$/.test(d.device_id)));
 	const s = $derived(station?.attributes ?? {});
 	const r = $derived(rain?.attributes ?? {});
 	const raining = $derived(isRaining(r));

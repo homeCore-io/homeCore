@@ -132,14 +132,18 @@ pub fn config_descriptor() -> serde_json::Value {
         .section(
             Section::new("devices", "Devices")
                 .field(
+                    // TRANSITION(plugin-identity): only names the devices' old ids;
+                    // goes with the per-device rename.
                     Field::text("ecowitt.device_prefix")
-                        .label("Device ID prefix")
+                        .label("Former device ID prefix")
                         .default("ecowitt")
                         .help(
-                            "Leads every device id this plugin creates \
-                             (`ecowitt_weather`, `ecowitt_temp_1`). Changing it renames every \
-                             device, which breaks rules that name the old ids. Set \
-                             it once, at install.",
+                            "No longer part of any device id: devices are now \
+                             `<instance>.<sensor>` (`ecowitt.weather`, `ecowitt.temp_1`). \
+                             This names the ids they had before \
+                             (`ecowitt_weather`), so homeCore can carry each device's \
+                             rules and history over to its new id. Leave it as it was; \
+                             it goes away in a later release.",
                         ),
                 )
                 .field(
@@ -354,7 +358,11 @@ pub struct EcowittConfig {
     /// Polling interval in seconds (only used when gateway_ip is set).
     #[serde(default = "default_poll_interval")]
     pub poll_interval_secs: u64,
-    /// Prefix for homeCore device IDs (default: "ecowitt").
+    /// TRANSITION(plugin-identity): the prefix device ids had before they
+    /// carried the instance (`ecowitt_weather`, now `ecowitt.weather`).
+    /// No longer part of any id; read only to send each device's old id as
+    /// its `previous_id`, so core renames it. Goes with the per-device rename.
+    /// Default: "ecowitt".
     #[serde(default = "default_device_prefix")]
     pub device_prefix: String,
     /// Username for the gateway's local web UI. Most Ecowitt firmware

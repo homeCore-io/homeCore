@@ -67,7 +67,13 @@ listen_port = 8888
 # resolve a gateway IP and the in-memory cache is empty.
 # manual_hosts = ["10.0.20.5", "10.0.30.5"]
 
-# Prefix for homeCore device IDs (e.g., "ecowitt_weather", "ecowitt_temp_1")
+# Device ids are `<instance>.<sensor>`: `ecowitt.weather`, `ecowitt.temp_1`,
+# `ecowitt.gw_<mac>` for the console itself.
+#
+# TRANSITION: `device_prefix` is no longer part of any id. It names the ids
+# devices had before (`ecowitt_weather`) so homeCore can move each device,
+# with its rules and history, to its new id. Keep whatever you had set; the
+# setting goes away in a later release.
 # device_prefix = "ecowitt"
 
 # Optional: gateway local web-UI credentials. Required for the

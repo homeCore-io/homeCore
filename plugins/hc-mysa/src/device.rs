@@ -35,11 +35,20 @@ use std::collections::{BTreeSet, HashMap};
 use crate::api::{AutoTarget, Capabilities, ClimateMode, State};
 use crate::units;
 
-/// homeCore's device id for a Mysa device id.
+/// A thermostat's local id: Mysa's device id made safe (`30c922dd87a8`), so
+/// its device id is `mysa.30c922dd87a8` (the SDK adds the instance). `None`
+/// for an id that makes no valid local id (empty, or over 64 characters).
 ///
 /// Mysa's id is stable and survives a rename in the Mysa app, which is what
 /// rules and history need.
-pub fn device_id(mysa_id: &str) -> String {
+pub fn local_id(mysa_id: &str) -> Option<String> {
+    plugin_sdk_rs::local_id(&[mysa_id])
+}
+
+/// TRANSITION(plugin-identity): the id a thermostat had before ids carried
+/// the instance (`mysa_30c922dd87a8`), sent as `previous_id` so core renames
+/// it with its rules and history. Goes with the per-device rename.
+pub fn previous_id(mysa_id: &str) -> String {
     let clean: String = mysa_id
         .trim()
         .to_lowercase()
@@ -747,8 +756,25 @@ mod tests {
 
     #[test]
     fn device_ids_are_stable_and_safe() {
-        assert_eq!(device_id("BB-1"), "mysa_bb_1");
-        assert_eq!(device_id(" a:b/c "), "mysa_a_b_c");
+        assert_eq!(local_id("BB-1").as_deref(), Some("bb-1"));
+        assert_eq!(local_id(" a:b/c ").as_deref(), Some("a_b_c"));
+        assert_eq!(local_id(" "), None);
+        assert_eq!(previous_id("BB-1"), "mysa_bb_1");
+        assert_eq!(previous_id(" a:b/c "), "mysa_a_b_c");
+    }
+
+    /// The house's two thermostats (`sandbox/replica/house/devices.json`).
+    #[test]
+    fn new_and_previous_ids_for_the_house() {
+        let publisher = plugin_sdk_rs::DevicePublisher::test_instance("plugin.mysa");
+        for id in ["30c922dd87a8", "a0a3b31fde38"] {
+            let local = local_id(id).unwrap();
+            assert_eq!(publisher.device_id(&local).unwrap(), format!("mysa.{id}"));
+            assert_eq!(previous_id(id), format!("mysa_{id}"));
+        }
+        // Mysa writes its ids in upper case too.
+        assert_eq!(local_id("30C922DD87A8").as_deref(), Some("30c922dd87a8"));
+        assert_eq!(previous_id("30C922DD87A8"), "mysa_30c922dd87a8");
     }
 
     #[test]

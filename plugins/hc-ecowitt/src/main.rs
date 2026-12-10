@@ -270,7 +270,13 @@ async fn try_start(
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // --- Create shared state with dynamic device registry ---
-    let mut registry = DeviceRegistry::new(publisher, cfg.homecore.plugin_id.clone(), config_path);
+    // TRANSITION(plugin-identity): the configured prefix names old ids only.
+    let mut registry = DeviceRegistry::new(
+        publisher,
+        cfg.homecore.plugin_id.clone(),
+        cfg.ecowitt.device_prefix.clone(),
+        config_path,
+    );
     registry.with_force_republish(Arc::clone(&force_republish));
 
     // Parse allowed_source_ips into a typed set. Bad entries are
@@ -292,7 +298,7 @@ async fn try_start(
 
     let shared = Arc::new(SharedState {
         registry: Mutex::new(registry),
-        device_prefix: cfg.ecowitt.device_prefix.clone(),
+        old_device_prefix: cfg.ecowitt.device_prefix.clone(),
         allowed_source_ips,
         last_report: Mutex::new(None),
     });
@@ -392,7 +398,8 @@ async fn try_start(
     // patch can have it nudge the poller).
     {
         let publisher = gateway_publisher;
-        let prefix = cfg.ecowitt.device_prefix.clone();
+        // TRANSITION(plugin-identity): names the gateway's old id.
+        let old_prefix = cfg.ecowitt.device_prefix.clone();
         let plugin_id = cfg.homecore.plugin_id.clone();
         let manual_hosts = cfg.ecowitt.manual_hosts.clone();
         let configured_ip = cfg.ecowitt.gateway_ip.clone();
@@ -423,7 +430,7 @@ async fn try_start(
                 };
                 if let Err(e) = gateway_device::refresh(
                     &publisher,
-                    &prefix,
+                    &old_prefix,
                     &plugin_id,
                     &ip,
                     &password,
@@ -1506,7 +1513,7 @@ async fn retire_unpaired(
         &publisher.known_devices(),
         &reported,
         &slots,
-        &shared.device_prefix,
+        &shared.old_device_prefix,
     );
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
