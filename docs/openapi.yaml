@@ -12098,6 +12098,18 @@ components:
       properties:
         plugin_id:
           type: string
+        publisher:
+          type: string
+          description: |
+            Who published what runs under this id: the registry key that
+            signed it (`prod-1`), `local` for an uploaded package, `runtime`
+            for a placement on a plugin runtime, `declared` for one in
+            homecore.toml. Empty for one installed before publishers were
+            kept (the next install sets it). Absent where plugin install isn't
+            configured.
+        publisher_label:
+          type: string
+          description: The publisher as a person reads it ("homeCore (registry key `prod-1`)", "an uploaded package").
         registered_at:
           type: string
           format: date-time

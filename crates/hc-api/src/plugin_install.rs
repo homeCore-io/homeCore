@@ -146,7 +146,7 @@ impl std::error::Error for PublisherConflict {}
 /// one project key signs the index, and the key id names which of its keys
 /// (`prod-1`). When other publishers sign their own plugins, the index will
 /// name them, and so will this.
-fn describe_publisher(p: &str) -> String {
+pub fn describe_publisher(p: &str) -> String {
     match p {
         "local" => "an uploaded package".into(),
         "declared" => "homecore.toml (by hand)".into(),

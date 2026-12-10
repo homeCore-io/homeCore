@@ -4694,15 +4694,26 @@ pub async fn import_automations(
 
 pub async fn list_plugins(State(s): State<AppState>, _: PluginsRead) -> impl IntoResponse {
     let hosted = crate::plugin_runtime_handlers::hosted_plugin_ids(&s);
+    // Who published each: the registry key, an upload, a runtime placement
+    // or homecore.toml. Empty for one installed before publishers were kept.
+    let publishers = match &s.managed_plugins {
+        Some(mp) => Some(InstalledPublishers::take(&s, mp).await),
+        None => None,
+    };
     let map = s.plugins.read().await;
     let list: Vec<_> = map
         .values()
         .map(|r| {
-            with_health(
-                &s,
-                &r.plugin_id,
-                json!(crate::plugin_runtime_handlers::as_seen(r, &hosted)),
-            )
+            let mut seen = json!(crate::plugin_runtime_handlers::as_seen(r, &hosted));
+            if let Some(p) = publishers.as_ref().map(|p| p.publisher_of(&r.plugin_id)) {
+                seen["publisher_label"] = json!(if p.is_empty() {
+                    String::new()
+                } else {
+                    crate::plugin_install::describe_publisher(&p)
+                });
+                seen["publisher"] = json!(p);
+            }
+            with_health(&s, &r.plugin_id, seen)
         })
         .collect();
     (StatusCode::OK, Json(json!(list)))
@@ -5327,6 +5338,19 @@ impl InstalledPublishers {
                 .map(|p| p.plugin_id)
                 .collect(),
             known: s.plugins.read().await.keys().cloned().collect(),
+        }
+    }
+
+    /// Who published what runs under `id`, as `GET /plugins` shows it: the
+    /// registry key (`prod-1`), `local`, `runtime` or `declared`; empty for
+    /// one installed before publishers were kept.
+    fn publisher_of(&self, id: &str) -> String {
+        use crate::plugin_install::Installed;
+        match self.of(id) {
+            Installed::Pinned(p) => p,
+            Installed::Placed => "runtime".into(),
+            Installed::Declared => "declared".into(),
+            Installed::Unpinned | Installed::Nothing => String::new(),
         }
     }
 
