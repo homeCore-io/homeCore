@@ -11,6 +11,10 @@ const DEVICES: TableDefinition<&str, &str> = TableDefinition::new("devices");
 /// Plugin devices a person removed: kept out when their plugin reports them
 /// again, until brought back.
 const FORGOTTEN: TableDefinition<&str, &str> = TableDefinition::new("forgotten_devices");
+/// TRANSITION(plugin-identity): devices moved to a new id, old id → record,
+/// for what keeps ids outside homeCore (the web app's pages and cards) to
+/// follow them, even if it wasn't listening when the rename happened.
+const RENAMED: TableDefinition<&str, &str> = TableDefinition::new("renamed_devices");
 
 /// A plugin device a person removed, and when.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -20,6 +24,14 @@ pub struct ForgottenDevice {
     /// What it was called, to recognise it in the list.
     pub name: String,
     pub removed_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// TRANSITION(plugin-identity): a device that moved to a new id, and when.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RenamedDevice {
+    pub from: String,
+    pub to: String,
+    pub renamed_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// What a [`DeviceStore::upsert`] did.
@@ -66,6 +78,7 @@ impl DeviceStore {
         let write_txn = db.begin_write()?;
         write_txn.open_table(DEVICES)?;
         write_txn.open_table(FORGOTTEN)?;
+        write_txn.open_table(RENAMED)?;
         write_txn.commit()?;
         let cache = RwLock::new(Self::load(&db)?);
         Ok(Self {
@@ -379,6 +392,52 @@ impl DeviceStore {
             }
         }
         out.sort_by_key(|f| std::cmp::Reverse(f.removed_at));
+        Ok(out)
+    }
+
+    // ---- renamed devices (TRANSITION(plugin-identity)) ----
+
+    /// Remember that `from` is now `to`. A device renamed again (`a` → `b` →
+    /// `c`) leaves every earlier id pointing at the latest.
+    pub fn record_rename(&self, r: &RenamedDevice) -> Result<()> {
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(RENAMED)?;
+            let mut earlier = Vec::new();
+            for row in table.iter()? {
+                let (k, v) = row?;
+                if let Ok(mut old) = serde_json::from_str::<RenamedDevice>(v.value()) {
+                    if old.to == r.from {
+                        old.to = r.to.clone();
+                        earlier.push((k.value().to_string(), old));
+                    }
+                }
+            }
+            for (k, old) in earlier {
+                // Moved back to where it once was: no longer a rename.
+                if old.from == old.to {
+                    table.remove(k.as_str())?;
+                } else {
+                    table.insert(k.as_str(), serde_json::to_string(&old)?.as_str())?;
+                }
+            }
+            table.insert(r.from.as_str(), serde_json::to_string(r)?.as_str())?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    /// Every rename, oldest id first.
+    pub fn list_renamed(&self) -> Result<Vec<RenamedDevice>> {
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(RENAMED)?;
+        let mut out = Vec::new();
+        for row in table.iter()? {
+            let (_, v) = row?;
+            if let Ok(r) = serde_json::from_str(v.value()) {
+                out.push(r);
+            }
+        }
         Ok(out)
     }
 

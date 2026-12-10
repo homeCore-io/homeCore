@@ -1023,6 +1023,20 @@ pub async fn list_removed_devices(State(s): State<AppState>, _: DevicesRead) -> 
     }
 }
 
+/// `GET /api/v1/devices/renamed` — TRANSITION(plugin-identity): devices that
+/// moved to a new id (`hue_abc` → `hue.abc`) when their plugin said so, for
+/// clients keeping ids of their own (pages, cards, scripts) to follow.
+pub async fn list_renamed_devices(State(s): State<AppState>, _: DevicesRead) -> impl IntoResponse {
+    match s.store.list_renamed_devices().await {
+        Ok(list) => Json(json!(list)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 /// `DELETE /api/v1/devices/removed/{id}` — stop keeping a removed device
 /// out: it comes back the next time its plugin reports it, history and all.
 pub async fn bring_back_device(

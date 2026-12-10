@@ -5989,6 +5989,42 @@ paths:
           description: Replaced and applied
         "400":
           description: homeCore ships no profile of its name
+  /devices/renamed:
+    get:
+      operationId: listRenamedDevices
+      summary: Devices that moved to a new id
+      description: |
+        A device moves to a new id once, when its plugin moves to ids that
+        carry the plugin's instance (`hue_abc` → `hue.abc`) and says what
+        each device was called before. homeCore moves its automations,
+        history, scenes and the rest itself; this list is for clients that
+        keep device ids of their own (saved pages and cards, scripts) to
+        follow them. A device moved twice lists each earlier id with its
+        latest. Part of the move to instance ids: goes once every plugin is
+        on them. Needs `devices:read`.
+      tags: [devices]
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Renamed devices
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [from, to, renamed_at]
+                  properties:
+                    from:
+                      type: string
+                      description: The id it had.
+                    to:
+                      type: string
+                      description: The id it has now.
+                    renamed_at:
+                      type: string
+                      format: date-time
   /devices/removed:
     get:
       operationId: listRemovedDevices

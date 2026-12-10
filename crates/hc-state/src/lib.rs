@@ -620,6 +620,12 @@ impl StateStore {
         tokio::task::spawn_blocking(move || store.is_forgotten(&id)).await?
     }
 
+    /// TRANSITION(plugin-identity): every device moved to a new id.
+    pub async fn list_renamed_devices(&self) -> Result<Vec<device_store::RenamedDevice>> {
+        let store = Arc::clone(&self.devices);
+        tokio::task::spawn_blocking(move || store.list_renamed()).await?
+    }
+
     pub async fn list_forgotten(&self) -> Result<Vec<device_store::ForgottenDevice>> {
         let store = Arc::clone(&self.devices);
         tokio::task::spawn_blocking(move || store.list_forgotten()).await?
@@ -680,6 +686,11 @@ impl StateStore {
                 store.upsert(&moved)?;
                 store.delete(&from)?;
                 store.unforget(&moved.device_id)?;
+                store.record_rename(&device_store::RenamedDevice {
+                    from: from.clone(),
+                    to: moved.device_id.clone(),
+                    renamed_at: chrono::Utc::now(),
+                })?;
                 Ok(())
             })
             .await??;
@@ -1444,6 +1455,42 @@ mod change_tests {
         assert!(!events
             .iter()
             .any(|e| matches!(e, Event::DeviceRemoved { .. })));
+
+        // Kept for what follows ids outside homeCore; a second move updates
+        // the first.
+        let renamed = store.list_renamed_devices().await.unwrap();
+        assert_eq!(
+            renamed
+                .iter()
+                .map(|r| (r.from.as_str(), r.to.as_str()))
+                .collect::<Vec<_>>(),
+            [("hue_a", "hue.a")]
+        );
+        store
+            .rename_device("hue.a", "hue.b")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut renamed: Vec<(String, String)> = store
+            .list_renamed_devices()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.from, r.to))
+            .collect();
+        renamed.sort();
+        assert_eq!(
+            renamed,
+            [
+                ("hue.a".into(), "hue.b".into()),
+                ("hue_a".into(), "hue.b".into())
+            ]
+        );
+        store
+            .rename_device("hue.b", "hue.a")
+            .await
+            .unwrap()
+            .unwrap();
 
         // Nothing to move.
         assert_eq!(store.rename_device("hue_a", "hue.a").await.unwrap(), None);

@@ -1439,6 +1439,8 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
         )
         .route("/broker/deny/{id}", delete(broker_handlers::remove_deny))
         .route("/devices/removed", get(handlers::list_removed_devices))
+        // TRANSITION(plugin-identity)
+        .route("/devices/renamed", get(handlers::list_renamed_devices))
         .route("/devices/removed/{id}", delete(handlers::bring_back_device))
         .route(
             "/devices/{id}",
