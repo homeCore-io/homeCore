@@ -38,7 +38,7 @@ use tracing::{debug, info, trace, warn};
 
 use crate::config::Mode;
 use crate::devices::{read, DeviceKind};
-use crate::state::{iso, Dev, Effects, Source};
+use crate::state::{iso, local_of, previous_id, Dev, Effects, Source};
 use crate::yolink::api::YolinkApi;
 use crate::yolink::mqtt::FeedEvent;
 use crate::yolink::types::{is_device_unreachable, ApiError, DeviceInfo, YolinkReport};
@@ -77,6 +77,14 @@ pub struct Registry {
     /// The hub, when the list includes it.
     pub hub: Option<DeviceInfo>,
     pub inventoried: bool,
+}
+
+impl Registry {
+    /// The device a homeCore id names (`yolink.d88b4c01000413df`), with its
+    /// YoLink device id.
+    pub fn device_by_hc_id(&self, hc_id: &str) -> Option<(&String, &Dev)> {
+        self.devices.iter().find(|(_, d)| d.hc_id == hc_id)
+    }
 }
 
 pub struct Shared {
@@ -261,7 +269,10 @@ impl Shared {
                 return;
             }
             dev.hardware_sent = Some(now.clone());
-            let mut hw = DeviceHardware::new().manufacturer("YoLink");
+            // TRANSITION(plugin-identity): say the old id so core renames it.
+            let mut hw = DeviceHardware::new()
+                .manufacturer("YoLink")
+                .previously(previous_id(&dev.info.device_id));
             hw.model = now.0;
             hw.sw_version = now.1;
             (
@@ -332,9 +343,15 @@ impl Shared {
                         dev.kind = kind;
                     }
                     None => {
-                        info!(name = %info.name, device_type = %info.device_type, "YoLink device found; registering");
+                        let Some(hc_id) =
+                            local_of(&id).and_then(|l| self.publisher.device_id(&l).ok())
+                        else {
+                            warn!(device_id = %id, "A YoLink device id that cannot be a homeCore id; skipping");
+                            continue;
+                        };
+                        info!(name = %info.name, device_type = %info.device_type, hc_id, "YoLink device found; registering");
                         reg.devices
-                            .insert(id.clone(), Dev::new(info, kind, metering));
+                            .insert(id.clone(), Dev::new(info, kind, metering, hc_id));
                         fresh.push(id);
                     }
                 }
@@ -566,14 +583,12 @@ impl Shared {
     }
 
     async fn command(&self, hc_id: &str, cmd: &Value) -> Result<(), String> {
-        let yl_id = hc_id.strip_prefix("yolink_").unwrap_or(hc_id).to_string();
-        let (info, kind) = {
+        let (yl_id, info, kind) = {
             let reg = self.registry();
-            let d = reg
-                .devices
-                .get(&yl_id)
+            let (yl_id, d) = reg
+                .device_by_hc_id(hc_id)
                 .ok_or_else(|| "not one of the hub's devices".to_string())?;
-            (d.info.clone(), d.kind.clone())
+            (yl_id.clone(), d.info.clone(), d.kind.clone())
         };
         let calls = kind.translate_command(cmd).map_err(|e| e.to_string())?;
         for (suffix, params) in calls {

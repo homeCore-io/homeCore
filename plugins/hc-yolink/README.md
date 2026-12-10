@@ -17,6 +17,11 @@ Bridges YoLink smart home devices into homeCore via the YS1606 local hub (LAN) o
 | Outlet / SmartPlug / Switch / MultiOutlet | `switch` |
 | Siren | `switch` |
 
+Each device's id is the plugin's instance and the YoLink deviceId:
+`yolink.d88b4c01000413df`. A device registered under the old id
+(`yolink_d88b4c01000413df`) is renamed to the new one, with its rules and
+history, the first time this version sees it.
+
 ## Setup
 
 Install it from the web UI — **Plugins → Add** — then on its **Settings** tab:
