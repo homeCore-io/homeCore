@@ -10978,12 +10978,16 @@ components:
           description: Stable while the condition lasts — `wet:{device}`, `rule:{rule}:{device}`, `plugin:{plugin}:{topic}:{device}[:{key}]`, `automation:{automation}`.
         kind:
           type: string
-          enum: [wet, smoke, carbon_monoxide, offline, jammed, low_battery, rule, plugin, automation]
+          enum: [wet, smoke, carbon_monoxide, offline, jammed, low_battery, rule, plugin, automation, refused]
           description: |
             `automation`: an automation turned off because a device it used
             was removed. `key` is the automation's id and `device_id` the
             (first) removed device. It clears once the automation is pointed
             at another device or deleted.
+            `refused`: a plugin keeps being refused something that isn't its
+            own (another plugin's device, or a topic its login may not use).
+            `plugin_id` and `device_id` are that plugin; it clears ten
+            minutes after the last refusal.
         device_id:
           type: string
         rule_id:
@@ -11127,7 +11131,7 @@ components:
       properties:
         kind:
           type: string
-          enum: [wet, smoke, carbon_monoxide, offline, jammed, low_battery, rule, plugin, automation]
+          enum: [wet, smoke, carbon_monoxide, offline, jammed, low_battery, rule, plugin, automation, refused]
         plugin_id:
           type: string
           description: |
@@ -11186,7 +11190,7 @@ components:
           readOnly: true
         kind:
           type: string
-          enum: [wet, smoke, carbon_monoxide, offline, jammed, low_battery, rule, plugin, automation]
+          enum: [wet, smoke, carbon_monoxide, offline, jammed, low_battery, rule, plugin, automation, refused]
           description: Only this kind; every kind when left out.
         device_id:
           type: string
@@ -11716,6 +11720,7 @@ components:
         | `scene_activated` | `scene_id`, `scene_name` |
         | `plugin_registered` | `plugin_id` |
         | `plugin_offline` | `plugin_id` |
+        | `plugin_refused` | `plugin_id`, `what`, `owner` (a plugin refused another's device or a topic it may not use; `plugins:read`) |
         | `system_alert` | `severity`, `message` |
         | `alert_raised` | `alert` (an `Alert`), `update` |
         | `alert_cleared` | `alert_id`, `device_id`, `alert` |

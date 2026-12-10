@@ -159,6 +159,17 @@ pub enum Event {
         timestamp: DateTime<Utc>,
         device: Box<DeviceState>,
     },
+    /// A plugin was refused something that isn't its own: registering a
+    /// device another plugin provides, or (on the embedded broker) a topic
+    /// outside what its login may use. `what` says which; `owner` is the
+    /// plugin the device belongs to, when that is the reason.
+    PluginRefused {
+        timestamp: DateTime<Utc>,
+        plugin_id: String,
+        what: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
+    },
     /// A device left the registry.
     DeviceRemoved {
         timestamp: DateTime<Utc>,
@@ -469,6 +480,7 @@ impl Event {
             | Event::DeviceNameChanged { timestamp, .. }
             | Event::DeviceAdded { timestamp, .. }
             | Event::DeviceRemoved { timestamp, .. }
+            | Event::PluginRefused { timestamp, .. }
             | Event::DeviceMetadataChanged { timestamp, .. }
             | Event::RoomChanged { timestamp, .. }
             | Event::RoomRemoved { timestamp, .. }

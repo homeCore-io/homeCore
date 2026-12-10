@@ -20,6 +20,9 @@ pub mod alert;
 #[cfg(feature = "descriptor")]
 pub mod config_descriptor;
 pub mod device;
+/// Device ids, the plugin that provides each, and the topics that follow:
+/// `<instance>.<local id>` and `homecore/devices/<instance>/<local id>/…`.
+pub mod device_id;
 /// The names devices report and take: one name, one meaning, one unit.
 pub mod device_vocabulary;
 pub mod event;

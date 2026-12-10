@@ -534,6 +534,9 @@ async fn main() -> Result<()> {
     // only `[[broker.clients]]` can log in, which is all that connects that early.
     let live_logins: Arc<std::sync::OnceLock<hc_api::plugin_runtimes::BrokerLogins>> =
         Arc::new(std::sync::OnceLock::new());
+    // What those logins may publish and subscribe to: set with them.
+    let topic_gate: Arc<std::sync::OnceLock<hc_api::topic_access::TopicGate>> =
+        Arc::new(std::sync::OnceLock::new());
     let broker_cfg = BrokerConfig {
         host: config.broker.host.clone(),
         port: config.broker.port,
@@ -545,6 +548,17 @@ async fn main() -> Result<()> {
             Arc::new(move |client_id, user, pass| {
                 live.get()
                     .is_some_and(|l| l.accepts_as(client_id, user, pass))
+            })
+        })),
+        topic_checks: Some(hc_broker::TopicChecks({
+            let gate = topic_gate.clone();
+            Arc::new(move |user, topic, access| {
+                let use_ = match access {
+                    hc_broker::Access::Publish => hc_api::topic_access::TopicUse::Publish,
+                    hc_broker::Access::Subscribe => hc_api::topic_access::TopicUse::Subscribe,
+                };
+                // Before core's state is open no such login can connect.
+                gate.get().is_some_and(|g| g.allows(user, topic, use_))
             })
         })),
         watch: broker_watch.clone(),
@@ -988,6 +1002,13 @@ async fn main() -> Result<()> {
             })
             .collect(),
     });
+    if let Some(logins) = live_logins.get() {
+        let _ = topic_gate.set(hc_api::topic_access::TopicGate::new(
+            logins.clone(),
+            store.clone(),
+            Some(pub_bus.clone()),
+        ));
+    }
     if let (Some(m), Some(logins)) = (&mosquitto_logins, live_logins.get()) {
         let (m, logins, store, bus) = (
             Arc::clone(m),

@@ -1022,6 +1022,19 @@ impl StateBridge {
         Ok(())
     }
 
+    /// Whether a device whose stored owner is `owner` belongs to a plugin
+    /// other than `plugin_id`. A device first seen through its state carries
+    /// a guessed owner (its id's prefix, see [`profile_plugin_id`]), which is
+    /// no plugin: such a device is anyone's to register.
+    fn owned_by_another(&self, owner: &str, plugin_id: &str) -> bool {
+        if owner.is_empty() || owner == plugin_id {
+            return false;
+        }
+        owner.starts_with("plugin.")
+            || owner.starts_with("core.")
+            || self.registered_plugins.lock().unwrap().contains(owner)
+    }
+
     async fn handle_device_registration(&self, plugin_id: &str, payload: &[u8]) -> Result<()> {
         let json: serde_json::Value = serde_json::from_slice(payload)?;
 
@@ -1101,6 +1114,28 @@ impl StateBridge {
                     canonical_device_type = canonical,
                     "Normalized device_type alias"
                 );
+            }
+        }
+
+        // A device belongs to the plugin that provides it. Another plugin
+        // registering its id is refused, never a silent take-over: the
+        // register topic is the sender's own (the broker checks that), so
+        // `plugin_id` here is who really sent it.
+        if let Some(existing) = self.store.get_device_shared(device_id) {
+            if self.owned_by_another(&existing.plugin_id, plugin_id) {
+                warn!(
+                    device_id,
+                    plugin_id,
+                    owner = %existing.plugin_id,
+                    "Registration refused: the device belongs to another plugin"
+                );
+                let _ = self.pub_bus.publish(Event::PluginRefused {
+                    timestamp: Utc::now(),
+                    plugin_id: plugin_id.to_string(),
+                    what: format!("registering {device_id}"),
+                    owner: Some(existing.plugin_id.clone()),
+                });
+                return Ok(());
             }
         }
 
@@ -2183,6 +2218,89 @@ mod alert_tests {
             .await
             .unwrap();
         assert!(rx.try_recv().is_err());
+    }
+
+    /// A device belongs to the plugin that provides it: another plugin
+    /// registering its id is refused and says so; a device first seen
+    /// through its state (a guessed owner) is still the registering
+    /// plugin's to claim.
+    #[tokio::test]
+    async fn a_plugin_cannot_take_another_plugins_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            &dir.path().join("s.redb").to_string_lossy(),
+            &dir.path().join("h.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        store
+            .upsert_device(&DeviceState::new("hue_1", "Hall", "plugin.hue"))
+            .await
+            .unwrap();
+        let pub_bus = EventBus::new(64);
+        let mut rx = pub_bus.subscribe();
+        let bridge = StateBridge::new(EventBus::new(16), pub_bus, store.clone());
+
+        bridge
+            .handle_mqtt(
+                "homecore/plugins/plugin.copycat/register",
+                br#"{"device_id":"hue_1","name":"Mine now"}"#,
+            )
+            .await
+            .unwrap();
+        let stored = store.get_device("hue_1").await.unwrap().unwrap();
+        assert_eq!(stored.plugin_id, "plugin.hue");
+        assert_eq!(stored.name, "Hall");
+        let mut refused = None;
+        while let Ok(e) = rx.try_recv() {
+            if let Event::PluginRefused {
+                plugin_id,
+                what,
+                owner,
+                ..
+            } = e
+            {
+                refused = Some((plugin_id, what, owner));
+            }
+        }
+        assert_eq!(
+            refused,
+            Some((
+                "plugin.copycat".to_string(),
+                "registering hue_1".to_string(),
+                Some("plugin.hue".to_string())
+            ))
+        );
+
+        // Its own plugin registering it again is fine.
+        bridge
+            .handle_mqtt(
+                "homecore/plugins/plugin.hue/register",
+                br#"{"device_id":"hue_1","name":"Hall light"}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_device("hue_1").await.unwrap().unwrap().name,
+            "Hall light"
+        );
+
+        // Seen through its state first: a guessed owner, claimed on register.
+        bridge
+            .handle_mqtt("homecore/devices/wled_9/state", br#"{"on":true}"#)
+            .await
+            .unwrap();
+        bridge
+            .handle_mqtt(
+                "homecore/plugins/plugin.wled/register",
+                br#"{"device_id":"wled_9","name":"Strip"}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_device("wled_9").await.unwrap().unwrap().plugin_id,
+            "plugin.wled"
+        );
     }
 
     /// The security choice is a person's, like a name override: a plugin

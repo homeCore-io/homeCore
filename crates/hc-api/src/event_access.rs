@@ -124,6 +124,7 @@ pub fn audience(event: &Event) -> Audience {
         // Version, uptime and the plugin's notices about itself:
         // GET /plugins/status.
         Event::PluginHeartbeat { .. } => Audience::Scope(PLUGINS),
+        Event::PluginRefused { .. } => Audience::Scope(PLUGINS),
 
         Event::PluginCapabilities { .. } => Audience::PluginManifest,
 

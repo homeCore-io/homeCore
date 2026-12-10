@@ -66,6 +66,7 @@ pub mod room_lights_handlers;
 pub mod rotation_handlers;
 pub mod rule_file_store;
 pub mod streaming;
+pub mod topic_access;
 pub mod ws;
 
 use auth_middleware::require_auth;

@@ -45,6 +45,11 @@ pub enum AlertKind {
     /// `key` is the automation's id; `device_id` the (first) removed device.
     /// Clears when it is pointed at another device, or deleted.
     Automation,
+    /// A plugin keeps being refused something that isn't its own (another
+    /// plugin's device, or a topic its login may not use). `plugin_id` is
+    /// the refused plugin, `device_id` the last device it tried. Clears ten
+    /// minutes after the last refusal.
+    Refused,
 }
 
 impl AlertKind {
@@ -59,6 +64,7 @@ impl AlertKind {
             AlertKind::Rule => "rule",
             AlertKind::Plugin => "plugin",
             AlertKind::Automation => "automation",
+            AlertKind::Refused => "refused",
         }
     }
 }
