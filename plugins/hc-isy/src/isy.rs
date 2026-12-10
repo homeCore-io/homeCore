@@ -64,13 +64,6 @@ pub struct IsyNode {
     pub properties: HashMap<String, IsyProperty>,
 }
 
-impl IsyNode {
-    /// Derive the canonical homeCore device ID from the ISY address.
-    pub fn device_id(&self) -> String {
-        addr_to_device_id(&self.address)
-    }
-}
-
 /// A single ISY property value.
 #[derive(Debug, Clone, Default)]
 pub struct IsyProperty {
@@ -127,11 +120,24 @@ impl IsyEvent {
 // Address helpers (public — used in bridge.rs)
 // ---------------------------------------------------------------------------
 
-/// Convert an ISY address to a homeCore device ID.
+/// An ISY address as a device's local id, normalized by the SDK's
+/// `local_id` (lower-cased, spaces and colons to `_`); the device id is
+/// `<instance>.<local id>` (`isy.13_a6_99_1`). `None` for an address that
+/// makes no valid local id (empty, or over 64 characters).
+///
+/// `"13 A6 99 1"` → `"13_a6_99_1"`
+/// `"00:3C:89:AB:00:00"` → `"00_3c_89_ab_00_00"`
+pub fn addr_to_local_id(addr: &str) -> Option<String> {
+    plugin_sdk_rs::local_id(&[addr])
+}
+
+/// TRANSITION(plugin-identity): the id a node's device had before ids
+/// carried the instance (`isy_13_a6_99_1`), sent as `previous_id` so core
+/// renames it with its rules and history. Goes with the per-device rename.
 ///
 /// `"13 A6 99 1"` → `"isy_13_a6_99_1"`
 /// `"00:3C:89:AB:00:00"` → `"isy_00_3c_89_ab_00_00"`
-pub fn addr_to_device_id(addr: &str) -> String {
+pub fn addr_to_previous_id(addr: &str) -> String {
     let normalized = addr.replace([' ', ':'], "_").to_lowercase();
     format!("isy_{normalized}")
 }
@@ -610,6 +616,33 @@ fn read_property_elem(e: &quick_xml::events::BytesStart<'_>) -> Option<(String, 
 #[cfg(test)]
 mod xml_tests {
     use super::*;
+
+    /// The house has no ISY devices; these are the address shapes the ISY
+    /// uses (an Insteon address, a MAC-style one, a Z-Wave node
+    /// and a node-server node).
+    #[test]
+    fn new_and_previous_ids_from_isy_addresses() {
+        let publisher = plugin_sdk_rs::DevicePublisher::test_instance("plugin.isy");
+        for (addr, local, old) in [
+            ("13 A6 99 1", "13_a6_99_1", "isy_13_a6_99_1"),
+            (
+                "00:3C:89:AB:00:00",
+                "00_3c_89_ab_00_00",
+                "isy_00_3c_89_ab_00_00",
+            ),
+            ("ZW002_1", "zw002_1", "isy_zw002_1"),
+            ("n001_t1234", "n001_t1234", "isy_n001_t1234"),
+        ] {
+            assert_eq!(addr_to_local_id(addr).as_deref(), Some(local), "{addr}");
+            assert_eq!(
+                publisher.device_id(local).unwrap(),
+                format!("isy.{local}"),
+                "{addr}"
+            );
+            assert_eq!(addr_to_previous_id(addr), old, "{addr}");
+        }
+        assert_eq!(addr_to_local_id(""), None);
+    }
 
     #[test]
     fn a_heartbeat_carries_the_seconds_until_the_next() {
