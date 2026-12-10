@@ -274,6 +274,8 @@ async fn run(
     // login still fail a moment later (homeCore restarting), and that ended
     // the container.
     let check_in = Arc::new(tokio::sync::Notify::new());
+    // Restarts homeCore asks for (`restart_plugin`), carried out by the reconciler.
+    let restarts = reconcile::RestartRequests::default();
     let mut wait = std::time::Duration::from_secs(5);
     let (name, notices) = loop {
         let attempt = async {
@@ -284,6 +286,7 @@ async fn run(
                 &shared.hello.capabilities,
                 env!("CARGO_PKG_VERSION"),
                 check_in.clone(),
+                restarts.clone(),
             )
             .await?;
             anyhow::Ok((name, notices))
@@ -336,7 +339,8 @@ async fn run(
     )
     // Core writes each hosted plugin's broker address from its own point of
     // view; make it the one this container can dial.
-    .with_broker(broker::BrokerHost::new(&key.url, shared.broker_pin.clone()));
+    .with_broker(broker::BrokerHost::new(&key.url, shared.broker_pin.clone()))
+    .with_restarts(restarts.clone());
     let checkin =
         core_client::CoreClient::new(shared.http.clone(), &key.url, &key.runtime_id, &key.secret);
 

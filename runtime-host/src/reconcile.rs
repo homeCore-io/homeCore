@@ -72,6 +72,11 @@ impl Pass {
 /// supervisor task, hence the `Arc`.
 type CrashLoopReporter = Arc<dyn Fn(&str, bool) + Send + Sync>;
 
+/// Hosted plugins someone asked to restart (the runtime's `restart_plugin`
+/// action), carried out by the next pass: stopped, then started again by the
+/// same convergence as everything else.
+pub type RestartRequests = Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
+
 pub struct Reconciler {
     root: PathBuf,
     adapter: Adapter,
@@ -81,6 +86,8 @@ pub struct Reconciler {
     /// Makes the broker address in each hosted plugin's config reachable from
     /// this container. None in tests, which never connect.
     broker: Option<BrokerHost>,
+    /// Restarts asked for since the last pass.
+    restarts: RestartRequests,
 }
 
 impl Reconciler {
@@ -97,11 +104,18 @@ impl Reconciler {
             running: HashMap::new(),
             on_crash_loop: Arc::new(on_crash_loop),
             broker: None,
+            restarts: RestartRequests::default(),
         }
     }
 
     pub fn with_broker(mut self, broker: BrokerHost) -> Self {
         self.broker = Some(broker);
+        self
+    }
+
+    /// Share the set the `restart_plugin` action writes to.
+    pub fn with_restarts(mut self, restarts: RestartRequests) -> Self {
+        self.restarts = restarts;
         self
     }
 
@@ -151,6 +165,22 @@ impl Reconciler {
     pub async fn converge(&mut self, desired: Vec<Desired>) -> Pass {
         let mut pass = Pass::default();
 
+        // Restarts asked for: stopped here, started again below like anything
+        // wanted and not running. One that isn't running is started anyway.
+        let asked: Vec<String> = self
+            .restarts
+            .lock()
+            .map(|mut set| set.drain().collect())
+            .unwrap_or_default();
+        let mut restarting = Vec::new();
+        for id in asked {
+            if self.running.contains_key(&id) {
+                tracing::info!(plugin_id = %id, "restarting, as asked");
+                self.stop(&id).await;
+                restarting.push(id);
+            }
+        }
+
         // Gone from the list means removed. Stop first, so nothing is running
         // out of a directory that is about to be deleted.
         let wanted: Vec<&str> = desired.iter().map(|d| d.plugin_id.as_str()).collect();
@@ -193,7 +223,7 @@ impl Reconciler {
                     for old in install::prune_versions(&self.root, &d.plugin_id, &d.install_key()) {
                         tracing::info!(plugin_id = %d.plugin_id, install = %old, "removed an old install");
                     }
-                    if outcome == Outcome::Started {
+                    if outcome == Outcome::Started && !restarting.contains(&d.plugin_id) {
                         pass.started.push(d.plugin_id);
                     } else {
                         pass.restarted.push(d.plugin_id);
@@ -521,6 +551,36 @@ mod tests {
     /// restarting would leave core's UI showing a setting the plugin is not
     /// using — which is worse than not applying it at all, because it looks
     /// applied.
+    /// `restart_plugin`: the next pass stops it and starts it again, and a
+    /// plugin not running here is no request at all.
+    #[tokio::test]
+    async fn a_restart_asked_for_stops_and_starts_the_plugin() {
+        let root = tempfile::tempdir().unwrap();
+        preinstall(root.path(), "plugin.t", "0.1.0").await;
+        let restarts = RestartRequests::default();
+        let mut r = reconciler(root.path()).with_restarts(restarts.clone());
+
+        r.converge(vec![desired("plugin.t", "0.1.0", "a = 1")])
+            .await;
+        let before = r.hosted_list()[0].since;
+        restarts.lock().unwrap().insert("plugin.t".into());
+        restarts.lock().unwrap().insert("plugin.elsewhere".into());
+        let pass = r
+            .converge(vec![desired("plugin.t", "0.1.0", "a = 1")])
+            .await;
+
+        assert_eq!(pass.restarted, vec!["plugin.t"]);
+        assert!(pass.started.is_empty() && pass.unchanged.is_empty());
+        assert!(r.hosted_list()[0].since >= before);
+        assert!(restarts.lock().unwrap().is_empty(), "requests are used up");
+        let pass = r
+            .converge(vec![desired("plugin.t", "0.1.0", "a = 1")])
+            .await;
+        assert_eq!(pass.unchanged, vec!["plugin.t"], "once");
+
+        r.stop_all().await;
+    }
+
     #[tokio::test]
     async fn a_config_change_restarts_the_plugin() {
         let root = tempfile::tempdir().unwrap();

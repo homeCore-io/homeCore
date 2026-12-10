@@ -27,6 +27,7 @@ mod bridge;
 mod config;
 mod control;
 mod controller;
+mod current;
 mod schema;
 mod switch;
 
@@ -235,6 +236,8 @@ async fn run(
     // Switches are commanded through homeCore's REST API, with the key it
     // sends after every start (`api_scopes` in the manifest).
     let switcher = switch::Switcher::spawn(mgmt.api_access_updates(), client.notices());
+    // Sensors and switches the broker kept nothing for are read from homeCore.
+    current::spawn(mgmt.api_access_updates(), tx.clone());
     let publisher = client.device_publisher();
     let mut bridge = Bridge::new(
         Controller::new(loaded),
@@ -478,7 +481,9 @@ fn capabilities() -> plugin_sdk_rs::types::Capabilities {
         ],
         // Its switches are other plugins' devices: commanded through
         // homeCore's API, so homeCore checks, records and confirms each one.
-        api_scopes: vec![switch::SCOPE.into()],
+        // Its sensors: read from homeCore when the broker has kept nothing
+        // for them (current.rs).
+        api_scopes: vec![switch::SCOPE.into(), current::SCOPE.into()],
     }
 }
 

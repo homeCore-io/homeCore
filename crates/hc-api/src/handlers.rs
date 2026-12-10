@@ -6216,6 +6216,11 @@ pub async fn restart_plugin(
 ) -> impl IntoResponse {
     let cmds = s.plugin_commands.read().await;
     let Some(tx) = cmds.get(&id) else {
+        drop(cmds);
+        // A plugin on a plugin runtime: its runtime stops and starts it.
+        if let Some(runtime) = crate::plugin_runtime_handlers::runtime_plugin_of(&s, &id) {
+            return restart_on_runtime(&s, &runtime, &id).await;
+        }
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "plugin not found or not managed locally" })),
@@ -6231,6 +6236,48 @@ pub async fn restart_plugin(
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "plugin supervisor not responding" })),
+        )
+            .into_response(),
+    }
+}
+
+/// Ask the runtime a plugin is placed on to restart it (its
+/// `restart_plugin` action). The runtime answers at once and restarts it on
+/// its next pass, moments later.
+async fn restart_on_runtime(
+    s: &AppState,
+    runtime: &str,
+    plugin_id: &str,
+) -> axum::response::Response {
+    let Some(ref rpc) = s.management_rpc else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "management is not available" })),
+        )
+            .into_response();
+    };
+    match rpc
+        .send_command(runtime, "restart_plugin", json!({ "plugin_id": plugin_id }))
+        .await
+    {
+        Ok(reply) if reply["status"].as_str() != Some("error") => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "action": "restart", "runtime": runtime })),
+        )
+            .into_response(),
+        Ok(reply) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "error": format!(
+                    "its plugin runtime could not restart it: {}",
+                    reply["error"].as_str().unwrap_or("no reason given")
+                )
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({ "error": format!("its plugin runtime did not answer: {e}") })),
         )
             .into_response(),
     }

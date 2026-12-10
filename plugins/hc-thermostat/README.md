@@ -75,8 +75,12 @@ shows them in place of its generic ones.
 - **Removing** a thermostat, or giving it another switch, turns the switch it
   was running off first.
 - **At start** it only listens: learned state, its own retained state, every
-  sensor and switch. Then it registers its devices and makes one settling pass
-  that sends each switch what it should be.
+  sensor and switch. A sensor or switch the broker kept nothing for (YoLink
+  only sends partial updates, which aren't retained) is read from homeCore
+  (`GET /api/v1/devices/{id}`) once REST access arrives, and every minute
+  until it has spoken, keeping its `last_seen` as the reading's age. Then it
+  registers its devices and makes one settling pass that sends each switch
+  what it should be.
 - **A homeCore restart** loses its own retained state (homeCore's broker keeps
   none), so a hold, a hand-flip override, when the switch last changed (for the
   guards) and today's figures are also kept in learned state whenever they
@@ -211,8 +215,9 @@ payload (`{"on": true}`, or the entry's `actuator_on_cmd` /
 any other. It shows in the event log as a command from the API made by the
 plugin's key.
 
-The plugin's manifest asks for one scope, `devices:command`: enough to command
-a device, not to rename, move or delete one. homeCore mints the key after
+The plugin's manifest asks for two scopes: `devices:command`, enough to
+command a device but not to rename, move or delete one, and `devices:read`,
+to read a sensor the broker kept nothing for. homeCore mints the key after
 every start of the plugin and sends it to the plugin; there is nothing to set
 up. Until the key has arrived (or if homeCore granted one without
 `devices:command`, or refused it), nothing is switched: the last on or off for

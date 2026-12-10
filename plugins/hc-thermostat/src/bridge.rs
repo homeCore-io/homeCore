@@ -31,6 +31,11 @@ pub enum Event {
     Availability(String, bool),
     /// `homecore/devices/{id}/schema` of a subscribed device.
     Schema(String, Value),
+    /// What homeCore holds for a device not heard from yet: its attributes
+    /// and `last_seen` (`current.rs`).
+    Current(String, Value, Option<chrono::DateTime<Utc>>),
+    /// Which sensors and switches haven't said anything yet.
+    Unheard(oneshot::Sender<Vec<String>>),
     /// A command on one of our devices.
     Command(String, Value),
     /// Core's learned-state document for the plugin.
@@ -207,6 +212,10 @@ impl Bridge {
             Event::State(id, p, retained) => self.ctl.on_state_retained(&id, &p, retained, now),
             Event::Availability(id, online) => self.ctl.on_availability(&id, online, now),
             Event::Schema(id, s) => self.ctl.on_schema(&id, &s),
+            Event::Current(id, p, last_seen) => self.ctl.on_current(&id, &p, last_seen, now),
+            Event::Unheard(tx) => {
+                let _ = tx.send(self.ctl.unheard());
+            }
             Event::Command(id, p) => self.ctl.on_command(&id, &p, now),
             Event::Learned(doc) => self.ctl.apply_learned(&doc, Utc::now()),
             Event::SyncRemaining(tx) => {

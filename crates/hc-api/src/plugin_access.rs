@@ -388,10 +388,15 @@ pub type Deliver = Arc<dyn Fn(String, Value) -> DeliverFuture + Send + Sync>;
 pub type DeliverFuture =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send>>;
 
-/// The tries a key gets to reach its plugin, and the wait before each retry.
-/// The plugin may still be subscribing when its manifest lands.
-const DELIVERY_TRIES: u32 = 6;
+/// The tries a key gets to reach its plugin, and the first wait before a
+/// retry, doubling up to [`DELIVERY_PAUSE_MAX`]. The plugin may still be
+/// subscribing when its manifest lands, and a busy homeCore (the first start
+/// of 0.3.0 moved every device to its new id) can answer late for a while: 12
+/// tries is about 8 minutes, where 6 at 2 s gave up after 40 s and left the
+/// plugin holding a key that was then deleted.
+const DELIVERY_TRIES: u32 = 12;
 const DELIVERY_PAUSE: Duration = Duration::from_secs(2);
+const DELIVERY_PAUSE_MAX: Duration = Duration::from_secs(60);
 
 /// Send a grant until the plugin answers. A plugin that never answers, or
 /// answers with an error, has its key deleted: a key nobody holds is only a
@@ -416,7 +421,10 @@ pub async fn deliver_grant(
             }
             Err(e) => {
                 if attempt < tries {
-                    tokio::time::sleep(pause).await;
+                    let wait = pause
+                        .saturating_mul(1u32 << (attempt - 1).min(16))
+                        .min(DELIVERY_PAUSE_MAX);
+                    tokio::time::sleep(wait).await;
                 } else {
                     warn!(plugin_id, error = %e, "the plugin never took its REST access");
                 }
