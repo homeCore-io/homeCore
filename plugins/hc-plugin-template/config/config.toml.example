@@ -29,11 +29,14 @@ forward_level = "info"      # trace | debug | info | warn | error
 [template]
 
 [[template.devices]]
-# The homeCore device id. Keep it stable: rules and history are keyed to it, so
-# changing it later orphans both.
-id   = "template_light_1"
+# The device's local id: homeCore knows it as `<instance>.<id>`, here
+# `template.light_1`, and the plugin builds that with the SDK's `device_id`.
+# Only a-z, 0-9, _ and -; no prefix of your own, the instance already says
+# whose it is. Keep it stable: rules and history are keyed to it, so changing
+# it later orphans both.
+id   = "light_1"
 name = "Template Light"
 
 # [[template.devices]]
-# id   = "template_light_2"
+# id   = "light_2"
 # name = "Another Light"
