@@ -4,7 +4,9 @@
 //! `PUT /api/streams?name=…&src=…` adds or replaces a stream, and go2rtc
 //! writes it into its own config file, so the streams outlast a restart of
 //! either. Only names beginning `reolink_` are ever touched: a go2rtc shared
-//! with a camera wall keeps its own streams as they are.
+//! with a camera wall keeps its own streams as they are. A camera's streams are
+//! `reolink_` and its local id (`camera::stream_names`), not its device id,
+//! whose `.` the prefix wouldn't cover.
 
 use anyhow::{bail, Result};
 use std::time::Duration;

@@ -42,9 +42,9 @@ pub fn config_descriptor() -> serde_json::Value {
                                 .label("Name")
                                 .placeholder("Driveway")
                                 .help(
-                                    "What it's called here. Its cameras' device ids are made \
-                                     from it (reolink_driveway), so choose it before you write \
-                                     rules: renaming it later gives them new ids.",
+                                    "What it's called here. Its cameras' device ids come from \
+                                     their serial numbers, not from this, so it can be renamed \
+                                     once this version has started once.",
                                 ),
                             Field::host("address")
                                 .label("Address")
@@ -164,7 +164,7 @@ pub fn config_descriptor() -> serde_json::Value {
                         .label("Add the cameras' streams to go2rtc")
                         .default(true)
                         .help(
-                            "Adds reolink_<camera> and reolink_<camera>_hd to go2rtc and keeps \
+                            "Adds reolink_<camera id> and reolink_<camera id>_hd to go2rtc and keeps \
                              them current, and touches no other stream. Off: name your own \
                              go2rtc streams in each camera or NVR's row instead.",
                         ),
@@ -289,8 +289,12 @@ fn default_siren_times() -> u32 {
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct HostEntry {
-    /// Stable: its cameras' homeCore ids are made from it. Left out (a row
-    /// added in the form), it's made from the name, else the address.
+    /// Names the address in alerts and status. TRANSITION(plugin-identity):
+    /// cameras' ids used to be made from it (`reolink_<id>[_<n>]`); that
+    /// old id is sent as each camera's previous id, so keep it until this
+    /// version has run once. Their ids now come from serial numbers. Left
+    /// out (a row added in the form), it's made from the name, else the
+    /// address.
     #[serde(default)]
     pub id: String,
     #[serde(default)]

@@ -5,6 +5,18 @@ Reolink cameras, NVRs and Home Hubs in homeCore.
 - **Cameras on their own and NVRs or Home Hubs** alike: each address is
   either. A camera with two lenses (a Duo) is one camera: it joins them into
   one picture.
+- **Device ids come from serial numbers**, never names or addresses: a
+  camera on its own is `reolink.<serial>`, an NVR's or Home Hub's camera
+  `reolink.<nvr serial>_<camera uid>`, and their spotlight and siren
+  `…_spotlight`, `…_siren`. A camera is added once its address has said its
+  serial (`GetDevInfo`), and an NVR's camera once the NVR lists its uid (it
+  leaves it out for a camera that is off).
+- **Moving from the old ids.** Earlier versions made ids from the configured
+  host id (`reolink_driveway`, `reolink_nvr_2`, `reolink_driveway_spotlight`).
+  This version tells homeCore each device's old id when it registers it, which
+  renames the device with its rules and history, and renames the stored
+  snapshots. The old go2rtc streams (`reolink_driveway`, `…_hd`) are left in
+  go2rtc, unused; remove them there if you like.
 - **Cameras** are `camera` devices reporting what they see in homeCore's
   shared names: `motion`, `person_detected`, `vehicle_detected`,
   `animal_detected`, `package_detected`. A doorbell's press is a button press
@@ -22,9 +34,10 @@ Reolink cameras, NVRs and Home Hubs in homeCore.
 - **PTZ** cameras have `ptz_move` and `goto_preset` actions; `ir_mode` turns
   infrared on or off.
 - **Snapshots** are taken when a detection starts and kept in the plugin's
-  files folder (`snap/<camera>-<ms>.jpg`), the newest few per camera.
-- **Live video** is go2rtc's: the plugin adds `reolink_<camera>` (sub stream,
-  H.264) and `reolink_<camera>_hd` (main stream) to it. It never touches a
+  files folder (`snap/<camera local id>-<ms>.jpg`), the newest few per camera.
+- **Live video** is go2rtc's: the plugin adds `reolink_<camera local id>`
+  (sub stream, H.264) and `reolink_<camera local id>_hd` (main stream) to it,
+  and publishes their names as `stream` and `stream_hd`. It never touches a
   stream without the `reolink_` prefix.
 
 Each address is signed in to once, with one session kept, renewed, and given

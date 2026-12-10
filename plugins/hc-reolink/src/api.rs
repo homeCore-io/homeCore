@@ -90,6 +90,9 @@ pub struct DevInfo {
     pub model: String,
     pub name: String,
     pub firmware: String,
+    /// Its serial number (`serial`): what a camera's device id is made of,
+    /// and an NVR's part of its cameras'. Empty when it didn't say.
+    pub serial: String,
     pub channels: u32,
     /// An NVR or Home Hub, whose cameras are channels. A camera that reports
     /// two channels (a Duo) isn't one: it is still one camera.
@@ -105,6 +108,7 @@ pub fn parse_dev_info(value: &Value) -> DevInfo {
         model: text("model"),
         name: text("name"),
         firmware: text("firmVer"),
+        serial: text("serial").trim().to_string(),
         channels,
         hub: kind.contains("NVR") || kind.contains("HUB"),
     }
@@ -604,6 +608,22 @@ impl std::fmt::Display for LoginRefused {
 
 impl std::error::Error for LoginRefused {}
 
+/// The address didn't say its serial number, which its cameras' device ids
+/// are made from: they can't be registered until it does.
+#[derive(Debug)]
+pub struct NoSerial;
+
+impl std::fmt::Display for NoSerial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "it didn't report its serial number (GetDevInfo `serial`)"
+        )
+    }
+}
+
+impl std::error::Error for NoSerial {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,6 +654,17 @@ mod tests {
         assert_eq!(d.channels, 2);
         let hub = json!({ "DevInfo": { "model": "Reolink Home Hub", "channelNum": 8, "type": "HOMEHUB" } });
         assert!(parse_dev_info(&hub).hub);
+    }
+
+    /// The serial, as GetDevInfo carries it (the shape the stand-in answers
+    /// with, and Reolink's HTTP API guide shows: `DevInfo.serial`).
+    #[test]
+    fn reads_the_serial() {
+        let cam = json!({ "DevInfo": { "model": "E1 Outdoor SE PoE", "channelNum": 1, "type": "IPC",
+            "firmVer": "v3.1.0", "hardVer": "IPC_523", "serial": "C1234ABCD5678" } });
+        assert_eq!(parse_dev_info(&cam).serial, "C1234ABCD5678");
+        let old = json!({ "DevInfo": { "model": "RLC-510A", "type": "IPC" } });
+        assert_eq!(parse_dev_info(&old).serial, "");
     }
 
     #[test]
