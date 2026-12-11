@@ -1310,7 +1310,12 @@ async fn execute_command(s: &Shared, device_id: &str, cmd: &Value) {
     let Some(node_id) = s.node_of(device_id) else {
         return;
     };
+    // Every command is answered: core settles a device's commands oldest
+    // first by their results, so one left unanswered would be settled by
+    // the next one's.
+    const NOTHING: &str = "the command needs an attribute to set or an action";
     let Some(obj) = cmd.as_object() else {
+        report(s, device_id, "set", Err(NOTHING.into())).await;
         return;
     };
     if let Some(action) = obj.get("action").and_then(Value::as_str) {
@@ -1320,19 +1325,13 @@ async fn execute_command(s: &Shared, device_id: &str, cmd: &Value) {
     }
     let (writes, unrecognised) = s.translator.commands(node_id, obj);
     if writes.is_empty() {
-        if !unrecognised.is_empty() {
+        let why = if unrecognised.is_empty() {
+            NOTHING.to_string()
+        } else {
             warn!(node_id, attributes = ?unrecognised, "Nothing in the command can be written to this device");
-            report(
-                s,
-                device_id,
-                "set",
-                Err(format!(
-                    "this device can't be set to {}",
-                    unrecognised.join(", ")
-                )),
-            )
-            .await;
-        }
+            format!("this device can't be set to {}", unrecognised.join(", "))
+        };
+        report(s, device_id, "set", Err(why)).await;
         return;
     }
     let operation = writes
@@ -1837,6 +1836,36 @@ mod tests {
         );
         assert_eq!(error_code("unknown action \"x\""), "unknown_action");
         assert_eq!(error_code("on: the device did not do it"), "rejected");
+    }
+
+    /// Whether a command was answered (`report` was called for it).
+    fn answered(s: &Shared, device_id: &str) -> Option<Option<String>> {
+        s.last_errors.lock().unwrap().get(device_id).cloned()
+    }
+
+    /// Core settles a device's commands oldest first by their results, so a
+    /// command that gets none leaves the next one's result to settle it. A
+    /// command with nothing to write — only a fade, only a correlation id,
+    /// not even an object — got no result at all.
+    #[test]
+    fn a_command_with_nothing_to_do_is_still_answered() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for (device_id, cmd) in [
+            ("zwave.5", json!({ "transition_ms": 500 })),
+            ("zwave.6", json!({ "correlation_id": "abc" })),
+            ("zwave.7", json!("on")),
+        ] {
+            let s = shared();
+            rt.block_on(execute_command(&s, device_id, &cmd));
+            let said = answered(&s, device_id);
+            assert!(
+                matches!(&said, Some(Some(e)) if error_code(e) == "invalid_params"),
+                "{cmd}: {said:?}"
+            );
+        }
     }
 
     fn shared() -> Arc<Shared> {
