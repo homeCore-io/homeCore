@@ -716,6 +716,8 @@ fn apply_state(s: &Shared, answer: &Value) -> Result<Vec<NodeState>> {
             .or_else(|| c.get("isHealNetworkActive"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        // What the snapshot says it is doing, until an event says otherwise.
+        net.inclusion = None;
     }
     // A node the network no longer has (removed while the connection was
     // down) is no longer known. Its homeCore device stays until someone
@@ -1915,6 +1917,23 @@ mod tests {
         assert!(s.alerts.lock().unwrap().get("zwave.5").is_none());
         assert!(s.last_errors.lock().unwrap().get("zwave.5").is_none());
         assert!(s.recent.lock().unwrap().get(&5).is_none());
+    }
+
+    /// The connection went while the controller was adding a device, so
+    /// "inclusion stopped" never came. The next `start_listening` says what
+    /// the controller is doing now; the status kept saying "including" over
+    /// it for as long as the plugin ran.
+    #[test]
+    fn a_fresh_controller_snapshot_says_what_it_is_doing() {
+        let s = shared();
+        s.net().inclusion = Some("including".into());
+        let answer = json!({ "state": {
+            "controller": { "homeId": 1, "inclusionState": 0 },
+            "nodes": []
+        }});
+        apply_state(&s, &answer).unwrap();
+        let status = s.net().status("ws://x", &s.publisher);
+        assert_eq!(status["controller"]["inclusion"], "idle");
     }
 
     fn shared() -> Arc<Shared> {
