@@ -799,6 +799,17 @@ impl Bridge {
         // press_button requires an async press+release with a gap — handle before
         // translate_command (which is synchronous and cannot produce the delay).
         if matches!(dev.config.kind, DeviceKind::Keypad | DeviceKind::Vcrx) {
+            // A button the keypad does not have: the repeater would only log
+            // an `~ERROR`, so it is refused here, where the buttons are known.
+            let asked = cmd["press_button"]
+                .as_u64()
+                .or_else(|| cmd["set_led"]["button"].as_u64());
+            if let Some(b) = asked {
+                let all = &dev.config.all_buttons;
+                if !all.is_empty() && !all.contains(&(b as u32)) {
+                    return invalid(format!("{} has no button {b}", dev.config.name));
+                }
+            }
             if let Some(btn) = cmd["press_button"].as_u64() {
                 let button = btn as u32;
                 let press = cmd_device_action(integration_id, button, 3);
@@ -1843,6 +1854,36 @@ mod session_tests {
         assert_eq!(states.last().unwrap()["active"], true, "{states:?}");
         // The whole state is replaced, so the LED it has confirmed stays in it.
         assert_eq!(states.last().unwrap()["led_component"], 106, "{states:?}");
+    }
+
+    /// A press or a light for a button the keypad does not have went to the
+    /// repeater anyway and was reported done; the repeater's `~ERROR` is only
+    /// logged. The keypad's own buttons are known, so it is refused here.
+    #[tokio::test]
+    async fn a_button_the_keypad_lacks_is_refused() {
+        let mut keypad = device(72, "Hall keypad", DeviceKind::Keypad);
+        keypad.buttons = vec![1, 2, 3];
+        keypad.all_buttons = vec![1, 2, 3, 18, 19];
+        let (mut b, _published, ids) = bridge("plugin.lutron-nobutton", 1, vec![keypad]).await;
+        let (tx, mut rx) = mpsc::channel(8);
+        for cmd in [
+            json!({"action": "press_button", "button": 9}),
+            json!({"action": "set_led", "button": 9, "state": "1"}),
+        ] {
+            let out = b.handle_homecore_command(&ids[0], cmd.clone(), &tx).await;
+            assert_eq!(out.map_err(|e| e.0), Err("invalid_params"), "{cmd}");
+        }
+        assert!(rx.try_recv().is_err(), "nothing went to the repeater");
+        // Its own buttons still work.
+        let out = b
+            .handle_homecore_command(
+                &ids[0],
+                json!({"action": "press_button", "button": 18}),
+                &tx,
+            )
+            .await;
+        assert!(out.is_ok());
+        assert_eq!(rx.try_recv().unwrap(), "#DEVICE,72,18,3\r\n");
     }
 
     /// The repeater going away left every load "online": homeCore showed
