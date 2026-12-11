@@ -201,6 +201,7 @@ async fn try_start(
                     }
                     _ => serde_json::json!({ "status": "error", "error": "forget_speaker needs 'device_id'" }),
                 }),
+                "refresh_favourites" => Some(ask(&req_tx, |reply| bridge::Request::RefreshCatalog { reply })),
                 "list_alarms" => Some(ask(&req_tx, |reply| bridge::Request::ListAlarms { reply })),
                 "set_alarm" => Some(match (cmd["id"].as_str().map(str::to_string).or_else(|| cmd["id"].as_u64().map(|n| n.to_string())), cmd["enabled"].as_bool()) {
                     (Some(id), Some(enabled)) => ask(&req_tx, |reply| bridge::Request::SetAlarm { id, enabled, reply }),
@@ -507,6 +508,29 @@ fn capabilities_manifest() -> plugin_sdk_rs::types::Capabilities {
                 requires_role: RequiresRole::Admin,
                 timeout_ms: Some(10_000),
                 danger: true,
+            },
+            Action {
+                id: "refresh_favourites".into(),
+                label: "Refresh favourites and playlists".into(),
+                description: Some(
+                    "Read the household's Sonos favourites and playlists again now, \
+                     instead of at the next five-minute read. Use it after adding \
+                     or removing one in the Sonos app."
+                        .into(),
+                ),
+                params: None,
+                result: Some(serde_json::json!({
+                    "favourites": { "type": "integer" },
+                    "playlists": { "type": "integer" }
+                })),
+                stream: false,
+                cancelable: false,
+                concurrency: Concurrency::default(),
+                item_key: None,
+                item_operations: None,
+                requires_role: RequiresRole::User,
+                timeout_ms: Some(40_000),
+                danger: false,
             },
             Action {
                 id: "list_alarms".into(),

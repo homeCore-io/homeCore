@@ -169,6 +169,18 @@
 		if (!r.ok) error = r.error;
 		setTimeout(readStatus, 4000);
 	}
+
+	// Read the favourites and playlists again now; the speakers' new lists
+	// arrive with their state.
+	let refreshing = $state(false);
+	async function refreshCatalog() {
+		error = '';
+		refreshing = true;
+		const r = await hc.action('refresh_favourites');
+		refreshing = false;
+		if (!r.ok) error = r.error;
+		else if (r.data?.status === 'error') error = r.data.error;
+	}
 </script>
 
 <div class="page">
@@ -261,14 +273,15 @@
 		{/if}
 	</section>
 
-	{#if favs.length || lists.length}
+	{#if speakers.length}
 		<section>
-			{#if favs.length}
 			<div class="head">
 				<h2>Favourites</h2>
-				<span class="hc-quiet">Your Sonos favourites · tap to choose where it plays</span>
+				<span class="hc-row tail">
+					<span class="hc-quiet">{favs.length ? 'Your Sonos favourites · tap to choose where it plays' : 'None yet · add some in the Sonos app'}</span>
+					{#if canRun}<button class="hc-pill" disabled={refreshing} onclick={refreshCatalog}>{refreshing ? 'Refreshing…' : 'Refresh'}</button>{/if}
+				</span>
 			</div>
-			{/if}
 			<div class="favs">
 				{#each favs as f (f.title)}
 					{@const on = pickedKind === 'fav' && fav?.title === f.title}
@@ -278,11 +291,11 @@
 					</button>
 				{/each}
 			</div>
+			<div class="head lists">
+				<h2>Playlists</h2>
+				<span class="hc-quiet">{lists.length ? 'Your Sonos playlists' : 'None yet · playlists saved in the Sonos app show here'}</span>
+			</div>
 			{#if lists.length}
-				<div class="head lists">
-					<h2>Playlists</h2>
-					<span class="hc-quiet">Your Sonos playlists</span>
-				</div>
 				<div class="favs">
 					{#each lists as f (f.title)}
 						{@const on = pickedKind === 'list' && fav?.title === f.title}
@@ -485,6 +498,10 @@
 	}
 	.head .hc-pill {
 		min-height: 40px;
+	}
+	.head .tail {
+		align-items: center;
+		gap: 12px;
 	}
 	.grid {
 		display: grid;
