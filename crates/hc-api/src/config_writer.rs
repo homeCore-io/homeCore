@@ -405,11 +405,20 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     ));
 
     {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        // Config files carry secrets (a plugin's minted broker password, a
+        // cloud account's): a new one is the owner's only.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        // One that exists keeps the permissions it was given.
+        if let Ok(meta) = std::fs::metadata(path) {
+            f.set_permissions(meta.permissions())?;
+        }
         f.write_all(bytes)?;
         f.sync_all()?;
     }
@@ -419,6 +428,27 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// A plugin's config holds the broker password core minted for it (and
+    /// often a cloud account's): a new file is the owner's alone, and one
+    /// an operator locked down stays locked down when rewritten.
+    #[cfg(unix)]
+    #[test]
+    fn a_config_written_holds_secrets_so_others_cant_read_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        let new = dir.path().join("plugins").join("plugin.hue.toml");
+        super::write_atomic(&new, b"[homecore]\npassword = \"s\"\n").unwrap();
+        assert_eq!(mode(&new), 0o600);
+
+        let kept = dir.path().join("homecore.toml");
+        std::fs::write(&kept, b"x").unwrap();
+        std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o640)).unwrap();
+        super::write_atomic(&kept, b"y").unwrap();
+        assert_eq!(mode(&kept), 0o640);
+    }
+
     #[test]
     fn clearing_a_key_from_a_section_that_is_not_there_adds_no_section() {
         let before = "[server]\nport = 8080\n";

@@ -243,12 +243,11 @@ impl TopicGate {
                      outside what it may use)"
                 );
                 if let Some(bus) = &self.bus {
-                    let owner = topic
-                        .strip_prefix("homecore/devices/")
-                        .and_then(|rest| rest.split('/').next())
-                        .and_then(|device| self.state.get_device_shared(device))
-                        .map(|d| d.plugin_id.clone())
-                        .filter(|o| !o.is_empty() && o != user);
+                    let owner = refused_owner(user, topic, &memo.plugins, |device| {
+                        self.state
+                            .get_device_shared(device)
+                            .map(|d| d.plugin_id.clone())
+                    });
                     let verb = match use_ {
                         TopicUse::Publish => "publishing to",
                         TopicUse::Subscribe => "subscribing to",
@@ -312,6 +311,34 @@ impl TopicGate {
         }
         Who::Nobody
     }
+}
+
+/// Whose devices a refused topic is, for the `refused` alert: the plugin
+/// whose branch it is in (`homecore/devices/hue/…` → `plugin.hue`), or whose
+/// instance a flat dotted id names, else a flat device's registered plugin.
+/// `None` when it is no one's, or the login's own.
+fn refused_owner(
+    user: &str,
+    topic: &str,
+    plugins: &std::collections::HashSet<String>,
+    owner_of: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let first = topic.strip_prefix("homecore/devices/")?.split('/').next()?;
+    let instance = match owning_instance(first) {
+        Some(i) => i,
+        None => first,
+    };
+    let owner = if instance == "core" {
+        Some("core".to_string())
+    } else {
+        plugins
+            .iter()
+            .filter(|p| instance_of(p) == instance)
+            .min()
+            .cloned()
+            .or_else(|| owner_of(first))
+    };
+    owner.filter(|o| !o.is_empty() && o != user)
 }
 
 struct Lookup<'a> {
@@ -447,6 +474,38 @@ mod tests {
         assert!(!hue_may("homecore/devices/hue_1/+/cmd", S));
         assert!(hue_may("homecore/devices/hue_1/cmd/result", S));
         assert!(hue_may("$share/g/homecore/devices/+/state", S));
+    }
+
+    /// The `refused` alert names the plugin whose devices the topic is.
+    #[test]
+    fn a_refusal_names_the_owning_plugin() {
+        let plugins: std::collections::HashSet<String> =
+            ["plugin.hue".to_string(), "plugin.wled".to_string()].into();
+        let owner =
+            |topic: &str| refused_owner("plugin.wled", topic, &plugins, |d| house().owner_of(d));
+        assert_eq!(
+            owner("homecore/devices/hue/x/state").as_deref(),
+            Some("plugin.hue")
+        );
+        assert_eq!(
+            owner("homecore/devices/hue/+/cmd").as_deref(),
+            Some("plugin.hue")
+        );
+        assert_eq!(
+            owner("homecore/devices/hue.y/state").as_deref(),
+            Some("plugin.hue")
+        );
+        assert_eq!(
+            owner("homecore/devices/hue_1/state").as_deref(),
+            Some("plugin.hue")
+        );
+        assert_eq!(
+            owner("homecore/devices/mode_night/state").as_deref(),
+            Some("core.mode")
+        );
+        assert_eq!(owner("homecore/devices/wled/x/cmd"), None, "its own");
+        assert_eq!(owner("homecore/devices/nobody/x/state"), None);
+        assert_eq!(owner("homecore/plugins/plugin.hue/register"), None);
     }
 
     #[test]

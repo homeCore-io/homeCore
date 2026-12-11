@@ -1419,7 +1419,7 @@ pub fn error_code(e: &str) -> &'static str {
 }
 
 /// Say how a command went: on the device (`last_command_error`, null once
-/// one succeeds) and as a `plugin_command_result` event.
+/// one succeeds), as `cmd/result`, and as a `plugin_command_result` event.
 pub async fn report(s: &Shared, device_id: &str, operation: &str, result: Result<(), String>) {
     if let Err(e) = &result {
         warn!(device_id, operation, error = %e, "Command failed");
@@ -1440,6 +1440,15 @@ pub async fn report(s: &Shared, device_id: &str, operation: &str, result: Result
         if !s.client.is_ready() {
             let _ = s.publisher.publish_availability(device_id, false).await;
         }
+    }
+    // `cmd/result` first: homeCore then ignores this plugin's older
+    // `plugin_command_result` events, which any plugin could send.
+    let said = match &result {
+        Ok(()) => plugin_sdk_rs::CommandResult::ok(),
+        Err(e) => plugin_sdk_rs::CommandResult::failed(error_code(e), e.as_str()),
+    };
+    if let Err(e) = s.publisher.publish_command_result(device_id, &said).await {
+        debug!(device_id, error = %e, "Could not publish the command result");
     }
     let mut payload = json!({
         "plugin_id": s.publisher.plugin_id(),

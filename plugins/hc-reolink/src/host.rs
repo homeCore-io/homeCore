@@ -1016,7 +1016,7 @@ pub async fn command(ctx: &Ctx, device_id: &str, payload: &Value) -> Result<()> 
                 // On at its own brightness: that stays as last read.
                 (true, None) => json!({ "on": true }),
             };
-            p.publish_state_partial_for_command(device_id, &asked, payload, "reolink")
+            p.publish_state_partial_for_command(device_id, &asked, payload, p.plugin_id())
                 .await?;
             // Then what it is, once the camera has caught up.
             tokio::time::sleep(LED_SETTLES).await;
@@ -1070,7 +1070,7 @@ pub async fn command(ctx: &Ctx, device_id: &str, payload: &Value) -> Result<()> 
                         device_id,
                         &json!({ "ir_mode": if mode == "off" { "off" } else { "auto" } }),
                         payload,
-                        "reolink",
+                        p.plugin_id(),
                     )
                     .await?;
                 }

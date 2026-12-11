@@ -120,10 +120,54 @@ impl ModeDefinitionStore {
         Ok(changed)
     }
 
-    /// Follow every device rename announced on `bus`.
-    pub fn follow_renames(self, bus: &hc_core::EventBus) {
+    /// Point definitions at every rename the store keeps whose old id is not
+    /// a device: renames whose event was missed (core stopped before they
+    /// followed it, or the bus ran ahead). Run at start and after missed
+    /// events; a rename already followed finds nothing to change.
+    pub async fn catch_up_renames(&self, store: &hc_state::StateStore) {
+        let renamed = match store.list_renamed_devices().await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(error = %e, "modes could not catch up with renamed devices");
+                return;
+            }
+        };
+        let renames: Vec<(String, String)> = renamed
+            .into_iter()
+            .filter(|r| r.from != r.to && store.get_device_shared(&r.from).is_none())
+            .map(|r| (r.from, r.to))
+            .collect();
+        if renames.is_empty() {
+            return;
+        }
+        let me = self.clone();
+        let caught_up = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+            let mut modes = Vec::new();
+            for (from, to) in &renames {
+                modes.extend(me.repoint_device(from, to)?);
+            }
+            Ok(modes)
+        })
+        .await;
+        match caught_up {
+            Ok(Ok(modes)) if !modes.is_empty() => {
+                tracing::info!(?modes, "Modes caught up with renamed devices")
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "modes could not catch up with renamed devices")
+            }
+            Err(e) => tracing::warn!(error = %e, "mode rename catch-up task failed"),
+        }
+    }
+
+    /// Follow every device rename announced on `bus`, and catch up at start
+    /// with any it missed.
+    pub fn follow_renames(self, bus: &hc_core::EventBus, store: hc_state::StateStore) {
         let mut rx = bus.subscribe();
         tokio::spawn(async move {
+            // Subscribed first, so a rename now is caught by one or the other.
+            self.catch_up_renames(&store).await;
             loop {
                 match rx.recv().await {
                     Ok(hc_types::event::Event::DeviceRenamed { from, to, .. }) => {
@@ -142,8 +186,9 @@ impl ModeDefinitionStore {
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         tracing::warn!(
-                            "modes: missed {n} events; a device renamed meanwhile is not followed"
-                        )
+                            "modes: missed {n} events; catching up with renamed devices"
+                        );
+                        self.catch_up_renames(&store).await;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
@@ -195,5 +240,58 @@ mod tests {
         assert_eq!(defs[0].criteria.off_condition, Some(cond("hue.a")));
         assert_eq!(defs[1].criteria.on_condition, cond("other"));
         assert!(store.repoint_device("hue_a", "hue.a").unwrap().is_empty());
+    }
+
+    /// TRANSITION(plugin-identity): a rename whose event the definitions
+    /// missed (core stopped first, or the bus ran ahead) is caught up from
+    /// the store's renames.
+    #[tokio::test]
+    async fn mode_definitions_catch_up_with_a_rename_whose_event_they_missed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = hc_state::StateStore::open(
+            dir.path().join("state.redb").to_str().unwrap(),
+            dir.path().join("history.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        state
+            .upsert_device(&hc_types::device::DeviceState::new(
+                "hue_a",
+                "Lamp",
+                "plugin.hue",
+            ))
+            .await
+            .unwrap();
+        let store = ModeDefinitionStore::new(dir.path().join("mode_definitions.json"));
+        let cond = |id: &str| Condition::DeviceState {
+            device_id: id.to_string(),
+            attribute: "on".to_string(),
+            op: CompareOp::Eq,
+            value: serde_json::json!(true),
+        };
+        store
+            .save(&[ModeDefinition {
+                mode_id: "mode_party".into(),
+                criteria: CriteriaModeConfig {
+                    on_condition: cond("hue_a"),
+                    off_behavior: CriteriaOffBehavior::Inverse,
+                    off_condition: None,
+                    reevaluate_every_n_minutes: 1,
+                },
+                generated_rule_ids: Vec::new(),
+            }])
+            .unwrap();
+        state
+            .rename_device("hue_a", "hue.a")
+            .await
+            .unwrap()
+            .unwrap();
+
+        store.catch_up_renames(&state).await;
+
+        assert_eq!(
+            store.load().unwrap()[0].criteria.on_condition,
+            cond("hue.a")
+        );
     }
 }

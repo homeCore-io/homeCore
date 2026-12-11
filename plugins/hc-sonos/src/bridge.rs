@@ -42,6 +42,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use serde_json::{json, Value};
 use sonor::Speaker;
 use tokio::sync::{mpsc, oneshot};
@@ -112,6 +113,27 @@ pub type StatusBoard = Arc<Mutex<Value>>;
 /// are declared again (registration and schema), restoring anything core
 /// lost. A routine sweep, once a minute, does not.
 pub type Redeclare = Arc<Mutex<Option<Instant>>>;
+
+/// The catalogue from the first speaker that gives it. All are asked at
+/// once, as for the topology: the bridge loop waits while this runs, and
+/// asking in turn held it a speaker's wait for every one asleep.
+async fn first_catalog<S, F, Fut>(speakers: Vec<S>, read: F) -> Option<Catalog>
+where
+    F: Fn(S) -> Fut,
+    Fut: Future<Output = anyhow::Result<Catalog>>,
+{
+    if speakers.is_empty() {
+        return None;
+    }
+    let asks = speakers.into_iter().map(|s| Box::pin(read(s)));
+    match futures::future::select_ok(asks).await {
+        Ok((catalog, _)) => Some(catalog),
+        Err(e) => {
+            debug!(error = %e, "Catalogue not read from any speaker");
+            None
+        }
+    }
+}
 
 /// A call to a speaker, under [`SPEAKER_TIMEOUT`].
 async fn within<T, E>(f: impl Future<Output = Result<T, E>>) -> anyhow::Result<T>
@@ -333,6 +355,14 @@ impl Bridge {
             done_tx,
             done_rx: Some(done_rx),
         }
+    }
+
+    /// Subscribe no speaker to events: the HTTP API, where they would be
+    /// sent, could not take its port. The heartbeat's poll every minute is
+    /// what keeps the speakers' state.
+    pub fn without_events(mut self) -> Self {
+        self.callback_base = None;
+        self
     }
 
     /// The addresses speakers were last seen at — worth a look on the first
@@ -1350,25 +1380,20 @@ impl Bridge {
                 .map(|e| e.speaker.clone())
                 .collect()
         };
-        for s in speakers {
-            let favorites = match within(content::list_favorites(&s)).await {
-                Ok(f) => f,
-                Err(e) => {
-                    debug!(error = %e, "Favourites not read from this speaker");
-                    continue;
-                }
-            };
-            let playlists = match within(content::list_playlists(&s)).await {
-                Ok(p) => p,
-                Err(e) => {
-                    debug!(error = %e, "Playlists not read from this speaker");
-                    continue;
-                }
-            };
-            self.catalog = Some(Catalog {
+        let read = |s: Speaker| async move {
+            let favorites = within(content::list_favorites(&s))
+                .await
+                .context("favourites")?;
+            let playlists = within(content::list_playlists(&s))
+                .await
+                .context("playlists")?;
+            anyhow::Ok(Catalog {
                 favorites,
                 playlists,
-            });
+            })
+        };
+        if let Some(catalog) = first_catalog(speakers, read).await {
+            self.catalog = Some(catalog);
             return true;
         }
         if self.catalog.is_none() {
@@ -1751,6 +1776,15 @@ impl Bridge {
             if changed {
                 self.publish_one(uuid).await;
             }
+        }
+        // `cmd/result` first: homeCore then ignores this plugin's older
+        // `plugin_command_result` events, which any plugin could send.
+        let said = match &result {
+            Ok(()) => plugin_sdk_rs::CommandResult::ok(),
+            Err(e) => plugin_sdk_rs::CommandResult::failed(error_code(e), e.as_str()),
+        };
+        if let Err(e) = self.publisher.publish_command_result(hc_id, &said).await {
+            debug!(hc_id, error = %e, "Could not publish the command result");
         }
         let mut payload = json!({
             "plugin_id": self.publisher.plugin_id(),
@@ -2135,6 +2169,21 @@ mod not_answering_tests {
         (b, dir)
     }
 
+    /// A copy whose HTTP API couldn't take its port has no callback address
+    /// to give speakers, and its status says events are off.
+    #[tokio::test]
+    async fn without_events_no_speaker_is_given_a_callback() {
+        let mut cfg = SonosConfig::default();
+        cfg.api.enabled = true;
+        let (b, dir) = bridge_with("no-events", &cfg, &[]);
+        assert!(b.callback_base.is_some());
+        let b = b.without_events();
+        assert!(b.callback_base.is_none());
+        b.update_status().await;
+        assert_eq!(b.status.lock().unwrap()["events"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// TRANSITION(plugin-identity): the house's `sonos_office_1` and
     /// `sonos_bathroom` get ids from their UUIDs, report the old ones, and
     /// the roster file on disk says so after one start.
@@ -2212,5 +2261,47 @@ mod not_answering_tests {
             "sonos.rincon_347e5c3d12e401400"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    /// A speaker that doesn't answer: given up on after `WAIT` (the
+    /// plugin's is [`SPEAKER_TIMEOUT`], twice).
+    const WAIT: Duration = Duration::from_millis(300);
+
+    async fn read(alive: bool) -> anyhow::Result<Catalog> {
+        if !alive {
+            tokio::time::sleep(WAIT).await;
+            anyhow::bail!("no answer");
+        }
+        Ok(Catalog {
+            favorites: vec![json!("Radio")],
+            playlists: vec![],
+        })
+    }
+
+    /// Speakers that don't answer cost the bridge loop one wait, not one
+    /// each: the loop is held while the catalogue is read, and five dead
+    /// speakers ahead of a live one held it for 5 x 4 s.
+    #[tokio::test]
+    async fn dead_speakers_cost_one_wait_not_one_each() {
+        let started = Instant::now();
+        let speakers = vec![false, false, false, false, false, true];
+        let catalog = first_catalog(speakers, read)
+            .await
+            .expect("read from the live one");
+        assert_eq!(catalog.favorites, vec![json!("Radio")]);
+        assert!(started.elapsed() < WAIT, "took {:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn no_speaker_answering_is_none_after_one_wait() {
+        let started = Instant::now();
+        assert!(first_catalog(vec![false; 5], read).await.is_none());
+        assert!(first_catalog(Vec::new(), read).await.is_none());
+        assert!(started.elapsed() < WAIT * 2, "took {:?}", started.elapsed());
     }
 }

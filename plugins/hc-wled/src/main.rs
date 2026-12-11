@@ -167,21 +167,8 @@ async fn try_start(
             // Core merges an action's params into the command itself.
             let params = cmd.clone();
             let rt = rt_for_mgmt.clone();
-            // Route each manifest action through a one-shot tokio
-            // runtime — the SDK's custom_handler is a sync fn returning
-            // Option<Value>, but the WLED HTTP client is async. The
-            // runtime is cheap and isolated to this single call.
             let action_for_err = action.clone();
-            let result = std::thread::spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .ok()?;
-                runtime.block_on(async move { actions::run(&rt, &action, &params).await })
-            })
-            .join()
-            .ok()
-            .flatten();
+            let result = answer(async move { actions::run(&rt, &action, &params).await });
             result.or(Some(json!({
                 "status": "error",
                 "error": format!("action '{action_for_err}' failed or is unknown"),
@@ -331,4 +318,86 @@ fn published_ids_cache_path(config_path: &str) -> PathBuf {
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join(".published-device-ids.json")
+}
+
+/// Run an action to its answer for the SDK's synchronous handler, on a
+/// thread with a runtime of its own (the WLED client is async).
+///
+/// The handler runs on one of this runtime's threads, and an action can wait
+/// on a task of this runtime: `republish_devices` publishes two messages a
+/// device and waits for room in the MQTT queue, which the client's task
+/// empties. On a runtime with one thread (a container given one CPU), or with
+/// every thread waiting like this, that task never ran and the plugin hung.
+/// `block_in_place` hands this thread's other work to another first.
+fn answer<F>(work: F) -> Option<serde_json::Value>
+where
+    F: std::future::Future<Output = Option<serde_json::Value>> + Send + 'static,
+{
+    let wait = move || {
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?;
+            runtime.block_on(work)
+        })
+        .join()
+        .ok()
+        .flatten()
+    };
+    let multi_thread = tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    if multi_thread {
+        tokio::task::block_in_place(wait)
+    } else {
+        wait()
+    }
+}
+
+#[cfg(test)]
+mod answer_tests {
+    use super::*;
+
+    /// An action runs on one of the runtime's threads, as the SDK runs it,
+    /// and waits for room in a queue that a task on the same runtime empties
+    /// (the MQTT client's, when it republishes every device). The answer has
+    /// to come back: waiting must not hold the thread that task needs.
+    fn answered_on(workers: usize) -> bool {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (queue_tx, mut queue_rx) = mpsc::channel::<u32>(1);
+        rt.spawn(async move { while queue_rx.recv().await.is_some() {} });
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        rt.spawn(async move {
+            // Let the emptying task go idle on its channel first.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let reply = answer(async move {
+                for n in 0..4 {
+                    queue_tx.send(n).await.ok()?;
+                }
+                Some(json!({ "status": "ok" }))
+            });
+            let _ = done_tx.send(reply);
+        });
+        let answered = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .is_ok_and(|a| a.is_some_and(|a| a["status"] == "ok"));
+        rt.shutdown_background();
+        answered
+    }
+
+    #[test]
+    fn an_action_waiting_on_the_runtime_is_answered_on_one_thread() {
+        assert!(answered_on(1));
+    }
+
+    #[test]
+    fn an_action_waiting_on_the_runtime_is_answered_on_several_threads() {
+        for _ in 0..20 {
+            assert!(answered_on(4));
+        }
+    }
 }

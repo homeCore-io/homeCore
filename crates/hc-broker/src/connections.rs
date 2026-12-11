@@ -589,6 +589,12 @@ impl DenyList {
                 .entries
                 .into_iter()
                 .filter(|e| e.expires_at > now)
+                // Saved untrimmed before: trimmed, they match what they named.
+                .map(|mut e| {
+                    e.client_id = e.client_id.map(|c| c.trim().to_string());
+                    e
+                })
+                .filter(|e| e.client_id.as_deref() != Some(""))
                 .filter(|e| {
                     e.client_id
                         .as_deref()
@@ -622,7 +628,11 @@ impl DenyList {
         reason: Option<String>,
         created_by: Option<String>,
     ) -> Result<DenyEntry, DenyError> {
-        let client_id = client_id.filter(|c| !c.trim().is_empty());
+        // As typed, " plugin.hue" would never match a login (nor be seen as
+        // core's own, which is never refused).
+        let client_id = client_id
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
         if client_id.is_none() && peer.is_none() {
             return Err(DenyError::Empty);
         }
@@ -696,6 +706,39 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    /// A client id typed with a space around it is the client id: as typed,
+    /// the entry never matched a login, and " internal.core" got past the
+    /// check that core's own is never refused.
+    #[test]
+    fn a_client_id_is_trimmed() {
+        let d = DenyList::protecting(["internal.core"]);
+        let e = d
+            .add(
+                Some(" plugin.hue\t".into()),
+                None,
+                Duration::hours(1),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(e.client_id.as_deref(), Some("plugin.hue"));
+        assert!(d.refuses("plugin.hue", None).is_some());
+        assert_eq!(
+            d.add(
+                Some(" internal.core ".into()),
+                None,
+                Duration::hours(1),
+                None,
+                None
+            ),
+            Err(DenyError::Protected("internal.core".into()))
+        );
+        assert_eq!(
+            d.add(Some("  ".into()), None, Duration::hours(1), None, None),
+            Err(DenyError::Empty)
+        );
     }
 
     #[test]

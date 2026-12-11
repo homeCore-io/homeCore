@@ -694,10 +694,7 @@ pub async fn command_device(
         .with_actor(Some(claims.uid), Some(claims.sub))
         .with_correlation_id(Some(correlation_id.clone()));
     if let Err(e) = publish_device_command(&s, &id, body, change).await {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        );
+        return (command_status(&e), Json(json!({ "error": e.to_string() })));
     }
 
     let mut out = json!({ "status": "accepted", "correlation_id": correlation_id });
@@ -755,6 +752,18 @@ pub(crate) async fn track_command(
     let _ = alerts.commands().track(sent, Some(&device.attributes));
 }
 
+/// The status for a device command that wasn't sent: 503 while homeCore
+/// isn't connected to its broker (try again shortly), 500 otherwise.
+pub(crate) fn command_status(e: &anyhow::Error) -> StatusCode {
+    if e.downcast_ref::<hc_mqtt_client::BrokerUnavailable>()
+        .is_some()
+    {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
+}
+
 pub(crate) async fn publish_device_command(
     s: &AppState,
     device_id: &str,
@@ -762,6 +771,11 @@ pub(crate) async fn publish_device_command(
     change: DeviceChange,
 ) -> anyhow::Result<()> {
     let topic = hc_types::device_id::device_topic(device_id, "cmd");
+    // Before it is tracked: one that can't be sent fails now, and isn't
+    // held against the plugin as a command it never answered.
+    if let Some(ph) = &s.publish {
+        ph.wait_connected().await?;
+    }
     track_command(s, device_id, &body, &change).await;
     let body = with_command_change_metadata(body, &change);
     let payload = serde_json::to_vec(&body)?;
@@ -3651,6 +3665,11 @@ pub async fn activate_scene(
     };
 
     if let Some(ph) = &s.publish {
+        if let Err(e) = ph.wait_connected().await {
+            return (command_status(&e), Json(json!({ "error": e.to_string() })));
+        }
+    }
+    if let Some(ph) = &s.publish {
         let change = DeviceChange::homecore("scene")
             .with_actor(Some(id.to_string()), Some(scene.name.clone()))
             .with_correlation_id(Some(Uuid::new_v4().to_string()));
@@ -3662,10 +3681,7 @@ pub async fn activate_scene(
                     serde_json::to_vec(&with_command_change_metadata(item.clone(), &change))
                         .unwrap_or_else(|_| item.to_string().into_bytes());
                 if let Err(e) = ph.publish_command(device_id, payload).await {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({ "error": e.to_string() })),
-                    );
+                    return (command_status(&e), Json(json!({ "error": e.to_string() })));
                 }
             }
         }
@@ -5401,6 +5417,18 @@ impl InstalledPublishers {
             .or_else(|| self.known.contains(id).then(|| id.to_string()))
     }
 
+    /// The installed or placed copies of `package` under other ids.
+    fn copies_of(&self, package: &str) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .packages
+            .iter()
+            .filter(|(id, p)| *p == package && *id != package)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
     /// Whether `id` is, or was, in use.
     fn taken(&self, id: &str) -> bool {
         self.records.contains_key(id)
@@ -5471,6 +5499,12 @@ pub async fn install_plugin(
             .into_response();
     };
 
+    // One install at a time: each chooses its id from what is there when it
+    // starts, so two "Add another" at once both took `plugin.zwave-2`, and
+    // two installs of one id staged the same files.
+    static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _installing = INSTALLING.lock().await;
+
     // A package must come from the publisher of what it installs over, unless
     // the operator replaces the publisher on purpose.
     let replace_publisher = body
@@ -5501,10 +5535,12 @@ pub async fn install_plugin(
             let installed_of = |id: &str| installed.of(id);
             let package_of = |id: &str| installed.package_of(id);
             let taken = |id: &str| installed.taken(id) || configs.exists(id);
+            let copies = |p: &str| installed.copies_of(p);
             let known = crate::plugin_install::Instances {
                 installed: &installed_of,
                 package_of: &package_of,
                 taken: &taken,
+                copies: &copies,
             };
             choose_instance(
                 package,
@@ -11373,6 +11409,111 @@ mod hold_rules_tests {
             let ids: Vec<Uuid> = list.read().await.iter().map(|r| r.id).collect();
             assert_eq!(ids.iter().filter(|i| **i == id).count(), 1, "{ids:?}");
             assert_eq!(ids.len(), 2, "{ids:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod install_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn admin() -> hc_auth::Claims {
+        let uid = Uuid::new_v4();
+        hc_auth::Claims {
+            sub: "kim".into(),
+            uid: uid.to_string(),
+            exp: u64::MAX,
+            role: hc_auth::Role::Admin,
+            scopes: hc_auth::Role::Admin.scopes(),
+            actor: Some(hc_auth::Actor::User {
+                uid,
+                username: "kim".into(),
+            }),
+            tv: 0,
+            sid: None,
+        }
+    }
+
+    async fn state(root: &std::path::Path) -> AppState {
+        let store = hc_state::StateStore::open(
+            root.join("state.redb").to_str().unwrap(),
+            root.join("history.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let config_plugins_dir = root.join("config").join("plugins");
+        AppState::new(crate::AppStateParams::new(
+            store,
+            hc_core::EventBus::new(16),
+            hc_auth::JwtService::new_hs256(b"test-secret-key-32-bytes-minimum!", 24),
+        ))
+        .with_managed_plugins(Arc::new(crate::ManagedPluginStore::load(
+            config_plugins_dir.clone(),
+        )))
+        .with_plugin_install(Arc::new(crate::plugin_install::InstallContext {
+            plugins_dir: root.join("plugins"),
+            config_plugins_dir,
+            broker_host: "127.0.0.1".into(),
+            broker_port: 1883,
+        }))
+    }
+
+    /// A package with a binary large enough that installing it takes a while.
+    fn archive(dir: &std::path::Path) -> std::path::PathBuf {
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("plugin.toml"),
+            "id = \"plugin.demo\"\nname = \"Demo\"\nversion = \"1.0.0\"\nbinary = \"hc-demo\"\n",
+        )
+        .unwrap();
+        let bytes: Vec<u8> = (0..4_000_000u32)
+            .map(|i| i.wrapping_mul(2_654_435_761) as u8)
+            .collect();
+        std::fs::write(src.join("hc-demo"), bytes).unwrap();
+        let archive = dir.join("demo.tar.zst");
+        let f = std::fs::File::create(&archive).unwrap();
+        let mut tar = tar::Builder::new(zstd::stream::write::Encoder::new(f, 0).unwrap());
+        for name in ["plugin.toml", "hc-demo"] {
+            tar.append_path_with_name(src.join(name), name).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+        archive
+    }
+
+    async fn install(s: &AppState, body: Value) -> (StatusCode, Value) {
+        let res = install_plugin(State(s.clone()), PluginsWrite(admin()), Json(body))
+            .await
+            .into_response();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    /// "Add another" twice at once makes two copies, not one copy installed
+    /// twice: each install chose its id from what was there before either
+    /// had written anything.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_copies_added_at_once_are_two_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = archive(dir.path());
+        let path = archive.to_string_lossy().into_owned();
+        for round in 0..5 {
+            let root = dir.path().join(format!("home-{round}"));
+            std::fs::create_dir_all(&root).unwrap();
+            let s = state(&root).await;
+            let (st, body) = install(&s, json!({ "path": path })).await;
+            assert_eq!(st, StatusCode::OK, "{body}");
+
+            let another = json!({ "path": path, "new_instance": true });
+            let ((a, ab), (b, bb)) =
+                tokio::join!(install(&s, another.clone()), install(&s, another));
+            assert_eq!((a, b), (StatusCode::OK, StatusCode::OK), "{ab} {bb}");
+            assert_ne!(ab["installed"], bb["installed"], "round {round}: {ab} {bb}");
+            assert_eq!(s.managed_plugins.as_ref().unwrap().records().len(), 3);
         }
     }
 }

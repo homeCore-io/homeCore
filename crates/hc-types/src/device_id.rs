@@ -26,10 +26,16 @@ pub const DEVICE_WRITES: [&str; 6] = [
 ];
 
 /// The instance a plugin id names: `plugin.hue` → `hue`, `core.glue` and
-/// `core.mode` → `core`; anything else as it is.
+/// `core.mode` → `core`; anything else as it is. A plugin is never `core`:
+/// `plugin.core` names no instance (it stays as it is, which is none), so it
+/// gets no branch and owns no device id.
 pub fn instance_of(plugin_id: &str) -> &str {
     if let Some(rest) = plugin_id.strip_prefix("plugin.") {
-        rest
+        if rest == "core" {
+            plugin_id
+        } else {
+            rest
+        }
     } else if plugin_id == "core" || plugin_id.starts_with("core.") {
         "core"
     } else {
@@ -211,11 +217,16 @@ pub fn command_topics(device_id: &str) -> Vec<String> {
 /// The device a command topic of either shape is for, when its local id
 /// (the whole id, for one from before instances) starts with `prefix`:
 /// how core's own devices (`mode_…`, `timer_…`, `switch_…`) find their
-/// commands, before and after they move under the `core` instance.
+/// commands, before and after they move under the `core` instance. Another
+/// instance's device (`hue.switch_1`) is never core's, whatever its local id.
 pub fn cmd_for_prefix(topic: &str, prefix: &str) -> Option<String> {
     // TRANSITION(plugin-identity): drop the copy filter and the whole-id fallback below once core's devices are `core.…`.
     let t = parse_device_topic(topic).filter(|t| t.kind == "cmd" && !t.is_transition_copy())?;
-    let local = split(&t.device_id).map_or(t.device_id.as_str(), |(_, l)| l);
+    let local = match split(&t.device_id) {
+        Some(("core", local)) => local,
+        Some(_) => return None,
+        None => t.device_id.as_str(),
+    };
     local.starts_with(prefix).then_some(t.device_id)
 }
 
@@ -230,6 +241,9 @@ mod tests {
         assert_eq!(instance_of("core.glue"), "core");
         assert_eq!(instance_of("core.mode"), "core");
         assert_eq!(instance_of("hue"), "hue");
+        // Core's branch is core's own.
+        assert_eq!(instance_of("plugin.core"), "plugin.core");
+        assert_eq!(device_id_for("plugin.core", "x"), None);
     }
 
     #[test]
@@ -311,6 +325,33 @@ mod tests {
         }
         assert_eq!(owning_instance("hue-2.x"), Some("hue-2"));
         assert_eq!(owning_instance("hue_x"), None);
+    }
+
+    /// Core's own devices find their commands by prefix, flat or under the
+    /// `core` instance; a plugin's device whose local id happens to start
+    /// the same (`hue.switch_1`) is the plugin's, not core's.
+    #[test]
+    fn core_finds_only_its_own_commands_by_prefix() {
+        assert_eq!(
+            cmd_for_prefix("homecore/devices/switch_1/cmd", "switch_").as_deref(),
+            Some("switch_1")
+        );
+        assert_eq!(
+            cmd_for_prefix("homecore/devices/core/switch_1/cmd", "switch_").as_deref(),
+            Some("core.switch_1")
+        );
+        assert_eq!(
+            cmd_for_prefix("homecore/devices/hue/switch_1/cmd", "switch_"),
+            None
+        );
+        assert_eq!(
+            cmd_for_prefix("homecore/devices/zwave/timer_3/cmd", "timer_"),
+            None
+        );
+        assert_eq!(
+            cmd_for_prefix("homecore/devices/core/switch_1/state", "switch_"),
+            None
+        );
     }
 
     #[test]

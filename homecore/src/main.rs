@@ -1364,7 +1364,7 @@ async fn main() -> Result<()> {
     hc_api::mode_definition_store::ModeDefinitionStore::new(
         hc_api::mode_definition_store::mode_definitions_path(&modes_path),
     )
-    .follow_renames(&pub_bus);
+    .follow_renames(&pub_bus, store.clone());
 
     let group_store = GroupStore::new(groups_path(&rules_dir));
     let groups = group_store.load().unwrap_or_else(|e| {
@@ -1749,6 +1749,8 @@ async fn main() -> Result<()> {
     if let Err(e) = seen_store.flush_seen().await {
         warn!(error = %e, "could not save when devices were last heard");
     }
+    // And the state history still queued for its writer.
+    seen_store.flush_history().await;
     api_result?;
 
     if shutdown_requested {

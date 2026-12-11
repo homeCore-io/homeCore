@@ -50,6 +50,11 @@ pub struct HistoryEntry {
 
 pub struct HistoryStore {
     conn: Arc<Mutex<Connection>>,
+    /// TRANSITION(plugin-identity): ids renamed while running, each to the
+    /// device's newest id. A report taken in before a rename can be written
+    /// after its history moved: written under the old id, it would be left
+    /// where nothing reads it. See [`note_rename`](Self::note_rename).
+    renamed: Mutex<HashMap<String, String>>,
 }
 
 /// Reduce a series to at most `target` points, keeping its shape.
@@ -184,6 +189,112 @@ pub fn snapshot(src: &std::path::Path, dest: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// What one state report changed, recorded at `at` (when it arrived).
+#[derive(Debug, Clone)]
+pub struct HistoryReport {
+    pub device_id: String,
+    pub entries: Vec<(String, JsonValue)>,
+    pub at: DateTime<Utc>,
+}
+
+/// Reports a [`HistoryWriter`] holds at most; past that, new ones are
+/// dropped (and said so) rather than held in memory without end.
+pub const HISTORY_QUEUE: usize = 8192;
+/// Reports written in one transaction at most.
+const HISTORY_WRITE_BATCH: usize = 512;
+
+enum WriterJob {
+    Report(HistoryReport),
+    /// Answered once every report queued before it is written.
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
+/// Writes state history on a thread of its own, from a bounded queue.
+///
+/// **Not a blocking-pool task per report.** Each report used to be its own
+/// `spawn_blocking`, waiting on the one SQLite connection. While SQLite was
+/// held — a renamed device's history moving, a slow disk — reports kept
+/// arriving, each holding a pool thread; past tokio's 512 the pool was full
+/// and every other blocking task queued behind them, redb's device writes
+/// included. One thread, in arrival order, and whatever has queued up is
+/// written in one transaction. The thread ends when the writer is dropped.
+pub struct HistoryWriter {
+    tx: std::sync::mpsc::SyncSender<WriterJob>,
+    dropped: std::sync::atomic::AtomicU64,
+}
+
+impl HistoryWriter {
+    pub fn start(store: Arc<HistoryStore>, capacity: usize) -> Result<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(capacity);
+        std::thread::Builder::new()
+            .name("hc-history".into())
+            .spawn(move || Self::run(&store, &rx))
+            .context("could not start the history writer")?;
+        Ok(Self {
+            tx,
+            dropped: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    fn run(store: &HistoryStore, rx: &std::sync::mpsc::Receiver<WriterJob>) {
+        while let Ok(first) = rx.recv() {
+            let mut reports = Vec::new();
+            let mut flushes = Vec::new();
+            let mut job = Some(first);
+            while let Some(j) = job.take() {
+                match j {
+                    WriterJob::Report(r) => reports.push(r),
+                    WriterJob::Flush(done) => flushes.push(done),
+                }
+                if reports.len() < HISTORY_WRITE_BATCH {
+                    job = rx.try_recv().ok();
+                }
+            }
+            if let Err(error) = store.append_reports(&reports) {
+                tracing::warn!(count = reports.len(), %error, "Failed to append state history");
+            }
+            for done in flushes {
+                let _ = done.send(());
+            }
+        }
+    }
+
+    /// Queue a report without waiting. Dropped, with a warning, when the
+    /// queue is full: history falls behind before device state does.
+    pub fn queue(&self, report: HistoryReport) {
+        use std::sync::mpsc::TrySendError;
+        match self.tx.try_send(WriterJob::Report(report)) {
+            Ok(()) => {}
+            Err(TrySendError::Full(WriterJob::Report(r))) => {
+                let n = self
+                    .dropped
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n.is_multiple_of(1000) {
+                    tracing::warn!(
+                        device_id = %r.device_id,
+                        dropped = n + 1,
+                        "State history is behind; reports dropped from it"
+                    );
+                }
+            }
+            Err(_) => tracing::warn!("The history writer has stopped; report not recorded"),
+        }
+    }
+
+    /// Wait until every report queued so far is written.
+    pub async fn flush(&self) {
+        let (done, wait) = tokio::sync::oneshot::channel();
+        let tx = self.tx.clone();
+        // `send` waits for room in the queue: not on a runtime thread.
+        let sent = tokio::task::spawn_blocking(move || tx.send(WriterJob::Flush(done)).is_ok())
+            .await
+            .unwrap_or(false);
+        if sent {
+            let _ = wait.await;
+        }
+    }
+}
+
 impl HistoryStore {
     pub fn open(path: &str) -> Result<Self> {
         let conn = Connection::open(path).context("failed to open history DB")?;
@@ -221,16 +332,61 @@ impl HistoryStore {
         compact_if_mostly_empty(&conn, COMPACT_MIN_FREE_BYTES);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            renamed: Mutex::new(HashMap::new()),
         })
     }
 
-    /// TRANSITION(plugin-identity): a device's history, moved to its new id.
-    /// Returns the rows moved.
-    pub fn rename_device(&self, from: &str, to: &str) -> Result<usize> {
+    /// TRANSITION(plugin-identity): from now on, history written for `from`
+    /// is written for `to`. Called when the device is renamed, before its
+    /// history is moved ([`rename_device`](Self::rename_device)).
+    pub fn note_rename(&self, from: &str, to: &str) {
+        let mut renamed = self.renamed.lock().unwrap();
+        // `to` is a device again, not an old name of one.
+        renamed.remove(to);
+        for newest in renamed.values_mut() {
+            if newest == from {
+                *newest = to.to_string();
+            }
+        }
+        renamed.insert(from.to_string(), to.to_string());
+    }
+
+    /// Test hook: hold the connection, as a long move or a slow disk does.
+    #[cfg(test)]
+    pub(crate) fn hold(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap()
+    }
+
+    /// TRANSITION(plugin-identity): `device_id` is a device again (added
+    /// anew after it was renamed away), and its history is its own.
+    pub fn forget_rename(&self, device_id: &str) {
+        self.renamed.lock().unwrap().remove(device_id);
+    }
+
+    /// The id history for `device_id` is written under: its newest, if it
+    /// was renamed while running.
+    fn current_id(&self, device_id: &str) -> String {
+        self.renamed
+            .lock()
+            .unwrap()
+            .get(device_id)
+            .cloned()
+            .unwrap_or_else(|| device_id.to_string())
+    }
+
+    /// TRANSITION(plugin-identity): the history of `from`, renamed with
+    /// [`note_rename`](Self::note_rename), moved to the device's newest id —
+    /// where it went then, or after: the moves run as tasks of their own and
+    /// a later one can run first. Returns the rows moved.
+    pub fn move_renamed(&self, from: &str) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
+        // Not renamed any more: moved back, and its history with it.
+        let Some(newest) = self.renamed.lock().unwrap().get(from).cloned() else {
+            return Ok(0);
+        };
         Ok(conn.execute(
             "UPDATE state_history SET device_id = ?2 WHERE device_id = ?1",
-            params![from, to],
+            params![from, newest],
         )?)
     }
 
@@ -259,20 +415,50 @@ impl HistoryStore {
         if entries.is_empty() {
             return Ok(());
         }
-        let at = at.to_rfc3339();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction().context("history transaction failed")?;
-        {
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO state_history (device_id, attribute, value, recorded_at) VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            for (attribute, value) in entries {
-                let json = serde_json::to_string(value)?;
-                stmt.execute(params![device_id, attribute, json, at])
-                    .context("history insert failed")?;
-            }
+        self.insert_report(&tx, device_id, entries, at)?;
+        tx.commit().context("history commit failed")?;
+        Ok(())
+    }
+
+    /// Several reports, each as [`append_batch`](Self::append_batch) would
+    /// write it, in one transaction: what the [`HistoryWriter`] found
+    /// waiting.
+    pub fn append_reports(&self, reports: &[HistoryReport]) -> Result<()> {
+        if reports.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().context("history transaction failed")?;
+        for r in reports {
+            self.insert_report(&tx, &r.device_id, &r.entries, r.at)?;
         }
         tx.commit().context("history commit failed")?;
+        Ok(())
+    }
+
+    /// One report's rows, in the caller's transaction (which holds the
+    /// connection).
+    fn insert_report(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        device_id: &str,
+        entries: &[(String, JsonValue)],
+        at: DateTime<Utc>,
+    ) -> Result<()> {
+        let at = at.to_rfc3339();
+        // Looked up holding the connection, so a rename's move either ran
+        // before this (and the id is the new one) or runs after it.
+        let device_id = self.current_id(device_id);
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO state_history (device_id, attribute, value, recorded_at) VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for (attribute, value) in entries {
+            let json = serde_json::to_string(value)?;
+            stmt.execute(params![device_id, attribute, json, at])
+                .context("history insert failed")?;
+        }
         Ok(())
     }
 
@@ -518,6 +704,46 @@ mod tests {
                 .len(),
             3
         );
+    }
+
+    fn ids(store: &HistoryStore) -> Vec<String> {
+        let conn = store.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT device_id FROM state_history ORDER BY device_id")
+            .unwrap();
+        let ids = stmt.query_map([], |r| r.get(0)).unwrap();
+        ids.map(Result::unwrap).collect()
+    }
+
+    /// Renames' moves run as tasks of their own and can run in either order.
+    /// `a` → `b` → `c` ends with everything at `c` whichever moves first, and
+    /// a device moved back (`a` → `b` → `a`) ends where it started.
+    #[test]
+    fn renamed_history_ends_at_the_newest_id_whatever_order_the_moves_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::open(dir.path().join("h.db").to_str().unwrap()).unwrap();
+        let on = [("on".to_string(), json!(true))];
+        store.append_batch("a", &on, Utc::now()).unwrap();
+        store.note_rename("a", "b");
+        store.append_batch("b", &on, Utc::now()).unwrap();
+        store.note_rename("b", "c");
+        store.move_renamed("b").unwrap();
+        store.move_renamed("a").unwrap();
+        assert_eq!(ids(&store), ["c"]);
+        // Late writes for either old id go to the newest.
+        store.append_batch("a", &on, Utc::now()).unwrap();
+        assert_eq!(ids(&store), ["c"]);
+
+        store.note_rename("c", "a");
+        store.move_renamed("c").unwrap();
+        store.append_batch("c", &on, Utc::now()).unwrap();
+        store.append_batch("a", &on, Utc::now()).unwrap();
+        assert_eq!(ids(&store), ["a"], "moved back, a is itself again");
+
+        // A device added again under an old id keeps its own history.
+        store.forget_rename("c");
+        store.append_batch("c", &on, Utc::now()).unwrap();
+        assert_eq!(ids(&store), ["a", "c"]);
     }
 
     fn store_with(old: usize, recent: usize) -> (tempfile::TempDir, HistoryStore) {

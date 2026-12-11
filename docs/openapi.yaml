@@ -2,7 +2,7 @@ openapi: "3.1.0"
 
 info:
   title: homeCore API
-  version: "0.3.2"
+  version: "0.3.3"
   description: |
     homeCore home automation platform REST + WebSocket API.
     All endpoints are under `/api/v1/`.
@@ -879,6 +879,15 @@ paths:
                       0.1.133.
         "404":
           description: No device with this id. Nothing was published.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: |
+            homeCore isn't connected to its MQTT broker, and wasn't again
+            within 3 s. The command was not sent, and won't be when the
+            broker comes back: try again. Added in core 0.3.3.
           content:
             application/json:
               schema:
@@ -1862,6 +1871,14 @@ paths:
                     description: Name of the activated scene
         "404":
           $ref: "#/components/responses/NotFound"
+        "503":
+          description: |
+            homeCore isn't connected to its MQTT broker; the scene's commands
+            were not sent. Added in core 0.3.3.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   # ---------------------------------------------------------------------------
   # Rotations

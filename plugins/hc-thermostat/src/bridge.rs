@@ -389,6 +389,16 @@ impl Bridge {
                 operation,
                 error,
             } => {
+                // `cmd/result` first: homeCore then ignores this plugin's
+                // older `plugin_command_result` events, which any plugin
+                // could send.
+                let said = match &error {
+                    None => plugin_sdk_rs::CommandResult::ok(),
+                    Some(e) => plugin_sdk_rs::CommandResult::failed(error_code(e), e.as_str()),
+                };
+                if let Err(e) = p.publish_command_result(&device_id, &said).await {
+                    warn!(error = %e, "Couldn't publish a command result");
+                }
                 let mut payload = json!({
                     "plugin_id": p.plugin_id(),
                     "device_id": device_id,

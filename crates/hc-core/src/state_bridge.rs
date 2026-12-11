@@ -63,10 +63,11 @@ fn is_plugin_control(topic: &str) -> bool {
 }
 
 /// Whether `plugin_id` is another copy of `owner`'s package, as core names
-/// copies: `plugin.zwave-2` of `plugin.zwave`.
+/// copies: `plugin.zwave-2` of `plugin.zwave`, `plugin.foo-bar-2` of
+/// `plugin.foo_bar` (an instance has no `_`).
 fn is_copy_of(plugin_id: &str, owner: &str) -> bool {
-    let (mine, theirs) = (instance_of(plugin_id), instance_of(owner));
-    mine.strip_prefix(theirs)
+    let (mine, theirs) = (instance_of(plugin_id), instance_of(owner).replace('_', "-"));
+    mine.strip_prefix(theirs.as_str())
         .and_then(|rest| rest.strip_prefix('-'))
         .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
@@ -725,6 +726,15 @@ impl StateBridge {
                 debug!(device_id, "State for a removed device; ignoring");
                 return Ok(());
             }
+            // TRANSITION(plugin-identity): an old id of a renamed device. Its
+            // retained report can outlive the rename on an external broker
+            // (the clearing is asynchronous); made a device again, the next
+            // registration naming it as `previous_id` would rename it onto
+            // the real one. Registering the id brings it back.
+            None if self.store.was_renamed_away(device_id).await? => {
+                debug!(device_id, "State for a renamed device's old id; ignoring");
+                return Ok(());
+            }
             None => DeviceState::new(device_id, device_id, profile_plugin_id(device_id)),
         };
 
@@ -881,7 +891,7 @@ impl StateBridge {
             });
         }
 
-        Self::persist_history_async(self.store.clone(), device_id.to_string(), history_entries);
+        Self::persist_history_async(&self.store, device_id, history_entries);
 
         Ok(())
     }
@@ -1124,7 +1134,15 @@ impl StateBridge {
             );
             return;
         }
-        if !into_own || self.owned_by_another(&old.plugin_id, plugin_id) {
+        // An old id with an instance is that instance's, even while its owner
+        // is only guessed (seen through its state, not registered) and
+        // whoever old data says registered it, unless it is stored as this
+        // plugin's own. A flat old id is its registered plugin's.
+        let theirs = match owning_instance(previous) {
+            Some(i) => i != instance_of(plugin_id) && old.plugin_id != plugin_id,
+            None => self.owned_by_another(&old.plugin_id, plugin_id),
+        };
+        if !into_own || theirs {
             warn!(
                 plugin_id,
                 previous,
@@ -1156,8 +1174,7 @@ impl StateBridge {
                 if let Some(ph) = self.publish.clone() {
                     let previous = previous.to_string();
                     tokio::spawn(async move {
-                        for kind in ["state", "availability", "schema", "alerts"] {
-                            let topic = hc_types::device_id::device_topic(&previous, kind);
+                        for topic in old_retained_topics(&previous) {
                             if let Err(e) = ph.publish_retained(&topic, Vec::new()).await {
                                 warn!(topic, error = %e, "Could not clear an old retained topic");
                             }
@@ -1293,7 +1310,14 @@ impl StateBridge {
             self.rename_on_registration(plugin_id, previous, device_id)
                 .await;
         }
-        if let Some(existing) = self.store.get_device_shared(device_id) {
+        // A flat id is its registered plugin's. An id with an instance passed
+        // the check above, which wins over whoever old data says registered
+        // it: that plugin can't register it any more.
+        if let Some(existing) = self
+            .store
+            .get_device_shared(device_id)
+            .filter(|_| owning_instance(device_id).is_none())
+        {
             if self.owned_by_another(&existing.plugin_id, plugin_id) {
                 warn!(
                     device_id,
@@ -1462,16 +1486,26 @@ impl StateBridge {
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("unregister missing device_id"))?;
 
-        if let Some(existing) = self.store.get_device(device_id).await? {
-            if existing.plugin_id != plugin_id {
-                warn!(
-                    device_id,
-                    claimed_plugin_id = plugin_id,
-                    actual_plugin_id = %existing.plugin_id,
-                    "Ignoring unregister for device owned by another plugin"
-                );
-                return Ok(());
-            }
+        // The rule registration follows: an id with an instance is that
+        // instance's plugin's, registered or not (its schema may be all core
+        // has of it), whoever core guessed owns it; a flat id is its
+        // registered plugin's. A device stored as the sender's own is always
+        // its to remove.
+        let existing = self.store.get_device(device_id).await?;
+        let stored_owner = existing.as_ref().map(|d| d.plugin_id.as_str());
+        let others = stored_owner != Some(plugin_id)
+            && match owning_instance(device_id) {
+                Some(instance) => instance != instance_of(plugin_id),
+                None => stored_owner.is_some_and(|o| self.owned_by_another(o, plugin_id)),
+            };
+        if others {
+            warn!(
+                device_id,
+                claimed_plugin_id = plugin_id,
+                actual_plugin_id = stored_owner.unwrap_or_default(),
+                "Ignoring unregister for device owned by another plugin"
+            );
+            return Ok(());
         }
 
         let device_removed = self.store.delete_device(device_id).await?;
@@ -1599,20 +1633,11 @@ impl StateBridge {
 }
 
 impl StateBridge {
-    fn persist_history_async(store: StateStore, device_id: String, entries: Vec<(String, Value)>) {
-        if entries.is_empty() {
-            return;
-        }
-
-        // Stamped now, as the report arrives: these tasks can run out of
-        // order, and a time taken at write could put an older reading last.
-        let at = Utc::now();
-        tokio::spawn(async move {
-            let count = entries.len();
-            if let Err(error) = store.append_history_batch(&device_id, entries, at).await {
-                warn!(device_id, count, %error, "Failed to append state history");
-            }
-        });
+    fn persist_history_async(store: &StateStore, device_id: &str, entries: Vec<(String, Value)>) {
+        // Stamped now, as the report arrives, and queued for the history
+        // writer: a thread of its own, so a stalled SQLite can't fill the
+        // blocking pool that redb's writes use (see `HistoryWriter`).
+        store.queue_history(device_id, entries, Utc::now());
     }
 
     fn record_pending_command_change(&self, device_id: &str, payload: &[u8]) {
@@ -1888,6 +1913,23 @@ pub fn normalise_plugin_line(mut line: LogLine, received: chrono::DateTime<Utc>)
         line.timestamp = received;
     }
     line
+}
+
+/// The retained topics a renamed device's old id may have left on the
+/// broker. An old id with a dot (`light.kitchen`, from before instances) was
+/// written flat, not in the branch its shape now names, so both are cleared.
+// TRANSITION(plugin-identity): goes with the renames.
+fn old_retained_topics(previous: &str) -> Vec<String> {
+    let mut topics = Vec::new();
+    for kind in ["state", "availability", "schema", "alerts"] {
+        let topic = hc_types::device_id::device_topic(previous, kind);
+        let flat = format!("homecore/devices/{previous}/{kind}");
+        if flat != topic {
+            topics.push(flat);
+        }
+        topics.push(topic);
+    }
+    topics
 }
 
 /// The plugin id an instance belongs to, until instances are named without
@@ -2447,6 +2489,46 @@ mod alert_tests {
         assert_eq!(refused.as_deref(), Some("renaming wled_1 to hue.strip"));
     }
 
+    /// TRANSITION(plugin-identity): the old id's retained report, still on
+    /// an external broker at the next start (its clearing is asynchronous),
+    /// doesn't bring the old device back — which the plugin's next
+    /// registration then renamed onto the real device, wiping its room.
+    #[tokio::test]
+    async fn a_renamed_away_id_is_not_brought_back_by_its_old_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            &dir.path().join("s.redb").to_string_lossy(),
+            &dir.path().join("h.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let mut lamp = DeviceState::new("hue_a", "Hall lamp", "plugin.hue");
+        lamp.area = Some("hall".into());
+        store.upsert_device(&lamp).await.unwrap();
+        let bridge = StateBridge::new(EventBus::new(64), EventBus::new(64), store.clone());
+        let register = br#"{"device_id":"hue.a","name":"Lamp","previous_id":"hue_a"}"#;
+        bridge
+            .handle_mqtt("homecore/plugins/plugin.hue/register", register)
+            .await
+            .unwrap();
+
+        bridge
+            .handle_mqtt("homecore/devices/hue_a/state", br#"{"on":true}"#)
+            .await
+            .unwrap();
+        assert!(
+            store.get_device("hue_a").await.unwrap().is_none(),
+            "no ghost"
+        );
+
+        bridge
+            .handle_mqtt("homecore/plugins/plugin.hue/register", register)
+            .await
+            .unwrap();
+        let lamp = store.get_device("hue.a").await.unwrap().unwrap();
+        assert_eq!(lamp.area.as_deref(), Some("hall"), "kept its room");
+    }
+
     /// A second copy works out the first copy's old ids too. They stay the
     /// first's, quietly: a copy asking is not a plugin misbehaving.
     #[tokio::test]
@@ -2480,6 +2562,77 @@ mod alert_tests {
         assert!(is_copy_of("plugin.zwave-2", "plugin.zwave"));
         assert!(!is_copy_of("plugin.zwave", "plugin.zwave"));
         assert!(!is_copy_of("plugin.zwave-js", "plugin.zwave"));
+    }
+
+    /// TRANSITION(plugin-identity): an old id with a dot was written flat;
+    /// its retained reports there are what is cleared.
+    #[test]
+    fn a_renamed_dotted_old_id_has_its_flat_retained_topics_cleared() {
+        let topics = old_retained_topics("light.kitchen");
+        for kind in ["state", "availability", "schema", "alerts"] {
+            let flat = format!("homecore/devices/light.kitchen/{kind}");
+            assert!(topics.contains(&flat), "{flat} not cleared: {topics:?}");
+        }
+        assert_eq!(
+            old_retained_topics("hue_a"),
+            [
+                "homecore/devices/hue_a/state",
+                "homecore/devices/hue_a/availability",
+                "homecore/devices/hue_a/schema",
+                "homecore/devices/hue_a/alerts",
+            ]
+        );
+    }
+
+    /// Copies are named by `next_instance_id`, which turns a package's `_`
+    /// into `-`: `plugin.foo_bar`'s second copy is `plugin.foo-bar-2`.
+    #[test]
+    fn a_copy_of_an_underscored_package_is_its_copy() {
+        assert!(is_copy_of("plugin.foo-bar-2", "plugin.foo_bar"));
+        assert!(!is_copy_of("plugin.foo-baz-2", "plugin.foo_bar"));
+    }
+
+    /// An id with an instance is that instance's even before its plugin
+    /// registers it (seen only through its retained state): another plugin
+    /// can't take it by naming it as its old id.
+    #[tokio::test]
+    async fn a_rename_cannot_take_an_unregistered_device_of_another_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            &dir.path().join("s.redb").to_string_lossy(),
+            &dir.path().join("h.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let pub_bus = EventBus::new(64);
+        let mut rx = pub_bus.subscribe();
+        let bridge = StateBridge::new(EventBus::new(16), pub_bus, store.clone());
+        bridge
+            .handle_mqtt("homecore/devices/wled/strip/state", br#"{"on":true}"#)
+            .await
+            .unwrap();
+        assert!(store.get_device("wled.strip").await.unwrap().is_some());
+
+        bridge
+            .handle_mqtt(
+                "homecore/plugins/plugin.hue/register",
+                br#"{"device_id":"hue.strip","name":"Mine","previous_id":"wled.strip"}"#,
+            )
+            .await
+            .unwrap();
+        assert!(store.get_device("wled.strip").await.unwrap().is_some());
+        let taken = store.get_device("hue.strip").await.unwrap().unwrap();
+        assert!(
+            !taken.attributes.contains_key("on"),
+            "wled's device was moved into hue's"
+        );
+        let mut refused = None;
+        while let Ok(e) = rx.try_recv() {
+            if let Event::PluginRefused { what, .. } = e {
+                refused = Some(what);
+            }
+        }
+        assert_eq!(refused.as_deref(), Some("renaming wled.strip to hue.strip"));
     }
 
     /// A device with an instance: its branch topics reach it, and no other
@@ -2816,6 +2969,122 @@ mod alert_tests {
         while let Ok(e) = rx.try_recv() {
             assert!(!matches!(e, Event::DeviceAvailabilityChanged { .. }));
         }
+    }
+
+    async fn identity_bridge() -> (tempfile::TempDir, StateStore, StateBridge) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            &dir.path().join("s.redb").to_string_lossy(),
+            &dir.path().join("h.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let bridge = StateBridge::new(EventBus::new(16), EventBus::new(64), store.clone());
+        (dir, store, bridge)
+    }
+
+    /// Unregistering follows the rule registering does: an id with an
+    /// instance is that instance's plugin's, whether or not core has the
+    /// device yet, and whoever core guessed owns it.
+    #[tokio::test]
+    async fn unregistering_follows_the_instance_rule() {
+        let (_dir, store, bridge) = identity_bridge().await;
+        // hue's schema arrives before its registration.
+        bridge
+            .handle_mqtt(
+                "homecore/devices/hue/x/schema",
+                br#"{"attributes":{"on":{"kind":"bool"}}}"#,
+            )
+            .await
+            .unwrap();
+        assert!(store.get_device("hue.x").await.unwrap().is_none());
+        bridge
+            .handle_mqtt(
+                "homecore/plugins/plugin.wled/unregister",
+                br#"{"device_id":"hue.x"}"#,
+            )
+            .await
+            .unwrap();
+        assert!(
+            store.get_device_schema("hue.x").await.unwrap().is_some(),
+            "wled removed hue's schema"
+        );
+
+        // hue's device known only from its state (a guessed owner) is hue's
+        // to remove, and not wled's.
+        bridge
+            .handle_mqtt("homecore/devices/hue/y/state", br#"{"on":true}"#)
+            .await
+            .unwrap();
+        assert_ne!(
+            store.get_device("hue.y").await.unwrap().unwrap().plugin_id,
+            "plugin.hue"
+        );
+        bridge
+            .handle_mqtt(
+                "homecore/plugins/plugin.wled/unregister",
+                br#"{"device_id":"hue.y"}"#,
+            )
+            .await
+            .unwrap();
+        assert!(store.get_device("hue.y").await.unwrap().is_some());
+        bridge
+            .handle_mqtt(
+                "homecore/plugins/plugin.hue/unregister",
+                br#"{"device_id":"hue.y"}"#,
+            )
+            .await
+            .unwrap();
+        assert!(store.get_device("hue.y").await.unwrap().is_none());
+
+        // A flat id stays its registered plugin's.
+        store
+            .upsert_device(&DeviceState::new("wled_1", "Strip", "plugin.wled"))
+            .await
+            .unwrap();
+        bridge
+            .handle_mqtt(
+                "homecore/plugins/plugin.hue/unregister",
+                br#"{"device_id":"wled_1"}"#,
+            )
+            .await
+            .unwrap();
+        assert!(store.get_device("wled_1").await.unwrap().is_some());
+    }
+
+    /// An id with an instance is that instance's plugin's, also when old
+    /// data says another plugin registered it (before instances): that
+    /// plugin can't register it any more, and its own plugin can.
+    #[tokio::test]
+    async fn the_instance_rule_wins_over_a_legacy_owner() {
+        let (_dir, store, bridge) = identity_bridge().await;
+        store
+            .upsert_device(&DeviceState::new("hue.x", "Old", "plugin.wled"))
+            .await
+            .unwrap();
+        bridge
+            .handle_mqtt(
+                "homecore/plugins/plugin.wled/register",
+                br#"{"device_id":"hue.x","name":"Wled's"}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_device("hue.x").await.unwrap().unwrap().name,
+            "Old"
+        );
+        bridge
+            .handle_mqtt(
+                "homecore/plugins/plugin.hue/register",
+                br#"{"device_id":"hue.x","name":"Hall"}"#,
+            )
+            .await
+            .unwrap();
+        let d = store.get_device("hue.x").await.unwrap().unwrap();
+        assert_eq!(
+            (d.plugin_id.as_str(), d.name.as_str()),
+            ("plugin.hue", "Hall")
+        );
     }
 }
 

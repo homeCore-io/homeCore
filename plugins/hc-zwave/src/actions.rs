@@ -628,7 +628,7 @@ fn backup_chunk(s: &Shared, cmd: &Value) -> Value {
     let held = s.backup.lock().unwrap_or_else(|e| e.into_inner());
     match held.as_ref() {
         Some(b) if b.id == id && b.made.elapsed() < Duration::from_secs(600) => {
-            let start = index * BACKUP_CHUNK;
+            let start = index.saturating_mul(BACKUP_CHUNK);
             if start >= b.data.len() {
                 return err("there is no such piece");
             }
@@ -1196,5 +1196,22 @@ mod tests {
             .block_on(set_user_code(&s, 46, &json!({ "slot": 4, "code": "12ab" })));
         assert_eq!(r["error"], "A code is 4 to 10 digits");
         assert!(!r.to_string().contains("12ab"));
+    }
+
+    /// A piece past the end of the backup, however far, is no such piece —
+    /// not a product that overflows.
+    #[test]
+    fn a_backup_piece_at_a_huge_index_is_no_such_piece() {
+        let s = shared();
+        *s.backup.lock().unwrap() = Some(bridge::Backup {
+            id: "b1".into(),
+            data: "AAAA".into(),
+            size: 3,
+            made: Instant::now(),
+        });
+        let piece = |index: u64| backup_chunk(&s, &json!({ "backup_id": "b1", "index": index }));
+        assert_eq!(piece(0)["data"], "AAAA");
+        assert_eq!(piece(1)["error"], "there is no such piece");
+        assert_eq!(piece(u64::MAX)["error"], "there is no such piece");
     }
 }

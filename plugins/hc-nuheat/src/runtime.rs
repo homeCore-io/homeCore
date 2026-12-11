@@ -377,7 +377,12 @@ impl Runtime {
         match caused_by {
             Some(command) => {
                 self.publisher
-                    .publish_state_for_command(&device_id, &state, command, "nuheat")
+                    .publish_state_for_command(
+                        &device_id,
+                        &state,
+                        command,
+                        self.publisher.plugin_id(),
+                    )
                     .await?
             }
             None => self.publisher.publish_state(&device_id, &state).await?,

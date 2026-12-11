@@ -219,6 +219,9 @@ pub struct Instances<'a> {
     /// config file. A copy never reuses one, since a removed plugin's
     /// device ids are never reused either.
     pub taken: &'a dyn Fn(&str) -> bool,
+    /// The installed copies of a package under other ids (`plugin.mcp-2`
+    /// of `plugin.mcp`).
+    pub copies: &'a dyn Fn(&str) -> Vec<String>,
 }
 
 /// The id a package installs under.
@@ -227,6 +230,35 @@ pub struct Instances<'a> {
 /// second copy, and a same-named package from another publisher is refused
 /// rather than installed beside it.
 pub fn choose_instance(
+    package: &str,
+    as_: &InstallAs,
+    single: bool,
+    known: &Instances<'_>,
+    offered: &InstallOrigin,
+    replace: bool,
+) -> std::result::Result<String, anyhow::Error> {
+    let id = choose_any_instance(package, as_, single, known, offered, replace)?;
+    match instance_clash(&id, known.taken) {
+        Some(why) => Err(InstanceRefused(why).into()),
+        None => Ok(id),
+    }
+}
+
+/// Why `id` can't be a plugin's: it would share a device branch with core
+/// (`core`, `core.…`) or with a plugin already there under another spelling
+/// of the same instance (`hue` beside `plugin.hue`), and so its devices.
+pub fn instance_clash(id: &str, taken: &dyn Fn(&str) -> bool) -> Option<String> {
+    let instance = hc_types::device_id::instance_of(id);
+    if instance == "core" || id == "plugin.core" {
+        return Some(format!("{id} is a name of homeCore's own; refused"));
+    }
+    [instance.to_string(), format!("plugin.{instance}")]
+        .into_iter()
+        .find(|other| other != id && taken(other))
+        .map(|other| format!("{id} would share {other}'s devices; refused"))
+}
+
+fn choose_any_instance(
     package: &str,
     as_: &InstallAs,
     single: bool,
@@ -259,6 +291,31 @@ pub fn choose_instance(
         }
         InstallAs::NewInstance => new_copy(),
         InstallAs::Default => {
+            // The id is a copy of another package (`plugin.hello-node-2` of
+            // `plugin.hello_node`): beside it, never over it.
+            if (known.package_of)(package).is_some_and(|p| p != package) {
+                return new_copy();
+            }
+            // A package that runs once, not under its own id but as a copy
+            // made before it said so (`plugin.mcp-2`, the first removed):
+            // that copy is the one, updated rather than joined by another.
+            if single && (known.package_of)(package).is_none() {
+                match (known.copies)(package).as_slice() {
+                    [] => {}
+                    [only] => {
+                        check_publisher(only, &(known.installed)(only), offered, replace)?;
+                        return Ok(only.clone());
+                    }
+                    several => {
+                        return Err(InstanceRefused(format!(
+                            "{package} runs once per homeCore, and copies of it are installed \
+                             ({}): remove all but one, or update one by name",
+                            several.join(", ")
+                        ))
+                        .into())
+                    }
+                }
+            }
             match check_publisher(package, &(known.installed)(package), offered, replace) {
                 Ok(()) => Ok(package.to_string()),
                 // The same name from someone else: beside it, never over it.
@@ -276,7 +333,7 @@ pub fn next_instance_id(package: &str, taken: &dyn Fn(&str) -> bool) -> Option<S
     let base = hc_types::device_id::instance_of(package).replace('_', "-");
     (2..100)
         .map(|n| format!("{base}-{n}"))
-        .filter(|instance| hc_types::device_id::valid_instance(instance))
+        .filter(|instance| hc_types::device_id::valid_instance(instance) && !taken(instance))
         .map(|instance| format!("plugin.{instance}"))
         .find(|id| !taken(id))
 }
@@ -316,6 +373,24 @@ pub fn install_from_archive(
     .context("parsing plugin.toml")?;
     if manifest.id.trim().is_empty() {
         bail!("plugin.toml: `id` is required");
+    }
+    // Each becomes one folder or file name under the install root, and the id
+    // the config file's name too: none may leave its folder, and the id must
+    // be its config file's name as it is, or it would share another plugin's.
+    if !plain_name(&manifest.id) || crate::plugin_config_store::slug(&manifest.id) != manifest.id {
+        bail!("plugin.toml: `id` {:?} is not a plugin id", manifest.id);
+    }
+    if !manifest.version.trim().is_empty() && !plain_name(&manifest.version) {
+        bail!(
+            "plugin.toml: `version` {:?} is not a version",
+            manifest.version
+        );
+    }
+    if !plain_name(&manifest.binary) {
+        bail!(
+            "plugin.toml: `binary` {:?} is not a file name",
+            manifest.binary
+        );
     }
     if let Some(expected) = origin.expected_id.as_deref() {
         if manifest.id != expected {
@@ -417,6 +492,16 @@ pub fn install_from_archive(
     };
 
     Ok(InstallOutcome { record, reinstall })
+}
+
+/// One file or folder name: no separator, not `.` or `..`.
+fn plain_name(s: &str) -> bool {
+    let mut parts = Path::new(s).components();
+    !s.contains(['/', '\\'])
+        && matches!(
+            (parts.next(), parts.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        )
 }
 
 fn unpack_tar_zst(archive: &Path, dest: &Path) -> Result<()> {
@@ -580,6 +665,61 @@ mod tests {
         archive
     }
 
+    /// An artifact with this `plugin.toml` and an `hc-demo` binary.
+    fn archive_with(dir: &Path, manifest: &str) -> PathBuf {
+        let src = dir.join("odd-src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("plugin.toml"), manifest).unwrap();
+        std::fs::write(src.join("hc-demo"), b"#!/bin/sh\n").unwrap();
+        let archive = dir.join("odd.tar.zst");
+        let f = std::fs::File::create(&archive).unwrap();
+        let mut tar = tar::Builder::new(zstd::stream::write::Encoder::new(f, 0).unwrap());
+        for name in ["plugin.toml", "hc-demo"] {
+            tar.append_path_with_name(src.join(name), name).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+        archive
+    }
+
+    /// A manifest's id, version and binary become paths under the install
+    /// root and the config store; one that would leave its own folder, or
+    /// name another plugin's config file, is refused before anything is
+    /// written.
+    #[test]
+    fn a_manifest_cannot_name_another_plugin_s_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = ctx(tmp.path());
+        // Another plugin, installed.
+        let hue_bin = ctx.plugins_dir.join("plugin.hue/0.2.7/hc-demo");
+        std::fs::create_dir_all(hue_bin.parent().unwrap()).unwrap();
+        std::fs::write(&hue_bin, "hue").unwrap();
+        let cfg = ctx.config_plugins_dir.join("plugin.a_b.toml");
+        std::fs::create_dir_all(&ctx.config_plugins_dir).unwrap();
+        std::fs::write(&cfg, "[homecore]\nplugin_id = \"plugin.a_b\"\n").unwrap();
+
+        for manifest in [
+            // Into another plugin's version folder.
+            "id = \"plugin.demo\"\nversion = \"../plugin.hue/0.2.7\"\nbinary = \"hc-demo\"\n",
+            "id = \"plugin.demo/../plugin.hue\"\nversion = \"0.2.7\"\nbinary = \"hc-demo\"\n",
+            "id = \"..\"\nversion = \"plugin.hue/0.2.7\"\nbinary = \"hc-demo\"\n",
+            // The config store slugs ` ` to `_`: plugin.a_b's file and login.
+            "id = \"plugin.a b\"\nversion = \"1.0.0\"\nbinary = \"hc-demo\"\n",
+        ] {
+            let archive = archive_with(tmp.path(), manifest);
+            let got = install_from_archive(&archive, &ctx, &InstallOrigin::local(), &admit_any);
+            assert!(got.is_err(), "{manifest} was installed");
+            assert_eq!(
+                std::fs::read_to_string(&hue_bin).unwrap(),
+                "hue",
+                "{manifest}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&cfg).unwrap(),
+            "[homecore]\nplugin_id = \"plugin.a_b\"\n"
+        );
+    }
+
     fn ctx(root: &Path) -> InstallContext {
         InstallContext {
             plugins_dir: root.join("plugins"),
@@ -695,7 +835,67 @@ mod tests {
             installed,
             package_of,
             taken,
+            copies: &|_| Vec::new(),
         }
+    }
+
+    /// `plugin.mcp-2` was installed before the package said it runs once,
+    /// and `plugin.mcp` was removed since. Installing the package again
+    /// updates that copy instead of putting a second beside it.
+    #[test]
+    fn a_package_that_runs_once_updates_the_copy_already_there() {
+        let ours = InstallOrigin::registry("plugin.mcp", "prod-1");
+        let theirs = InstallOrigin::registry("plugin.mcp", "acme-1");
+        let copies_there = std::cell::RefCell::new(vec!["plugin.mcp-2".to_string()]);
+        let installed = |id: &str| {
+            if copies_there.borrow().iter().any(|c| c == id) {
+                Installed::Pinned("prod-1".into())
+            } else {
+                Installed::Nothing
+            }
+        };
+        let package_of = |id: &str| {
+            copies_there
+                .borrow()
+                .iter()
+                .any(|c| c == id)
+                .then(|| "plugin.mcp".to_string())
+        };
+        let taken = |id: &str| id == "plugin.mcp" || package_of(id).is_some();
+        let copies = |p: &str| {
+            if p == "plugin.mcp" {
+                copies_there.borrow().clone()
+            } else {
+                Vec::new()
+            }
+        };
+        let k = Instances {
+            installed: &installed,
+            package_of: &package_of,
+            taken: &taken,
+            copies: &copies,
+        };
+        let choose = |single, offered: &InstallOrigin| {
+            choose_instance(
+                "plugin.mcp",
+                &InstallAs::Default,
+                single,
+                &k,
+                offered,
+                false,
+            )
+            .map_err(|e| e.to_string())
+        };
+        assert_eq!(choose(true, &ours).unwrap(), "plugin.mcp-2");
+        // From someone else: refused, as over the package's own id.
+        assert!(choose(true, &theirs).is_err());
+        // A package that may run more than once is installed as before.
+        assert_eq!(choose(false, &ours).unwrap(), "plugin.mcp");
+        // Two copies: which one is the operator's to say.
+        copies_there.borrow_mut().push("plugin.mcp-3".into());
+        assert!(choose(true, &ours)
+            .unwrap_err()
+            .contains("plugin.mcp-2, plugin.mcp-3"));
     }
 
     #[test]
@@ -759,6 +959,71 @@ mod tests {
         )
         .unwrap_err()
         .contains("not installed"));
+    }
+
+    /// A package whose id is already a copy of another package's
+    /// (`plugin.hello-node-2`, a copy of `plugin.hello_node`) goes beside
+    /// that copy, never over it.
+    #[test]
+    fn a_package_never_installs_over_another_package_s_copy() {
+        let local = InstallOrigin::local();
+        let installed = |id: &str| match id {
+            "plugin.hello_node" | "plugin.hello-node-2" => Installed::Pinned("local".into()),
+            _ => Installed::Nothing,
+        };
+        let package_of = |id: &str| match id {
+            "plugin.hello_node" | "plugin.hello-node-2" => Some("plugin.hello_node".to_string()),
+            _ => None,
+        };
+        let taken = |id: &str| package_of(id).is_some();
+        let k = known(&installed, &package_of, &taken);
+        let got = choose_instance(
+            "plugin.hello-node-2",
+            &InstallAs::Default,
+            false,
+            &k,
+            &local,
+            false,
+        )
+        .unwrap();
+        assert_ne!(got, "plugin.hello-node-2");
+        assert_eq!(got, "plugin.hello-node-2-2");
+    }
+
+    /// A plugin id that would share a device branch, core's or another
+    /// plugin's, is refused: its devices would be theirs.
+    #[test]
+    fn an_id_sharing_a_branch_is_refused() {
+        let local = InstallOrigin::local();
+        let installed = |id: &str| match id {
+            "plugin.hue" | "wled" => Installed::Pinned("local".into()),
+            _ => Installed::Nothing,
+        };
+        let package_of = |id: &str| matches!(id, "plugin.hue" | "wled").then(|| id.to_string());
+        let taken = |id: &str| package_of(id).is_some();
+        let k = known(&installed, &package_of, &taken);
+        let choose = |package: &str| {
+            choose_instance(package, &InstallAs::Default, false, &k, &local, false)
+                .map_err(|e| e.to_string())
+        };
+        for clash in [
+            "plugin.core",
+            "core",
+            "core.glue",
+            "core.x",
+            "hue",
+            "plugin.wled",
+        ] {
+            assert!(choose(clash).is_err(), "{clash} was installed");
+        }
+        assert_eq!(choose("plugin.hue").unwrap(), "plugin.hue");
+        assert_eq!(choose("plugin.sonos").unwrap(), "plugin.sonos");
+        // A copy skips a number another spelling has.
+        let taken = |id: &str| id == "hue-2";
+        assert_eq!(
+            next_instance_id("plugin.hue", &taken).as_deref(),
+            Some("plugin.hue-3")
+        );
     }
 
     #[test]

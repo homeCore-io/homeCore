@@ -275,6 +275,13 @@ async fn publish_device_command(
     payload: JsonValue,
     change: DeviceChange,
 ) -> Result<()> {
+    // A broker that is away fails the step now, before the command is held
+    // for confirmation: not sent whenever the broker comes back.
+    // Boxed, as `publish_command` is: this runs inside the recursive step
+    // future, where every byte counts against a deep rule chain's stack.
+    if let Some(ph) = &ctx.publish {
+        Box::pin(ph.wait_connected()).await?;
+    }
     // Held for confirmation before it goes, so a quick echo isn't missed —
     // the command as the step wrote it, against the device's state now.
     if let Some(commands) = ctx.alerts.as_ref().map(|a| a.commands()) {
