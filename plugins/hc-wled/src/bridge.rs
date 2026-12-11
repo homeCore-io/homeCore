@@ -608,6 +608,8 @@ impl Live {
 /// Drive state updates via WLED's WebSocket (`ws://{host}/ws`). Falls back to
 /// polling while it can't connect, and reconnects.
 async fn run_websocket(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
+    // 0 would reconnect as fast as it can.
+    let poll_secs = poll_secs.max(1);
     let client = WledClient::new(&dev.host);
     let url = client.ws_url();
     loop {
@@ -673,7 +675,8 @@ async fn run_websocket(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
 /// Drive state updates via periodic HTTP polling.
 async fn run_poller(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
     let client = WledClient::new(&dev.host);
-    let mut ticker = interval(Duration::from_secs(poll_secs));
+    // An interval of 0 panics.
+    let mut ticker = interval(Duration::from_secs(poll_secs.max(1)));
     // Not assumed: a device startup couldn't reach is marked unavailable, and
     // the first good poll is what puts it back.
     let mut online = false;
@@ -868,6 +871,25 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error_code(&e), "invalid_params");
+    }
+
+    /// A poll interval of 0 (the per-controller override takes any number,
+    /// and `update_device` writes what it is given) neither panics nor spins.
+    #[tokio::test]
+    async fn a_poll_interval_of_zero_is_taken_as_one_second() {
+        let wled = crate::fake::FakeWled::start().await;
+        wled.answer("GET", "/json/si", 500, "{}");
+        let (rt, dev) = one_controller(&wled.host);
+        let poller = tokio::spawn(run_poller(rt.clone(), dev.clone(), 0));
+        let ws = tokio::spawn(run_websocket(rt, dev, 0));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!poller.is_finished(), "the poller stopped: {:?}", poller.await);
+        assert!(!ws.is_finished(), "the WebSocket loop stopped");
+        ws.abort();
+        poller.abort();
+        // Once a second at most, not as fast as it can.
+        let asked = wled.got_at("GET", "/json/si").len();
+        assert!(asked <= 2, "asked {asked} times in 300 ms");
     }
 
     /// A controller that turns a command down fails it, as one not there.
