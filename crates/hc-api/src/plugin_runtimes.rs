@@ -178,6 +178,20 @@ impl BrokerLogins {
         if pass.is_empty() {
             return false;
         }
+        // No login takes another one's client id (or core's): the broker
+        // drops whoever holds an id when another connects with it.
+        if client_id != user
+            && (self.is_installed(client_id)
+                || client_id.starts_with("internal.")
+                || client_id.starts_with("core."))
+        {
+            tracing::warn!(
+                user,
+                client_id,
+                "broker login refused: another login's client id"
+            );
+            return false;
+        }
         if let Ok(Some(rt)) = self.runtimes.by_plugin_id(user) {
             return crate::plugin_runtime_handlers::verified(&rt.runtime_id, pass, &rt.key_hash);
         }
@@ -476,6 +490,34 @@ mod tests {
         // Removed means its file is gone, and so is the login.
         std::fs::remove_file(dir.path().join("plugins/plugin.demo.toml")).unwrap();
         assert!(!l.accepts("plugin.demo", "p1"));
+    }
+
+    /// A plugin connects as itself. Logged in under its own name with
+    /// another plugin's (or core's) client id, the broker would push that
+    /// one off for it, each time it connected: one copy keeping another off
+    /// the broker for good.
+    #[test]
+    fn a_plugin_cannot_take_another_logins_client_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = logins(dir.path());
+        std::fs::create_dir_all(dir.path().join("plugins")).unwrap();
+        for id in ["plugin.zwave", "plugin.zwave-2"] {
+            std::fs::write(
+                dir.path().join(format!("plugins/{id}.toml")),
+                format!("[homecore]\npassword = \"{id}-pw\"\n"),
+            )
+            .unwrap();
+        }
+        assert!(l.accepts_as("plugin.zwave-2", "plugin.zwave-2", "plugin.zwave-2-pw"));
+        assert!(!l.accepts_as("plugin.zwave", "plugin.zwave-2", "plugin.zwave-2-pw"));
+        assert!(!l.accepts_as("plugin.listed", "plugin.zwave-2", "plugin.zwave-2-pw"));
+        assert!(!l.accepts_as("internal.core", "plugin.zwave-2", "plugin.zwave-2-pw"));
+        // A client id of its own making is fine (the runtime's key check).
+        assert!(l.accepts_as(
+            "plugin.zwave-2.keycheck",
+            "plugin.zwave-2",
+            "plugin.zwave-2-pw"
+        ));
     }
 
     #[test]
