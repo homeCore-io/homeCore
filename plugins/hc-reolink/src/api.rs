@@ -563,28 +563,41 @@ impl Reolink {
     }
 
     /// A still from a channel, as JPEG bytes.
+    /// Signs in again once if the token was refused, as [`Self::call`] does.
     pub async fn snap(&self, channel: u32) -> Result<Vec<u8>> {
-        let token = self.token().await?;
-        let rs: u32 = rand_suffix();
-        let res = self
-            .http
-            .get(format!(
-                "{}/cgi-bin/api.cgi?cmd=Snap&channel={channel}&rs={rs}&token={token}",
-                self.base
-            ))
-            .send()
-            .await
-            .map_err(|e| self.unreachable(&e))?;
-        let bytes = res
-            .bytes()
-            .await
-            .map_err(crate::redact::http_error)?
-            .to_vec();
-        if bytes.starts_with(&[0xff, 0xd8]) {
-            Ok(bytes)
-        } else {
-            bail!("the camera sent no picture")
+        for attempt in 0..2 {
+            let token = self.token().await?;
+            let rs: u32 = rand_suffix();
+            let res = self
+                .http
+                .get(format!(
+                    "{}/cgi-bin/api.cgi?cmd=Snap&channel={channel}&rs={rs}&token={token}",
+                    self.base
+                ))
+                .send()
+                .await
+                .map_err(|e| self.unreachable(&e))?;
+            let bytes = res
+                .bytes()
+                .await
+                .map_err(crate::redact::http_error)?
+                .to_vec();
+            if bytes.starts_with(&[0xff, 0xd8]) {
+                return Ok(bytes);
+            }
+            // Not a picture: Reolink's answer saying why, when it is one.
+            let why = serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|v| results(&v).into_iter().find_map(|r| r.err()));
+            match why {
+                Some(e) if attempt == 0 && e.needs_login() => {
+                    *self.session.lock().await = None;
+                }
+                Some(e) => bail!("the camera sent no picture: {e}"),
+                None => bail!("the camera sent no picture"),
+            }
         }
+        bail!("the camera sent no picture")
     }
 }
 
@@ -798,6 +811,21 @@ mod tests {
         assert_eq!(set_ir(0, false)["param"]["IrLights"]["state"], "Off");
         assert_eq!(ptz_op("zoom_in"), Some("ZoomInc"));
         assert_eq!(ptz_op("spin"), None);
+    }
+
+    /// A camera that restarted has forgotten the session. A still asked for
+    /// with the old token gets "please login first", not a picture: it signs
+    /// in again and asks once more, as every other call does — not "the
+    /// camera sent no picture" until something else happens to sign in.
+    #[tokio::test]
+    async fn a_still_signs_in_again_when_the_session_is_gone() {
+        let fake = crate::fake::FakeReolink::start().await;
+        let api = Reolink::new(&fake.addr, false, "admin", "pw").unwrap();
+        assert!(api.snap(0).await.unwrap().starts_with(&[0xff, 0xd8]));
+        fake.forget_sessions();
+        let again = api.snap(0).await;
+        assert!(again.is_ok(), "{again:?}");
+        assert_eq!(fake.logins(), 2);
     }
 
     #[test]
