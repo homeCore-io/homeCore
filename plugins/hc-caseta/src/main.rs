@@ -273,18 +273,13 @@ async fn try_start(
     // Start the SDK event loop FIRST so the MQTT eventloop is pumping while
     // we register devices.
     let cmd_tx_clone = cmd_tx.clone();
+    let dropped = client.dropped_commands();
+    let busy = publisher.clone();
     tokio::spawn(async move {
         if let Err(e) = client
             .run_managed(
                 move |device_id, payload| {
-                    // Stamped with when it arrived, so one that waits out a
-                    // reconnect is refused rather than sent late.
-                    if cmd_tx_clone
-                        .try_send((device_id, payload, Instant::now()))
-                        .is_err()
-                    {
-                        warn!("Command queue full — dropped a command");
-                    }
+                    take_command(&cmd_tx_clone, &dropped, &busy, device_id, payload);
                 },
                 mgmt,
             )
@@ -335,9 +330,54 @@ async fn try_start(
     Ok(())
 }
 
+/// Hand a command from homeCore to the bridge loop. One that cannot be
+/// queued is counted (heartbeat `dropped_commands`, logged) and, for a full
+/// queue, answered `busy` at once rather than left to time out.
+fn take_command(
+    tx: &mpsc::Sender<bridge::Command>,
+    dropped: &plugin_sdk_rs::DroppedCommands,
+    busy: &plugin_sdk_rs::DevicePublisher,
+    device_id: String,
+    payload: serde_json::Value,
+) {
+    // Stamped with when it arrived, so one that waits out a
+    // reconnect is refused rather than sent late.
+    if let Err(e) = tx.try_send((device_id.clone(), payload, Instant::now())) {
+        dropped.record(&device_id, &e.to_string());
+        if matches!(e, mpsc::error::TrySendError::Full(_)) {
+            busy.report_busy(&device_id, "Caséta");
+        }
+    }
+}
+
 fn published_ids_cache_path(config_path: &str) -> PathBuf {
     Path::new(config_path)
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join(".published-device-ids.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A command the queue could not take was a log line and nothing else:
+    /// not in the heartbeat's `dropped_commands`, and the rule that sent it
+    /// waited out homeCore's timeout instead of hearing "busy".
+    #[tokio::test]
+    async fn a_command_the_queue_cannot_take_is_counted() {
+        let (tx, _rx) = mpsc::channel::<bridge::Command>(1);
+        let dropped = plugin_sdk_rs::DroppedCommands::test_instance();
+        let busy = plugin_sdk_rs::DevicePublisher::test_instance("plugin.caseta");
+        for _ in 0..3 {
+            take_command(
+                &tx,
+                &dropped,
+                &busy,
+                "caseta.2".into(),
+                serde_json::json!({"on": true}),
+            );
+        }
+        assert_eq!(dropped.count(), 2);
+    }
 }
