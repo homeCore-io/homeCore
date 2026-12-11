@@ -67,7 +67,7 @@ pub fn entry(id: u64, p: &Map<String, Value>) -> Value {
             }
         }
         if let Some(b) = p.get("bri").and_then(Value::as_f64) {
-            e["brightness_pct"] = json!((b / 255.0 * 100.0).round());
+            e["brightness_pct"] = json!(crate::state::pct_of_byte(b));
         }
         let segments = match p.get("seg") {
             Some(Value::Array(a)) => a
@@ -309,7 +309,7 @@ mod tests {
         assert_eq!(l[1]["quick_label"], "H1");
         assert_eq!(l[1]["on"], true);
         assert!(l[0].get("on").is_none());
-        assert_eq!(l[1]["brightness_pct"], 50.0);
+        assert_eq!(l[1]["brightness_pct"], 50.2);
         assert_eq!(l[1]["segments"], 1);
         assert_eq!(l[2]["kind"], "playlist");
         assert_eq!(
@@ -341,6 +341,16 @@ mod tests {
             (json!(20), json!(true))
         );
         assert!(save_playlist_body(20, "x", &json!({"steps": []})).is_none());
+    }
+
+    /// A preset saved dim is not shown as off: its level reads as the
+    /// strip's own does (`state::pct_of_byte`).
+    #[test]
+    fn a_dim_preset_does_not_read_as_off() {
+        let file = json!({"3": {"n": "Night", "bri": 1, "seg": [{"id": 0, "stop": 30}]}});
+        assert_eq!(list(&file)[0]["brightness_pct"], 1.0);
+        let file = json!({"3": {"n": "Half", "bri": 128, "seg": [{"id": 0, "stop": 30}]}});
+        assert_eq!(list(&file)[0]["brightness_pct"], 50.2);
     }
 
     #[test]
