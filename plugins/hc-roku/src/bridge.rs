@@ -1162,6 +1162,16 @@ impl Bridge {
             d.last_seen = Some(Utc::now());
             let caps_changed = d.caps != caps;
             d.caps = caps;
+            // "Control by mobile apps" changed on the Roku: a refusal under
+            // the old setting says nothing about the new one.
+            let mode = |i: Option<&DeviceInfo>| {
+                i.and_then(|i| i.get("ecp-setting-mode"))
+                    .map(str::to_string)
+            };
+            let mode_before = mode(d.snapshot.device_info.as_ref());
+            if mode_before.is_some() && mode_before != mode(Some(&info)) {
+                d.control_refused = false;
+            }
             d.snapshot = snap;
             d.playback_state = playback;
             if let Some(err) = &fetched {
@@ -2496,6 +2506,53 @@ mod worker_tests {
         until("the alert cleared", alerts(&[])).await;
         let devs = b.devices.read().await;
         assert_eq!(devs["roku.yn00ab123456"].last_error, None);
+    }
+
+    /// The setting put right on the Roku clears the alert at the next poll:
+    /// no command has to go through first. It stayed up — and the channel
+    /// icons stayed unfetched — until somebody happened to send one.
+    #[tokio::test]
+    async fn the_alert_clears_when_the_setting_is_put_right() {
+        let (r, host, port, _log) = roku("YN00AB123457", "PowerOn").await;
+        let b = bridge(&[("roku.yn00ab123457", &host, port)]);
+        start(&b).await;
+        until("first poll", || online(&b, "roku.yn00ab123457")).await;
+        r.refuse_keys.store(true, Ordering::SeqCst);
+        let tx = b.devices.read().await["roku.yn00ab123457"].tx.clone();
+        tx.send(Job::PollNow).await.unwrap();
+        until("the setting seen as disabled", || async {
+            b.devices.read().await["roku.yn00ab123457"]
+                .snapshot
+                .device_info
+                .as_ref()
+                .is_some_and(|i| !i.ecp_control_enabled())
+        })
+        .await;
+        let (reply, rx) = oneshot::channel();
+        b.enqueue(
+            "roku.yn00ab123457",
+            json!({ "action": "home" }),
+            Some(reply),
+        )
+        .await;
+        rx.await.unwrap().unwrap_err();
+        let sent = |b: Arc<Bridge>| async move {
+            b.devices.read().await["roku.yn00ab123457"]
+                .alerts_sent
+                .clone()
+                .unwrap_or_default()
+        };
+        until("the alert", || async {
+            sent(b.clone()).await == ["ecp_control_disabled"]
+        })
+        .await;
+        r.refuse_keys.store(false, Ordering::SeqCst);
+        tx.send(Job::PollNow).await.unwrap();
+        until("the alert cleared", || async {
+            sent(b.clone()).await.is_empty()
+        })
+        .await;
+        assert!(!b.devices.read().await["roku.yn00ab123457"].control_refused);
     }
 
     /// M1: one that stops answering is offline with what it was doing
