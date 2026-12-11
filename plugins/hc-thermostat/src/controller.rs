@@ -1234,7 +1234,14 @@ impl Controller {
                     send = Some(w);
                 }
             }
-            Some(w) if now_on == Some(w) && !t.force => {
+            // As it should be, unless the opposite is still on its way: that
+            // is taken back (below), or a late echo of it would read as a
+            // hand flip and be left alone.
+            Some(w)
+                if now_on == Some(w)
+                    && !t.force
+                    && !(t.commanded == Some(!w) && !t.confirmed) =>
+            {
                 if observed == Some(w) {
                     t.commanded = Some(w);
                     t.confirmed = true;
@@ -3308,6 +3315,19 @@ actuator_device_id = "den_ac"
         assert_eq!(results(&fx), vec![("hvac_mode".to_string(), None)]);
         assert_eq!(c.t("g").cfg.mode, "heat");
         assert_eq!(c.t("g").cfg.max_run_secs(), 4 * 3600);
+    }
+
+    /// Asked to go on, the heater hasn't said so yet when the room is warm
+    /// enough again: the ON on its way is taken back with an OFF, so a switch
+    /// that carries it out late is not left running (its late "on" would
+    /// otherwise read as a hand flip and be left alone for the override).
+    #[test]
+    fn an_on_still_on_its_way_is_taken_back() {
+        let mut c = started(25.0);
+        let fx = c.take_effects();
+        assert_eq!(sent(&fx, "heater"), [true], "3 °C under 7 °C: heat");
+        temp(&mut c, "garage_temp", 8.0, 5);
+        assert_eq!(sent(&c.take_effects(), "heater"), [false]);
     }
 
     /// A run remembered from the last run (homeCore restarted while the
