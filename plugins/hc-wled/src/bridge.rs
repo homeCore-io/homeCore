@@ -45,6 +45,11 @@ pub async fn run(rt: Runtime, mut cmd_rx: mpsc::Receiver<(String, Value)>) {
     while let Some((hc_id, cmd)) = cmd_rx.recv().await {
         let Some(dev) = rt.device(&hc_id).cloned() else {
             warn!(hc_id, "Command for unknown device");
+            let said = plugin_sdk_rs::CommandResult::failed(
+                "not_found",
+                "This WLED isn't one the plugin looks after any more.",
+            );
+            let _ = rt.publisher.publish_command_result(&hc_id, &said).await;
             continue;
         };
         let rt = rt.clone();
@@ -52,8 +57,48 @@ pub async fn run(rt: Runtime, mut cmd_rx: mpsc::Receiver<(String, Value)>) {
             debug!(hc_id = %dev.device_id, cmd = ?cmd, "Executing command");
             if let Err(e) = handle_command(&rt, &dev, &cmd).await {
                 warn!(hc_id = %dev.device_id, error = %e, "Command failed");
+                // Said, so the rule run or person that sent it learns now. A
+                // command that worked is confirmed by the state published
+                // for it (`publish_now`).
+                let said = plugin_sdk_rs::CommandResult::failed(error_code(&e), format!("{e:#}"));
+                if let Err(e) = rt
+                    .publisher
+                    .publish_command_result(&dev.device_id, &said)
+                    .await
+                {
+                    debug!(hc_id = %dev.device_id, error = %e, "Could not publish the command result");
+                }
             }
         });
+    }
+}
+
+/// A command that can't be sent as asked: a word WLED doesn't take, or a
+/// value it can't.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The `cmd/result` code for why a command failed.
+pub fn error_code(e: &anyhow::Error) -> &'static str {
+    if e.downcast_ref::<Refused>().is_some() {
+        return "invalid_params";
+    }
+    let unreachable = e.chain().any(|c| {
+        c.downcast_ref::<reqwest::Error>()
+            .is_some_and(|r| r.is_connect() || r.is_timeout() || r.is_request())
+    });
+    if unreachable {
+        "unreachable"
+    } else {
+        "rejected"
     }
 }
 
@@ -214,11 +259,21 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
             if is_identify(cmd) {
                 return identify(rt, dev, &client, &strip, cmd).await;
             }
+            if let Some(why) = command::refused(cmd) {
+                return Err(Refused(why).into());
+            }
             match command::build(cmd, &strip) {
                 Some(b) => b,
                 None => {
-                    warn!(cmd = ?cmd, "No recognized fields in WLED command");
-                    return Ok(());
+                    let words: Vec<&str> = cmd
+                        .as_object()
+                        .map(|o| o.keys().map(String::as_str).collect())
+                        .unwrap_or_default();
+                    return Err(Refused(format!(
+                        "nothing here is something a WLED takes: {}",
+                        words.join(", ")
+                    ))
+                    .into());
                 }
             }
         }
@@ -683,6 +738,60 @@ mod tests {
         let up = wled.got_at("POST", "/upload");
         assert_eq!(up.len(), 1);
         assert!(up[0].text().contains("\"One\"") && up[0].text().contains("Evening"));
+    }
+
+    /// A command WLED can't be sent as asked fails, saying why, and nothing
+    /// of it is sent: the rule run that sent it learns now, not after
+    /// waiting for a confirmation that never comes.
+    #[tokio::test]
+    async fn a_command_with_a_value_it_cant_take_is_refused_and_says_why() {
+        let wled = crate::fake::FakeWled::start().await;
+        wled.answer("POST", "/json/state", 200, "{\"success\":true}");
+        let (rt, dev) = one_controller(&wled.host);
+        for (cmd, word) in [
+            (json!({"brightness_pct": "bright"}), "brightness_pct"),
+            (json!({"on": true, "brightness_pct": "bright"}), "brightness_pct"),
+            (json!({"on": "yes"}), "on"),
+            (json!({"color_rgb": "red"}), "color_rgb"),
+            (json!({"segment": "front", "effect_id": 2}), "segment"),
+            (json!({"effect_id": -3}), "effect_id"),
+            (json!({"nothing": 1}), "nothing"),
+        ] {
+            let e = handle_command(&rt, &dev, &cmd).await.unwrap_err();
+            assert!(e.to_string().contains(word), "{cmd}: {e}");
+            assert_eq!(error_code(&e), "invalid_params", "{cmd}");
+        }
+        assert!(wled.got_at("POST", "/json/state").is_empty());
+        // What it does take still goes.
+        for cmd in [
+            json!({"on": "toggle"}),
+            json!({"brightness_pct": "50"}),
+            json!({"segment": "1", "effect_id": 2}),
+        ] {
+            handle_command(&rt, &dev, &cmd).await.unwrap();
+        }
+        assert_eq!(wled.got_at("POST", "/json/state").len(), 3);
+    }
+
+    /// A controller that turns a command down fails it, as one not there.
+    #[tokio::test]
+    async fn a_command_the_controller_turns_down_fails() {
+        let wled = crate::fake::FakeWled::start().await;
+        wled.answer("POST", "/json/state", 400, "{\"error\":9}");
+        let (rt, dev) = one_controller(&wled.host);
+        let e = handle_command(&rt, &dev, &json!({"on": true}))
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&e), "rejected", "{e}");
+        let gone = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().to_string()
+        };
+        let (rt, dev) = one_controller(&gone);
+        let e = handle_command(&rt, &dev, &json!({"on": true}))
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&e), "unreachable", "{e}");
     }
 
     #[tokio::test]

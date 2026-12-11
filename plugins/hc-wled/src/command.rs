@@ -132,7 +132,15 @@ enum Kind {
 
 fn take(kind: Kind, v: &Value) -> Option<Value> {
     match kind {
-        Kind::Bool => v.as_bool().map(Value::Bool),
+        // WLED's effect defaults say an option as 0 or 1.
+        Kind::Bool => v
+            .as_bool()
+            .or_else(|| match v.as_u64() {
+                Some(0) => Some(false),
+                Some(1) => Some(true),
+                _ => None,
+            })
+            .map(Value::Bool),
         Kind::Byte => number(v).map(|n| json!(n.clamp(0.0, 255.0).round() as u64)),
         Kind::Pct => number(v).map(|p| json!(byte_of_pct(p))),
         Kind::Kelvin => number(v).map(|k| json!(cct_of_kelvin(k))),
@@ -204,6 +212,94 @@ fn segment_look(src: &Map<String, Value>) -> Map<String, Value> {
         seg.insert("col".into(), Value::Array(cols));
     }
     seg
+}
+
+/// The words that take a number (or a number as text), and those that take
+/// `true` or `false`, wherever a command may carry them.
+const NUMBERS: &[&str] = &[
+    "brightness_pct",
+    "transition_ms",
+    "transition",
+    "preset_id",
+    "playlist_id",
+    "main_segment",
+    "live_override",
+    "save_preset",
+    "delete_preset",
+];
+const BOOLS: &[&str] = &[
+    "sync_send",
+    "sync_receive",
+    "stop_live",
+    "next_in_playlist",
+    "audio",
+    "include_brightness",
+    "include_segments",
+    "selected_only",
+];
+
+/// Why `cmd` can't be sent as asked — a word given a value it doesn't take
+/// (`{"brightness_pct": "bright"}`, `{"on": "yes"}`) — or `None`. Such a
+/// value used to be passed over in silence, and the rest of the command
+/// sent without it.
+pub fn refused(cmd: &Value) -> Option<String> {
+    let src = cmd.as_object()?;
+    let wrong = |k: &str, v: &Value, what: &str| Some(format!("`{k}` takes {what}, not {v}"));
+    match src.get("on") {
+        None | Some(Value::Bool(_)) => {}
+        Some(Value::String(s)) if s == "toggle" => {}
+        Some(v) => return wrong("on", v, "true, false or \"toggle\""),
+    }
+    for k in NUMBERS {
+        if let Some(v) = src.get(*k) {
+            if number(v).is_none() {
+                return wrong(k, v, "a number");
+            }
+        }
+    }
+    for k in BOOLS {
+        if let Some(v) = src.get(*k) {
+            if !v.is_boolean() {
+                return wrong(k, v, "true or false");
+            }
+        }
+    }
+    match src.get("segment") {
+        None => {}
+        Some(Value::String(s)) if s == "all" || s == "selected" => {}
+        Some(v) if number(v).is_some_and(|n| n >= 0.0) => {}
+        Some(v) => return wrong("segment", v, "a segment's id, \"all\" or \"selected\""),
+    }
+    let mut looks = vec![src];
+    if let Some(list) = src.get("segments").and_then(Value::as_array) {
+        looks.extend(list.iter().filter_map(Value::as_object));
+    }
+    if let Some(add) = src.get("add_segment").and_then(Value::as_object) {
+        looks.push(add);
+    }
+    for look in looks {
+        for (ours, _, kind) in SEGMENT_KEYS {
+            if let Some(v) = look.get(*ours) {
+                if take(*kind, v).is_none() {
+                    let what = match kind {
+                        Kind::Bool => "true or false",
+                        Kind::Text => "text",
+                        Kind::Uint => "a number from 0",
+                        _ => "a number",
+                    };
+                    return wrong(ours, v, what);
+                }
+            }
+        }
+        for k in ["color_rgb", "color", "color2", "color3"] {
+            if let Some(v) = look.get(k) {
+                if colour(v).is_none() {
+                    return wrong(k, v, "a colour ({r, g, b}, [r, g, b] or \"#rrggbb\")");
+                }
+            }
+        }
+    }
+    None
 }
 
 fn number(v: &Value) -> Option<f64> {
@@ -499,6 +595,20 @@ mod tests {
         );
         let b = one(json!({"delete_segment": 1}));
         assert_eq!(b["seg"], json!([{"id": 1, "stop": 0}]));
+    }
+
+    /// Choosing an effect sends its defaults from the catalogue
+    /// (`catalog::effect`), where WLED's `o1=1` and `rev=0` are numbers: they
+    /// are its options, on or off, not values to pass over.
+    #[test]
+    fn an_effect_s_defaults_set_its_options() {
+        let cmd = json!({"segment": 0, "effect_id": 5, "effect_speed": 128, "option1": 1, "option2": 0, "reverse": 0});
+        assert!(refused(&cmd).is_none(), "{:?}", refused(&cmd));
+        assert_eq!(
+            one(cmd)["seg"],
+            json!([{"id": 0, "fx": 5, "sx": 128, "o1": true, "o2": false, "rev": false}])
+        );
+        assert!(refused(&json!({"option1": 2})).is_some());
     }
 
     #[test]
