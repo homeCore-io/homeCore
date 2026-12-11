@@ -259,6 +259,11 @@ pub fn choose_instance(
         }
         InstallAs::NewInstance => new_copy(),
         InstallAs::Default => {
+            // The id is a copy of another package (`plugin.hello-node-2` of
+            // `plugin.hello_node`): beside it, never over it.
+            if (known.package_of)(package).is_some_and(|p| p != package) {
+                return new_copy();
+            }
             match check_publisher(package, &(known.installed)(package), offered, replace) {
                 Ok(()) => Ok(package.to_string()),
                 // The same name from someone else: beside it, never over it.
@@ -316,6 +321,24 @@ pub fn install_from_archive(
     .context("parsing plugin.toml")?;
     if manifest.id.trim().is_empty() {
         bail!("plugin.toml: `id` is required");
+    }
+    // Each becomes one folder or file name under the install root, and the id
+    // the config file's name too: none may leave its folder, and the id must
+    // be its config file's name as it is, or it would share another plugin's.
+    if !plain_name(&manifest.id) || crate::plugin_config_store::slug(&manifest.id) != manifest.id {
+        bail!("plugin.toml: `id` {:?} is not a plugin id", manifest.id);
+    }
+    if !manifest.version.trim().is_empty() && !plain_name(&manifest.version) {
+        bail!(
+            "plugin.toml: `version` {:?} is not a version",
+            manifest.version
+        );
+    }
+    if !plain_name(&manifest.binary) {
+        bail!(
+            "plugin.toml: `binary` {:?} is not a file name",
+            manifest.binary
+        );
     }
     if let Some(expected) = origin.expected_id.as_deref() {
         if manifest.id != expected {
@@ -417,6 +440,16 @@ pub fn install_from_archive(
     };
 
     Ok(InstallOutcome { record, reinstall })
+}
+
+/// One file or folder name: no separator, not `.` or `..`.
+fn plain_name(s: &str) -> bool {
+    let mut parts = Path::new(s).components();
+    !s.contains(['/', '\\'])
+        && matches!(
+            (parts.next(), parts.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        )
 }
 
 fn unpack_tar_zst(archive: &Path, dest: &Path) -> Result<()> {
@@ -578,6 +611,61 @@ mod tests {
         let enc = tar.into_inner().unwrap();
         enc.finish().unwrap();
         archive
+    }
+
+    /// An artifact with this `plugin.toml` and an `hc-demo` binary.
+    fn archive_with(dir: &Path, manifest: &str) -> PathBuf {
+        let src = dir.join("odd-src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("plugin.toml"), manifest).unwrap();
+        std::fs::write(src.join("hc-demo"), b"#!/bin/sh\n").unwrap();
+        let archive = dir.join("odd.tar.zst");
+        let f = std::fs::File::create(&archive).unwrap();
+        let mut tar = tar::Builder::new(zstd::stream::write::Encoder::new(f, 0).unwrap());
+        for name in ["plugin.toml", "hc-demo"] {
+            tar.append_path_with_name(src.join(name), name).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+        archive
+    }
+
+    /// A manifest's id, version and binary become paths under the install
+    /// root and the config store; one that would leave its own folder, or
+    /// name another plugin's config file, is refused before anything is
+    /// written.
+    #[test]
+    fn a_manifest_cannot_name_another_plugin_s_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = ctx(tmp.path());
+        // Another plugin, installed.
+        let hue_bin = ctx.plugins_dir.join("plugin.hue/0.2.7/hc-demo");
+        std::fs::create_dir_all(hue_bin.parent().unwrap()).unwrap();
+        std::fs::write(&hue_bin, "hue").unwrap();
+        let cfg = ctx.config_plugins_dir.join("plugin.a_b.toml");
+        std::fs::create_dir_all(&ctx.config_plugins_dir).unwrap();
+        std::fs::write(&cfg, "[homecore]\nplugin_id = \"plugin.a_b\"\n").unwrap();
+
+        for manifest in [
+            // Into another plugin's version folder.
+            "id = \"plugin.demo\"\nversion = \"../plugin.hue/0.2.7\"\nbinary = \"hc-demo\"\n",
+            "id = \"plugin.demo/../plugin.hue\"\nversion = \"0.2.7\"\nbinary = \"hc-demo\"\n",
+            "id = \"..\"\nversion = \"plugin.hue/0.2.7\"\nbinary = \"hc-demo\"\n",
+            // The config store slugs ` ` to `_`: plugin.a_b's file and login.
+            "id = \"plugin.a b\"\nversion = \"1.0.0\"\nbinary = \"hc-demo\"\n",
+        ] {
+            let archive = archive_with(tmp.path(), manifest);
+            let got = install_from_archive(&archive, &ctx, &InstallOrigin::local(), &admit_any);
+            assert!(got.is_err(), "{manifest} was installed");
+            assert_eq!(
+                std::fs::read_to_string(&hue_bin).unwrap(),
+                "hue",
+                "{manifest}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&cfg).unwrap(),
+            "[homecore]\nplugin_id = \"plugin.a_b\"\n"
+        );
     }
 
     fn ctx(root: &Path) -> InstallContext {
@@ -759,6 +847,35 @@ mod tests {
         )
         .unwrap_err()
         .contains("not installed"));
+    }
+
+    /// A package whose id is already a copy of another package's
+    /// (`plugin.hello-node-2`, a copy of `plugin.hello_node`) goes beside
+    /// that copy, never over it.
+    #[test]
+    fn a_package_never_installs_over_another_package_s_copy() {
+        let local = InstallOrigin::local();
+        let installed = |id: &str| match id {
+            "plugin.hello_node" | "plugin.hello-node-2" => Installed::Pinned("local".into()),
+            _ => Installed::Nothing,
+        };
+        let package_of = |id: &str| match id {
+            "plugin.hello_node" | "plugin.hello-node-2" => Some("plugin.hello_node".to_string()),
+            _ => None,
+        };
+        let taken = |id: &str| package_of(id).is_some();
+        let k = known(&installed, &package_of, &taken);
+        let got = choose_instance(
+            "plugin.hello-node-2",
+            &InstallAs::Default,
+            false,
+            &k,
+            &local,
+            false,
+        )
+        .unwrap();
+        assert_ne!(got, "plugin.hello-node-2");
+        assert_eq!(got, "plugin.hello-node-2-2");
     }
 
     #[test]
