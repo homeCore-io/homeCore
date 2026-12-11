@@ -118,7 +118,26 @@ struct Known {
     caps_at: Option<chrono::DateTime<chrono::Utc>>,
     state: Option<State>,
     registered: bool,
+    /// The capabilities its schema was last drawn from.
+    schema_from: Option<Capabilities>,
     last_write: Option<std::time::Instant>,
+}
+
+impl Known {
+    /// What has to be sent for what Mysa describes now: `(register, schema)`.
+    /// The schema again whenever the capabilities it was drawn from change,
+    /// as they do when Mysa first describes a thermostat it didn't.
+    fn due(&mut self) -> (bool, bool) {
+        let first = !self.registered && self.caps.is_some();
+        if first {
+            self.registered = true;
+        }
+        let schema = self.caps.is_some() && self.schema_from != self.caps;
+        if schema {
+            self.schema_from = self.caps.clone();
+        }
+        (first, schema)
+    }
 }
 
 pub struct Runtime {
@@ -439,12 +458,10 @@ impl Runtime {
             if let Some(s) = state {
                 k.state = Some(s.clone());
             }
-            let first = !k.registered && k.caps.is_some();
-            if first {
-                k.registered = true;
-            }
-            (k.caps.clone(), first)
+            let due = k.due();
+            (k.caps.clone(), due)
         };
+        let (first_time, schema_due) = first_time;
         let Some(caps) = caps else {
             // Not drawn until it's known what it can do.
             return Ok(true);
@@ -466,10 +483,12 @@ impl Runtime {
                 )
                 .await?;
             self.publisher.subscribe_commands(&device_id).await?;
+            info!(device_id = %device_id, name = %name, "Registered a Mysa thermostat");
+        }
+        if schema_due {
             self.publisher
                 .register_device_schema(&device_id, &device::device_schema(&caps))
                 .await?;
-            info!(device_id = %device_id, name = %name, "Registered a Mysa thermostat");
         }
 
         if let Some(s) = state {
@@ -783,6 +802,25 @@ mod tests {
             retry_after: Some(Duration::from_secs(u64::MAX)),
         }));
         assert!(rt.waiting().is_some());
+    }
+
+    /// A thermostat Mysa didn't describe yet is registered read-only. When
+    /// Mysa describes it (the capabilities read every six hours), its schema
+    /// has to be sent again, or it stays read-only until a restart while the
+    /// "undescribed" notice says it is fine.
+    #[test]
+    fn a_schema_follows_what_mysa_describes() {
+        let mut k = Known {
+            caps: Some(Capabilities::default()),
+            ..Known::default()
+        };
+        assert_eq!(k.due(), (true, true), "first: register and describe");
+        assert_eq!(k.due(), (false, false), "nothing new");
+        k.caps = Some(serde_json::from_str(&crate::api::fixtures::baseboard_capabilities()).unwrap());
+        assert_eq!(k.due(), (false, true), "described now: the schema again");
+        assert_eq!(k.due(), (false, false));
+        let mut unknown = Known::default();
+        assert_eq!(unknown.due(), (false, false), "nothing to say yet");
     }
 
     #[test]
