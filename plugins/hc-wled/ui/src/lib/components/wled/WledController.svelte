@@ -12,7 +12,7 @@
 	import { ask } from '#lib/confirm.svelte.js';
 	import { lifecycle, runAction } from '#lib/pluginAdmin.js';
 	import { wledCatalogs } from '#lib/wledCatalog.svelte.js';
-	import { catalogStorage, presetsOf, WLED } from '#lib/wled.js';
+	import { catalogStorage, presetsOf, wledId } from '#lib/wled.js';
 	import type { Timer } from '#lib/wledSettings.js';
 	import WledSound from './WledSound.svelte';
 	import WledTimers from './WledTimers.svelte';
@@ -100,7 +100,7 @@
 	}
 	async function checkNow() {
 		fwMsg = 'Looking…';
-		const r = await runAction(WLED, 'check_firmware', { device_id: id });
+		const r = await runAction(wledId(), 'check_firmware', { device_id: id });
 		fwMsg = r.ok ? '' : r.error;
 		await loadFirmware();
 	}
@@ -125,7 +125,7 @@
 	let sections = $state<Sections | undefined>(undefined);
 	let settingsError = $state('');
 	async function loadSettings() {
-		const r = await runAction(WLED, 'get_settings', { device_id: id });
+		const r = await runAction(wledId(), 'get_settings', { device_id: id });
 		if (!r.ok) return void (settingsError = r.error);
 		if (r.data.kind === 'reply') sections = (r.data.reply as { sections?: Sections }).sections;
 	}
@@ -136,10 +136,10 @@
 	// ---- catalogue (admins) ----
 	let catMsg = $state('');
 	async function setCatalog(where: 'controller' | 'app') {
-		const r = await runAction(WLED, 'update_device', { device_id: id, catalog: where });
+		const r = await runAction(wledId(), 'update_device', { device_id: id, catalog: where });
 		if (!r.ok) return void (catMsg = r.error);
 		catMsg = 'Restarting the WLED plugin to take it…';
-		const l = await lifecycle(WLED, 'restart');
+		const l = await lifecycle(wledId(), 'restart');
 		catMsg = l.ok ? 'Saved.' : l.error;
 	}
 
@@ -157,7 +157,7 @@
 		void commands.act(id, 'restart');
 	}
 	async function backupAll() {
-		const r = await runAction(WLED, 'backup', { device_id: id });
+		const r = await runAction(wledId(), 'backup', { device_id: id });
 		if (!r.ok) return void (maintMsg = r.error);
 		if (r.data.kind !== 'reply') return;
 		const doc = (r.data.reply as { backup?: unknown }).backup;
@@ -185,7 +185,7 @@
 			}))
 		)
 			return;
-		const r = await runAction(WLED, 'restore', {
+		const r = await runAction(wledId(), 'restore', {
 			device_id: id,
 			backup: doc,
 			presets: false,

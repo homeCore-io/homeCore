@@ -21,7 +21,7 @@
 		paletteNames,
 		presetCss,
 		presetsOf,
-		WLED,
+		wledId,
 		type Catalog
 	} from '#lib/wled.js';
 
@@ -110,7 +110,7 @@
 	let copyTo = $state('');
 	let message = $state('');
 	async function backup() {
-		const r = await runAction(WLED, 'backup', { device_id: id });
+		const r = await runAction(wledId(), 'backup', { device_id: id });
 		if (!r.ok) return void (message = r.error);
 		if (r.data.kind !== 'reply') return;
 		const doc = (r.data.reply as { backup?: unknown }).backup;
@@ -137,7 +137,7 @@
 			}))
 		)
 			return;
-		const r = await runAction(WLED, 'restore', {
+		const r = await runAction(wledId(), 'restore', {
 			device_id: id,
 			backup: doc,
 			presets: true,
@@ -153,7 +153,7 @@
 		const here = oneTo === id;
 		const to = here ? device : others.find((o) => o.device_id === oneTo);
 		if (!to) return;
-		const r = await runAction(WLED, 'copy_preset', {
+		const r = await runAction(wledId(), 'copy_preset', {
 			from_device_id: id,
 			to_device_id: to.device_id,
 			preset_id: chosen.id
@@ -176,7 +176,7 @@
 			}))
 		)
 			return;
-		const r = await runAction(WLED, 'copy_presets', {
+		const r = await runAction(wledId(), 'copy_presets', {
 			from_device_id: id,
 			to_device_id: to.device_id
 		});
