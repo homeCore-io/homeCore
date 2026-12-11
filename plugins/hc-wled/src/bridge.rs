@@ -112,7 +112,12 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
         // own file editor writes. When the controller's settings are locked
         // with a PIN it can't be written, and the save is used instead.
         Some("save_playlist") => {
-            let mut file = client.get_presets().await.unwrap_or(json!({}));
+            // The whole file is written back: one that couldn't be read
+            // would be written back as only this playlist.
+            let mut file = client
+                .get_presets()
+                .await
+                .context("the controller's presets couldn't be read, so nothing was saved")?;
             let at = slot("slot")
                 .or_else(|| presets::free_slot(&file))
                 .context("every preset slot is taken")?;
@@ -608,6 +613,45 @@ mod tests {
 
     const PING: Duration = Duration::from_millis(50);
     const SILENT: Duration = Duration::from_millis(200);
+
+    /// A runtime with one controller, at `host`.
+    fn one_controller(host: &str) -> (Runtime, DeviceConfig) {
+        let mut cfg: crate::config::WledConfig = toml::from_str(&format!(
+            "[[devices]]\nhost = \"{host}\"\nhc_id = \"20500d54366c\"\nname = \"Porch\"\n"
+        ))
+        .unwrap();
+        cfg.devices[0].device_id = "wled.20500d54366c".into();
+        let rt = Runtime::new(
+            cfg.clone(),
+            "",
+            plugin_sdk_rs::DevicePublisher::test_instance("plugin.wled"),
+            plugin_sdk_rs::PluginNotices::test_instance(),
+        );
+        (rt, cfg.devices[0].clone())
+    }
+
+    /// Saving a playlist rewrites the whole presets file. When the file
+    /// can't be read, it must not be rewritten from nothing: every other
+    /// preset on the controller would be gone.
+    #[tokio::test]
+    async fn a_playlist_is_not_saved_over_presets_that_could_not_be_read() {
+        let wled = crate::fake::FakeWled::start().await;
+        wled.answer("GET", "/presets.json", 500, "{\"error\":\"busy\"}");
+        wled.answer("POST", "/upload", 200, "");
+        wled.answer("POST", "/json/state", 200, "{\"success\":true}");
+        let (rt, dev) = one_controller(&wled.host);
+        let cmd = json!({
+            "action": "save_playlist", "name": "Evening",
+            "playlist": {"steps": [{"preset_id": 1, "duration_s": 10}]}
+        });
+        assert!(handle_command(&rt, &dev, &cmd).await.is_err());
+        assert!(
+            wled.got_at("POST", "/upload").is_empty(),
+            "presets.json was rewritten: {:?}",
+            wled.got_at("POST", "/upload")
+        );
+        assert!(wled.got_at("POST", "/json/state").is_empty());
+    }
 
     #[tokio::test]
     async fn a_controller_that_never_answers_the_upgrade_is_given_up_on() {

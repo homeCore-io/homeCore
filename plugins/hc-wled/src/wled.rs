@@ -181,15 +181,10 @@ impl WledClient {
     /// `/presets.json` is the saved-presets file. Returns a JSON object
     /// keyed by preset id (`"1"`, `"2"`, …) where each entry contains
     /// the preset's name and the captured state.
+    /// An answer that isn't a success is an error, whatever its body: a busy
+    /// controller's `{"error": …}` is not its presets.
     pub async fn get_presets(&self) -> Result<Value> {
-        self.http
-            .get(format!("{}/presets.json", self.base))
-            .send()
-            .await
-            .context("GET /presets.json")?
-            .json()
-            .await
-            .context("parse /presets.json")
+        self.get_json("/presets.json").await
     }
 
     /// Reboot the WLED device. Uses the legacy URL API `/win&RB=1`
