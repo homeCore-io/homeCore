@@ -234,6 +234,35 @@ pub fn choose_instance(
     offered: &InstallOrigin,
     replace: bool,
 ) -> std::result::Result<String, anyhow::Error> {
+    let id = choose_any_instance(package, as_, single, known, offered, replace)?;
+    match instance_clash(&id, known.taken) {
+        Some(why) => Err(InstanceRefused(why).into()),
+        None => Ok(id),
+    }
+}
+
+/// Why `id` can't be a plugin's: it would share a device branch with core
+/// (`core`, `core.…`) or with a plugin already there under another spelling
+/// of the same instance (`hue` beside `plugin.hue`), and so its devices.
+pub fn instance_clash(id: &str, taken: &dyn Fn(&str) -> bool) -> Option<String> {
+    let instance = hc_types::device_id::instance_of(id);
+    if instance == "core" || id == "plugin.core" {
+        return Some(format!("{id} is a name of homeCore's own; refused"));
+    }
+    [instance.to_string(), format!("plugin.{instance}")]
+        .into_iter()
+        .find(|other| other != id && taken(other))
+        .map(|other| format!("{id} would share {other}'s devices; refused"))
+}
+
+fn choose_any_instance(
+    package: &str,
+    as_: &InstallAs,
+    single: bool,
+    known: &Instances<'_>,
+    offered: &InstallOrigin,
+    replace: bool,
+) -> std::result::Result<String, anyhow::Error> {
     let new_copy = || -> std::result::Result<String, anyhow::Error> {
         if single {
             return Err(InstanceRefused(format!(
@@ -281,7 +310,7 @@ pub fn next_instance_id(package: &str, taken: &dyn Fn(&str) -> bool) -> Option<S
     let base = hc_types::device_id::instance_of(package).replace('_', "-");
     (2..100)
         .map(|n| format!("{base}-{n}"))
-        .filter(|instance| hc_types::device_id::valid_instance(instance))
+        .filter(|instance| hc_types::device_id::valid_instance(instance) && !taken(instance))
         .map(|instance| format!("plugin.{instance}"))
         .find(|id| !taken(id))
 }
@@ -876,6 +905,42 @@ mod tests {
         .unwrap();
         assert_ne!(got, "plugin.hello-node-2");
         assert_eq!(got, "plugin.hello-node-2-2");
+    }
+
+    /// A plugin id that would share a device branch, core's or another
+    /// plugin's, is refused: its devices would be theirs.
+    #[test]
+    fn an_id_sharing_a_branch_is_refused() {
+        let local = InstallOrigin::local();
+        let installed = |id: &str| match id {
+            "plugin.hue" | "wled" => Installed::Pinned("local".into()),
+            _ => Installed::Nothing,
+        };
+        let package_of = |id: &str| matches!(id, "plugin.hue" | "wled").then(|| id.to_string());
+        let taken = |id: &str| package_of(id).is_some();
+        let k = known(&installed, &package_of, &taken);
+        let choose = |package: &str| {
+            choose_instance(package, &InstallAs::Default, false, &k, &local, false)
+                .map_err(|e| e.to_string())
+        };
+        for clash in [
+            "plugin.core",
+            "core",
+            "core.glue",
+            "core.x",
+            "hue",
+            "plugin.wled",
+        ] {
+            assert!(choose(clash).is_err(), "{clash} was installed");
+        }
+        assert_eq!(choose("plugin.hue").unwrap(), "plugin.hue");
+        assert_eq!(choose("plugin.sonos").unwrap(), "plugin.sonos");
+        // A copy skips a number another spelling has.
+        let taken = |id: &str| id == "hue-2";
+        assert_eq!(
+            next_instance_id("plugin.hue", &taken).as_deref(),
+            Some("plugin.hue-3")
+        );
     }
 
     #[test]

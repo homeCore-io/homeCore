@@ -26,10 +26,16 @@ pub const DEVICE_WRITES: [&str; 6] = [
 ];
 
 /// The instance a plugin id names: `plugin.hue` → `hue`, `core.glue` and
-/// `core.mode` → `core`; anything else as it is.
+/// `core.mode` → `core`; anything else as it is. A plugin is never `core`:
+/// `plugin.core` names no instance (it stays as it is, which is none), so it
+/// gets no branch and owns no device id.
 pub fn instance_of(plugin_id: &str) -> &str {
     if let Some(rest) = plugin_id.strip_prefix("plugin.") {
-        rest
+        if rest == "core" {
+            plugin_id
+        } else {
+            rest
+        }
     } else if plugin_id == "core" || plugin_id.starts_with("core.") {
         "core"
     } else {
@@ -235,6 +241,9 @@ mod tests {
         assert_eq!(instance_of("core.glue"), "core");
         assert_eq!(instance_of("core.mode"), "core");
         assert_eq!(instance_of("hue"), "hue");
+        // Core's branch is core's own.
+        assert_eq!(instance_of("plugin.core"), "plugin.core");
+        assert_eq!(device_id_for("plugin.core", "x"), None);
     }
 
     #[test]
