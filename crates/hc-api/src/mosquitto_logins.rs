@@ -28,6 +28,20 @@
 //!
 //! Clients homeCore made carry a `textname` starting `homeCore:`, so a start
 //! can tell them from the broker's own and remove the ones no longer wanted.
+//!
+//! **A start changes only what differs.** On Mosquitto, changing a role
+//! disconnects every login holding it and changing a client disconnects that
+//! client, even when nothing in it changed. So a start reads the broker's
+//! roles and clients and sends only what is missing or different. A plugin
+//! login's `textdescription` keeps an Argon2 hash of the password core put
+//! there: the broker keeps only its own hash, which core can't compare with.
+//!
+//! Plugin and runtime logins are pinned to their own client id (dynamic
+//! security's `clientid`), so a plugin's login can't connect as another
+//! plugin and push it off. That doesn't stop a login *without* a pinned
+//! client id (a device login) from taking a plugin's: Mosquitto has no
+//! per-client-id check of its own short of `use_username_as_clientid`, which
+//! would also stop core's own take-over (it connects as other ids).
 //! Core keeps only hashes of runtime and device-login secrets, so those can
 //! be put in Mosquitto only when they are made; one missing at start is
 //! reported, and a new key fixes it.
@@ -192,6 +206,132 @@ fn made_by_us(textname: Option<&str>) -> bool {
     textname.is_some_and(|t| t.starts_with(MADE_BY_US))
 }
 
+/// The client id a login is pinned to: its own name, for a plugin or a
+/// runtime (every SDK connects as its plugin id); none for a device login,
+/// which connects with whatever id the device has.
+fn pinned_client_id(user: &str, kind: Kind) -> Option<&str> {
+    match kind {
+        Kind::Plugin | Kind::Runtime => Some(user),
+        Kind::DeviceLogin => None,
+    }
+}
+
+/// What a plugin login's `textdescription` keeps: a hash of the password
+/// core put there, to tell at the next start whether it is still that one.
+const PASSWORD_CHECK: &str = "homeCore password check: ";
+
+fn password_check(password: &str) -> Option<String> {
+    match hc_auth::api_key::hash_token(password) {
+        Ok(h) => Some(format!("{PASSWORD_CHECK}{h}")),
+        Err(e) => {
+            warn!(error = %e, "Mosquitto logins: can't hash a password check");
+            None
+        }
+    }
+}
+
+/// Whether `description` says the login's password is `password`.
+fn password_matches(password: &str, description: Option<&str>) -> bool {
+    description
+        .and_then(|d| d.strip_prefix(PASSWORD_CHECK))
+        .is_some_and(|h| hc_auth::api_key::verify_token(password, h))
+}
+
+/// A login as the broker has it (`getClient` / `listClients` verbose).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Held {
+    textname: Option<String>,
+    textdescription: Option<String>,
+    clientid: Option<String>,
+    /// (role, priority), sorted; -1 for none given, as Mosquitto keeps it.
+    roles: Vec<(String, i64)>,
+}
+
+impl Held {
+    fn from_json(c: &Value) -> Self {
+        let text = |k: &str| c[k].as_str().filter(|t| !t.is_empty()).map(str::to_string);
+        Self {
+            textname: text("textname"),
+            textdescription: text("textdescription"),
+            clientid: text("clientid"),
+            roles: role_set(c["roles"].as_array().map(Vec::as_slice).unwrap_or(&[])),
+        }
+    }
+
+    fn text(&self) -> &str {
+        self.textname.as_deref().unwrap_or_default()
+    }
+}
+
+fn role_set(roles: &[Value]) -> Vec<(String, i64)> {
+    let mut set: Vec<(String, i64)> = roles
+        .iter()
+        .filter_map(|r| {
+            let name = r["rolename"].as_str()?;
+            Some((name.to_string(), r["priority"].as_i64().unwrap_or(-1)))
+        })
+        .collect();
+    set.sort();
+    set
+}
+
+/// A role's permissions, comparable whatever order the broker lists them in.
+fn acl_set(acls: &[Value]) -> Vec<(String, String, i64, bool)> {
+    let mut set: Vec<(String, String, i64, bool)> = acls
+        .iter()
+        .map(|a| {
+            (
+                a["acltype"].as_str().unwrap_or_default().to_string(),
+                a["topic"].as_str().unwrap_or_default().to_string(),
+                a["priority"].as_i64().unwrap_or(0),
+                a["allow"].as_bool().unwrap_or(false),
+            )
+        })
+        .collect();
+    set.sort();
+    set
+}
+
+/// The broker's roles, by name, with their permissions.
+type Roles = HashMap<String, Vec<Value>>;
+
+/// A role as it should be, given what the broker has: made when missing,
+/// changed only when its permissions differ (a change disconnects every
+/// login holding it).
+fn ensure_role(name: &str, acls: Vec<Value>, roles: &Roles) -> Vec<Value> {
+    match roles.get(name) {
+        None => put_role(name, acls).to_vec(),
+        Some(have) if acl_set(have) == acl_set(&acls) => Vec::new(),
+        Some(_) => vec![json!({ "command": "modifyRole", "rolename": name, "acls": acls })],
+    }
+}
+
+/// A login as it should be, given what the broker has: made when missing,
+/// changed only when it differs (a change disconnects it). `password: None`
+/// keeps the one it has.
+fn ensure_client(
+    user: &str,
+    password: Option<&str>,
+    kind: Kind,
+    roles: Vec<Value>,
+    have: Option<&Held>,
+) -> Vec<Value> {
+    let Some(have) = have else {
+        return put_client(user, password, kind, roles);
+    };
+    let same = have.text() == kind.textname()
+        && pinned_client_id(user, kind).is_none_or(|c| have.clientid.as_deref() == Some(c))
+        && have.roles == role_set(&roles)
+        && password.is_none_or(|p| password_matches(p, have.textdescription.as_deref()));
+    if same {
+        return Vec::new();
+    }
+    put_client(user, password, kind, roles)
+        .into_iter()
+        .filter(|c| c["command"] == "modifyClient")
+        .collect()
+}
+
 fn harmless(error: &str) -> bool {
     error.contains("already exists") || error.contains("not found")
 }
@@ -321,11 +461,9 @@ impl MosquittoLogins {
         matches!(answer.first(), Some(Some(a)) if a.get("error").is_none())
     }
 
-    /// Whether `user` is a login in the broker that homeCore didn't make,
-    /// which core must neither change nor delete: a device login named
-    /// `admin` would otherwise take over Mosquitto's own admin. `None` when
-    /// the broker doesn't answer, since then it can't be told.
-    async fn foreign(&self, user: &str) -> Option<bool> {
+    /// `user`'s login in the broker: `Some(None)` when there is none, `None`
+    /// when the broker doesn't answer, since then it can't be told.
+    async fn client(&self, user: &str) -> Option<Option<Held>> {
         let answer = self
             .send(
                 vec![json!({ "command": "getClient", "username": user })],
@@ -341,11 +479,18 @@ impl MosquittoLogins {
             );
             return None;
         };
-        let foreign = match a["data"]["client"].as_object() {
-            // Not there: homeCore may make it.
-            None => false,
-            Some(c) => !made_by_us(c.get("textname").and_then(Value::as_str)),
-        };
+        let c = &a["data"]["client"];
+        Some(c.is_object().then(|| Held::from_json(c)))
+    }
+
+    /// Whether `user` is a login in the broker that homeCore didn't make,
+    /// which core must neither change nor delete: a device login named
+    /// `admin` would otherwise take over Mosquitto's own admin. `None` when
+    /// the broker doesn't answer, since then it can't be told.
+    async fn foreign(&self, user: &str) -> Option<bool> {
+        let held = self.client(user).await?;
+        // Not there: homeCore may make it.
+        let foreign = held.is_some_and(|c| !made_by_us(c.textname.as_deref()));
         if foreign {
             warn!(
                 user,
@@ -358,31 +503,44 @@ impl MosquittoLogins {
 
     /// The logins in the broker: the ones homeCore made, by kind (with
     /// Mosquitto's demo login, which it removes), and the names of the rest,
-    /// which it never touches.
-    async fn logins(&self) -> Option<(HashMap<String, String>, BTreeSet<String>)> {
-        let answer = self
+    /// which it never touches; and the broker's roles.
+    async fn logins(&self) -> Option<(HashMap<String, Held>, BTreeSet<String>, Roles)> {
+        let mut answers = self
             .send(
-                vec![json!({ "command": "listClients", "verbose": true })],
+                vec![
+                    json!({ "command": "listClients", "verbose": true }),
+                    json!({ "command": "listRoles", "verbose": true }),
+                ],
                 Duration::from_secs(5),
             )
             .await
-            .pop()
-            .flatten()?;
+            .into_iter();
+        let (clients, roles) = (answers.next().flatten()?, answers.next().flatten()?);
         let mut ours = HashMap::new();
         let mut theirs = BTreeSet::new();
-        for c in answer["data"]["clients"].as_array()? {
+        for c in clients["data"]["clients"].as_array()? {
             let Some(name) = c["username"].as_str() else {
                 continue;
             };
-            let text = c["textname"].as_str();
+            let held = Held::from_json(c);
+            let text = held.textname.as_deref();
             let demo = name == DEMO_CLIENT && text.is_some_and(|t| t.starts_with(DEMO_TEXT));
             if made_by_us(text) || demo {
-                ours.insert(name.to_string(), text.unwrap_or_default().to_string());
+                ours.insert(name.to_string(), held);
             } else {
                 theirs.insert(name.to_string());
             }
         }
-        Some((ours, theirs))
+        let roles = roles["data"]["roles"]
+            .as_array()?
+            .iter()
+            .filter_map(|r| {
+                let name = r["rolename"].as_str()?;
+                let acls = r["acls"].as_array().cloned().unwrap_or_default();
+                Some((name.to_string(), acls))
+            })
+            .collect();
+        Some((ours, theirs, roles))
     }
 
     /// Bring the broker in line with homeCore at start: the shared roles,
@@ -399,19 +557,29 @@ impl MosquittoLogins {
         runtimes: Option<Vec<String>>,
         device_logins: Option<Vec<String>>,
     ) -> bool {
-        let Some((existing, theirs)) = self.logins().await else {
+        let Some((existing, theirs, roles)) = self.logins().await else {
             warn!("Mosquitto logins: the broker did not list its logins; not reconciled");
             return false;
         };
-        let Plan {
+        // Checking each plugin's password against its hash is CPU work.
+        let plan = tokio::task::spawn_blocking(move || {
+            plan_reconcile(&existing, &theirs, &roles, plugins, runtimes, device_logins)
+        })
+        .await;
+        let Ok(Plan {
             commands,
             plugins,
             runtimes,
             device_logins,
             missing,
             missing_runtimes,
-        } = plan_reconcile(&existing, &theirs, plugins, runtimes, device_logins);
-        let ok = self.apply("reconcile", commands).await;
+        }) = plan
+        else {
+            warn!("Mosquitto logins: planning the reconcile failed; not reconciled");
+            return false;
+        };
+        // Nothing differs: nothing is sent, so no one is disconnected.
+        let ok = commands.is_empty() || self.apply("reconcile", commands).await;
         info!(
             plugins,
             runtimes, device_logins, ok, "Mosquitto logins: the broker matches homeCore"
@@ -599,14 +767,23 @@ impl MosquittoLogins {
             Some(true) => return true,
             Some(false) => {}
         }
-        let mut commands = Vec::new();
-        commands.extend(put_role(&plugin_role(id), plugin_acls(id)));
-        commands.extend(put_client(
-            id,
-            Some(password),
-            kind,
-            plugin_client_roles(id),
-        ));
+        let (id_, password_) = (id.to_string(), password.to_string());
+        // The password check is an Argon2 hash: CPU work.
+        let Ok(commands) = tokio::task::spawn_blocking(move || {
+            let mut commands = Vec::new();
+            commands.extend(put_role(&plugin_role(&id_), plugin_acls(&id_)));
+            commands.extend(put_client(
+                &id_,
+                Some(&password_),
+                kind,
+                plugin_client_roles(&id_),
+            ));
+            commands
+        })
+        .await
+        else {
+            return false;
+        };
         self.apply("plugin login", commands).await
     }
 
@@ -633,8 +810,29 @@ impl MosquittoLogins {
         if !self.is_on() {
             return;
         }
-        if self.foreign(user).await != Some(false) {
+        let Some(held) = self.client(user).await else {
             return;
+        };
+        match held.as_ref().map(Held::text) {
+            Some(t) if !made_by_us(Some(t)) => {
+                warn!(
+                    user,
+                    "Mosquitto logins: a login of this name is in the broker and homeCore \
+                     didn't make it, so it is left alone. Rename one of them."
+                );
+                return;
+            }
+            // A device login made before a plugin took its name gives way
+            // to the plugin, as at start: a reset must not take its login.
+            Some(t) if t == Kind::Plugin.textname() || t == Kind::Runtime.textname() => {
+                warn!(
+                    user,
+                    "Mosquitto logins: this name is a plugin's login in the broker, so the \
+                     device login is not put there. Give the device a login of another name."
+                );
+                return;
+            }
+            _ => {}
         }
         let roles = vec![json!({ "rolename": DEVICE_LOGIN })];
         self.apply(
@@ -671,12 +869,15 @@ struct Plan {
 }
 
 /// The commands that bring the broker in line with homeCore, given the
-/// logins in it: `existing` (homeCore's, name → textname) and `theirs`.
+/// logins in it: `existing` (homeCore's) and `theirs`, and its `roles`.
+/// Only what is missing or differs is sent: on Mosquitto a role or login
+/// changed, even to what it was, disconnects whoever holds it.
 /// `None` runtimes or device logins: core couldn't read them, so those in
 /// the broker are kept as they are.
 fn plan_reconcile(
-    existing: &HashMap<String, String>,
+    existing: &HashMap<String, Held>,
     theirs: &BTreeSet<String>,
+    roles: &Roles,
     plugins: Vec<(String, String)>,
     runtimes: Option<Vec<String>>,
     device_logins: Option<Vec<String>>,
@@ -723,30 +924,38 @@ fn plan_reconcile(
         .collect();
 
     let mut commands = Vec::new();
-    commands.extend(put_role(DEVICES_READ, devices_read_acls()));
-    commands.extend(put_role(DEVICE_LOGIN, device_login_acls()));
+    commands.extend(ensure_role(DEVICES_READ, devices_read_acls(), roles));
+    commands.extend(ensure_role(DEVICE_LOGIN, device_login_acls(), roles));
     for id in &all {
-        commands.extend(put_role(&plugin_role(id), plugin_acls(id)));
+        commands.extend(ensure_role(&plugin_role(id), plugin_acls(id), roles));
     }
     for (id, password) in &plugins {
-        commands.extend(put_client(
+        commands.extend(ensure_client(
             id,
             Some(password),
             Kind::Plugin,
             plugin_client_roles(id),
+            existing.get(id),
         ));
     }
     for id in &runtimes {
-        commands.extend(put_client(id, None, Kind::Runtime, plugin_client_roles(id)));
+        commands.extend(ensure_client(
+            id,
+            None,
+            Kind::Runtime,
+            plugin_client_roles(id),
+            existing.get(id),
+        ));
     }
     let mut missing = Vec::new();
     for user in &device_logins {
-        if existing.contains_key(user) {
-            commands.extend(put_client(
+        if let Some(have) = existing.get(user) {
+            commands.extend(ensure_client(
                 user,
                 None,
                 Kind::DeviceLogin,
                 vec![json!({ "rolename": DEVICE_LOGIN })],
+                Some(have),
             ));
         } else {
             missing.push(user.clone());
@@ -758,7 +967,8 @@ fn plan_reconcile(
         .map(String::as_str)
         .chain(device_logins.iter().map(String::as_str))
         .collect();
-    for (name, text) in existing {
+    for (name, held) in existing {
+        let text = held.text();
         if wanted.contains(name.as_str()) || unread(text) {
             continue;
         }
@@ -769,12 +979,17 @@ fn plan_reconcile(
     }
     // TRANSITION(plugin-identity): the per-device layout's roles. Deleting
     // a role a login holds disconnects it once; this layout never changes
-    // per device, so that is the last time. "not found" once they are gone.
-    commands.push(json!({ "command": "deleteRole", "rolename": LEGACY_DEVICES_ANY }));
-    for (name, text) in existing {
-        if text == Kind::Plugin.textname() || text == Kind::Runtime.textname() {
-            commands.push(json!({ "command": "deleteRole", "rolename": owned_role(name) }));
-        }
+    // per device, so that is the last time. Only while they are there.
+    let legacy = std::iter::once(LEGACY_DEVICES_ANY.to_string()).chain(
+        existing
+            .iter()
+            .filter(|(_, h)| {
+                h.text() == Kind::Plugin.textname() || h.text() == Kind::Runtime.textname()
+            })
+            .map(|(name, _)| owned_role(name)),
+    );
+    for role in legacy.filter(|r| roles.contains_key(r)) {
+        commands.push(json!({ "command": "deleteRole", "rolename": role }));
     }
     Plan {
         commands,
@@ -796,9 +1011,18 @@ fn put_client(user: &str, password: Option<&str>, kind: Kind, roles: Vec<Value>)
         "command": "modifyClient", "username": user,
         "textname": kind.textname(), "roles": roles,
     });
+    if let Some(c) = pinned_client_id(user, kind) {
+        create["clientid"] = json!(c);
+        modify["clientid"] = json!(c);
+    }
     if let Some(p) = password {
         create["password"] = json!(p);
         modify["password"] = json!(p);
+        // Only a plugin's password is known again at the next start.
+        if let Some(check) = (kind == Kind::Plugin).then(|| password_check(p)).flatten() {
+            create["textdescription"] = json!(check);
+            modify["textdescription"] = json!(check);
+        }
     }
     match password {
         Some(_) => vec![create, modify],
@@ -907,6 +1131,240 @@ mod tests {
             .all(|a| a["topic"] == "homecore/#" && a["priority"] == 1));
     }
 
+    fn held(kind: Kind) -> Held {
+        Held {
+            textname: Some(kind.textname().into()),
+            ..Held::default()
+        }
+    }
+
+    /// A stand-in for Mosquitto's dynamic security: what the commands leave
+    /// there, and whom they disconnect. As 2.1.4 does: a role changed or
+    /// deleted disconnects every login holding it, a login changed or deleted
+    /// disconnects it, whether or not anything in it changed.
+    #[derive(Default)]
+    struct FakeDynsec {
+        clients: HashMap<String, Value>,
+        roles: Roles,
+    }
+
+    impl FakeDynsec {
+        fn holders(&self, role: &str) -> Vec<String> {
+            self.clients
+                .iter()
+                .filter(|(_, c)| {
+                    c["roles"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|r| r["rolename"] == role)
+                })
+                .map(|(n, _)| n.clone())
+                .collect()
+        }
+
+        /// Run commands; the logins they disconnected.
+        fn run(&mut self, commands: &[Value]) -> BTreeSet<String> {
+            let mut kicked = BTreeSet::new();
+            for c in commands {
+                let role = c["rolename"].as_str().unwrap_or_default().to_string();
+                let user = c["username"].as_str().unwrap_or_default().to_string();
+                let acls = || c["acls"].as_array().cloned().unwrap_or_default();
+                match c["command"].as_str().unwrap() {
+                    "createRole" => {
+                        self.roles.entry(role).or_insert_with(acls);
+                    }
+                    "modifyRole" => {
+                        if self.roles.contains_key(&role) {
+                            self.roles.insert(role.clone(), acls());
+                            kicked.extend(self.holders(&role));
+                        }
+                    }
+                    "deleteRole" => {
+                        if self.roles.remove(&role).is_some() {
+                            kicked.extend(self.holders(&role));
+                        }
+                    }
+                    "createClient" => {
+                        self.clients.entry(user).or_insert_with(|| c.clone());
+                    }
+                    "modifyClient" => {
+                        if let Some(have) = self.clients.get_mut(&user) {
+                            for k in [
+                                "textname",
+                                "textdescription",
+                                "clientid",
+                                "roles",
+                                "password",
+                            ] {
+                                if !c[k].is_null() {
+                                    have[k] = c[k].clone();
+                                }
+                            }
+                            kicked.insert(user);
+                        }
+                    }
+                    "deleteClient" => {
+                        if self.clients.remove(&user).is_some() {
+                            kicked.insert(user);
+                        }
+                    }
+                    other => panic!("unexpected {other}"),
+                }
+            }
+            kicked
+        }
+
+        /// What `logins()` reads from it.
+        fn listing(&self) -> (HashMap<String, Held>, BTreeSet<String>, Roles) {
+            let mut ours = HashMap::new();
+            let mut theirs = BTreeSet::new();
+            for (name, c) in &self.clients {
+                let h = Held::from_json(c);
+                if made_by_us(h.textname.as_deref()) {
+                    ours.insert(name.clone(), h);
+                } else {
+                    theirs.insert(name.clone());
+                }
+            }
+            (ours, theirs, self.roles.clone())
+        }
+
+        fn reconcile(&mut self, plugins: &[(&str, &str)]) -> (Plan, BTreeSet<String>) {
+            let (ours, theirs, roles) = self.listing();
+            let plan = plan_reconcile(
+                &ours,
+                &theirs,
+                &roles,
+                plugins
+                    .iter()
+                    .map(|(i, p)| (i.to_string(), p.to_string()))
+                    .collect(),
+                Some(vec!["plugin.rt1".into()]),
+                Some(vec!["tasmota-plug".into()]),
+            );
+            let kicked = self.run(&plan.commands);
+            (plan, kicked)
+        }
+    }
+
+    /// A broker holding a runtime and a device login, as minted (core can't
+    /// make them again at start: it keeps only hashes).
+    fn broker_with_minted_logins() -> FakeDynsec {
+        let mut b = FakeDynsec::default();
+        let mut minted = put_role(DEVICE_LOGIN, device_login_acls()).to_vec();
+        minted.extend(put_role(
+            &plugin_role("plugin.rt1"),
+            plugin_acls("plugin.rt1"),
+        ));
+        minted.extend(put_client(
+            "plugin.rt1",
+            Some("key"),
+            Kind::Runtime,
+            plugin_client_roles("plugin.rt1"),
+        ));
+        minted.extend(put_client(
+            "tasmota-plug",
+            Some("pw"),
+            Kind::DeviceLogin,
+            vec![json!({ "rolename": DEVICE_LOGIN })],
+        ));
+        b.run(&minted);
+        b
+    }
+
+    /// Every start used to send every role and login again; on Mosquitto
+    /// that disconnects every plugin, runtime and device login, at each
+    /// start and again at each retry of a reconcile. A start with nothing
+    /// changed sends nothing now.
+    #[test]
+    fn a_start_with_nothing_changed_disconnects_no_one() {
+        let plugins = [("plugin.hue", "huepw"), ("plugin.wled", "wledpw")];
+        let mut broker = broker_with_minted_logins();
+        let (first, _) = broker.reconcile(&plugins);
+        assert_eq!(
+            (first.plugins, first.runtimes, first.device_logins),
+            (2, 1, 1)
+        );
+
+        // What a start used to send: every role and login put again.
+        let mut every = FakeDynsec {
+            clients: broker.clients.clone(),
+            roles: broker.roles.clone(),
+        };
+        let mut again = put_role(DEVICES_READ, devices_read_acls()).to_vec();
+        for (id, pw) in plugins {
+            again.extend(put_role(&plugin_role(id), plugin_acls(id)));
+            again.extend(put_client(
+                id,
+                Some(pw),
+                Kind::Plugin,
+                plugin_client_roles(id),
+            ));
+        }
+        assert!(
+            every.run(&again).len() >= 3,
+            "putting a role or login again disconnects its holders"
+        );
+
+        // The next start: nothing differs, nothing is sent.
+        let (second, kicked) = broker.reconcile(&plugins);
+        assert!(second.commands.is_empty(), "{:#?}", second.commands);
+        assert!(kicked.is_empty());
+
+        // The broker lists permissions in its own order: still the same.
+        broker
+            .roles
+            .get_mut(&plugin_role("plugin.hue"))
+            .unwrap()
+            .reverse();
+        assert!(broker.reconcile(&plugins).0.commands.is_empty());
+
+        // A changed password changes that login, and disconnects only it.
+        let (third, kicked) = broker.reconcile(&[("plugin.hue", "new"), ("plugin.wled", "wledpw")]);
+        assert_eq!(kicked, BTreeSet::from(["plugin.hue".to_string()]));
+        assert_eq!(third.commands.len(), 1);
+        assert_eq!(third.commands[0]["command"], "modifyClient");
+
+        // A role someone changed by hand is put back, and only it.
+        broker.roles.insert(
+            DEVICE_LOGIN.into(),
+            vec![acl("publishClientSend", "#", true)],
+        );
+        let (fourth, kicked) =
+            broker.reconcile(&[("plugin.hue", "new"), ("plugin.wled", "wledpw")]);
+        assert_eq!(fourth.commands.len(), 1);
+        assert_eq!(fourth.commands[0]["rolename"], DEVICE_LOGIN);
+        assert_eq!(kicked, BTreeSet::from(["tasmota-plug".to_string()]));
+    }
+
+    /// A plugin or runtime login can connect only as its own client id, so
+    /// it can't push another plugin off by connecting as it. A device keeps
+    /// whatever id it has.
+    #[test]
+    fn plugin_and_runtime_logins_are_pinned_to_their_own_client_id() {
+        let mut broker = broker_with_minted_logins();
+        broker.reconcile(&[("plugin.hue", "huepw")]);
+        let id = |u: &str| broker.clients[u]["clientid"].clone();
+        assert_eq!(id("plugin.hue"), "plugin.hue");
+        assert_eq!(id("plugin.rt1"), "plugin.rt1");
+        assert!(id("tasmota-plug").is_null());
+
+        // A login made before pinning is pinned at the next start, once.
+        broker.clients.get_mut("plugin.hue").unwrap()["clientid"] = Value::Null;
+        let (plan, kicked) = broker.reconcile(&[("plugin.hue", "huepw")]);
+        assert_eq!(kicked, BTreeSet::from(["plugin.hue".to_string()]));
+        assert_eq!(
+            last_modify(&plan, "plugin.hue").unwrap()["clientid"],
+            "plugin.hue"
+        );
+        assert!(broker
+            .reconcile(&[("plugin.hue", "huepw")])
+            .0
+            .commands
+            .is_empty());
+    }
+
     /// The last modifyClient of `user` in a plan: what the login is left as.
     fn last_modify<'a>(plan: &'a Plan, user: &str) -> Option<&'a Value> {
         plan.commands
@@ -919,11 +1377,11 @@ mod tests {
     /// broker login stays the plugin's, with its roles and password.
     #[test]
     fn a_device_login_under_a_plugins_name_gives_way_to_the_plugin() {
-        let existing =
-            HashMap::from([("zwave-js".to_string(), Kind::Plugin.textname().to_string())]);
+        let existing = HashMap::from([("zwave-js".to_string(), held(Kind::Plugin))]);
         let plan = plan_reconcile(
             &existing,
             &BTreeSet::new(),
+            &Roles::new(),
             vec![("zwave-js".into(), "pw".into())],
             Some(vec![]),
             Some(vec!["zwave-js".into()]),
@@ -942,20 +1400,12 @@ mod tests {
     #[test]
     fn logins_core_could_not_read_are_kept_in_the_broker() {
         let existing = HashMap::from([
-            (
-                "tasmota-plug".to_string(),
-                Kind::DeviceLogin.textname().to_string(),
-            ),
-            (
-                "plugin.python-rt1".to_string(),
-                Kind::Runtime.textname().to_string(),
-            ),
-            (
-                "plugin.old".to_string(),
-                Kind::Plugin.textname().to_string(),
-            ),
+            ("tasmota-plug".to_string(), held(Kind::DeviceLogin)),
+            ("plugin.python-rt1".to_string(), held(Kind::Runtime)),
+            ("plugin.old".to_string(), held(Kind::Plugin)),
         ]);
-        let plan = plan_reconcile(&existing, &BTreeSet::new(), vec![], None, None);
+        let no_roles = Roles::new();
+        let plan = plan_reconcile(&existing, &BTreeSet::new(), &no_roles, vec![], None, None);
         let deleted: Vec<&str> = plan
             .commands
             .iter()
@@ -970,6 +1420,7 @@ mod tests {
         let plan = plan_reconcile(
             &existing,
             &BTreeSet::new(),
+            &no_roles,
             vec![],
             Some(vec![]),
             Some(vec![]),
