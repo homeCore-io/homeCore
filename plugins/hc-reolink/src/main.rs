@@ -100,6 +100,17 @@ fn beside_config(config_path: &str, name: &str) -> PathBuf {
         .join(name)
 }
 
+/// The folder its snapshots are kept in and served from: beside the config,
+/// and a copy of the plugin (`plugin.reolink-2`), whose config is in the
+/// same folder, gets its own.
+fn files_dir(config_path: &str, plugin_id: &str) -> PathBuf {
+    plugin_sdk_rs::instance_file(
+        &beside_config(config_path, "reolink-files"),
+        plugin_id,
+        config::PACKAGE,
+    )
+}
+
 async fn run(
     cfg: &Config,
     config_path: &str,
@@ -123,7 +134,7 @@ async fn run(
     let notices = client.notices();
 
     // Snapshots live here, served to the plugin's screens by name.
-    let files_dir = beside_config(config_path, "reolink-files");
+    let files_dir = files_dir(config_path, &cfg.homecore.plugin_id);
 
     let go2rtc = if cfg.reolink.go2rtc.url.trim().is_empty() {
         None
@@ -414,6 +425,17 @@ mod queue_tests {
             queue(&tx, &dropped, &busy, "reolink.cam".into(), json!({ "on": true }));
         }
         assert_eq!(dropped.count(), 2);
+    }
+
+    /// Two copies keep their configs in one folder: each serves only its
+    /// own snapshots, and the first keeps the folder it had.
+    #[test]
+    fn a_copy_keeps_its_snapshots_apart() {
+        let first = files_dir("/h/config/plugins/plugin.reolink.toml", "plugin.reolink");
+        let copy = files_dir("/h/config/plugins/plugin.reolink-2.toml", "plugin.reolink-2");
+        assert_eq!(first, PathBuf::from("/h/config/plugins/reolink-files"));
+        assert_ne!(first, copy);
+        assert_eq!(copy.parent(), first.parent());
     }
 }
 
