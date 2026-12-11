@@ -290,8 +290,11 @@ impl DeviceEntry {
                 // LED component = button + 80 (Lutron Integration Guide, universal offset)
                 if let Some(set_led) = cmd.get("set_led") {
                     let button = set_led["button"].as_u64().unwrap_or(0) as u32;
-                    let state = set_led["state"].as_u64().unwrap_or(0).min(3) as u8;
-                    if button > 0 {
+                    let state = set_led["state"].as_u64().unwrap_or(0);
+                    // Only the guide's four states; anything else is refused,
+                    // not turned into a rapid flash.
+                    if button > 0 && state <= 3 {
+                        let state = state as u8;
                         return vec![cmd_device_led(id, led_component_for_button(button), state)];
                     }
                 }
@@ -306,8 +309,11 @@ impl DeviceEntry {
                 // CCIs are read-only inputs — no outbound commands.
                 if let Some(set_led) = cmd.get("set_led") {
                     let button = set_led["button"].as_u64().unwrap_or(0) as u32;
-                    let state = set_led["state"].as_u64().unwrap_or(0).min(3) as u8;
-                    if button > 0 {
+                    let state = set_led["state"].as_u64().unwrap_or(0);
+                    // Only the guide's four states; anything else is refused,
+                    // not turned into a rapid flash.
+                    if button > 0 && state <= 3 {
+                        let state = state as u8;
                         return vec![cmd_device_led(id, led_component_for_button(button), state)];
                     }
                 }

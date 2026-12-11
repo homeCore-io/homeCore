@@ -27,6 +27,21 @@ use plugin_sdk_rs::{DeviceHardware, DevicePublisher, PluginNotices, PluginStateW
 /// Why a command was not sent while there is no session.
 const REPEATER_AWAY: &str = "The Main Repeater is not connected, so this was not sent";
 
+/// How a command went: `Err((code, words))` when it was not done, the words
+/// for the person running the house.
+type Outcome = Result<(), (&'static str, String)>;
+
+fn invalid(words: impl Into<String>) -> Outcome {
+    Err(("invalid_params", words.into()))
+}
+
+fn unsent() -> Outcome {
+    Err((
+        "unreachable",
+        "It could not be sent to the Main Repeater".into(),
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Bridge
 // ---------------------------------------------------------------------------
@@ -242,11 +257,20 @@ impl Bridge {
 
     /// A command not sent: say so on `cmd/result`, for one of ours.
     async fn refuse(&self, hc_id: &str, why: &str) {
+        warn!(hc_id, why, "Command refused");
+        self.answer(hc_id, Err(("unreachable", why.to_string())))
+            .await;
+    }
+
+    /// Say how a command went on `cmd/result`, once, for one of ours.
+    async fn answer(&self, hc_id: &str, outcome: Outcome) {
         if !self.knows(hc_id) {
             return;
         }
-        warn!(hc_id, why, "Command refused");
-        let result = plugin_sdk_rs::CommandResult::failed("unreachable", why);
+        let result = match &outcome {
+            Ok(()) => plugin_sdk_rs::CommandResult::ok(),
+            Err((code, words)) => plugin_sdk_rs::CommandResult::failed(*code, words.as_str()),
+        };
         if let Err(e) = self.publisher.publish_command_result(hc_id, &result).await {
             debug!(hc_id, error = %e, "Could not publish the command result");
         }
@@ -331,7 +355,9 @@ impl Bridge {
                 cmd = homecore_rx.recv() => {
                     match cmd {
                         Some((hc_id, payload)) => {
-                            self.handle_homecore_command(&hc_id, payload, &write_tx).await;
+                            let outcome =
+                                self.handle_homecore_command(&hc_id, payload, &write_tx).await;
+                            self.answer(&hc_id, outcome).await;
                         }
                         None => return Ok(()), // homeCore channel closed
                     }
@@ -631,12 +657,17 @@ impl Bridge {
     // homeCore command handler
     // -----------------------------------------------------------------------
 
+    /// Act on one command from homeCore, and say how it went.
+    ///
+    /// Every command gets exactly one answer: `Ok` once its lines are on
+    /// their way to the repeater (LIP confirms nothing beyond its prompt), or
+    /// why it was not sent.
     async fn handle_homecore_command(
         &mut self,
         hc_id: &str,
         cmd: serde_json::Value,
         write_tx: &mpsc::Sender<String>,
-    ) {
+    ) -> Outcome {
         // Action style — `{"action":"activate"}` — is what a declared action
         // sends. Rewrite it into the attribute form the branches below speak,
         // before any of them run: a scene and a shade take declared actions
@@ -656,7 +687,7 @@ impl Bridge {
                 let lip_cmd = cmd_timeclock_enable(tid, eidx, enable);
                 if let Err(e) = send_cmd(write_tx, &lip_cmd).await {
                     warn!(hc_id, error = %e, "Failed to send TIMECLOCK enable command");
-                    return;
+                    return unsent();
                 }
                 // Optimistic state update — no query available for individual event state
                 let patch = serde_json::json!({ "enabled": enable });
@@ -683,88 +714,98 @@ impl Bridge {
                 let lip_cmd = cmd_timeclock_execute(tid, eidx);
                 if let Err(e) = send_cmd(write_tx, &lip_cmd).await {
                     warn!(hc_id, error = %e, "Failed to send TIMECLOCK execute command");
-                    return;
+                    return unsent();
                 }
                 info!(hc_id, "Timeclock event executed");
             } else {
                 warn!(hc_id, ?cmd, "Unrecognised timeclock command");
+                return invalid("A timeclock event takes enabled or execute");
             }
-            return;
+            return Ok(());
         }
 
         // Scene activation
         if let Some(&scene_idx) = self.hc_to_scene.get(hc_id) {
-            if cmd["activate"].as_bool() == Some(true) {
-                let scene = &self.scenes[scene_idx];
-                let rid = scene.config.main_repeater_id;
-                let btn = scene.config.button_component;
-                let press = cmd_device_action(rid, btn, 3);
-                let release = cmd_device_action(rid, btn, 4);
-                let _ = send_cmd(write_tx, &press).await;
-                // Small gap between press and release
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                let _ = send_cmd(write_tx, &release).await;
-
-                // Optimistic state update — the RA2 may not send LED events
-                // for programmatic phantom button activations.
-                let patch = serde_json::json!({ "active": true });
-                let _ = self.publisher.publish_state_partial(hc_id, &patch).await;
-
-                info!(scene = %hc_id, "Scene activated");
+            if cmd["activate"].as_bool() != Some(true) {
+                return invalid("A scene only takes activate");
             }
-            return;
+            let scene = &self.scenes[scene_idx];
+            let rid = scene.config.main_repeater_id;
+            let btn = scene.config.button_component;
+            let press = cmd_device_action(rid, btn, 3);
+            let release = cmd_device_action(rid, btn, 4);
+            if send_cmd(write_tx, &press).await.is_err() {
+                return unsent();
+            }
+            // Small gap between press and release
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if send_cmd(write_tx, &release).await.is_err() {
+                return unsent();
+            }
+
+            // Optimistic state update — the RA2 may not send LED events
+            // for programmatic phantom button activations.
+            let patch = serde_json::json!({ "active": true });
+            let _ = self.publisher.publish_state_partial(hc_id, &patch).await;
+
+            info!(scene = %hc_id, "Scene activated");
+            return Ok(());
         }
 
         // Regular device command
-        if let Some(&integration_id) = self.hc_to_id.get(hc_id) {
-            // Naming a button stays here; nothing goes to the repeater.
-            if cmd.get("action").and_then(serde_json::Value::as_str) == Some("set_button_name") {
-                self.set_button_name(integration_id, &cmd).await;
-                return;
-            }
-            if let Some(dev) = self.devices.get(&integration_id) {
-                // press_button requires an async press+release with a gap — handle before
-                // translate_command (which is synchronous and cannot produce the delay).
-                if matches!(dev.config.kind, DeviceKind::Keypad | DeviceKind::Vcrx) {
-                    if let Some(btn) = cmd["press_button"].as_u64() {
-                        let button = btn as u32;
-                        let press = cmd_device_action(integration_id, button, 3);
-                        let release = cmd_device_action(integration_id, button, 4);
-                        if let Err(e) = send_cmd(write_tx, &press).await {
-                            warn!(hc_id, error = %e, "Failed to send button press");
-                            return;
-                        }
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        if let Err(e) = send_cmd(write_tx, &release).await {
-                            warn!(hc_id, error = %e, "Failed to send button release");
-                        }
-                        info!(hc_id, button, "Keypad button press simulated");
-                        return;
-                    }
+        let Some(&integration_id) = self.hc_to_id.get(hc_id) else {
+            return Err(("not_found", "This plugin has no such device".into()));
+        };
+        // Naming a button stays here; nothing goes to the repeater.
+        if cmd.get("action").and_then(serde_json::Value::as_str) == Some("set_button_name") {
+            return self.set_button_name(integration_id, &cmd).await;
+        }
+        let Some(dev) = self.devices.get(&integration_id) else {
+            return Err(("not_found", "This plugin has no such device".into()));
+        };
+        // press_button requires an async press+release with a gap — handle before
+        // translate_command (which is synchronous and cannot produce the delay).
+        if matches!(dev.config.kind, DeviceKind::Keypad | DeviceKind::Vcrx) {
+            if let Some(btn) = cmd["press_button"].as_u64() {
+                let button = btn as u32;
+                let press = cmd_device_action(integration_id, button, 3);
+                let release = cmd_device_action(integration_id, button, 4);
+                if let Err(e) = send_cmd(write_tx, &press).await {
+                    warn!(hc_id, error = %e, "Failed to send button press");
+                    return unsent();
                 }
-
-                let lip_cmds = dev.translate_command(&cmd, self.global_fade);
-                if lip_cmds.is_empty() {
-                    warn!(hc_id, ?cmd, "Unrecognised command for device");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if let Err(e) = send_cmd(write_tx, &release).await {
+                    warn!(hc_id, error = %e, "Failed to send button release");
+                    return unsent();
                 }
-                for lip_cmd in lip_cmds {
-                    if let Err(e) = send_cmd(write_tx, &lip_cmd).await {
-                        warn!(hc_id, error = %e, "Failed to send LIP command");
-                        return;
-                    }
-                }
-                debug!(hc_id, "Command sent to RA2");
+                info!(hc_id, button, "Keypad button press simulated");
+                return Ok(());
             }
         }
+
+        let lip_cmds = dev.translate_command(&cmd, self.global_fade);
+        if lip_cmds.is_empty() {
+            warn!(hc_id, ?cmd, "Unrecognised command for device");
+            return invalid(format!("{} doesn't take that", dev.config.name));
+        }
+        for lip_cmd in lip_cmds {
+            if let Err(e) = send_cmd(write_tx, &lip_cmd).await {
+                warn!(hc_id, error = %e, "Failed to send LIP command");
+                return unsent();
+            }
+        }
+        debug!(hc_id, "Command sent to RA2");
+        Ok(())
     }
 
     /// `{"action": "set_button_name", "button": 3, "name": "Movie"}`: keep the
     /// household's name for a button, or with no name (or an empty one) go
     /// back to the engraving. Kept in the learned state, one key per button,
     /// then said on the keypad at once.
-    async fn set_button_name(&mut self, integration_id: u32, cmd: &serde_json::Value) {
+    async fn set_button_name(&mut self, integration_id: u32, cmd: &serde_json::Value) -> Outcome {
         let Some(dev) = self.devices.get_mut(&integration_id) else {
-            return;
+            return Err(("not_found", "This plugin has no such device".into()));
         };
         let hc_id = dev.hc_id.clone();
         if !matches!(
@@ -772,18 +813,18 @@ impl Bridge {
             DeviceKind::Keypad | DeviceKind::Pico | DeviceKind::Vcrx
         ) {
             warn!(hc_id, "set_button_name: this device has no buttons");
-            return;
+            return invalid("This device has no buttons");
         }
         let Some(button) = cmd.get("button").and_then(as_number).map(|b| b as u32) else {
             warn!(hc_id, ?cmd, "set_button_name: missing or invalid button");
-            return;
+            return invalid("Which button? The button number is missing");
         };
         if !dev.config.all_buttons.is_empty() && !dev.config.all_buttons.contains(&button) {
             warn!(
                 hc_id,
                 button, "set_button_name: this keypad has no such button"
             );
-            return;
+            return invalid(format!("{} has no button {button}", dev.config.name));
         }
         let name = cmd
             .get("name")
@@ -795,7 +836,7 @@ impl Bridge {
         };
         if !changed {
             debug!(hc_id, button, "set_button_name: unchanged");
-            return;
+            return Ok(());
         }
         let delta = crate::labels::delta(&dev.config.local_id(), button, name.as_deref());
         if let Err(e) = self.state_writer.persist(&delta).await {
@@ -804,6 +845,7 @@ impl Bridge {
         }
         info!(hc_id, button, name = ?name, "Button named");
         self.publish_buttons(integration_id).await;
+        Ok(())
     }
 
     /// The household's names, from a learned-state document: once shortly
@@ -1477,6 +1519,60 @@ mod session_tests {
         assert_eq!(said.len(), 1, "{said:?}");
         assert_eq!(said[0]["ok"], false);
         assert_eq!(said[0]["code"], "unreachable");
+    }
+
+    /// Every command ends in one `cmd/result`: a command nothing here can do
+    /// used to be a warning in the log and nothing else, so the rule that
+    /// sent it waited out homeCore's timeout and said "no answer".
+    #[tokio::test]
+    async fn every_command_is_answered_and_a_bad_one_refused() {
+        let mut r = repeater(0).await;
+        let mut keypad = device(72, "Hall keypad", DeviceKind::Keypad);
+        keypad.buttons = vec![1, 2, 3];
+        keypad.all_buttons = vec![1, 2, 3];
+        let (b, published, ids) = bridge(
+            "plugin.lutron-answers",
+            r.port,
+            vec![device(12, "Hall", DeviceKind::Dimmer), keypad],
+        )
+        .await;
+        let (dimmer, keypad) = (ids[0].clone(), ids[1].clone());
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (_learned_tx, learned_rx) = mpsc::unbounded_channel();
+        tokio::spawn(b.run(cmd_rx, learned_rx));
+        let _session = tokio::time::timeout(Duration::from_secs(5), r.logins.recv())
+            .await
+            .expect("it connects")
+            .unwrap();
+        assert!(
+            published
+                .until(3, |p| p.text_on(&keypad, "availability") == ["online"])
+                .await
+        );
+
+        for cmd in [
+            (dimmer.clone(), json!({"brightness_pct": 40})),
+            (dimmer.clone(), json!({"color_temp": 3000})),
+            (keypad.clone(), json!({"action": "set_led", "button": 3, "state": "1"})),
+            // Not an LED state: refused, not turned into a rapid flash.
+            (keypad.clone(), json!({"action": "set_led", "button": 3, "state": "7"})),
+        ] {
+            cmd_tx.send(cmd).await.unwrap();
+        }
+        let sent = lines_for(&mut r, 1500).await;
+        assert!(sent.contains(&"#OUTPUT,12,1,40.00,1".to_string()), "{sent:?}");
+        assert!(sent.contains(&"#DEVICE,72,83,9,1".to_string()), "{sent:?}");
+        assert!(!sent.contains(&"#DEVICE,72,83,9,3".to_string()), "{sent:?}");
+
+        let d = published.json_on(&dimmer, "cmd/result");
+        assert_eq!(d.len(), 2, "{d:?}");
+        assert_eq!(d[0]["ok"], true);
+        assert_eq!(d[1]["ok"], false);
+        assert_eq!(d[1]["code"], "invalid_params");
+        let k = published.json_on(&keypad, "cmd/result");
+        assert_eq!(k.len(), 2, "{k:?}");
+        assert_eq!(k[0]["ok"], true);
+        assert_eq!(k[1]["ok"], false);
     }
 
     /// The repeater going away left every load "online": homeCore showed
