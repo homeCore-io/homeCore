@@ -1262,6 +1262,63 @@ struct StreamHandle {
     gateway_password: String,
 }
 
+/// What `set_custom_server` writes to the gateway, from its params.
+#[derive(Debug, PartialEq)]
+struct UploadSettings<'a> {
+    port: u64,
+    path: &'a str,
+    interval: u64,
+    protocol: &'a str,
+    enable: bool,
+}
+
+/// `set_custom_server`'s params, defaults filled in. A value given but
+/// outside what the manifest declares is refused in words: the gateway
+/// would take it, and the uploads would go nowhere.
+fn upload_settings(
+    params: &serde_json::Value,
+    listen_port: u16,
+) -> Result<UploadSettings<'_>, String> {
+    let given = |k: &str| params.get(k).filter(|v| !v.is_null());
+    let port = match given("port") {
+        None => 0,
+        Some(v) => v
+            .as_u64()
+            .filter(|p| *p <= 65535)
+            .ok_or_else(|| format!("port must be a number from 1 to 65535, not {v}"))?,
+    };
+    let interval = match given("interval_secs") {
+        None => 60,
+        Some(v) => v
+            .as_u64()
+            .filter(|s| (16..=3600).contains(s))
+            .ok_or_else(|| format!("interval_secs must be 16 to 3600 seconds, not {v}"))?,
+    };
+    let protocol = match given("protocol") {
+        None => "ecowitt",
+        Some(v) => v
+            .as_str()
+            .filter(|p| matches!(*p, "ecowitt" | "wunderground"))
+            .ok_or_else(|| format!("protocol must be \"ecowitt\" or \"wunderground\", not {v}"))?,
+    };
+    let enable = match given("enable") {
+        None => true,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| format!("enable must be true or false, not {v}"))?,
+    };
+    Ok(UploadSettings {
+        port: if port == 0 { listen_port as u64 } else { port },
+        path: params
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("/data/report/"),
+        interval,
+        protocol,
+        enable,
+    })
+}
+
 /// Streaming `set_custom_server`. Same protocol as the old sync
 /// version (POST /set_customserver with both modern + legacy
 /// aliases populated; GET-with-query-string fallback if POST is
@@ -1275,6 +1332,10 @@ async fn set_custom_server_streaming(
 ) -> anyhow::Result<()> {
     use serde_json::json;
 
+    let settings = match upload_settings(&params, handle.listen_port) {
+        Ok(s) => s,
+        Err(msg) => return ctx.error(msg).await,
+    };
     ctx.progress(Some(0), Some("starting"), Some("Resolving gateway IP"))
         .await?;
     let ip = match resolve_gateway_ip(
@@ -1340,27 +1401,13 @@ async fn set_custom_server_streaming(
         }
     };
 
-    let port = params
-        .get("port")
-        .and_then(|v| v.as_u64())
-        .filter(|p| *p > 0)
-        .unwrap_or(handle.listen_port as u64);
-    let path = params
-        .get("path")
-        .and_then(|v| v.as_str())
-        .unwrap_or("/data/report/");
-    let interval = params
-        .get("interval_secs")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(60);
-    let protocol = params
-        .get("protocol")
-        .and_then(|v| v.as_str())
-        .unwrap_or("ecowitt");
-    let enable = params
-        .get("enable")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+    let UploadSettings {
+        port,
+        path,
+        interval,
+        protocol,
+        enable,
+    } = settings;
     // Per-protocol creds (e.g., Wunderground station ID + key). NOT
     // the gateway's web-UI password — that lives on `handle`.
     let creds_user = params
@@ -1919,6 +1966,34 @@ mod manifest_tests {
                 HTTP_CLIENT_MS
             );
         }
+    }
+
+    /// `set_custom_server` writes what it is given to the gateway, so a value
+    /// its manifest rules out is refused with words, before anything is
+    /// sent: port 70000 would reach the gateway as some other port, and the
+    /// uploads would go nowhere with no error at either end.
+    #[test]
+    fn set_custom_server_refuses_values_outside_its_manifest() {
+        use serde_json::json;
+        let empty = json!({});
+        let ok = upload_settings(&empty, 8888).unwrap();
+        assert_eq!(ok.port, 8888);
+        assert_eq!(ok.interval, 60);
+        assert_eq!(ok.protocol, "ecowitt");
+        for bad in [
+            json!({ "port": 70000 }),
+            json!({ "interval_secs": 5 }),
+            json!({ "interval_secs": 7200 }),
+            json!({ "protocol": "mqtt" }),
+            json!({ "port": "eighty" }),
+            json!({ "enable": "yes" }),
+        ] {
+            let e = upload_settings(&bad, 8888).expect_err(&bad.to_string());
+            assert!(!e.is_empty());
+        }
+        let given = json!({ "protocol": "wunderground", "interval_secs": 16, "port": 80 });
+        let wu = upload_settings(&given, 8888).unwrap();
+        assert_eq!((wu.port, wu.interval, wu.protocol), (80, 16, "wunderground"));
     }
 
     /// A stand-in gateway on loopback: answers every request with `{"ok":1}`.
