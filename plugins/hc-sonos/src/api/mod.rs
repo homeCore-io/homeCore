@@ -201,19 +201,26 @@ pub fn router(
         .with_state(state)
 }
 
-/// Start the HTTP server.  Returns an error only if the bind address is invalid.
+/// Take the HTTP server's port. Fails when the address is invalid or the
+/// port is someone else's (often another copy of this plugin).
+pub async fn bind(host: &str, port: u16) -> anyhow::Result<TcpListener> {
+    let addr = format!("{host}:{port}");
+    TcpListener::bind(&addr)
+        .await
+        .map_err(|e| anyhow::Error::new(e).context(format!("API server bind {addr}")))
+}
+
+/// Run the HTTP server on a port [`bind`] took.
 pub async fn serve(
-    host: &str,
-    port: u16,
+    listener: TcpListener,
     allow_remote_control: bool,
     state: AppState,
     event_tx: mpsc::Sender<(String, NotifyEvent)>,
 ) -> anyhow::Result<()> {
-    let addr = format!("{host}:{port}");
-    let listener = TcpListener::bind(&addr)
-        .await
-        .map_err(|e| anyhow::Error::new(e).context(format!("API server bind {addr}")))?;
-
+    let addr = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_default();
     tracing::info!(addr, allow_remote_control, "Sonos HTTP API listening");
     let app = router(state, event_tx, allow_remote_control);
     axum::serve(listener, app.into_make_service_with_connect_info::<Peer>())

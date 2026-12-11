@@ -290,42 +290,7 @@ async fn try_start(
     let (event_tx, event_rx) = mpsc::channel::<(String, events::NotifyEvent)>(256);
 
     // ── Spawn HTTP API server ──────────────────────────────────────────────
-    if cfg.api.enabled {
-        let api_state = app_state.clone();
-        let api_host = cfg.api.host.clone();
-        let api_port = cfg.api.port;
-        let allow_remote = cfg.api.allow_remote_control;
-        let api_tx = event_tx.clone();
-        let api_notices = notices.clone();
-        tokio::spawn(async move {
-            if let Err(e) = api::serve(&api_host, api_port, allow_remote, api_state, api_tx).await {
-                error!(error = %e, "HTTP API server failed");
-                // Speakers send their events here: without it the plugin
-                // hears no changes. Another copy of the plugin on the same
-                // port is the likely cause, so say which setting to change.
-                let in_use = e
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|io| io.kind() == std::io::ErrorKind::AddrInUse);
-                api_notices.raise(
-                    plugin_sdk_rs::types::PluginNotice::warning(
-                        "api_port",
-                        if in_use {
-                            format!(
-                                "Port {api_port} is already in use, so speakers' changes aren't \
-                                 heard and the HTTP API isn't running."
-                            )
-                        } else {
-                            format!("The HTTP API on port {api_port} isn't running: {e:#}")
-                        },
-                    )
-                    .with_remedy(
-                        "Another program, or another copy of this plugin, has the port. \
-                         Choose another [api].port in Settings.",
-                    ),
-                );
-            }
-        });
-    }
+    let listening = cfg.api.enabled && start_api(cfg, &app_state, &event_tx, &notices).await;
 
     info!(
         discovery_interval_secs = cfg.sonos.discovery_interval_secs,
@@ -346,9 +311,67 @@ async fn try_start(
         redeclare,
         status_board,
     );
+    // A copy whose port is taken tells no speaker to call it back: the port
+    // is someone else's, perhaps another copy's, which would be sent this
+    // copy's events. It polls each speaker every minute instead.
+    let bridge = if cfg.api.enabled && !listening {
+        bridge.without_events()
+    } else {
+        bridge
+    };
     bridge.run(discovery_rx, cmd_rx, event_rx, req_rx).await;
 
     Ok(())
+}
+
+/// Take the HTTP API's port and serve it. Speakers send their events there:
+/// `false` when the port could not be taken, with a warning on the plugin
+/// page saying which setting to change.
+async fn start_api(
+    cfg: &SonosConfig,
+    state: &shared_state::AppState,
+    event_tx: &mpsc::Sender<(String, events::NotifyEvent)>,
+    notices: &plugin_sdk_rs::PluginNotices,
+) -> bool {
+    let api_port = cfg.api.port;
+    let listener = match api::bind(&cfg.api.host, api_port).await {
+        Ok(l) => l,
+        Err(e) => {
+            error!(error = %e, "HTTP API server failed");
+            // Another copy of the plugin on the same port is the likely
+            // cause, so say which setting to change.
+            let in_use = e
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::AddrInUse);
+            notices.raise(
+                plugin_sdk_rs::types::PluginNotice::warning(
+                    "api_port",
+                    if in_use {
+                        format!(
+                            "Port {api_port} is already in use, so speakers' changes aren't \
+                             heard as they happen (each is checked once a minute) and the \
+                             HTTP API isn't running."
+                        )
+                    } else {
+                        format!("The HTTP API on port {api_port} isn't running: {e:#}")
+                    },
+                )
+                .with_remedy(
+                    "Another program, or another copy of this plugin, has the port. \
+                     Choose another [api].port in Settings.",
+                ),
+            );
+            return false;
+        }
+    };
+    let allow_remote = cfg.api.allow_remote_control;
+    let (state, event_tx) = (state.clone(), event_tx.clone());
+    tokio::spawn(async move {
+        if let Err(e) = api::serve(listener, allow_remote, state, event_tx).await {
+            error!(error = %e, "HTTP API server failed");
+        }
+    });
+    true
 }
 
 /// `group_speakers`: hand the request to the bridge and wait for its answer.
@@ -654,5 +677,51 @@ mod ask_tests {
         for _ in 0..20 {
             assert!(answered_on(4));
         }
+    }
+}
+
+#[cfg(test)]
+mod api_port_tests {
+    use super::*;
+
+    fn cfg_on(port: u16) -> SonosConfig {
+        let mut cfg = SonosConfig::default();
+        cfg.api.enabled = true;
+        cfg.api.host = "127.0.0.1".into();
+        cfg.api.port = port;
+        cfg
+    }
+
+    /// Another copy holds the port: this one says so, and says it isn't
+    /// listening, so its speakers aren't told to call back to that copy.
+    #[tokio::test]
+    async fn a_port_another_holds_is_not_listened_on() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        let (tx, _rx) = mpsc::channel(8);
+        let notices = plugin_sdk_rs::PluginNotices::test_instance();
+        let listening = start_api(&cfg_on(port), &shared_state::new_state(), &tx, &notices).await;
+        assert!(!listening);
+        let notice = notices
+            .current()
+            .into_iter()
+            .find(|n| n.code == "api_port")
+            .expect("a warning about the port");
+        assert!(
+            notice.message.contains("already in use"),
+            "{}",
+            notice.message
+        );
+    }
+
+    #[tokio::test]
+    async fn a_free_port_is_listened_on() {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let (tx, _rx) = mpsc::channel(8);
+        let notices = plugin_sdk_rs::PluginNotices::test_instance();
+        assert!(start_api(&cfg_on(port), &shared_state::new_state(), &tx, &notices).await);
+        assert!(notices.current().iter().all(|n| n.code != "api_port"));
     }
 }
