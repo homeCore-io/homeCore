@@ -709,7 +709,7 @@ pub fn error_code(e: &str) -> &'static str {
 }
 
 /// Say how a command went: on the device (`last_command_error`, null once
-/// one succeeds) and as a `plugin_command_result` event.
+/// one succeeds), as `cmd/result`, and as a `plugin_command_result` event.
 pub async fn report(s: &Shared, hc_id: &str, operation: &str, result: Result<(), String>) {
     if let Err(e) = &result {
         warn!(hc_id, operation, error = %e, "Command failed");
@@ -725,6 +725,15 @@ pub async fn report(s: &Shared, hc_id: &str, operation: &str, result: Result<(),
             .publisher
             .publish_state_partial(hc_id, &json!({ "last_command_error": now }))
             .await;
+    }
+    // `cmd/result` first: homeCore then ignores this plugin's older
+    // `plugin_command_result` events, which any plugin could send.
+    let said = match &result {
+        Ok(()) => plugin_sdk_rs::CommandResult::ok(),
+        Err(e) => plugin_sdk_rs::CommandResult::failed(error_code(e), e.as_str()),
+    };
+    if let Err(e) = s.publisher.publish_command_result(hc_id, &said).await {
+        debug!(hc_id, error = %e, "Could not publish the command result");
     }
     let mut payload = json!({
         "plugin_id": s.publisher.plugin_id(),
