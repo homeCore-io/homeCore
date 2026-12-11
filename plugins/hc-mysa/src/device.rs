@@ -511,6 +511,7 @@ impl Now<'_> {
 fn number(v: &Value) -> Option<f64> {
     v.as_f64()
         .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        .filter(|f: &f64| f.is_finite())
 }
 
 fn int(v: &Value) -> Option<i64> {
@@ -950,6 +951,19 @@ mod tests {
                 cool: 25.0
             })]
         );
+    }
+
+    /// "NaN" and "inf" parse as numbers, and would land on an end of the
+    /// list (5 °C, 30 °C). They are no temperature.
+    #[test]
+    fn a_number_that_is_no_number_is_refused() {
+        for v in ["NaN", "inf", "-inf"] {
+            assert_eq!(
+                interpret(&json!({ "heat_setpoint": v }), &bb(), Now::default()),
+                Err(Rejection::Unrecognised),
+                "{v}"
+            );
+        }
     }
 
     #[test]
