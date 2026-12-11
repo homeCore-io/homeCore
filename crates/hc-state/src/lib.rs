@@ -571,10 +571,15 @@ impl StateStore {
         let kind = tokio::task::spawn_blocking(move || store.upsert(&s)).await??;
         let timestamp = chrono::Utc::now();
         match kind {
-            DeviceWrite::Added => self.announce(|| Event::DeviceAdded {
-                timestamp,
-                device: Box::new(state.clone()),
-            }),
+            DeviceWrite::Added => {
+                // TRANSITION(plugin-identity): an id renamed away and now a
+                // device again keeps its own history.
+                self.history.forget_rename(&state.device_id);
+                self.announce(|| Event::DeviceAdded {
+                    timestamp,
+                    device: Box::new(state.clone()),
+                })
+            }
             DeviceWrite::MetadataChanged => self.announce(|| Event::DeviceMetadataChanged {
                 timestamp,
                 device: Box::new(state.clone()),
@@ -805,15 +810,17 @@ impl StateStore {
         // device has a great many rows, and moving them made each rename take
         // the state bridge seconds during the 0.3.0 upgrade, holding up every
         // device report and plugin reply behind it. New readings go under the
-        // new id meanwhile; the old ones follow shortly.
+        // new id meanwhile; the old ones follow shortly, and so does any
+        // reading for the old id written late.
+        self.history.note_rename(from, to);
         {
             let store = Arc::clone(&self.history);
             let moves = Arc::clone(&self.history_moves);
             let (from, to) = (from.to_string(), to.to_string());
             tokio::spawn(async move {
                 let _one_at_a_time = moves.lock().await;
-                let (f, t) = (from.clone(), to.clone());
-                match tokio::task::spawn_blocking(move || store.rename_device(&f, &t)).await {
+                let f = from.clone();
+                match tokio::task::spawn_blocking(move || store.move_renamed(&f)).await {
                     Ok(Ok(rows)) => info!(from, to, rows, "Renamed device's history moved"),
                     Ok(Err(e)) => tracing::warn!(from, to, error = %e,
                         "Renamed device's history could not be moved; it stays under the old id"),
@@ -1524,5 +1531,55 @@ mod change_tests {
 
         // Nothing to move.
         assert_eq!(store.rename_device("hue_a", "hue.a").await.unwrap(), None);
+    }
+
+    /// History for `id` within a day of now, waiting up to two seconds for
+    /// it to reach `want` rows (renamed history moves in the background).
+    async fn history_of(store: &StateStore, id: &str, want: usize) -> usize {
+        let far = chrono::Duration::days(1);
+        let mut n = 0;
+        for _ in 0..100 {
+            let now = chrono::Utc::now();
+            n = store
+                .query_history(id, now - far, now + far, None, 100)
+                .await
+                .unwrap()
+                .len();
+            if n == want {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        n
+    }
+
+    /// A report for the old id that was taken in before the rename but
+    /// written after its history moved (each write is its own task) lands
+    /// with the device, not under an id nothing has any more.
+    #[tokio::test]
+    async fn history_written_late_for_the_old_id_follows_the_rename() {
+        let (_dir, store, _) = store_with_sink().await;
+        let lamp = DeviceState::new("hue_a", "Lamp", "plugin.hue");
+        store.upsert_device(&lamp).await.unwrap();
+        let on = vec![("on".to_string(), serde_json::json!(true))];
+        let at = chrono::Utc::now();
+        store
+            .append_history_batch("hue_a", on.clone(), at)
+            .await
+            .unwrap();
+
+        store
+            .rename_device("hue_a", "hue.a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(history_of(&store, "hue.a", 1).await, 1, "moved");
+        store
+            .append_history_batch("hue_a", on, at + chrono::Duration::milliseconds(1))
+            .await
+            .unwrap();
+
+        assert_eq!(history_of(&store, "hue.a", 2).await, 2);
+        assert_eq!(history_of(&store, "hue_a", 0).await, 0, "nothing stranded");
     }
 }
