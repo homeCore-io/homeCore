@@ -110,7 +110,7 @@ fn states_for(name: &str) -> BoolStates {
         ),
         "water_detected" => pair(("wet", "detects water"), ("dry", "dries out")),
         "smoke" => pair(("detecting smoke", "detects smoke"), ("clear", "clears")),
-        "co" | "co2_alarm" => pair(("alarming", "alarms"), ("clear", "clears")),
+        "co_detected" | "co2_alarm" => pair(("alarming", "alarms"), ("clear", "clears")),
         "heat_alarm" => pair(("alarming", "alarms"), ("clear", "clears")),
         "freeze" => pair(("freezing", "starts freezing"), ("clear", "clears")),
         "glass_break" => pair(("triggered", "triggers"), ("clear", "clears")),

@@ -367,6 +367,8 @@ const RETIRED_NAMES: &[&str] = &[
     "bolt_status",
     "latch_status",
     "door_status",
+    // A CO alarm's reading, now the vocabulary's `co_detected`.
+    "co",
 ];
 
 /// The partial of `null`s that clears from homeCore's stored state every
@@ -1676,6 +1678,7 @@ mod tests {
                 "cc38_currentvalue",
                 "cc68_mode",
                 "cc99_useridstatus_pk1",
+                "co",
                 "co2_ppm",
                 "contact_open",
                 "door_status",

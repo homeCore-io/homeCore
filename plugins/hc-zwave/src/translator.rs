@@ -260,7 +260,7 @@ static ALIAS_TABLE: &[AliasEntry] = &[
     alias("48/0/Door/Window", "open", Identity),
     alias("48/0/Water", "water_detected", Identity),
     alias("48/0/Smoke", "smoke", Identity),
-    alias("48/0/CO", "co", Identity),
+    alias("48/0/CO", "co_detected", Identity),
     alias("48/0/CO2", "co2_alarm", Identity),
     alias("48/0/Heat", "heat_alarm", Identity),
     alias("48/0/Freeze", "freeze", Identity),
@@ -417,7 +417,7 @@ static ALIAS_TABLE: &[AliasEntry] = &[
     // a state — it arrives as a notification and goes in a lock's history.)
     alias("113/0/Home Security/Cover status", "tampered", NonzeroBool),
     alias("113/0/Smoke Alarm/Sensor status", "smoke", NonzeroBool),
-    alias("113/0/CO Alarm/Sensor status", "co", NonzeroBool),
+    alias("113/0/CO Alarm/Sensor status", "co_detected", NonzeroBool),
     alias("113/0/CO2 Alarm/Sensor status", "co2_alarm", NonzeroBool),
     alias(
         "113/0/Water Alarm/Sensor status",
@@ -1851,7 +1851,7 @@ mod tests {
         );
         assert_eq!(
             one(113, "CO Alarm", Some("Sensor status"), json!(0)),
-            ("co".into(), json!(false))
+            ("co_detected".into(), json!(false))
         );
         assert_eq!(
             one(113, "Water Alarm", Some("Sensor status"), json!(2)),
@@ -2014,6 +2014,30 @@ mod tests {
             synthetic_attr_name(113, 0, "Home Security[2]", Some("Sensor")),
             "cc113_home_security_2__pksensor"
         );
+    }
+
+    /// A CO alarm says so as the vocabulary's `co_detected` — the name
+    /// homeCore's own carbon monoxide alert reads. As `co` it raised none.
+    #[test]
+    fn a_co_alarm_is_co_detected() {
+        assert_eq!(
+            one(48, "CO", None, Value::Bool(true)),
+            ("co_detected".into(), json!(true))
+        );
+        assert_eq!(
+            one(113, "CO Alarm", Some("Sensor status"), json!(1)),
+            ("co_detected".into(), json!(true))
+        );
+        // The old name is cleared from what homeCore holds.
+        let n = node(json!({
+            "nodeId": 30,
+            "values": [ { "commandClass": 48, "endpoint": 0, "property": "CO", "value": false } ]
+        }));
+        let t = Translator::new();
+        t.learn_node(&n);
+        let state = crate::bridge::tests_support::state_of(&n, &t);
+        assert_eq!(state["co_detected"], json!(false));
+        assert_eq!(state["co"], Value::Null);
     }
 
     #[test]
