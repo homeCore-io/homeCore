@@ -555,7 +555,7 @@ impl BridgeConfig {
 
         if host.is_empty() || bridge_id.is_empty() {
             if let Some(found) = discovered.iter().find(|d| {
-                (!self.bridge_id.is_empty() && d.bridge_id == self.bridge_id)
+                (!self.bridge_id.is_empty() && d.bridge_id.eq_ignore_ascii_case(&self.bridge_id))
                     || (!self.host.is_empty() && d.host == self.host)
                     || d.name.eq_ignore_ascii_case(&self.name)
             }) {
@@ -752,6 +752,31 @@ mod tests {
         assert!(!bridges
             .keys()
             .any(|k| k.eq_ignore_ascii_case("001788fffe6841b3")));
+    }
+
+    /// Discovery says a bridge's id in upper case (SSDP, `/api/config`); an
+    /// id typed into the settings, or copied from a device id, is often in
+    /// lower case. The entry must still find its bridge — not fall through to
+    /// "unresolved", which ran every discovered bridge instead.
+    #[test]
+    fn a_configured_id_finds_its_bridge_whatever_the_case() {
+        let c = cfg_with(vec![bridge("office", "", "001788fffe1a2b3c")]);
+        let discovered = vec![
+            DiscoveredBridge {
+                name: "Upstairs".into(),
+                bridge_id: "001788FFFE1A2B3C".into(),
+                host: "192.168.1.21".into(),
+            },
+            DiscoveredBridge {
+                name: "Neighbour".into(),
+                bridge_id: "001788FFFE999999".into(),
+                host: "192.168.1.99".into(),
+            },
+        ];
+        let effective = c.effective_bridges(&discovered);
+        assert_eq!(effective.len(), 1, "{effective:?}");
+        assert_eq!(effective[0].host, "192.168.1.21");
+        assert_eq!(effective[0].name, "office");
     }
 
     #[test]
