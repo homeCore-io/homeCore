@@ -83,6 +83,21 @@ impl RotationStore {
         Ok(())
     }
 
+    /// Save a rotation and leave where it is alone: for the same device under
+    /// a new id (TRANSITION(plugin-identity)), which [`put`](Self::put) would
+    /// take for another device and start again.
+    pub fn put_keeping_state(&self, rotation: &Rotation) -> Result<()> {
+        let key = rotation.id.to_string();
+        let json = serde_json::to_string(rotation)?;
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(ROTATIONS)?;
+            table.insert(key.as_str(), json.as_str())?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
     /// Forget a rotation and where it was. Returns whether there was one.
     pub fn delete(&self, id: Uuid) -> Result<bool> {
         let key = id.to_string();
