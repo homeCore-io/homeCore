@@ -1495,7 +1495,10 @@ mod pico_tests {
             },
             PluginNotices::test_instance(),
             ui_actions::handle(Default::default()),
-            (Memory::default(), PathBuf::from("/nonexistent/.caseta-memory.json")),
+            (
+                Memory::default(),
+                PathBuf::from("/nonexistent/.caseta-memory.json"),
+            ),
         );
         (b, published, id)
     }
@@ -1509,19 +1512,18 @@ mod pico_tests {
         let (mut b, published, id) = bridge("plugin.caseta-hold").await;
         let (hold_tx, mut hold_rx) = mpsc::channel(8);
 
-        b.handle_device_event(6, 2, DeviceAction::Press, &hold_tx).await;
+        b.handle_device_event(6, 2, DeviceAction::Press, &hold_tx)
+            .await;
         let fired = hold_rx.recv().await.unwrap();
         b.handle_device_event(6, 2, DeviceAction::Release, &hold_tx)
             .await;
-        b.handle_device_event(6, 2, DeviceAction::Press, &hold_tx).await;
+        b.handle_device_event(6, 2, DeviceAction::Press, &hold_tx)
+            .await;
         b.handle_hold(fired).await;
 
         tokio::time::sleep(Duration::from_millis(200)).await;
         let partials = published.json_on(&id, "state/partial");
-        assert!(
-            !partials.iter().any(|v| v["held"] == 2),
-            "{partials:?}"
-        );
+        assert!(!partials.iter().any(|v| v["held"] == 2), "{partials:?}");
         // The second press's own timer holds it.
         let second = hold_rx.recv().await.unwrap();
         b.handle_hold(second).await;

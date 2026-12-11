@@ -1594,14 +1594,23 @@ mod session_tests {
         for cmd in [
             (dimmer.clone(), json!({"brightness_pct": 40})),
             (dimmer.clone(), json!({"color_temp": 3000})),
-            (keypad.clone(), json!({"action": "set_led", "button": 3, "state": "1"})),
+            (
+                keypad.clone(),
+                json!({"action": "set_led", "button": 3, "state": "1"}),
+            ),
             // Not an LED state: refused, not turned into a rapid flash.
-            (keypad.clone(), json!({"action": "set_led", "button": 3, "state": "7"})),
+            (
+                keypad.clone(),
+                json!({"action": "set_led", "button": 3, "state": "7"}),
+            ),
         ] {
             cmd_tx.send(cmd).await.unwrap();
         }
         let sent = lines_for(&mut r, 1500).await;
-        assert!(sent.contains(&"#OUTPUT,12,1,40.00,1".to_string()), "{sent:?}");
+        assert!(
+            sent.contains(&"#OUTPUT,12,1,40.00,1".to_string()),
+            "{sent:?}"
+        );
         assert!(sent.contains(&"#DEVICE,72,83,9,1".to_string()), "{sent:?}");
         assert!(!sent.contains(&"#DEVICE,72,83,9,3".to_string()), "{sent:?}");
 
@@ -1654,12 +1663,16 @@ mod session_tests {
         );
         // Cleared at once, so the same button twice is two changes.
         let partials = published.json_on(&ids[0], "state/partial");
-        let i = partials.iter().position(|v| v["pushed"] == json!(2)).unwrap();
+        let i = partials
+            .iter()
+            .position(|v| v["pushed"] == json!(2))
+            .unwrap();
         assert!(partials[i + 1..]
             .iter()
             .any(|v| v.get("pushed") == Some(&serde_json::Value::Null)));
         // And the schema says so.
-        let schema = crate::schema::device_schema_json(&device(72, "K", DeviceKind::Keypad)).unwrap();
+        let schema =
+            crate::schema::device_schema_json(&device(72, "K", DeviceKind::Keypad)).unwrap();
         for k in ["pushed", "held", "released", "double_tapped"] {
             assert!(schema["attributes"].get(k).is_some(), "{k}");
         }
@@ -1680,14 +1693,16 @@ mod session_tests {
         b.hold_threshold_ms = 50;
 
         // Pressed; its timer runs out; the release is read before the fire.
-        b.handle_device_event(72, 2, DeviceAction::Press, &hold_tx).await;
+        b.handle_device_event(72, 2, DeviceAction::Press, &hold_tx)
+            .await;
         let fired = hold_rx.recv().await.unwrap();
         b.handle_device_event(72, 2, DeviceAction::Release, &hold_tx)
             .await;
         b.handle_hold_event(fired).await;
 
         // Pressed again; the first press's timer fire arriving now is stale.
-        b.handle_device_event(72, 2, DeviceAction::Press, &hold_tx).await;
+        b.handle_device_event(72, 2, DeviceAction::Press, &hold_tx)
+            .await;
         b.handle_hold_event(fired).await;
 
         tokio::time::sleep(Duration::from_millis(300)).await;
