@@ -37,7 +37,7 @@ use api_key_store::ApiKeyStore;
 use audit_store::AuditStore;
 use battery_store::BatteryStore;
 use device_store::{DeviceStore, DeviceWrite};
-use history::HistoryStore;
+use history::{HistoryReport, HistoryStore, HistoryWriter};
 use plugin_state_store::PluginStateStore;
 use refresh_token_store::RefreshTokenStore;
 use room_lights_store::RoomLightsStore;
@@ -71,6 +71,8 @@ pub struct StateStore {
     devices: Arc<DeviceStore>,
     rules: Arc<RuleStore>,
     history: Arc<HistoryStore>,
+    /// Writes state reports' history, in order, off the blocking pool.
+    history_writer: Arc<HistoryWriter>,
     schemas: Arc<SchemaStore>,
     users: Arc<UserStore>,
     api_keys: Arc<ApiKeyStore>,
@@ -275,10 +277,16 @@ impl StateStore {
         })
         .await??;
 
+        let history = Arc::new(history);
+        let history_writer = Arc::new(HistoryWriter::start(
+            Arc::clone(&history),
+            history::HISTORY_QUEUE,
+        )?);
         Ok(Self {
             devices: Arc::new(devices),
             rules: Arc::new(rules),
-            history: Arc::new(history),
+            history,
+            history_writer,
             history_moves: Arc::new(tokio::sync::Mutex::new(())),
             schemas: Arc::new(schemas),
             users: Arc::new(users),
@@ -1161,6 +1169,31 @@ impl StateStore {
         tokio::task::spawn_blocking(move || store.append_batch(&did, &entries, at)).await?
     }
 
+    /// What one report changed, recorded at `at` (when it arrived), without
+    /// waiting: written by the history writer, in order, on its own thread.
+    /// See [`HistoryWriter`].
+    pub fn queue_history(
+        &self,
+        device_id: &str,
+        entries: Vec<(String, serde_json::Value)>,
+        at: chrono::DateTime<chrono::Utc>,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        self.history_writer.queue(HistoryReport {
+            device_id: device_id.to_string(),
+            entries,
+            at,
+        });
+    }
+
+    /// Wait until every report queued with
+    /// [`queue_history`](Self::queue_history) so far is written.
+    pub async fn flush_history(&self) {
+        self.history_writer.flush().await;
+    }
+
     pub async fn query_history(
         &self,
         device_id: &str,
@@ -1780,5 +1813,59 @@ mod change_tests {
             ("Hall lamp", Some("hall"), "plugin.hue")
         );
         assert!(store.get_device("hue_a").await.unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod history_pool_tests {
+    use super::*;
+
+    /// History waiting on SQLite — a long rename move, a slow disk — must
+    /// not hold up device writes, which use the same blocking pool.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // holding SQLite is the point
+    async fn stalled_history_does_not_hold_up_device_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            dir.path().join("state.redb").to_str().unwrap(),
+            dir.path().join("history.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let history = Arc::clone(&store.history);
+        let held = history.hold();
+
+        // A report each, as the state bridge records them: more than
+        // tokio's blocking pool (512 threads) while SQLite is held. Each
+        // used to be a `spawn_blocking` of its own.
+        let start = chrono::Utc::now();
+        for i in 0..600 {
+            let on = vec![("on".to_string(), serde_json::json!(i % 2 == 0))];
+            store.queue_history("lamp", on, start + chrono::Duration::milliseconds(i));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+        let lamp = DeviceState::new("lamp", "Lamp", "plugin.test");
+        let write = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            store.upsert_device(&lamp),
+        )
+        .await;
+        drop(held);
+        assert!(write.is_ok(), "a device write waited behind history");
+
+        // And none of it is lost once SQLite is free.
+        store.flush_history().await;
+        let rows = store
+            .query_history(
+                "lamp",
+                start - chrono::Duration::seconds(1),
+                start + chrono::Duration::seconds(10),
+                None,
+                1000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 600);
     }
 }

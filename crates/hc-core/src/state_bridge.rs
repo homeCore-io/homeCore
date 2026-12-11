@@ -891,7 +891,7 @@ impl StateBridge {
             });
         }
 
-        Self::persist_history_async(self.store.clone(), device_id.to_string(), history_entries);
+        Self::persist_history_async(&self.store, device_id, history_entries);
 
         Ok(())
     }
@@ -1633,20 +1633,11 @@ impl StateBridge {
 }
 
 impl StateBridge {
-    fn persist_history_async(store: StateStore, device_id: String, entries: Vec<(String, Value)>) {
-        if entries.is_empty() {
-            return;
-        }
-
-        // Stamped now, as the report arrives: these tasks can run out of
-        // order, and a time taken at write could put an older reading last.
-        let at = Utc::now();
-        tokio::spawn(async move {
-            let count = entries.len();
-            if let Err(error) = store.append_history_batch(&device_id, entries, at).await {
-                warn!(device_id, count, %error, "Failed to append state history");
-            }
-        });
+    fn persist_history_async(store: &StateStore, device_id: &str, entries: Vec<(String, Value)>) {
+        // Stamped now, as the report arrives, and queued for the history
+        // writer: a thread of its own, so a stalled SQLite can't fill the
+        // blocking pool that redb's writes use (see `HistoryWriter`).
+        store.queue_history(device_id, entries, Utc::now());
     }
 
     fn record_pending_command_change(&self, device_id: &str, payload: &[u8]) {

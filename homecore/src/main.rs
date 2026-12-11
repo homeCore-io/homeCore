@@ -1749,6 +1749,8 @@ async fn main() -> Result<()> {
     if let Err(e) = seen_store.flush_seen().await {
         warn!(error = %e, "could not save when devices were last heard");
     }
+    // And the state history still queued for its writer.
+    seen_store.flush_history().await;
     api_result?;
 
     if shutdown_requested {
