@@ -25,6 +25,8 @@ mod api;
 mod auth;
 mod config;
 mod device;
+#[cfg(test)]
+mod fake;
 mod link;
 mod runtime;
 mod units;

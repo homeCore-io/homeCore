@@ -548,7 +548,7 @@ impl Auth {
     }
 
     #[cfg(test)]
-    fn set_tokens(&self, tokens: Tokens) {
+    pub(crate) fn set_tokens(&self, tokens: Tokens) {
         *self.tokens.lock().expect("token mutex") = tokens;
     }
 

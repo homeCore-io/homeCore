@@ -283,6 +283,13 @@ impl Runtime {
             }
             Err(e) => warn!(error = %e, "Reconcile failed; stale devices may linger"),
         }
+        // Forget what is gone, so a thermostat that comes back is registered
+        // again: `publish` registers only one it doesn't know.
+        let seen: HashSet<&str> = wanted.iter().map(|t| t.serial_number.as_str()).collect();
+        self.known
+            .lock()
+            .expect("known mutex")
+            .retain(|serial, _| seen.contains(serial.as_str()));
     }
 
     /// Register (idempotently), publish state and availability for one
@@ -626,6 +633,48 @@ mod tests {
             PluginNotices::test_instance(),
             &cfg,
         )
+    }
+
+    /// A runtime signed in, talking to `base` for both sign-in and the API.
+    fn signed_in_at(base: &str) -> Runtime {
+        let (api, http) = NuHeatApi::new(Some(base)).expect("client builds");
+        let auth = Arc::new(Auth::new(
+            &crate::auth::AuthSettings {
+                identity_base: Some(base.into()),
+                ..Default::default()
+            },
+            http,
+            plugin_sdk_rs::PluginStateWriter::test_instance("plugin.nuheat"),
+        ));
+        auth.set_tokens(crate::auth::Tokens {
+            access_token: Some("a".into()),
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            refresh_token: Some("r".into()),
+            ..Default::default()
+        });
+        Runtime::new(
+            api,
+            auth,
+            DevicePublisher::test_instance("plugin.nuheat"),
+            PluginNotices::test_instance(),
+            &NuHeatSection::default(),
+        )
+    }
+
+    /// A thermostat taken off the account is forgotten, so it is registered
+    /// again if it comes back, and the page stops listing it.
+    #[tokio::test]
+    async fn a_thermostat_gone_from_the_account_is_forgotten() {
+        let fake = crate::fake::serve(vec![(200, "[]")]).await;
+        let rt = signed_in_at(&fake.base);
+        rt.known
+            .lock()
+            .unwrap()
+            .insert("1499664".into(), Known::default());
+        rt.poll().await;
+        assert_eq!(fake.seen(), vec!["GET /api/v2/Thermostat"]);
+        assert!(rt.known.lock().unwrap().is_empty());
+        assert_eq!(rt.status()["thermostats"], serde_json::json!([]));
     }
 
     #[test]
