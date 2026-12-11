@@ -7,6 +7,8 @@ mod memory;
 mod pico;
 mod schema;
 mod session;
+#[cfg(test)]
+mod test_support;
 mod ui_actions;
 
 use anyhow::Result;

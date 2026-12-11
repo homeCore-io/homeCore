@@ -36,6 +36,9 @@ use plugin_sdk_rs::{DeviceHardware, DevicePublisher, PluginNotices};
 /// A command from homeCore: the device, the body, and when it arrived.
 pub type Command = (String, Value, Instant);
 
+/// A hold timer ran out: the Pico, the button, and which press it timed.
+type HoldFired = (u32, u32, u64);
+
 /// A command older than this is not sent: whoever asked has moved on, and a
 /// light switching itself on half a minute later is worse than an error.
 pub const STALE_AFTER: Duration = Duration::from_secs(30);
@@ -74,7 +77,9 @@ pub struct Bridge {
     /// Pico integration ID → which of its buttons are down.
     picos: HashMap<u32, Buttons>,
     /// (Pico, button) → stops its hold timer.
-    hold_timers: HashMap<(u32, u32), oneshot::Sender<()>>,
+    hold_timers: HashMap<(u32, u32), (u64, oneshot::Sender<()>)>,
+    /// Presses counted, so a hold timer names the press it belongs to.
+    presses: u64,
     in_flight: InFlight,
     /// The `last_command_error` each device shows, so it is published only
     /// when it changes.
@@ -147,6 +152,7 @@ impl Bridge {
             bridge_ids,
             picos,
             hold_timers: HashMap::new(),
+            presses: 0,
             in_flight: InFlight::default(),
             last_errors: HashMap::new(),
             schemas: HashMap::new(),
@@ -444,7 +450,7 @@ impl Bridge {
             s.state = state;
             s.error = Some(why);
         });
-        for (_, cancel) in self.hold_timers.drain() {
+        for (_, (_, cancel)) in self.hold_timers.drain() {
             let _ = cancel.send(());
         }
         for b in self.picos.values_mut() {
@@ -499,7 +505,7 @@ impl Bridge {
         self.came_online().await;
         self.query_initial_states(&tx).await;
 
-        let (hold_tx, mut hold_rx) = mpsc::channel::<(u32, u32)>(32);
+        let (hold_tx, mut hold_rx) = mpsc::channel::<HoldFired>(32);
         let mut live = Liveness::new(Instant::now());
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -521,8 +527,8 @@ impl Bridge {
                         None => return Ok(End::Shutdown),
                     }
                 }
-                Some((pico, button)) = hold_rx.recv() => {
-                    self.handle_hold(pico, button).await;
+                Some(fired) = hold_rx.recv() => {
+                    self.handle_hold(fired).await;
                 }
                 Some(()) = reconnect_rx.recv() => return Ok(End::Reconnect),
                 why = &mut dead => {
@@ -585,7 +591,7 @@ impl Bridge {
         &mut self,
         msg: LipMessage,
         tx: &mpsc::Sender<String>,
-        hold_tx: &mpsc::Sender<(u32, u32)>,
+        hold_tx: &mpsc::Sender<HoldFired>,
     ) -> anyhow::Result<()> {
         match msg {
             LipMessage::Output {
@@ -748,7 +754,7 @@ impl Bridge {
         integration_id: u32,
         component: u32,
         action: DeviceAction,
-        hold_tx: &mpsc::Sender<(u32, u32)>,
+        hold_tx: &mpsc::Sender<HoldFired>,
     ) {
         if self.bridge_ids.contains(&integration_id) && !self.devices.contains_key(&integration_id)
         {
@@ -865,8 +871,19 @@ impl Bridge {
     }
 
     /// A hold timer ran out.
-    async fn handle_hold(&mut self, pico: u32, button: u32) {
-        self.hold_timers.remove(&(pico, button));
+    async fn handle_hold(&mut self, (pico, button, press): HoldFired) {
+        // Only the timer of the press still down holds it: a fire queued
+        // while the loop was busy may belong to an earlier press, already
+        // released, of the same button.
+        match self.hold_timers.get(&(pico, button)) {
+            Some((current, _)) if *current == press => {
+                self.hold_timers.remove(&(pico, button));
+            }
+            _ => {
+                debug!(pico, button, "A hold for a press already over");
+                return;
+            }
+        }
         let Some(hc_id) = self.devices.get(&pico).map(|d| d.hc_id.clone()) else {
             return;
         };
@@ -889,7 +906,7 @@ impl Bridge {
         pico: u32,
         hc_id: &str,
         effects: Vec<Effect>,
-        hold_tx: &mpsc::Sender<(u32, u32)>,
+        hold_tx: &mpsc::Sender<HoldFired>,
     ) {
         for e in effects {
             match e {
@@ -897,13 +914,15 @@ impl Bridge {
                     let _ = self.publisher.publish_state_partial(hc_id, &patch).await;
                 }
                 Effect::CancelHold(n) => {
-                    if let Some(cancel) = self.hold_timers.remove(&(pico, n)) {
+                    if let Some((_, cancel)) = self.hold_timers.remove(&(pico, n)) {
                         let _ = cancel.send(());
                     }
                 }
                 Effect::StartHold(n) => {
                     let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-                    if let Some(old) = self.hold_timers.insert((pico, n), cancel_tx) {
+                    self.presses += 1;
+                    let press = self.presses;
+                    if let Some((_, old)) = self.hold_timers.insert((pico, n), (press, cancel_tx)) {
                         let _ = old.send(());
                     }
                     let tx = hold_tx.clone();
@@ -911,7 +930,7 @@ impl Bridge {
                     tokio::spawn(async move {
                         tokio::select! {
                             _ = tokio::time::sleep(threshold) => {
-                                let _ = tx.send((pico, n)).await;
+                                let _ = tx.send((pico, n, press)).await;
                             }
                             _ = cancel_rx => {}
                         }
@@ -1441,5 +1460,78 @@ mod action_tests {
         );
         assert_eq!(error_code("a scene only takes activate"), "invalid_params");
         assert_eq!(error_code("the bridge refused it (error 9)"), "rejected");
+    }
+}
+
+/// The bridge loop's handling of Pico events, against a broker that keeps
+/// what it is told.
+#[cfg(test)]
+mod pico_tests {
+    use super::*;
+    use crate::config::DeviceConfig;
+    use crate::test_support;
+
+    async fn bridge(plugin_id: &str) -> (Bridge, test_support::Published, String) {
+        let (publisher, published) = test_support::publisher(plugin_id).await;
+        let cfg = DeviceConfig {
+            integration_id: 6,
+            name: "Living room Pico".into(),
+            kind: Some(DeviceKind::Pico),
+            area: None,
+            fade_secs: None,
+            invert_position: false,
+            buttons: vec![],
+            button_names: vec![],
+        };
+        let id = publisher.device_id(&cfg.local_id()).unwrap();
+        let dev = DeviceEntry::new(cfg, id.clone()).unwrap();
+        let b = Bridge::new(
+            vec![dev],
+            vec![],
+            publisher,
+            CasetaConfig {
+                hold_threshold_ms: 50,
+                ..Default::default()
+            },
+            PluginNotices::test_instance(),
+            ui_actions::handle(Default::default()),
+            (Memory::default(), PathBuf::from("/nonexistent/.caseta-memory.json")),
+        );
+        (b, published, id)
+    }
+
+    /// **A short press reported as a hold.** The first press's timer ran
+    /// out while its release and the next press were still waiting to be
+    /// read; its fire, handled after the second press, held that one at once
+    /// — and took the second press's timer entry with it.
+    #[tokio::test]
+    async fn an_earlier_press_does_not_hold_a_newer_one() {
+        let (mut b, published, id) = bridge("plugin.caseta-hold").await;
+        let (hold_tx, mut hold_rx) = mpsc::channel(8);
+
+        b.handle_device_event(6, 2, DeviceAction::Press, &hold_tx).await;
+        let fired = hold_rx.recv().await.unwrap();
+        b.handle_device_event(6, 2, DeviceAction::Release, &hold_tx)
+            .await;
+        b.handle_device_event(6, 2, DeviceAction::Press, &hold_tx).await;
+        b.handle_hold(fired).await;
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let partials = published.json_on(&id, "state/partial");
+        assert!(
+            !partials.iter().any(|v| v["held"] == 2),
+            "{partials:?}"
+        );
+        // The second press's own timer holds it.
+        let second = hold_rx.recv().await.unwrap();
+        b.handle_hold(second).await;
+        assert!(
+            published
+                .until(2, |p| p
+                    .json_on(&id, "state/partial")
+                    .iter()
+                    .any(|v| v["held"] == 2))
+                .await
+        );
     }
 }
