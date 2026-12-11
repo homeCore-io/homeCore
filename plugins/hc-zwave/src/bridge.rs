@@ -1409,8 +1409,8 @@ async fn device_action(
 ) -> Result<(), String> {
     match action {
         "set_code_enabled" => {
-            let slot = crate::actions::slot_of(obj.get("slot"))
-                .ok_or("set_code_enabled needs 'slot'")?;
+            let slot =
+                crate::actions::slot_of(obj.get("slot")).ok_or("set_code_enabled needs 'slot'")?;
             let enabled = obj
                 .get("enabled")
                 .and_then(Value::as_bool)
@@ -1903,14 +1903,14 @@ mod tests {
             .lock()
             .unwrap()
             .insert("zwave.5".into(), vec!["overload".into()]);
-        s.last_errors
-            .lock()
-            .unwrap()
-            .insert("zwave.5".into(), Some("on: the device did not do it".into()));
-        s.recent
-            .lock()
-            .unwrap()
-            .insert(5, (json!({ "on": true }), vec!["on".into()], Instant::now()));
+        s.last_errors.lock().unwrap().insert(
+            "zwave.5".into(),
+            Some("on: the device did not do it".into()),
+        );
+        s.recent.lock().unwrap().insert(
+            5,
+            (json!({ "on": true }), vec!["on".into()], Instant::now()),
+        );
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

@@ -607,7 +607,8 @@ mod tests {
     /// beside `locked` as though it were the lock's reading.
     #[test]
     fn a_lock_s_operation_type_is_a_setting() {
-        let s = schema(json!({ "locked": true, "lock_operation_type": 1, "lock_timeout_secs": 30 }));
+        let s =
+            schema(json!({ "locked": true, "lock_operation_type": 1, "lock_timeout_secs": 30 }));
         assert_eq!(s.attributes["locked"].category, None);
         assert_eq!(
             s.attributes["lock_operation_type"].category,
