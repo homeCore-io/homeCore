@@ -281,6 +281,7 @@ mod tests {
         PlacementRecord {
             runtime_id: rt.into(),
             plugin_id: plugin.into(),
+            package: String::new(),
             version: "0.1.0".into(),
             artifact_url: String::new(),
             sha256: String::new(),

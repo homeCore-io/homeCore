@@ -62,6 +62,15 @@ fn is_plugin_control(topic: &str) -> bool {
     }
 }
 
+/// Whether `plugin_id` is another copy of `owner`'s package, as core names
+/// copies: `plugin.zwave-2` of `plugin.zwave`.
+fn is_copy_of(plugin_id: &str, owner: &str) -> bool {
+    let (mine, theirs) = (instance_of(plugin_id), instance_of(owner));
+    mine.strip_prefix(theirs)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
 /// Aborts the task when dropped.
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -1103,6 +1112,18 @@ impl StateBridge {
             return;
         };
         let into_own = owning_instance(device_id) == Some(instance_of(plugin_id));
+        // A second copy of a plugin (`plugin.zwave-2`) works out the same old
+        // ids as the first (`zwave_5`), which are the first's devices. Not
+        // its to move, and nothing amiss either: no alert.
+        if into_own && is_copy_of(plugin_id, &old.plugin_id) {
+            debug!(
+                plugin_id,
+                previous,
+                owner = %old.plugin_id,
+                "Rename skipped: the old id is the first copy's device"
+            );
+            return;
+        }
         if !into_own || self.owned_by_another(&old.plugin_id, plugin_id) {
             warn!(
                 plugin_id,
@@ -2424,6 +2445,41 @@ mod alert_tests {
             }
         }
         assert_eq!(refused.as_deref(), Some("renaming wled_1 to hue.strip"));
+    }
+
+    /// A second copy works out the first copy's old ids too. They stay the
+    /// first's, quietly: a copy asking is not a plugin misbehaving.
+    #[tokio::test]
+    async fn a_copy_leaves_the_first_copys_old_ids_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            &dir.path().join("s.redb").to_string_lossy(),
+            &dir.path().join("h.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        store
+            .upsert_device(&DeviceState::new("zwave_5", "Lock", "plugin.zwave"))
+            .await
+            .unwrap();
+        let pub_bus = EventBus::new(64);
+        let mut rx = pub_bus.subscribe();
+        let bridge = StateBridge::new(EventBus::new(16), pub_bus, store.clone());
+        bridge
+            .handle_mqtt(
+                "homecore/plugins/plugin.zwave-2/register",
+                br#"{"device_id":"zwave-2.5","name":"Node 5","previous_id":"zwave_5"}"#,
+            )
+            .await
+            .unwrap();
+        assert!(store.get_device("zwave_5").await.unwrap().is_some());
+        assert!(store.get_device("zwave-2.5").await.unwrap().is_some());
+        while let Ok(e) = rx.try_recv() {
+            assert!(!matches!(e, Event::PluginRefused { .. }), "{e:?}");
+        }
+        assert!(is_copy_of("plugin.zwave-2", "plugin.zwave"));
+        assert!(!is_copy_of("plugin.zwave", "plugin.zwave"));
+        assert!(!is_copy_of("plugin.zwave-js", "plugin.zwave"));
     }
 
     /// A device with an instance: its branch topics reach it, and no other

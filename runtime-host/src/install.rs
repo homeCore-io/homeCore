@@ -273,6 +273,9 @@ fn read_dirs(dir: &Path) -> Vec<PathBuf> {
 #[derive(Debug, Clone)]
 pub struct Target<'a> {
     pub plugin_id: &'a str,
+    /// The package it runs, which its artifact names itself: `plugin_id`
+    /// for the first copy, `plugin.zwave` for `plugin.zwave-2`.
+    pub package: &'a str,
     pub version: &'a str,
     /// The directory name under the plugin's: the version, plus the
     /// interpreter when there is one (see [`install_key`]).
@@ -303,6 +306,7 @@ pub async fn install(
 ) -> Result<Installed> {
     let target = Target {
         plugin_id,
+        package: plugin_id,
         version,
         key: version,
         interpreter: None,
@@ -361,9 +365,10 @@ async fn install_into(
     // means the registry served something other than what was placed, and
     // running it anyway would leave core's records describing a version that is
     // not the one on disk.
-    if manifest.id != plugin_id || manifest.version != version {
+    if manifest.id != target.package || manifest.version != version {
         bail!(
-            "core placed {plugin_id} {version} but the artifact contains {} {}",
+            "core placed {plugin_id} ({}) {version} but the artifact contains {} {}",
+            target.package,
             manifest.id,
             manifest.version
         );
@@ -679,6 +684,43 @@ package    = "hc-foo"
         assert_eq!(again, installed);
     }
 
+    /// A second copy of a package installs under its own id; its artifact
+    /// still names the package. Another package under that id is refused.
+    #[tokio::test]
+    async fn a_second_copy_installs_under_its_own_id() {
+        let root = tempfile::tempdir().unwrap();
+        let a = adapter(&["true", "{env}"], &["true", "{plugin_wheel}"]);
+        let copy = |package| Target {
+            plugin_id: "plugin.foo-2",
+            package,
+            version: "0.2.1",
+            key: "0.2.1",
+            interpreter: None,
+        };
+        install_target(
+            root.path(),
+            &a,
+            &copy("plugin.foo"),
+            &foo_artifact(),
+            "x = 1",
+        )
+        .await
+        .expect("install");
+        assert!(is_installed(root.path(), "plugin.foo-2", "0.2.1"));
+        assert!(!is_installed(root.path(), "plugin.foo", "0.2.1"));
+
+        let err = install_target(
+            root.path(),
+            &a,
+            &copy("plugin.bar"),
+            &foo_artifact(),
+            "x = 1",
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("plugin.foo"), "{err}");
+    }
+
     /// A Node plugin's environment doesn't know its interpreter, so `launch`
     /// is told it, after a restart too.
     #[tokio::test]
@@ -694,6 +736,7 @@ package    = "hc-foo"
         let a = adapter(&["true", "{env}"], &["true", "{pkg}"]);
         let target = Target {
             plugin_id: "plugin.foo",
+            package: "plugin.foo",
             version: "0.2.1",
             key: "0.2.1+node-24.11.1",
             interpreter: Some(&interp),

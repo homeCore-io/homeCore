@@ -78,6 +78,9 @@ pub struct RegistryPlugin {
     pub category: String,
     #[serde(default)]
     pub versions: Vec<PluginVersion>,
+    /// The package runs once per homeCore: no "Add another" for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub single_instance: bool,
 }
 
 /// An interpreter plugin runtimes run plugins on, built by
@@ -658,6 +661,7 @@ mod tests {
             name: String::new(),
             description: String::new(),
             category: String::new(),
+            single_instance: false,
             versions: versions
                 .iter()
                 .map(|v| PluginVersion {

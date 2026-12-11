@@ -644,10 +644,12 @@ pub async fn hello(
 /// `[homecore]` bootstrap, same minted password — so an operator editing a
 /// hosted plugin's config is editing the same file in the same place, and only
 /// existing configs are preserved on a re-place.
+#[allow(clippy::too_many_arguments)]
 pub fn place_on_runtime(
     state: &AppState,
     runtime_id: &str,
     plugin_id: &str,
+    package: &str,
     version: &str,
     artifact_url: &str,
     sha256: &str,
@@ -689,6 +691,11 @@ pub fn place_on_runtime(
     store(state).place(&hc_state::plugin_runtime_store::PlacementRecord {
         runtime_id: runtime_id.to_string(),
         plugin_id: plugin_id.to_string(),
+        package: if package == plugin_id {
+            String::new()
+        } else {
+            package.to_string()
+        },
         version: version.to_string(),
         artifact_url: artifact_url.to_string(),
         sha256: sha256.to_string(),
@@ -776,6 +783,7 @@ pub async fn list_all_placements(
             json!({
                 "runtime_id": p.runtime_id,
                 "plugin_id": p.plugin_id,
+                "package": p.package(),
                 "version": p.version,
                 "placed_at": p.placed_at,
                 "interpreter": p.interpreter.as_ref().map(|i| format!("{} {}", i.kind, i.version)),
@@ -842,6 +850,7 @@ pub async fn list_placements(
                 .unwrap_or_else(|| p.config.clone());
             json!({
                 "plugin_id": p.plugin_id,
+                "package": p.package(),
                 "version": p.version,
                 "sha256": p.sha256,
                 "config": config,
@@ -891,7 +900,7 @@ async fn fill_missing_interpreters(
     let platform = platform_of(&rec.abi);
     for p in placements.iter_mut().filter(|p| p.interpreter.is_none()) {
         let Some(pv) = index
-            .plugin(&p.plugin_id)
+            .plugin(p.package())
             .and_then(|plugin| plugin.version(&p.version))
         else {
             continue;
@@ -965,7 +974,11 @@ pub async fn get_placement_artifact(
     // re-runs signature verification over the index, so a stored row can never
     // become a way to fetch something the registry no longer vouches for.
     let (pv, index) = match reg
-        .version_and_index(&plugin_id, Some(&placement.version), state.homecore_version)
+        .version_and_index(
+            placement.package(),
+            Some(&placement.version),
+            state.homecore_version,
+        )
         .await
     {
         Ok(v) => v,
@@ -1397,6 +1410,7 @@ mod interpreter_tests {
         PlacementRecord {
             runtime_id: rt.into(),
             plugin_id: plugin.into(),
+            package: String::new(),
             version: "0.1.0".into(),
             artifact_url: String::new(),
             sha256: String::new(),

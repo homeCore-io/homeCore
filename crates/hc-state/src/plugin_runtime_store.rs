@@ -83,7 +83,12 @@ pub struct RuntimeRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlacementRecord {
     pub runtime_id: String,
+    /// The instance placed: its plugin id.
     pub plugin_id: String,
+    /// The registry package it runs (`plugin.zwave`), when that isn't
+    /// `plugin_id` (a second copy, `plugin.zwave-2`). See [`Self::package`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub package: String,
     pub version: String,
     /// Where core fetched the artifact from, kept for diagnosis rather than for
     /// the runtime — the runtime pulls verified bytes from core, never from the
@@ -101,6 +106,17 @@ pub struct PlacementRecord {
     /// placement made before runtimes got their interpreters from the registry.
     #[serde(default)]
     pub interpreter: Option<PlacedInterpreter>,
+}
+
+impl PlacementRecord {
+    /// The package this instance runs: `package`, or its own id.
+    pub fn package(&self) -> &str {
+        if self.package.is_empty() {
+            &self.plugin_id
+        } else {
+            &self.package
+        }
+    }
 }
 
 /// An interpreter from the registry index, as a placement pins it.
@@ -348,6 +364,7 @@ mod tests {
         PlacementRecord {
             runtime_id: rt.into(),
             plugin_id: plugin.into(),
+            package: String::new(),
             version: version.into(),
             artifact_url: "https://example/a.tar.zst".into(),
             sha256: "abc".into(),

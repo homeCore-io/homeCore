@@ -3268,6 +3268,14 @@ paths:
         A registry package must also say it is the id it is listed as.
         Plugins installed before publishers were kept take the publisher of
         their next install.
+        A package can be installed more than once — two Z-Wave networks — as
+        copies: `new_instance: true` installs it under the next free id
+        (`plugin.zwave-2`), with its own config, broker login, folder and
+        devices (`zwave-2.<node>`). `instance` updates one copy. A package from
+        another publisher with the same name as an installed plugin becomes a
+        copy too, beside it; `replace_publisher` installs over it instead. A
+        package the registry marks `single_instance` gets no copy (409).
+        `GET /plugins` gives each plugin's `package` and `display_name`.
       tags: [plugins]
       security:
         - bearerAuth: []
@@ -3301,6 +3309,19 @@ paths:
                     Install over a plugin from another publisher on purpose (a
                     fork, or your own build replacing the registry's). It keeps
                     the plugin's config, login and devices.
+                instance:
+                  type: string
+                  description: |
+                    Update this copy (`plugin.zwave-2`) of the package `id`
+                    names. Since 0.3.2.
+                  examples: ["plugin.zwave-2"]
+                new_instance:
+                  type: boolean
+                  default: false
+                  description: |
+                    Install another copy of the package under the next free id.
+                    The response's `installed` (or `plugin_id` when placed on a
+                    runtime) is that id. Since 0.3.2.
       responses:
         "409":
           description: |
@@ -3552,6 +3573,12 @@ paths:
                   type: string
                   description: Pushed to the live plugin and kept in its config's `[logging] level`.
                   examples: ["debug"]
+                name:
+                  type: string
+                  description: |
+                    The name people see ("Z-Wave upstairs"), up to 64
+                    characters; empty goes back to the plugin's own. Shown as
+                    `display_name` in `GET /plugins`. Since 0.3.2.
       responses:
         "200":
           description: The updated plugin record
@@ -12114,6 +12141,15 @@ components:
         publisher_label:
           type: string
           description: The publisher as a person reads it ("homeCore (registry key `prod-1`)", "an uploaded package").
+        package:
+          type: string
+          description: |
+            The package it runs: its own id, or for a copy the package it is
+            a copy of (`plugin.zwave` for `plugin.zwave-2`). Updates are
+            matched on this. Since 0.3.2.
+        display_name:
+          type: [string, "null"]
+          description: The name the operator gave it (PATCH `name`), if any. Since 0.3.2.
         registered_at:
           type: string
           format: date-time

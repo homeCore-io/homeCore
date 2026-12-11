@@ -333,7 +333,7 @@ pub fn init_logging(
     let max_bytes = cfg.max_size_mb.saturating_mul(1024 * 1024);
     let writer = RotatingWriter::new(
         log_dir,
-        prefix.to_string(),
+        instance_log_prefix(config_path, prefix),
         cfg.rotation.clone(),
         max_bytes,
         cfg.compress,
@@ -382,4 +382,51 @@ pub fn init_logging(
         crate::logging::LogLevelHandle::from_reload_handle(reload_handle, initial_directives);
 
     (guard, level_handle, mqtt_handle)
+}
+
+/// The log file name for this copy of the plugin: `prefix` (`hc-zwave`) for
+/// the first, `hc-zwave-2` for a second copy, read from the config's
+/// `[homecore] plugin_id`. Two copies writing and rotating one file would
+/// lose each other's lines.
+fn instance_log_prefix(config_path: &str, prefix: &str) -> String {
+    #[derive(Deserialize, Default)]
+    struct HomeCore {
+        #[serde(default)]
+        plugin_id: String,
+    }
+    #[derive(Deserialize, Default)]
+    struct Config {
+        #[serde(default)]
+        homecore: HomeCore,
+    }
+    let id = std::fs::read_to_string(config_path)
+        .ok()
+        .and_then(|s| toml::from_str::<Config>(&s).ok())
+        .unwrap_or_default()
+        .homecore
+        .plugin_id;
+    log_prefix_for(prefix, &id)
+}
+
+fn log_prefix_for(prefix: &str, plugin_id: &str) -> String {
+    let instance = hc_types::device_id::instance_of(plugin_id);
+    match prefix.strip_prefix("hc-") {
+        Some(base) if instance != base && instance.starts_with(&format!("{base}-")) => {
+            format!("hc-{instance}")
+        }
+        _ => prefix.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod instance_prefix_tests {
+    use super::log_prefix_for;
+
+    #[test]
+    fn a_copy_logs_to_its_own_file() {
+        assert_eq!(log_prefix_for("hc-zwave", "plugin.zwave"), "hc-zwave");
+        assert_eq!(log_prefix_for("hc-zwave", "plugin.zwave-2"), "hc-zwave-2");
+        assert_eq!(log_prefix_for("hc-zwave", ""), "hc-zwave");
+        assert_eq!(log_prefix_for("hc-hue", "plugin.zwave-2"), "hc-hue");
+    }
 }
