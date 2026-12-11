@@ -1611,11 +1611,15 @@ impl Bridge {
     // ── homeCore command handling ─────────────────────────────────────────────
 
     async fn handle_command(&mut self, hc_id: String, cmd: Value) {
+        let action = cmd["action"].as_str().unwrap_or("").to_string();
         let Some(uuid) = self.hc_to_uuid.get(&hc_id).cloned() else {
-            warn!(hc_id, "Received command for unknown device");
+            // Known from before and not found since starting, or not ours:
+            // said, so the command doesn't wait on a result that never comes.
+            let why = self.unreachable(&hc_id);
+            let label = if action.is_empty() { "write" } else { &action };
+            self.report(&hc_id, label, Err(why)).await;
             return;
         };
-        let action = cmd["action"].as_str().unwrap_or("").to_string();
 
         // The group, made exactly the list — even with members that are
         // asleep, who are asked anyway and answer "no answer". Reported when
@@ -1638,6 +1642,18 @@ impl Bridge {
         };
         self.report(&hc_id, label, result.map_err(|e| format!("{e:#}")))
             .await;
+    }
+
+    /// Why a command to a speaker not found this run can't be carried out.
+    fn unreachable(&self, hc_id: &str) -> String {
+        match self
+            .roster
+            .uuid_of(hc_id)
+            .and_then(|u| self.roster.speakers.get(u))
+        {
+            Some(k) => format!("{} is not answering", k.name),
+            None => format!("unknown speaker {hc_id}"),
+        }
     }
 
     /// Carry a command out; what went wrong, in words, if it did.
@@ -2309,6 +2325,24 @@ mod not_answering_tests {
             !b.state.read().await.speakers["RINCON_SAT01400"].available,
             "a bonded speaker came back online"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A command to a speaker known from before that has not been found
+    /// since starting is answered — "not answering" — rather than dropped,
+    /// which left core waiting for a result that never came.
+    #[tokio::test]
+    async fn a_command_to_a_speaker_not_found_is_answered() {
+        let (b, dir) = bridge_with(
+            "absent-cmd",
+            &SonosConfig::default(),
+            &[("RINCON_TEST01400", "sonos_kitchen", "Kitchen")],
+        );
+        let why = b.unreachable("sonos.rincon_test01400");
+        assert_eq!(why, "Kitchen is not answering");
+        assert_eq!(error_code(&why), "no_answer");
+        let why = b.unreachable("sonos.rincon_nobody");
+        assert_eq!(error_code(&why), "not_found");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
