@@ -126,7 +126,23 @@ impl YolinkMqtt {
         let topic = format!("{topic_prefix}/+/report");
 
         loop {
-            match eventloop.poll().await? {
+            let event = match eventloop.poll().await {
+                Ok(e) => e,
+                Err(rumqttc::ConnectionError::ConnectionRefused(
+                    code @ (ConnectReturnCode::BadUserNamePassword
+                    | ConnectReturnCode::NotAuthorized),
+                )) if self.mode == Mode::Cloud => {
+                    // The username is the access token: one the broker
+                    // refuses is renewed, or every retry offers it again
+                    // until it expires.
+                    if let Err(e) = self.tokens.renew_after_refusal(&token).await {
+                        warn!(error = %e, "Renewing the refused YoLink token failed");
+                    }
+                    anyhow::bail!("the broker refused the access token ({code:?})");
+                }
+                Err(e) => return Err(e.into()),
+            };
+            match event {
                 Event::Incoming(Packet::ConnAck(ack)) => {
                     if ack.code != ConnectReturnCode::Success {
                         anyhow::bail!("the broker refused the connection ({:?})", ack.code);
@@ -178,6 +194,41 @@ mod tests {
 
     /// Local: client id + secret (a token refresh leaves the feed alone).
     /// Cloud: the access token as the username, and no password.
+    /// Cloud mode signs in to the feed with the access token. When the broker
+    /// refuses it (revoked, or replaced by another sign-in), the token is
+    /// renewed, so the next attempt does not offer the same refused token
+    /// until it happens to expire hours later.
+    #[tokio::test]
+    async fn a_refused_cloud_token_is_renewed_before_the_next_attempt() {
+        let issued = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = issued.clone();
+        let (url, _) = crate::testing::http(move |_| {
+            let k = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            serde_json::json!({ "access_token": format!("tok{k}"), "expires_in": 7200 })
+        })
+        .await;
+        let tokens = TokenManager::new(format!("{url}/open/yolink/token"), "ua".into(), "sec".into());
+        tokens.init().await.unwrap();
+        assert_eq!(tokens.get_token().await.unwrap(), "tok1");
+
+        let port = crate::testing::refusing_broker().await;
+        let feed = YolinkMqtt::new(
+            "127.0.0.1".into(),
+            port,
+            Mode::Cloud,
+            "ua".into(),
+            "sec".into(),
+            tokens.clone(),
+            PluginNotices::test_instance(),
+        );
+        let (tx, _rx) = mpsc::channel(8);
+        let r = tokio::time::timeout(Duration::from_secs(5), feed.run_once("yl-home/h", &tx))
+            .await
+            .expect("the refusal ends the attempt");
+        assert!(r.is_err());
+        assert_eq!(tokens.get_token().await.unwrap(), "tok2", "a new token for the next try");
+    }
+
     #[test]
     fn credentials_follow_the_docs_per_mode() {
         assert_eq!(

@@ -5,6 +5,8 @@ mod config;
 mod devices;
 mod schema;
 mod state;
+#[cfg(test)]
+mod testing;
 mod yolink;
 
 use anyhow::Result;
