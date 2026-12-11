@@ -154,18 +154,23 @@ impl DeviceInfo {
     }
 
     pub fn serial(&self) -> Option<&str> {
-        self.get("serial-number").or_else(|| self.get("device-id"))
+        self.non_empty("serial-number")
+            .or_else(|| self.non_empty("device-id"))
+    }
+
+    /// A field with something in it: an empty element is no answer.
+    fn non_empty(&self, key: &str) -> Option<&str> {
+        self.get(key).filter(|s| !s.is_empty())
     }
 
     /// Best display name, most-specific first. `friendly-device-name` is
     /// what the Roku app shows ("42\" Onn Roku TV"); `user-device-name`
     /// is what the owner typed; the model name is the fallback.
     pub fn display_name(&self) -> Option<&str> {
-        self.get("friendly-device-name")
-            .or_else(|| self.get("user-device-name"))
-            .or_else(|| self.get("friendly-model-name"))
-            .or_else(|| self.get("model-name"))
-            .filter(|s| !s.is_empty())
+        self.non_empty("friendly-device-name")
+            .or_else(|| self.non_empty("user-device-name"))
+            .or_else(|| self.non_empty("friendly-model-name"))
+            .or_else(|| self.non_empty("model-name"))
     }
 
     /// MAC addresses usable as a Wake-on-LAN target, wired first — a TV
@@ -834,6 +839,32 @@ mod tests {
             .unwrap();
             assert_eq!(d.ecp_control_enabled(), ok, "{mode}");
         }
+    }
+
+    /// An element that is there but empty is no answer: the next field is
+    /// asked. An empty `<friendly-device-name/>` hid the owner's name, and an
+    /// empty `<serial-number/>` the `device-id` — a serial of "" is no
+    /// identity, and is not the serial the plugin knows the Roku by.
+    #[test]
+    fn an_empty_field_falls_through_to_the_next() {
+        let xml = DEVICE_INFO
+            .replace(
+                "<serial-number>1GU48T017973</serial-number>",
+                "<serial-number></serial-number>",
+            )
+            .replace(
+                "<user-device-name>My Roku 3</user-device-name>",
+                "<friendly-device-name/><user-device-name>My Roku 3</user-device-name>",
+            );
+        let d = parse_device_info(&xml).unwrap();
+        assert_eq!(d.serial(), Some("1GU48T017973"));
+        assert_eq!(d.display_name(), Some("My Roku 3"));
+        let none = parse_device_info(
+            "<device-info><serial-number/><device-id/><user-device-name/></device-info>",
+        )
+        .unwrap();
+        assert_eq!(none.serial(), None);
+        assert_eq!(none.display_name(), None);
     }
 
     #[test]
