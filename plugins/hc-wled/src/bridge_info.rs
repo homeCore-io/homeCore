@@ -41,7 +41,8 @@ pub fn spawn_per_device(rt: crate::runtime::Runtime) {
             };
             let base = format!("http://{}", dev.host.trim_end_matches('/'));
             let wake = rt.refresh.get(&dev.device_id).cloned();
-            let mut last_uptime: Option<u64> = None;
+            // Its uptime when last read, and when that was.
+            let mut last_uptime: Option<(u64, std::time::Instant)> = None;
             let mut last_check: Option<std::time::Instant> = None;
             let mut last_schema: Option<Value> = None;
             loop {
@@ -115,8 +116,10 @@ pub fn spawn_per_device(rt: crate::runtime::Runtime) {
 
                         // A restart nobody asked for: its uptime went back.
                         let uptime = info.get("uptime").and_then(Value::as_u64);
-                        if let (Some(was), Some(now)) = (last_uptime, uptime) {
-                            if now < was && !rt.restart_was_expected(&dev.device_id) {
+                        if let (Some((was, at)), Some(now)) = (last_uptime, uptime) {
+                            if restarted_since(was, now, at.elapsed())
+                                && !rt.restart_was_expected(&dev.device_id)
+                            {
                                 warn!(hc_id = %dev.device_id, "Controller restarted by itself");
                                 rt.restarted.lock().unwrap().insert(
                                     dev.device_id.clone(),
@@ -139,7 +142,7 @@ pub fn spawn_per_device(rt: crate::runtime::Runtime) {
                                 }
                             }
                         }
-                        last_uptime = uptime;
+                        last_uptime = uptime.map(|u| (u, std::time::Instant::now()));
 
                         // Firmware: what it runs now, and — daily, or as
                         // configured — what its project has released.
@@ -379,4 +382,38 @@ async fn fetch_json(http: &Client, base: &str, path: &str) -> Result<Value> {
         anyhow::bail!("{path}: status {}", resp.status());
     }
     Ok(resp.json().await?)
+}
+
+/// Slack for the time a request takes, and a clock that runs a little off.
+const UPTIME_SLACK: Duration = Duration::from_secs(30);
+
+/// Whether a controller restarted between two readings of its uptime: it
+/// was `was` seconds, `elapsed` ago, and is `now`. Up all along, it would be
+/// `was + elapsed`; less is a restart — even when it is still more than
+/// `was`, as after one that came back a while before the next look, or a
+/// power cut that outlasted several looks.
+fn restarted_since(was: u64, now: u64, elapsed: Duration) -> bool {
+    Duration::from_secs(now) + UPTIME_SLACK < Duration::from_secs(was) + elapsed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_restart_is_seen_whenever_the_uptime_falls_short() {
+        let mins = |m: u64| Duration::from_secs(m * 60);
+        // Up all along, read five minutes apart: no restart.
+        assert!(!restarted_since(3600, 3900, mins(5)));
+        assert!(!restarted_since(3600, 3890, mins(5)), "a slow answer");
+        // Its uptime went back.
+        assert!(restarted_since(3600, 120, mins(5)));
+        // Read a minute after it came up, restarted, and back for four
+        // minutes by the next look: more than before, still a restart.
+        assert!(restarted_since(60, 240, mins(5)));
+        // Gone for an hour (a power cut), back for ten minutes.
+        assert!(restarted_since(7200, 7800, mins(70)));
+        // Gone for an hour without restarting (Wi-Fi): not one.
+        assert!(!restarted_since(7200, 11400, mins(70)));
+    }
 }
