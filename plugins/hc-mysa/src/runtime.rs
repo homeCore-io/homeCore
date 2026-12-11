@@ -107,6 +107,9 @@ impl WriteBudget {
 /// When Mysa sends no `Retry-After`.
 const DEFAULT_WAIT: Duration = Duration::from_secs(60);
 
+/// The longest wait taken from a `Retry-After`.
+const MAX_WAIT: Duration = Duration::from_secs(24 * 3600);
+
 #[derive(Debug, Clone, Default)]
 struct Known {
     name: String,
@@ -184,8 +187,10 @@ impl Runtime {
     }
 
     fn wait_for(&self, d: Option<Duration>) {
-        *self.wait_until.lock().expect("wait mutex") =
-            Some(std::time::Instant::now() + d.unwrap_or(DEFAULT_WAIT));
+        // Capped: a day away is as good as never, and an instant past what
+        // the clock can hold would panic the poll loop.
+        let d = d.unwrap_or(DEFAULT_WAIT).min(MAX_WAIT);
+        *self.wait_until.lock().expect("wait mutex") = Some(std::time::Instant::now() + d);
     }
 
     /// One call to Mysa with a fresh token; on a `401`, renew once and try
@@ -752,6 +757,32 @@ mod tests {
         }));
         let left = rt.waiting().unwrap();
         assert!(left > Duration::from_secs(25) && left <= Duration::from_secs(30));
+    }
+
+    /// A `Retry-After` no clock can add (a broken proxy, a misread date) must
+    /// not panic the poll loop, which would stop every reading for good.
+    #[test]
+    fn an_absurd_retry_after_waits_but_does_not_panic() {
+        let (api, http) = MysaApi::new(Some("http://127.0.0.1:9")).unwrap();
+        let rt = Runtime {
+            api,
+            auth: Arc::new(Auth::new(
+                &Default::default(),
+                http,
+                plugin_sdk_rs::PluginStateWriter::test_instance("plugin.mysa"),
+            )),
+            publisher: DevicePublisher::test_instance("plugin.mysa"),
+            notices: PluginNotices::test_instance(),
+            area: None,
+            only_devices: vec![],
+            known: Mutex::new(HashMap::new()),
+            wait_until: Mutex::new(None),
+            writes: WriteBudget::default(),
+        };
+        rt.raise_for(&CallError::Api(ApiError::RateLimited {
+            retry_after: Some(Duration::from_secs(u64::MAX)),
+        }));
+        assert!(rt.waiting().is_some());
     }
 
     #[test]
