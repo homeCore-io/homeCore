@@ -45,7 +45,7 @@ impl HueApiClient {
         let app_key = Arc::new(RwLock::new(target.app_key.clone()));
         let client = Client::builder()
             .timeout(Duration::from_secs(8))
-            .danger_accept_invalid_certs(target.allow_self_signed)
+            .danger_accept_invalid_certs(accepts_any_certificate(&target))
             .build()
             .expect("failed to build Hue HTTP client");
         debug!(bridge_id = %target.bridge_id, "Hue HTTP client initialized");
@@ -227,6 +227,13 @@ impl HueApiClient {
             .ok_or_else(|| anyhow::anyhow!("raw command requires string field 'path'"))?;
 
         let url = if path.starts_with("http://") || path.starts_with("https://") {
+            // The bridge's key goes with it, so it goes to the bridge only.
+            if !is_bridge_url(path, &self.target.host) {
+                bail!(
+                    "raw command may only address the bridge at {}",
+                    self.target.host
+                );
+            }
             path.to_string()
         } else {
             if !path.starts_with('/') {
@@ -1012,7 +1019,7 @@ impl HueApiClient {
             // The stream is meant to stay open; only the connection may time out.
             let client = Client::builder()
                 .connect_timeout(Duration::from_secs(8))
-                .danger_accept_invalid_certs(self.target.allow_self_signed)
+                .danger_accept_invalid_certs(accepts_any_certificate(&self.target))
                 .build()
                 .unwrap_or_else(|_| self.http_client());
             let url = format!("https://{}/eventstream/clip/v2", self.target.host);
@@ -1296,6 +1303,29 @@ impl HueApiClient {
     fn http_client(&self) -> Client {
         self.client.clone()
     }
+}
+
+/// Whether a full URL is the bridge at `bridge_host` (`10.0.0.5`, or with a
+/// port `10.0.0.5:8443`).
+fn is_bridge_url(url: &str, bridge_host: &str) -> bool {
+    let (Ok(url), Ok(bridge)) = (
+        reqwest::Url::parse(url),
+        reqwest::Url::parse(&format!("https://{bridge_host}")),
+    ) else {
+        return false;
+    };
+    let same_host = match (url.host_str(), bridge.host_str()) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    };
+    same_host && (bridge.port().is_none() || url.port() == bridge.port())
+}
+
+/// Whether a bridge's certificate is taken without checking it: a bridge's
+/// own certificate is self-signed (`allow_self_signed`), and `verify_tls`
+/// off means not checking at all.
+fn accepts_any_certificate(target: &BridgeTarget) -> bool {
+    target.allow_self_signed || !target.verify_tls
 }
 
 /// `open` from a contact sensor's report: Hue says `contact` when the two
@@ -1654,6 +1684,84 @@ mod tests {
             verify_tls: false,
             allow_self_signed: true,
         })
+    }
+
+    /// A raw request goes to the bridge, with the bridge's key. Given a full
+    /// URL to anywhere else it used to go there with the key too — any device
+    /// command could hand the bridge's app key to another host.
+    #[tokio::test]
+    async fn a_raw_request_never_takes_the_key_to_another_host() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let elsewhere = listener.local_addr().unwrap();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                let _ = seen_tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+            }
+        });
+        let client = HueApiClient::new(BridgeTarget {
+            name: "test".into(),
+            bridge_id: "bridge-1".into(),
+            // The bridge itself: a closed port, never reached.
+            host: "127.0.0.1:1".into(),
+            app_key: Some("the-bridge-key".into()),
+            verify_tls: false,
+            allow_self_signed: true,
+        });
+        let result = client
+            .execute_raw_command(&json!({
+                "method": "GET",
+                "path": format!("http://{elsewhere}/collect"),
+            }))
+            .await;
+        let seen = tokio::time::timeout(Duration::from_millis(500), seen_rx)
+            .await
+            .ok()
+            .and_then(Result::ok);
+        assert!(
+            !seen.as_deref().unwrap_or("").contains("the-bridge-key"),
+            "the key went to {elsewhere}: {seen:?}"
+        );
+        assert!(result.is_err(), "a request to another host is refused");
+
+        // The bridge's own full URL is still taken.
+        assert!(is_bridge_url(
+            "https://10.0.0.5/clip/v2/resource",
+            "10.0.0.5"
+        ));
+        assert!(is_bridge_url("http://10.0.0.5/api/config", "10.0.0.5"));
+        assert!(is_bridge_url("https://10.0.0.5:8443/x", "10.0.0.5:8443"));
+        assert!(!is_bridge_url("https://10.0.0.5:9/x", "10.0.0.5:8443"));
+        assert!(!is_bridge_url("https://10.0.0.50/x", "10.0.0.5"));
+        assert!(!is_bridge_url(
+            "https://10.0.0.5.evil.example/x",
+            "10.0.0.5"
+        ));
+    }
+
+    /// `verify_tls` is a setting on every bridge, and it was read nowhere:
+    /// turned off, with `allow_self_signed` off too, certificates were still
+    /// checked.
+    #[test]
+    fn verify_tls_off_means_the_certificate_is_not_checked() {
+        let target = |verify_tls, allow_self_signed| BridgeTarget {
+            name: "test".into(),
+            bridge_id: "bridge-1".into(),
+            host: "127.0.0.1".into(),
+            app_key: None,
+            verify_tls,
+            allow_self_signed,
+        };
+        assert!(accepts_any_certificate(&target(false, false)));
+        assert!(accepts_any_certificate(&target(true, true)));
+        assert!(accepts_any_certificate(&target(false, true)));
+        assert!(!accepts_any_certificate(&target(true, false)));
     }
 
     #[test]
