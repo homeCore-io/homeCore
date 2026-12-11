@@ -979,6 +979,10 @@ impl Bridge {
                 let r = api.execute_raw_command(raw).await;
                 return self.finish(device_id, "raw", r, None).await;
             }
+            PluginCommand::Invalid(why) => {
+                let r = Err(anyhow::anyhow!("{why}"));
+                return self.finish(device_id, "command", r, None).await;
+            }
             PluginCommand::SetAvailability(online) => {
                 let r = self
                     .publisher
@@ -1599,8 +1603,14 @@ impl Bridge {
         if err.contains("missing scene_id") {
             return Some("missing_required_field");
         }
-        if err.contains("missing entertainment config_id") {
+        if err.contains("missing entertainment config_id") || err.contains(" needs a ") {
             return Some("missing_required_field");
+        }
+        if err.contains("unknown action") {
+            return Some("unknown_action");
+        }
+        if err.contains("nothing a hue device takes") {
+            return Some("invalid_command");
         }
         if err.contains("empty accessory command") {
             return Some("empty_command");
@@ -2094,6 +2104,21 @@ mod tests {
             Some("missing_required_field")
         );
         assert_eq!(Bridge::classify_command_error(None), None);
+        // What the parser refuses, each with its own code.
+        for (payload, code) in [
+            (json!({ "action": "rename" }), "missing_required_field"),
+            (json!({ "action": "frobnicate" }), "unknown_action"),
+            (json!({ "brightness_pct": "50" }), "invalid_command"),
+        ] {
+            let PluginCommand::Invalid(why) = parse_homecore_command(payload.clone()) else {
+                panic!("{payload} is refused");
+            };
+            assert_eq!(
+                Bridge::classify_command_error(Some(&why)),
+                Some(code),
+                "{payload}"
+            );
+        }
     }
 
     #[test]

@@ -31,6 +31,9 @@ pub enum PluginCommand {
         active: bool,
     },
     Raw(Value),
+    /// A command this plugin cannot carry out as given, and why — said back
+    /// in its `cmd/result`.
+    Invalid(String),
 }
 
 /// How long a change takes: `transition_ms`, in milliseconds; Hue takes at
@@ -200,6 +203,10 @@ pub fn parse_homecore_command(payload: Value) -> PluginCommand {
                 active: false,
             };
         }
+        if action == "save_scene" || action == "rename" {
+            return PluginCommand::Invalid(format!("{action} needs a name"));
+        }
+        return PluginCommand::Invalid(format!("unknown action '{action}'"));
     }
 
     if let Some(online) = payload.get("online").and_then(Value::as_bool) {
@@ -325,7 +332,19 @@ pub fn parse_homecore_command(payload: Value) -> PluginCommand {
         return PluginCommand::SetAccessoryState(accessory);
     }
 
-    PluginCommand::Raw(payload)
+    // A raw bridge request names its path; anything else left here is a
+    // command with nothing in it this plugin takes (a misspelt name, a value
+    // of the wrong type).
+    if payload.get("path").is_some() {
+        return PluginCommand::Raw(payload);
+    }
+    let names = payload
+        .as_object()
+        .map(|o| o.keys().cloned().collect::<Vec<_>>().join(", "))
+        .unwrap_or_default();
+    PluginCommand::Invalid(format!(
+        "nothing a Hue device takes in this command ({names}): check each name and that its value has the right type"
+    ))
 }
 
 #[cfg(test)]
@@ -580,7 +599,7 @@ mod tests {
         // `effect_speed` is WLED's 0–255; Hue's own idea is `dynamic_speed`.
         assert!(matches!(
             parse_homecore_command(json!({ "effect_speed": 0.5 })),
-            PluginCommand::Raw(_)
+            PluginCommand::Invalid(_)
         ));
     }
 
@@ -601,6 +620,42 @@ mod tests {
             3_000
         );
         assert_eq!(secs(json!({ "action": "signal" })), 5_000);
+    }
+
+    /// A command this plugin does not understand — an action it does not
+    /// have, an action missing what it needs, a value of the wrong type — is
+    /// refused for what it is. It used to fall through to the raw bridge
+    /// request, which answered "raw command requires string field 'path'".
+    #[test]
+    fn a_command_it_does_not_understand_is_not_a_raw_request() {
+        for payload in [
+            json!({ "action": "rename" }),
+            json!({ "action": "save_scene", "name": "  " }),
+            json!({ "action": "frobnicate" }),
+            json!({ "transition_ms": 500 }),
+            json!({ "brightness_pct": "50" }),
+            json!({ "color_xy": { "x": 0.3 } }),
+        ] {
+            let cmd = parse_homecore_command(payload.clone());
+            assert!(
+                !matches!(cmd, PluginCommand::Raw(_)),
+                "{payload} became a raw bridge request"
+            );
+            assert!(matches!(cmd, PluginCommand::Invalid(_)), "{payload}");
+        }
+        match parse_homecore_command(json!({ "action": "rename" })) {
+            PluginCommand::Invalid(why) => assert_eq!(why, "rename needs a name"),
+            other => panic!("{other:?}"),
+        }
+        match parse_homecore_command(json!({ "action": "frobnicate" })) {
+            PluginCommand::Invalid(why) => assert_eq!(why, "unknown action 'frobnicate'"),
+            other => panic!("{other:?}"),
+        }
+        // A raw request is still one: it names its path.
+        assert!(matches!(
+            parse_homecore_command(json!({ "method": "GET", "path": "/clip/v2/resource/light" })),
+            PluginCommand::Raw(_)
+        ));
     }
 
     #[test]
