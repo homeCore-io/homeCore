@@ -726,6 +726,15 @@ impl StateBridge {
                 debug!(device_id, "State for a removed device; ignoring");
                 return Ok(());
             }
+            // TRANSITION(plugin-identity): an old id of a renamed device. Its
+            // retained report can outlive the rename on an external broker
+            // (the clearing is asynchronous); made a device again, the next
+            // registration naming it as `previous_id` would rename it onto
+            // the real one. Registering the id brings it back.
+            None if self.store.was_renamed_away(device_id).await? => {
+                debug!(device_id, "State for a renamed device's old id; ignoring");
+                return Ok(());
+            }
             None => DeviceState::new(device_id, device_id, profile_plugin_id(device_id)),
         };
 
@@ -2487,6 +2496,46 @@ mod alert_tests {
             }
         }
         assert_eq!(refused.as_deref(), Some("renaming wled_1 to hue.strip"));
+    }
+
+    /// TRANSITION(plugin-identity): the old id's retained report, still on
+    /// an external broker at the next start (its clearing is asynchronous),
+    /// doesn't bring the old device back — which the plugin's next
+    /// registration then renamed onto the real device, wiping its room.
+    #[tokio::test]
+    async fn a_renamed_away_id_is_not_brought_back_by_its_old_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            &dir.path().join("s.redb").to_string_lossy(),
+            &dir.path().join("h.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let mut lamp = DeviceState::new("hue_a", "Hall lamp", "plugin.hue");
+        lamp.area = Some("hall".into());
+        store.upsert_device(&lamp).await.unwrap();
+        let bridge = StateBridge::new(EventBus::new(64), EventBus::new(64), store.clone());
+        let register = br#"{"device_id":"hue.a","name":"Lamp","previous_id":"hue_a"}"#;
+        bridge
+            .handle_mqtt("homecore/plugins/plugin.hue/register", register)
+            .await
+            .unwrap();
+
+        bridge
+            .handle_mqtt("homecore/devices/hue_a/state", br#"{"on":true}"#)
+            .await
+            .unwrap();
+        assert!(
+            store.get_device("hue_a").await.unwrap().is_none(),
+            "no ghost"
+        );
+
+        bridge
+            .handle_mqtt("homecore/plugins/plugin.hue/register", register)
+            .await
+            .unwrap();
+        let lamp = store.get_device("hue.a").await.unwrap().unwrap();
+        assert_eq!(lamp.area.as_deref(), Some("hall"), "kept its room");
     }
 
     /// A second copy works out the first copy's old ids too. They stay the
