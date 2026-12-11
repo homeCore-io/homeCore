@@ -1022,7 +1022,12 @@ impl Bridge {
         if let Some(state) = echo {
             let _ = self
                 .publisher
-                .publish_state_partial_for_command(&dev_hc, &state, payload, "caseta")
+                .publish_state_partial_for_command(
+                    &dev_hc,
+                    &state,
+                    payload,
+                    self.publisher.plugin_id(),
+                )
                 .await;
         }
     }

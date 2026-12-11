@@ -472,7 +472,12 @@ impl Runtime {
             match caused_by {
                 Some(cmd) => {
                     self.publisher
-                        .publish_state_for_command(&device_id, &payload, cmd, "mysa")
+                        .publish_state_for_command(
+                            &device_id,
+                            &payload,
+                            cmd,
+                            self.publisher.plugin_id(),
+                        )
                         .await?
                 }
                 None => self.publisher.publish_state(&device_id, &payload).await?,

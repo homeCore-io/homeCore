@@ -1409,7 +1409,7 @@ impl Bridge {
         let published = match cause {
             Some(cmd) => {
                 self.publisher
-                    .publish_state_for_command(hc_id, &doc, cmd, "hc-roku")
+                    .publish_state_for_command(hc_id, &doc, cmd, self.publisher.plugin_id())
                     .await
             }
             None => self.publisher.publish_state(hc_id, &doc).await,

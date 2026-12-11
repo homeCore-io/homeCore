@@ -580,7 +580,12 @@ impl Bridge {
                 let hc_id_owned = hc_id.to_string();
                 if let Err(e) = self
                     .publisher
-                    .publish_state_partial_for_command(&hc_id_owned, &patch, &cmd, "lutron")
+                    .publish_state_partial_for_command(
+                        &hc_id_owned,
+                        &patch,
+                        &cmd,
+                        self.publisher.plugin_id(),
+                    )
                     .await
                 {
                     warn!(hc_id, error = %e, "Failed to publish timeclock state");

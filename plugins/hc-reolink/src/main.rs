@@ -141,7 +141,12 @@ async fn run(
             let sent = match &r.command {
                 Some(cmd) => {
                     siren_publisher
-                        .publish_state_partial_for_command(&r.device, &state, cmd, "reolink")
+                        .publish_state_partial_for_command(
+                            &r.device,
+                            &state,
+                            cmd,
+                            siren_publisher.plugin_id(),
+                        )
                         .await
                 }
                 None => {

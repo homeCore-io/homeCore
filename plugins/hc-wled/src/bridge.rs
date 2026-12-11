@@ -68,7 +68,12 @@ async fn publish_now(rt: &Runtime, dev: &DeviceConfig, cause: Option<&Value>) {
     let r = match cause {
         Some(cmd) => {
             rt.publisher
-                .publish_state_partial_for_command(&dev.device_id, &attrs, cmd, "hc-wled")
+                .publish_state_partial_for_command(
+                    &dev.device_id,
+                    &attrs,
+                    cmd,
+                    rt.publisher.plugin_id(),
+                )
                 .await
         }
         None => {

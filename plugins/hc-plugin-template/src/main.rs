@@ -371,7 +371,7 @@ async fn apply(
     // `_for_command` attaches provenance, so the UI and the audit log can say
     // what caused the change rather than showing an anonymous update.
     publisher
-        .publish_state_for_command(device_id, &next, payload, "template")
+        .publish_state_for_command(device_id, &next, payload, publisher.plugin_id())
         .await?;
     Ok(())
 }
