@@ -59,6 +59,12 @@ fn u64_of(v: Option<&Value>) -> Option<u64> {
         .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
 }
 
+/// A code slot's number. One too big for a slot is none — never cut down to
+/// another slot's.
+pub(crate) fn slot_of(v: Option<&Value>) -> Option<u32> {
+    u64_of(v).and_then(|n| u32::try_from(n).ok())
+}
+
 /// The SDK's custom handler: every action that is not a streaming one.
 pub fn handle(s: &Arc<Shared>, cmd: &Value) -> Option<Value> {
     let action = cmd.get("action")?.as_str()?;
@@ -134,19 +140,19 @@ pub fn handle(s: &Arc<Shared>, cmd: &Value) -> Option<Value> {
             }
             Err(e) => e,
         },
-        "clear_user_code" => match (device_node(&s, cmd), u64_of(cmd.get("slot"))) {
-            (Ok(n), Some(slot)) => run(async move { clear_user_code(&s, n, slot as u32).await }),
+        "clear_user_code" => match (device_node(&s, cmd), slot_of(cmd.get("slot"))) {
+            (Ok(n), Some(slot)) => run(async move { clear_user_code(&s, n, slot).await }),
             (Err(e), _) => e,
             (_, None) => err("clear_user_code needs 'slot'"),
         },
         "set_code_enabled" => match (
             device_node(&s, cmd),
-            u64_of(cmd.get("slot")),
+            slot_of(cmd.get("slot")),
             cmd.get("enabled").and_then(Value::as_bool),
         ) {
             (Ok(n), Some(slot), Some(enabled)) => run(async move {
                 let device_id = s.device_id(n);
-                let r = set_code_enabled(&s, n, slot as u32, enabled).await;
+                let r = set_code_enabled(&s, n, slot, enabled).await;
                 bridge::report(&s, &device_id, "set_code_enabled", r.clone()).await;
                 match r {
                     Ok(()) => ok(json!({ "slot": slot, "enabled": enabled })),
@@ -482,7 +488,7 @@ fn code_error(e: &str) -> String {
 }
 
 async fn set_user_code(s: &Shared, node_id: u32, cmd: &Value) -> Value {
-    let Some(slot) = u64_of(cmd.get("slot")).map(|v| v as u32) else {
+    let Some(slot) = slot_of(cmd.get("slot")) else {
         return err("set_user_code needs 'slot'");
     };
     let person = cmd.get("person").and_then(Value::as_str);
@@ -1226,6 +1232,21 @@ mod tests {
         assert_eq!(r["status"], "error", "{r}");
         assert!(!r.to_string().contains("16180339"));
         assert_eq!(s.names.of(46).get(&1).map(String::as_str), Some("Family"));
+    }
+
+    /// A slot number past what fits in 32 bits was cut down to one that
+    /// does: slot 4294967297 acted on slot 1.
+    #[test]
+    fn a_slot_number_too_big_is_no_slot() {
+        let s = shared();
+        s.net.lock().unwrap().nodes.insert(46, lock_node());
+        let r = handle(
+            &s,
+            &json!({ "action": "clear_user_code", "device_id": "zwave.46", "slot": 4294967297u64 }),
+        )
+        .unwrap();
+        assert_eq!(r["status"], "error", "{r}");
+        assert!(r["error"].as_str().unwrap().contains("slot"), "{r}");
     }
 
     /// A piece past the end of the backup, however far, is no such piece —

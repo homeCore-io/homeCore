@@ -1388,9 +1388,7 @@ async fn device_action(
 ) -> Result<(), String> {
     match action {
         "set_code_enabled" => {
-            let slot = obj
-                .get("slot")
-                .and_then(num_u64)
+            let slot = crate::actions::slot_of(obj.get("slot"))
                 .ok_or("set_code_enabled needs 'slot'")?;
             let enabled = obj
                 .get("enabled")
@@ -1399,15 +1397,10 @@ async fn device_action(
             if !s.client.wait_ready(COMMAND_TTL).await {
                 return Err("Z-Wave JS is not connected, so it was not sent".into());
             }
-            crate::actions::set_code_enabled(s, node_id, slot as u32, enabled).await
+            crate::actions::set_code_enabled(s, node_id, slot, enabled).await
         }
         other => Err(format!("unknown action \"{other}\"")),
     }
-}
-
-fn num_u64(v: &Value) -> Option<u64> {
-    v.as_u64()
-        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
 }
 
 /// A failure's kind, for `plugin_command_result`.
