@@ -5471,6 +5471,12 @@ pub async fn install_plugin(
             .into_response();
     };
 
+    // One install at a time: each chooses its id from what is there when it
+    // starts, so two "Add another" at once both took `plugin.zwave-2`, and
+    // two installs of one id staged the same files.
+    static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _installing = INSTALLING.lock().await;
+
     // A package must come from the publisher of what it installs over, unless
     // the operator replaces the publisher on purpose.
     let replace_publisher = body
@@ -11373,6 +11379,111 @@ mod hold_rules_tests {
             let ids: Vec<Uuid> = list.read().await.iter().map(|r| r.id).collect();
             assert_eq!(ids.iter().filter(|i| **i == id).count(), 1, "{ids:?}");
             assert_eq!(ids.len(), 2, "{ids:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod install_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn admin() -> hc_auth::Claims {
+        let uid = Uuid::new_v4();
+        hc_auth::Claims {
+            sub: "kim".into(),
+            uid: uid.to_string(),
+            exp: u64::MAX,
+            role: hc_auth::Role::Admin,
+            scopes: hc_auth::Role::Admin.scopes(),
+            actor: Some(hc_auth::Actor::User {
+                uid,
+                username: "kim".into(),
+            }),
+            tv: 0,
+            sid: None,
+        }
+    }
+
+    async fn state(root: &std::path::Path) -> AppState {
+        let store = hc_state::StateStore::open(
+            root.join("state.redb").to_str().unwrap(),
+            root.join("history.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let config_plugins_dir = root.join("config").join("plugins");
+        AppState::new(crate::AppStateParams::new(
+            store,
+            hc_core::EventBus::new(16),
+            hc_auth::JwtService::new_hs256(b"test-secret-key-32-bytes-minimum!", 24),
+        ))
+        .with_managed_plugins(Arc::new(crate::ManagedPluginStore::load(
+            config_plugins_dir.clone(),
+        )))
+        .with_plugin_install(Arc::new(crate::plugin_install::InstallContext {
+            plugins_dir: root.join("plugins"),
+            config_plugins_dir,
+            broker_host: "127.0.0.1".into(),
+            broker_port: 1883,
+        }))
+    }
+
+    /// A package with a binary large enough that installing it takes a while.
+    fn archive(dir: &std::path::Path) -> std::path::PathBuf {
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("plugin.toml"),
+            "id = \"plugin.demo\"\nname = \"Demo\"\nversion = \"1.0.0\"\nbinary = \"hc-demo\"\n",
+        )
+        .unwrap();
+        let bytes: Vec<u8> = (0..4_000_000u32)
+            .map(|i| i.wrapping_mul(2_654_435_761) as u8)
+            .collect();
+        std::fs::write(src.join("hc-demo"), bytes).unwrap();
+        let archive = dir.join("demo.tar.zst");
+        let f = std::fs::File::create(&archive).unwrap();
+        let mut tar = tar::Builder::new(zstd::stream::write::Encoder::new(f, 0).unwrap());
+        for name in ["plugin.toml", "hc-demo"] {
+            tar.append_path_with_name(src.join(name), name).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+        archive
+    }
+
+    async fn install(s: &AppState, body: Value) -> (StatusCode, Value) {
+        let res = install_plugin(State(s.clone()), PluginsWrite(admin()), Json(body))
+            .await
+            .into_response();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    /// "Add another" twice at once makes two copies, not one copy installed
+    /// twice: each install chose its id from what was there before either
+    /// had written anything.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_copies_added_at_once_are_two_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = archive(dir.path());
+        let path = archive.to_string_lossy().into_owned();
+        for round in 0..5 {
+            let root = dir.path().join(format!("home-{round}"));
+            std::fs::create_dir_all(&root).unwrap();
+            let s = state(&root).await;
+            let (st, body) = install(&s, json!({ "path": path })).await;
+            assert_eq!(st, StatusCode::OK, "{body}");
+
+            let another = json!({ "path": path, "new_instance": true });
+            let ((a, ab), (b, bb)) =
+                tokio::join!(install(&s, another.clone()), install(&s, another));
+            assert_eq!((a, b), (StatusCode::OK, StatusCode::OK), "{ab} {bb}");
+            assert_ne!(ab["installed"], bb["installed"], "round {round}: {ab} {bb}");
+            assert_eq!(s.managed_plugins.as_ref().unwrap().records().len(), 3);
         }
     }
 }
