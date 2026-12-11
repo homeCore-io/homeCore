@@ -173,6 +173,19 @@ impl DeviceLogins {
         out
     }
 
+    /// Every login's user, or an error when the file can't be read: unlike
+    /// [`Self::list`], a file that doesn't parse is not "no logins" (an
+    /// external broker would delete them all, and only new passwords bring
+    /// them back).
+    pub fn users(&self) -> Result<Vec<String>> {
+        Ok(self
+            .read_for_change()?
+            .login
+            .into_iter()
+            .map(|l| l.user)
+            .collect())
+    }
+
     /// Say which names are homeCore's own clients' and plugins', for no
     /// device login to take.
     pub fn set_taken(&self, taken: impl Fn(&str) -> bool + Send + Sync + 'static) {

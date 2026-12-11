@@ -323,9 +323,9 @@ impl MosquittoLogins {
 
     /// Whether `user` is a login in the broker that homeCore didn't make,
     /// which core must neither change nor delete: a device login named
-    /// `admin` would otherwise take over Mosquitto's own admin. Also `true`
-    /// when the broker doesn't answer, since then it can't be told.
-    async fn foreign(&self, user: &str) -> bool {
+    /// `admin` would otherwise take over Mosquitto's own admin. `None` when
+    /// the broker doesn't answer, since then it can't be told.
+    async fn foreign(&self, user: &str) -> Option<bool> {
         let answer = self
             .send(
                 vec![json!({ "command": "getClient", "username": user })],
@@ -334,22 +334,26 @@ impl MosquittoLogins {
             .await
             .pop()
             .flatten();
-        let foreign = match answer {
-            None => true,
-            Some(a) => match a["data"]["client"].as_object() {
-                // Not there: homeCore may make it.
-                None => false,
-                Some(c) => !made_by_us(c.get("textname").and_then(Value::as_str)),
-            },
+        let Some(a) = answer else {
+            warn!(
+                user,
+                "Mosquitto logins: the broker didn't answer, so this login is left as it is"
+            );
+            return None;
+        };
+        let foreign = match a["data"]["client"].as_object() {
+            // Not there: homeCore may make it.
+            None => false,
+            Some(c) => !made_by_us(c.get("textname").and_then(Value::as_str)),
         };
         if foreign {
             warn!(
                 user,
                 "Mosquitto logins: a login of this name is in the broker and homeCore didn't \
-                 make it (or the broker didn't answer), so it is left alone. Rename one of them."
+                 make it, so it is left alone. Rename one of them."
             );
         }
-        foreign
+        Some(foreign)
     }
 
     /// The logins in the broker: the ones homeCore made, by kind (with
@@ -385,14 +389,15 @@ impl MosquittoLogins {
     /// every plugin's login, and nothing homeCore no longer has.
     ///
     /// `plugins`: installed, placed and listed plugins with their passwords.
-    /// `runtimes` and `device_logins`: ids only (core keeps hashes).
+    /// `runtimes` and `device_logins`: ids only (core keeps hashes); `None`
+    /// when core couldn't read them, which leaves those in the broker alone.
     ///
     /// `true` when the broker took every command.
     pub async fn reconcile(
         &self,
         plugins: Vec<(String, String)>,
-        runtimes: Vec<String>,
-        device_logins: Vec<String>,
+        runtimes: Option<Vec<String>>,
+        device_logins: Option<Vec<String>>,
     ) -> bool {
         let Some((existing, theirs)) = self.logins().await else {
             warn!("Mosquitto logins: the broker did not list its logins; not reconciled");
@@ -481,18 +486,23 @@ impl MosquittoLogins {
 
     /// Reconcile with what homeCore has now. `true` when the broker took it all.
     async fn reconcile_now(&self, logins: &crate::plugin_runtimes::BrokerLogins) -> bool {
-        let runtimes = logins
-            .runtimes
-            .list()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|r| r.plugin_id)
-            .collect();
-        let device_logins = logins
-            .devices
-            .as_ref()
-            .map(|d| d.list(None).into_iter().map(|l| l.user).collect())
-            .unwrap_or_default();
+        // One that can't be read is `None`: its logins stay in the broker,
+        // since core couldn't put them back (it keeps only hashes).
+        let runtimes = match logins.runtimes.list() {
+            Ok(list) => Some(list.into_iter().map(|r| r.plugin_id).collect()),
+            Err(e) => {
+                warn!(error = %e, "Mosquitto logins: runtimes can't be read; their logins are left as they are");
+                None
+            }
+        };
+        let device_logins = match logins.devices.as_ref().map(|d| d.users()) {
+            None => Some(Vec::new()),
+            Some(Ok(users)) => Some(users),
+            Some(Err(e)) => {
+                warn!(error = %format!("{e:#}"), "Mosquitto logins: device logins can't be read; theirs are left as they are");
+                None
+            }
+        };
         let plugins = logins.plugin_passwords();
         let ok = self
             .reconcile(plugins.clone(), runtimes, device_logins)
@@ -504,18 +514,29 @@ impl MosquittoLogins {
     /// Put plugin logins in line with their config files.
     async fn sync_plugins(&self, logins: &crate::plugin_runtimes::BrokerLogins) {
         let wanted: HashMap<String, String> = logins.plugin_passwords().into_iter().collect();
-        let applied = self.applied.lock().await.clone();
+        let mut applied = self.applied.lock().await.clone();
+        // Only what the broker took counts as done: the rest is tried again
+        // at the next check.
         for (id, password) in &wanted {
             if applied.get(id) != Some(password) {
                 info!(plugin = %id, "Mosquitto logins: plugin login added or changed");
-                self.put_plugin(id, password, Kind::Plugin).await;
+                if self.put_plugin(id, password, Kind::Plugin).await {
+                    applied.insert(id.clone(), password.clone());
+                }
             }
         }
-        for id in applied.keys().filter(|id| !wanted.contains_key(*id)) {
+        let gone: Vec<String> = applied
+            .keys()
+            .filter(|id| !wanted.contains_key(*id))
+            .cloned()
+            .collect();
+        for id in gone {
             info!(plugin = %id, "Mosquitto logins: plugin login removed");
-            self.remove_plugin(id).await;
+            if self.remove_plugin(&id).await {
+                applied.remove(&id);
+            }
         }
-        *self.applied.lock().await = wanted;
+        *self.applied.lock().await = applied;
     }
 
     /// Follow `config/plugins` (install, placement, config edits, removal,
@@ -564,16 +585,19 @@ impl MosquittoLogins {
     }
 
     /// A plugin's or runtime's login (made, or its password changed).
-    pub async fn put_plugin(&self, id: &str, password: &str, kind: Kind) {
+    /// `false` when the broker didn't take it and it is worth trying again.
+    pub async fn put_plugin(&self, id: &str, password: &str, kind: Kind) -> bool {
         if !self.is_on() {
-            return;
+            return true;
         }
         if !topic_safe(id) {
             warn!(id, "Mosquitto logins: not a usable login name");
-            return;
+            return true;
         }
-        if self.foreign(id).await {
-            return;
+        match self.foreign(id).await {
+            None => return false,
+            Some(true) => return true,
+            Some(false) => {}
         }
         let mut commands = Vec::new();
         commands.extend(put_role(&plugin_role(id), plugin_acls(id)));
@@ -583,22 +607,25 @@ impl MosquittoLogins {
             kind,
             plugin_client_roles(id),
         ));
-        self.apply("plugin login", commands).await;
+        self.apply("plugin login", commands).await
     }
 
-    /// A plugin's or runtime's login is gone.
-    pub async fn remove_plugin(&self, id: &str) {
+    /// A plugin's or runtime's login is gone. `false` when the broker didn't
+    /// take it and it is worth trying again.
+    pub async fn remove_plugin(&self, id: &str) -> bool {
         if !self.is_on() {
-            return;
+            return true;
         }
-        if self.foreign(id).await {
-            return;
+        match self.foreign(id).await {
+            None => return false,
+            Some(true) => return true,
+            Some(false) => {}
         }
         let commands = vec![
             json!({ "command": "deleteClient", "username": id }),
             json!({ "command": "deleteRole", "rolename": plugin_role(id) }),
         ];
-        self.apply("plugin login removed", commands).await;
+        self.apply("plugin login removed", commands).await
     }
 
     /// A device login (made, or its password reset).
@@ -606,7 +633,7 @@ impl MosquittoLogins {
         if !self.is_on() {
             return;
         }
-        if self.foreign(user).await {
+        if self.foreign(user).await != Some(false) {
             return;
         }
         let roles = vec![json!({ "rolename": DEVICE_LOGIN })];
@@ -621,7 +648,7 @@ impl MosquittoLogins {
         if !self.is_on() {
             return;
         }
-        if self.foreign(user).await {
+        if self.foreign(user).await != Some(false) {
             return;
         }
         self.apply(
@@ -645,13 +672,24 @@ struct Plan {
 
 /// The commands that bring the broker in line with homeCore, given the
 /// logins in it: `existing` (homeCore's, name → textname) and `theirs`.
+/// `None` runtimes or device logins: core couldn't read them, so those in
+/// the broker are kept as they are.
 fn plan_reconcile(
     existing: &HashMap<String, String>,
     theirs: &BTreeSet<String>,
     plugins: Vec<(String, String)>,
-    runtimes: Vec<String>,
-    device_logins: Vec<String>,
+    runtimes: Option<Vec<String>>,
+    device_logins: Option<Vec<String>>,
 ) -> Plan {
+    let (keep_runtimes, keep_devices) = (runtimes.is_none(), device_logins.is_none());
+    let unread = |text: &str| {
+        (keep_runtimes && text == Kind::Runtime.textname())
+            || (keep_devices && text == Kind::DeviceLogin.textname())
+    };
+    let (runtimes, device_logins) = (
+        runtimes.unwrap_or_default(),
+        device_logins.unwrap_or_default(),
+    );
     // Logins of the same name that homeCore didn't make are left alone.
     let not_theirs = |id: &str| {
         let free = !theirs.contains(id);
@@ -721,7 +759,7 @@ fn plan_reconcile(
         .chain(device_logins.iter().map(String::as_str))
         .collect();
     for (name, text) in existing {
-        if wanted.contains(name.as_str()) {
+        if wanted.contains(name.as_str()) || unread(text) {
             continue;
         }
         commands.push(json!({ "command": "deleteClient", "username": name }));
@@ -887,13 +925,103 @@ mod tests {
             &existing,
             &BTreeSet::new(),
             vec![("zwave-js".into(), "pw".into())],
-            vec![],
-            vec!["zwave-js".into()],
+            Some(vec![]),
+            Some(vec!["zwave-js".into()]),
         );
         let last = last_modify(&plan, "zwave-js").unwrap();
         assert_eq!(last["textname"], Kind::Plugin.textname());
         assert_eq!(last["roles"], json!(plugin_client_roles("zwave-js")));
         assert_eq!(plan.device_logins, 0);
+    }
+
+    /// Core keeps only hashes of device-login and runtime secrets, so a login
+    /// deleted from the broker can't be put back without a new password for
+    /// every device. A `logins.toml` that doesn't parse (or a runtime store
+    /// that can't be read) says nothing about which logins there are: those
+    /// in the broker are kept, not deleted as gone.
+    #[test]
+    fn logins_core_could_not_read_are_kept_in_the_broker() {
+        let existing = HashMap::from([
+            (
+                "tasmota-plug".to_string(),
+                Kind::DeviceLogin.textname().to_string(),
+            ),
+            (
+                "plugin.python-rt1".to_string(),
+                Kind::Runtime.textname().to_string(),
+            ),
+            (
+                "plugin.old".to_string(),
+                Kind::Plugin.textname().to_string(),
+            ),
+        ]);
+        let plan = plan_reconcile(&existing, &BTreeSet::new(), vec![], None, None);
+        let deleted: Vec<&str> = plan
+            .commands
+            .iter()
+            .filter(|c| c["command"] == "deleteClient")
+            .map(|c| c["username"].as_str().unwrap())
+            .collect();
+        assert_eq!(deleted, ["plugin.old"]);
+        assert!(!plan.commands.iter().any(
+            |c| c["command"] == "deleteRole" && c["rolename"] == "hc.plugin.plugin.python-rt1"
+        ));
+        // Read and empty, they are gone.
+        let plan = plan_reconcile(
+            &existing,
+            &BTreeSet::new(),
+            vec![],
+            Some(vec![]),
+            Some(vec![]),
+        );
+        let deleted = plan
+            .commands
+            .iter()
+            .filter(|c| c["command"] == "deleteClient")
+            .count();
+        assert_eq!(deleted, 3);
+    }
+
+    #[test]
+    fn a_logins_file_that_doesnt_parse_lists_no_users() {
+        let dir = tempfile::tempdir().unwrap();
+        let devices = crate::mqtt_logins::DeviceLogins::new(dir.path());
+        assert_eq!(devices.users().unwrap(), Vec::<String>::new());
+        std::fs::write(dir.path().join("logins.toml"), "[[login]\nbroken").unwrap();
+        assert!(devices.users().is_err());
+    }
+
+    /// A plugin installed while the broker doesn't answer (busy, restarting)
+    /// is not taken as put there: the next check (each minute, or the next
+    /// change in `config/plugins`) puts it, instead of never until a restart.
+    #[tokio::test]
+    async fn a_plugin_login_the_broker_did_not_take_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(redb::Database::create(dir.path().join("t.redb")).unwrap());
+        let logins = crate::plugin_runtimes::BrokerLogins {
+            runtimes: Arc::new(hc_state::PluginRuntimeStore::new(db).unwrap()),
+            config_plugins_dir: dir.path().join("plugins"),
+            listed: vec![],
+            devices: None,
+        };
+        std::fs::create_dir_all(dir.path().join("plugins")).unwrap();
+        std::fs::write(
+            dir.path().join("plugins/plugin.hue.toml"),
+            "[homecore]\npassword = \"pw\"\n",
+        )
+        .unwrap();
+        // A broker that never answers: core's client isn't connected.
+        let (client, _rx) = hc_mqtt_client::MqttClient::new(hc_mqtt_client::MqttClientConfig {
+            broker_port: 1,
+            ..Default::default()
+        });
+        let m = MosquittoLogins::start(client.publish_handle(), &EventBus::new(16));
+        m.on.store(true, Ordering::Release);
+        m.sync_plugins(&logins).await;
+        assert!(
+            !m.applied.lock().await.contains_key("plugin.hue"),
+            "a login the broker never took is not recorded as put"
+        );
     }
 
     #[test]
