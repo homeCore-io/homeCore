@@ -63,10 +63,11 @@ fn is_plugin_control(topic: &str) -> bool {
 }
 
 /// Whether `plugin_id` is another copy of `owner`'s package, as core names
-/// copies: `plugin.zwave-2` of `plugin.zwave`.
+/// copies: `plugin.zwave-2` of `plugin.zwave`, `plugin.foo-bar-2` of
+/// `plugin.foo_bar` (an instance has no `_`).
 fn is_copy_of(plugin_id: &str, owner: &str) -> bool {
-    let (mine, theirs) = (instance_of(plugin_id), instance_of(owner));
-    mine.strip_prefix(theirs)
+    let (mine, theirs) = (instance_of(plugin_id), instance_of(owner).replace('_', "-"));
+    mine.strip_prefix(theirs.as_str())
         .and_then(|rest| rest.strip_prefix('-'))
         .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
@@ -1124,7 +1125,11 @@ impl StateBridge {
             );
             return;
         }
-        if !into_own || self.owned_by_another(&old.plugin_id, plugin_id) {
+        // An old id with another instance is that instance's even while its
+        // owner is only guessed (seen through its state, not registered).
+        let theirs_by_id = owning_instance(previous).is_some_and(|i| i != instance_of(plugin_id))
+            && old.plugin_id != plugin_id;
+        if !into_own || theirs_by_id || self.owned_by_another(&old.plugin_id, plugin_id) {
             warn!(
                 plugin_id,
                 previous,
@@ -1156,8 +1161,7 @@ impl StateBridge {
                 if let Some(ph) = self.publish.clone() {
                     let previous = previous.to_string();
                     tokio::spawn(async move {
-                        for kind in ["state", "availability", "schema", "alerts"] {
-                            let topic = hc_types::device_id::device_topic(&previous, kind);
+                        for topic in old_retained_topics(&previous) {
                             if let Err(e) = ph.publish_retained(&topic, Vec::new()).await {
                                 warn!(topic, error = %e, "Could not clear an old retained topic");
                             }
@@ -1890,6 +1894,23 @@ pub fn normalise_plugin_line(mut line: LogLine, received: chrono::DateTime<Utc>)
     line
 }
 
+/// The retained topics a renamed device's old id may have left on the
+/// broker. An old id with a dot (`light.kitchen`, from before instances) was
+/// written flat, not in the branch its shape now names, so both are cleared.
+// TRANSITION(plugin-identity): goes with the renames.
+fn old_retained_topics(previous: &str) -> Vec<String> {
+    let mut topics = Vec::new();
+    for kind in ["state", "availability", "schema", "alerts"] {
+        let topic = hc_types::device_id::device_topic(previous, kind);
+        let flat = format!("homecore/devices/{previous}/{kind}");
+        if flat != topic {
+            topics.push(flat);
+        }
+        topics.push(topic);
+    }
+    topics
+}
+
 /// The plugin id an instance belongs to, until instances are named without
 /// the `plugin.` prefix: `hue` → `plugin.hue`, `core` → `core`.
 // TRANSITION(plugin-identity): goes when instances drop the `plugin.` prefix.
@@ -2480,6 +2501,77 @@ mod alert_tests {
         assert!(is_copy_of("plugin.zwave-2", "plugin.zwave"));
         assert!(!is_copy_of("plugin.zwave", "plugin.zwave"));
         assert!(!is_copy_of("plugin.zwave-js", "plugin.zwave"));
+    }
+
+    /// TRANSITION(plugin-identity): an old id with a dot was written flat;
+    /// its retained reports there are what is cleared.
+    #[test]
+    fn a_renamed_dotted_old_id_has_its_flat_retained_topics_cleared() {
+        let topics = old_retained_topics("light.kitchen");
+        for kind in ["state", "availability", "schema", "alerts"] {
+            let flat = format!("homecore/devices/light.kitchen/{kind}");
+            assert!(topics.contains(&flat), "{flat} not cleared: {topics:?}");
+        }
+        assert_eq!(
+            old_retained_topics("hue_a"),
+            [
+                "homecore/devices/hue_a/state",
+                "homecore/devices/hue_a/availability",
+                "homecore/devices/hue_a/schema",
+                "homecore/devices/hue_a/alerts",
+            ]
+        );
+    }
+
+    /// Copies are named by `next_instance_id`, which turns a package's `_`
+    /// into `-`: `plugin.foo_bar`'s second copy is `plugin.foo-bar-2`.
+    #[test]
+    fn a_copy_of_an_underscored_package_is_its_copy() {
+        assert!(is_copy_of("plugin.foo-bar-2", "plugin.foo_bar"));
+        assert!(!is_copy_of("plugin.foo-baz-2", "plugin.foo_bar"));
+    }
+
+    /// An id with an instance is that instance's even before its plugin
+    /// registers it (seen only through its retained state): another plugin
+    /// can't take it by naming it as its old id.
+    #[tokio::test]
+    async fn a_rename_cannot_take_an_unregistered_device_of_another_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            &dir.path().join("s.redb").to_string_lossy(),
+            &dir.path().join("h.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let pub_bus = EventBus::new(64);
+        let mut rx = pub_bus.subscribe();
+        let bridge = StateBridge::new(EventBus::new(16), pub_bus, store.clone());
+        bridge
+            .handle_mqtt("homecore/devices/wled/strip/state", br#"{"on":true}"#)
+            .await
+            .unwrap();
+        assert!(store.get_device("wled.strip").await.unwrap().is_some());
+
+        bridge
+            .handle_mqtt(
+                "homecore/plugins/plugin.hue/register",
+                br#"{"device_id":"hue.strip","name":"Mine","previous_id":"wled.strip"}"#,
+            )
+            .await
+            .unwrap();
+        assert!(store.get_device("wled.strip").await.unwrap().is_some());
+        let taken = store.get_device("hue.strip").await.unwrap().unwrap();
+        assert!(
+            !taken.attributes.contains_key("on"),
+            "wled's device was moved into hue's"
+        );
+        let mut refused = None;
+        while let Ok(e) = rx.try_recv() {
+            if let Event::PluginRefused { what, .. } = e {
+                refused = Some(what);
+            }
+        }
+        assert_eq!(refused.as_deref(), Some("renaming wled.strip to hue.strip"));
     }
 
     /// A device with an instance: its branch topics reach it, and no other
