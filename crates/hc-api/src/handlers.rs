@@ -4697,7 +4697,7 @@ pub async fn list_plugins(State(s): State<AppState>, _: PluginsRead) -> impl Int
     // Who published each: the registry key, an upload, a runtime placement
     // or homecore.toml. Empty for one installed before publishers were kept.
     let publishers = match &s.managed_plugins {
-        Some(mp) => Some(InstalledPublishers::take(&s, mp).await),
+        Some(mp) => Some((InstalledPublishers::take(&s, mp).await, mp.clone())),
         None => None,
     };
     let map = s.plugins.read().await;
@@ -4705,18 +4705,32 @@ pub async fn list_plugins(State(s): State<AppState>, _: PluginsRead) -> impl Int
         .values()
         .map(|r| {
             let mut seen = json!(crate::plugin_runtime_handlers::as_seen(r, &hosted));
-            if let Some(p) = publishers.as_ref().map(|p| p.publisher_of(&r.plugin_id)) {
-                seen["publisher_label"] = json!(if p.is_empty() {
+            if let Some((p, mp)) = &publishers {
+                let publisher = p.publisher_of(&r.plugin_id);
+                seen["publisher_label"] = json!(if publisher.is_empty() {
                     String::new()
                 } else {
-                    crate::plugin_install::describe_publisher(&p)
+                    crate::plugin_install::describe_publisher(&publisher)
                 });
-                seen["publisher"] = json!(p);
+                seen["publisher"] = json!(publisher);
+                with_identity(&mut seen, &r.plugin_id, p, mp);
             }
             with_health(&s, &r.plugin_id, seen)
         })
         .collect();
     (StatusCode::OK, Json(json!(list)))
+}
+
+/// Which package a plugin runs (`plugin.zwave` for `plugin.zwave-2`, its own
+/// id otherwise) and the name the operator gave it, if any.
+fn with_identity(
+    seen: &mut Value,
+    id: &str,
+    publishers: &InstalledPublishers,
+    mp: &crate::managed_plugins::ManagedPluginStore,
+) {
+    seen["package"] = json!(publishers.package_of(id).unwrap_or_else(|| id.to_string()));
+    seen["display_name"] = json!(mp.name_of(id));
 }
 
 /// `GET /plugins/ui` — which plugins carry their own screens, and where they
@@ -5321,24 +5335,34 @@ struct InstalledPublishers {
     runtimes: HashSet<String>,
     /// Every plugin core knows of: declared, installed, placed or connected.
     known: HashSet<String>,
+    /// The package each installed or placed instance runs.
+    packages: HashMap<String, String>,
+    /// Ids uninstalled before: a copy never takes one again.
+    removed: HashSet<String>,
 }
 
 impl InstalledPublishers {
     async fn take(s: &AppState, mp: &crate::managed_plugins::ManagedPluginStore) -> Self {
+        let records = mp.records();
+        let placements = s
+            .store
+            .plugin_runtimes()
+            .all_placements()
+            .unwrap_or_default();
+        let mut packages: HashMap<String, String> = placements
+            .iter()
+            .map(|p| (p.plugin_id.clone(), p.package().to_string()))
+            .collect();
+        packages.extend(
+            records
+                .iter()
+                .map(|r| (r.id.clone(), r.package().to_string())),
+        );
         Self {
-            records: mp
-                .records()
-                .into_iter()
-                .map(|r| (r.id, r.publisher))
-                .collect(),
-            placed: s
-                .store
-                .plugin_runtimes()
-                .all_placements()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| p.plugin_id)
-                .collect(),
+            records: records.into_iter().map(|r| (r.id, r.publisher)).collect(),
+            placed: placements.into_iter().map(|p| p.plugin_id).collect(),
+            packages,
+            removed: mp.removed_ids().into_iter().collect(),
             runtimes: s
                 .store
                 .plugin_runtimes()
@@ -5366,6 +5390,24 @@ impl InstalledPublishers {
             Installed::Declared => "declared".into(),
             Installed::Unpinned | Installed::Nothing => String::new(),
         }
+    }
+
+    /// The package an installed id runs; a declared or connected plugin runs
+    /// its own.
+    fn package_of(&self, id: &str) -> Option<String> {
+        self.packages
+            .get(id)
+            .cloned()
+            .or_else(|| self.known.contains(id).then(|| id.to_string()))
+    }
+
+    /// Whether `id` is, or was, in use.
+    fn taken(&self, id: &str) -> bool {
+        self.records.contains_key(id)
+            || self.placed.contains(id)
+            || self.runtimes.contains(id)
+            || self.known.contains(id)
+            || self.removed.contains(id)
     }
 
     fn of(&self, id: &str) -> crate::plugin_install::Installed {
@@ -5396,6 +5438,26 @@ fn publisher_conflict_response(
         .into_response()
 }
 
+/// A failed install as the response says it: another publisher's plugin under
+/// the id, a copy that can't be made, or the install itself.
+fn instance_refused(e: &anyhow::Error) -> axum::response::Response {
+    if let Some(c) = e.downcast_ref::<crate::plugin_install::PublisherConflict>() {
+        return publisher_conflict_response(c);
+    }
+    if let Some(r) = e.downcast_ref::<crate::plugin_install::InstanceRefused>() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": r.to_string() })),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": format!("install failed: {e:#}") })),
+    )
+        .into_response()
+}
+
 pub async fn install_plugin(
     State(s): State<AppState>,
     _: PluginsWrite,
@@ -5415,7 +5477,47 @@ pub async fn install_plugin(
         .get("replace_publisher")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let installed = InstalledPublishers::take(&s, &mp).await;
+    let installed = std::sync::Arc::new(InstalledPublishers::take(&s, &mp).await);
+    // Which copy: `instance` updates one already there (`plugin.zwave-2`),
+    // `new_instance` adds another, neither is the package under its own id.
+    use crate::plugin_install::{choose_instance, InstallAs};
+    let install_as = match (
+        body.get("instance").and_then(Value::as_str),
+        body.get("new_instance").and_then(Value::as_bool),
+    ) {
+        (Some(id), _) => InstallAs::Instance(id.to_string()),
+        (None, Some(true)) => InstallAs::NewInstance,
+        _ => InstallAs::Default,
+    };
+    let configs =
+        crate::plugin_config_store::PluginConfigStore::new(ctx.config_plugins_dir.clone());
+    let choose = {
+        let installed = std::sync::Arc::clone(&installed);
+        let install_as = install_as.clone();
+        move |package: &str,
+              single: bool,
+              offered: &crate::plugin_install::InstallOrigin|
+              -> anyhow::Result<String> {
+            let installed_of = |id: &str| installed.of(id);
+            let package_of = |id: &str| installed.package_of(id);
+            let taken = |id: &str| installed.taken(id) || configs.exists(id);
+            let known = crate::plugin_install::Instances {
+                installed: &installed_of,
+                package_of: &package_of,
+                taken: &taken,
+            };
+            choose_instance(
+                package,
+                &install_as,
+                single,
+                &known,
+                offered,
+                replace_publisher,
+            )
+        }
+    };
+    // Whether the registry says the package runs only once.
+    let mut listed_single = false;
 
     // Resolve the artifact path: registry `{id, version?}` or local `{path}`.
     // A downloaded temp file must outlive the blocking install that reads it.
@@ -5459,13 +5561,30 @@ pub async fn install_plugin(
             )
                 .into_response();
         }
+        // The copy it goes to, from the version's signing key: the same key
+        // signs each build of a version, and the build chosen below is
+        // checked against it again.
+        listed_single = index.plugin(id).is_some_and(|p| p.single_instance);
+        let key = pv
+            .artifacts
+            .first()
+            .map(|a| a.key_id.clone())
+            .unwrap_or_default();
+        let instance = match choose(
+            id,
+            listed_single,
+            &crate::plugin_install::InstallOrigin::registry(id, &key),
+        ) {
+            Ok(i) => i,
+            Err(e) => return instance_refused(&e),
+        };
         let runtime_records = s.store.plugin_runtimes().list().unwrap_or_default();
         let placements = s
             .store
             .plugin_runtimes()
             .all_placements()
             .unwrap_or_default();
-        let candidates = crate::placement::candidates(&runtime_records, &placements, id);
+        let candidates = crate::placement::candidates(&runtime_records, &placements, &instance);
         // A runtime brings only a platform; the interpreter comes from the
         // index. So a build is on offer to a runtime when its platform matches
         // and the index has an interpreter for its series.
@@ -5500,7 +5619,7 @@ pub async fn install_plugin(
         // would otherwise be "choose one" for a plugin that has a home.
         let current = placements
             .iter()
-            .find(|p| p.plugin_id == id)
+            .find(|p| p.plugin_id == instance)
             .map(|p| p.runtime_id.clone());
         let requested = body
             .get("runtime_id")
@@ -5542,8 +5661,8 @@ pub async fn install_plugin(
                 };
                 let offered = crate::plugin_install::InstallOrigin::registry(id, &art.key_id);
                 if let Err(c) = crate::plugin_install::check_publisher(
-                    id,
-                    &installed.of(id),
+                    &instance,
+                    &installed.of(&instance),
                     &offered,
                     replace_publisher,
                 ) {
@@ -5553,6 +5672,7 @@ pub async fn install_plugin(
                 if let Err(e) = crate::plugin_runtime_handlers::place_on_runtime(
                     &s,
                     &runtime_id,
+                    &instance,
                     id,
                     &pv.version,
                     &art.url,
@@ -5571,12 +5691,23 @@ pub async fn install_plugin(
                         .into_response();
                 }
 
-                tracing::info!(plugin_id = %id, version = %pv.version, %runtime_id, "placed a plugin on a runtime");
+                if instance != id && mp.name_of(&instance).is_none() {
+                    let package_name = index
+                        .plugin(id)
+                        .map(|p| p.name.clone())
+                        .filter(|n| !n.trim().is_empty())
+                        .unwrap_or_else(|| id.to_string());
+                    let name = crate::plugin_install::copy_name(&package_name, &instance);
+                    if let Err(e) = mp.set_name(&instance, &name) {
+                        tracing::warn!(plugin_id = %instance, error = %e, "could not record the copy's name");
+                    }
+                }
+                tracing::info!(plugin_id = %instance, package = %id, version = %pv.version, %runtime_id, "placed a plugin on a runtime");
                 return (
                     StatusCode::ACCEPTED,
                     Json(json!({
                         "placed_on": runtime_id,
-                        "plugin_id": id,
+                        "plugin_id": instance,
                         "version": pv.version,
                         "interpreter": format!("{} {}", interp.kind, interp.version),
                         "note": "The runtime installs and starts it on its next reconcile.",
@@ -5647,14 +5778,8 @@ pub async fn install_plugin(
     let ctx_inner = (*ctx).clone();
     let origin_inner = origin.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let admit = |id: &str| -> anyhow::Result<()> {
-            crate::plugin_install::check_publisher(
-                id,
-                &installed.of(id),
-                &origin_inner,
-                replace_publisher,
-            )
-            .map_err(anyhow::Error::new)
+        let admit = |m: &crate::plugin_install::PluginManifest| -> anyhow::Result<String> {
+            choose(&m.id, m.single_instance || listed_single, &origin_inner)
         };
         crate::plugin_install::install_from_archive(
             std::path::Path::new(&archive_path),
@@ -5667,16 +5792,7 @@ pub async fn install_plugin(
 
     let outcome = match result {
         Ok(Ok(o)) => o,
-        Ok(Err(e)) => {
-            if let Some(c) = e.downcast_ref::<crate::plugin_install::PublisherConflict>() {
-                return publisher_conflict_response(c);
-            }
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("install failed: {e:#}") })),
-            )
-                .into_response();
-        }
+        Ok(Err(e)) => return instance_refused(&e),
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -5709,6 +5825,12 @@ pub async fn install_plugin(
             Json(json!({ "error": format!("installed but failed to record: {e}") })),
         )
             .into_response();
+    }
+    // A copy is shown as "Z-Wave 2" until someone names it.
+    if !record.package.is_empty() && mp.name_of(&record.id).is_none() {
+        if let Err(e) = mp.set_name(&record.id, &record.name) {
+            tracing::warn!(plugin_id = %record.id, error = %e, "could not record the copy's name");
+        }
     }
 
     // Seed or refresh the registry record — keeping binary/config/version current
@@ -5879,17 +6001,19 @@ pub async fn get_plugin(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let hosted = crate::plugin_runtime_handlers::hosted_plugin_ids(&s);
+    let publishers = match &s.managed_plugins {
+        Some(mp) => Some((InstalledPublishers::take(&s, mp).await, mp.clone())),
+        None => None,
+    };
     let map = s.plugins.read().await;
     match map.get(&id) {
-        Some(rec) => (
-            StatusCode::OK,
-            Json(with_health(
-                &s,
-                &id,
-                json!(crate::plugin_runtime_handlers::as_seen(rec, &hosted)),
-            )),
-        )
-            .into_response(),
+        Some(rec) => {
+            let mut seen = json!(crate::plugin_runtime_handlers::as_seen(rec, &hosted));
+            if let Some((p, mp)) = &publishers {
+                with_identity(&mut seen, &id, p, mp);
+            }
+            (StatusCode::OK, Json(with_health(&s, &id, seen))).into_response()
+        }
         None => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "plugin not found" })),
@@ -5939,6 +6063,25 @@ pub async fn get_plugin_config_schema(
     }
 }
 
+/// Every `plugin_id` in `v` that is `package` becomes `instance`.
+fn as_instance(v: &mut Value, package: &str, instance: &str) {
+    match v {
+        Value::Object(map) => {
+            for (k, child) in map.iter_mut() {
+                if k == "plugin_id" && child.as_str() == Some(package) {
+                    *child = json!(instance);
+                } else {
+                    as_instance(child, package, instance);
+                }
+            }
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|i| as_instance(i, package, instance)),
+        _ => {}
+    }
+}
+
 /// `GET /plugins/:id/config/descriptor` — the plugin's own config descriptor
 /// (sections, field kinds, conditionals, data sources), as published on its
 /// capability manifest. 404 when the plugin ships none; the client then
@@ -5950,11 +6093,25 @@ pub async fn get_plugin_config_descriptor(
 ) -> impl IntoResponse {
     let map = s.plugins.read().await;
     match map.get(&id).and_then(|r| r.config_descriptor.as_ref()) {
-        Some(descriptor) => (
-            StatusCode::OK,
-            Json(json!({ "plugin_id": id, "descriptor": descriptor })),
-        )
-            .into_response(),
+        Some(descriptor) => {
+            // A plugin names itself in its descriptor by its package's id
+            // (`Descriptor::new("plugin.zwave")`), and its devices tables and
+            // import buttons go by that. A copy (`plugin.zwave-2`) is itself.
+            let mut descriptor = descriptor.clone();
+            if let Some(own) = descriptor
+                .get("plugin_id")
+                .and_then(Value::as_str)
+                .filter(|own| *own != id)
+                .map(str::to_string)
+            {
+                as_instance(&mut descriptor, &own, &id);
+            }
+            (
+                StatusCode::OK,
+                Json(json!({ "plugin_id": id, "descriptor": descriptor })),
+            )
+                .into_response()
+        }
         None => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "no config descriptor published for this plugin" })),
@@ -6300,6 +6457,48 @@ pub async fn patch_plugin(
             })),
         )
             .into_response();
+    }
+    // The name people see ("Z-Wave upstairs"); empty goes back to its own.
+    if let Some(name) = body.get("name").and_then(Value::as_str) {
+        let Some(mp) = s.managed_plugins.clone() else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "plugin names are not kept on this server" })),
+            )
+                .into_response();
+        };
+        if !s.plugins.read().await.contains_key(&id) {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "plugin not found" })),
+            )
+                .into_response();
+        }
+        if name.trim().chars().count() > 64 || name.chars().any(char::is_control) {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({ "error": "a name is at most 64 characters, on one line" })),
+            )
+                .into_response();
+        }
+        if let Err(e) = mp.set_name(&id, name) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("could not keep the name: {e}") })),
+            )
+                .into_response();
+        }
+        let mut audit_e =
+            audit::entry_from_claims(&claims, "plugin.renamed").with_target("plugin", id.clone());
+        audit_e.detail = json!({ "name": name.trim() });
+        audit::emit(&s, audit_e).await;
+        if body.as_object().is_some_and(|o| o.len() == 1) {
+            return (
+                StatusCode::OK,
+                Json(json!({ "plugin_id": id, "display_name": mp.name_of(&id) })),
+            )
+                .into_response();
+        }
     }
     // Snapshot the previous enabled state + apply updates.
     // We hold the write lock only briefly so we can release it before

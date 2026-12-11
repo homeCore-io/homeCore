@@ -170,7 +170,12 @@ impl Shared {
             let r = match cmd {
                 Some(c) => {
                     self.publisher
-                        .publish_state_partial_for_command(hc_id, &patch, c, "plugin.yolink")
+                        .publish_state_partial_for_command(
+                            hc_id,
+                            &patch,
+                            c,
+                            self.publisher.plugin_id(),
+                        )
                         .await
                 }
                 None => {

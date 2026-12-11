@@ -212,7 +212,7 @@ pub async fn serve(
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr)
         .await
-        .map_err(|e| anyhow::anyhow!("API server bind {addr}: {e}"))?;
+        .map_err(|e| anyhow::Error::new(e).context(format!("API server bind {addr}")))?;
 
     tracing::info!(addr, allow_remote_control, "Sonos HTTP API listening");
     let app = router(state, event_tx, allow_remote_control);

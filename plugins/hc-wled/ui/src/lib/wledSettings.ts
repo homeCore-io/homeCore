@@ -4,7 +4,7 @@
  * shape. Secrets come back masked and are never sent back by the plugin.
  */
 import { runAction } from "./pluginAdmin.js";
-import { WLED } from "./wled.js";
+import { wledId } from "./wled.js";
 
 /** `null` when done, else what went wrong. */
 export async function applySettings(
@@ -12,7 +12,7 @@ export async function applySettings(
   settings: Record<string, unknown>,
   restart = false,
 ): Promise<string | null> {
-  const r = await runAction(WLED, "apply_settings", {
+  const r = await runAction(wledId(), "apply_settings", {
     device_id: deviceId,
     settings,
     restart,

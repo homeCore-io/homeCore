@@ -7,10 +7,13 @@
  * that alert on too — an alert that's off is never raised.
  */
 import type { Rule } from "./ruleWords.js";
-import { WLED } from "./wled.js";
+import { WLED_PACKAGE, wledId } from "./wled.js";
 
 export const AUTO_UPDATE_TAG = "wled-auto-update";
-const FILTER = { plugin_id: WLED, topic: "firmware_update" };
+/** The tag for this copy of the plugin: the first keeps the plain one. */
+export const autoUpdateTag = (id: string = wledId()): string =>
+  id === WLED_PACKAGE ? AUTO_UPDATE_TAG : `${AUTO_UPDATE_TAG}:${id}`;
+const filter = () => ({ plugin_id: wledId(), topic: "firmware_update" });
 
 /** The automation: at 03:00, each waiting update in turn; stop at the first that doesn't take. */
 export function autoUpdateRule(): Rule {
@@ -19,15 +22,15 @@ export function autoUpdateRule(): Rule {
     name: "Install WLED updates at night",
     enabled: true,
     priority: 0,
-    tags: [AUTO_UPDATE_TAG],
+    tags: [autoUpdateTag()],
     trigger: { TimeOfDay: { time: "03:00:00", days: [] } },
-    conditions: [{ AlertActive: { filter: FILTER } }],
+    conditions: [{ AlertActive: { filter: filter() } }],
     actions: [
       {
         enabled: true,
         action: {
           ForEachAlert: {
-            filter: FILTER,
+            filter: filter(),
             actions: [
               { PressAlert: {} },
               {
@@ -55,4 +58,4 @@ export function autoUpdateRule(): Rule {
 }
 
 export const findAutoUpdate = (rules: Rule[]): Rule | undefined =>
-  rules.find((r) => (r.tags ?? []).includes(AUTO_UPDATE_TAG));
+  rules.find((r) => (r.tags ?? []).includes(autoUpdateTag()));

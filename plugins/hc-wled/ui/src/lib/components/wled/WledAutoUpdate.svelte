@@ -9,7 +9,7 @@
 	import { createRule, loadRules, setEnabled } from '#lib/ruleAdmin.js';
 	import type { Rule } from '#lib/ruleWords.js';
 	import { autoUpdateRule, findAutoUpdate } from '#lib/wledAutoUpdate.js';
-	import { WLED } from '#lib/wled.js';
+	import { wledId } from '#lib/wled.js';
 
 	let rule = $state<Rule | undefined>(undefined);
 	let loaded = $state(false);
@@ -32,10 +32,10 @@
 		msg = '';
 		if (want) {
 			const kind = alertKinds.list.find(
-				(k) => k.plugin_id === WLED && k.topic === 'firmware_update'
+				(k) => k.plugin_id === wledId() && k.topic === 'firmware_update'
 			);
 			if (kind && !kind.enabled) {
-				const err = await alertKinds.put(WLED, 'firmware_update', {
+				const err = await alertKinds.put(wledId(), 'firmware_update', {
 					enabled: true,
 					notify: kind.notify ?? null
 				});

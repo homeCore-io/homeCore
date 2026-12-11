@@ -386,6 +386,7 @@ async fn a_placed_plugins_config_is_cores_file_redacted_and_written_in_place() {
             .place(&hc_state::plugin_runtime_store::PlacementRecord {
                 runtime_id: "rt-00000001".into(),
                 plugin_id: "plugin.matter".into(),
+                package: String::new(),
                 version: "0.2.0".into(),
                 artifact_url: "http://example.invalid/a.tar.zst".into(),
                 sha256: "0".repeat(64),

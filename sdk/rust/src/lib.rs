@@ -173,6 +173,30 @@ fn scoped_device_snapshot_path(path: &std::path::Path, plugin_id: &str) -> std::
     path.with_file_name(scoped)
 }
 
+/// A file a plugin keeps for itself beside its config (a cache, remembered
+/// state), for this copy of it. The first copy (`plugin_id == package`) keeps
+/// the name as it is; another copy of the package (`plugin.zwave-2`), whose
+/// config sits in the same folder, gets its own:
+/// `.zwave-code-names.json` → `.zwave-code-names.zwave-2.json`.
+///
+/// `package` is the plugin's own id as published (`"plugin.zwave"`).
+pub fn instance_file(path: &std::path::Path, plugin_id: &str, package: &str) -> std::path::PathBuf {
+    if plugin_id == package || plugin_id.is_empty() {
+        return path.to_path_buf();
+    }
+    let instance = hc_types::device_id::instance_of(plugin_id);
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return path.to_path_buf();
+    };
+    let scoped = match name.rsplit_once('.') {
+        // `.zwave-code-names.json`: before the extension.
+        Some((base, ext)) if !base.is_empty() => format!("{base}.{instance}.{ext}"),
+        // `.roku-files`, `backups`: after the name.
+        _ => format!("{name}.{instance}"),
+    };
+    path.with_file_name(scoped)
+}
+
 impl DeviceTrackerInner {
     fn enable_persistence(&mut self, path: std::path::PathBuf) {
         // This snapshot is the only record of devices registered in *earlier*
@@ -3379,6 +3403,27 @@ mod device_snapshot_path_tests {
             scoped_device_snapshot_path(Path::new("/c/.published-device-ids.json"), "plugin.hue");
         let twice = scoped_device_snapshot_path(&once, "plugin.hue");
         assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn a_copy_keeps_its_own_files() {
+        let f = |p: &str, id: &str| super::instance_file(Path::new(p), id, "plugin.zwave");
+        assert_eq!(
+            f("/c/.zwave-code-names.json", "plugin.zwave"),
+            Path::new("/c/.zwave-code-names.json")
+        );
+        assert_eq!(
+            f("/c/.zwave-code-names.json", "plugin.zwave-2"),
+            Path::new("/c/.zwave-code-names.zwave-2.json")
+        );
+        assert_eq!(
+            f("/c/.cached-gateway-ip", "plugin.zwave-2"),
+            Path::new("/c/.cached-gateway-ip.zwave-2")
+        );
+        assert_eq!(
+            f("/c/backups", "plugin.zwave-2"),
+            Path::new("/c/backups.zwave-2")
+        );
     }
 }
 

@@ -22,7 +22,7 @@
 	import { ask } from '#lib/confirm.svelte.js';
 	import { deviceHref } from '#lib/popup.js';
 	import { lifecycle, loadConfig, runAction, saveConfig } from '#lib/pluginAdmin.js';
-	import { isWled, WLED } from '#lib/wled.js';
+	import { isWled, wledId } from '#lib/wled.js';
 	import WledAutoUpdate from '#lib/components/wled/WledAutoUpdate.svelte';
 
 	const list = $derived(
@@ -36,14 +36,14 @@
 
 	async function restartPlugin(said: string) {
 		note = `${said} Restarting the WLED plugin to take it…`;
-		const r = await lifecycle(WLED, 'restart');
+		const r = await lifecycle(wledId(), 'restart');
 		note = r.ok ? `${said} The plugin has restarted.` : r.error;
 	}
 	async function reply(
 		action: string,
 		params: Record<string, unknown>
 	): Promise<Record<string, unknown> | null> {
-		const r = await runAction(WLED, action, params);
+		const r = await runAction(wledId(), action, params);
 		if (!r.ok) {
 			note = r.error;
 			return null;
@@ -256,7 +256,7 @@
 	const current = $derived(JSON.stringify([catalog, poll, channel, others.trim()]));
 	onMount(async () => {
 		if (!admin) return;
-		const r = await loadConfig(WLED);
+		const r = await loadConfig(wledId());
 		const w = (r.ok ? r.data.config?.wled : undefined) as Record<string, unknown> | undefined;
 		if (!w) return;
 		catalog = w.catalog === 'app' ? 'app' : 'controller';
@@ -267,7 +267,7 @@
 	});
 	async function saveSettings() {
 		busy = true;
-		const r = await saveConfig(WLED, {
+		const r = await saveConfig(wledId(), {
 			patch: {
 				wled: {
 					catalog,

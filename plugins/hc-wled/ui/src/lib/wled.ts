@@ -14,10 +14,27 @@
  * (0–100), `transition_ms`, `color_temp` (kelvin), `color_rgb` (`{r,g,b}`).
  */
 import type { CoreDevice } from "./devices.js";
+import { host } from "./host.js";
 
-export const WLED = "plugin.wled";
+/** The plugin's own id as published. */
+export const WLED_PACKAGE = "plugin.wled";
+
+/**
+ * This copy of the plugin's id, from the `host` the app handed its screens:
+ * `plugin.wled`, or a second copy's (`plugin.wled-2`), whose screens act on
+ * its own controllers. The package's id before the app has handed a host.
+ */
+export function wledId(): string {
+  try {
+    return host().pluginId;
+  } catch {
+    return WLED_PACKAGE;
+  }
+}
+
+/** One of this copy's controllers. */
 export const isWled = (d: CoreDevice | undefined): boolean =>
-  d?.plugin_id === WLED;
+  d?.plugin_id === wledId();
 
 // ---- the catalogue ----
 

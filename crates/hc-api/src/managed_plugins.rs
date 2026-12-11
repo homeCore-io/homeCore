@@ -27,7 +27,14 @@ fn default_true() -> bool {
 /// provenance (where it came from + which version).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ManagedRecord {
+    /// The instance: its plugin id, broker login and config file name.
     pub id: String,
+    /// The package it was installed from (`plugin.zwave`), when that isn't
+    /// `id`: a second copy of a package (`plugin.zwave-2`), or a package of
+    /// the same name from another publisher. See [`Self::package`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub package: String,
+    /// The name people see. The operator can change it.
     #[serde(default)]
     pub name: String,
     /// `registry` | `local`.
@@ -55,6 +62,18 @@ pub struct ManagedRecord {
     pub installed_at: String,
 }
 
+impl ManagedRecord {
+    /// The package this instance runs: `package`, or its own id for the
+    /// first (and every record made before instances).
+    pub fn package(&self) -> &str {
+        if self.package.is_empty() {
+            &self.id
+        } else {
+            &self.package
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ManagedDoc {
     /// Uninstalled ids — suppress a still-declared static plugin on boot.
@@ -63,6 +82,9 @@ struct ManagedDoc {
     /// Runtime-added plugin records.
     #[serde(default, rename = "managed")]
     records: Vec<ManagedRecord>,
+    /// Names the operator gave plugins, by id.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    names: std::collections::BTreeMap<String, String>,
 }
 
 /// File-backed store; all mutations persist immediately.
@@ -113,6 +135,7 @@ impl ManagedPluginStore {
         {
             let mut doc = self.doc.write().unwrap();
             doc.records.retain(|r| r.id != id);
+            doc.names.remove(id);
             if !doc.removed.iter().any(|r| r == id) {
                 doc.removed.push(id.to_string());
             }
@@ -132,6 +155,27 @@ impl ManagedPluginStore {
             rec.enabled = enabled;
         }
         self.persist().map(|()| true)
+    }
+
+    /// Give a plugin the name people see ("Z-Wave upstairs"), whether core
+    /// installed it, a runtime runs it or homecore.toml declares it. An empty
+    /// name goes back to the plugin's own.
+    pub fn set_name(&self, id: &str, name: &str) -> std::io::Result<()> {
+        {
+            let mut doc = self.doc.write().unwrap();
+            let name = name.trim();
+            if name.is_empty() {
+                doc.names.remove(id);
+            } else {
+                doc.names.insert(id.to_string(), name.to_string());
+            }
+        }
+        self.persist()
+    }
+
+    /// The name the operator gave a plugin, if any.
+    pub fn name_of(&self, id: &str) -> Option<String> {
+        self.doc.read().unwrap().names.get(id).cloned()
     }
 
     /// Whether an installed plugin is on, if it is a managed record.
@@ -340,6 +384,7 @@ mod tests {
         store
             .install(ManagedRecord {
                 id: "plugin.hue".into(),
+                package: String::new(),
                 name: "Hue".into(),
                 source: "registry".into(),
                 publisher: "prod-1".into(),

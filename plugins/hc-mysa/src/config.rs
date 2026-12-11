@@ -148,7 +148,7 @@ fn default_broker_port() -> u16 {
     1883
 }
 fn default_plugin_id() -> String {
-    "plugin.mysa".into()
+    PACKAGE.into()
 }
 fn default_poll_interval() -> u64 {
     60
@@ -166,7 +166,7 @@ impl Config {
 pub fn config_descriptor() -> serde_json::Value {
     use plugin_sdk_rs::config_descriptor::{Cond, Descriptor, Field, Section};
 
-    Descriptor::new("plugin.mysa")
+    Descriptor::new(PACKAGE)
         .title("Mysa")
         .section(
             Section::new("account", "Mysa account")
@@ -302,6 +302,10 @@ pub fn config_descriptor() -> serde_json::Value {
         )
         .build()
 }
+
+/// This plugin's own id as published. A copy of it runs as another id
+/// (`plugin.mysa-2`), read from `[homecore] plugin_id`.
+pub const PACKAGE: &str = "plugin.mysa";
 
 #[cfg(test)]
 mod tests {

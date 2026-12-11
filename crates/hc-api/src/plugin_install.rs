@@ -51,6 +51,9 @@ pub struct PluginManifest {
     /// beside the binary as `ui/`, where the SDK serves them from.
     #[serde(default)]
     pub ui: Option<String>,
+    /// The package runs once per homeCore (the Assistant): no second copy.
+    #[serde(default)]
+    pub single_instance: bool,
 }
 
 /// Where + how core installs plugins. Built once from config in `main.rs` and
@@ -180,16 +183,125 @@ pub fn check_publisher(
     }
 }
 
+/// What an install is for, as the request says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallAs {
+    /// The package under its own id: a first install, a reinstall or an
+    /// update of the first copy. A package of that name from another
+    /// publisher becomes a new copy instead, unless the publisher is being
+    /// replaced on purpose.
+    Default,
+    /// An instance already installed: updating a copy (`plugin.zwave-2`).
+    Instance(String),
+    /// Another copy of the package: a second Z-Wave network.
+    NewInstance,
+}
+
+/// Why an install can't go under the instance asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceRefused(pub String);
+
+impl std::fmt::Display for InstanceRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InstanceRefused {}
+
+/// What core knows of the instances already there, for [`choose_instance`].
+pub struct Instances<'a> {
+    /// Who published what runs under an id.
+    pub installed: &'a dyn Fn(&str) -> Installed,
+    /// The package an installed id runs, if it is installed.
+    pub package_of: &'a dyn Fn(&str) -> Option<String>,
+    /// Whether an id is in use or was: a plugin, a record, a removed one, a
+    /// config file. A copy never reuses one, since a removed plugin's
+    /// device ids are never reused either.
+    pub taken: &'a dyn Fn(&str) -> bool,
+}
+
+/// The id a package installs under.
+///
+/// `single` is a package that says it runs once (the Assistant): it gets no
+/// second copy, and a same-named package from another publisher is refused
+/// rather than installed beside it.
+pub fn choose_instance(
+    package: &str,
+    as_: &InstallAs,
+    single: bool,
+    known: &Instances<'_>,
+    offered: &InstallOrigin,
+    replace: bool,
+) -> std::result::Result<String, anyhow::Error> {
+    let new_copy = || -> std::result::Result<String, anyhow::Error> {
+        if single {
+            return Err(InstanceRefused(format!(
+                "{package} runs once per homeCore; it can't be installed again beside the one there"
+            ))
+            .into());
+        }
+        next_instance_id(package, known.taken).ok_or_else(|| {
+            InstanceRefused(format!("no free name for another copy of {package}")).into()
+        })
+    };
+    match as_ {
+        InstallAs::Instance(id) => {
+            match (known.package_of)(id) {
+                Some(p) if p == package => {}
+                Some(p) => {
+                    return Err(InstanceRefused(format!("{id} runs {p}, not {package}")).into())
+                }
+                None => return Err(InstanceRefused(format!("{id} is not installed")).into()),
+            }
+            check_publisher(id, &(known.installed)(id), offered, replace)?;
+            Ok(id.clone())
+        }
+        InstallAs::NewInstance => new_copy(),
+        InstallAs::Default => {
+            match check_publisher(package, &(known.installed)(package), offered, replace) {
+                Ok(()) => Ok(package.to_string()),
+                // The same name from someone else: beside it, never over it.
+                Err(c) if single => Err(c.into()),
+                Err(_) => new_copy(),
+            }
+        }
+    }
+}
+
+/// The next free id for another copy of `package`: `plugin.zwave` →
+/// `plugin.zwave-2`, `plugin.zwave-3`, … `_` in a package name becomes `-`,
+/// since an instance has none. `None` when nothing up to 99 is free.
+pub fn next_instance_id(package: &str, taken: &dyn Fn(&str) -> bool) -> Option<String> {
+    let base = hc_types::device_id::instance_of(package).replace('_', "-");
+    (2..100)
+        .map(|n| format!("{base}-{n}"))
+        .filter(|instance| hc_types::device_id::valid_instance(instance))
+        .map(|instance| format!("plugin.{instance}"))
+        .find(|id| !taken(id))
+}
+
+/// The name a copy is shown by until the operator names it: the package's
+/// name and the copy's number, "Z-Wave 2".
+pub fn copy_name(package_name: &str, instance_id: &str) -> String {
+    match instance_id.rsplit_once('-') {
+        Some((_, n)) if n.chars().all(|c| c.is_ascii_digit()) => format!("{package_name} {n}"),
+        _ => format!("{package_name} ({instance_id})"),
+    }
+}
+
 /// Install a plugin from a local `.tar.zst`. Pure of the managed store (caller
 /// persists `record` via `ManagedPluginStore::install`) so it stays testable.
 ///
-/// `admit` is asked, with the package's id, before anything is written; an
+/// `admit` is given the manifest before anything is written and says which
+/// id it installs under: the package's own, or a copy's (`plugin.zwave-2`).
+/// An error from it refuses the install (the publisher check).
 /// error from it refuses the install (the publisher check).
 pub fn install_from_archive(
     archive: &Path,
     ctx: &InstallContext,
     origin: &InstallOrigin,
-    admit: &dyn Fn(&str) -> Result<()>,
+    admit: &dyn Fn(&PluginManifest) -> Result<String>,
 ) -> Result<InstallOutcome> {
     // 1. Decompress + unpack to a temp dir.
     let tmp = tempfile::tempdir().context("creating temp dir for install")?;
@@ -213,7 +325,8 @@ pub fn install_from_archive(
             );
         }
     }
-    admit(&manifest.id)?;
+    let id = admit(&manifest)?;
+    let package = manifest.id.clone();
     let version = if manifest.version.trim().is_empty() {
         "0.0.0".to_string()
     } else {
@@ -225,7 +338,7 @@ pub fn install_from_archive(
     if !src_bin.is_file() {
         bail!("artifact is missing its binary `{}`", manifest.binary);
     }
-    let install_dir = ctx.plugins_dir.join(&manifest.id).join(&version);
+    let install_dir = ctx.plugins_dir.join(&id).join(&version);
     std::fs::create_dir_all(&install_dir)
         .with_context(|| format!("creating {}", install_dir.display()))?;
     let dst_bin = install_dir.join(&manifest.binary);
@@ -260,7 +373,7 @@ pub fn install_from_archive(
     //    clobbers operator edits. Injects the [homecore] bootstrap + a freshly
     //    minted MQTT password ("generate the API key on install").
     let config_store = PluginConfigStore::new(ctx.config_plugins_dir.clone());
-    let reinstall = config_store.exists(&manifest.id);
+    let reinstall = config_store.exists(&id);
     if !reinstall {
         let seed = match &manifest.default_config {
             Some(f) => std::fs::read_to_string(tmp.path().join(f)).unwrap_or_default(),
@@ -269,28 +382,36 @@ pub fn install_from_archive(
         let password = uuid::Uuid::new_v4().simple().to_string();
         let bootstrap = format!(
             "[homecore]\nbroker_host = \"{}\"\nbroker_port = {}\nplugin_id = \"{}\"\npassword = \"{}\"\n\n",
-            ctx.broker_host, ctx.broker_port, manifest.id, password,
+            ctx.broker_host, ctx.broker_port, id, password,
         );
         config_store
-            .write(&manifest.id, &format!("{bootstrap}{seed}"))
+            .write(&id, &format!("{bootstrap}{seed}"))
             .context("writing seeded operator config")?;
     }
 
+    let package_name = if manifest.name.trim().is_empty() {
+        package.clone()
+    } else {
+        manifest.name.clone()
+    };
+    let config_path = config_store.path_for(&id).to_string_lossy().into_owned();
     let record = ManagedRecord {
-        id: manifest.id.clone(),
-        name: if manifest.name.trim().is_empty() {
-            manifest.id.clone()
+        name: if id == package {
+            package_name
         } else {
-            manifest.name.clone()
+            copy_name(&package_name, &id)
         },
+        package: if id == package {
+            String::new()
+        } else {
+            package
+        },
+        id,
         source: origin.source.clone(),
         publisher: origin.publisher.clone(),
         version,
         binary: dst_bin.to_string_lossy().into_owned(),
-        config: config_store
-            .path_for(&manifest.id)
-            .to_string_lossy()
-            .into_owned(),
+        config: config_path,
         enabled: true,
         installed_at: String::new(), // stamped by the caller (no clock here)
     };
@@ -354,8 +475,9 @@ fn make_executable(_p: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn admit_any(_: &str) -> Result<()> {
-        Ok(())
+    /// The package under its own id.
+    fn admit_any(m: &PluginManifest) -> Result<String> {
+        Ok(m.id.clone())
     }
 
     #[test]
@@ -405,7 +527,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let archive = make_fixture(tmp.path());
         let ctx = ctx(tmp.path());
-        let refuse = |id: &str| -> Result<()> { anyhow::bail!("not {id}") };
+        let refuse = |m: &PluginManifest| -> Result<String> { anyhow::bail!("not {}", m.id) };
         let err = install_from_archive(&archive, &ctx, &InstallOrigin::local(), &refuse)
             .err()
             .expect("refused");
@@ -526,6 +648,134 @@ mod tests {
         assert!(cfg.contains("plugin_id = \"plugin.demo\""));
         assert!(cfg.contains("password = \""), "a credential is minted");
         assert!(cfg.contains("[demo]"), "default_config is merged in");
+    }
+
+    /// A second copy has its own folder, config, login and name, and says
+    /// which package it runs; the first is untouched.
+    #[test]
+    fn a_copy_installs_beside_the_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = make_fixture(tmp.path());
+        let ctx = ctx(tmp.path());
+        install_from_archive(&archive, &ctx, &InstallOrigin::local(), &admit_any).unwrap();
+        let first =
+            std::fs::read_to_string(tmp.path().join("config/plugins/plugin.demo.toml")).unwrap();
+
+        let as_copy = |_: &PluginManifest| -> Result<String> { Ok("plugin.demo-2".into()) };
+        let out = install_from_archive(&archive, &ctx, &InstallOrigin::local(), &as_copy).unwrap();
+        assert!(!out.reinstall);
+        assert_eq!(out.record.id, "plugin.demo-2");
+        assert_eq!(out.record.package(), "plugin.demo");
+        assert_eq!(out.record.name, "Demo 2");
+        assert!(tmp
+            .path()
+            .join("plugins/plugin.demo-2/1.2.3/hc-demo")
+            .is_file());
+        let cfg =
+            std::fs::read_to_string(tmp.path().join("config/plugins/plugin.demo-2.toml")).unwrap();
+        assert!(cfg.contains("plugin_id = \"plugin.demo-2\""));
+        let password = |c: &str| {
+            c.lines()
+                .find(|l| l.starts_with("password"))
+                .map(str::to_string)
+        };
+        assert_ne!(password(&cfg), password(&first), "its own login");
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("config/plugins/plugin.demo.toml")).unwrap(),
+            first
+        );
+    }
+
+    fn known<'a>(
+        installed: &'a dyn Fn(&str) -> Installed,
+        package_of: &'a dyn Fn(&str) -> Option<String>,
+        taken: &'a dyn Fn(&str) -> bool,
+    ) -> Instances<'a> {
+        Instances {
+            installed,
+            package_of,
+            taken,
+        }
+    }
+
+    #[test]
+    fn instances_are_chosen() {
+        let ours = InstallOrigin::registry("plugin.zwave", "prod-1");
+        let theirs = InstallOrigin::registry("plugin.zwave", "acme-1");
+        // `plugin.zwave` from prod-1 is installed; `plugin.zwave-2` was once.
+        let installed = |id: &str| match id {
+            "plugin.zwave" => Installed::Pinned("prod-1".into()),
+            _ => Installed::Nothing,
+        };
+        let package_of = |id: &str| (id == "plugin.zwave").then(|| "plugin.zwave".to_string());
+        let taken = |id: &str| id == "plugin.zwave" || id == "plugin.zwave-2";
+        let k = known(&installed, &package_of, &taken);
+        let choose = |as_: InstallAs, single, offered: &InstallOrigin, replace| {
+            choose_instance("plugin.zwave", &as_, single, &k, offered, replace)
+                .map_err(|e| e.to_string())
+        };
+
+        // An update of the first goes to it.
+        assert_eq!(
+            choose(InstallAs::Default, false, &ours, false).unwrap(),
+            "plugin.zwave"
+        );
+        // Another copy never takes an id used before.
+        assert_eq!(
+            choose(InstallAs::NewInstance, false, &ours, false).unwrap(),
+            "plugin.zwave-3"
+        );
+        // The same name from someone else goes beside it, not over it ...
+        assert_eq!(
+            choose(InstallAs::Default, false, &theirs, false).unwrap(),
+            "plugin.zwave-3"
+        );
+        // ... unless the publisher is replaced on purpose.
+        assert_eq!(
+            choose(InstallAs::Default, false, &theirs, true).unwrap(),
+            "plugin.zwave"
+        );
+        // A package that runs once gets no copy, and isn't put beside one.
+        assert!(choose(InstallAs::NewInstance, true, &ours, false)
+            .unwrap_err()
+            .contains("runs once"));
+        assert!(choose(InstallAs::Default, true, &theirs, false).is_err());
+        // An update of a copy must be of that copy's package.
+        assert_eq!(
+            choose(
+                InstallAs::Instance("plugin.zwave".into()),
+                false,
+                &ours,
+                false
+            )
+            .unwrap(),
+            "plugin.zwave"
+        );
+        assert!(choose(
+            InstallAs::Instance("plugin.hue".into()),
+            false,
+            &ours,
+            false
+        )
+        .unwrap_err()
+        .contains("not installed"));
+    }
+
+    #[test]
+    fn copies_are_named() {
+        let none = |_: &str| false;
+        assert_eq!(
+            next_instance_id("plugin.zwave", &none).as_deref(),
+            Some("plugin.zwave-2")
+        );
+        // An instance has no `_`.
+        assert_eq!(
+            next_instance_id("plugin.hello_node", &none).as_deref(),
+            Some("plugin.hello-node-2")
+        );
+        let all = |_: &str| true;
+        assert_eq!(next_instance_id("plugin.zwave", &all), None);
+        assert_eq!(copy_name("Z-Wave", "plugin.zwave-2"), "Z-Wave 2");
     }
 
     #[test]

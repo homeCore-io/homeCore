@@ -814,6 +814,7 @@ mod tests {
         rts.place(&PlacementRecord {
             runtime_id: "rt-1".into(),
             plugin_id: "plugin.mcp".into(),
+            package: String::new(),
             version: "0.1.0".into(),
             artifact_url: String::new(),
             sha256: String::new(),

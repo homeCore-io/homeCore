@@ -147,6 +147,7 @@ impl Shared {
         notices: PluginNotices,
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(256);
+        let names = CodeNames::load(CodeNames::path_for(config_path, publisher.plugin_id()));
         Arc::new(Self {
             cfg,
             client: ZwClient::new(),
@@ -154,7 +155,7 @@ impl Shared {
             notices,
             translator: Translator::new(),
             net: Mutex::new(Network::default()),
-            names: CodeNames::load(CodeNames::path_for(config_path)),
+            names,
             events,
             cleaned: Mutex::new(HashSet::new()),
             last_errors: Mutex::new(HashMap::new()),
@@ -196,7 +197,12 @@ impl Shared {
         match cause {
             Some(cmd) => {
                 self.publisher
-                    .publish_state_partial_for_command(&device_id, patch, &cmd, "plugin.zwave")
+                    .publish_state_partial_for_command(
+                        &device_id,
+                        patch,
+                        &cmd,
+                        self.publisher.plugin_id(),
+                    )
                     .await
             }
             None => {

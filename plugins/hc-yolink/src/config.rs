@@ -21,7 +21,7 @@ pub fn config_schema() -> Option<serde_json::Value> {
 pub fn config_descriptor() -> serde_json::Value {
     use plugin_sdk_rs::config_descriptor::{Cond, Descriptor, Field, Section, Source};
 
-    Descriptor::new("plugin.yolink")
+    Descriptor::new(PACKAGE)
         .title("YoLink")
         .section(
             Section::new("mode", "Connection")
@@ -370,7 +370,7 @@ fn default_broker_port() -> u16 {
     1883
 }
 fn default_plugin_id() -> String {
-    "plugin.yolink".into()
+    PACKAGE.into()
 }
 
 // ---------------------------------------------------------------------------
@@ -589,6 +589,10 @@ impl Endpoints {
         }
     }
 }
+
+/// This plugin's own id as published. A copy of it runs as another id
+/// (`plugin.yolink-2`), read from `[homecore] plugin_id`.
+pub const PACKAGE: &str = "plugin.yolink";
 
 #[cfg(test)]
 mod descriptor_tests {

@@ -48,7 +48,7 @@ pub fn config_descriptor() -> serde_json::Value {
     let discovery_on = || Cond::truthy("hue.discovery_enabled");
     let eventstream_on = || Cond::truthy("hue.eventstream_enabled");
 
-    Descriptor::new("plugin.hue")
+    Descriptor::new(PACKAGE)
         .title("Hue")
         .section(
             Section::new("discovery", "Discovery")
@@ -600,7 +600,7 @@ fn default_broker_port() -> u16 {
 }
 
 fn default_plugin_id() -> String {
-    "plugin.hue".into()
+    PACKAGE.into()
 }
 
 fn default_true() -> bool {
@@ -622,6 +622,10 @@ fn default_discovery_timeout_secs() -> u64 {
 fn default_eventstream_reconnect_secs() -> u64 {
     3
 }
+
+/// This plugin's own id as published. A copy of it runs as another id
+/// (`plugin.hue-2`), read from `[homecore] plugin_id`.
+pub const PACKAGE: &str = "plugin.hue";
 
 #[cfg(test)]
 mod tests {

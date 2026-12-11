@@ -302,6 +302,7 @@ impl Reconciler {
             &self.adapter,
             &install::Target {
                 plugin_id: &d.plugin_id,
+                package: d.package(),
                 version: &d.version,
                 key: &key,
                 interpreter: interpreter.as_deref(),
@@ -502,6 +503,7 @@ mod tests {
     fn desired(id: &str, version: &str, config: &str) -> Desired {
         Desired {
             plugin_id: id.into(),
+            package: None,
             version: version.into(),
             sha256: "unused — already installed".into(),
             config: config.into(),
@@ -681,6 +683,7 @@ mod tests {
             &interpreter_adapter(),
             &install::Target {
                 plugin_id: "plugin.t",
+                package: "plugin.t",
                 version: "0.1.0",
                 key: &key,
                 interpreter: Some(

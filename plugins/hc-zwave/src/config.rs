@@ -17,6 +17,10 @@ pub fn config_schema() -> Option<serde_json::Value> {
     None
 }
 
+/// This plugin's own id as published. A copy of it runs as another id
+/// (`plugin.zwave-2`), read from `[homecore] plugin_id`.
+pub const PACKAGE: &str = "plugin.zwave";
+
 /// The plugin-authored config descriptor, published on the capability manifest.
 ///
 /// The editor renders this *instead of* deriving a form from the JSON Schema,
@@ -25,7 +29,7 @@ pub fn config_schema() -> Option<serde_json::Value> {
 pub fn config_descriptor() -> serde_json::Value {
     use plugin_sdk_rs::config_descriptor::{Descriptor, Field, Section, Source};
 
-    Descriptor::new("plugin.zwave")
+    Descriptor::new(PACKAGE)
         .title("Z-Wave")
         .section(
             Section::new("server", "Z-Wave JS Server")
@@ -224,7 +228,7 @@ fn default_broker_port() -> u16 {
     1883
 }
 fn default_plugin_id() -> String {
-    "plugin.zwave".into()
+    PACKAGE.into()
 }
 
 // ---------------------------------------------------------------------------

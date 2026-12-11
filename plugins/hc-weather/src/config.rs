@@ -26,7 +26,7 @@ pub fn config_schema() -> Option<serde_json::Value> {
 pub fn config_descriptor() -> serde_json::Value {
     use plugin_sdk_rs::config_descriptor::{Descriptor, Field, Section};
 
-    Descriptor::new("plugin.weather")
+    Descriptor::new(PACKAGE)
         .title("Weather")
         .section(
             Section::new("locations", "Places")
@@ -299,6 +299,10 @@ impl Config {
         toml::from_str(&text).with_context(|| format!("could not parse config at {path}"))
     }
 }
+
+/// This plugin's own id as published. A copy of it runs as another id
+/// (`plugin.weather-2`), read from `[homecore] plugin_id`.
+pub const PACKAGE: &str = "plugin.weather";
 
 #[cfg(test)]
 mod tests {

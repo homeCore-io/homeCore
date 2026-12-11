@@ -318,7 +318,9 @@ pub fn check_silence(since: Option<Duration>, watch: &SilenceWatch, notices: &Pl
 /// `bind_addr` is parsed; on failure we fall back to loopback rather
 /// than crashing — the operator typo'd a config field, not a security
 /// boundary.
-pub async fn serve(bind_addr: &str, port: u16, state: Arc<SharedState>) {
+/// Returns only if the port can't be had (another program, or another copy
+/// of this plugin, holds it); otherwise it serves for good.
+pub async fn serve(bind_addr: &str, port: u16, state: Arc<SharedState>) -> std::io::Error {
     let ip: IpAddr = bind_addr.parse().unwrap_or_else(|e| {
         tracing::warn!(
             bind_addr,
@@ -336,7 +338,7 @@ pub async fn serve(bind_addr: &str, port: u16, state: Arc<SharedState>) {
         Ok(l) => l,
         Err(e) => {
             tracing::error!(error = %e, %addr, "Failed to bind HTTP listener");
-            return;
+            return e;
         }
     };
 
@@ -347,7 +349,9 @@ pub async fn serve(bind_addr: &str, port: u16, state: Arc<SharedState>) {
     .await
     {
         tracing::error!(error = %e, "HTTP server error");
+        return e;
     }
+    std::future::pending().await
 }
 
 #[cfg(test)]

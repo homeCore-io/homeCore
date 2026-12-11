@@ -136,7 +136,7 @@ async fn try_start(
     // without it, every restart needed a fresh `Discover gateways`
     // click to re-prime an in-memory cache. The cache is updated
     // whenever any resolution path succeeds.
-    let cache_path = cached_gateway_ip_path(config_path);
+    let cache_path = cached_gateway_ip_path(config_path, &cfg.homecore.plugin_id);
     let initial_cache = cfg
         .ecowitt
         .gateway_ip
@@ -456,7 +456,7 @@ async fn try_start(
         let configured_ip = cfg.ecowitt.gateway_ip.clone();
         let cache_path = cache_path.clone();
         let gateway_cache = std::sync::Arc::clone(&gateway_ip);
-        let since_path = unpaired_since_path(config_path);
+        let since_path = unpaired_since_path(config_path, &cfg.homecore.plugin_id);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(15 * 60)).await;
             let mut interval = tokio::time::interval(Duration::from_secs(60 * 60));
@@ -478,8 +478,33 @@ async fn try_start(
     }
 
     // --- Run HTTP POST receiver (blocks forever) ---
-    server::serve(&cfg.ecowitt.bind_addr, cfg.ecowitt.listen_port, shared).await;
-
+    // It returns only when the receiver can't run. Exiting would have the
+    // plugin restarted over and over on a port another copy holds; polling
+    // the gateway goes on without the receiver, so say so and keep running.
+    let port = cfg.ecowitt.listen_port;
+    let e = server::serve(&cfg.ecowitt.bind_addr, port, shared).await;
+    let in_use = e.kind() == std::io::ErrorKind::AddrInUse;
+    notices.raise(
+        PluginNotice::warning(
+            "receiver_port",
+            if in_use {
+                format!(
+                    "Port {port} is already in use, so the receiver isn't running and \
+                     uploads from the gateway are not received."
+                )
+            } else {
+                format!("The receiver on port {port} stopped: {e}")
+            },
+        )
+        .with_remedy(if in_use {
+            "Another program, or another copy of this plugin, has the port. Choose another \
+             [ecowitt].listen_port in Settings and point the gateway's custom upload at it, \
+             or set gateway_ip to poll the gateway instead."
+        } else {
+            "Restart the plugin. Set gateway_ip to poll the gateway meanwhile."
+        }),
+    );
+    std::future::pending::<()>().await;
     Ok(())
 }
 
@@ -1177,11 +1202,13 @@ fn update_cache(
     }
 }
 
-fn cached_gateway_ip_path(config_path: &str) -> std::path::PathBuf {
-    std::path::Path::new(config_path)
+/// One per copy of the plugin, each with its own gateway.
+fn cached_gateway_ip_path(config_path: &str, plugin_id: &str) -> std::path::PathBuf {
+    let path = std::path::Path::new(config_path)
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
-        .join(".cached-gateway-ip")
+        .join(".cached-gateway-ip");
+    plugin_sdk_rs::instance_file(&path, plugin_id, config::PACKAGE)
 }
 
 /// Common shape: GET a cgi-bin endpoint, parse JSON, wrap in a
@@ -1479,11 +1506,12 @@ pub async fn http_get_json(url: &str) -> anyhow::Result<serde_json::Value> {
 
 /// When each device was first found with no sensor paired behind it, sibling
 /// to config.toml, so a restart doesn't restart the wait.
-fn unpaired_since_path(config_path: &str) -> std::path::PathBuf {
-    std::path::Path::new(config_path)
+fn unpaired_since_path(config_path: &str, plugin_id: &str) -> std::path::PathBuf {
+    let path = std::path::Path::new(config_path)
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
-        .join(".unpaired-since.json")
+        .join(".unpaired-since.json");
+    plugin_sdk_rs::instance_file(&path, plugin_id, config::PACKAGE)
 }
 
 /// One check of the gateway's sensor slots, retiring the devices that have

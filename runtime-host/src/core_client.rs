@@ -17,6 +17,10 @@ use sha2::{Digest, Sha256};
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct Desired {
     pub plugin_id: String,
+    /// The package it runs (`plugin.zwave` for a second copy,
+    /// `plugin.zwave-2`). Absent from cores before 0.3.2: then `plugin_id`.
+    #[serde(default)]
+    pub package: Option<String>,
     pub version: String,
     /// Hex sha256 of the artifact bytes, as core verified them.
     pub sha256: String,
@@ -31,6 +35,11 @@ pub struct Desired {
 }
 
 impl Desired {
+    /// The package it runs: what its artifact calls itself.
+    pub fn package(&self) -> &str {
+        self.package.as_deref().unwrap_or(&self.plugin_id)
+    }
+
     /// The directory this placement installs into: its version and its
     /// interpreter. A change of either is a new install.
     pub fn install_key(&self) -> String {
