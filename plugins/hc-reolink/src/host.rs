@@ -1250,7 +1250,10 @@ mod tests {
     /// takes, is refused rather than passing as done.
     #[test]
     fn a_spotlight_command_says_what_it_asks_or_is_refused() {
-        assert_eq!(spotlight_want(&json!({ "on": true })).unwrap(), (true, None));
+        assert_eq!(
+            spotlight_want(&json!({ "on": true })).unwrap(),
+            (true, None)
+        );
         assert_eq!(
             spotlight_want(&json!({ "brightness_pct": 40 })).unwrap(),
             (true, Some(40))
@@ -1297,13 +1300,19 @@ mod tests {
             .unwrap_err();
         assert_eq!(error_code(&format!("{e:#}")), "not_found");
         for (why, code) in [
-            (spotlight_want(&json!({ "on": "yes" })).unwrap_err(), "invalid_params"),
+            (
+                spotlight_want(&json!({ "on": "yes" })).unwrap_err(),
+                "invalid_params",
+            ),
             (ir_auto(&json!("on")).unwrap_err(), "invalid_params"),
             (
                 crate::siren::want(&json!({ "on": 1 }), 3).unwrap_err(),
                 "invalid_params",
             ),
-            (anyhow!("https://10.0.0.5 didn't answer in 15 s. Is the address right?"), "unreachable"),
+            (
+                anyhow!("https://10.0.0.5 didn't answer in 15 s. Is the address right?"),
+                "unreachable",
+            ),
             (anyhow!("ability error (-26)"), "rejected"),
         ] {
             assert_eq!(error_code(&format!("{why:#}")), code, "{why}");
@@ -1338,9 +1347,13 @@ mod tests {
                 let mut buf = [0u8; 4096];
                 let n = s.read(&mut buf).await.unwrap_or(0);
                 let head = String::from_utf8_lossy(&buf[..n]).to_string();
-                g.lock().unwrap().push(head.lines().next().unwrap_or_default().to_string());
+                g.lock()
+                    .unwrap()
+                    .push(head.lines().next().unwrap_or_default().to_string());
                 let _ = s
-                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+                    )
                     .await;
             }
         });
@@ -1354,8 +1367,12 @@ mod tests {
     async fn go2rtc_coming_back_clears_its_alert_and_gets_the_streams() {
         let (url, got) = fake_go2rtc().await;
         let ctx = bare_ctx(Some(Go2rtc::new(&url).unwrap()));
-        ctx.alert("go2rtc_unreachable", "", Some("go2rtc isn't answering".into()))
-            .await;
+        ctx.alert(
+            "go2rtc_unreachable",
+            "",
+            Some("go2rtc isn't answering".into()),
+        )
+        .await;
         let entry = serde_json::from_value(json!({
             "id": "drive", "address": "10.0.0.5", "password": "pw", "https": false
         }))
@@ -1389,7 +1406,14 @@ mod tests {
         assert!(puts[0].contains("name=reolink_c1234&"), "{puts:?}");
         // Answering and nothing to do: nothing is put again.
         check_go2rtc(&ctx, std::slice::from_ref(&host)).await;
-        assert_eq!(got.lock().unwrap().iter().filter(|l| l.starts_with("PUT")).count(), 2);
+        assert_eq!(
+            got.lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.starts_with("PUT"))
+                .count(),
+            2
+        );
 
         let gone = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1442,11 +1466,7 @@ mod tests {
             motion: true,
             ..Default::default()
         };
-        let took = tokio::time::timeout(
-            Duration::from_secs(2),
-            seen(&ctx, &host, 0, motion),
-        )
-        .await;
+        let took = tokio::time::timeout(Duration::from_secs(2), seen(&ctx, &host, 0, motion)).await;
         assert!(took.is_ok(), "the event waited on its snapshot");
         assert_eq!(host.cams.lock().await[0].seen, motion);
     }
@@ -1471,7 +1491,10 @@ mod tests {
         ));
         let mut n = 0;
         assert!(!events_unsupported(&[refused(-17, "rcv failed")], &mut n));
-        assert!(!events_unsupported(&[refused(-6, "please login first")], &mut n));
+        assert!(!events_unsupported(
+            &[refused(-6, "please login first")],
+            &mut n
+        ));
         // An answer in between starts the count again.
         assert!(!events_unsupported(&[Ok(json!({}))], &mut n));
         assert!(!events_unsupported(&[refused(-17, "rcv failed")], &mut n));

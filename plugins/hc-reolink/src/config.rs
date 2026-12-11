@@ -463,7 +463,10 @@ mod tests {
         assert_eq!(cfg.homecore.broker_host, "127.0.0.1");
         assert_eq!(cfg.homecore.broker_port, 1883);
         let cfg: Config = toml::from_str("[homecore]\nbroker_port = 1884\n").unwrap();
-        assert_eq!((cfg.homecore.plugin_id.as_str(), cfg.homecore.broker_port), (PACKAGE, 1884));
+        assert_eq!(
+            (cfg.homecore.plugin_id.as_str(), cfg.homecore.broker_port),
+            (PACKAGE, 1884)
+        );
     }
 
     #[test]

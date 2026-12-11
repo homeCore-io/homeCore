@@ -175,7 +175,11 @@ async fn serve(mut sock: TcpStream, st: Arc<Mutex<State>>) {
                 "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\r\n",
                 bytes.len()
             );
-            if sock.write_all(&[head.as_bytes(), &bytes].concat()).await.is_err() {
+            if sock
+                .write_all(&[head.as_bytes(), &bytes].concat())
+                .await
+                .is_err()
+            {
                 return;
             }
             continue;

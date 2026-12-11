@@ -782,7 +782,12 @@ mod tests {
     #[tokio::test]
     async fn a_playlist_goes_only_in_a_preset_slot() {
         let wled = crate::fake::FakeWled::start().await;
-        wled.answer("GET", "/presets.json", 200, "{\"0\":{},\"1\":{\"n\":\"One\"}}");
+        wled.answer(
+            "GET",
+            "/presets.json",
+            200,
+            "{\"0\":{},\"1\":{\"n\":\"One\"}}",
+        );
         wled.answer("POST", "/upload", 200, "");
         let (rt, dev) = one_controller(&wled.host);
         for slot in [0, 251] {
@@ -815,7 +820,10 @@ mod tests {
         let (rt, dev) = one_controller(&wled.host);
         for (cmd, word) in [
             (json!({"brightness_pct": "bright"}), "brightness_pct"),
-            (json!({"on": true, "brightness_pct": "bright"}), "brightness_pct"),
+            (
+                json!({"on": true, "brightness_pct": "bright"}),
+                "brightness_pct",
+            ),
             (json!({"on": "yes"}), "on"),
             (json!({"color_rgb": "red"}), "color_rgb"),
             (json!({"segment": "front", "effect_id": 2}), "segment"),
@@ -867,7 +875,11 @@ mod tests {
         // The rest of a command is still sent.
         let state = wled.got_at("POST", "/json/state");
         assert_eq!(state.len(), 1);
-        assert!(state[0].text().contains("\"bri\":128"), "{}", state[0].text());
+        assert!(
+            state[0].text().contains("\"bri\":128"),
+            "{}",
+            state[0].text()
+        );
         let e = handle_command(&rt, &dev, &json!({"power_on_preset_id": "x"}))
             .await
             .unwrap_err();
@@ -884,7 +896,11 @@ mod tests {
         let poller = tokio::spawn(run_poller(rt.clone(), dev.clone(), 0));
         let ws = tokio::spawn(run_websocket(rt, dev, 0));
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(!poller.is_finished(), "the poller stopped: {:?}", poller.await);
+        assert!(
+            !poller.is_finished(),
+            "the poller stopped: {:?}",
+            poller.await
+        );
         assert!(!ws.is_finished(), "the WebSocket loop stopped");
         ws.abort();
         poller.abort();

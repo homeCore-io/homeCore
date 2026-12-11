@@ -434,7 +434,13 @@ mod queue_tests {
         let dropped = plugin_sdk_rs::DroppedCommands::test_instance();
         let busy = plugin_sdk_rs::DevicePublisher::test_instance("plugin.reolink");
         for _ in 0..3 {
-            queue(&tx, &dropped, &busy, "reolink.cam".into(), json!({ "on": true }));
+            queue(
+                &tx,
+                &dropped,
+                &busy,
+                "reolink.cam".into(),
+                json!({ "on": true }),
+            );
         }
         assert_eq!(dropped.count(), 2);
     }
@@ -444,7 +450,10 @@ mod queue_tests {
     #[test]
     fn a_copy_keeps_its_snapshots_apart() {
         let first = files_dir("/h/config/plugins/plugin.reolink.toml", "plugin.reolink");
-        let copy = files_dir("/h/config/plugins/plugin.reolink-2.toml", "plugin.reolink-2");
+        let copy = files_dir(
+            "/h/config/plugins/plugin.reolink-2.toml",
+            "plugin.reolink-2",
+        );
         assert_eq!(first, PathBuf::from("/h/config/plugins/reolink-files"));
         assert_ne!(first, copy);
         assert_eq!(copy.parent(), first.parent());

@@ -749,7 +749,9 @@ mod tests {
                 continue;
             }
             let v = match (name.as_str(), &a.kind) {
-                ("segments", _) => json!([{"id": 0, "on": false, "brightness_pct": 50.2, "name": null}]),
+                ("segments", _) => {
+                    json!([{"id": 0, "on": false, "brightness_pct": 50.2, "name": null}])
+                }
                 ("nightlight", _) => json!({"on": true, "duration_min": 5, "mode": "fade"}),
                 ("sync", _) => json!({"send": true, "receive": false}),
                 (_, AttributeKind::Bool) => json!(true),
