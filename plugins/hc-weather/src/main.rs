@@ -287,6 +287,26 @@ async fn read(shared: &Shared, place: &Place, source: Source) -> Result<Map<Stri
     }
 }
 
+/// The places as configured, the first of each id kept; and the ids given
+/// to more than one.
+fn first_of_each_id(
+    entries: Vec<config::LocationEntry>,
+) -> (Vec<config::LocationEntry>, Vec<String>) {
+    let mut seen = HashSet::new();
+    let mut twice = Vec::new();
+    let kept = entries
+        .into_iter()
+        .filter(|e| {
+            let first = seen.insert(e.id.clone());
+            if !first && !twice.contains(&e.id) {
+                twice.push(e.id.clone());
+            }
+            first
+        })
+        .collect();
+    (kept, twice)
+}
+
 /// How long to wait after `failed` reads in a row: a minute, doubling each
 /// time, never longer than the usual turn. A blip then costs a minute of old
 /// weather rather than a whole turn.
@@ -430,7 +450,16 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
 
     // ---- the places ----
     let mut cache = locations::Cache::open(config_path, &cfg.homecore.plugin_id);
-    let mut entries = shared.cfg.locations.clone();
+    let (mut entries, twice) = first_of_each_id(shared.cfg.locations.clone());
+    for id in twice {
+        notices.raise(
+            PluginNotice::warning(
+                format!("place_id_twice_{id}"),
+                format!("Two places have the id \"{id}\"; only the first is reported."),
+            )
+            .with_remedy("Give each place its own id in this plugin's settings."),
+        );
+    }
     let house = entries.is_empty();
     if house {
         match plugin_sdk_rs::wait_house_location(Duration::from_secs(5)).await {
@@ -686,6 +715,42 @@ fn capabilities() -> plugin_sdk_rs::types::Capabilities {
             ),
         ],
         api_scopes: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::*;
+
+    fn place(id: &str, name: &str) -> config::LocationEntry {
+        config::LocationEntry {
+            id: id.into(),
+            name: name.into(),
+            latitude: Some(1.0),
+            longitude: Some(2.0),
+            postal_code: None,
+            country: None,
+            query: None,
+            alerts: config::AlertSource::Off,
+            meteoalarm_area: None,
+        }
+    }
+
+    /// Two places given one id would be one device read by two sets of
+    /// timers, its weather and warnings flipping between the two places
+    /// every turn. The first keeps the id; the other is refused.
+    #[test]
+    fn a_place_id_given_twice_is_used_once() {
+        let (kept, twice) = first_of_each_id(vec![
+            place("home", "Home"),
+            place("lake", "Lake"),
+            place("home", "Cabin"),
+        ]);
+        assert_eq!(
+            kept.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            vec!["Home", "Lake"]
+        );
+        assert_eq!(twice, vec!["home".to_string()]);
     }
 }
 
