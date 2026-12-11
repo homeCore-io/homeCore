@@ -1238,9 +1238,7 @@ impl Controller {
             // is taken back (below), or a late echo of it would read as a
             // hand flip and be left alone.
             Some(w)
-                if now_on == Some(w)
-                    && !t.force
-                    && !(t.commanded == Some(!w) && !t.confirmed) =>
+                if now_on == Some(w) && !t.force && !(t.commanded == Some(!w) && !t.confirmed) =>
             {
                 if observed == Some(w) {
                     t.commanded = Some(w);
@@ -3350,7 +3348,10 @@ actuator_device_id = "den_ac"
         let fx = c.take_effects();
         let r = results(&fx);
         assert_eq!(r.len(), 1);
-        assert!(r[0].1.as_deref().unwrap().contains("looks like °F"), "{r:?}");
+        assert!(
+            r[0].1.as_deref().unwrap().contains("looks like °F"),
+            "{r:?}"
+        );
         assert_eq!(c.t("mbr").cfg.mode, "cool");
         assert!(sent(&fx, "mbr_ac").is_empty());
     }
