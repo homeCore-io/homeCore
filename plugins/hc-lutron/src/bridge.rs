@@ -496,6 +496,7 @@ impl Bridge {
                                     // Partial: a full publish would replace the retained state and
                                     // with it the `phantom_button` / `led_component` beside it.
                 let patch = serde_json::json!({ "active": on });
+                self.scenes[scene_idx].active = on;
                 if let Err(e) = self.publisher.publish_state_partial(&hc_id, &patch).await {
                     warn!(hc_id, error = %e, "Failed to publish scene LED state");
                 }
@@ -777,6 +778,7 @@ impl Bridge {
             // Optimistic state update — the RA2 may not send LED events
             // for programmatic phantom button activations.
             let patch = serde_json::json!({ "active": true });
+            self.scenes[scene_idx].active = true;
             let _ = self.publisher.publish_state_partial(hc_id, &patch).await;
 
             info!(scene = %hc_id, "Scene activated");
@@ -1124,7 +1126,8 @@ impl Bridge {
     }
 
     // -----------------------------------------------------------------------
-    // Scene initial state (assume off; LED events will update to true)
+    // Scene state on connect: as last known (off at the start); the LED
+    // query's answer updates it
     // -----------------------------------------------------------------------
 
     async fn publish_scene_initial_states(&self) {
@@ -1135,9 +1138,15 @@ impl Bridge {
             // just published moments earlier. Every scene that then confirmed
             // its LED kept a schema declaring plumbing attributes its state no
             // longer had, so "this scene supports status, via LED 103" could
-            // not be shown for the scenes that actually do.
-            let mut state = crate::schema::scene_plumbing_state(&scene.config, false);
-            state["active"] = serde_json::json!(false);
+            // not be shown for the scenes that actually do. The same goes for
+            // a confirmed LED on a reconnect, and for `active`: off and back
+            // on at every reconnect was two changes, and an automation on
+            // the scene becoming active ran again.
+            let mut state = crate::schema::scene_plumbing_state(
+                &scene.config,
+                scene.reports_state == Some(true),
+            );
+            state["active"] = serde_json::json!(scene.active);
             if let Err(e) = self.publisher.publish_state(&scene.hc_id, &state).await {
                 warn!(hc_id = %scene.hc_id, error = %e, "Failed to publish scene initial state");
             }
@@ -1759,6 +1768,66 @@ mod session_tests {
         );
         let states = published.json_on(&id, "state");
         assert_eq!(states.last().unwrap()["enabled"], false, "{states:?}");
+    }
+
+    /// **Every reconnect switched each active scene off and on again.** The
+    /// connection published `active: false` for every scene, and the LED
+    /// query's answer put it back — two state changes, and an automation on
+    /// "the scene became active" ran again, on every network blip.
+    #[tokio::test]
+    async fn a_reconnect_does_not_turn_an_active_scene_off() {
+        let mut r = repeater(0).await;
+        let plugin_id = "plugin.lutron-scene";
+        let (publisher, published) = test_support::publisher(plugin_id).await;
+        let scene = crate::config::SceneConfig {
+            name: "Deck On".into(),
+            main_repeater_id: 1,
+            button_component: 6,
+        };
+        let id = publisher.device_id(&scene.local_id()).unwrap();
+        let b = Bridge::new(
+            vec![],
+            vec![SceneEntry::new(scene, id.clone())],
+            vec![],
+            publisher,
+            LutronConfig {
+                host: "127.0.0.1".into(),
+                port: r.port,
+                reconnect_delay_secs: 1,
+                ..Default::default()
+            },
+            PluginNotices::test_instance(),
+            crate::ui_actions::link(),
+            PluginStateWriter::test_instance(plugin_id),
+        );
+        let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (_learned_tx, learned_rx) = mpsc::unbounded_channel();
+        tokio::spawn(b.run(cmd_rx, learned_rx));
+        let session = r.logins.recv().await.unwrap();
+        session.send("~DEVICE,1,106,9,1\r\n").unwrap();
+        assert!(
+            published
+                .until(3, |p| p
+                    .json_on(&id, "state/partial")
+                    .iter()
+                    .any(|v| v["active"] == true))
+                .await
+        );
+        drop(session);
+        let _again = tokio::time::timeout(Duration::from_secs(5), r.logins.recv())
+            .await
+            .expect("it reconnects")
+            .unwrap();
+        assert!(
+            published
+                .until(3, |p| p.json_on(&id, "state").len() >= 2)
+                .await
+        );
+        let states = published.json_on(&id, "state");
+        assert_eq!(states[0]["active"], false, "unknown at the start");
+        assert_eq!(states.last().unwrap()["active"], true, "{states:?}");
+        // The whole state is replaced, so the LED it has confirmed stays in it.
+        assert_eq!(states.last().unwrap()["led_component"], 106, "{states:?}");
     }
 
     /// The repeater going away left every load "online": homeCore showed

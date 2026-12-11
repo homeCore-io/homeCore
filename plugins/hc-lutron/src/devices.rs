@@ -352,6 +352,9 @@ pub struct SceneEntry {
     /// What the last published schema claimed, so a schema is republished when
     /// the answer changes it and not on every LED event.
     pub declared_status: bool,
+    /// The last `active` published, said again on a reconnect rather than
+    /// reset to false. False until something says otherwise.
+    pub active: bool,
 }
 
 impl SceneEntry {
@@ -362,6 +365,7 @@ impl SceneEntry {
             hc_id,
             reports_state: None,
             declared_status: true,
+            active: false,
         }
     }
 
