@@ -594,6 +594,12 @@ pub async fn set_code_enabled(
 // Backup, firmware
 // ---------------------------------------------------------------------------
 
+/// How many bytes a base64 text decodes to.
+fn decoded_size(data: &str) -> usize {
+    let padding = data.chars().rev().take_while(|c| *c == '=').count();
+    (data.len() / 4 * 3).saturating_sub(padding)
+}
+
 async fn backup_nvm(s: &Shared) -> Value {
     let answer = match s
         .client
@@ -610,7 +616,7 @@ async fn backup_nvm(s: &Shared) -> Value {
         return err("Z-Wave JS sent no backup");
     };
     let id = uuid::Uuid::new_v4().to_string();
-    let size = data.len() / 4 * 3 - data.chars().rev().take_while(|c| *c == '=').count();
+    let size = decoded_size(data);
     let chunks = data.len().div_ceil(BACKUP_CHUNK);
     let home = s
         .net()
@@ -1247,6 +1253,18 @@ mod tests {
         .unwrap();
         assert_eq!(r["status"], "error", "{r}");
         assert!(r["error"].as_str().unwrap().contains("slot"), "{r}");
+    }
+
+    /// The backup's size in bytes, from its base64 — without overflowing on
+    /// a short or malformed one Z-Wave JS sent (which panicked the action).
+    #[test]
+    fn a_backup_s_size_is_its_decoded_bytes() {
+        assert_eq!(decoded_size("AAAA"), 3);
+        assert_eq!(decoded_size("AAA="), 2);
+        assert_eq!(decoded_size("AA=="), 1);
+        assert_eq!(decoded_size(""), 0);
+        assert_eq!(decoded_size("=="), 0);
+        assert_eq!(decoded_size("A==="), 0);
     }
 
     /// A piece past the end of the backup, however far, is no such piece —
