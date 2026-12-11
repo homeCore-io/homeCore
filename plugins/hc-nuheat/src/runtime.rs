@@ -21,7 +21,7 @@
 //! is the `all_sources_succeeded` shape the template describes.
 
 use plugin_sdk_rs::types::{AlertSeverity, PluginAlert, PluginAlertKind, PluginNotice};
-use plugin_sdk_rs::{DevicePublisher, PluginNotices};
+use plugin_sdk_rs::{CommandResult, DevicePublisher, PluginNotices};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -420,14 +420,50 @@ impl Runtime {
         Ok(scale_check)
     }
 
-    /// Apply one command to one device.
-    pub async fn apply(&self, device_id: &str, payload: &Value) {
+    /// Apply one command to one device, and say how it went on `cmd/result`:
+    /// refused with why, or done. Returns what it said.
+    pub async fn apply(&self, device_id: &str, payload: &Value) -> CommandResult {
+        let said = match self.carry_out(device_id, payload).await {
+            Ok(read_back) => {
+                // Said before the read-back's state, which carries the
+                // command's correlation id: each settles this command, and a
+                // result after it would settle the next one instead.
+                self.say(device_id, CommandResult::ok()).await;
+                if let Some(t) = read_back {
+                    if let Err(e) = self.publish(&t, Some(payload)).await {
+                        warn!(device_id, error = %e, "Could not publish after a command");
+                    }
+                }
+                return CommandResult::ok();
+            }
+            Err(said) => said,
+        };
+        self.say(device_id, said.clone()).await;
+        said
+    }
+
+    async fn say(&self, device_id: &str, said: CommandResult) {
+        if let Err(e) = self.publisher.publish_command_result(device_id, &said).await {
+            debug!(device_id, error = %e, "Could not publish the command result");
+        }
+    }
+
+    /// The call a command means, made; then the thermostat read back, when it
+    /// answers.
+    async fn carry_out(
+        &self,
+        device_id: &str,
+        payload: &Value,
+    ) -> Result<Option<Thermostat>, CommandResult> {
         let Some(serial) = self.serial_for(device_id) else {
             warn!(
                 device_id,
                 "Command for a thermostat this plugin does not own"
             );
-            return;
+            return Err(CommandResult::failed(
+                "unknown_device",
+                "This thermostat isn't on the linked NuHeat account any more, so nothing was sent.",
+            ));
         };
 
         let known = self
@@ -450,7 +486,10 @@ impl Runtime {
                 // Refused, not failed. The state is left exactly as it was, so
                 // the UI snaps back to what the thermostat is really doing.
                 warn!(device_id, %rejection, "Rejected a command");
-                return;
+                return Err(CommandResult::failed(
+                    "rejected",
+                    format!("Not sent: {rejection}."),
+                ));
             }
         };
 
@@ -501,13 +540,23 @@ impl Runtime {
 
         if let Err(e) = result {
             error!(device_id, error = %e, "NuHeat refused a command");
-            match &e {
-                CallError::Api(e) => self.raise_for(e),
-                CallError::Token(_) => {}
-            }
+            let code = match &e {
+                CallError::Api(e) => {
+                    self.raise_for(e);
+                    match e {
+                        ApiError::RateLimited { .. } => "rate_limited",
+                        ApiError::Transport(_) => "unreachable",
+                        ApiError::Unauthorized | ApiError::Api { .. } => "refused",
+                    }
+                }
+                CallError::Token(_) => "not_signed_in",
+            };
             // Deliberately no state publish. homeCore shows what the device is
             // actually doing, and it is still doing the old thing.
-            return;
+            return Err(CommandResult::failed(
+                code,
+                format!("NuHeat didn't take it: {e}."),
+            ));
         }
         self.clear_transport_notices();
 
@@ -539,14 +588,13 @@ impl Runtime {
             })
             .await
         {
-            Ok(t) => {
-                if let Err(e) = self.publish(&t, Some(payload)).await {
-                    warn!(device_id, error = %e, "Could not publish after a command");
-                }
-            }
+            Ok(t) => Ok(Some(t)),
             // The write succeeded; only the read-back did not. The next poll
             // publishes the truth, so this is a log line and not a notice.
-            Err(e) => debug!(device_id, error = %e, "Could not read back after a command"),
+            Err(e) => {
+                debug!(device_id, error = %e, "Could not read back after a command");
+                Ok(None)
+            }
         }
     }
 
@@ -742,6 +790,67 @@ mod tests {
             ]
         );
         assert!(!raised(&rt).contains(&NOTICE_AUTH_REJECTED.to_string()));
+    }
+
+    /// Every command is answered on `cmd/result`, a refused one with why.
+    #[tokio::test]
+    async fn a_command_that_cant_be_carried_out_says_why() {
+        let fake = crate::fake::serve(vec![(400, "bad hold")]).await;
+        let rt = signed_in_at(&fake.base);
+        let said = rt
+            .apply("nuheat.nobody", &serde_json::json!({ "setpoint": 21 }))
+            .await;
+        assert!(!said.ok);
+        assert_eq!(said.code.as_deref(), Some("unknown_device"));
+
+        rt.known
+            .lock()
+            .unwrap()
+            .insert("1499664".into(), Known::default());
+        let said = rt
+            .apply(
+                "nuheat.1499664",
+                &serde_json::json!({ "schedule_mode": "sideways" }),
+            )
+            .await;
+        assert!(!said.ok);
+        assert_eq!(said.code.as_deref(), Some("rejected"));
+        assert!(said.message.as_deref().unwrap().contains("sideways"));
+
+        let said = rt
+            .apply("nuheat.1499664", &serde_json::json!({ "setpoint": 21 }))
+            .await;
+        assert!(!said.ok);
+        assert_eq!(said.code.as_deref(), Some("refused"));
+        assert_eq!(fake.seen(), vec!["PUT /api/v2/Mode/Hold"]);
+    }
+
+    #[tokio::test]
+    async fn a_command_nuheat_takes_is_ok() {
+        let fake = crate::fake::serve(vec![
+            (200, ""),
+            (
+                200,
+                r#"{"serialNumber":"1499664","currentTemperature":2100,"setPointTemperature":2100,"online":true,"mode":1}"#,
+            ),
+        ])
+        .await;
+        let rt = signed_in_at(&fake.base);
+        rt.known
+            .lock()
+            .unwrap()
+            .insert("1499664".into(), Known::default());
+        let said = rt
+            .apply(
+                "nuheat.1499664",
+                &serde_json::json!({ "action": "resume_schedule" }),
+            )
+            .await;
+        assert!(said.ok, "{said:?}");
+        assert_eq!(
+            fake.seen(),
+            vec!["PUT /api/v2/Mode/Auto", "GET /api/v2/Thermostat/1499664"]
+        );
     }
 
     #[test]
