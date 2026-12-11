@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 use plugin_sdk_rs::{DeviceHardware, DevicePublisher};
+use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
@@ -12,13 +13,14 @@ use crate::parser::DeviceUpdate;
 /// On first sight of a device_id, registers it automatically.
 pub struct DeviceRegistry {
     registered: HashSet<String>,
-    /// The attribute names last published in each device's schema.
+    /// What each device's published schema describes: every attribute it has
+    /// reported, by the value it was described from.
     ///
     /// The schema is derived from what a device actually reports, and that set
     /// grows as sensors are paired. Republishing on every reading would churn a
     /// retained topic several times a minute for no change, so it is published
-    /// only when the set of names differs from last time.
-    published_attrs: std::collections::HashMap<String, Vec<String>>,
+    /// only when a report carries a name it does not describe yet.
+    published_attrs: std::collections::HashMap<String, Map<String, Value>>,
     /// Set by the `republish_devices` action; read once on the next report.
     force_republish: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     publisher: DevicePublisher,
@@ -109,19 +111,29 @@ impl DeviceRegistry {
     /// Publish this device's schema when the set of attributes it reports has
     /// changed since last time — first sighting included.
     async fn publish_schema_if_changed(&mut self, device_id: &str, update: &DeviceUpdate) {
-        let Some(obj) = update.state.as_object() else {
+        let Some(described) = self.schema_change(device_id, &update.state) else {
             return;
         };
-        let mut names: Vec<String> = obj.keys().cloned().collect();
-        names.sort();
-        if self.published_attrs.get(device_id) == Some(&names) {
-            return;
-        }
-        if let Err(e) = crate::schema::publish(&self.publisher, device_id, &update.state).await {
+        let value = Value::Object(described.clone());
+        if let Err(e) = crate::schema::publish(&self.publisher, device_id, &value).await {
             warn!(device_id, error = %e, "Failed to publish device schema");
             return;
         }
-        self.published_attrs.insert(device_id.to_string(), names);
+        self.published_attrs.insert(device_id.to_string(), described);
+    }
+
+    /// What the schema describes after `state` — every attribute the device
+    /// has reported, by its latest value — or `None` when the one published
+    /// already covers it. A reading missing from one report stays described.
+    fn schema_change(&self, device_id: &str, state: &Value) -> Option<Map<String, Value>> {
+        let obj = state.as_object()?;
+        let before = self.published_attrs.get(device_id);
+        if before.is_some_and(|b| obj.keys().all(|k| b.contains_key(k))) {
+            return None;
+        }
+        let mut described = before.cloned().unwrap_or_default();
+        described.extend(obj.iter().map(|(k, v)| (k.clone(), v.clone())));
+        Some(described)
     }
 
     async fn register_device(&mut self, device_id: &str, update: &DeviceUpdate) {
@@ -203,6 +215,38 @@ mod tests {
             );
             assert_eq!(previous_id("ecowitt", local), old);
         }
+    }
+
+    /// A report without one of a device's readings — a value the gateway
+    /// could not read (`--`), or the poll and the upload naming slightly
+    /// different sets — does not take that reading out of its schema: the
+    /// schema describes everything the device has reported, so it is not
+    /// republished smaller and then larger again report by report.
+    #[test]
+    fn a_reading_missing_from_one_report_stays_in_the_schema() {
+        let mut reg = DeviceRegistry::new(
+            DevicePublisher::test_instance("plugin.ecowitt"),
+            "plugin.ecowitt".into(),
+            "ecowitt".into(),
+            "/nonexistent/config.toml",
+        );
+        let id = "ecowitt.temp_1";
+        let full = serde_json::json!({ "temperature": 20.5, "humidity": 40.0, "battery_low": false });
+        let described = reg.schema_change(id, &full).expect("first sight");
+        reg.published_attrs.insert(id.into(), described);
+
+        let lost = serde_json::json!({ "humidity": 41.0, "battery_low": false });
+        assert!(
+            reg.schema_change(id, &lost).is_none(),
+            "a reading that went missing for one report is still described"
+        );
+
+        let more = serde_json::json!({ "humidity": 41.0, "battery_low": false, "voltage": 1.4 });
+        let described = reg.schema_change(id, &more).expect("a new reading");
+        let mut names: Vec<&String> = described.keys().collect();
+        names.sort();
+        assert_eq!(names, ["battery_low", "humidity", "temperature", "voltage"]);
+        assert_eq!(described["temperature"], 20.5, "described from its last value");
     }
 
     /// The old id uses the prefix the operator configured, not the default.
