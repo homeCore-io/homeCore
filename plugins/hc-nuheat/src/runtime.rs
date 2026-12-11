@@ -81,7 +81,15 @@ pub struct Runtime {
     /// serial → last known setpoint in °C, for commands that name no
     /// temperature of their own, plus the device-id mapping in both directions.
     known: Mutex<HashMap<String, Known>>,
+    /// Nothing goes to NuHeat before this: it asked to wait.
+    wait_until: Mutex<Option<std::time::Instant>>,
 }
+
+/// When NuHeat asks to wait without saying how long.
+const DEFAULT_WAIT: Duration = Duration::from_secs(60);
+
+/// The longest wait taken from a `Retry-After`.
+const MAX_WAIT: Duration = Duration::from_secs(24 * 3600);
 
 #[derive(Debug, Clone, Default)]
 struct Known {
@@ -144,7 +152,19 @@ impl Runtime {
             default_hold_hours: cfg.default_hold_hours,
             limits: cfg.setpoint_limits(),
             known: Mutex::new(HashMap::new()),
+            wait_until: Mutex::new(None),
         }
+    }
+
+    /// Whether NuHeat asked this plugin to wait, and for how long still.
+    fn waiting(&self) -> Option<Duration> {
+        let guard = self.wait_until.lock().expect("wait mutex");
+        guard.and_then(|t| t.checked_duration_since(std::time::Instant::now()))
+    }
+
+    fn wait_for(&self, d: Option<Duration>) {
+        let d = d.unwrap_or(DEFAULT_WAIT).min(MAX_WAIT);
+        *self.wait_until.lock().expect("wait mutex") = Some(std::time::Instant::now() + d);
     }
 
     /// Whether config says to publish this thermostat at all.
@@ -175,6 +195,9 @@ impl Runtime {
         F: Fn(String) -> Fut,
         Fut: std::future::Future<Output = Result<T, ApiError>>,
     {
+        if let Some(left) = self.waiting() {
+            return Err(CallError::Waiting(left));
+        }
         let bearer = self.auth.bearer().await.map_err(CallError::Token)?;
         match f(bearer).await {
             Err(ApiError::Unauthorized) => {
@@ -207,6 +230,10 @@ impl Runtime {
                 self.raise_for(&e);
                 // Nothing is published and nothing is reconciled. A failed
                 // fetch says nothing about which thermostats exist.
+                return;
+            }
+            Err(CallError::Waiting(left)) => {
+                debug!(seconds = left.as_secs(), "Waiting, as NuHeat asked");
                 return;
             }
             Err(CallError::Token(e)) => {
@@ -549,6 +576,7 @@ impl Runtime {
                         ApiError::Unauthorized | ApiError::Api { .. } => "refused",
                     }
                 }
+                CallError::Waiting(_) => "rate_limited",
                 CallError::Token(_) => "not_signed_in",
             };
             // Deliberately no state publish. homeCore shows what the device is
@@ -611,6 +639,8 @@ impl Runtime {
                 );
             }
             ApiError::RateLimited { retry_after } => {
+                // Nothing goes to NuHeat until then, polls included.
+                self.wait_for(*retry_after);
                 let detail = retry_after
                     .map(|d| format!(" Retrying in about {} s.", d.as_secs()))
                     .unwrap_or_default();
@@ -685,6 +715,8 @@ impl Runtime {
 /// Why a call to NuHeat didn't happen or didn't work.
 #[derive(Debug, thiserror::Error)]
 pub enum CallError {
+    #[error("waiting {0:?} as NuHeat asked")]
+    Waiting(Duration),
     #[error("no usable token: {0}")]
     Token(anyhow::Error),
     #[error(transparent)]
@@ -790,6 +822,33 @@ mod tests {
             ]
         );
         assert!(!raised(&rt).contains(&NOTICE_AUTH_REJECTED.to_string()));
+    }
+
+    /// Told to wait, it waits: no call to NuHeat, polls and commands
+    /// included, until `Retry-After` has passed.
+    #[tokio::test]
+    async fn a_rate_limit_stops_calls_until_retry_after() {
+        let fake = crate::fake::serve(vec![(200, "[]")]).await;
+        let rt = signed_in_at(&fake.base);
+        rt.raise_for(&ApiError::RateLimited {
+            retry_after: Some(Duration::from_secs(30)),
+        });
+        rt.poll().await;
+        assert!(fake.seen().is_empty(), "{:?}", fake.seen());
+        assert!(raised(&rt).contains(&NOTICE_RATE_LIMITED.to_string()));
+        rt.known
+            .lock()
+            .unwrap()
+            .insert("1499664".into(), Known::default());
+        let said = rt
+            .apply("nuheat.1499664", &serde_json::json!({ "setpoint": 21 }))
+            .await;
+        assert_eq!(said.code.as_deref(), Some("rate_limited"));
+        assert!(fake.seen().is_empty());
+        // A Retry-After no clock can add doesn't panic.
+        rt.raise_for(&ApiError::RateLimited {
+            retry_after: Some(Duration::from_secs(u64::MAX)),
+        });
     }
 
     /// Every command is answered on `cmd/result`, a refused one with why.
