@@ -2457,6 +2457,19 @@ mod worker_tests {
             .await;
         let said = rx.await.unwrap().unwrap_err();
         assert!(said.contains("Control by mobile apps"), "{said}");
+        // The reply goes out before the alert is raised; wait for it.
+        let alerts = |want: &'static [&'static str]| {
+            let b = b.clone();
+            move || {
+                let b = b.clone();
+                async move {
+                    let devs = b.devices.read().await;
+                    let sent = devs["roku.yn00ab123456"].alerts_sent.clone();
+                    sent.is_some_and(|s| s.iter().map(String::as_str).eq(want.iter().copied()))
+                }
+            }
+        };
+        until("the alert", alerts(&["ecp_control_disabled"])).await;
         {
             let devs = b.devices.read().await;
             let d = &devs["roku.yn00ab123456"];
@@ -2465,22 +2478,15 @@ mod worker_tests {
                 .as_deref()
                 .unwrap()
                 .contains("Control by mobile apps"));
-            assert_eq!(
-                d.alerts_sent.as_deref(),
-                Some(&["ecp_control_disabled".to_string()][..])
-            );
         }
         r.refuse_keys.store(false, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         b.enqueue("roku.yn00ab123456", json!({ "action": "home" }), Some(tx))
             .await;
         rx.await.unwrap().unwrap();
+        until("the alert cleared", alerts(&[])).await;
         let devs = b.devices.read().await;
         assert_eq!(devs["roku.yn00ab123456"].last_error, None);
-        assert_eq!(
-            devs["roku.yn00ab123456"].alerts_sent.as_deref(),
-            Some(&[][..])
-        );
     }
 
     /// M1: one that stops answering is offline with what it was doing
