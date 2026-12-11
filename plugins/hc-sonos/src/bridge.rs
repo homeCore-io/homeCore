@@ -203,6 +203,24 @@ pub fn steady_deadline(
     Some(target.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
 
+/// Where speakers send their events: the callback host, else the address the
+/// API listens on, else (listening on every address, with nothing said)
+/// loopback — which only a speaker on this machine reaches, and a notice
+/// says so. `None` with the API off.
+pub fn callback_base(api: &crate::config::ApiConfig) -> Option<String> {
+    api.enabled.then(|| {
+        let host = api.callback_host.clone().unwrap_or_else(|| {
+            match api.host.trim() {
+                "" | "0.0.0.0" | "::" | "[::]" => "127.0.0.1",
+                h if h.contains(':') && !h.starts_with('[') => return format!("[{h}]"),
+                h => h,
+            }
+            .to_string()
+        });
+        format!("http://{}:{}", host, api.port)
+    })
+}
+
 /// A speaker's UUID from its description (`uuid:RINCON_…`), with no request.
 fn uuid_from_udn(speaker: &Speaker) -> Option<String> {
     let udn = speaker.device().udn();
@@ -287,14 +305,7 @@ impl Bridge {
             .iter()
             .map(|d| (d.uuid.clone(), d.clone()))
             .collect();
-        let callback_base = cfg.api.enabled.then(|| {
-            let host = cfg
-                .api
-                .callback_host
-                .clone()
-                .unwrap_or_else(|| "127.0.0.1".to_string());
-            format!("http://{}:{}", host, cfg.api.port)
-        });
+        let callback_base = callback_base(&cfg.api);
         // Without a reachable callback, speakers cannot say what changed and
         // the page is only as fresh as the 60-second heartbeat.
         if !cfg.api.enabled {
@@ -2344,6 +2355,32 @@ mod not_answering_tests {
         let why = b.unreachable("sonos.rincon_nobody");
         assert_eq!(error_code(&why), "not_found");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The API bound to one address and no callback host: the speakers call
+    /// back to that address. 127.0.0.1 there reached nothing at all — the
+    /// API isn't listening on loopback — and no notice said so.
+    #[test]
+    fn the_callback_goes_to_the_address_the_api_listens_on() {
+        let mut api = crate::config::ApiConfig {
+            host: "192.168.1.10".into(),
+            port: 5005,
+            ..Default::default()
+        };
+        assert_eq!(
+            callback_base(&api).as_deref(),
+            Some("http://192.168.1.10:5005")
+        );
+        api.callback_host = Some("10.0.0.2".into());
+        assert_eq!(callback_base(&api).as_deref(), Some("http://10.0.0.2:5005"));
+        api.callback_host = None;
+        api.host = "0.0.0.0".into();
+        assert_eq!(
+            callback_base(&api).as_deref(),
+            Some("http://127.0.0.1:5005")
+        );
+        api.enabled = false;
+        assert_eq!(callback_base(&api), None);
     }
 }
 
