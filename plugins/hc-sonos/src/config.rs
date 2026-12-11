@@ -35,7 +35,7 @@ pub fn config_descriptor() -> serde_json::Value {
     let api_on = || Cond::truthy("api.enabled");
     let binds_all = || Cond::one_of("api.host", ["0.0.0.0", "::"]);
 
-    Descriptor::new("plugin.sonos")
+    Descriptor::new(PACKAGE)
         .title("Sonos")
         .section(
             Section::new("discovery", "Discovery")
@@ -411,7 +411,7 @@ fn default_broker_port() -> u16 {
     1883
 }
 fn default_plugin_id() -> String {
-    "plugin.sonos".into()
+    PACKAGE.into()
 }
 fn default_ssdp() -> bool {
     true
@@ -422,6 +422,10 @@ fn default_discovery_interval_secs() -> u64 {
 fn default_discovery_timeout_secs() -> u64 {
     5
 }
+
+/// This plugin's own id as published. A copy of it runs as another id
+/// (`plugin.sonos-2`), read from `[homecore] plugin_id`.
+pub const PACKAGE: &str = "plugin.sonos";
 
 #[cfg(test)]
 mod ssdp_tests {

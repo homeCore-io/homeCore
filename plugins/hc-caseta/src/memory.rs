@@ -33,11 +33,13 @@ pub struct Learned {
 }
 
 impl Memory {
-    pub fn path_for(config_path: &str) -> PathBuf {
-        Path::new(config_path)
+    /// One per copy of the plugin: integration ids repeat on every bridge.
+    pub fn path_for(config_path: &str, plugin_id: &str) -> PathBuf {
+        let path = Path::new(config_path)
             .parent()
             .unwrap_or_else(|| Path::new("."))
-            .join(".caseta-memory.json")
+            .join(".caseta-memory.json");
+        plugin_sdk_rs::instance_file(&path, plugin_id, crate::config::PACKAGE)
     }
 
     /// The file's contents, or nothing remembered when it is missing or

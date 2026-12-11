@@ -202,7 +202,7 @@ async fn try_start(
         }
     }
 
-    let memory_path = memory::Memory::path_for(config_path);
+    let memory_path = memory::Memory::path_for(config_path, publisher.plugin_id());
     let mut memory = memory::Memory::load(&memory_path);
     // TRANSITION(plugin-identity): Pico layouts learned under the old device
     // ids move to the local ids, once; and each scene's old id, by the old

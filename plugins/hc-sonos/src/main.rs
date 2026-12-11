@@ -123,6 +123,7 @@ async fn try_start(
     // plugin started. Identity lives in the plugin's own roster instead.
     let client = PluginClient::connect(sdk_config).await?;
     let roster_path = roster::path_for(config_path, &cfg.homecore.plugin_id);
+    actions::set_own_id(&cfg.homecore.plugin_id);
     mqtt_log_handle.connect(
         client.mqtt_client(),
         &cfg.homecore.plugin_id,
@@ -294,9 +295,33 @@ async fn try_start(
         let api_port = cfg.api.port;
         let allow_remote = cfg.api.allow_remote_control;
         let api_tx = event_tx.clone();
+        let api_notices = notices.clone();
         tokio::spawn(async move {
             if let Err(e) = api::serve(&api_host, api_port, allow_remote, api_state, api_tx).await {
                 error!(error = %e, "HTTP API server failed");
+                // Speakers send their events here: without it the plugin
+                // hears no changes. Another copy of the plugin on the same
+                // port is the likely cause, so say which setting to change.
+                let in_use = e
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::AddrInUse);
+                api_notices.raise(
+                    plugin_sdk_rs::types::PluginNotice::warning(
+                        "api_port",
+                        if in_use {
+                            format!(
+                                "Port {api_port} is already in use, so speakers' changes aren't \
+                                 heard and the HTTP API isn't running."
+                            )
+                        } else {
+                            format!("The HTTP API on port {api_port} isn't running: {e:#}")
+                        },
+                    )
+                    .with_remedy(
+                        "Another program, or another copy of this plugin, has the port. \
+                         Choose another [api].port in Settings.",
+                    ),
+                );
             }
         });
     }

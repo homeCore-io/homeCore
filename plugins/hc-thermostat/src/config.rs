@@ -43,7 +43,7 @@ pub fn config_schema() -> Option<serde_json::Value> {
 pub fn config_descriptor() -> serde_json::Value {
     use plugin_sdk_rs::config_descriptor::{Descriptor, Field, Section, Source};
 
-    Descriptor::new("plugin.thermostat")
+    Descriptor::new(PACKAGE)
         .title("Thermostat")
         .section(
             Section::new("thermostats", "Thermostats")
@@ -302,7 +302,7 @@ impl Default for HomecoreSection {
 }
 
 fn default_plugin_id() -> String {
-    "plugin.thermostat".into()
+    PACKAGE.into()
 }
 fn default_broker_host() -> String {
     "127.0.0.1".into()
@@ -964,6 +964,10 @@ pub fn set_entry_setpoint(path: &str, index: usize, id: Option<&str>, celsius: f
     t["setpoint"] = toml_edit::value(celsius);
     write_doc(path, &doc)
 }
+
+/// This plugin's own id as published. A copy of it runs as another id
+/// (`plugin.thermostat-2`), read from `[homecore] plugin_id`.
+pub const PACKAGE: &str = "plugin.thermostat";
 
 #[cfg(test)]
 mod descriptor_tests {

@@ -219,12 +219,14 @@ impl CodeNames {
         }
     }
 
-    /// Where the file for a config at `config_path` lives.
-    pub fn path_for(config_path: &str) -> PathBuf {
-        Path::new(config_path)
+    /// Where the file for a config at `config_path` lives: one per copy of
+    /// the plugin, since node numbers repeat on every network.
+    pub fn path_for(config_path: &str, plugin_id: &str) -> PathBuf {
+        let path = Path::new(config_path)
             .parent()
             .unwrap_or_else(|| Path::new("."))
-            .join(".zwave-code-names.json")
+            .join(".zwave-code-names.json");
+        plugin_sdk_rs::instance_file(&path, plugin_id, crate::config::PACKAGE)
     }
 
     pub fn of(&self, node: u32) -> BTreeMap<u32, String> {

@@ -27,7 +27,7 @@ pub fn config_schema() -> Option<serde_json::Value> {
 pub fn config_descriptor() -> serde_json::Value {
     use plugin_sdk_rs::config_descriptor::{Cond, Descriptor, Field, Section, Source};
 
-    Descriptor::new("plugin.roku")
+    Descriptor::new(PACKAGE)
         .title("Roku")
         .section(
             Section::new("discovery", "Discovery")
@@ -304,7 +304,7 @@ fn default_port() -> u16 {
     1883
 }
 fn default_plugin_id() -> String {
-    "plugin.roku".into()
+    PACKAGE.into()
 }
 
 impl Default for HomecoreConfig {
@@ -437,6 +437,10 @@ impl RokuConfig {
         toml::from_str(&content).with_context(|| format!("parsing config: {path}"))
     }
 }
+
+/// This plugin's own id as published. A copy of it runs as another id
+/// (`plugin.roku-2`), read from `[homecore] plugin_id`.
+pub const PACKAGE: &str = "plugin.roku";
 
 #[cfg(test)]
 mod tests {

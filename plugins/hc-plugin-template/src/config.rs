@@ -47,7 +47,7 @@ pub fn config_schema() -> Option<serde_json::Value> {
 pub fn config_descriptor() -> serde_json::Value {
     use plugin_sdk_rs::config_descriptor::{Descriptor, Field, Section};
 
-    Descriptor::new("plugin.template")
+    Descriptor::new(PACKAGE)
         .title("Template")
         .section(
             Section::new("devices", "Devices")
@@ -190,6 +190,13 @@ impl Config {
         toml::from_str(&text).with_context(|| format!("could not parse config at {path}"))
     }
 }
+
+/// This plugin's own id as published. homeCore can run more than one copy of
+/// a plugin (two hubs, two networks): a copy runs as another id
+/// (`plugin.template-2`), read from `[homecore] plugin_id`, never this one.
+/// Anything kept beside the config goes through
+/// [`plugin_sdk_rs::instance_file`] so copies don't share it.
+pub const PACKAGE: &str = "plugin.template";
 
 #[cfg(test)]
 mod tests {

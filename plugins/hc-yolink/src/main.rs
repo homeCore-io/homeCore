@@ -128,7 +128,11 @@ async fn run(
             },
             ep.mode.clone(),
             ep.mqtt_host.clone(),
-            sibling(config_path, ".yolink-state.json"),
+            plugin_sdk_rs::instance_file(
+                &sibling(config_path, ".yolink-state.json"),
+                &cfg.homecore.plugin_id,
+                config::PACKAGE,
+            ),
         )),
         _ => None,
     };

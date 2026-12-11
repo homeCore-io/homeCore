@@ -45,7 +45,7 @@ pub fn config_descriptor() -> serde_json::Value {
             .source(Source::core_resource("areas"))
     };
 
-    Descriptor::new("plugin.lutron")
+    Descriptor::new(PACKAGE)
         .title("Lutron RadioRA 2")
         .section(
             Section::new("repeater", "Main Repeater")
@@ -483,7 +483,7 @@ fn default_broker_port() -> u16 {
     1883
 }
 fn default_plugin_id() -> String {
-    "plugin.lutron".into()
+    PACKAGE.into()
 }
 
 // ---------------------------------------------------------------------------
@@ -785,6 +785,10 @@ mod tests {
         );
     }
 }
+
+/// This plugin's own id as published. A copy of it runs as another id
+/// (`plugin.lutron-2`), read from `[homecore] plugin_id`.
+pub const PACKAGE: &str = "plugin.lutron";
 
 #[cfg(test)]
 mod load_tests {

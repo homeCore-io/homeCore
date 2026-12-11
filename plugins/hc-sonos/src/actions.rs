@@ -486,7 +486,7 @@ pub fn device_actions(caps: Caps) -> Vec<Action> {
                     .required()
                     .options_from(
                         Source::devices()
-                            .plugin_id("plugin.sonos")
+                            .plugin_id(own_id())
                             .facet("media_player")
                             .exclude_self(),
                     ),
@@ -511,7 +511,7 @@ pub fn device_actions(caps: Caps) -> Vec<Action> {
             .param(
                 Param::device_ref("members").label("Speakers").options_from(
                     Source::devices()
-                        .plugin_id("plugin.sonos")
+                        .plugin_id(own_id())
                         .facet("media_player")
                         .exclude_self(),
                 ),
@@ -578,6 +578,22 @@ pub fn device_schema_json(caps: Caps, roster: Roster) -> Value {
 }
 
 /// Aliases the dispatcher accepts for an action declared under another name.
+/// This copy of the plugin's id, for pickers of its own speakers: a second
+/// copy (`plugin.sonos-2`) lists its speakers, not the first one's.
+static OWN_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Set once at startup, from `[homecore] plugin_id`.
+pub fn set_own_id(id: &str) {
+    let _ = OWN_ID.set(id.to_string());
+}
+
+fn own_id() -> &'static str {
+    OWN_ID
+        .get()
+        .map(String::as_str)
+        .unwrap_or(crate::config::PACKAGE)
+}
+
 #[cfg(test)]
 const ALIASES: &[&str] = &["mute"];
 

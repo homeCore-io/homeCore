@@ -34,7 +34,7 @@ pub fn config_schema() -> Option<serde_json::Value> {
 pub fn config_descriptor() -> serde_json::Value {
     use plugin_sdk_rs::config_descriptor::{Descriptor, Field, Section, Source};
 
-    Descriptor::new("plugin.wled")
+    Descriptor::new(PACKAGE)
         .title("WLED")
         .section(
             Section::new("discovery", "Discovery")
@@ -222,7 +222,7 @@ fn default_port() -> u16 {
     1883
 }
 fn default_plugin_id() -> String {
-    "plugin.wled".into()
+    PACKAGE.into()
 }
 
 impl Default for HomecoreConfig {
@@ -627,3 +627,7 @@ pub mod devices {
         }
     }
 }
+
+/// This plugin's own id as published. A copy of it runs as another id
+/// (`plugin.wled-2`), read from `[homecore] plugin_id`.
+pub const PACKAGE: &str = "plugin.wled";
