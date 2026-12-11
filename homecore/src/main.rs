@@ -1364,7 +1364,7 @@ async fn main() -> Result<()> {
     hc_api::mode_definition_store::ModeDefinitionStore::new(
         hc_api::mode_definition_store::mode_definitions_path(&modes_path),
     )
-    .follow_renames(&pub_bus);
+    .follow_renames(&pub_bus, store.clone());
 
     let group_store = GroupStore::new(groups_path(&rules_dir));
     let groups = group_store.load().unwrap_or_else(|e| {
