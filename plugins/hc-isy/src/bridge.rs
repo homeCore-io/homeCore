@@ -36,7 +36,8 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
 use crate::device::{
-    classify_node, cmd_to_isy, event_to_patch, node_to_state, DeviceKind, IsyCmd, NodeContext,
+    classify_node, cmd_to_isy, event_to_patch, node_to_state, setpoint_problem, DeviceKind, IsyCmd,
+    NodeContext,
 };
 use crate::isy::{
     addr_to_local_id, addr_to_previous_id, is_auth_refused, is_auth_status, parse_event_xml,
@@ -608,6 +609,14 @@ fn plan_command<'a>(
              wasn't sent.",
         ));
     };
+    if *kind == DeviceKind::Thermostat {
+        if let Some(problem) = setpoint_problem(payload) {
+            return Err(CommandResult::failed(
+                "invalid_params",
+                format!("Not sent: {problem}."),
+            ));
+        }
+    }
     let ctx = registry.ctxs.get(device_id).cloned().unwrap_or_default();
     let cmds = cmd_to_isy(payload, kind, &ctx);
     if !cmds.is_empty() {
@@ -829,6 +838,7 @@ mod tests {
         for (id, addr, kind) in [
             ("isy.13_a6_99_1", "13 A6 99 1", DeviceKind::Light),
             ("isy.13_a6_99_2", "13 A6 99 2", DeviceKind::MotionSensor),
+            ("isy.13_a6_99_3", "13 A6 99 3", DeviceKind::Thermostat),
         ] {
             r.kinds.insert(id.into(), kind);
             r.addrs.insert(id.into(), addr.into());
@@ -857,6 +867,31 @@ mod tests {
 
         let e = refused("isy.gone", serde_json::json!({"on": true}));
         assert_eq!(e.code.as_deref(), Some("not_found"));
+    }
+
+    /// Setpoints are °C. A number that is really °F (68) would be written as
+    /// 154 °F and run the heat flat out; it is refused, and so is a heat
+    /// setpoint above the cool one. Nothing of such a command is sent.
+    #[test]
+    fn an_impossible_setpoint_is_refused() {
+        let r = registry();
+        let t = "isy.13_a6_99_3";
+        let refused = |p: Value| plan_command(t, &p, &r).unwrap_err();
+        let e = refused(serde_json::json!({"heat_setpoint": 68, "hvac_mode": "heat"}));
+        assert_eq!(e.code.as_deref(), Some("invalid_params"));
+        assert!(e.message.unwrap().contains("°F"));
+        let e = refused(serde_json::json!({"heat_setpoint": 24, "cool_setpoint": 20}));
+        assert_eq!(e.code.as_deref(), Some("invalid_params"));
+        let e = refused(serde_json::json!({"cool_setpoint": -60}));
+        assert_eq!(e.code.as_deref(), Some("invalid_params"));
+
+        let (_, cmds) = plan_command(
+            t,
+            &serde_json::json!({"heat_setpoint": 20, "cool_setpoint": 24}),
+            &r,
+        )
+        .unwrap();
+        assert_eq!(cmds.len(), 2);
     }
 
     #[test]
