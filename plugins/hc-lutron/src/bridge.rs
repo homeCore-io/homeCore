@@ -571,10 +571,12 @@ impl Bridge {
                     .unwrap_or_else(|| format!("Button {component}"));
                 let patch = serde_json::json!({
                     &attr: "press",
+                    "pushed": component,
                     "last_button": component,
                     "last_button_name": named,
                 });
                 let _ = self.publisher.publish_state_partial(&hc_id, &patch).await;
+                self.clear_button_event(&hc_id, "pushed").await;
 
                 // Start software hold timer (fires if button is not released within threshold)
                 let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
@@ -598,8 +600,9 @@ impl Bridge {
                     let _ = cancel.send(());
                 }
                 let attr = format!("button_{component}");
-                let patch = serde_json::json!({ &attr: "release" });
+                let patch = serde_json::json!({ &attr: "release", "released": component });
                 let _ = self.publisher.publish_state_partial(&hc_id, &patch).await;
+                self.clear_button_event(&hc_id, "released").await;
             }
 
             DeviceAction::DoubleClick => {
@@ -608,8 +611,10 @@ impl Bridge {
                     let _ = cancel.send(());
                 }
                 let attr = format!("button_{component}");
-                let patch = serde_json::json!({ &attr: "double_click" });
+                let patch =
+                    serde_json::json!({ &attr: "double_click", "double_tapped": component });
                 let _ = self.publisher.publish_state_partial(&hc_id, &patch).await;
+                self.clear_button_event(&hc_id, "double_tapped").await;
             }
 
             DeviceAction::Led(state) => {
@@ -644,13 +649,20 @@ impl Bridge {
         self.hold_timers.remove(&(keypad_id, button));
 
         if let Some(dev) = self.devices.get(&keypad_id) {
+            let hc_id = dev.hc_id.clone();
             let attr = format!("button_{button}");
-            let patch = serde_json::json!({ &attr: "hold" });
-            let _ = self
-                .publisher
-                .publish_state_partial(&dev.hc_id.clone(), &patch)
-                .await;
+            let patch = serde_json::json!({ &attr: "hold", "held": button });
+            let _ = self.publisher.publish_state_partial(&hc_id, &patch).await;
+            self.clear_button_event(&hc_id, "held").await;
         }
+    }
+
+    /// homeCore's button trigger reads `pushed` / `held` / `released` /
+    /// `double_tapped` — the button's number, set as it happens and cleared
+    /// at once, so the same button twice is two changes and two events.
+    async fn clear_button_event(&self, hc_id: &str, key: &str) {
+        let patch = serde_json::json!({ key: null });
+        let _ = self.publisher.publish_state_partial(hc_id, &patch).await;
     }
 
     // -----------------------------------------------------------------------
@@ -1573,6 +1585,55 @@ mod session_tests {
         assert_eq!(k.len(), 2, "{k:?}");
         assert_eq!(k[0]["ok"], true);
         assert_eq!(k[1]["ok"], false);
+    }
+
+    /// **A keypad press never started a button trigger.** homeCore's button
+    /// trigger reads `pushed` / `held` / `released` / `double_tapped` — the
+    /// button's number, set as it happens — and a keypad published only
+    /// `button_N`, so an automation made with "when a button is pushed" on a
+    /// Lutron keypad never ran.
+    #[tokio::test]
+    async fn a_keypad_press_reaches_the_button_trigger() {
+        let mut r = repeater(0).await;
+        let mut keypad = device(72, "Hall keypad", DeviceKind::Keypad);
+        keypad.buttons = vec![1, 2, 3];
+        keypad.all_buttons = vec![1, 2, 3];
+        let (b, published, ids) = bridge("plugin.lutron-press", r.port, vec![keypad]).await;
+        let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (_learned_tx, learned_rx) = mpsc::unbounded_channel();
+        tokio::spawn(b.run(cmd_rx, learned_rx));
+        let session = tokio::time::timeout(Duration::from_secs(5), r.logins.recv())
+            .await
+            .expect("it connects")
+            .unwrap();
+        session
+            .send("~DEVICE,72,2,3\r\n~DEVICE,72,2,4\r\n~DEVICE,72,3,6\r\n")
+            .unwrap();
+        let has = |p: &Published, k: &str, n: u64| {
+            p.json_on(&ids[0], "state/partial")
+                .iter()
+                .any(|v| v[k] == json!(n))
+        };
+        assert!(
+            published
+                .until(3, |p| has(p, "pushed", 2)
+                    && has(p, "released", 2)
+                    && has(p, "double_tapped", 3))
+                .await,
+            "{:?}",
+            published.json_on(&ids[0], "state/partial")
+        );
+        // Cleared at once, so the same button twice is two changes.
+        let partials = published.json_on(&ids[0], "state/partial");
+        let i = partials.iter().position(|v| v["pushed"] == json!(2)).unwrap();
+        assert!(partials[i + 1..]
+            .iter()
+            .any(|v| v.get("pushed") == Some(&serde_json::Value::Null)));
+        // And the schema says so.
+        let schema = crate::schema::device_schema_json(&device(72, "K", DeviceKind::Keypad)).unwrap();
+        for k in ["pushed", "held", "released", "double_tapped"] {
+            assert!(schema["attributes"].get(k).is_some(), "{k}");
+        }
     }
 
     /// The repeater going away left every load "online": homeCore showed

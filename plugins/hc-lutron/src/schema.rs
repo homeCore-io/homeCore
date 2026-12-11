@@ -247,6 +247,16 @@ pub fn device_schema_json_named(cfg: &DeviceConfig, labels: &Labels) -> Option<V
         "last_button_name".to_string(),
         ro(AttributeKind::String, "Last button pressed"),
     );
+    // homeCore's button trigger reads these: the button's number, set for a
+    // moment as it happens and cleared at once.
+    for (k, label) in [
+        ("pushed", "Button pushed"),
+        ("held", "Button held"),
+        ("released", "Button released"),
+        ("double_tapped", "Button double-tapped"),
+    ] {
+        attrs.insert(k.to_string(), ro(AttributeKind::Integer, label));
+    }
 
     // One per button that has an LED — 0 off, 1 on, 2 slow flash, 3 rapid.
     // Only the buttons this device reports an LED for: `cfg.buttons` is the
@@ -680,9 +690,10 @@ mod tests {
         assert_eq!(press["params"][0]["kind"], "int");
         assert!(press["params"][0].get("options_from").is_none());
         // No catalogue means no per-button attributes — but a keypad still
-        // reports which button was pressed, and that is the news.
+        // reports which button was pressed, and that is the news — as the
+        // last one, and as the button trigger's four events.
         let attrs = v["attributes"].as_object().unwrap();
-        assert_eq!(attrs.len(), 2);
+        assert_eq!(attrs.len(), 6);
         assert!(attrs.contains_key("last_button"));
         assert!(attrs.contains_key("last_button_name"));
     }
