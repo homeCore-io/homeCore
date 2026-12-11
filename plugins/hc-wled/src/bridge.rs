@@ -948,7 +948,12 @@ mod tests {
         let wled = crate::fake::FakeWled::start().await;
         wled.answer("POST", "/json/state", 200, "{\"success\":true}");
         wled.answer("POST", "/json/cfg", 200, "{\"success\":true}");
-        wled.answer("GET", "/presets.json", 200, "{\"0\":{},\"3\":{\"n\":\"Three\"}}");
+        wled.answer(
+            "GET",
+            "/presets.json",
+            200,
+            "{\"0\":{},\"3\":{\"n\":\"Three\"}}",
+        );
         wled.answer("POST", "/upload", 200, "");
         let (rt, dev) = one_controller(&wled.host);
         for cmd in [
