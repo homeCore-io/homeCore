@@ -92,6 +92,8 @@ pub enum Request {
         device_id: String,
         reply: oneshot::Sender<Value>,
     },
+    /// Read the favourites and playlists again now — `refresh_favourites`.
+    RefreshCatalog { reply: oneshot::Sender<Value> },
     /// The household's alarms — `list_alarms`.
     ListAlarms { reply: oneshot::Sender<Value> },
     /// Switch an alarm on or off — `set_alarm`.
@@ -1409,6 +1411,25 @@ impl Bridge {
             }
             Request::Forget { device_id, reply } => {
                 let answer = self.forget(&device_id).await;
+                let _ = reply.send(answer);
+            }
+            Request::RefreshCatalog { reply } => {
+                let answer = if self.load_catalog().await {
+                    let all: Vec<String> =
+                        self.state.read().await.speakers.keys().cloned().collect();
+                    for u in all {
+                        self.apply_catalog(&u).await;
+                    }
+                    self.publish_all().await;
+                    let cat = self.catalog.as_ref();
+                    json!({
+                        "status": "ok",
+                        "favourites": cat.map_or(0, |c| c.favorites.len()),
+                        "playlists": cat.map_or(0, |c| c.playlists.len()),
+                    })
+                } else {
+                    json!({ "status": "error", "error": "no speaker answered with the favourites" })
+                };
                 let _ = reply.send(answer);
             }
             Request::ListAlarms { reply } => {
