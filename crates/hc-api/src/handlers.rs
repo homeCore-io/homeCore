@@ -694,10 +694,7 @@ pub async fn command_device(
         .with_actor(Some(claims.uid), Some(claims.sub))
         .with_correlation_id(Some(correlation_id.clone()));
     if let Err(e) = publish_device_command(&s, &id, body, change).await {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        );
+        return (command_status(&e), Json(json!({ "error": e.to_string() })));
     }
 
     let mut out = json!({ "status": "accepted", "correlation_id": correlation_id });
@@ -755,6 +752,18 @@ pub(crate) async fn track_command(
     let _ = alerts.commands().track(sent, Some(&device.attributes));
 }
 
+/// The status for a device command that wasn't sent: 503 while homeCore
+/// isn't connected to its broker (try again shortly), 500 otherwise.
+pub(crate) fn command_status(e: &anyhow::Error) -> StatusCode {
+    if e.downcast_ref::<hc_mqtt_client::BrokerUnavailable>()
+        .is_some()
+    {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
+}
+
 pub(crate) async fn publish_device_command(
     s: &AppState,
     device_id: &str,
@@ -762,6 +771,11 @@ pub(crate) async fn publish_device_command(
     change: DeviceChange,
 ) -> anyhow::Result<()> {
     let topic = hc_types::device_id::device_topic(device_id, "cmd");
+    // Before it is tracked: one that can't be sent fails now, and isn't
+    // held against the plugin as a command it never answered.
+    if let Some(ph) = &s.publish {
+        ph.wait_connected().await?;
+    }
     track_command(s, device_id, &body, &change).await;
     let body = with_command_change_metadata(body, &change);
     let payload = serde_json::to_vec(&body)?;
@@ -3651,6 +3665,11 @@ pub async fn activate_scene(
     };
 
     if let Some(ph) = &s.publish {
+        if let Err(e) = ph.wait_connected().await {
+            return (command_status(&e), Json(json!({ "error": e.to_string() })));
+        }
+    }
+    if let Some(ph) = &s.publish {
         let change = DeviceChange::homecore("scene")
             .with_actor(Some(id.to_string()), Some(scene.name.clone()))
             .with_correlation_id(Some(Uuid::new_v4().to_string()));
@@ -3662,10 +3681,7 @@ pub async fn activate_scene(
                     serde_json::to_vec(&with_command_change_metadata(item.clone(), &change))
                         .unwrap_or_else(|_| item.to_string().into_bytes());
                 if let Err(e) = ph.publish_command(device_id, payload).await {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({ "error": e.to_string() })),
-                    );
+                    return (command_status(&e), Json(json!({ "error": e.to_string() })));
                 }
             }
         }

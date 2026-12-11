@@ -298,6 +298,11 @@ pub async fn play_rotation(
         }
         Err(e) => return failed(e),
     };
+    if let Some(ph) = &s.publish {
+        if let Err(e) = ph.wait_connected().await {
+            return err(crate::handlers::command_status(&e), e.to_string());
+        }
+    }
     let change = DeviceChange::homecore("rotation")
         .with_actor(Some(claims.uid.clone()), Some(claims.sub.clone()))
         .with_correlation_id(Some(Uuid::new_v4().to_string()));

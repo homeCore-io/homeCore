@@ -37,9 +37,56 @@ impl Default for MqttClientConfig {
 #[derive(Clone)]
 pub struct PublishHandle {
     client: AsyncClient,
+    /// Whether the client is connected to the broker now.
+    link: tokio::sync::watch::Receiver<bool>,
 }
 
+/// How long a device command waits for the broker connection to come back
+/// before it fails. Long enough to ride out a reconnect (the client tries
+/// again 2 s after losing the broker); short enough that a command is never
+/// carried out minutes after it was asked for.
+pub const COMMAND_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// A device command that wasn't sent: core isn't connected to its broker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrokerUnavailable;
+
+impl std::fmt::Display for BrokerUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("homeCore isn't connected to its MQTT broker, so the command wasn't sent")
+    }
+}
+
+impl std::error::Error for BrokerUnavailable {}
+
 impl PublishHandle {
+    /// Whether the client is connected to the broker now.
+    pub fn connected(&self) -> bool {
+        *self.link.borrow()
+    }
+
+    /// Wait up to [`COMMAND_GRACE`] for the broker connection; an error
+    /// ([`BrokerUnavailable`]) if it doesn't come. Device commands check this
+    /// before they are sent, and before they are tracked for confirmation, so
+    /// one made while the broker is away fails now rather than waiting in the
+    /// queue to be carried out whenever the broker comes back.
+    pub async fn wait_connected(&self) -> Result<()> {
+        if self.connected() {
+            return Ok(());
+        }
+        let mut link = self.link.clone();
+        let up = tokio::time::timeout(COMMAND_GRACE, async {
+            link.wait_for(|up| *up).await.is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        if up {
+            Ok(())
+        } else {
+            Err(BrokerUnavailable.into())
+        }
+    }
+
     /// Publish raw bytes to `topic` at QoS 0, non-retained.
     pub async fn publish(&self, topic: &str, payload: Vec<u8>) -> Result<()> {
         self.client
@@ -61,6 +108,7 @@ impl PublishHandle {
         payload: Vec<u8>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
+            self.wait_connected().await?;
             for topic in hc_types::device_id::command_topics(device_id) {
                 self.publish(&topic, payload.clone()).await?;
             }
@@ -99,6 +147,8 @@ pub struct MqttClient {
     eventloop: EventLoop,
     /// Additional topic filters to subscribe to on connect (beyond `homecore/#`).
     extra_subscriptions: Vec<String>,
+    /// Whether the client is connected to the broker; read by [`PublishHandle`].
+    link: tokio::sync::watch::Sender<bool>,
     /// Optional one-shot sender that fires once subscriptions are confirmed on
     /// the first connect.  Lets the caller know it is safe to launch plugins.
     ready_tx: Option<oneshot::Sender<()>>,
@@ -139,6 +189,7 @@ impl MqttClient {
                 eventloop,
                 extra_subscriptions: Vec::new(),
                 ready_tx: None,
+                link: tokio::sync::watch::channel(false).0,
             },
             rx,
         )
@@ -161,6 +212,7 @@ impl MqttClient {
     pub fn publish_handle(&self) -> PublishHandle {
         PublishHandle {
             client: self.client.clone(),
+            link: self.link.subscribe(),
         }
     }
 
@@ -178,6 +230,7 @@ impl MqttClient {
             match self.eventloop.poll().await {
                 Ok(rumqttc::Event::Incoming(Packet::ConnAck(_))) => {
                     info!("MQTT connected; subscribing");
+                    self.link.send_replace(true);
                     // Queued from another task, never awaited here. A
                     // subscribe waits for room in the request queue, and only
                     // this loop's `poll` empties it: publishes made while the
@@ -226,12 +279,14 @@ impl MqttClient {
 
                 Ok(rumqttc::Event::Incoming(Packet::Disconnect)) => {
                     warn!("Broker sent DISCONNECT; will reconnect");
+                    self.link.send_replace(false);
                 }
 
                 Ok(_) => {}
 
                 Err(e) => {
                     error!(error = %e, "MQTT poll error; retrying in 2 s");
+                    self.link.send_replace(false);
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 }
             }
@@ -408,14 +463,33 @@ mod reconnect_tests {
         Ok((first >> 4, body))
     }
 
-    /// Pins today's behaviour, which is open (see the hunt5 report): a
-    /// command published while the broker is away waits in the client's
-    /// queue, with nothing saying when it was made, and goes out as soon as
-    /// the broker is back, however long that took. A toggle sent during a
-    /// minutes-long outage flips the light minutes later. Change this test
-    /// with the fix.
+    /// A broker that answers on `port`: accepts one connection, CONNACKs it,
+    /// and returns the topic of every PUBLISH it hears within `window`.
+    async fn broker_hearing(listener: TcpListener, window: std::time::Duration) -> Vec<String> {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        assert_eq!(read_packet(&mut sock).await.unwrap(), 1, "CONNECT");
+        sock.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
+        let mut topics = Vec::new();
+        let _ = tokio::time::timeout(window, async {
+            loop {
+                let Ok((kind, body)) = read_packet_body(&mut sock).await else {
+                    return;
+                };
+                if kind == 3 {
+                    let len = u16::from_be_bytes([body[0], body[1]]) as usize;
+                    topics.push(String::from_utf8(body[2..2 + len].to_vec()).unwrap());
+                }
+            }
+        })
+        .await;
+        topics
+    }
+
+    /// A command made while the broker is away fails once the grace runs
+    /// out, and is never carried out when the broker comes back: a toggle
+    /// made during an outage must not flip the light minutes later.
     #[tokio::test]
-    async fn a_command_made_while_the_broker_is_away_goes_out_when_it_returns() {
+    async fn a_command_made_while_the_broker_is_away_fails_and_never_goes_out() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (client, _rx) = MqttClient::new(MqttClientConfig {
@@ -427,37 +501,51 @@ mod reconnect_tests {
         // The broker is away: connections are refused.
         drop(listener);
         let run = tokio::spawn(client.run());
-        // The command is queued, not refused, and the caller is told it went.
-        handle
+        let asked = std::time::Instant::now();
+        let err = handle
             .publish_command("hue.lamp", br#"{"on":"toggle"}"#.to_vec())
             .await
-            .unwrap();
-        let made = std::time::Instant::now();
-        // The outage goes on (a few seconds here; minutes in the house).
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            .expect_err("a command with no broker must fail");
+        assert!(err.downcast_ref::<BrokerUnavailable>().is_some(), "{err}");
+        assert!(asked.elapsed() >= COMMAND_GRACE, "it waited for the grace");
 
         let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
-        let broker = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            assert_eq!(read_packet(&mut sock).await.unwrap(), 1, "CONNECT");
-            sock.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
-            loop {
-                let (kind, body) = read_packet_body(&mut sock).await.unwrap();
-                if kind == 3 {
-                    let len = u16::from_be_bytes([body[0], body[1]]) as usize;
-                    return String::from_utf8(body[2..2 + len].to_vec()).unwrap();
-                }
-            }
-        });
-        let topic = tokio::time::timeout(std::time::Duration::from_secs(10), broker)
-            .await
-            .expect("the queued command never went out")
-            .unwrap();
+        let heard = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            broker_hearing(listener, std::time::Duration::from_secs(1)),
+        )
+        .await
+        .expect("the client never reconnected");
         run.abort();
-        assert_eq!(topic, "homecore/devices/hue/lamp/cmd");
         assert!(
-            made.elapsed() >= std::time::Duration::from_secs(3),
-            "sent late"
+            !heard.iter().any(|t| t.ends_with("/cmd")),
+            "the failed command went out late: {heard:?}"
+        );
+    }
+
+    /// A command made before the connection is up (core starting, or a
+    /// reconnect under way) waits for it and goes out.
+    #[tokio::test]
+    async fn a_command_made_before_the_connection_is_up_waits_for_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (client, _rx) = MqttClient::new(MqttClientConfig {
+            broker_port: port,
+            client_id: "test.core".into(),
+            ..Default::default()
+        });
+        let handle = client.publish_handle();
+        let broker = tokio::spawn(broker_hearing(listener, std::time::Duration::from_secs(2)));
+        let run = tokio::spawn(client.run());
+        handle
+            .publish_command("hue.lamp", br#"{"on":true}"#.to_vec())
+            .await
+            .unwrap();
+        let heard = broker.await.unwrap();
+        run.abort();
+        assert!(
+            heard.contains(&"homecore/devices/hue/lamp/cmd".to_string()),
+            "{heard:?}"
         );
     }
 
