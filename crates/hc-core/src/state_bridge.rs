@@ -46,6 +46,31 @@ use tracing::{debug, info, warn};
 /// How long one MQTT message may take the bridge before it says so.
 const SLOW_MESSAGE: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// Whether `topic` is a plugin talking about itself rather than its devices:
+/// `homecore/plugins/{id}/` `heartbeat`, `logs`, `capabilities`, `status`,
+/// `alerts` or `manage/response`. See [`StateBridge::plugin_control`].
+fn is_plugin_control(topic: &str) -> bool {
+    let parts: Vec<&str> = topic.split('/').collect();
+    if parts.len() < 4 || parts[0] != "homecore" || parts[1] != "plugins" {
+        return false;
+    }
+    match parts[3] {
+        "heartbeat" | "logs" | "capabilities" => true,
+        "status" | "alerts" => parts.len() == 4,
+        "manage" => parts.get(4) == Some(&"response"),
+        _ => false,
+    }
+}
+
+/// Aborts the task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 pub struct StateBridge {
     bus: EventBus,
     pub_bus: EventBus,
@@ -187,9 +212,39 @@ impl StateBridge {
     }
 
     /// Drive the bridge until the event bus closes. Spawn in a `tokio::task`.
+    ///
+    /// Two loops, each with its own place on the bus. Device reports and
+    /// registrations go through one, in the order they came, since a report
+    /// can only be read once its device is registered. A plugin talking about
+    /// itself ([`plugin_control`](Self::plugin_control)) goes through the
+    /// other: on one loop, the 0.3.0 upgrade's renames held a plugin's reply
+    /// to core long enough that it never got its REST key.
     pub async fn run(self) {
-        let mut rx = self.bus.subscribe();
-        let mut profile_changes = self.profiles.as_ref().map(|p| p.subscribe());
+        let bridge = Arc::new(self);
+        let mut rx = bridge.bus.subscribe();
+        let mut control_rx = bridge.bus.subscribe();
+        let mut profile_changes = bridge.profiles.as_ref().map(|p| p.subscribe());
+        let control = {
+            let bridge = Arc::clone(&bridge);
+            tokio::spawn(async move {
+                loop {
+                    match control_rx.recv().await {
+                        Ok(Event::MqttMessage { topic, payload, .. }) => {
+                            bridge.plugin_control(&topic, &payload);
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                            warn!("State bridge (plugin messages) lagged by {n} events");
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            })
+        };
+        // Stopped with this loop, however it ends, so a restarted bridge
+        // doesn't leave the old one handling plugin messages too.
+        let _control = AbortOnDrop(control);
+        let bridge = &*bridge;
         info!("State bridge started");
         loop {
             let received = tokio::select! {
@@ -200,19 +255,21 @@ impl StateBridge {
                         None => std::future::pending().await,
                     }
                 } => {
-                    self.profiles_changed().await;
+                    bridge.profiles_changed().await;
                     continue;
                 }
             };
             match received {
+                // The other loop's.
+                Ok(Event::MqttMessage { topic, .. }) if is_plugin_control(&topic) => {}
                 Ok(Event::MqttMessage { topic, payload, .. }) => {
                     let started = std::time::Instant::now();
-                    if let Err(e) = self.handle_mqtt(&topic, &payload).await {
+                    if let Err(e) = bridge.handle_mqtt(&topic, &payload).await {
                         warn!(topic, error = %e, "State bridge error");
                     }
                     // Messages are handled one at a time, and the bus holds
-                    // 1,024: one that takes this long is how reports pile up
-                    // and are lost ("lagged").
+                    // only so many: one that takes this long is how reports
+                    // pile up and are lost ("lagged").
                     let took = started.elapsed();
                     if took >= SLOW_MESSAGE {
                         warn!(
@@ -232,6 +289,9 @@ impl StateBridge {
     }
 
     async fn handle_mqtt(&self, topic: &str, payload: &[u8]) -> Result<()> {
+        if self.plugin_control(topic, payload) {
+            return Ok(());
+        }
         let dev = parse_device_topic(topic);
         let cmd = dev
             .as_ref()
@@ -375,22 +435,6 @@ impl StateBridge {
                 _ => {}
             }
         }
-        // homecore/plugins/{id}/alerts — the plugin's alerts about itself.
-        if parts.len() == 4
-            && parts[0] == "homecore"
-            && parts[1] == "plugins"
-            && parts[3] == "alerts"
-        {
-            let plugin_id = parts[2];
-            let _ = self.pub_bus.publish(Event::PluginAlerts {
-                timestamp: Utc::now(),
-                plugin_id: plugin_id.to_string(),
-                device_id: plugin_id.to_string(),
-                alerts: parse_plugin_alerts(payload, plugin_id),
-            });
-            return Ok(());
-        }
-
         // homecore/events/plugin_command_result: the older way plugins (hc-hue,
         // hc-caseta, hc-sonos and others) say how a command went. Other
         // consumers of the event see it on the bus as before.
@@ -408,6 +452,68 @@ impl StateBridge {
             return Ok(());
         }
 
+        // homecore/plugins/{id}/register | unregister
+        if parts.len() >= 4
+            && parts[0] == "homecore"
+            && parts[1] == "plugins"
+            && (parts[3] == "register" || parts[3] == "unregister")
+        {
+            let plugin_id = parts[2];
+            if parts[3] == "register" {
+                // Only emit PluginRegistered once per plugin per session —
+                // plugins send one registration message per device, which
+                // would flood the event stream with duplicates.
+                {
+                    let mut seen = self.registered_plugins.lock().unwrap();
+                    if seen.insert(plugin_id.to_string()) {
+                        let _ = self.pub_bus.publish(Event::PluginRegistered {
+                            timestamp: Utc::now(),
+                            plugin_id: plugin_id.to_string(),
+                        });
+                    }
+                }
+                if let Err(e) = self.handle_device_registration(plugin_id, payload).await {
+                    warn!(plugin_id, error = %e, "Device registration upsert failed");
+                }
+            } else if let Err(e) = self.handle_device_unregistration(plugin_id, payload).await {
+                warn!(plugin_id, error = %e, "Device unregister failed");
+            }
+            return Ok(());
+        }
+
+        debug!(
+            topic,
+            "Topic not handled by any profile or canonical pattern — ignored"
+        );
+        Ok(())
+    }
+
+    /// A plugin talking about itself rather than its devices: its replies to
+    /// core, heartbeat, logs, manifest, status and alerts. None of it touches
+    /// the store, and [`run`](Self::run) handles it in its own task, so it
+    /// never waits behind device reports and registrations. Returns whether
+    /// `topic` was one of these.
+    fn plugin_control(&self, topic: &str, payload: &[u8]) -> bool {
+        if !is_plugin_control(topic) {
+            return false;
+        }
+        let parts: Vec<&str> = topic.split('/').collect();
+        // homecore/plugins/{id}/alerts — the plugin's alerts about itself.
+        if parts.len() == 4
+            && parts[0] == "homecore"
+            && parts[1] == "plugins"
+            && parts[3] == "alerts"
+        {
+            let plugin_id = parts[2];
+            let _ = self.pub_bus.publish(Event::PluginAlerts {
+                timestamp: Utc::now(),
+                plugin_id: plugin_id.to_string(),
+                device_id: plugin_id.to_string(),
+                alerts: parse_plugin_alerts(payload, plugin_id),
+            });
+            return true;
+        }
+
         // homecore/plugins/{id}/manage/response
         if parts.len() >= 5
             && parts[0] == "homecore"
@@ -423,7 +529,7 @@ impl StateBridge {
                     responses.send(resp);
                 }
             }
-            return Ok(());
+            return true;
         }
 
         // homecore/plugins/{id}/logs — forward plugin logs to the log stream
@@ -452,7 +558,7 @@ impl StateBridge {
                     let _ = tx.send(line);
                 }
             }
-            return Ok(());
+            return true;
         }
 
         // homecore/plugins/{id}/capabilities
@@ -464,7 +570,7 @@ impl StateBridge {
             let plugin_id = parts[2];
             // Empty retained payload = "clear manifest"; ignore.
             if payload.is_empty() {
-                return Ok(());
+                return true;
             }
             match serde_json::from_slice::<hc_types::Capabilities>(payload) {
                 Ok(caps) => {
@@ -501,7 +607,7 @@ impl StateBridge {
                     "Discarding malformed plugin capability manifest"
                 ),
             }
-            return Ok(());
+            return true;
         }
 
         // homecore/plugins/{id}/status: "offline" is a plugin saying goodbye as
@@ -521,7 +627,7 @@ impl StateBridge {
                     plugin_id: parts[2].to_string(),
                 });
             }
-            return Ok(());
+            return true;
         }
 
         // homecore/plugins/{id}/heartbeat
@@ -579,43 +685,9 @@ impl StateBridge {
                     instance: hc_types::plugin_instance::PluginInstance::from_heartbeat(&hb),
                 });
             }
-            return Ok(());
+            return true;
         }
-
-        // homecore/plugins/{id}/register | unregister
-        if parts.len() >= 4
-            && parts[0] == "homecore"
-            && parts[1] == "plugins"
-            && (parts[3] == "register" || parts[3] == "unregister")
-        {
-            let plugin_id = parts[2];
-            if parts[3] == "register" {
-                // Only emit PluginRegistered once per plugin per session —
-                // plugins send one registration message per device, which
-                // would flood the event stream with duplicates.
-                {
-                    let mut seen = self.registered_plugins.lock().unwrap();
-                    if seen.insert(plugin_id.to_string()) {
-                        let _ = self.pub_bus.publish(Event::PluginRegistered {
-                            timestamp: Utc::now(),
-                            plugin_id: plugin_id.to_string(),
-                        });
-                    }
-                }
-                if let Err(e) = self.handle_device_registration(plugin_id, payload).await {
-                    warn!(plugin_id, error = %e, "Device registration upsert failed");
-                }
-            } else if let Err(e) = self.handle_device_unregistration(plugin_id, payload).await {
-                warn!(plugin_id, error = %e, "Device unregister failed");
-            }
-            return Ok(());
-        }
-
-        debug!(
-            topic,
-            "Topic not handled by any profile or canonical pattern — ignored"
-        );
-        Ok(())
+        true
     }
 
     async fn handle_state(
@@ -1058,14 +1130,18 @@ impl StateBridge {
                 );
                 // The broker still holds the old id's retained reports; read
                 // again at the next start they would bring the old device
-                // back. Clear them.
-                if let Some(ph) = &self.publish {
-                    for kind in ["state", "availability", "schema", "alerts"] {
-                        let topic = hc_types::device_id::device_topic(previous, kind);
-                        if let Err(e) = ph.publish_retained(&topic, Vec::new()).await {
-                            warn!(topic, error = %e, "Could not clear an old retained topic");
+                // back. Clear them, without waiting: a whole plugin renaming
+                // at once can fill core's outgoing MQTT queue.
+                if let Some(ph) = self.publish.clone() {
+                    let previous = previous.to_string();
+                    tokio::spawn(async move {
+                        for kind in ["state", "availability", "schema", "alerts"] {
+                            let topic = hc_types::device_id::device_topic(&previous, kind);
+                            if let Err(e) = ph.publish_retained(&topic, Vec::new()).await {
+                                warn!(topic, error = %e, "Could not clear an old retained topic");
+                            }
                         }
-                    }
+                    });
                 }
             }
             Ok(None) => {}
@@ -3118,6 +3194,87 @@ mod management_response_tests {
             public.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
+    }
+
+    #[test]
+    fn plugin_control_topics() {
+        for t in [
+            "homecore/plugins/plugin.hue/heartbeat",
+            "homecore/plugins/plugin.hue/logs",
+            "homecore/plugins/plugin.hue/capabilities",
+            "homecore/plugins/plugin.hue/status",
+            "homecore/plugins/plugin.hue/alerts",
+            "homecore/plugins/plugin.hue/manage/response",
+        ] {
+            assert!(is_plugin_control(t), "{t}");
+        }
+        for t in [
+            // Device reports and registrations keep their order on the main loop.
+            "homecore/plugins/plugin.hue/register",
+            "homecore/plugins/plugin.hue/unregister",
+            "homecore/devices/hue/a/state",
+            "homecore/devices/hue/a/cmd/result",
+            "homecore/events/plugin_command_result",
+            // Core's own requests to the plugin.
+            "homecore/plugins/plugin.hue/manage/cmd",
+            "homecore/plugins/plugin.hue/status/extra",
+            "homecore/plugins/plugin.hue",
+        ] {
+            assert!(!is_plugin_control(t), "{t}");
+        }
+    }
+
+    /// A plugin's reply reaches core while the bridge is still working
+    /// through a long run of registrations. On one loop it waited behind
+    /// them all, and during the 0.3.0 upgrade the Assistant's REST key was
+    /// given up on before its reply was read.
+    #[tokio::test]
+    async fn a_plugin_reply_does_not_wait_for_registrations() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            &dir.path().join("s.redb").to_string_lossy(),
+            &dir.path().join("h.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let bus = EventBus::new(4096);
+        let responses = ManagementResponses::new(16);
+        let mut private = responses.subscribe();
+        let bridge = StateBridge::new(bus.clone(), EventBus::new(4096), store.clone())
+            .with_management_responses(responses);
+        let running = tokio::spawn(bridge.run());
+        tokio::task::yield_now().await;
+
+        let mqtt = |topic: &str, payload: Vec<u8>| Event::MqttMessage {
+            timestamp: Utc::now(),
+            topic: topic.to_string(),
+            payload,
+            retain: false,
+        };
+        const DEVICES: usize = 1000;
+        for i in 0..DEVICES {
+            let reg = format!(r#"{{"device_id":"hue.d{i}","name":"Lamp {i}"}}"#);
+            let _ = bus.publish(mqtt(
+                "homecore/plugins/plugin.hue/register",
+                reg.into_bytes(),
+            ));
+        }
+        let _ = bus.publish(mqtt(
+            "homecore/plugins/plugin.hue/manage/response",
+            br#"{"request_id":"r1","status":"ok"}"#.to_vec(),
+        ));
+
+        let got = tokio::time::timeout(std::time::Duration::from_secs(10), private.recv())
+            .await
+            .expect("the reply arrives")
+            .unwrap();
+        assert_eq!(got["request_id"], "r1");
+        let registered = store.list_devices().await.unwrap().len();
+        assert!(
+            registered < DEVICES,
+            "the reply waited for all {registered} registrations"
+        );
+        running.abort();
     }
 
     /// A device that is off, so `{"on": true}` changes it.

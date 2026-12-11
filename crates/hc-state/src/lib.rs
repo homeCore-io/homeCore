@@ -82,6 +82,9 @@ pub struct StateStore {
     plugin_runtimes: Arc<PluginRuntimeStore>,
     room_lights: Arc<RoomLightsStore>,
     rotations: Arc<RotationStore>,
+    /// TRANSITION(plugin-identity): renamed devices' history moves one device
+    /// at a time, after the rename. See [`StateStore::rename_device`].
+    history_moves: Arc<tokio::sync::Mutex<()>>,
     /// Where changes to the house's catalogue are announced. See [`on_change`].
     ///
     /// [`on_change`]: StateStore::on_change
@@ -99,7 +102,6 @@ pub struct RenameReport {
     pub room_lights: usize,
     /// Alert rules and ignores.
     pub alert_rules: usize,
-    pub history_rows: usize,
 }
 
 /// Receives the events the store raises. See [`StateStore::on_change`].
@@ -229,6 +231,7 @@ impl StateStore {
             devices: Arc::new(devices),
             rules: Arc::new(rules),
             history: Arc::new(history),
+            history_moves: Arc::new(tokio::sync::Mutex::new(())),
             schemas: Arc::new(schemas),
             users: Arc::new(users),
             api_keys: Arc::new(api_keys),
@@ -798,11 +801,26 @@ impl StateStore {
                 report.alert_rules += 1;
             }
         }
+        // The history moves afterwards, not while the caller waits. A busy
+        // device has a great many rows, and moving them made each rename take
+        // the state bridge seconds during the 0.3.0 upgrade, holding up every
+        // device report and plugin reply behind it. New readings go under the
+        // new id meanwhile; the old ones follow shortly.
         {
             let store = Arc::clone(&self.history);
+            let moves = Arc::clone(&self.history_moves);
             let (from, to) = (from.to_string(), to.to_string());
-            report.history_rows =
-                tokio::task::spawn_blocking(move || store.rename_device(&from, &to)).await??;
+            tokio::spawn(async move {
+                let _one_at_a_time = moves.lock().await;
+                let (f, t) = (from.clone(), to.clone());
+                match tokio::task::spawn_blocking(move || store.rename_device(&f, &t)).await {
+                    Ok(Ok(rows)) => info!(from, to, rows, "Renamed device's history moved"),
+                    Ok(Err(e)) => tracing::warn!(from, to, error = %e,
+                        "Renamed device's history could not be moved; it stays under the old id"),
+                    Err(e) => tracing::warn!(from, to, error = %e,
+                        "Renamed device's history move stopped"),
+                }
+            });
         }
 
         self.announce(|| Event::DeviceRenamed {
@@ -1413,7 +1431,6 @@ mod change_tests {
                 rotations: 1,
                 room_lights: 1,
                 alert_rules: 1,
-                history_rows: 1,
             }
         );
         assert!(store.get_device("hue_a").await.unwrap().is_none());
@@ -1441,13 +1458,26 @@ mod change_tests {
         assert_eq!(saved.lights[0].device_id, "hue.a");
         let ignores = store.list_alert_ignores().await.unwrap();
         assert_eq!(ignores[0].device_id.as_deref(), Some("hue.a"));
+        // The history follows after the rename, not during it.
         let far = chrono::Duration::days(1);
         let now = chrono::Utc::now();
-        let hist = store
-            .query_history("hue.a", now - far, now + far, None, 10)
-            .await
-            .unwrap();
+        let mut hist = Vec::new();
+        for _ in 0..100 {
+            hist = store
+                .query_history("hue.a", now - far, now + far, None, 10)
+                .await
+                .unwrap();
+            if !hist.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         assert_eq!(hist.len(), 1);
+        assert!(store
+            .query_history("hue_a", now - far, now + far, None, 10)
+            .await
+            .unwrap()
+            .is_empty());
 
         let events = seen.lock().unwrap().clone();
         assert!(events.iter().any(|e| matches!(e,
