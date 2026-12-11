@@ -76,7 +76,8 @@ pub async fn note_report(last_report: &Mutex<Option<Instant>>, via: &'static str
 /// listener. Empty allowlist means "accept everything," matching the
 /// pre-allowlist default behavior.
 pub fn ip_allowed(allowed: &HashSet<IpAddr>, peer: IpAddr) -> bool {
-    allowed.is_empty() || allowed.contains(&peer)
+    // A dual-stack socket sees an IPv4 peer as `::ffff:a.b.c.d`.
+    allowed.is_empty() || allowed.contains(&peer) || allowed.contains(&peer.to_canonical())
 }
 
 /// Build the axum router.
@@ -379,6 +380,17 @@ mod tests {
         assert!(ip_allowed(&allow, ip("192.168.1.51")));
         assert!(!ip_allowed(&allow, ip("192.168.1.99")));
         assert!(!ip_allowed(&allow, ip("127.0.0.1")));
+    }
+
+    /// Bound to `::`, a dual-stack socket sees an IPv4 gateway as
+    /// `::ffff:192.168.1.50`. The gateway listed as `192.168.1.50` is still
+    /// that gateway, and its uploads are taken.
+    #[test]
+    fn a_v4_gateway_seen_on_a_dual_stack_socket_is_still_allowed() {
+        let mut allow = HashSet::new();
+        allow.insert(ip("192.168.1.50"));
+        assert!(ip_allowed(&allow, ip("::ffff:192.168.1.50")));
+        assert!(!ip_allowed(&allow, ip("::ffff:192.168.1.99")));
     }
 
     #[test]
