@@ -123,10 +123,12 @@ fn lookup_of(e: &LocationEntry) -> Option<(String, String, Option<String>)> {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
+    // Kept per country too: "Paris" in the US is not the one in France.
+    let country = country.map(str::to_uppercase);
     Some((
-        format!("name:{q}"),
+        format!("name:{q}:{}", country.as_deref().unwrap_or("")),
         q.to_string(),
-        country.map(str::to_uppercase),
+        country,
     ))
 }
 
@@ -332,6 +334,27 @@ mod tests {
         assert!((f.latitude - 48.85).abs() < 0.01);
         assert_eq!(f.country, Some(*b"FR"));
         assert_eq!(parse_geocode(&serde_json::json!({})), None);
+    }
+
+    /// "Paris" alone is found in France and kept. Given a country after
+    /// that ("Paris", US, for Paris, Texas), it is looked up again, not read
+    /// back from what was kept for France.
+    #[test]
+    fn a_name_is_kept_per_country() {
+        let entry = |country: Option<&str>| LocationEntry {
+            id: "p".into(),
+            name: "P".into(),
+            latitude: None,
+            longitude: None,
+            postal_code: None,
+            country: country.map(str::to_string),
+            query: Some("Paris".into()),
+            alerts: AlertSource::Auto,
+            meteoalarm_area: None,
+        };
+        let (anywhere, ..) = lookup_of(&entry(None)).unwrap();
+        let (us, ..) = lookup_of(&entry(Some("US"))).unwrap();
+        assert_ne!(anywhere, us);
     }
 
     #[test]
