@@ -177,6 +177,8 @@ pub struct Bridge {
     /// The heartbeat's `diagnostics`: per-bridge reachability, last good
     /// refresh and event-stream state.
     diagnostics: plugin_sdk_rs::PluginDiagnostics,
+    /// Bridge id → the task following its event stream.
+    streams: HashMap<String, tokio::task::JoinHandle<()>>,
 }
 
 impl Bridge {
@@ -217,6 +219,82 @@ impl Bridge {
             last_good_refresh: HashMap::new(),
             stream_down_since: HashMap::new(),
             diagnostics,
+            streams: HashMap::new(),
+        }
+    }
+
+    /// Follow a bridge's event stream, on a task of its own.
+    fn start_eventstream(&mut self, api: &HueApiClient, tx: &mpsc::Sender<EventstreamSignal>) {
+        let bridge_id = api.target().bridge_id.clone();
+        // Down until it says it is up.
+        self.stream_down_since
+            .insert(bridge_id.clone(), Instant::now());
+        let api = api.clone();
+        let tx = tx.clone();
+        let reconnect_secs = self.cfg.hue.eventstream_reconnect_secs;
+        let task = tokio::spawn(async move {
+            let _ = api.run_eventstream(tx, reconnect_secs).await;
+        });
+        // One stream per bridge: two would say every event twice.
+        if let Some(older) = self.streams.insert(bridge_id, task) {
+            older.abort();
+        }
+    }
+
+    /// Stop following a bridge's event stream.
+    fn stop_eventstream(&mut self, bridge_id: &str) {
+        self.streams.retain(|id, task| {
+            let keep = !id.eq_ignore_ascii_case(bridge_id);
+            if !keep {
+                task.abort();
+            }
+            keep
+        });
+        self.live
+            .retain(|id, _| !id.eq_ignore_ascii_case(bridge_id));
+    }
+
+    /// Drop a bridge from the runtime and forget its devices.
+    async fn unpair(&mut self, requested: &str) -> UnpairOutcome {
+        // Find the runtime bridge (by id or host, case-insensitive) and drop
+        // it so it stops syncing.
+        let idx = self.apis.iter().position(|a| {
+            let t = a.target();
+            crate::config::same_bridge(&t.bridge_id, &t.host, requested, "")
+        });
+        let target = match idx {
+            Some(i) => self.apis.remove(i).target().clone(),
+            // Not running (config-only, or already gone). Build a target from
+            // the requested id so we can still compute its device id and
+            // clear any lingering registry rows.
+            None => crate::hue::models::BridgeTarget {
+                name: String::new(),
+                bridge_id: requested.to_string(),
+                host: String::new(),
+                app_key: None,
+                verify_tls: true,
+                allow_self_signed: true,
+            },
+        };
+        let bridge_device_id = target.device_id();
+        let removed = self
+            .registry
+            .remove_all_for_bridge(&target.bridge_id, &bridge_device_id);
+        let devices_removed = removed.len();
+        self.stop_eventstream(&target.bridge_id);
+        self.forget_bridge(&target.bridge_id);
+        info!(
+            bridge_id = %target.bridge_id,
+            matched = idx.is_some(),
+            devices_removed,
+            "Unpair: dropped bridge and removed its devices"
+        );
+        // Reconcile so the SDK unregisters the now-absent devices from
+        // homeCore and persists the smaller published set.
+        self.reconcile_published_ids(&[]).await;
+        UnpairOutcome {
+            matched: idx.is_some(),
+            devices_removed,
         }
     }
 
@@ -481,19 +559,10 @@ impl Bridge {
         let (event_tx, mut event_rx) = mpsc::channel::<EventstreamSignal>(128);
 
         if self.cfg.hue.eventstream_enabled {
-            for api in &self.apis {
-                if !api.has_app_key() {
-                    continue;
+            for api in self.apis.clone() {
+                if api.has_app_key() {
+                    self.start_eventstream(&api, &event_tx);
                 }
-                // Down until it says it is up.
-                self.stream_down_since
-                    .insert(api.target().bridge_id.clone(), Instant::now());
-                let api = api.clone();
-                let tx = event_tx.clone();
-                let reconnect_secs = self.cfg.hue.eventstream_reconnect_secs;
-                tokio::spawn(async move {
-                    let _ = api.run_eventstream(tx, reconnect_secs).await;
-                });
             }
         }
 
@@ -659,17 +728,7 @@ impl Bridge {
                                 // resync tick.
                                 if !was_authorized && api.has_app_key() {
                                     if self.cfg.hue.eventstream_enabled {
-                                        let api_for_es = api.clone();
-                                        self.stream_down_since
-                                            .insert(api.target().bridge_id.clone(), Instant::now());
-                                        let tx = event_tx.clone();
-                                        let reconnect_secs =
-                                            self.cfg.hue.eventstream_reconnect_secs;
-                                        tokio::spawn(async move {
-                                            let _ = api_for_es
-                                                .run_eventstream(tx, reconnect_secs)
-                                                .await;
-                                        });
+                                        self.start_eventstream(&api, &event_tx);
                                     }
                                     if let Err(e) = self.refresh(&api).await {
                                         warn!(
@@ -689,14 +748,7 @@ impl Bridge {
                                 crate::register_bridge_device(&self.publisher, api.target()).await;
                                 // Spawn eventstream task for the new bridge if enabled.
                                 if self.cfg.hue.eventstream_enabled && api.has_app_key() {
-                                    let api_for_es = api.clone();
-                                    self.stream_down_since
-                                        .insert(api.target().bridge_id.clone(), Instant::now());
-                                    let tx = event_tx.clone();
-                                    let reconnect_secs = self.cfg.hue.eventstream_reconnect_secs;
-                                    tokio::spawn(async move {
-                                        let _ = api_for_es.run_eventstream(tx, reconnect_secs).await;
-                                    });
+                                    self.start_eventstream(&api, &event_tx);
                                 }
                                 if let Err(e) = self.refresh(&api).await {
                                     warn!(error = %e, "Initial refresh of newly-paired bridge failed");
@@ -710,48 +762,8 @@ impl Bridge {
                 }
                 req = unpair_rx.recv() => {
                     if let Some(req) = req {
-                        let requested = req.bridge_id;
-                        // Find the runtime bridge (by id or host, case-insensitive)
-                        // and drop it so it stops syncing + eventstreaming. Its
-                        // spawned eventstream task keeps its own api clone until the
-                        // config-PUT restart that follows an unpair tears it down.
-                        let idx = self.apis.iter().position(|a| {
-                            let t = a.target();
-                            crate::config::same_bridge(&t.bridge_id, &t.host, &requested, "")
-                        });
-                        let target = match idx {
-                            Some(i) => self.apis.remove(i).target().clone(),
-                            // Not running (config-only, or already gone). Build a
-                            // target from the requested id so we can still compute
-                            // its device id and clear any lingering registry rows.
-                            None => crate::hue::models::BridgeTarget {
-                                name: String::new(),
-                                bridge_id: requested.clone(),
-                                host: String::new(),
-                                app_key: None,
-                                verify_tls: true,
-                                allow_self_signed: true,
-                            },
-                        };
-                        let bridge_device_id = target.device_id();
-                        let removed = self
-                            .registry
-                            .remove_all_for_bridge(&target.bridge_id, &bridge_device_id);
-                        let devices_removed = removed.len();
-                        self.forget_bridge(&target.bridge_id);
-                        info!(
-                            bridge_id = %target.bridge_id,
-                            matched = idx.is_some(),
-                            devices_removed,
-                            "Unpair: dropped bridge and removed its devices"
-                        );
-                        // Reconcile so the SDK unregisters the now-absent devices
-                        // from homeCore and persists the smaller published set.
-                        self.reconcile_published_ids(&[]).await;
-                        let _ = req.resp.send(UnpairOutcome {
-                            matched: idx.is_some(),
-                            devices_removed,
-                        });
+                        let outcome = self.unpair(&req.bridge_id).await;
+                        let _ = req.resp.send(outcome);
                     }
                     // Sender dropped → this arm just won't fire again.
                 }
@@ -1866,6 +1878,33 @@ mod tests {
             .expect("ends once commands stop")
             .unwrap();
         assert!(ended.is_ok());
+    }
+
+    /// Removing a bridge stops following its event stream. The task used to
+    /// run on until the plugin restarted — the plugin page does not restart
+    /// it — reconnecting to a bridge nobody uses, and once the bridge was
+    /// added again a second stream ran beside the new one, so every event (a
+    /// button press too) arrived twice.
+    #[tokio::test]
+    async fn removing_a_bridge_stops_its_event_stream() {
+        let mut target = unreachable_target("b1");
+        target.app_key = Some("key".into());
+        let (mut bridge, _) = bridge_with(vec![target]);
+        let (tx, mut rx) = mpsc::channel(4);
+        let api = bridge.apis[0].clone();
+        bridge.start_eventstream(&api, &tx);
+        drop(tx);
+
+        let outcome = bridge.unpair("b1").await;
+        assert!(outcome.matched);
+
+        // Once its task has stopped nothing holds a sender, and the channel
+        // closes; a task still running keeps it open.
+        let closed = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+        assert!(
+            matches!(closed, Ok(None)),
+            "the removed bridge's event stream is still running"
+        );
     }
 
     #[tokio::test]
