@@ -344,6 +344,15 @@ impl Shared {
                             }
                             renamed.push(id.clone());
                         }
+                        if dev.info.model_name != info.model_name {
+                            // What it can do follows the model; a plug seen
+                            // metering still meters. The schema follows.
+                            let mut caps = crate::devices::Caps::from_model(
+                                info.model_name.as_deref(),
+                            );
+                            caps.metering |= dev.caps.metering;
+                            dev.caps = caps;
+                        }
                         dev.info = info;
                         dev.kind = kind;
                     }
@@ -985,6 +994,55 @@ mod tests {
         assert_eq!(
             error_code("YoLink said no (010200: params is not valid)"),
             "rejected"
+        );
+    }
+
+    /// A bridge over a stand-in hub whose device list is `lists[n]` on the
+    /// n-th read (the last one repeated).
+    async fn over_fake_hub(lists: Vec<Value>) -> Arc<Shared> {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (url, _) = crate::testing::http(move |req| {
+            if req.path.ends_with("/token") {
+                return json!({ "access_token": "t", "expires_in": 7200 });
+            }
+            assert!(req.body.contains("Home.getDeviceList"), "{}", req.body);
+            let n = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let devices = lists[n.min(lists.len() - 1)].clone();
+            json!({ "code": "000000", "data": { "devices": devices } })
+        })
+        .await;
+        let tokens =
+            crate::auth::TokenManager::new(format!("{url}/open/yolink/token"), "c".into(), "s".into());
+        Shared::new(
+            DevicePublisher::test_instance("plugin.yolink"),
+            Arc::new(YolinkApi::new(url, tokens)),
+            PluginNotices::test_instance(),
+            Options {
+                poll_interval: Duration::from_secs(3600),
+                inventory_interval: Duration::from_secs(3600),
+                poll_device_delay: Duration::ZERO,
+                initial_fetch_delay: Duration::ZERO,
+                silent_after: Span::minutes(540),
+            },
+            Mode::Local,
+            "127.0.0.1".into(),
+            std::env::temp_dir().join("hc-yolink-test-never-written.json"),
+        )
+    }
+
+    /// The model is not in every listing. A probe first listed without one
+    /// and then with `YS8004` is a probe from then on: no humidity.
+    #[tokio::test]
+    async fn a_model_learnt_from_a_later_listing_sets_what_the_device_can_do() {
+        let bare = json!([{ "deviceId": "aa00000000000001", "token": "t", "name": "Freezer", "type": "THSensor" }]);
+        let full = json!([{ "deviceId": "aa00000000000001", "token": "t", "name": "Freezer", "type": "THSensor", "modelName": "YS8004-UC" }]);
+        let s = over_fake_hub(vec![bare, full]).await;
+        s.sync_inventory(false).await.unwrap();
+        assert!(!s.registry().devices["aa00000000000001"].caps.temp_only);
+        s.sync_inventory(false).await.unwrap();
+        assert!(
+            s.registry().devices["aa00000000000001"].caps.temp_only,
+            "the model now says it is a probe"
         );
     }
 
