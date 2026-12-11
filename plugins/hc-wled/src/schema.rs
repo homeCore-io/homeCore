@@ -734,6 +734,53 @@ mod tests {
         }
     }
 
+    /// **Read and write the same names.** Every writable attribute, written
+    /// as it is published, is something the command takes — or the bridge,
+    /// for the two that are the controller's settings.
+    #[test]
+    fn every_writable_attribute_is_taken_under_the_name_it_is_published() {
+        let strip = crate::command::Strip {
+            segment_ids: vec![0],
+            selected: vec![0],
+        };
+        let handled_by_bridge = ["power_on_preset_id", "power_on"];
+        for (name, a) in device_schema().attributes {
+            if !a.writable || handled_by_bridge.contains(&name.as_str()) {
+                continue;
+            }
+            let v = match (name.as_str(), &a.kind) {
+                ("segments", _) => json!([{"id": 0, "on": false, "brightness_pct": 50.2, "name": null}]),
+                ("nightlight", _) => json!({"on": true, "duration_min": 5, "mode": "fade"}),
+                ("sync", _) => json!({"send": true, "receive": false}),
+                (_, AttributeKind::Bool) => json!(true),
+                (_, AttributeKind::ColorTemp) => json!(2700),
+                (_, AttributeKind::ColorRgb) => json!({"r": 1, "g": 2, "b": 3}),
+                _ => json!(1),
+            };
+            let cmd = json!({ name.clone(): v });
+            assert!(
+                crate::command::refused(&cmd).is_none(),
+                "{cmd} is refused: {:?}",
+                crate::command::refused(&cmd)
+            );
+            assert!(
+                crate::command::build(&cmd, &strip).is_some(),
+                "{name} is writable, and {cmd} sends nothing"
+            );
+        }
+        let b = crate::command::build(
+            &json!({"segments": [{"id": 0, "on": false, "brightness_pct": 50.2}]}),
+            &strip,
+        )
+        .unwrap();
+        assert_eq!(b["seg"], json!([{"id": 0, "on": false, "bri": 128}]));
+        let b = crate::command::build(&json!({"sync": {"send": true, "receive": false}}), &strip)
+            .unwrap();
+        assert_eq!(b["udpn"], json!({"send": true, "rgrp": 0}));
+        let b = crate::command::build(&json!({"audio_reactive": false}), &strip).unwrap();
+        assert_eq!(b["AudioReactive"], json!({"on": false}));
+    }
+
     #[test]
     fn the_alert_kinds_are_named_once_and_none_is_critical() {
         let kinds = alert_kinds();

@@ -247,6 +247,64 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
             json!({ "rb": true })
         }
         _ => {
+            // Nothing of a command is sent when any of it can't be.
+            if let Some(why) = command::refused(cmd) {
+                return Err(Refused(why).into());
+            }
+            // The power-on settings, written by the names they are published
+            // under: the controller's settings, not its state.
+            let mut def = serde_json::Map::new();
+            match cmd.get("power_on_preset_id") {
+                None => {}
+                Some(v) => match v.as_u64().or_else(|| v.is_null().then_some(0)) {
+                    Some(ps) => {
+                        def.insert("ps".into(), json!(ps.min(250)));
+                    }
+                    None => {
+                        return Err(Refused(format!(
+                            "`power_on_preset_id` takes a preset's number, not {v}"
+                        ))
+                        .into())
+                    }
+                },
+            }
+            match cmd.get("power_on") {
+                None => {}
+                Some(Value::Bool(on)) => {
+                    def.insert("on".into(), json!(on));
+                }
+                Some(v) => {
+                    return Err(Refused(format!("`power_on` takes true or false, not {v}")).into())
+                }
+            }
+            if !def.is_empty() {
+                controller::apply_settings(&dev.host, &json!({ "def": def })).await?;
+                let mut said = json!({});
+                if let Some(ps) = def.get("ps").and_then(Value::as_u64) {
+                    said["power_on_preset_id"] = if ps > 0 { json!(ps) } else { Value::Null };
+                }
+                if let Some(on) = def.get("on") {
+                    said["power_on"] = on.clone();
+                }
+                let _ = rt
+                    .publisher
+                    .publish_state_partial_for_command(
+                        &dev.device_id,
+                        &said,
+                        cmd,
+                        rt.publisher.plugin_id(),
+                    )
+                    .await;
+                rt.wake(&dev.device_id);
+                let says_more = cmd.as_object().is_some_and(|o| {
+                    o.keys().any(|k| {
+                        !k.starts_with('_') && k != "power_on_preset_id" && k != "power_on"
+                    })
+                });
+                if !says_more {
+                    return Ok(());
+                }
+            }
             let strip = if command::needs_state(cmd) || is_identify(cmd) {
                 client
                     .get_state()
@@ -259,15 +317,18 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
             if is_identify(cmd) {
                 return identify(rt, dev, &client, &strip, cmd).await;
             }
-            if let Some(why) = command::refused(cmd) {
-                return Err(Refused(why).into());
-            }
             match command::build(cmd, &strip) {
                 Some(b) => b,
                 None => {
+                    // `_hc` is homeCore's, not a word.
                     let words: Vec<&str> = cmd
                         .as_object()
-                        .map(|o| o.keys().map(String::as_str).collect())
+                        .map(|o| {
+                            o.keys()
+                                .map(String::as_str)
+                                .filter(|k| !k.starts_with('_'))
+                                .collect()
+                        })
                         .unwrap_or_default();
                     return Err(Refused(format!(
                         "nothing here is something a WLED takes: {}",
@@ -771,6 +832,42 @@ mod tests {
             handle_command(&rt, &dev, &cmd).await.unwrap();
         }
         assert_eq!(wled.got_at("POST", "/json/state").len(), 3);
+    }
+
+    /// `power_on_preset_id` and `power_on` are published as writable: a write
+    /// of either changes the controller's power-on settings, only what was
+    /// written.
+    #[tokio::test]
+    async fn the_power_on_settings_are_written_by_their_names() {
+        let wled = crate::fake::FakeWled::start().await;
+        wled.answer("POST", "/json/cfg", 200, "{\"success\":true}");
+        wled.answer("POST", "/json/state", 200, "{\"success\":true}");
+        let (rt, dev) = one_controller(&wled.host);
+        let hc = json!({"_hc": {"change": {"source": "rule"}}});
+        let mut cmd = hc.clone();
+        cmd["power_on_preset_id"] = json!(14);
+        handle_command(&rt, &dev, &cmd).await.unwrap();
+        let mut cmd = hc.clone();
+        cmd["power_on"] = json!(false);
+        cmd["brightness_pct"] = json!(50);
+        handle_command(&rt, &dev, &cmd).await.unwrap();
+        let sent: Vec<Value> = wled
+            .got_at("POST", "/json/cfg")
+            .iter()
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert_eq!(
+            sent,
+            [json!({"def": {"ps": 14}}), json!({"def": {"on": false}})]
+        );
+        // The rest of a command is still sent.
+        let state = wled.got_at("POST", "/json/state");
+        assert_eq!(state.len(), 1);
+        assert!(state[0].text().contains("\"bri\":128"), "{}", state[0].text());
+        let e = handle_command(&rt, &dev, &json!({"power_on_preset_id": "x"}))
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&e), "invalid_params");
     }
 
     /// A controller that turns a command down fails it, as one not there.

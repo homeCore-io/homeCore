@@ -181,6 +181,22 @@ pub fn colour(v: &Value) -> Option<Value> {
     }
 }
 
+/// One of `segments` as it is published (`state::segment`), in the words a
+/// command takes: there its power and level are `on` and `brightness_pct`,
+/// which at the top level are the controller's.
+fn published_segment(o: &Map<String, Value>) -> Map<String, Value> {
+    let mut o = o.clone();
+    for (published, word) in [
+        ("on", "segment_on"),
+        ("brightness_pct", "segment_brightness_pct"),
+    ] {
+        if let Some(v) = o.remove(published) {
+            o.entry(word).or_insert(v);
+        }
+    }
+    o
+}
+
 /// The look words in `src` as a WLED segment object (without its `id`).
 fn segment_look(src: &Map<String, Value>) -> Map<String, Value> {
     let mut seg = Map::new();
@@ -233,6 +249,7 @@ const BOOLS: &[&str] = &[
     "stop_live",
     "next_in_playlist",
     "audio",
+    "audio_reactive",
     "include_brightness",
     "include_segments",
     "selected_only",
@@ -270,16 +287,22 @@ pub fn refused(cmd: &Value) -> Option<String> {
         Some(v) if number(v).is_some_and(|n| n >= 0.0) => {}
         Some(v) => return wrong("segment", v, "a segment's id, \"all\" or \"selected\""),
     }
-    let mut looks = vec![src];
+    let mut looks = vec![src.clone()];
     if let Some(list) = src.get("segments").and_then(Value::as_array) {
-        looks.extend(list.iter().filter_map(Value::as_object));
+        looks.extend(
+            list.iter()
+                .filter_map(Value::as_object)
+                .map(published_segment),
+        );
     }
     if let Some(add) = src.get("add_segment").and_then(Value::as_object) {
-        looks.push(add);
+        looks.push(add.clone());
     }
-    for look in looks {
+    for look in &looks {
         for (ours, _, kind) in SEGMENT_KEYS {
-            if let Some(v) = look.get(*ours) {
+            // Null, as a segment is published with what it doesn't have,
+            // leaves it as it is.
+            if let Some(v) = look.get(*ours).filter(|v| !v.is_null()) {
                 if take(*kind, v).is_none() {
                     let what = match kind {
                         Kind::Bool => "true or false",
@@ -292,7 +315,7 @@ pub fn refused(cmd: &Value) -> Option<String> {
             }
         }
         for k in ["color_rgb", "color", "color2", "color3"] {
-            if let Some(v) = look.get(k) {
+            if let Some(v) = look.get(k).filter(|v| !v.is_null()) {
                 if colour(v).is_none() {
                     return wrong(k, v, "a colour ({r, g, b}, [r, g, b] or \"#rrggbb\")");
                 }
@@ -386,15 +409,23 @@ pub fn build(cmd: &Value, strip: &Strip) -> Option<Value> {
     // as "receive groups isn't empty" (json.cpp) — so following others is
     // switched with the receive mask: off is none, on is the groups given,
     // else group 1.
+    // `sync` is how it is published (`{send, receive, send_groups,
+    // receive_groups}`); written whole, it says the same as the flat words.
+    let sync = src.get("sync").and_then(Value::as_object);
+    let sync_word = |flat: &str, inner: &str| {
+        src.get(flat)
+            .or_else(|| sync.and_then(|s| s.get(inner)))
+            .filter(|v| !v.is_null())
+    };
     let mut udpn = Map::new();
-    if let Some(b) = src.get("sync_send").and_then(Value::as_bool) {
+    if let Some(b) = sync_word("sync_send", "send").and_then(Value::as_bool) {
         udpn.insert("send".into(), json!(b));
     }
-    if let Some(n) = src.get("sync_send_groups").and_then(Value::as_u64) {
+    if let Some(n) = sync_word("sync_send_groups", "send_groups").and_then(Value::as_u64) {
         udpn.insert("sgrp".into(), json!(n.min(255)));
     }
-    let rgrp = src.get("sync_receive_groups").and_then(Value::as_u64);
-    match src.get("sync_receive").and_then(Value::as_bool) {
+    let rgrp = sync_word("sync_receive_groups", "receive_groups").and_then(Value::as_u64);
+    match sync_word("sync_receive", "receive").and_then(Value::as_bool) {
         Some(false) => {
             udpn.insert("rgrp".into(), json!(0));
         }
@@ -421,7 +452,12 @@ pub fn build(cmd: &Value, strip: &Strip) -> Option<Value> {
     {
         body.insert("np".into(), json!(true));
     }
-    if let Some(a) = src.get("audio").and_then(Value::as_bool) {
+    // `audio_reactive` is how it is published.
+    if let Some(a) = src
+        .get("audio")
+        .or_else(|| src.get("audio_reactive"))
+        .and_then(Value::as_bool)
+    {
         body.insert("AudioReactive".into(), json!({ "on": a }));
     }
 
@@ -470,7 +506,7 @@ pub fn build(cmd: &Value, strip: &Strip) -> Option<Value> {
             let Some(id) = o.get("id").and_then(Value::as_u64) else {
                 continue;
             };
-            let mut s = segment_look(o);
+            let mut s = segment_look(&published_segment(o));
             s.insert("id".into(), json!(id));
             segs.push(Value::Object(s));
         }
