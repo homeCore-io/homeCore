@@ -398,97 +398,18 @@ impl MosquittoLogins {
             warn!("Mosquitto logins: the broker did not list its logins; not reconciled");
             return false;
         };
-        // Logins of the same name that homeCore didn't make are left alone.
-        let not_theirs = |id: &str| {
-            let free = !theirs.contains(id);
-            if !free {
-                warn!(
-                    login = id,
-                    "Mosquitto logins: a login of this name is in the broker and homeCore \
-                     didn't make it, so it is left alone. Rename one of them."
-                );
-            }
-            free
-        };
-        let plugins: Vec<(String, String)> = plugins
-            .into_iter()
-            .filter(|(id, _)| topic_safe(id) && not_theirs(id))
-            .collect();
-        let device_logins: Vec<String> = device_logins
-            .into_iter()
-            .filter(|u| not_theirs(u))
-            .collect();
-        let (runtimes, missing_runtimes): (Vec<String>, Vec<String>) = runtimes
-            .into_iter()
-            .filter(|id| topic_safe(id) && not_theirs(id))
-            .partition(|id| existing.contains_key(id));
-        let all: BTreeSet<String> = plugins
-            .iter()
-            .map(|(id, _)| id.clone())
-            .chain(runtimes.iter().cloned())
-            .collect();
-
-        let mut commands = Vec::new();
-        commands.extend(put_role(DEVICES_READ, devices_read_acls()));
-        commands.extend(put_role(DEVICE_LOGIN, device_login_acls()));
-        for id in &all {
-            commands.extend(put_role(&plugin_role(id), plugin_acls(id)));
-        }
-        for (id, password) in &plugins {
-            commands.extend(put_client(
-                id,
-                Some(password),
-                Kind::Plugin,
-                plugin_client_roles(id),
-            ));
-        }
-        for id in &runtimes {
-            commands.extend(put_client(id, None, Kind::Runtime, plugin_client_roles(id)));
-        }
-        let mut missing = Vec::new();
-        for user in &device_logins {
-            if existing.contains_key(user) {
-                commands.extend(put_client(
-                    user,
-                    None,
-                    Kind::DeviceLogin,
-                    vec![json!({ "rolename": DEVICE_LOGIN })],
-                ));
-            } else {
-                missing.push(user.clone());
-            }
-        }
-        // What homeCore made and no longer has, and Mosquitto's demo login.
-        let wanted: BTreeSet<&str> = all
-            .iter()
-            .map(String::as_str)
-            .chain(device_logins.iter().map(String::as_str))
-            .collect();
-        for (name, text) in &existing {
-            if wanted.contains(name.as_str()) {
-                continue;
-            }
-            commands.push(json!({ "command": "deleteClient", "username": name }));
-            if text == Kind::Plugin.textname() || text == Kind::Runtime.textname() {
-                commands.push(json!({ "command": "deleteRole", "rolename": plugin_role(name) }));
-            }
-        }
-        // TRANSITION(plugin-identity): the per-device layout's roles. Deleting
-        // a role a login holds disconnects it once; this layout never changes
-        // per device, so that is the last time. "not found" once they are gone.
-        commands.push(json!({ "command": "deleteRole", "rolename": LEGACY_DEVICES_ANY }));
-        for (name, text) in &existing {
-            if text == Kind::Plugin.textname() || text == Kind::Runtime.textname() {
-                commands.push(json!({ "command": "deleteRole", "rolename": owned_role(name) }));
-            }
-        }
+        let Plan {
+            commands,
+            plugins,
+            runtimes,
+            device_logins,
+            missing,
+            missing_runtimes,
+        } = plan_reconcile(&existing, &theirs, plugins, runtimes, device_logins);
         let ok = self.apply("reconcile", commands).await;
         info!(
-            plugins = plugins.len(),
-            runtimes = runtimes.len(),
-            device_logins = device_logins.len() - missing.len(),
-            ok,
-            "Mosquitto logins: the broker matches homeCore"
+            plugins,
+            runtimes, device_logins, ok, "Mosquitto logins: the broker matches homeCore"
         );
         if !missing.is_empty() || !missing_runtimes.is_empty() {
             warn!(
@@ -711,6 +632,122 @@ impl MosquittoLogins {
     }
 }
 
+/// What a reconcile sends, and what it counts.
+struct Plan {
+    commands: Vec<Value>,
+    plugins: usize,
+    runtimes: usize,
+    device_logins: usize,
+    /// Device logins and runtimes core has but the broker doesn't.
+    missing: Vec<String>,
+    missing_runtimes: Vec<String>,
+}
+
+/// The commands that bring the broker in line with homeCore, given the
+/// logins in it: `existing` (homeCore's, name → textname) and `theirs`.
+fn plan_reconcile(
+    existing: &HashMap<String, String>,
+    theirs: &BTreeSet<String>,
+    plugins: Vec<(String, String)>,
+    runtimes: Vec<String>,
+    device_logins: Vec<String>,
+) -> Plan {
+    // Logins of the same name that homeCore didn't make are left alone.
+    let not_theirs = |id: &str| {
+        let free = !theirs.contains(id);
+        if !free {
+            warn!(
+                login = id,
+                "Mosquitto logins: a login of this name is in the broker and homeCore \
+                 didn't make it, so it is left alone. Rename one of them."
+            );
+        }
+        free
+    };
+    let plugins: Vec<(String, String)> = plugins
+        .into_iter()
+        .filter(|(id, _)| topic_safe(id) && not_theirs(id))
+        .collect();
+    let (runtimes, missing_runtimes): (Vec<String>, Vec<String>) = runtimes
+        .into_iter()
+        .filter(|id| topic_safe(id) && not_theirs(id))
+        .partition(|id| existing.contains_key(id));
+    let all: BTreeSet<String> = plugins
+        .iter()
+        .map(|(id, _)| id.clone())
+        .chain(runtimes.iter().cloned())
+        .collect();
+    // A device login made before a plugin took its name gives way to the
+    // plugin, as on the embedded broker (`BrokerLogins::accepts_as`).
+    let device_logins: Vec<String> = device_logins
+        .into_iter()
+        .filter(|u| !all.contains(u) && !missing_runtimes.contains(u) && not_theirs(u))
+        .collect();
+
+    let mut commands = Vec::new();
+    commands.extend(put_role(DEVICES_READ, devices_read_acls()));
+    commands.extend(put_role(DEVICE_LOGIN, device_login_acls()));
+    for id in &all {
+        commands.extend(put_role(&plugin_role(id), plugin_acls(id)));
+    }
+    for (id, password) in &plugins {
+        commands.extend(put_client(
+            id,
+            Some(password),
+            Kind::Plugin,
+            plugin_client_roles(id),
+        ));
+    }
+    for id in &runtimes {
+        commands.extend(put_client(id, None, Kind::Runtime, plugin_client_roles(id)));
+    }
+    let mut missing = Vec::new();
+    for user in &device_logins {
+        if existing.contains_key(user) {
+            commands.extend(put_client(
+                user,
+                None,
+                Kind::DeviceLogin,
+                vec![json!({ "rolename": DEVICE_LOGIN })],
+            ));
+        } else {
+            missing.push(user.clone());
+        }
+    }
+    // What homeCore made and no longer has, and Mosquitto's demo login.
+    let wanted: BTreeSet<&str> = all
+        .iter()
+        .map(String::as_str)
+        .chain(device_logins.iter().map(String::as_str))
+        .collect();
+    for (name, text) in existing {
+        if wanted.contains(name.as_str()) {
+            continue;
+        }
+        commands.push(json!({ "command": "deleteClient", "username": name }));
+        if text == Kind::Plugin.textname() || text == Kind::Runtime.textname() {
+            commands.push(json!({ "command": "deleteRole", "rolename": plugin_role(name) }));
+        }
+    }
+    // TRANSITION(plugin-identity): the per-device layout's roles. Deleting
+    // a role a login holds disconnects it once; this layout never changes
+    // per device, so that is the last time. "not found" once they are gone.
+    commands.push(json!({ "command": "deleteRole", "rolename": LEGACY_DEVICES_ANY }));
+    for (name, text) in existing {
+        if text == Kind::Plugin.textname() || text == Kind::Runtime.textname() {
+            commands.push(json!({ "command": "deleteRole", "rolename": owned_role(name) }));
+        }
+    }
+    Plan {
+        commands,
+        plugins: plugins.len(),
+        runtimes: runtimes.len(),
+        device_logins: device_logins.len() - missing.len(),
+        missing,
+        missing_runtimes,
+    }
+}
+
 /// "Make it so" for a login. `password: None` keeps the one it has.
 fn put_client(user: &str, password: Option<&str>, kind: Kind, roles: Vec<Value>) -> Vec<Value> {
     let mut create = json!({
@@ -830,6 +867,33 @@ mod tests {
         assert!(denies
             .iter()
             .all(|a| a["topic"] == "homecore/#" && a["priority"] == 1));
+    }
+
+    /// The last modifyClient of `user` in a plan: what the login is left as.
+    fn last_modify<'a>(plan: &'a Plan, user: &str) -> Option<&'a Value> {
+        plan.commands
+            .iter()
+            .rfind(|c| c["command"] == "modifyClient" && c["username"] == user)
+    }
+
+    /// A device login made before a plugin took its name gives way to the
+    /// plugin, as on the embedded broker (`BrokerLogins::accepts_as`): the
+    /// broker login stays the plugin's, with its roles and password.
+    #[test]
+    fn a_device_login_under_a_plugins_name_gives_way_to_the_plugin() {
+        let existing =
+            HashMap::from([("zwave-js".to_string(), Kind::Plugin.textname().to_string())]);
+        let plan = plan_reconcile(
+            &existing,
+            &BTreeSet::new(),
+            vec![("zwave-js".into(), "pw".into())],
+            vec![],
+            vec!["zwave-js".into()],
+        );
+        let last = last_modify(&plan, "zwave-js").unwrap();
+        assert_eq!(last["textname"], Kind::Plugin.textname());
+        assert_eq!(last["roles"], json!(plugin_client_roles("zwave-js")));
+        assert_eq!(plan.device_logins, 0);
     }
 
     #[test]
