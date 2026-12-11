@@ -817,6 +817,19 @@ impl Controller {
         retained: bool,
         now: DateTime<Utc>,
     ) {
+        self.on_state_as(device_id, payload, retained, false, now);
+    }
+
+    /// A state message. `celsius`: its temperatures are °C whatever the
+    /// sensor's schema says — what homeCore holds, converted at ingest.
+    fn on_state_as(
+        &mut self,
+        device_id: &str,
+        payload: &Value,
+        retained: bool,
+        celsius: bool,
+        now: DateTime<Utc>,
+    ) {
         if let Some(id) = self.own_id(device_id) {
             if !self.started {
                 self.heard(device_id);
@@ -838,7 +851,7 @@ impl Controller {
         if self.candidates.contains_key(device_id) {
             self.settle_candidate(device_id, now);
         }
-        self.on_sensor_state(device_id, payload, retained, now);
+        self.on_sensor_state(device_id, payload, retained, celsius, now);
         if let Some(on) = interpret_actuator_on(payload) {
             self.on_switch_state(device_id, on, now);
         }
@@ -888,8 +901,9 @@ impl Controller {
                 self.readings.entry(device_id.to_string()).or_default().at = Some(at);
             }
         }
-        // As a retained copy: its age is the one just set, not now.
-        self.on_state_retained(device_id, payload, true, now);
+        // As a retained copy: its age is the one just set, not now. In °C:
+        // homeCore converted it when it came in.
+        self.on_state_as(device_id, payload, true, true, now);
     }
 
     fn is_sensor(&self, id: &str) -> bool {
@@ -907,6 +921,7 @@ impl Controller {
         device_id: &str,
         payload: &Value,
         retained: bool,
+        celsius: bool,
         now: DateTime<Utc>,
     ) {
         let attrs: HashSet<String> = self
@@ -927,7 +942,8 @@ impl Controller {
             .source_units
             .get(device_id)
             .and_then(|u| u.get(attr))
-            .copied();
+            .copied()
+            .filter(|_| !celsius);
         let r = self.readings.entry(device_id.to_string()).or_default();
         // A retained copy of a sensor already heard says nothing about when
         // it last spoke: it keeps the age it had. (Heard first as retained —
@@ -3235,5 +3251,32 @@ actuator_device_id = "den_ac"
         let mut h = f.clone();
         h.setpoint = 22.0;
         assert!(learned_entry(&h, &runtime_change(&f, &g).unwrap()).is_none());
+    }
+
+    /// What homeCore holds is °C already — core converted it at ingest — so a
+    /// sensor whose schema says °F is not converted a second time when it is
+    /// read from homeCore: 10 °C is not 10 °F (−12 °C) and runs no heater.
+    #[test]
+    fn what_homecore_holds_is_not_converted_again() {
+        let mut c = house();
+        c.on_schema(
+            "garage_temp",
+            &json!({"attributes": {"temperature": {"kind": "float", "unit": "°F"}}}),
+        );
+        c.on_current(
+            "garage_temp",
+            &json!({"temperature": 10.0}),
+            Some(at(-60)),
+            at(0),
+        );
+        switch(&mut c, "heater", false, 0);
+        c.start(at(0));
+        let fx = c.take_effects();
+        assert_eq!(c.readings["garage_temp"].value, Some(10.0));
+        // The settling pass: off, as 10 °C is over its 7 °C.
+        assert_eq!(sent(&fx, "heater"), [false]);
+        // Over MQTT the plugin's own °F is still converted.
+        temp(&mut c, "garage_temp", 50.0, 10);
+        assert_eq!(c.readings["garage_temp"].value, Some(10.0));
     }
 }
