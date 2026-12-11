@@ -6,6 +6,8 @@ mod config;
 mod discovery;
 mod discovery_action;
 mod events;
+#[cfg(test)]
+mod fake;
 mod grouping;
 mod roster;
 mod shared_state;
