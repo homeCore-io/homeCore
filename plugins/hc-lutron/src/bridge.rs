@@ -181,6 +181,13 @@ impl Bridge {
                              plugin speaks LIP on port 23.",
                         ),
                     );
+                    // Nothing served through the repeater can be reached
+                    // until it is back; registration says online again then.
+                    for id in self.all_ids() {
+                        if let Err(e) = self.publisher.publish_availability(&id, false).await {
+                            warn!(hc_id = %id, error = %e, "Failed to publish availability");
+                        }
+                    }
                     // Cancel any pending hold timers before reconnecting
                     self.hold_timers.clear();
                     if self.wait_refusing(backoff, &mut homecore_rx).await {
@@ -243,6 +250,16 @@ impl Bridge {
         if let Err(e) = self.publisher.publish_command_result(hc_id, &result).await {
             debug!(hc_id, error = %e, "Could not publish the command result");
         }
+    }
+
+    /// Every device, scene and timeclock event this plugin publishes.
+    fn all_ids(&self) -> Vec<String> {
+        self.devices
+            .values()
+            .map(|d| d.hc_id.clone())
+            .chain(self.scenes.iter().map(|s| s.hc_id.clone()))
+            .chain(self.time_clocks.iter().map(|t| t.hc_id.clone()))
+            .collect()
     }
 
     /// Whether `hc_id` is one of this plugin's devices, scenes or events.
@@ -1460,5 +1477,41 @@ mod session_tests {
         assert_eq!(said.len(), 1, "{said:?}");
         assert_eq!(said[0]["ok"], false);
         assert_eq!(said[0]["code"], "unreachable");
+    }
+
+    /// The repeater going away left every load "online": homeCore showed
+    /// working lights and rules kept commanding them, while nothing could
+    /// reach them.
+    #[tokio::test]
+    async fn losing_the_repeater_takes_its_devices_offline() {
+        let mut r = repeater(0).await;
+        let (b, published, ids) = bridge(
+            "plugin.lutron-lost",
+            r.port,
+            vec![device(12, "Hall", DeviceKind::Dimmer)],
+        )
+        .await;
+        let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (_learned_tx, learned_rx) = mpsc::unbounded_channel();
+        tokio::spawn(b.run(cmd_rx, learned_rx));
+        let session = tokio::time::timeout(Duration::from_secs(5), r.logins.recv())
+            .await
+            .expect("it connects")
+            .unwrap();
+        assert!(
+            published
+                .until(3, |p| p.text_on(&ids[0], "availability") == ["online"])
+                .await
+        );
+        drop(session); // the repeater hangs up
+        assert!(
+            published
+                .until(3, |p| p
+                    .text_on(&ids[0], "availability")
+                    .contains(&"offline".to_string()))
+                .await,
+            "{:?}",
+            published.text_on(&ids[0], "availability")
+        );
     }
 }
