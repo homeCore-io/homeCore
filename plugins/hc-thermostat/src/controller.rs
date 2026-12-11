@@ -1480,6 +1480,10 @@ impl Controller {
                 if sp.is_none() && mode.is_none() {
                     return Err("nothing to do: send setpoint, hvac_mode or an action".to_string());
                 }
+                // Both or neither: the target is checked before the mode is set.
+                if let Some(problem) = sp.and_then(setpoint_problem) {
+                    return Err(problem.message);
+                }
                 let mut changed = false;
                 if let Some(m) = mode {
                     changed |= self.set_mode(id, &m)?.changed();
@@ -3328,6 +3332,27 @@ actuator_device_id = "den_ac"
         assert_eq!(sent(&fx, "heater"), [true], "3 °C under 7 °C: heat");
         temp(&mut c, "garage_temp", 8.0, 5);
         assert_eq!(sent(&c.take_effects(), "heater"), [false]);
+    }
+
+    /// A write of mode and target together is taken whole or refused whole:
+    /// a target that can't be used leaves the mode as it was, rather than
+    /// changing it behind a refusal (and not keeping the change).
+    #[test]
+    fn a_refused_target_leaves_the_mode_written_with_it() {
+        let mut c = started(25.0);
+        switch(&mut c, "mbr_ac", true, 1);
+        c.take_effects();
+        c.on_command(
+            "thermostat.mbr",
+            &json!({"hvac_mode": "off", "setpoint": 77.0}),
+            at(10),
+        );
+        let fx = c.take_effects();
+        let r = results(&fx);
+        assert_eq!(r.len(), 1);
+        assert!(r[0].1.as_deref().unwrap().contains("looks like °F"), "{r:?}");
+        assert_eq!(c.t("mbr").cfg.mode, "cool");
+        assert!(sent(&fx, "mbr_ac").is_empty());
     }
 
     /// A run remembered from the last run (homeCore restarted while the
