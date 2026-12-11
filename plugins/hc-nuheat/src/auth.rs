@@ -522,6 +522,13 @@ impl Auth {
         }
     }
 
+    /// Treat the access token as spent, so the next [`Self::bearer`] renews it.
+    /// For a 401 or 403 from the API: renew and try again once.
+    pub fn renew_next(&self) {
+        let mut guard = self.tokens.lock().expect("token mutex");
+        guard.expires_at = Some(Utc::now());
+    }
+
     /// Forget the sign-in, in memory and in core's learned state.
     pub async fn sign_out(&self) {
         self.pending.lock().expect("pending mutex").take();

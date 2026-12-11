@@ -167,6 +167,25 @@ impl Runtime {
             .cloned()
     }
 
+    /// One call to NuHeat with a fresh token; on a `401` or `403`, renew once
+    /// and try again, as NuHeat's docs say. A rejected token is not yet a
+    /// sign-in that ended.
+    async fn call<T, F, Fut>(&self, f: F) -> Result<T, CallError>
+    where
+        F: Fn(String) -> Fut,
+        Fut: std::future::Future<Output = Result<T, ApiError>>,
+    {
+        let bearer = self.auth.bearer().await.map_err(CallError::Token)?;
+        match f(bearer).await {
+            Err(ApiError::Unauthorized) => {
+                self.auth.renew_next();
+                let bearer = self.auth.bearer().await.map_err(CallError::Token)?;
+                f(bearer).await.map_err(CallError::Api)
+            }
+            other => other.map_err(CallError::Api),
+        }
+    }
+
     /// One poll: fetch every thermostat, publish it, reconcile if the fetch
     /// was trustworthy.
     pub async fn poll(&self) {
@@ -174,9 +193,23 @@ impl Runtime {
             self.not_linked("Not signed in to NuHeat, so no thermostats are published.");
             return;
         }
-        let bearer = match self.auth.bearer().await {
-            Ok(b) => b,
-            Err(e) => {
+        let thermostats = match self
+            .call(|b| async move { self.api.thermostats(&b).await })
+            .await
+        {
+            Ok(list) => {
+                self.notices.clear(NOTICE_NOT_LINKED);
+                self.clear_transport_notices();
+                list
+            }
+            Err(CallError::Api(e)) => {
+                self.notices.clear(NOTICE_NOT_LINKED);
+                self.raise_for(&e);
+                // Nothing is published and nothing is reconciled. A failed
+                // fetch says nothing about which thermostats exist.
+                return;
+            }
+            Err(CallError::Token(e)) => {
                 debug!(error = %e, "No usable NuHeat token this cycle");
                 if self.auth.is_linked() {
                     // Linked, but NuHeat's identity server couldn't be reached.
@@ -190,20 +223,6 @@ impl Runtime {
                 } else {
                     self.not_linked("NuHeat ended the sign-in, so no thermostats are published.");
                 }
-                return;
-            }
-        };
-        self.notices.clear(NOTICE_NOT_LINKED);
-
-        let thermostats = match self.api.thermostats(&bearer).await {
-            Ok(list) => {
-                self.clear_transport_notices();
-                list
-            }
-            Err(e) => {
-                self.raise_for(&e);
-                // Nothing is published and nothing is reconciled. A failed
-                // fetch says nothing about which thermostats exist.
                 return;
             }
         };
@@ -435,14 +454,6 @@ impl Runtime {
             }
         };
 
-        let bearer = match self.auth.bearer().await {
-            Ok(b) => b,
-            Err(e) => {
-                warn!(device_id, error = %e, "Cannot apply a command without a token");
-                return;
-            }
-        };
-
         if let Intent::Hold { celsius, .. } | Intent::PermanentHold { celsius } = &intent {
             if self.limits.would_clamp(*celsius) {
                 info!(
@@ -455,35 +466,45 @@ impl Runtime {
             }
         }
 
-        let result = match &intent {
-            Intent::Auto => self.api.set_auto(&bearer, &serial).await,
-            Intent::Hold {
-                celsius,
-                hold_until,
-            } => {
-                self.api
-                    .set_hold(
-                        &bearer,
-                        &serial,
-                        units::encode_celsius_within(*celsius, self.limits),
-                        hold_until.as_deref(),
-                    )
-                    .await
-            }
-            Intent::PermanentHold { celsius } => {
-                self.api
-                    .set_permanent_hold(
-                        &bearer,
-                        &serial,
-                        units::encode_celsius_within(*celsius, self.limits),
-                    )
-                    .await
-            }
-        };
+        let result = self
+            .call(|bearer| {
+                let (intent, serial) = (&intent, &serial);
+                async move {
+                    match intent {
+                        Intent::Auto => self.api.set_auto(&bearer, serial).await,
+                        Intent::Hold {
+                            celsius,
+                            hold_until,
+                        } => {
+                            self.api
+                                .set_hold(
+                                    &bearer,
+                                    serial,
+                                    units::encode_celsius_within(*celsius, self.limits),
+                                    hold_until.as_deref(),
+                                )
+                                .await
+                        }
+                        Intent::PermanentHold { celsius } => {
+                            self.api
+                                .set_permanent_hold(
+                                    &bearer,
+                                    serial,
+                                    units::encode_celsius_within(*celsius, self.limits),
+                                )
+                                .await
+                        }
+                    }
+                }
+            })
+            .await;
 
         if let Err(e) = result {
             error!(device_id, error = %e, "NuHeat refused a command");
-            self.raise_for(&e);
+            match &e {
+                CallError::Api(e) => self.raise_for(e),
+                CallError::Token(_) => {}
+            }
             // Deliberately no state publish. homeCore shows what the device is
             // actually doing, and it is still doing the old thing.
             return;
@@ -511,7 +532,13 @@ impl Runtime {
         // Read back what the thermostat now reports, rather than echoing the
         // command. This is the whole state contract in one call.
         tokio::time::sleep(WRITE_SETTLE).await;
-        match self.api.thermostat(&bearer, &serial).await {
+        match self
+            .call(|bearer| {
+                let serial = &serial;
+                async move { self.api.thermostat(&bearer, serial).await }
+            })
+            .await
+        {
             Ok(t) => {
                 if let Err(e) = self.publish(&t, Some(payload)).await {
                     warn!(device_id, error = %e, "Could not publish after a command");
@@ -607,6 +634,15 @@ impl Runtime {
     }
 }
 
+/// Why a call to NuHeat didn't happen or didn't work.
+#[derive(Debug, thiserror::Error)]
+pub enum CallError {
+    #[error("no usable token: {0}")]
+    Token(anyhow::Error),
+    #[error(transparent)]
+    Api(ApiError),
+}
+
 /// Modes are published as names; this keeps the mapping honest at compile time
 /// by using the same enum the API module parses with.
 #[allow(dead_code)]
@@ -675,6 +711,37 @@ mod tests {
         assert_eq!(fake.seen(), vec!["GET /api/v2/Thermostat"]);
         assert!(rt.known.lock().unwrap().is_empty());
         assert_eq!(rt.status()["thermostats"], serde_json::json!([]));
+    }
+
+    fn raised(rt: &Runtime) -> Vec<String> {
+        rt.notices.current().into_iter().map(|n| n.code).collect()
+    }
+
+    /// NuHeat turned the token down before its time (revoked, or the clock
+    /// is off): renew it and ask again, as NuHeat's docs say, rather than
+    /// telling the person to sign in again and waiting out the hour.
+    #[tokio::test]
+    async fn a_rejected_token_is_renewed_and_the_call_made_again() {
+        let fake = crate::fake::serve(vec![
+            (401, ""),
+            (
+                200,
+                r#"{"access_token":"b","expires_in":3600,"refresh_token":"r2"}"#,
+            ),
+            (200, "[]"),
+        ])
+        .await;
+        let rt = signed_in_at(&fake.base);
+        rt.poll().await;
+        assert_eq!(
+            fake.seen(),
+            vec![
+                "GET /api/v2/Thermostat",
+                "POST /connect/token",
+                "GET /api/v2/Thermostat"
+            ]
+        );
+        assert!(!raised(&rt).contains(&NOTICE_AUTH_REJECTED.to_string()));
     }
 
     #[test]
