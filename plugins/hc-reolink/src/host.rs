@@ -1159,7 +1159,9 @@ pub async fn command(ctx: &Ctx, device_id: &str, payload: &Value) -> Result<Done
                 };
                 let auto = ir_auto(mode)?;
                 h.api.one(api::set_ir(t.channel, auto)).await?;
-                p.publish_state_for_command(
+                // Partial: a full state of `ir_mode` alone would replace the
+                // camera's whole state, its stream and readings with it.
+                p.publish_state_partial_for_command(
                     device_id,
                     &json!({ "ir_mode": if auto { "auto" } else { "off" } }),
                     payload,
