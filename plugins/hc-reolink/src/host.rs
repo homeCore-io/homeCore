@@ -506,11 +506,8 @@ async fn register(ctx: &Ctx, host: &Arc<Host>, c: &Cam) -> Result<()> {
         };
         state["stream"] = json!(sub);
         state["stream_hd"] = json!(hd);
-        if let (true, Some(sub), Some(hd)) = (ctx.cfg.go2rtc.add_streams, &sub, &hd) {
-            let e = &host.entry;
-            let (s_sub, s_main) =
-                camera::rtsp_sources(&e.address, e.rtsp_port, &e.username, &e.password, c.channel);
-            let ok = g.put(sub, &s_sub).await.and(g.put(hd, &s_main).await);
+        if ctx.cfg.go2rtc.add_streams {
+            let ok = put_streams(g, host, c).await;
             ctx.alert(
                 "go2rtc_unreachable",
                 "",
@@ -613,6 +610,62 @@ async fn register(ctx: &Ctx, host: &Arc<Host>, c: &Cam) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Add a camera's two streams (`camera::stream_names`) to go2rtc.
+async fn put_streams(g: &Go2rtc, host: &Host, c: &Cam) -> Result<()> {
+    let (sub, hd) = camera::stream_names(&c.local);
+    let e = &host.entry;
+    let (s_sub, s_main) =
+        camera::rtsp_sources(&e.address, e.rtsp_port, &e.username, &e.password, c.channel);
+    g.put(&sub, &s_sub).await?;
+    g.put(&hd, &s_main).await
+}
+
+/// How often go2rtc is asked whether it is there.
+pub const GO2RTC_CHECK_EVERY: Duration = Duration::from_secs(60);
+
+/// Whether go2rtc answers, said as its alert. Back after it didn't, the
+/// cameras' streams are added again (they may never have been, if it was
+/// down when the cameras were), and the alert clears.
+pub async fn check_go2rtc(ctx: &Ctx, hosts: &[Arc<Host>]) {
+    let Some(g) = &ctx.go2rtc else {
+        return;
+    };
+    let was_down = ctx
+        .alerts
+        .lock()
+        .expect("alerts")
+        .keys()
+        .any(|(topic, _)| topic == "go2rtc_unreachable");
+    if !g.alive().await {
+        ctx.alert(
+            "go2rtc_unreachable",
+            "",
+            Some("go2rtc isn't answering, so there's no live video.".to_string()),
+        )
+        .await;
+        return;
+    }
+    if !was_down {
+        return;
+    }
+    let mut failed = None;
+    if ctx.cfg.go2rtc.add_streams {
+        for h in hosts {
+            for c in h.cams.lock().await.iter() {
+                if let Err(e) = put_streams(g, h, c).await {
+                    failed = Some(e);
+                }
+            }
+        }
+    }
+    ctx.alert(
+        "go2rtc_unreachable",
+        "",
+        failed.map(|e| format!("go2rtc didn't take the cameras' streams: {e}")),
+    )
+    .await;
 }
 
 /// While push is up, asking is only a backstop.
@@ -1226,6 +1279,96 @@ mod tests {
         ] {
             assert_eq!(error_code(&format!("{why:#}")), code, "{why}");
         }
+    }
+
+    fn bare_ctx(go2rtc: Option<Go2rtc>) -> Ctx {
+        Ctx {
+            sirens: crate::siren::Sirens::new(60, 3).0,
+            publisher: DevicePublisher::test_instance("plugin.reolink"),
+            cfg: ReolinkSection::default(),
+            files_dir: PathBuf::new(),
+            go2rtc,
+            targets: Mutex::new(HashMap::new()),
+            alerts: Mutex::new(HashMap::new()),
+            status: Mutex::new(HashMap::new()),
+            hosts: 1,
+            live: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// A go2rtc on a local port: answers everything, and keeps each
+    /// request's first line.
+    async fn fake_go2rtc() -> (String, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let g = got.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                g.lock().unwrap().push(head.lines().next().unwrap_or_default().to_string());
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
+                    .await;
+            }
+        });
+        (url, got)
+    }
+
+    /// go2rtc down when the cameras were added: its alert clears, and the
+    /// cameras' streams are added, once it answers — not only when a camera
+    /// next reconnects. And one that stops answering is said.
+    #[tokio::test]
+    async fn go2rtc_coming_back_clears_its_alert_and_gets_the_streams() {
+        let (url, got) = fake_go2rtc().await;
+        let ctx = bare_ctx(Some(Go2rtc::new(&url).unwrap()));
+        ctx.alert("go2rtc_unreachable", "", Some("go2rtc isn't answering".into()))
+            .await;
+        let entry = serde_json::from_value(json!({
+            "id": "drive", "address": "10.0.0.5", "password": "pw", "https": false
+        }))
+        .unwrap();
+        let host = Host::new(entry).unwrap();
+        host.cams.lock().await.push(Cam {
+            id: "reolink.c1234".into(),
+            local: "c1234".into(),
+            spotlight: "reolink.c1234_spotlight".into(),
+            siren: "reolink.c1234_siren".into(),
+            previous: "reolink_drive".into(),
+            channel: 0,
+            name: "Drive".into(),
+            model: "RLC".into(),
+            online: true,
+            features: Features::default(),
+            presets: vec![],
+            seen: Detections::default(),
+            last_snap: None,
+        });
+        check_go2rtc(&ctx, std::slice::from_ref(&host)).await;
+        assert!(ctx.alerts.lock().unwrap().is_empty(), "the alert stayed");
+        let puts: Vec<String> = got
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.starts_with("PUT"))
+            .cloned()
+            .collect();
+        assert_eq!(puts.len(), 2, "{puts:?}");
+        assert!(puts[0].contains("name=reolink_c1234&"), "{puts:?}");
+        // Answering and nothing to do: nothing is put again.
+        check_go2rtc(&ctx, std::slice::from_ref(&host)).await;
+        assert_eq!(got.lock().unwrap().iter().filter(|l| l.starts_with("PUT")).count(), 2);
+
+        let gone = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let ctx = bare_ctx(Some(Go2rtc::new(&gone).unwrap()));
+        check_go2rtc(&ctx, &[host]).await;
+        assert_eq!(ctx.alerts.lock().unwrap().len(), 1);
     }
 
     #[test]

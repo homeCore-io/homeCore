@@ -298,6 +298,18 @@ async fn run(
         }
     }
     info!(hosts = cfg.reolink.hosts.len(), "watching");
+    // go2rtc, watched: its alert raised and cleared as it comes and goes,
+    // and the streams added once it is back.
+    if ctx.go2rtc.is_some() {
+        let ctx = ctx.clone();
+        let hosts = signed_in.lock().map(|h| h.clone()).unwrap_or_default();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(host::GO2RTC_CHECK_EVERY).await;
+                host::check_go2rtc(&ctx, &hosts).await;
+            }
+        });
+    }
 
     // Commands, each on its own task: a slow camera doesn't hold the rest.
     while let Some((device_id, payload)) = rx.recv().await {
