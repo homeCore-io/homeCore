@@ -1633,6 +1633,9 @@ impl Controller {
         }
         let changed = t.cfg.mode != m;
         if changed {
+            // An entry from before kinds is what its mode said; it stays that
+            // when the mode changes (a heater set to Off is still a heater).
+            t.cfg.kind.get_or_insert_with(|| kind.as_str().to_string());
             t.cfg.mode = m.to_string();
             t.calling = false;
             if m == "off" {
@@ -3278,5 +3281,30 @@ actuator_device_id = "den_ac"
         // Over MQTT the plugin's own °F is still converted.
         temp(&mut c, "garage_temp", 50.0, 10);
         assert_eq!(c.readings["garage_temp"].value, Some(10.0));
+    }
+
+    /// An entry from before kinds is a heater because it heats. Set to Off it
+    /// is still a heater: it can be set back to Heat and keeps a heater's
+    /// longest run.
+    #[test]
+    fn a_heater_without_a_kind_stays_a_heater_when_set_off() {
+        let mut c = Controller::new(
+            Config::parse(
+                "[[thermostat]]\nid=\"g\"\nname=\"G\"\nsensor_device_ids=[\"s\"]\nsetpoint=7.0\nmode=\"heat\"\nactuator_device_id=\"h\"\n",
+            )
+            .unwrap(),
+        );
+        temp(&mut c, "s", 10.0, 0);
+        switch(&mut c, "h", false, 0);
+        c.start(at(0));
+        assert_eq!(c.t("g").kind(), Kind::Heater);
+        c.on_command("thermostat.g", &json!({"hvac_mode": "off"}), at(10));
+        assert_eq!(c.t("g").kind(), Kind::Heater);
+        c.take_effects();
+        c.on_command("thermostat.g", &json!({"hvac_mode": "heat"}), at(20));
+        let fx = c.take_effects();
+        assert_eq!(results(&fx), vec![("hvac_mode".to_string(), None)]);
+        assert_eq!(c.t("g").cfg.mode, "heat");
+        assert_eq!(c.t("g").cfg.max_run_secs(), 4 * 3600);
     }
 }
