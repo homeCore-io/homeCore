@@ -15,7 +15,8 @@ pub async fn run_poller(gateway_ip: String, interval_secs: u64, state: Arc<Share
         .build()
         .expect("HTTP client");
 
-    let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
+    // A zero period panics; the settings form says 1 s at least.
+    let mut interval = tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
 
     loop {
         interval.tick().await;
@@ -39,5 +40,35 @@ pub async fn run_poller(gateway_ip: String, interval_secs: u64, state: Arc<Share
             },
             Err(e) => warn!(error = %e, url = %url, "Failed to poll gateway"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::DeviceRegistry;
+    use tokio::sync::Mutex;
+
+    /// `poll_interval_secs = 0` in a hand-edited config: the poller keeps
+    /// polling instead of panicking on a zero period and leaving the plugin
+    /// running with no poller at all.
+    #[tokio::test]
+    async fn a_zero_poll_interval_does_not_kill_the_poller() {
+        let state = Arc::new(SharedState {
+            registry: Mutex::new(DeviceRegistry::new(
+                plugin_sdk_rs::DevicePublisher::test_instance("plugin.ecowitt"),
+                "plugin.ecowitt".into(),
+                "ecowitt".into(),
+                "/nonexistent/config.toml",
+            )),
+            old_device_prefix: "ecowitt".into(),
+            allowed_source_ips: Default::default(),
+            last_report: Mutex::new(None),
+        });
+        // Nothing listens on port 1 of loopback: each poll fails at once.
+        let poller = tokio::spawn(run_poller("127.0.0.1:1".into(), 0, state));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!poller.is_finished(), "the poller stopped");
+        poller.abort();
     }
 }
