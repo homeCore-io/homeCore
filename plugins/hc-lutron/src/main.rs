@@ -5,6 +5,8 @@ mod devices;
 mod labels;
 mod lip;
 mod schema;
+#[cfg(test)]
+mod test_support;
 mod ui_actions;
 
 use anyhow::Result;

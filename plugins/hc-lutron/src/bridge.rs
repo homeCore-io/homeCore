@@ -13,7 +13,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::{DeviceKind, LutronConfig};
 use crate::devices::{DeviceEntry, SceneEntry, TimeclockEntry};
-use crate::lip::connection::{connect, send_cmd, send_keepalive};
+use crate::lip::connection::{connect, send_cmd, send_keepalive, LipReader};
 use crate::lip::liveness::Liveness;
 use crate::lip::protocol::{
     button_for_led_component, cmd_device_action, cmd_timeclock_enable, cmd_timeclock_execute,
@@ -23,6 +23,9 @@ use crate::lip::protocol::{
 };
 use plugin_sdk_rs::types::PluginNotice;
 use plugin_sdk_rs::{DeviceHardware, DevicePublisher, PluginNotices, PluginStateWriter};
+
+/// Why a command was not sent while there is no session.
+const REPEATER_AWAY: &str = "The Main Repeater is not connected, so this was not sent";
 
 // ---------------------------------------------------------------------------
 // Bridge
@@ -132,10 +135,19 @@ impl Bridge {
         let mut backoff = base;
 
         loop {
+            // While there is no session nothing waits for one: a command
+            // that arrives is refused, never sent late — a garage door that
+            // opens minutes after someone gave up on it is worse than an error.
             let mut was_up = false;
-            let ended = self
-                .run_once(&mut homecore_rx, &mut learned_rx, &mut was_up)
-                .await;
+            let ended = match self.connect_refusing(&mut homecore_rx).await {
+                None => Ok(()),
+                Some(Err(e)) => Err(e),
+                Some(Ok((reader, write_tx))) => {
+                    was_up = true;
+                    self.run_once(reader, write_tx, &mut homecore_rx, &mut learned_rx)
+                        .await
+                }
+            };
             if was_up {
                 // It connected and logged in: this is a fresh failure, not
                 // the next of a run of them.
@@ -171,11 +183,73 @@ impl Bridge {
                     );
                     // Cancel any pending hold timers before reconnecting
                     self.hold_timers.clear();
-                    tokio::time::sleep(backoff).await;
+                    if self.wait_refusing(backoff, &mut homecore_rx).await {
+                        info!("Bridge shutting down");
+                        return;
+                    }
                     backoff = (backoff * 2).min(Duration::from_secs(60));
                 }
             }
         }
+    }
+
+    /// Connect and log in, refusing every command that arrives meanwhile.
+    /// `None` when homeCore's channel closed.
+    async fn connect_refusing(
+        &mut self,
+        homecore_rx: &mut mpsc::Receiver<(String, serde_json::Value)>,
+    ) -> Option<anyhow::Result<(LipReader, mpsc::Sender<String>)>> {
+        let cfg = self.lutron_cfg.clone();
+        let connecting = connect(&cfg.host, cfg.port, &cfg.username, &cfg.password);
+        tokio::pin!(connecting);
+        loop {
+            tokio::select! {
+                r = &mut connecting => return Some(r),
+                cmd = homecore_rx.recv() => match cmd {
+                    Some((hc_id, _)) => self.refuse(&hc_id, REPEATER_AWAY).await,
+                    None => return None,
+                },
+            }
+        }
+    }
+
+    /// Wait out a backoff, refusing every command that arrives meanwhile.
+    /// True when homeCore's channel closed.
+    async fn wait_refusing(
+        &mut self,
+        delay: Duration,
+        homecore_rx: &mut mpsc::Receiver<(String, serde_json::Value)>,
+    ) -> bool {
+        let until = tokio::time::sleep(delay);
+        tokio::pin!(until);
+        loop {
+            tokio::select! {
+                _ = &mut until => return false,
+                cmd = homecore_rx.recv() => match cmd {
+                    Some((hc_id, _)) => self.refuse(&hc_id, REPEATER_AWAY).await,
+                    None => return true,
+                },
+            }
+        }
+    }
+
+    /// A command not sent: say so on `cmd/result`, for one of ours.
+    async fn refuse(&self, hc_id: &str, why: &str) {
+        if !self.knows(hc_id) {
+            return;
+        }
+        warn!(hc_id, why, "Command refused");
+        let result = plugin_sdk_rs::CommandResult::failed("unreachable", why);
+        if let Err(e) = self.publisher.publish_command_result(hc_id, &result).await {
+            debug!(hc_id, error = %e, "Could not publish the command result");
+        }
+    }
+
+    /// Whether `hc_id` is one of this plugin's devices, scenes or events.
+    fn knows(&self, hc_id: &str) -> bool {
+        self.hc_to_id.contains_key(hc_id)
+            || self.hc_to_scene.contains_key(hc_id)
+            || self.hc_to_tc.contains_key(hc_id)
     }
 
     // -----------------------------------------------------------------------
@@ -184,19 +258,11 @@ impl Bridge {
 
     async fn run_once(
         &mut self,
+        mut reader: LipReader,
+        write_tx: mpsc::Sender<String>,
         homecore_rx: &mut mpsc::Receiver<(String, serde_json::Value)>,
         learned_rx: &mut mpsc::UnboundedReceiver<serde_json::Value>,
-        was_up: &mut bool,
     ) -> anyhow::Result<()> {
-        let (mut reader, write_tx) = connect(
-            &self.lutron_cfg.host,
-            self.lutron_cfg.port,
-            &self.lutron_cfg.username,
-            &self.lutron_cfg.password,
-        )
-        .await?;
-        *was_up = true;
-
         // Connected and logged in: whatever the last failure was, it is over.
         // Clearing here rather than in the caller means a repeater that drops
         // and recovers leaves nothing stale on the page.
@@ -1228,5 +1294,171 @@ mod action_style_tests {
         assert_eq!(normalise_action_style(&raw), raw);
         let unknown = json!({"action": "fly"});
         assert_eq!(normalise_action_style(&unknown), unknown);
+    }
+}
+
+/// The bridge against a stand-in repeater on loopback and a broker that keeps
+/// what it is told.
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use crate::config::DeviceConfig;
+    use crate::test_support::{self, Published};
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    fn device(integration_id: u32, name: &str, kind: DeviceKind) -> DeviceConfig {
+        DeviceConfig {
+            integration_id,
+            name: name.into(),
+            kind,
+            area: None,
+            fade_secs: None,
+            invert_position: false,
+            buttons: vec![],
+            all_buttons: vec![],
+            button_names: vec![],
+            ccis: vec![],
+        }
+    }
+
+    /// A repeater that hangs up on the first `refuse` connections, then logs
+    /// each later one in and hands over every line it is sent. Each session's
+    /// sender says something to the plugin; dropping it ends that session.
+    struct Repeater {
+        port: u16,
+        lines: mpsc::UnboundedReceiver<String>,
+        logins: mpsc::UnboundedReceiver<mpsc::UnboundedSender<&'static str>>,
+    }
+
+    async fn repeater(refuse: usize) -> Repeater {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (line_tx, lines) = mpsc::unbounded_channel();
+        let (login_tx, logins) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut n = 0;
+            while let Ok((s, _)) = listener.accept().await {
+                n += 1;
+                if n <= refuse {
+                    drop(s);
+                    continue;
+                }
+                let (r, mut w) = s.into_split();
+                let mut r = BufReader::new(r).lines();
+                let line_tx = line_tx.clone();
+                let (say_tx, mut say) = mpsc::unbounded_channel::<&'static str>();
+                let _ = login_tx.send(say_tx);
+                tokio::spawn(async move {
+                    w.write_all(b"login: ").await.unwrap();
+                    let _ = r.next_line().await;
+                    w.write_all(b"password: ").await.unwrap();
+                    let _ = r.next_line().await;
+                    w.write_all(b"GNET> ").await.unwrap();
+                    loop {
+                        tokio::select! {
+                            l = r.next_line() => match l {
+                                Ok(Some(l)) => {
+                                    let _ = line_tx.send(l);
+                                    let _ = w.write_all(b"GNET> ").await;
+                                }
+                                _ => return,
+                            },
+                            s = say.recv() => match s {
+                                Some(s) => { let _ = w.write_all(s.as_bytes()).await; }
+                                None => return,
+                            },
+                        }
+                    }
+                });
+            }
+        });
+        Repeater {
+            port,
+            lines,
+            logins,
+        }
+    }
+
+    async fn bridge(
+        plugin_id: &str,
+        port: u16,
+        devices: Vec<DeviceConfig>,
+    ) -> (Bridge, Published, Vec<String>) {
+        let (publisher, published) = test_support::publisher(plugin_id).await;
+        let mut ids = vec![];
+        let devices = devices
+            .into_iter()
+            .map(|d| {
+                let id = publisher.device_id(&d.local_id()).unwrap();
+                ids.push(id.clone());
+                DeviceEntry::new(d, id)
+            })
+            .collect();
+        let cfg = LutronConfig {
+            host: "127.0.0.1".into(),
+            port,
+            reconnect_delay_secs: 1,
+            ..Default::default()
+        };
+        let b = Bridge::new(
+            devices,
+            vec![],
+            vec![],
+            publisher,
+            cfg,
+            PluginNotices::test_instance(),
+            crate::ui_actions::link(),
+            PluginStateWriter::test_instance(plugin_id),
+        );
+        (b, published, ids)
+    }
+
+    /// Lines the repeater got within `ms`.
+    async fn lines_for(r: &mut Repeater, ms: u64) -> Vec<String> {
+        let mut got = vec![];
+        let end = tokio::time::Instant::now() + Duration::from_millis(ms);
+        while let Ok(Some(l)) = tokio::time::timeout_at(end, r.lines.recv()).await {
+            got.push(l);
+        }
+        got
+    }
+
+    /// **A garage door that opened by itself.** The command channel was not
+    /// read while the repeater was away, so a pulse asked for then — and
+    /// long given up on by whoever asked — went out the moment it came back.
+    #[tokio::test]
+    async fn a_command_while_the_repeater_is_away_is_not_sent_when_it_returns() {
+        let mut r = repeater(1).await;
+        let (b, published, ids) = bridge(
+            "plugin.lutron-away",
+            r.port,
+            vec![device(40, "Garage door", DeviceKind::CcoPulsed)],
+        )
+        .await;
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (_learned_tx, learned_rx) = mpsc::unbounded_channel();
+        tokio::spawn(b.run(cmd_rx, learned_rx));
+        // The first connection is hung up on; the bridge is in its backoff.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cmd_tx
+            .send((ids[0].clone(), json!({"action": "activate"})))
+            .await
+            .unwrap();
+        let _session = tokio::time::timeout(Duration::from_secs(5), r.logins.recv())
+            .await
+            .expect("it reconnects")
+            .unwrap();
+        let sent = lines_for(&mut r, 1500).await;
+        assert!(
+            !sent.iter().any(|l| l == "#OUTPUT,40,6"),
+            "the pulse went out late: {sent:?}"
+        );
+        // And whoever asked was told at once.
+        let said = published.json_on(&ids[0], "cmd/result");
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0]["ok"], false);
+        assert_eq!(said[0]["code"], "unreachable");
     }
 }
