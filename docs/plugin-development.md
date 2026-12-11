@@ -302,6 +302,31 @@ web app draws the form from them, writing only what changed, comments kept.
 homeCore restarts the plugin when its file changes. The template's `config.rs`
 includes the coverage test that stops a new setting from being uneditable.
 
+### More than one copy of a plugin
+
+homeCore (0.3.2+) can install a plugin more than once: two hubs, two
+networks. A copy runs as another id (`plugin.zwave-2`), with its own config
+file in the **same folder** as the first's, its own broker login and its own
+devices (`zwave-2.<local>`). The SDK builds ids and topics from
+`[homecore] plugin_id`, so most of this needs nothing from you. What does:
+
+- **Take the id from the config, never a constant.** Keep your package's id
+  as `PACKAGE` (the template's `config.rs`) for the descriptor and the
+  config's default; homeCore serves a copy's descriptor under the copy's id.
+  Anything else that names your plugin (an action's device picker,
+  `Source::devices().plugin_id(..)`; a screen's calls) uses the running id:
+  `publisher.plugin_id()`, or `host.pluginId` in a screen.
+- **Files beside the config are shared by every copy.** Name each with
+  `plugin_sdk_rs::instance_file(&path, plugin_id, PACKAGE)`: the first copy
+  keeps the name it has, a copy gets its own. Log files are named per copy
+  for you.
+- **A port you listen on** needs to be a setting, and a taken port a notice
+  that names it (Ecowitt's `receiver_port`, Sonos's `api_port`), never a
+  restart loop.
+- **A plugin that must run once** per homeCore says so:
+  `single_instance = true` in `[tool.homecore]` (Python) or `plugin.toml`.
+  homeCore then installs no copy of it.
+
 ## 7. Notices and alerts
 
 - **Notices** are about the plugin ("no devices configured", "can't reach the
