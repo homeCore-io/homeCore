@@ -708,6 +708,18 @@ pub fn error_code(e: &str) -> &'static str {
     }
 }
 
+/// Keep a device's `last_command_error` and say whether it needs publishing:
+/// when it changed, and the first time since the plugin started — core kept
+/// the one from before.
+fn error_changed(
+    held: &mut HashMap<String, Option<String>>,
+    hc_id: &str,
+    now: &Option<String>,
+) -> bool {
+    let before = held.insert(hc_id.to_string(), now.clone());
+    before.as_ref() != Some(now)
+}
+
 /// Say how a command went: on the device (`last_command_error`, null once
 /// one succeeds), as `cmd/result`, and as a `plugin_command_result` event.
 pub async fn report(s: &Shared, hc_id: &str, operation: &str, result: Result<(), String>) {
@@ -715,11 +727,7 @@ pub async fn report(s: &Shared, hc_id: &str, operation: &str, result: Result<(),
         warn!(hc_id, operation, error = %e, "Command failed");
     }
     let now = result.as_ref().err().cloned();
-    let changed = {
-        let mut held = lock(&s.last_errors);
-        let before = held.insert(hc_id.to_string(), now.clone());
-        before.flatten() != now
-    };
+    let changed = error_changed(&mut lock(&s.last_errors), hc_id, &now);
     if changed {
         let _ = s
             .publisher
@@ -978,6 +986,20 @@ mod tests {
             error_code("YoLink said no (010200: params is not valid)"),
             "rejected"
         );
+    }
+
+    /// core keeps `last_command_error` across a restart of the plugin. The
+    /// first command after a start says it, so an error from before the
+    /// restart is cleared by the next success instead of staying for good.
+    #[test]
+    fn the_first_result_after_a_restart_says_the_error() {
+        let mut held = HashMap::new();
+        assert!(error_changed(&mut held, "yolink.a", &None), "said once");
+        assert!(!error_changed(&mut held, "yolink.a", &None), "not again");
+        let e = Some("The hub is busy".to_string());
+        assert!(error_changed(&mut held, "yolink.a", &e));
+        assert!(!error_changed(&mut held, "yolink.a", &e));
+        assert!(error_changed(&mut held, "yolink.a", &None));
     }
 
     #[test]
