@@ -196,6 +196,9 @@ pub fn config_descriptor() -> serde_json::Value {
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Config {
+    /// Optional: every value in it has a default, and a config missing the
+    /// section header must not stop the plugin before it can say why.
+    #[serde(default)]
     pub homecore: HomeCoreSection,
     #[serde(default)]
     pub logging: LoggingSection,
@@ -229,9 +232,25 @@ pub struct HomeCoreSection {
     pub broker_host: String,
     #[serde(default = "default_broker_port")]
     pub broker_port: u16,
+    #[serde(default = "default_plugin_id")]
     pub plugin_id: String,
     #[serde(default)]
     pub password: String,
+}
+
+fn default_plugin_id() -> String {
+    PACKAGE.into()
+}
+
+impl Default for HomeCoreSection {
+    fn default() -> Self {
+        Self {
+            broker_host: default_broker_host(),
+            broker_port: default_broker_port(),
+            plugin_id: default_plugin_id(),
+            password: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -413,6 +432,20 @@ mod tests {
             missing.is_empty(),
             "config fields missing from the descriptor: {missing:?}"
         );
+    }
+
+    /// Every value in `[homecore]` has a working default, so a config
+    /// without the section (an editor that wrote only the fields its form
+    /// covers) must still load — hc-zwave spent an hour in a restart loop
+    /// over exactly this.
+    #[test]
+    fn a_config_without_the_homecore_section_still_loads() {
+        let cfg: Config = toml::from_str("").expect("[homecore] must be optional");
+        assert_eq!(cfg.homecore.plugin_id, PACKAGE);
+        assert_eq!(cfg.homecore.broker_host, "127.0.0.1");
+        assert_eq!(cfg.homecore.broker_port, 1883);
+        let cfg: Config = toml::from_str("[homecore]\nbroker_port = 1884\n").unwrap();
+        assert_eq!((cfg.homecore.plugin_id.as_str(), cfg.homecore.broker_port), (PACKAGE, 1884));
     }
 
     #[test]
