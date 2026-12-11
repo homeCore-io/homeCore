@@ -315,8 +315,13 @@ async fn run(
     while let Some((device_id, payload)) = rx.recv().await {
         let ctx = ctx.clone();
         tokio::spawn(async move {
-            if let Err(e) = host::command(&ctx, &device_id, &payload).await {
-                host::report_failure(&ctx, &device_id, &e).await;
+            match host::command(&ctx, &device_id, &payload).await {
+                Ok(host::Done::Echoed) => {}
+                Ok(host::Done::Unsaid) => {
+                    let ok = plugin_sdk_rs::CommandResult::ok();
+                    let _ = ctx.publisher.publish_command_result(&device_id, &ok).await;
+                }
+                Err(e) => host::report_failure(&ctx, &device_id, &e).await,
             }
         });
     }

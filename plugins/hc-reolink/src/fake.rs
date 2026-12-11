@@ -94,6 +94,10 @@ fn answer(c: &Value, st: &Mutex<State>, token: Option<&str>) -> Value {
             ok(json!({ "Token": { "name": t, "leaseTime": 3600 } }))
         }
         "Logout" => ok(json!({ "rspCode": 200 })),
+        "PtzCtrl" => {
+            st.lock().unwrap().sent.push(c["param"].clone());
+            ok(json!({ "rspCode": 200 }))
+        }
         "AudioAlarmPlay" => {
             let mut s = st.lock().unwrap();
             let p = &c["param"];

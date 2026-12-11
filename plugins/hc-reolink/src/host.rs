@@ -1063,8 +1063,19 @@ fn list(items: &[&str]) -> String {
     }
 }
 
+/// How a command that worked is confirmed to core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Done {
+    /// By state published for it, carrying its correlation.
+    Echoed,
+    /// By nothing it changed: a `cmd/result` says it worked (a snapshot, a
+    /// turn). Once this plugin has sent any `cmd/result`, core waits for one
+    /// or the other for every command.
+    Unsaid,
+}
+
 /// Carry out a command for one of this plugin's devices.
-pub async fn command(ctx: &Ctx, device_id: &str, payload: &Value) -> Result<()> {
+pub async fn command(ctx: &Ctx, device_id: &str, payload: &Value) -> Result<Done> {
     let t = ctx
         .targets
         .lock()
@@ -1106,14 +1117,18 @@ pub async fn command(ctx: &Ctx, device_id: &str, payload: &Value) -> Result<()> 
                     l.bright = bright;
                 }
             }
+            Ok(Done::Echoed)
         }
+        // Its `on`, published with the command (`Sirens::report`).
         Kind::Siren => {
             ctx.sirens.command(h, t.channel, device_id, payload).await?;
+            Ok(Done::Echoed)
         }
         Kind::Camera => match action {
             Some("take_snapshot") => {
                 let cam = cam_of(h, &t.camera).await?;
                 snapshot(ctx, h, &cam).await?;
+                Ok(Done::Unsaid)
             }
             Some("ptz_move") => {
                 let dir = payload["direction"].as_str().unwrap_or_default();
@@ -1125,6 +1140,7 @@ pub async fn command(ctx: &Ctx, device_id: &str, payload: &Value) -> Result<()> 
                 h.api.one(api::ptz(t.channel, op, 32, None)).await?;
                 tokio::time::sleep(Duration::from_millis(ms)).await;
                 h.api.one(api::ptz(t.channel, "Stop", 32, None)).await?;
+                Ok(Done::Unsaid)
             }
             Some("goto_preset") => {
                 let id = payload["preset"]
@@ -1134,6 +1150,7 @@ pub async fn command(ctx: &Ctx, device_id: &str, payload: &Value) -> Result<()> 
                 h.api
                     .one(api::ptz(t.channel, "ToPos", 32, Some(id as u32)))
                     .await?;
+                Ok(Done::Unsaid)
             }
             Some(other) => anyhow::bail!("unknown action: {other}"),
             None => {
@@ -1149,10 +1166,10 @@ pub async fn command(ctx: &Ctx, device_id: &str, payload: &Value) -> Result<()> 
                     p.plugin_id(),
                 )
                 .await?;
+                Ok(Done::Echoed)
             }
         },
     }
-    Ok(())
 }
 
 /// What a spotlight command asks: on or off, and the level to light at.
@@ -1509,6 +1526,40 @@ mod tests {
             assert!(!events_unsupported(&[refused(-1, "x")], &mut n));
         }
         assert!(events_unsupported(&[refused(-1, "x")], &mut n));
+    }
+
+    /// A command that worked and changed nothing the camera reports (a turn,
+    /// a preset) is said to have worked: once the plugin has sent any
+    /// `cmd/result`, core would otherwise call it timed out.
+    #[tokio::test]
+    async fn a_command_that_worked_unseen_is_said_to_have() {
+        let fake = crate::fake::FakeReolink::start().await;
+        let ctx = bare_ctx(None);
+        let entry = serde_json::from_value(json!({
+            "id": "drive", "address": fake.addr, "password": "pw", "https": false
+        }))
+        .unwrap();
+        let host = Host::new(entry).unwrap();
+        ctx.targets.lock().unwrap().insert(
+            "reolink.c1234".into(),
+            Target {
+                host: host.clone(),
+                channel: 0,
+                camera: "reolink.c1234".into(),
+                kind: Kind::Camera,
+            },
+        );
+        for cmd in [
+            json!({ "action": "goto_preset", "preset": 2 }),
+            json!({ "action": "ptz_move", "direction": "left", "duration_ms": 100 }),
+        ] {
+            assert_eq!(
+                command(&ctx, "reolink.c1234", &cmd).await.unwrap(),
+                Done::Unsaid,
+                "{cmd}"
+            );
+        }
+        assert_eq!(fake.sent()[0]["op"], "ToPos");
     }
 
     #[test]
