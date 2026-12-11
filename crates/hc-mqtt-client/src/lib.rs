@@ -388,6 +388,11 @@ mod reconnect_tests {
 
     /// Read one MQTT packet: its type nibble, discarding its body.
     async fn read_packet(sock: &mut tokio::net::TcpStream) -> std::io::Result<u8> {
+        Ok(read_packet_body(sock).await?.0)
+    }
+
+    /// Read one MQTT packet: its type nibble and its body.
+    async fn read_packet_body(sock: &mut tokio::net::TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
         let first = sock.read_u8().await?;
         let (mut len, mut shift) = (0usize, 0);
         loop {
@@ -400,7 +405,60 @@ mod reconnect_tests {
         }
         let mut body = vec![0; len];
         sock.read_exact(&mut body).await?;
-        Ok(first >> 4)
+        Ok((first >> 4, body))
+    }
+
+    /// Pins today's behaviour, which is open (see the hunt5 report): a
+    /// command published while the broker is away waits in the client's
+    /// queue, with nothing saying when it was made, and goes out as soon as
+    /// the broker is back, however long that took. A toggle sent during a
+    /// minutes-long outage flips the light minutes later. Change this test
+    /// with the fix.
+    #[tokio::test]
+    async fn a_command_made_while_the_broker_is_away_goes_out_when_it_returns() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (client, _rx) = MqttClient::new(MqttClientConfig {
+            broker_port: port,
+            client_id: "test.core".into(),
+            ..Default::default()
+        });
+        let handle = client.publish_handle();
+        // The broker is away: connections are refused.
+        drop(listener);
+        let run = tokio::spawn(client.run());
+        // The command is queued, not refused, and the caller is told it went.
+        handle
+            .publish_command("hue.lamp", br#"{"on":"toggle"}"#.to_vec())
+            .await
+            .unwrap();
+        let made = std::time::Instant::now();
+        // The outage goes on (a few seconds here; minutes in the house).
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let broker = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            assert_eq!(read_packet(&mut sock).await.unwrap(), 1, "CONNECT");
+            sock.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
+            loop {
+                let (kind, body) = read_packet_body(&mut sock).await.unwrap();
+                if kind == 3 {
+                    let len = u16::from_be_bytes([body[0], body[1]]) as usize;
+                    return String::from_utf8(body[2..2 + len].to_vec()).unwrap();
+                }
+            }
+        });
+        let topic = tokio::time::timeout(std::time::Duration::from_secs(10), broker)
+            .await
+            .expect("the queued command never went out")
+            .unwrap();
+        run.abort();
+        assert_eq!(topic, "homecore/devices/hue/lamp/cmd");
+        assert!(
+            made.elapsed() >= std::time::Duration::from_secs(3),
+            "sent late"
+        );
     }
 
     /// Publishes made while the broker was away fill the client's request
