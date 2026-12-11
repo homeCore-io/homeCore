@@ -77,6 +77,8 @@ pub enum Rejection {
     HoldTooLong { hours: i64 },
     /// A mode name that is not one of the three.
     UnknownMode(String),
+    /// A hold's end that isn't a time, is past, or is too far away.
+    BadHoldEnd(String),
 }
 
 impl std::fmt::Display for Rejection {
@@ -94,6 +96,11 @@ impl std::fmt::Display for Rejection {
             Self::HoldTooLong { hours } => write!(
                 f,
                 "NuHeat allows a hold of at most {MAX_HOLD_HOURS} hours; {hours} was asked for"
+            ),
+            Self::BadHoldEnd(end) => write!(
+                f,
+                "a hold's end must be a time within the next {MAX_HOLD_HOURS} hours, \
+                 such as 2026-11-02T06:00:00Z; {end:?} isn't"
             ),
             Self::UnknownMode(m) => {
                 write!(
@@ -197,11 +204,10 @@ pub fn interpret(
             )?;
             // An explicit `hold_until` wins over an hour count: a rule that
             // computes a wake-up time knows something the default does not.
-            let hold_until = payload
-                .get("hold_until")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or(hold_until);
+            let hold_until = match payload.get("hold_until").and_then(Value::as_str) {
+                Some(end) => Some(hold_end_asked(end, now)?),
+                None => hold_until,
+            };
             Ok(Intent::Hold {
                 celsius,
                 hold_until,
@@ -253,6 +259,21 @@ fn hold_deadline(
             .format("%Y-%m-%dT%H:%M:%SZ")
             .to_string(),
     ))
+}
+
+/// A hold's end as a command gave it → the UTC instant NuHeat wants, held to
+/// the same rule as an hour count: ahead, and at most [`MAX_HOLD_HOURS`] away.
+fn hold_end_asked(
+    raw: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<String, Rejection> {
+    let end = chrono::DateTime::parse_from_rfc3339(raw.trim())
+        .map_err(|_| Rejection::BadHoldEnd(raw.to_string()))?
+        .with_timezone(&chrono::Utc);
+    if end <= now || end > now + chrono::Duration::hours(MAX_HOLD_HOURS) {
+        return Err(Rejection::BadHoldEnd(raw.to_string()));
+    }
+    Ok(end.format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
 /// First of `keys` that holds a number.
@@ -666,6 +687,37 @@ mod tests {
                 hold_until: Some("2026-09-05T06:00:00Z".into())
             }
         );
+    }
+
+    /// An explicit end is held to what an hour count is: a time NuHeat
+    /// takes (UTC, `Z`), ahead, and at most 23 hours away. Passed on as it
+    /// came, "tomorrow" or a time with an offset reached NuHeat, which
+    /// answered a bare 400 that said only "NuHeat unreachable".
+    #[test]
+    fn an_explicit_deadline_is_a_time_nuheat_takes() {
+        let hold = |until: &str| {
+            interpret(
+                &json!({"schedule_mode": "hold", "setpoint": 23.0, "hold_until": until}),
+                ctx(),
+                at(),
+            )
+        };
+        assert_eq!(
+            hold("2026-09-04T18:00:00+02:00"),
+            Ok(Intent::Hold {
+                celsius: 23.0,
+                hold_until: Some("2026-09-04T16:00:00Z".into())
+            })
+        );
+        assert!(matches!(hold("tomorrow"), Err(Rejection::BadHoldEnd(_))));
+        assert!(matches!(
+            hold("2026-09-04T11:00:00Z"),
+            Err(Rejection::BadHoldEnd(_))
+        ));
+        assert!(matches!(
+            hold("2026-09-05T12:00:00Z"),
+            Err(Rejection::BadHoldEnd(_))
+        ));
     }
 
     #[test]
