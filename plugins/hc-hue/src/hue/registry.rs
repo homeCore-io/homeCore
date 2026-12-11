@@ -414,6 +414,13 @@ impl HueRegistry {
         true
     }
 
+    /// Forget the schema said for a sensor, so it is said again: a
+    /// registration lets core put its catalog's schema for the type in its
+    /// place.
+    pub fn forget_aux_schema(&mut self, device_id: &str) {
+        self.aux_schema_attrs.remove(device_id);
+    }
+
     /// Forget what has already been published, without forgetting the
     /// bindings that make commands work.
     ///

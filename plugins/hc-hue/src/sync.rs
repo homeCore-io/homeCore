@@ -218,7 +218,7 @@ pub async fn refresh_bridge_state(
                 }
                 published_group_ids.insert(group.device_id.clone());
 
-                if registry.ensure_group(&group) {
+                if group_registration_due(registry, &group) {
                     publisher
                         .register_device_detailed(
                             &group.device_id,
@@ -363,11 +363,19 @@ pub async fn refresh_bridge_state(
                 stale_publish_ids.insert(previous_publish_device_id);
             }
 
-            if (upsert.newly_seen || binding_changed)
+            let registration = aux_registration_specs.get(&publish_device_id);
+            let renamed = aux_renamed(
+                registry,
+                &publish_device_id,
+                registration
+                    .map(|spec| spec.name.as_str())
+                    .unwrap_or(aux.name.as_str()),
+                aux.area.as_deref(),
+            );
+            if (upsert.newly_seen || binding_changed || renamed)
                 && registered_publish_ids.insert(publish_device_id.clone())
                 && !registry.is_primary_device_id(&publish_device_id)
             {
-                let registration = aux_registration_specs.get(&publish_device_id);
                 publisher
                     .register_device_detailed(
                         &publish_device_id,
@@ -390,6 +398,9 @@ pub async fn refresh_bridge_state(
                             .as_ref(),
                     )
                     .await?;
+                // A registration can put core's catalog schema for the type
+                // in place of this one's: say it again below.
+                registry.forget_aux_schema(&publish_device_id);
                 debug!(device_id = %publish_device_id, name = %aux.name, kind = %aux.resource_type, "Registered Hue auxiliary device");
             }
 
@@ -530,6 +541,26 @@ fn previous_aux_ids(
 // so core renames it (rules, history, scenes) to the new one.
 fn previously(previous_id: String) -> DeviceHardware {
     DeviceHardware::new().previously(previous_id)
+}
+
+/// Whether a room's or zone's grouped light is to be registered: first seen,
+/// or renamed or moved since it was.
+fn group_registration_due(registry: &mut HueRegistry, group: &HueGroupedLight) -> bool {
+    let renamed = registry.renamed(&group.device_id, &group.name, group.area.as_deref());
+    registry.ensure_group(group) || renamed
+}
+
+/// Whether a sensor or switch was renamed, or moved to another room, since
+/// it was registered. A light, room or scene it is compacted onto answers
+/// for itself.
+fn aux_renamed(
+    registry: &mut HueRegistry,
+    publish_device_id: &str,
+    name: &str,
+    area: Option<&str>,
+) -> bool {
+    !registry.is_primary_device_id(publish_device_id)
+        && registry.renamed(publish_device_id, name, area)
 }
 
 /// A light's full state with the scene it shows, if any.
@@ -2112,6 +2143,73 @@ mod tests {
             EventApplyOutcome::Ignored {
                 reason: "recognized_no_patch_or_device".to_string()
             }
+        );
+    }
+
+    /// A room renamed in the Hue app is registered again under its new name
+    /// and area, as a light or a scene is. It kept the old one until the
+    /// plugin restarted.
+    #[test]
+    fn a_renamed_room_is_registered_again() {
+        let mut registry = HueRegistry::default();
+        let mut group = crate::hue::models::HueGroupedLight::sample();
+        assert!(group_registration_due(&mut registry, &group), "first seen");
+        assert!(!group_registration_due(&mut registry, &group), "unchanged");
+        group.name = "Lounge".into();
+        group.area = Some("lounge".into());
+        assert!(group_registration_due(&mut registry, &group), "renamed");
+        assert!(!group_registration_due(&mut registry, &group), "said once");
+    }
+
+    /// A sensor renamed or moved to another room in the Hue app is registered
+    /// again. A facet compacted onto a light never speaks for the light.
+    #[test]
+    fn a_renamed_sensor_is_registered_again_but_never_renames_a_light() {
+        let mut registry = HueRegistry::default();
+        let sensor = "hue.b1_m1";
+        assert!(!aux_renamed(
+            &mut registry,
+            sensor,
+            "Hall sensor",
+            Some("hall")
+        ));
+        assert!(!aux_renamed(
+            &mut registry,
+            sensor,
+            "Hall sensor",
+            Some("hall")
+        ));
+        assert!(aux_renamed(
+            &mut registry,
+            sensor,
+            "Hall sensor",
+            Some("landing")
+        ));
+        assert!(aux_renamed(
+            &mut registry,
+            sensor,
+            "Landing sensor",
+            Some("landing")
+        ));
+        assert!(!aux_renamed(
+            &mut registry,
+            sensor,
+            "Landing sensor",
+            Some("landing")
+        ));
+
+        let light = crate::hue::models::HueLight::sample();
+        registry.ensure_light(&light);
+        registry.renamed(&light.device_id, &light.name, light.area.as_deref());
+        assert!(!aux_renamed(
+            &mut registry,
+            &light.device_id,
+            "Battery",
+            None
+        ));
+        assert!(
+            !registry.renamed(&light.device_id, &light.name, light.area.as_deref()),
+            "the light's own name is left as it was"
         );
     }
 
