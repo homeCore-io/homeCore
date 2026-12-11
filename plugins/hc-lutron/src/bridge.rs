@@ -31,6 +31,9 @@ const REPEATER_AWAY: &str = "The Main Repeater is not connected, so this was not
 /// for the person running the house.
 type Outcome = Result<(), (&'static str, String)>;
 
+/// A hold timer ran out: the keypad, the button, and which press it timed.
+type HoldFired = (u32, u32, u64);
+
 fn invalid(words: impl Into<String>) -> Outcome {
     Err(("invalid_params", words.into()))
 }
@@ -62,7 +65,9 @@ pub struct Bridge {
     /// (main_repeater_id, button_component) → scene index
     repeater_button_to_scene: HashMap<(u32, u32), usize>,
     /// Active hold timers: (keypad_integration_id, button_component) → cancel sender
-    hold_timers: HashMap<(u32, u32), oneshot::Sender<()>>,
+    hold_timers: HashMap<(u32, u32), (u64, oneshot::Sender<()>)>,
+    /// Presses counted, so a hold timer names the press it belongs to.
+    presses: u64,
     publisher: DevicePublisher,
     lutron_cfg: LutronConfig,
     global_fade: f64,
@@ -125,6 +130,7 @@ impl Bridge {
             time_clocks: tc_list,
             hc_to_tc,
             hold_timers: HashMap::new(),
+            presses: 0,
             publisher,
             lutron_cfg,
             global_fade,
@@ -328,7 +334,7 @@ impl Bridge {
         self.query_all_states(&write_tx).await;
 
         // Channel for hold timer fire events: (keypad_id, button_component)
-        let (hold_tx, mut hold_rx) = mpsc::channel::<(u32, u32)>(32);
+        let (hold_tx, mut hold_rx) = mpsc::channel::<HoldFired>(32);
 
         // Whether the repeater is still there: a half-open connection
         // otherwise looks connected for ~15 minutes.
@@ -369,8 +375,8 @@ impl Bridge {
                 }
 
                 // ── Hold timer fired ──────────────────────────────────────
-                Some((keypad_id, button)) = hold_rx.recv() => {
-                    self.handle_hold_event(keypad_id, button).await;
+                Some(fired) = hold_rx.recv() => {
+                    self.handle_hold_event(fired).await;
                 }
 
                 // ── Keepalive heartbeat ───────────────────────────────────
@@ -396,7 +402,7 @@ impl Bridge {
         &mut self,
         msg: LipMessage,
         write_tx: &mpsc::Sender<String>,
-        hold_tx: &mpsc::Sender<(u32, u32)>,
+        hold_tx: &mpsc::Sender<HoldFired>,
     ) {
         match msg {
             LipMessage::Output {
@@ -467,7 +473,7 @@ impl Bridge {
         integration_id: u32,
         component: u32,
         action: DeviceAction,
-        hold_tx: &mpsc::Sender<(u32, u32)>,
+        hold_tx: &mpsc::Sender<HoldFired>,
     ) {
         // Check for phantom scene LED events on the main repeater.
         // These arrive as ~DEVICE,{repeater_id},{led_component},9,{state}.
@@ -580,14 +586,16 @@ impl Bridge {
 
                 // Start software hold timer (fires if button is not released within threshold)
                 let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+                self.presses += 1;
+                let press = self.presses;
                 self.hold_timers
-                    .insert((integration_id, component), cancel_tx);
+                    .insert((integration_id, component), (press, cancel_tx));
                 let tx = hold_tx.clone();
                 let threshold = self.hold_threshold_ms;
                 tokio::spawn(async move {
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_millis(threshold)) => {
-                            let _ = tx.send((integration_id, component)).await;
+                            let _ = tx.send((integration_id, component, press)).await;
                         }
                         _ = cancel_rx => {}
                     }
@@ -596,7 +604,7 @@ impl Bridge {
 
             DeviceAction::Release => {
                 // Cancel hold timer (press was short)
-                if let Some(cancel) = self.hold_timers.remove(&(integration_id, component)) {
+                if let Some((_, cancel)) = self.hold_timers.remove(&(integration_id, component)) {
                     let _ = cancel.send(());
                 }
                 let attr = format!("button_{component}");
@@ -607,7 +615,7 @@ impl Bridge {
 
             DeviceAction::DoubleClick => {
                 // Cancel any pending hold timer
-                if let Some(cancel) = self.hold_timers.remove(&(integration_id, component)) {
+                if let Some((_, cancel)) = self.hold_timers.remove(&(integration_id, component)) {
                     let _ = cancel.send(());
                 }
                 let attr = format!("button_{component}");
@@ -643,10 +651,19 @@ impl Bridge {
         }
     }
 
-    async fn handle_hold_event(&mut self, keypad_id: u32, button: u32) {
-        // Timer has fired — the hold_timers entry was already removed when the spawn
-        // completed; clean up in case it wasn't (e.g. button never released)
-        self.hold_timers.remove(&(keypad_id, button));
+    async fn handle_hold_event(&mut self, (keypad_id, button, press): HoldFired) {
+        // Only the timer of the press still down holds it. A fire queued
+        // while the loop was busy may arrive after the release (the entry is
+        // gone) or after a newer press of the same button (another entry).
+        match self.hold_timers.get(&(keypad_id, button)) {
+            Some((current, _)) if *current == press => {
+                self.hold_timers.remove(&(keypad_id, button));
+            }
+            _ => {
+                debug!(keypad_id, button, "A hold for a press already over");
+                return;
+            }
+        }
 
         if let Some(dev) = self.devices.get(&keypad_id) {
             let hc_id = dev.hc_id.clone();
@@ -1634,6 +1651,50 @@ mod session_tests {
         for k in ["pushed", "held", "released", "double_tapped"] {
             assert!(schema["attributes"].get(k).is_some(), "{k}");
         }
+    }
+
+    /// **A hold after the release.** A hold timer that ran out while the
+    /// loop was busy (a press_button's 100 ms, a scene's) queued its "hold",
+    /// and a release read first left the button reading `hold`, the held
+    /// automation running for a button already let go. Likewise the timer of
+    /// an earlier press of the same button must not hold a newer one.
+    #[tokio::test]
+    async fn a_hold_that_arrives_after_its_release_is_ignored() {
+        let mut keypad = device(72, "Hall keypad", DeviceKind::Keypad);
+        keypad.all_buttons = vec![1, 2, 3];
+        let (mut b, published, ids) = bridge("plugin.lutron-hold", 1, vec![keypad]).await;
+        let (hold_tx, mut hold_rx) = mpsc::channel(8);
+        b.lutron_cfg.hold_threshold_ms = 50;
+        b.hold_threshold_ms = 50;
+
+        // Pressed; its timer runs out; the release is read before the fire.
+        b.handle_device_event(72, 2, DeviceAction::Press, &hold_tx).await;
+        let fired = hold_rx.recv().await.unwrap();
+        b.handle_device_event(72, 2, DeviceAction::Release, &hold_tx)
+            .await;
+        b.handle_hold_event(fired).await;
+
+        // Pressed again; the first press's timer fire arriving now is stale.
+        b.handle_device_event(72, 2, DeviceAction::Press, &hold_tx).await;
+        b.handle_hold_event(fired).await;
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let partials = published.json_on(&ids[0], "state/partial");
+        assert!(
+            !partials.iter().any(|v| v["button_2"] == "hold"),
+            "{partials:?}"
+        );
+        // The second press's own timer still holds it.
+        let second = hold_rx.recv().await.unwrap();
+        b.handle_hold_event(second).await;
+        assert!(
+            published
+                .until(2, |p| p
+                    .json_on(&ids[0], "state/partial")
+                    .iter()
+                    .any(|v| v["button_2"] == "hold"))
+                .await
+        );
     }
 
     /// The repeater going away left every load "online": homeCore showed
