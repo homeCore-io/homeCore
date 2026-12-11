@@ -677,6 +677,7 @@ async fn watch(ctx: &Arc<Ctx>, host: &Arc<Host>) -> Result<()> {
     let every = Duration::from_secs(ctx.cfg.poll_secs.max(1));
     let mut ticks: u64 = 0;
     let mut use_events = true;
+    let mut events_refused = 0;
     let mut since = Duration::ZERO;
     loop {
         tokio::time::sleep(every).await;
@@ -723,7 +724,7 @@ async fn watch(ctx: &Arc<Ctx>, host: &Arc<Host>) -> Result<()> {
                 .map(|ch| api::cmd("GetEvents", json!({ "channel": ch })))
                 .collect();
             let r = host.api.call(&cmds).await?;
-            if r.iter().all(|x| x.is_err()) {
+            if events_unsupported(&r, &mut events_refused) {
                 // Older firmware: the pair from now on.
                 use_events = false;
                 continue;
@@ -749,6 +750,28 @@ async fn watch(ctx: &Arc<Ctx>, host: &Arc<Host>) -> Result<()> {
             json!({ "ok": true, "watching": channels.len() }),
         );
     }
+}
+
+/// Rounds of `GetEvents` all refused, for no reason that says it isn't
+/// there, before it is given up all the same.
+const EVENTS_REFUSED_ROUNDS: u32 = 3;
+
+/// Whether the answers to `GetEvents` say the firmware hasn't it: every one
+/// refused as not supported, or every one refused `EVENTS_REFUSED_ROUNDS`
+/// rounds in a row (`refused` counts them). A moment's refusal is not
+/// enough: the older pair has no doorbell.
+fn events_unsupported(r: &[std::result::Result<Value, api::ApiError>], refused: &mut u32) -> bool {
+    if r.is_empty() || r.iter().any(|x| x.is_ok()) {
+        *refused = 0;
+        return false;
+    }
+    let not_there = r.iter().all(|x| {
+        x.as_ref()
+            .err()
+            .is_some_and(|e| e.rsp_code == -9 || e.detail.contains("not support"))
+    });
+    *refused += 1;
+    not_there || *refused >= EVENTS_REFUSED_ROUNDS
 }
 
 /// Events by push, for as long as the plugin runs: connect, sign in,
@@ -1426,6 +1449,43 @@ mod tests {
         .await;
         assert!(took.is_ok(), "the event waited on its snapshot");
         assert_eq!(host.cams.lock().await[0].seen, motion);
+    }
+
+    /// Only firmware without `GetEvents` moves to the older pair, which has
+    /// no doorbell: a moment's refusal (a busy NVR, a session to renew)
+    /// mustn't leave a doorbell's presses unseen until it reconnects.
+    #[test]
+    fn only_firmware_without_get_events_gives_it_up() {
+        let refused = |code: i64, detail: &str| {
+            Err(api::ApiError {
+                rsp_code: code,
+                detail: detail.into(),
+            })
+        };
+        let mut n = 0;
+        assert!(events_unsupported(&[refused(-9, "not support")], &mut n));
+        let mut n = 0;
+        assert!(events_unsupported(
+            &[refused(-9, "not support"), refused(-9, "not support")],
+            &mut n
+        ));
+        let mut n = 0;
+        assert!(!events_unsupported(&[refused(-17, "rcv failed")], &mut n));
+        assert!(!events_unsupported(&[refused(-6, "please login first")], &mut n));
+        // An answer in between starts the count again.
+        assert!(!events_unsupported(&[Ok(json!({}))], &mut n));
+        assert!(!events_unsupported(&[refused(-17, "rcv failed")], &mut n));
+        assert!(!events_unsupported(
+            &[refused(-9, "not support"), Ok(json!({}))],
+            &mut n
+        ));
+        assert!(!events_unsupported(&[], &mut n));
+        // Refused, whatever the reason, round after round: given up.
+        let mut n = 0;
+        for _ in 1..EVENTS_REFUSED_ROUNDS {
+            assert!(!events_unsupported(&[refused(-1, "x")], &mut n));
+        }
+        assert!(events_unsupported(&[refused(-1, "x")], &mut n));
     }
 
     #[test]
