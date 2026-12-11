@@ -1295,7 +1295,9 @@ impl Controller {
             if t.entering_off && t.attempts >= 3 {
                 t.entering_off = false;
             }
-            if w && t.on_since.is_none() {
+            // Turning on a switch not known to be on starts a run now; an
+            // `on_since` kept from the last run is not this one.
+            if w && (t.on_since.is_none() || now_on != Some(true)) {
                 t.on_since = Some(now);
             }
             if !w && observed.is_none() {
@@ -3306,5 +3308,30 @@ actuator_device_id = "den_ac"
         assert_eq!(results(&fx), vec![("hvac_mode".to_string(), None)]);
         assert_eq!(c.t("g").cfg.mode, "heat");
         assert_eq!(c.t("g").cfg.max_run_secs(), 4 * 3600);
+    }
+
+    /// A run remembered from the last run (homeCore restarted while the
+    /// heater ran) is not this run: turning on a switch that hasn't said
+    /// it is on starts the clock now, so the longest run isn't tripped at once.
+    #[test]
+    fn a_remembered_run_does_not_trip_the_longest_run_after_a_restart() {
+        let mut c = house();
+        c.apply_learned(
+            &json!({"runtime": {"garage": {
+                "on_since": "2026-10-21T09:00:00Z", "reason": "heating"}}}),
+            at(0),
+        );
+        temp(&mut c, "garage_temp", 3.0, 0);
+        c.start(at(0));
+        assert_eq!(sent(&c.take_effects(), "heater"), [true]);
+        switch(&mut c, "heater", true, 2);
+        c.tick(at(12));
+        let fx = c.take_effects();
+        assert!(sent(&fx, "heater").is_empty(), "{:?}", cmds(&fx));
+        assert!(!c.t("garage").max_run_tripped);
+        // …and it still trips 4 h on.
+        temp(&mut c, "garage_temp", 3.0, 4 * 3600);
+        c.tick(at(4 * 3600 + 5));
+        assert_eq!(sent(&c.take_effects(), "heater"), [false]);
     }
 }
