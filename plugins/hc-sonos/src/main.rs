@@ -382,11 +382,21 @@ fn ask(
     if tx.try_send(make(reply_tx)).is_err() {
         return serde_json::json!({ "status": "error", "error": "the plugin is busy; try again" });
     }
-    std::thread::spawn(move || reply_rx.blocking_recv())
-        .join()
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_else(|| serde_json::json!({ "status": "error", "error": "the plugin stopped before answering" }))
+    // The wait holds this runtime thread, and the bridge answering is a task
+    // that needs one: on a runtime with one thread (a container given one
+    // CPU), or with every thread waiting like this, it never ran.
+    // `block_in_place` hands this thread's other work to another first.
+    let wait = move || std::thread::spawn(move || reply_rx.blocking_recv()).join();
+    let multi_thread = tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    let answer = if multi_thread {
+        tokio::task::block_in_place(wait)
+    } else {
+        wait()
+    };
+    answer.ok().and_then(Result::ok).unwrap_or_else(
+        || serde_json::json!({ "status": "error", "error": "the plugin stopped before answering" }),
+    )
 }
 
 /// Note that somebody asked for a rediscovery, now.
@@ -595,5 +605,54 @@ fn capabilities_manifest() -> plugin_sdk_rs::types::Capabilities {
             },
         ],
         api_scopes: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod ask_tests {
+    use super::*;
+
+    /// An action that asks the bridge runs on one of the runtime's threads,
+    /// as the SDK runs it, and the bridge is a task on the same runtime,
+    /// waiting for a request. The answer has to come back: waiting must not
+    /// hold the thread the bridge needs.
+    fn answered_on(workers: usize) -> bool {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (req_tx, mut req_rx) = mpsc::channel::<bridge::Request>(8);
+        rt.spawn(async move {
+            while let Some(req) = req_rx.recv().await {
+                if let bridge::Request::RefreshCatalog { reply } = req {
+                    let _ = reply.send(serde_json::json!({ "status": "ok" }));
+                }
+            }
+        });
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        rt.spawn(async move {
+            // Let the bridge go idle on its channel first.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let answer = ask(&req_tx, |reply| bridge::Request::RefreshCatalog { reply });
+            let _ = done_tx.send(answer);
+        });
+        let answered = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .is_ok_and(|a| a["status"] == "ok");
+        rt.shutdown_background();
+        answered
+    }
+
+    #[test]
+    fn an_action_asking_the_bridge_is_answered_on_one_thread() {
+        assert!(answered_on(1));
+    }
+
+    #[test]
+    fn an_action_asking_the_bridge_is_answered_on_several_threads() {
+        for _ in 0..20 {
+            assert!(answered_on(4));
+        }
     }
 }
