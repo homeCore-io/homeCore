@@ -546,15 +546,11 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
         };
         let code = format!("place_not_found_{}", e.id);
         let mut why = String::new();
-        let found = locations::resolve_patiently(
-            e,
-            &cache,
-            &http,
-            &shared.cfg.geocoding_url,
-            [],
-            |err| why = err.to_string(),
-        )
-        .await;
+        let found =
+            locations::resolve_patiently(e, &cache, &http, &shared.cfg.geocoding_url, [], |err| {
+                why = err.to_string()
+            })
+            .await;
         let Some((lat, lon, country)) = found else {
             notices.raise(
                 PluginNotice::warning(code.clone(), format!("Can't place {}: {why}", e.name))
@@ -897,7 +893,10 @@ mod place_tests {
         );
         s.drop_ended("weather.home", now).await;
         let said = s.said.lock().unwrap()["weather.home"].clone();
-        assert_eq!(said.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), vec!["on"]);
+        assert_eq!(
+            said.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            vec!["on"]
+        );
         let state = s.state.lock().unwrap()["weather.home"].clone();
         assert_eq!(state["alert_count"], json!(1));
     }

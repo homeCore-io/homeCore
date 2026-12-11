@@ -263,10 +263,7 @@ fn hold_deadline(
 
 /// A hold's end as a command gave it → the UTC instant NuHeat wants, held to
 /// the same rule as an hour count: ahead, and at most [`MAX_HOLD_HOURS`] away.
-fn hold_end_asked(
-    raw: &str,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<String, Rejection> {
+fn hold_end_asked(raw: &str, now: chrono::DateTime<chrono::Utc>) -> Result<String, Rejection> {
     let end = chrono::DateTime::parse_from_rfc3339(raw.trim())
         .map_err(|_| Rejection::BadHoldEnd(raw.to_string()))?
         .with_timezone(&chrono::Utc);

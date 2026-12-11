@@ -470,7 +470,11 @@ impl Runtime {
     }
 
     async fn say(&self, device_id: &str, said: CommandResult) {
-        if let Err(e) = self.publisher.publish_command_result(device_id, &said).await {
+        if let Err(e) = self
+            .publisher
+            .publish_command_result(device_id, &said)
+            .await
+        {
             debug!(device_id, error = %e, "Could not publish the command result");
         }
     }

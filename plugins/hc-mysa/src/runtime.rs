@@ -536,7 +536,11 @@ impl Runtime {
     }
 
     async fn say(&self, device_id: &str, said: CommandResult) {
-        if let Err(e) = self.publisher.publish_command_result(device_id, &said).await {
+        if let Err(e) = self
+            .publisher
+            .publish_command_result(device_id, &said)
+            .await
+        {
             debug!(device_id, error = %e, "Could not publish the command result");
         }
     }
@@ -871,7 +875,8 @@ mod tests {
         };
         assert_eq!(k.due(), (true, true), "first: register and describe");
         assert_eq!(k.due(), (false, false), "nothing new");
-        k.caps = Some(serde_json::from_str(&crate::api::fixtures::baseboard_capabilities()).unwrap());
+        k.caps =
+            Some(serde_json::from_str(&crate::api::fixtures::baseboard_capabilities()).unwrap());
         assert_eq!(k.due(), (false, true), "described now: the schema again");
         assert_eq!(k.due(), (false, false));
         let mut unknown = Known::default();
