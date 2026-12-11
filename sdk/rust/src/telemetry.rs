@@ -311,6 +311,9 @@ pub(crate) struct Telemetry {
     pub(crate) subscriptions: crate::sub_acks::Ledger,
     /// Topics the broker refused on this connection.
     refused: Mutex<std::collections::BTreeSet<String>>,
+    /// A refused topic was unsubscribed: the notice is said again on the
+    /// next event, answer or not.
+    refused_forgotten: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -337,10 +340,11 @@ impl Telemetry {
         pending: &VecDeque<rumqttc::Request>,
         notices: &PluginNotices,
     ) {
-        if matches!(
+        let connack = matches!(
             event,
             Ok(rumqttc::Event::Incoming(rumqttc::Packet::ConnAck(_)))
-        ) {
+        );
+        if connack {
             // Every subscription is asked for again on a new connection; the
             // notice stays until their answers say otherwise.
             self.refused
@@ -349,7 +353,8 @@ impl Telemetry {
                 .clear();
         }
         let answers = self.subscriptions.observe(event, pending);
-        if answers.is_empty() {
+        let forgotten = !connack && self.refused_forgotten.swap(false, Ordering::Relaxed);
+        if answers.is_empty() && !forgotten {
             return;
         }
         let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
@@ -373,6 +378,19 @@ impl Telemetry {
             notices.clear(NOTICE_SUBSCRIPTION_REFUSED);
         } else {
             notices.raise(subscription_refused_notice(&refused));
+        }
+    }
+
+    /// The plugin unsubscribed from `topic`: a refusal of it no longer
+    /// matters, and the notice says so on the next event.
+    pub(crate) fn forget_subscription(&self, topic: &str) {
+        let removed = self
+            .refused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(topic);
+        if removed {
+            self.refused_forgotten.store(true, Ordering::Relaxed);
         }
     }
 

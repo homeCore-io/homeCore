@@ -39,7 +39,7 @@ pub fn chunk(cmd: &Value) -> Value {
     else {
         return fail("bad piece");
     };
-    if offset + data.len() as u64 > MAX {
+    if offset.saturating_add(data.len() as u64) > MAX {
         return fail("the file is too large");
     }
     let path = file_for(id);
@@ -92,5 +92,14 @@ mod tests {
             chunk(&json!({"upload_id": "../x", "offset": 0, "data": ""}))["status"],
             "error"
         );
+    }
+
+    /// A piece claiming to go past the end of anything is too large, not a
+    /// sum that overflows.
+    #[test]
+    fn a_piece_at_a_huge_offset_is_too_large() {
+        let id = format!("huge{}", std::process::id());
+        let v = chunk(&json!({"upload_id": id, "offset": u64::MAX, "data": "AA=="}));
+        assert_eq!(v["error"], "the file is too large", "{v}");
     }
 }

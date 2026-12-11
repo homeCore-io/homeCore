@@ -137,6 +137,16 @@ type SubscriptionTracker = Arc<Mutex<HashSet<String>>>;
 /// devices (most plugins). Passed to `run_inner` from `run` / `run_managed`.
 fn noop_state_cb(_device_id: String, _state: Value, _retained: bool) {}
 
+/// Another device's state, as `on_state` is given it: `None` for an empty
+/// payload, which is a retained state cleared because the device is gone —
+/// nothing to pass on, and not a malformed report.
+fn state_payload(payload: &[u8]) -> serde_json::Result<Option<Value>> {
+    if payload.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_slice(payload).map(Some)
+}
+
 /// Inner state of the device tracker. Holds the set of device_ids this
 /// plugin has registered with homeCore plus an optional path to mirror
 /// the set onto disk so it survives plugin restarts.
@@ -1022,6 +1032,8 @@ impl DevicePublisher {
     pub async fn unsubscribe_state(&self, device_id: &str) -> Result<()> {
         let topic_full = hc_types::device_id::device_topic(device_id, "state");
         let topic_partial = hc_types::device_id::device_topic(device_id, "state/partial");
+        self.telemetry.forget_subscription(&topic_full);
+        self.telemetry.forget_subscription(&topic_partial);
         let _ = self.client.unsubscribe(&topic_full).await;
         let _ = self.client.unsubscribe(&topic_partial).await;
         let mut subs = self.subscriptions.lock().unwrap();
@@ -1048,6 +1060,7 @@ impl DevicePublisher {
     /// Remove a subscription added with [`subscribe_availability`].
     pub async fn unsubscribe_availability(&self, device_id: &str) -> Result<()> {
         let topic = hc_types::device_id::device_topic(device_id, "availability");
+        self.telemetry.forget_subscription(&topic);
         let _ = self.client.unsubscribe(&topic).await;
         self.subscriptions.lock().unwrap().remove(&topic);
         Ok(())
@@ -1071,6 +1084,7 @@ impl DevicePublisher {
     /// Remove a subscription added with [`subscribe_schema`].
     pub async fn unsubscribe_schema(&self, device_id: &str) -> Result<()> {
         let topic = hc_types::device_id::device_topic(device_id, "schema");
+        self.telemetry.forget_subscription(&topic);
         let _ = self.client.unsubscribe(&topic).await;
         self.subscriptions.lock().unwrap().remove(&topic);
         Ok(())
@@ -2247,6 +2261,8 @@ impl PluginClient {
     pub async fn unsubscribe_state(&self, device_id: &str) -> Result<()> {
         let topic_full = hc_types::device_id::device_topic(device_id, "state");
         let topic_partial = hc_types::device_id::device_topic(device_id, "state/partial");
+        self.telemetry.forget_subscription(&topic_full);
+        self.telemetry.forget_subscription(&topic_partial);
         let _ = self.client.unsubscribe(&topic_full).await;
         let _ = self.client.unsubscribe(&topic_partial).await;
         let mut subs = self.subscriptions.lock().unwrap();
@@ -2468,14 +2484,15 @@ impl PluginClient {
                             // consumers: both go to the same callback so a
                             // cross-device consumer sees updates between full
                             // pushes.
-                            "state" | "state/partial" => {
-                                match serde_json::from_slice::<Value>(&p.payload) {
-                                    Ok(state) => on_state(device_id, state, p.retain),
-                                    Err(e) => {
-                                        warn!(topic = %p.topic, error = %e, kind = dt.kind, "Non-JSON state payload")
-                                    }
+                            "state" | "state/partial" => match state_payload(&p.payload) {
+                                Ok(Some(state)) => on_state(device_id, state, p.retain),
+                                Ok(None) => {
+                                    debug!(topic = %p.topic, "State cleared: the device is gone")
                                 }
-                            }
+                                Err(e) => {
+                                    warn!(topic = %p.topic, error = %e, kind = dt.kind, "Non-JSON state payload")
+                                }
+                            },
                             _ => {}
                         }
                         continue;
@@ -4415,6 +4432,64 @@ mod robustness_tests {
                 );
             }
             other => panic!("expected a publish, got {other:?}"),
+        }
+    }
+
+    /// An empty retained state is a device that's gone, not a bad report:
+    /// nothing for `on_state`, and no warning.
+    #[test]
+    fn an_empty_state_is_a_cleared_device_not_bad_json() {
+        assert!(matches!(state_payload(b""), Ok(None)));
+        assert_eq!(
+            state_payload(br#"{"on":true}"#).unwrap(),
+            Some(json!({"on": true}))
+        );
+        assert!(state_payload(b"on").is_err());
+    }
+
+    /// A refused subscription the plugin then drops is no longer one: the
+    /// `subscription_refused` notice goes with it.
+    #[tokio::test]
+    async fn an_unsubscribed_refused_topic_takes_its_notice_with_it() {
+        use rumqttc::{ConnAck, ConnectReturnCode, Event, Outgoing, SubAck, SubscribeReasonCode};
+        let refused_codes = |n: &PluginNotices| {
+            n.current()
+                .iter()
+                .filter(|x| x.code == telemetry::NOTICE_SUBSCRIPTION_REFUSED)
+                .count()
+        };
+        for availability in [false, true] {
+            let (tx, _rx) = flume::unbounded();
+            let mut p = DevicePublisher::test_instance("plugin.test");
+            p.client = AsyncClient::from_senders(tx);
+            let notices = PluginNotices::test_instance();
+            let none = std::collections::VecDeque::new();
+            let seen = |e: Result<Event, rumqttc::ConnectionError>| {
+                p.telemetry.on_subscriptions(&e, &none, &notices)
+            };
+            seen(Ok(Event::Incoming(Packet::ConnAck(ConnAck {
+                session_present: false,
+                code: ConnectReturnCode::Success,
+            }))));
+            if availability {
+                p.subscribe_availability("light.a").await.unwrap();
+            } else {
+                p.subscribe_state("light.a").await.unwrap();
+            }
+            seen(Ok(Event::Outgoing(Outgoing::Subscribe(1))));
+            seen(Ok(Event::Incoming(Packet::SubAck(SubAck::new(
+                1,
+                vec![SubscribeReasonCode::Failure],
+            )))));
+            assert_eq!(refused_codes(&notices), 1);
+
+            if availability {
+                p.unsubscribe_availability("light.a").await.unwrap();
+            } else {
+                p.unsubscribe_state("light.a").await.unwrap();
+            }
+            seen(Ok(Event::Outgoing(Outgoing::Unsubscribe(2))));
+            assert_eq!(refused_codes(&notices), 0, "availability: {availability}");
         }
     }
 }
