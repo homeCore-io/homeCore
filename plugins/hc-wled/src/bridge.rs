@@ -118,9 +118,13 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
                 .get_presets()
                 .await
                 .context("the controller's presets couldn't be read, so nothing was saved")?;
-            let at = slot("slot")
-                .or_else(|| presets::free_slot(&file))
-                .context("every preset slot is taken")?;
+            let at = match cmd.get("slot").filter(|v| !v.is_null()) {
+                Some(v) => v
+                    .as_u64()
+                    .filter(|s| (1..=250).contains(s))
+                    .with_context(|| format!("{v} isn't a preset slot (1–250)"))?,
+                None => presets::free_slot(&file).context("every preset slot is taken")?,
+            };
             let name = cmd
                 .get("name")
                 .and_then(Value::as_str)
@@ -651,6 +655,34 @@ mod tests {
             wled.got_at("POST", "/upload")
         );
         assert!(wled.got_at("POST", "/json/state").is_empty());
+    }
+
+    /// WLED's slots are 1–250; 0 is its scratch slot. A playlist asked for
+    /// anywhere else is refused, not written where WLED never lists it.
+    #[tokio::test]
+    async fn a_playlist_goes_only_in_a_preset_slot() {
+        let wled = crate::fake::FakeWled::start().await;
+        wled.answer("GET", "/presets.json", 200, "{\"0\":{},\"1\":{\"n\":\"One\"}}");
+        wled.answer("POST", "/upload", 200, "");
+        let (rt, dev) = one_controller(&wled.host);
+        for slot in [0, 251] {
+            let cmd = json!({
+                "action": "save_playlist", "slot": slot, "name": "Evening",
+                "playlist": {"steps": [{"preset_id": 1}]}
+            });
+            let e = handle_command(&rt, &dev, &cmd).await.unwrap_err();
+            assert!(e.to_string().contains("1–250"), "{e}");
+        }
+        assert!(wled.got_at("POST", "/upload").is_empty());
+        // A slot that is one is written, the rest of the file kept.
+        let cmd = json!({
+            "action": "save_playlist", "slot": 7, "name": "Evening",
+            "playlist": {"steps": [{"preset_id": 1}]}
+        });
+        handle_command(&rt, &dev, &cmd).await.unwrap();
+        let up = wled.got_at("POST", "/upload");
+        assert_eq!(up.len(), 1);
+        assert!(up[0].text().contains("\"One\"") && up[0].text().contains("Evening"));
     }
 
     #[tokio::test]
