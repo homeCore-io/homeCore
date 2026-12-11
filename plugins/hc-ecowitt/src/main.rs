@@ -175,49 +175,13 @@ async fn try_start(
         )
         .await?
         .with_capabilities(capabilities_manifest(cfg.ecowitt.listen_port))
-        .with_custom_handler(move |cmd| {
-            let action = cmd["action"].as_str()?.to_string();
-            if action == "republish_devices" {
-                force_for_mgmt.store(true, std::sync::atomic::Ordering::Relaxed);
-                return Some(serde_json::json!({
-                    "status": "ok",
-                    "note": "Every device is described again on the gateway's next report.",
-                }));
-            }
-            let cmd_owned = cmd.clone();
-            let gateway = std::sync::Arc::clone(&gateway_for_mgmt);
-            let manual = manual_hosts.clone();
-            let cache_path = cache_path_for_handler.clone();
-            let password = gateway_password.clone();
-            let action_for_err = action.clone();
-            // Bridge the SDK's sync custom_handler signature to async
-            // work via a one-shot tokio runtime (same pattern as
-            // hc-hue + hc-wled).
-            let result = std::thread::spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .ok()?;
-                rt.block_on(async move {
-                    run_action(
-                        &action,
-                        &cmd_owned,
-                        gateway,
-                        &manual,
-                        &cache_path,
-                        &password,
-                    )
-                    .await
-                })
-            })
-            .join()
-            .ok()
-            .flatten();
-            result.or(Some(serde_json::json!({
-                "status": "error",
-                "error": format!("action '{action_for_err}' failed or is unknown"),
-            })))
-        });
+        .with_async_handler(action_handler(ActionContext {
+            force_republish: force_for_mgmt,
+            gateway: gateway_for_mgmt,
+            manual_hosts,
+            cache_path: cache_path_for_handler,
+            gateway_password,
+        }));
 
     // Streaming action: set_custom_server. Auto-detect + POST +
     // possible GET fallback can stack up past the 5s management
@@ -842,6 +806,59 @@ fn capabilities_manifest(listen_port: u16) -> plugin_sdk_rs::types::Capabilities
             },
         ],
         api_scopes: Vec::new(),
+    }
+}
+
+/// What the plugin's own actions need, captured once at startup.
+#[derive(Clone)]
+struct ActionContext {
+    /// Set by `republish_devices`, read once by the registry.
+    force_republish: Arc<std::sync::atomic::AtomicBool>,
+    gateway: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    manual_hosts: Vec<String>,
+    cache_path: std::path::PathBuf,
+    gateway_password: String,
+}
+
+/// The management handler for the plugin's own actions.
+fn action_handler(
+    ctx: ActionContext,
+) -> impl Fn(&serde_json::Value) -> Option<plugin_sdk_rs::AsyncActionFuture> + Send + Sync + 'static
+{
+    move |cmd| {
+        let action = cmd["action"].as_str()?.to_string();
+        if action == "republish_devices" {
+            ctx.force_republish
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return Some(Box::pin(async {
+                serde_json::json!({
+                    "status": "ok",
+                    "note": "Every device is described again on the gateway's next report.",
+                })
+            }));
+        }
+        // Answered on the SDK's task for this request, waiting on the
+        // runtime: it used to block a runtime thread (a thread and a runtime
+        // of its own, joined) for as long as the gateway took.
+        let cmd = cmd.clone();
+        let ctx = ctx.clone();
+        Some(Box::pin(async move {
+            run_action(
+                &action,
+                &cmd,
+                ctx.gateway,
+                &ctx.manual_hosts,
+                &ctx.cache_path,
+                &ctx.gateway_password,
+            )
+            .await
+            .unwrap_or_else(|| {
+                serde_json::json!({
+                    "status": "error",
+                    "error": format!("action '{action}' failed or is unknown"),
+                })
+            })
+        }))
     }
 }
 
@@ -1902,5 +1919,51 @@ mod manifest_tests {
                 HTTP_CLIENT_MS
             );
         }
+    }
+
+    /// A stand-in gateway on loopback: answers every request with `{"ok":1}`.
+    async fn fake_gateway() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"ok":1}"#;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        addr.to_string()
+    }
+
+    /// An action that talks to the gateway waits on the runtime, not on a
+    /// thread of it: answered on a single-threaded runtime, the stand-in
+    /// gateway on that same runtime still gets to answer. A handler that
+    /// blocked its thread until the gateway replied left nothing to run the
+    /// reply (or anything else on that worker) for up to the 8 s timeout.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_gateway_action_does_not_block_the_runtime() {
+        let host = fake_gateway().await;
+        let dir = std::env::temp_dir().join(format!("hc-ecowitt-test-{}", std::process::id()));
+        let handler = action_handler(ActionContext {
+            force_republish: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            gateway: Arc::new(std::sync::Mutex::new(None)),
+            manual_hosts: Vec::new(),
+            cache_path: dir.join(".cached-gateway-ip"),
+            gateway_password: String::new(),
+        });
+        let cmd = serde_json::json!({ "action": "get_gateway_info", "host": host });
+        let reply = tokio::time::timeout(Duration::from_secs(4), handler(&cmd).unwrap())
+            .await
+            .expect("answered");
+        assert_eq!(reply["status"], "ok", "{reply}");
+        assert_eq!(reply["info"]["ok"], 1);
     }
 }
