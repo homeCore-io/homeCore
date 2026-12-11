@@ -206,13 +206,14 @@ fn made_by_us(textname: Option<&str>) -> bool {
     textname.is_some_and(|t| t.starts_with(MADE_BY_US))
 }
 
-/// The client id a login is pinned to: its own name, for a plugin or a
-/// runtime (every SDK connects as its plugin id); none for a device login,
-/// which connects with whatever id the device has.
+/// The client id a login is pinned to: its own name, for a plugin (every SDK
+/// connects as its plugin id). None for a runtime, whose key check connects
+/// as `<runtime>.keycheck` so as never to knock the runtime itself off, nor
+/// for a device login, which connects with whatever id the device has.
 fn pinned_client_id(user: &str, kind: Kind) -> Option<&str> {
     match kind {
-        Kind::Plugin | Kind::Runtime => Some(user),
-        Kind::DeviceLogin => None,
+        Kind::Plugin => Some(user),
+        Kind::Runtime | Kind::DeviceLogin => None,
     }
 }
 
@@ -1342,12 +1343,13 @@ mod tests {
     /// it can't push another plugin off by connecting as it. A device keeps
     /// whatever id it has.
     #[test]
-    fn plugin_and_runtime_logins_are_pinned_to_their_own_client_id() {
+    fn plugin_logins_are_pinned_to_their_own_client_id() {
         let mut broker = broker_with_minted_logins();
         broker.reconcile(&[("plugin.hue", "huepw")]);
         let id = |u: &str| broker.clients[u]["clientid"].clone();
         assert_eq!(id("plugin.hue"), "plugin.hue");
-        assert_eq!(id("plugin.rt1"), "plugin.rt1");
+        // A runtime isn't: its key check connects as `<runtime>.keycheck`.
+        assert!(id("plugin.rt1").is_null());
         assert!(id("tasmota-plug").is_null());
 
         // A login made before pinning is pinned at the next start, once.
