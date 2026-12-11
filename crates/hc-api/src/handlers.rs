@@ -5401,6 +5401,18 @@ impl InstalledPublishers {
             .or_else(|| self.known.contains(id).then(|| id.to_string()))
     }
 
+    /// The installed or placed copies of `package` under other ids.
+    fn copies_of(&self, package: &str) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .packages
+            .iter()
+            .filter(|(id, p)| *p == package && *id != package)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
     /// Whether `id` is, or was, in use.
     fn taken(&self, id: &str) -> bool {
         self.records.contains_key(id)
@@ -5507,10 +5519,12 @@ pub async fn install_plugin(
             let installed_of = |id: &str| installed.of(id);
             let package_of = |id: &str| installed.package_of(id);
             let taken = |id: &str| installed.taken(id) || configs.exists(id);
+            let copies = |p: &str| installed.copies_of(p);
             let known = crate::plugin_install::Instances {
                 installed: &installed_of,
                 package_of: &package_of,
                 taken: &taken,
+                copies: &copies,
             };
             choose_instance(
                 package,

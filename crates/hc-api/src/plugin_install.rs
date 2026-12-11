@@ -219,6 +219,9 @@ pub struct Instances<'a> {
     /// config file. A copy never reuses one, since a removed plugin's
     /// device ids are never reused either.
     pub taken: &'a dyn Fn(&str) -> bool,
+    /// The installed copies of a package under other ids (`plugin.mcp-2`
+    /// of `plugin.mcp`).
+    pub copies: &'a dyn Fn(&str) -> Vec<String>,
 }
 
 /// The id a package installs under.
@@ -292,6 +295,26 @@ fn choose_any_instance(
             // `plugin.hello_node`): beside it, never over it.
             if (known.package_of)(package).is_some_and(|p| p != package) {
                 return new_copy();
+            }
+            // A package that runs once, not under its own id but as a copy
+            // made before it said so (`plugin.mcp-2`, the first removed):
+            // that copy is the one, updated rather than joined by another.
+            if single && (known.package_of)(package).is_none() {
+                match (known.copies)(package).as_slice() {
+                    [] => {}
+                    [only] => {
+                        check_publisher(only, &(known.installed)(only), offered, replace)?;
+                        return Ok(only.clone());
+                    }
+                    several => {
+                        return Err(InstanceRefused(format!(
+                            "{package} runs once per homeCore, and copies of it are installed \
+                             ({}): remove all but one, or update one by name",
+                            several.join(", ")
+                        ))
+                        .into())
+                    }
+                }
             }
             match check_publisher(package, &(known.installed)(package), offered, replace) {
                 Ok(()) => Ok(package.to_string()),
@@ -812,7 +835,67 @@ mod tests {
             installed,
             package_of,
             taken,
+            copies: &|_| Vec::new(),
         }
+    }
+
+    /// `plugin.mcp-2` was installed before the package said it runs once,
+    /// and `plugin.mcp` was removed since. Installing the package again
+    /// updates that copy instead of putting a second beside it.
+    #[test]
+    fn a_package_that_runs_once_updates_the_copy_already_there() {
+        let ours = InstallOrigin::registry("plugin.mcp", "prod-1");
+        let theirs = InstallOrigin::registry("plugin.mcp", "acme-1");
+        let copies_there = std::cell::RefCell::new(vec!["plugin.mcp-2".to_string()]);
+        let installed = |id: &str| {
+            if copies_there.borrow().iter().any(|c| c == id) {
+                Installed::Pinned("prod-1".into())
+            } else {
+                Installed::Nothing
+            }
+        };
+        let package_of = |id: &str| {
+            copies_there
+                .borrow()
+                .iter()
+                .any(|c| c == id)
+                .then(|| "plugin.mcp".to_string())
+        };
+        let taken = |id: &str| id == "plugin.mcp" || package_of(id).is_some();
+        let copies = |p: &str| {
+            if p == "plugin.mcp" {
+                copies_there.borrow().clone()
+            } else {
+                Vec::new()
+            }
+        };
+        let k = Instances {
+            installed: &installed,
+            package_of: &package_of,
+            taken: &taken,
+            copies: &copies,
+        };
+        let choose = |single, offered: &InstallOrigin| {
+            choose_instance(
+                "plugin.mcp",
+                &InstallAs::Default,
+                single,
+                &k,
+                offered,
+                false,
+            )
+            .map_err(|e| e.to_string())
+        };
+        assert_eq!(choose(true, &ours).unwrap(), "plugin.mcp-2");
+        // From someone else: refused, as over the package's own id.
+        assert!(choose(true, &theirs).is_err());
+        // A package that may run more than once is installed as before.
+        assert_eq!(choose(false, &ours).unwrap(), "plugin.mcp");
+        // Two copies: which one is the operator's to say.
+        copies_there.borrow_mut().push("plugin.mcp-3".into());
+        assert!(choose(true, &ours)
+            .unwrap_err()
+            .contains("plugin.mcp-2, plugin.mcp-3"));
     }
 
     #[test]
