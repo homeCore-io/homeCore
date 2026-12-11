@@ -674,10 +674,12 @@ pub async fn apply_eventstream_update(
         });
     }
 
-    if applied_any {
-        Ok(EventApplyOutcome::Applied)
-    } else if let Some(reason) = refresh_reason {
+    // A refresh asked for by any event of the batch is still owed when
+    // another's patch was applied.
+    if let Some(reason) = refresh_reason {
         Ok(EventApplyOutcome::NeedsRefresh { reason })
+    } else if applied_any {
+        Ok(EventApplyOutcome::Applied)
     } else {
         Ok(EventApplyOutcome::Ignored {
             reason: ignored_reason.unwrap_or_else(|| "empty_event_payload".to_string()),
@@ -2210,6 +2212,32 @@ mod tests {
         assert!(
             !registry.renamed(&light.device_id, &light.name, light.area.as_deref()),
             "the light's own name is left as it was"
+        );
+    }
+
+    /// The bridge sends several events in one message. A lamp deleted (or a
+    /// scene added, or a room renamed) next to a light's update still needs
+    /// the bridge read: the light's patch being applied used to swallow the
+    /// refresh, and the change waited for the next resync.
+    #[tokio::test]
+    async fn a_refresh_asked_for_in_a_batch_is_not_lost_to_an_applied_event() {
+        let publisher = dummy_publisher();
+        let mut registry = HueRegistry::default();
+        registry.ensure_light(&crate::hue::models::HueLight::sample());
+        let payload = json!([
+            { "type": "update", "data": [ { "type": "light", "id": "l1" } ] },
+            { "type": "delete", "data": [ { "type": "light", "id": "l2" } ] }
+        ]);
+
+        let outcome = apply_eventstream_update(&publisher, &mut registry, "b1", &payload)
+            .await
+            .expect("eventstream update");
+
+        assert_eq!(
+            outcome,
+            EventApplyOutcome::NeedsRefresh {
+                reason: "resource_delete".to_string()
+            }
         );
     }
 
