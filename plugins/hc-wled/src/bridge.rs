@@ -55,12 +55,22 @@ pub async fn run(rt: Runtime, mut cmd_rx: mpsc::Receiver<(String, Value)>) {
         let rt = rt.clone();
         tokio::spawn(async move {
             debug!(hc_id = %dev.device_id, cmd = ?cmd, "Executing command");
-            if let Err(e) = handle_command(&rt, &dev, &cmd).await {
-                warn!(hc_id = %dev.device_id, error = %e, "Command failed");
-                // Said, so the rule run or person that sent it learns now. A
-                // command that worked is confirmed by the state published
-                // for it (`publish_now`).
-                let said = plugin_sdk_rs::CommandResult::failed(error_code(&e), format!("{e:#}"));
+            // Said, so the rule run or person that sent it learns now. A
+            // command that worked is confirmed by the state published for it
+            // (`publish_now`) where there is one; once this plugin has sent a
+            // `cmd/result`, core waits for one of the two for every command.
+            let said = match handle_command(&rt, &dev, &cmd).await {
+                Ok(Done::Echoed) => None,
+                Ok(Done::Unsaid) => Some(plugin_sdk_rs::CommandResult::ok()),
+                Err(e) => {
+                    warn!(hc_id = %dev.device_id, error = %e, "Command failed");
+                    Some(plugin_sdk_rs::CommandResult::failed(
+                        error_code(&e),
+                        format!("{e:#}"),
+                    ))
+                }
+            };
+            if let Some(said) = said {
                 if let Err(e) = rt
                     .publisher
                     .publish_command_result(&dev.device_id, &said)
@@ -70,6 +80,25 @@ pub async fn run(rt: Runtime, mut cmd_rx: mpsc::Receiver<(String, Value)>) {
                 }
             }
         });
+    }
+}
+
+/// How a command that worked is confirmed to core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Done {
+    /// By state published for it, carrying its correlation.
+    Echoed,
+    /// By nothing yet: a `cmd/result` says it worked.
+    Unsaid,
+}
+
+impl Done {
+    fn from_echo(echoed: bool) -> Self {
+        if echoed {
+            Done::Echoed
+        } else {
+            Done::Unsaid
+        }
     }
 }
 
@@ -103,11 +132,11 @@ pub fn error_code(e: &anyhow::Error) -> &'static str {
 }
 
 /// Publish the controller's state, as it is now, with where the change came
-/// from when a command caused it.
-async fn publish_now(rt: &Runtime, dev: &DeviceConfig, cause: Option<&Value>) {
+/// from when a command caused it. Whether it was published.
+async fn publish_now(rt: &Runtime, dev: &DeviceConfig, cause: Option<&Value>) -> bool {
     let client = WledClient::new(&dev.host);
     let Ok((st, info)) = client.get_state_info().await else {
-        return;
+        return false;
     };
     let attrs = state::attributes(&st, info.as_ref());
     let r = match cause {
@@ -127,13 +156,14 @@ async fn publish_now(rt: &Runtime, dev: &DeviceConfig, cause: Option<&Value>) {
                 .await
         }
     };
-    if let Err(e) = r {
+    if let Err(e) = &r {
         warn!(hc_id = %dev.device_id, error = %e, "Failed to publish state");
     }
+    r.is_ok()
 }
 
 /// One command, of any kind.
-async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result<()> {
+async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result<Done> {
     let client = WledClient::new(&dev.host);
     let action = cmd.get("action").and_then(Value::as_str);
     let slot = |k: &str| cmd.get(k).and_then(Value::as_u64);
@@ -148,7 +178,7 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
             let rt = rt.clone();
             let dev = dev.clone();
             tokio::spawn(async move { install(&rt, &dev, version).await });
-            return Ok(());
+            return Ok(Done::Unsaid);
         }
         // Both rewrite presets.json rather than "save" through the state:
         // WLED applies a request's `seg` before it saves the preset, so a
@@ -184,9 +214,9 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
                     if start {
                         client.post_state(&json!({ "ps": at })).await?;
                     }
-                    publish_now(rt, dev, Some(cmd)).await;
+                    let echoed = publish_now(rt, dev, Some(cmd)).await;
                     rt.wake(&dev.device_id);
-                    return Ok(());
+                    return Ok(Done::from_echo(echoed));
                 }
                 Err(e) => {
                     warn!(hc_id = %dev.device_id, error = %e, "presets.json can't be written; saving through the state, which starts it");
@@ -223,7 +253,7 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
             match rewrite_presets(dev, &file).await {
                 Ok(()) => {
                     rt.wake(&dev.device_id);
-                    return Ok(());
+                    return Ok(Done::Unsaid);
                 }
                 Err(e) => {
                     warn!(hc_id = %dev.device_id, error = %e, "presets.json can't be written; renaming through the state, which applies it");
@@ -240,7 +270,7 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
             }
             controller::apply_settings(&dev.host, &json!({ "def": def })).await?;
             rt.wake(&dev.device_id);
-            return Ok(());
+            return Ok(Done::Unsaid);
         }
         Some("restart") => {
             rt.expect_restart(&dev.device_id);
@@ -286,7 +316,7 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
                 if let Some(on) = def.get("on") {
                     said["power_on"] = on.clone();
                 }
-                let _ = rt
+                let echoed = rt
                     .publisher
                     .publish_state_partial_for_command(
                         &dev.device_id,
@@ -294,7 +324,8 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
                         cmd,
                         rt.publisher.plugin_id(),
                     )
-                    .await;
+                    .await
+                    .is_ok();
                 rt.wake(&dev.device_id);
                 let says_more = cmd.as_object().is_some_and(|o| {
                     o.keys().any(|k| {
@@ -302,7 +333,7 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
                     })
                 });
                 if !says_more {
-                    return Ok(());
+                    return Ok(Done::from_echo(echoed));
                 }
             }
             let strip = if command::needs_state(cmd) || is_identify(cmd) {
@@ -343,15 +374,15 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
     let presets_changed = body.get("psave").is_some() || body.get("pdel").is_some();
     client.post_state(&body).await?;
     if body.get("rb").is_some() {
-        return Ok(());
+        return Ok(Done::Unsaid);
     }
-    publish_now(rt, dev, Some(cmd)).await;
+    let echoed = publish_now(rt, dev, Some(cmd)).await;
     if presets_changed {
         // WLED writes the file after answering; give it a moment.
         tokio::time::sleep(Duration::from_millis(800)).await;
         rt.wake(&dev.device_id);
     }
-    Ok(())
+    Ok(Done::from_echo(echoed))
 }
 
 /// Replace the controller's presets file.
@@ -371,7 +402,7 @@ async fn identify(
     client: &WledClient,
     strip: &Strip,
     cmd: &Value,
-) -> Result<()> {
+) -> Result<Done> {
     let before = client.get_state().await.ok();
     let flash = command::build(&json!({ "identify": true }), strip).context("identify")?;
     client.post_state(&flash).await?;
@@ -389,8 +420,7 @@ async fn identify(
         let back = json!({ "on": b["on"], "bri": b["bri"], "seg": segs });
         client.post_state(&back).await?;
     }
-    publish_now(rt, dev, Some(cmd)).await;
-    Ok(())
+    Ok(Done::from_echo(publish_now(rt, dev, Some(cmd)).await))
 }
 
 /// Install firmware `version` (the newest on offer when left out): back up,
@@ -907,6 +937,33 @@ mod tests {
         // Once a second at most, not as fast as it can.
         let asked = wled.got_at("GET", "/json/si").len();
         assert!(asked <= 2, "asked {asked} times in 300 ms");
+    }
+
+    /// A command that worked with no state published for it (a restart, a
+    /// setting, an install begun, a rename) is said to have worked: once
+    /// this plugin has sent any `cmd/result`, core waits for one or the
+    /// other for every command, and would call these timed out.
+    #[tokio::test]
+    async fn a_command_that_worked_unseen_is_said_to_have() {
+        let wled = crate::fake::FakeWled::start().await;
+        wled.answer("POST", "/json/state", 200, "{\"success\":true}");
+        wled.answer("POST", "/json/cfg", 200, "{\"success\":true}");
+        wled.answer("GET", "/presets.json", 200, "{\"0\":{},\"3\":{\"n\":\"Three\"}}");
+        wled.answer("POST", "/upload", 200, "");
+        let (rt, dev) = one_controller(&wled.host);
+        for cmd in [
+            json!({"action": "restart"}),
+            json!({"action": "set_power_on_preset", "preset_id": 3}),
+            json!({"action": "rename_preset", "preset_id": 3, "name": "Drei"}),
+            // Its state can't be read back (the fake has no /json/si).
+            json!({"on": true}),
+        ] {
+            assert_eq!(
+                handle_command(&rt, &dev, &cmd).await.unwrap(),
+                Done::Unsaid,
+                "{cmd}"
+            );
+        }
     }
 
     /// A controller that turns a command down fails it, as one not there.
