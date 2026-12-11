@@ -935,6 +935,24 @@ pub async fn forget_node(s: &Shared, node_id: u32) -> Result<()> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&node_id);
+    // What was said and sent on it goes too: a new device given this node
+    // number starts with none of it.
+    s.alerts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&device_id);
+    s.last_errors
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&device_id);
+    s.recent
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&node_id);
+    s.alarm_types
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&node_id);
     let plugin_id = s.publisher.plugin_id().to_string();
     s.publisher
         .unregister_device(&plugin_id, &device_id)
@@ -1866,6 +1884,37 @@ mod tests {
                 "{cmd}: {said:?}"
             );
         }
+    }
+
+    /// A node that leaves takes what the plugin remembered of it with it. Its
+    /// alerts stayed: a new device given the same node number had the old
+    /// one's "Overloaded" said on it at its first publish, and nothing it
+    /// reported would ever clear it if it had no Power Management.
+    #[test]
+    fn a_node_that_leaves_takes_its_alerts_with_it() {
+        let s = shared();
+        s.net().nodes.insert(5, node(json!({ "nodeId": 5 })));
+        s.alerts
+            .lock()
+            .unwrap()
+            .insert("zwave.5".into(), vec!["overload".into()]);
+        s.last_errors
+            .lock()
+            .unwrap()
+            .insert("zwave.5".into(), Some("on: the device did not do it".into()));
+        s.recent
+            .lock()
+            .unwrap()
+            .insert(5, (json!({ "on": true }), vec!["on".into()], Instant::now()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _ = rt.block_on(forget_node(&s, 5));
+        assert!(s.net().nodes.is_empty());
+        assert!(s.alerts.lock().unwrap().get("zwave.5").is_none());
+        assert!(s.last_errors.lock().unwrap().get("zwave.5").is_none());
+        assert!(s.recent.lock().unwrap().get(&5).is_none());
     }
 
     fn shared() -> Arc<Shared> {
