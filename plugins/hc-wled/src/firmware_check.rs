@@ -18,6 +18,10 @@ use crate::runtime::Runtime;
 static RELEASES: Mutex<Option<HashMap<String, (Instant, Value)>>> = Mutex::new(None);
 const KEEP: Duration = Duration::from_secs(3600);
 
+/// Longer than any install takes — a backup, a download, sending the file
+/// and three minutes for it to come back are under ten.
+const INSTALL_GIVEN_UP_AFTER: Duration = Duration::from_secs(15 * 60);
+
 async fn releases(repo: &str, fresh: bool) -> Option<Value> {
     if !fresh {
         if let Some((at, v)) = RELEASES
@@ -61,6 +65,18 @@ pub async fn refresh(rt: &Runtime, hc_id: &str, info: &Value, check: bool) {
     {
         let mut all = rt.firmware.lock().unwrap();
         let st = all.entry(hc_id.to_string()).or_default();
+        // One begun and never ended (the screen sending a file was closed
+        // first): over, and said to have failed.
+        if st.installing.is_some()
+            && st
+                .installing_since
+                .is_none_or(|t| t.elapsed() > INSTALL_GIVEN_UP_AFTER)
+        {
+            st.installing = None;
+            st.installing_since = None;
+            st.state = Some("failed".into());
+            st.failure = Some("nothing was heard of how the install ended".into());
+        }
         if st.installing.is_none() {
             st.installed = ver;
         }
@@ -106,4 +122,55 @@ pub async fn check_now(rt: &Runtime, hc_id: &str, host: &str) -> Result<(), Stri
     refresh(rt, hc_id, &info, true).await;
     rt.publish_firmware(hc_id).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An install from a file is begun and ended by the screen that sends
+    /// the file (`firmware_file_begin`, `firmware_file_end`). A screen closed
+    /// between the two never ends it: "Installing firmware" must not stay an
+    /// alert, and every later install refused, until the plugin restarts.
+    #[tokio::test]
+    async fn an_install_never_heard_from_again_ends_as_failed() {
+        let cfg: crate::config::WledConfig = toml::from_str(
+            "[wled]\nfirmware_check_hours = 0\n[[devices]]\nhost = \"192.0.2.10\"\nhc_id = \"20500d54366c\"\nname = \"Porch\"\n",
+        )
+        .unwrap();
+        let rt = Runtime::new(
+            cfg,
+            "",
+            plugin_sdk_rs::DevicePublisher::test_instance("plugin.wled"),
+            plugin_sdk_rs::PluginNotices::test_instance(),
+        );
+        let id = "wled.20500d54366c";
+        let info = serde_json::json!({"ver": "16.0.1", "release": "ESP32", "repo": "wled/WLED"});
+        let begin = |ago: Duration| {
+            let mut all = rt.firmware.lock().unwrap();
+            let s = all.entry(id.to_string()).or_default();
+            s.installed = Some("16.0.0".into());
+            s.installing = Some("16.0.1".into());
+            s.state = Some("installing".into());
+            s.installing_since = Instant::now().checked_sub(ago);
+        };
+        let topics = || -> Vec<String> {
+            rt.firmware.lock().unwrap()[id]
+                .alerts()
+                .into_iter()
+                .map(|a| a.topic)
+                .collect()
+        };
+        // Under way: still installing.
+        begin(Duration::from_secs(120));
+        refresh(&rt, id, &info, false).await;
+        assert_eq!(topics(), ["firmware_updating"]);
+        // Long past what an install takes: over, and said to have failed.
+        begin(Duration::from_secs(3600));
+        refresh(&rt, id, &info, false).await;
+        assert_eq!(topics(), ["firmware_update_failed"]);
+        let s = rt.firmware.lock().unwrap()[id].clone();
+        assert!(s.installing.is_none());
+        assert_eq!(s.installed.as_deref(), Some("16.0.1"));
+    }
 }

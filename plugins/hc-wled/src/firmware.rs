@@ -167,6 +167,8 @@ pub struct Status {
     /// `installing` while it runs; `failed` after one that didn't take.
     pub state: Option<String>,
     pub installing: Option<String>,
+    /// When the install under way began.
+    pub installing_since: Option<std::time::Instant>,
     pub failure: Option<String>,
     pub checked_at: Option<String>,
 }

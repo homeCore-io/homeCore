@@ -435,6 +435,7 @@ async fn install(rt: &Runtime, dev: &DeviceConfig, version: Option<String>) {
         }
         set(&|s| {
             s.installing = Some(offer.version.clone());
+            s.installing_since = Some(std::time::Instant::now());
             s.state = Some("installing".into());
             s.failure = None;
         });

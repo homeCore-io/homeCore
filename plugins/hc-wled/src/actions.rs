@@ -741,6 +741,7 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                 let mut all = rt.firmware.lock().unwrap();
                 let s = all.entry(dev.device_id.clone()).or_default();
                 s.installing = Some(version);
+                s.installing_since = Some(std::time::Instant::now());
                 s.state = Some("installing".into());
                 s.failure = None;
             }
