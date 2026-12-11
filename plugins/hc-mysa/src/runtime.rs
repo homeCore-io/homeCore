@@ -24,7 +24,7 @@
 //! fetch says nothing about which thermostats exist.
 
 use plugin_sdk_rs::types::PluginNotice;
-use plugin_sdk_rs::{DevicePublisher, PluginNotices};
+use plugin_sdk_rs::{CommandResult, DevicePublisher, PluginNotices};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -513,14 +513,50 @@ impl Runtime {
         Ok(caps.published)
     }
 
-    /// Apply one command to one thermostat.
-    pub async fn apply(&self, device_id: &str, payload: &Value) {
+    /// Apply one command to one thermostat, and say how it went on
+    /// `cmd/result`: refused with why, or done. Returns what it said.
+    pub async fn apply(&self, device_id: &str, payload: &Value) -> CommandResult {
+        let said = match self.carry_out(device_id, payload).await {
+            Ok(read_back) => {
+                // Said before the read-back's state, which carries the
+                // command's correlation id: each settles this command, and a
+                // result after it would settle the next one instead.
+                self.say(device_id, CommandResult::ok()).await;
+                if let Some((d, s)) = read_back {
+                    if let Err(e) = self.publish(&d, Some(&s), Some(payload)).await {
+                        warn!(device_id, error = %e, "Could not publish after a command");
+                    }
+                }
+                return CommandResult::ok();
+            }
+            Err(said) => said,
+        };
+        self.say(device_id, said.clone()).await;
+        said
+    }
+
+    async fn say(&self, device_id: &str, said: CommandResult) {
+        if let Err(e) = self.publisher.publish_command_result(device_id, &said).await {
+            debug!(device_id, error = %e, "Could not publish the command result");
+        }
+    }
+
+    /// The writes a command means, sent; then the thermostat read back, when
+    /// it answers.
+    async fn carry_out(
+        &self,
+        device_id: &str,
+        payload: &Value,
+    ) -> Result<Option<(Device, State)>, CommandResult> {
         let Some(id) = self.mysa_id_for(device_id) else {
             warn!(
                 device_id,
                 "Command for a thermostat this plugin does not own"
             );
-            return;
+            return Err(CommandResult::failed(
+                "unknown_device",
+                "This thermostat isn't on the linked Mysa account any more, so nothing was sent.",
+            ));
         };
         let (caps, state, model, name, last_write) = {
             let guard = self.known.lock().expect("known mutex");
@@ -532,7 +568,11 @@ impl Runtime {
                 device_id,
                 "Command before this thermostat's controls are known"
             );
-            return;
+            return Err(CommandResult::failed(
+                "not_ready",
+                "Mysa hasn't said yet what this thermostat can do, so nothing was sent. \
+                 Try again in a minute.",
+            ));
         };
         let writes = match device::interpret(
             payload,
@@ -544,7 +584,10 @@ impl Runtime {
             Ok(w) => w,
             Err(rejection) => {
                 warn!(device_id, %rejection, "Rejected a command");
-                return;
+                return Err(CommandResult::failed(
+                    "rejected",
+                    format!("Not sent: {rejection}."),
+                ));
             }
         };
 
@@ -572,7 +615,18 @@ impl Runtime {
                 error!(device_id, error = %e, "Mysa refused a command");
                 self.raise_for(&e);
                 // No state publish: the thermostat still does the old thing.
-                return;
+                let code = match &e {
+                    CallError::Waiting(_) | CallError::Api(ApiError::RateLimited { .. }) => {
+                        "rate_limited"
+                    }
+                    CallError::Token(_) => "not_signed_in",
+                    CallError::Api(ApiError::Transport(_)) => "unreachable",
+                    CallError::Api(_) => "refused",
+                };
+                return Err(CommandResult::failed(
+                    code,
+                    format!("Mysa didn't take it: {e}."),
+                ));
             }
         }
         self.clear_transport_notices();
@@ -587,18 +641,19 @@ impl Runtime {
             })
             .await
         {
-            Ok(s) => {
-                let d = Device {
+            Ok(s) => Ok(Some((
+                Device {
                     id: id.clone(),
                     name,
                     model,
                     ..Default::default()
-                };
-                if let Err(e) = self.publish(&d, Some(&s), Some(payload)).await {
-                    warn!(device_id, error = %e, "Could not publish after a command");
-                }
+                },
+                s,
+            ))),
+            Err(e) => {
+                debug!(device_id, error = %e, "Could not read back after a command");
+                Ok(None)
             }
-            Err(e) => debug!(device_id, error = %e, "Could not read back after a command"),
         }
     }
 
@@ -821,6 +876,100 @@ mod tests {
         assert_eq!(k.due(), (false, false));
         let mut unknown = Known::default();
         assert_eq!(unknown.due(), (false, false), "nothing to say yet");
+    }
+
+    /// A runtime signed in, talking to `base` for both sign-in and the API.
+    fn signed_in_at(base: &str) -> Runtime {
+        let (api, http) = MysaApi::new(Some(base)).unwrap();
+        let auth = Arc::new(Auth::new(
+            &crate::auth::AuthSettings {
+                client_id: Some("c".into()),
+                identity_base: Some(base.into()),
+                ..Default::default()
+            },
+            http,
+            plugin_sdk_rs::PluginStateWriter::test_instance("plugin.mysa"),
+        ));
+        auth.set_tokens(crate::auth::Tokens {
+            access_token: Some("a".into()),
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            refresh_token: Some("r".into()),
+            ..Default::default()
+        });
+        Runtime {
+            api,
+            auth,
+            publisher: DevicePublisher::test_instance("plugin.mysa"),
+            notices: PluginNotices::test_instance(),
+            area: None,
+            only_devices: vec![],
+            known: Mutex::new(HashMap::new()),
+            wait_until: Mutex::new(None),
+            writes: WriteBudget::default(),
+        }
+    }
+
+    fn with_baseboard(rt: &Runtime) {
+        rt.known.lock().unwrap().insert(
+            "bb-1".into(),
+            Known {
+                name: "Living Room".into(),
+                caps: Some(
+                    serde_json::from_str(&crate::api::fixtures::baseboard_capabilities()).unwrap(),
+                ),
+                state: Some(serde_json::from_str(crate::api::fixtures::BASEBOARD_STATE).unwrap()),
+                registered: true,
+                ..Known::default()
+            },
+        );
+    }
+
+    /// Every command is answered on `cmd/result`: a refused one with why, so
+    /// the rule or person that sent it isn't left with "unconfirmed".
+    #[tokio::test]
+    async fn a_command_that_cant_be_carried_out_says_why() {
+        let rt = signed_in_at("http://127.0.0.1:9");
+        let said = rt
+            .apply("mysa.nobody", &serde_json::json!({ "heat_setpoint": 21 }))
+            .await;
+        assert!(!said.ok);
+        assert_eq!(said.code.as_deref(), Some("unknown_device"));
+
+        with_baseboard(&rt);
+        let said = rt
+            .apply("mysa.bb-1", &serde_json::json!({ "hvac_mode": "cool" }))
+            .await;
+        assert!(!said.ok);
+        assert_eq!(said.code.as_deref(), Some("rejected"));
+        assert!(
+            said.message.as_deref().unwrap().contains("mode \"cool\""),
+            "{said:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_command_mysa_refuses_says_so_and_one_it_takes_is_ok() {
+        let fake = crate::fake::serve(vec![(400, r#"{"error":"invalid_request"}"#)]).await;
+        let rt = signed_in_at(&fake.base);
+        with_baseboard(&rt);
+        let said = rt
+            .apply("mysa.bb-1", &serde_json::json!({ "heat_setpoint": 22 }))
+            .await;
+        assert!(!said.ok);
+        assert_eq!(said.code.as_deref(), Some("refused"));
+        assert_eq!(fake.seen(), vec!["PUT /v1/state/bb-1/setpoints/heat"]);
+
+        let fake = crate::fake::serve(vec![
+            (204, ""),
+            (200, crate::api::fixtures::BASEBOARD_STATE),
+        ])
+        .await;
+        let rt = signed_in_at(&fake.base);
+        with_baseboard(&rt);
+        let said = rt
+            .apply("mysa.bb-1", &serde_json::json!({ "action": "hold" }))
+            .await;
+        assert!(said.ok, "{said:?}");
     }
 
     #[test]
