@@ -717,6 +717,14 @@ fn apply_state(s: &Shared, answer: &Value) -> Result<Vec<NodeState>> {
             .and_then(Value::as_bool)
             .unwrap_or(false);
     }
+    // A node the network no longer has (removed while the connection was
+    // down) is no longer known. Its homeCore device stays until someone
+    // removes it; only what the plugin knows of the network changes.
+    let listed: HashSet<u64> = raw_nodes
+        .iter()
+        .filter_map(|n| n.get("nodeId").and_then(Value::as_u64))
+        .collect();
+    net.nodes.retain(|id, _| listed.contains(&u64::from(*id)));
     // Nodes that did not parse keep what was known of them.
     for n in &nodes {
         net.nodes.insert(n.node_id, n.clone());
@@ -1836,5 +1844,42 @@ mod tests {
         );
         assert_eq!(error_code("unknown action \"x\""), "unknown_action");
         assert_eq!(error_code("on: the device did not do it"), "rejected");
+    }
+
+    fn shared() -> Arc<Shared> {
+        let dir = std::env::temp_dir().join(format!("hc-zwave-bridge-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("plugin.zwave.toml");
+        Shared::new(
+            toml::from_str("").unwrap(),
+            config_path.to_str().unwrap(),
+            DevicePublisher::test_instance("plugin.zwave"),
+            PluginNotices::test_instance(),
+        )
+    }
+
+    /// A node excluded while the plugin was reconnecting (from Z-Wave JS UI,
+    /// say) is absent from the next `start_listening`. It must not stay in
+    /// what the plugin knows of the network: `status` kept listing it, the
+    /// page never offered to remove its device, and `forget_device` refused
+    /// for ever — "it is still in the Z-Wave network".
+    #[test]
+    fn a_node_missing_from_a_new_start_listening_is_no_longer_known() {
+        let s = shared();
+        for id in [5, 7, 9] {
+            s.net().nodes.insert(id, node(json!({ "nodeId": id })));
+        }
+        let answer = json!({ "state": {
+            "controller": { "homeId": 1 },
+            "nodes": [
+                { "nodeId": 5 },
+                // Present, but its header does not parse: kept as it was.
+                { "nodeId": 9, "name": 42 }
+            ]
+        }});
+        let nodes = apply_state(&s, &answer).unwrap();
+        assert_eq!(nodes.len(), 1);
+        let known: Vec<u32> = s.net().nodes.keys().copied().collect();
+        assert_eq!(known, vec![5, 9]);
     }
 }
