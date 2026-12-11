@@ -489,7 +489,14 @@ async fn set_user_code(s: &Shared, node_id: u32, cmd: &Value) -> Value {
     let Some(state) = slot_state(s, node_id, slot) else {
         return err(format!("This lock has no code {slot}"));
     };
-    match cmd.get("code").and_then(Value::as_str) {
+    // A code is text: as a number it has lost any leading zeros, and taken
+    // as "no code" it would answer ok having sent nothing.
+    let code = match cmd.get("code") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(code)) => Some(code.as_str()),
+        Some(_) => return err("A code is 4 to 10 digits, sent as text"),
+    };
+    match code {
         Some(code) => {
             if !lock::valid_code(code) {
                 return err("A code is 4 to 10 digits");
@@ -1196,6 +1203,29 @@ mod tests {
             .block_on(set_user_code(&s, 46, &json!({ "slot": 4, "code": "12ab" })));
         assert_eq!(r["error"], "A code is 4 to 10 digits");
         assert!(!r.to_string().contains("12ab"));
+    }
+
+    /// A code sent as a JSON number (an automation, hc-mcp) was taken for no
+    /// code at all: on a slot in use, nothing went to the lock and the
+    /// answer was `ok`. A number is not a code — it loses its leading zeros
+    /// — so it is refused, and nothing changes.
+    #[test]
+    fn a_code_sent_as_a_number_is_refused_not_ignored() {
+        let s = shared();
+        s.net.lock().unwrap().nodes.insert(46, lock_node());
+        s.names.set(46, 1, Some("Family"));
+        let r = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(set_user_code(
+                &s,
+                46,
+                &json!({ "slot": 1, "code": 16180339, "person": "Cleaner" }),
+            ));
+        assert_eq!(r["status"], "error", "{r}");
+        assert!(!r.to_string().contains("16180339"));
+        assert_eq!(s.names.of(46).get(&1).map(String::as_str), Some("Family"));
     }
 
     /// A piece past the end of the backup, however far, is no such piece —
