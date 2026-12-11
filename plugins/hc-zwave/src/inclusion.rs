@@ -294,24 +294,40 @@ async fn stop_inclusion(s: &Shared) {
         .await;
 }
 
-/// Streaming handler: add a device (or replace a failed one).
-async fn include_node(ctx: StreamContext, params: Value, s: Arc<Shared>) -> Result<()> {
+/// The command that starts it: inclusion, or the replacement of the failed
+/// device `replace_device_id` names — which must be one of this network's,
+/// or nothing starts (an ordinary inclusion in its place would add a device
+/// and leave the failed one as it was).
+fn inclusion_start(s: &Shared, params: &Value) -> Result<Value, String> {
     let replace = params
         .get("replace_device_id")
         .and_then(Value::as_str)
-        .and_then(|id| s.node_of(id));
-    let mut events = s.events.subscribe();
-    let start = match replace {
-        Some(node_id) => json!({
-            "command": "controller.replace_failed_node",
-            "nodeId": node_id,
-            "options": { "strategy": 0 },
-        }),
+        .filter(|id| !id.is_empty());
+    Ok(match replace {
+        Some(id) => {
+            let node_id = s
+                .node_of(id)
+                .ok_or_else(|| format!("{id} is not one of this Z-Wave network's devices"))?;
+            json!({
+                "command": "controller.replace_failed_node",
+                "nodeId": node_id,
+                "options": { "strategy": 0 },
+            })
+        }
         None => json!({
             "command": "controller.begin_inclusion",
             "options": { "strategy": 0 },
         }),
+    })
+}
+
+/// Streaming handler: add a device (or replace a failed one).
+async fn include_node(ctx: StreamContext, params: Value, s: Arc<Shared>) -> Result<()> {
+    let start = match inclusion_start(&s, &params) {
+        Ok(start) => start,
+        Err(e) => return ctx.error(e).await,
     };
+    let mut events = s.events.subscribe();
     match s.client.request(start, Duration::from_secs(30)).await {
         Ok(r) if r.get("success").and_then(Value::as_bool) == Some(false) => {
             return ctx
@@ -862,6 +878,48 @@ mod tests {
             }
             other => panic!("expected InterviewFailed, got {other:?}"),
         }
+    }
+
+    fn shared() -> Arc<Shared> {
+        let dir = std::env::temp_dir().join(format!("hc-zwave-incl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("plugin.zwave.toml");
+        Shared::new(
+            toml::from_str("").unwrap(),
+            config_path.to_str().unwrap(),
+            plugin_sdk_rs::DevicePublisher::test_instance("plugin.zwave"),
+            plugin_sdk_rs::PluginNotices::test_instance(),
+        )
+    }
+
+    /// "Replace that failed device" with an id that is not one of this
+    /// copy's devices (another copy's `zwave-2.5`, a typo) used to start an
+    /// ordinary inclusion: a new device added, and the failed one left where
+    /// it was. It is refused, and nothing is started.
+    #[test]
+    fn replacing_a_device_that_is_not_this_networks_is_refused() {
+        let s = shared();
+        assert_eq!(
+            inclusion_start(&s, &json!({}))
+                .unwrap()
+                .get("command")
+                .unwrap(),
+            "controller.begin_inclusion"
+        );
+        let r = inclusion_start(&s, &json!({ "replace_device_id": "zwave.5" })).unwrap();
+        assert_eq!(r["command"], "controller.replace_failed_node");
+        assert_eq!(r["nodeId"], 5);
+        for other in ["zwave-2.5", "hue.5", "zwave.x"] {
+            assert!(
+                inclusion_start(&s, &json!({ "replace_device_id": other })).is_err(),
+                "{other}"
+            );
+        }
+        // An empty one is no replacement asked for.
+        assert_eq!(
+            inclusion_start(&s, &json!({ "replace_device_id": "" })).unwrap()["command"],
+            "controller.begin_inclusion"
+        );
     }
 
     #[test]
