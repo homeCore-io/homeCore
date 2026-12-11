@@ -379,12 +379,19 @@ pub struct TimeclockEntry {
     pub config: TimeclockConfig,
     /// The device id: `<instance>.tc_<timeclock>_<event>`.
     pub hc_id: String,
+    /// What this plugin last told the repeater: RA2 cannot be asked, so it
+    /// is said again on every connection. Enabled until told otherwise.
+    pub enabled: bool,
 }
 
 impl TimeclockEntry {
     /// `hc_id` is the device id the SDK built from `config.local_id()`.
     pub fn new(config: TimeclockConfig, hc_id: String) -> Self {
-        Self { config, hc_id }
+        Self {
+            config,
+            hc_id,
+            enabled: true,
+        }
     }
 }
 

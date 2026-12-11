@@ -321,7 +321,7 @@ impl Bridge {
         // from the config file, even after a homeCore restart.
         self.register_all_devices().await;
 
-        // Publish initial enabled=true state for all timeclock events (optimistic assumption).
+        // Each timeclock event as this plugin last left it (enabled at start).
         // The RA2 has no query command for individual event enabled state.
         self.publish_timeclock_initial_states().await;
 
@@ -718,6 +718,8 @@ impl Bridge {
                     warn!(hc_id, error = %e, "Failed to send TIMECLOCK enable command");
                     return unsent();
                 }
+                // Kept to say again on the next connection.
+                self.time_clocks[tc_idx].enabled = enable;
                 // Optimistic state update — no query available for individual event state
                 let patch = serde_json::json!({ "enabled": enable });
                 let hc_id_owned = hc_id.to_string();
@@ -1108,12 +1110,13 @@ impl Bridge {
     }
 
     // -----------------------------------------------------------------------
-    // Timeclock initial state (optimistic: assume enabled on every connect)
+    // Timeclock state on connect: what this plugin last sent (enabled until
+    // it has sent otherwise), since RA2 cannot be asked
     // -----------------------------------------------------------------------
 
     async fn publish_timeclock_initial_states(&self) {
-        let patch = serde_json::json!({ "enabled": true });
         for tc in &self.time_clocks {
+            let patch = serde_json::json!({ "enabled": tc.enabled });
             if let Err(e) = self.publisher.publish_state(&tc.hc_id, &patch).await {
                 warn!(hc_id = %tc.hc_id, error = %e, "Failed to publish timeclock initial state");
             }
@@ -1695,6 +1698,67 @@ mod session_tests {
                     .any(|v| v["button_2"] == "hold"))
                 .await
         );
+    }
+
+    /// **A disabled timeclock event read "enabled" after a reconnect.** RA2
+    /// cannot be asked whether an event is enabled, so the plugin says what
+    /// it last sent — but every connection published `enabled: true`, so a
+    /// rule that disabled an event (holidays, say) was contradicted by the
+    /// first network blip, while the repeater still had it disabled.
+    #[tokio::test]
+    async fn a_reconnect_keeps_a_timeclock_event_disabled() {
+        let mut r = repeater(0).await;
+        let (publisher, published) = test_support::publisher("plugin.lutron-tc").await;
+        let tc = crate::config::TimeclockConfig {
+            timeclock_id: 1,
+            event_index: 3,
+            name: "Porch at dusk".into(),
+            area: None,
+        };
+        let id = publisher.device_id(&tc.local_id()).unwrap();
+        let b = Bridge::new(
+            vec![],
+            vec![],
+            vec![TimeclockEntry::new(tc, id.clone())],
+            publisher,
+            LutronConfig {
+                host: "127.0.0.1".into(),
+                port: r.port,
+                reconnect_delay_secs: 1,
+                ..Default::default()
+            },
+            PluginNotices::test_instance(),
+            crate::ui_actions::link(),
+            PluginStateWriter::test_instance("plugin.lutron-tc"),
+        );
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (_learned_tx, learned_rx) = mpsc::unbounded_channel();
+        tokio::spawn(b.run(cmd_rx, learned_rx));
+        let session = r.logins.recv().await.unwrap();
+        assert!(
+            published
+                .until(3, |p| !p.json_on(&id, "state").is_empty())
+                .await
+        );
+        cmd_tx
+            .send((id.clone(), json!({"enabled": false})))
+            .await
+            .unwrap();
+        assert!(lines_for(&mut r, 500)
+            .await
+            .contains(&"#TIMECLOCK,1,6,3,2".to_string()));
+        drop(session);
+        let _again = tokio::time::timeout(Duration::from_secs(5), r.logins.recv())
+            .await
+            .expect("it reconnects")
+            .unwrap();
+        assert!(
+            published
+                .until(3, |p| p.json_on(&id, "state").len() >= 2)
+                .await
+        );
+        let states = published.json_on(&id, "state");
+        assert_eq!(states.last().unwrap()["enabled"], false, "{states:?}");
     }
 
     /// The repeater going away left every load "online": homeCore showed
