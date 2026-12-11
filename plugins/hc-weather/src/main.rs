@@ -429,7 +429,7 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // ---- the places ----
-    let mut cache = locations::Cache::open(config_path);
+    let mut cache = locations::Cache::open(config_path, &cfg.homecore.plugin_id);
     let mut entries = shared.cfg.locations.clone();
     let house = entries.is_empty();
     if house {

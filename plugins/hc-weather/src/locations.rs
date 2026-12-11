@@ -78,11 +78,17 @@ pub struct Cache {
 }
 
 impl Cache {
-    pub fn open(config_path: &str) -> Self {
-        let path = Path::new(config_path)
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join(".weather-places.json");
+    /// Beside the settings, which every copy of the plugin shares: this copy's
+    /// own file.
+    pub fn open(config_path: &str, plugin_id: &str) -> Self {
+        let path = plugin_sdk_rs::instance_file(
+            &Path::new(config_path)
+                .parent()
+                .unwrap_or(Path::new("."))
+                .join(".weather-places.json"),
+            plugin_id,
+            crate::config::PACKAGE,
+        );
         let found = std::fs::read(&path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -325,6 +331,16 @@ mod tests {
         assert!(device_id(&publisher, "").is_err());
         assert!(device_id(&publisher, "a.b").is_err());
         assert!(device_id(&publisher, &"x".repeat(65)).is_err());
+    }
+
+    /// What the lookups found is kept beside the settings, which every copy
+    /// of the plugin shares: a copy keeps its own.
+    #[test]
+    fn each_copy_keeps_its_own_lookups() {
+        let first = Cache::open("/cfg/plugins/plugin.weather.toml", "plugin.weather");
+        let second = Cache::open("/cfg/plugins/plugin.weather-2.toml", "plugin.weather-2");
+        assert_eq!(first.path, Path::new("/cfg/plugins/.weather-places.json"));
+        assert_ne!(first.path, second.path);
     }
 
     #[test]
