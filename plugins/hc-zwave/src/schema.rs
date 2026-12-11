@@ -218,7 +218,6 @@ pub fn describe(
             AttributeOption::new("1").labelled("Stays as it is"),
             AttributeOption::new("2").labelled("Locks again by itself"),
         ]);
-        a.category = Some(AttributeCategory::Config);
     }
     // A node reports its battery and its name alongside whether it is locked.
     // Saying which of those is the point of the device is the difference
@@ -234,7 +233,7 @@ pub fn describe(
     });
     if matches!(
         name,
-        "lock_timeout_secs" | "lock_auto_relock_secs" | "child_lock"
+        "lock_operation_type" | "lock_timeout_secs" | "lock_auto_relock_secs" | "child_lock"
     ) {
         a.category = Some(AttributeCategory::Config);
     }
@@ -598,6 +597,23 @@ mod tests {
             .map(|k| k.as_str())
             .collect();
         assert_eq!(declared, expected);
+    }
+
+    /// How a lock locks again is a setting, like its timeout — it used to be
+    /// marked so and then unmarked a few lines later, leaving it ranked
+    /// beside `locked` as though it were the lock's reading.
+    #[test]
+    fn a_lock_s_operation_type_is_a_setting() {
+        let s = schema(json!({ "locked": true, "lock_operation_type": 1, "lock_timeout_secs": 30 }));
+        assert_eq!(s.attributes["locked"].category, None);
+        assert_eq!(
+            s.attributes["lock_operation_type"].category,
+            Some(AttributeCategory::Config)
+        );
+        assert_eq!(
+            s.attributes["lock_timeout_secs"].category,
+            Some(AttributeCategory::Config)
+        );
     }
 
     /// A node mid-interview reports nothing; publishing an empty schema would
