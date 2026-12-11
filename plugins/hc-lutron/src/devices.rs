@@ -172,8 +172,10 @@ impl DeviceEntry {
             // table. It prints Medium High as 56-75, leaving 51-55 undefined —
             // almost certainly a typo, so 51 is treated as medium-high here,
             // matching hc-caseta.
+            // Rounded up, so a level between 0 and 1 — a fan that is running
+            // — is `low`, never `off` beside `on: true`.
             DeviceKind::FanControl => {
-                let speed = match level as u32 {
+                let speed = match level.clamp(0.0, 100.0).ceil() as u32 {
                     0 => "off",
                     1..=25 => "low",
                     26..=50 => "medium",
@@ -452,6 +454,12 @@ mod tests {
         assert_eq!(speed(50.0), "medium");
         assert_eq!(speed(75.0), "medium-high");
         assert_eq!(speed(100.0), "high");
+        // A fan that is running is never "off", and a level just past a
+        // band's top is in the next band, not truncated back into it.
+        let on = |lvl: f64| f.translate_output_state(lvl).unwrap()["on"].clone();
+        assert_eq!(on(0.5), true);
+        assert_eq!(speed(0.5), "low");
+        assert_eq!(speed(25.5), "medium");
     }
 
     #[test]
