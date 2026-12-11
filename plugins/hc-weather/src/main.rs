@@ -307,6 +307,33 @@ fn first_of_each_id(
     (kept, twice)
 }
 
+impl Shared {
+    /// Warnings already said whose end has passed, unsaid: for when the
+    /// service can't be asked whether they have.
+    async fn drop_ended(&self, device_id: &str, now: DateTime<Utc>) {
+        let left = {
+            let mut said = self.said.lock().expect("said");
+            let Some(found) = said.get_mut(device_id) else {
+                return;
+            };
+            let before = found.len();
+            found.retain(|a| a.until.is_none_or(|t| t > now));
+            if found.len() == before {
+                return;
+            }
+            found.clone()
+        };
+        if let Err(e) = self
+            .publisher
+            .set_alerts(device_id, &alerts::to_plugin_alerts(&left))
+            .await
+        {
+            warn!(device_id, error = %e, "couldn't clear ended warnings");
+        }
+        self.merge(device_id, alerts::summary(&left)).await;
+    }
+}
+
 /// How long to wait after `failed` reads in a row: a minute, doubling each
 /// time, never longer than the usual turn. A blip then costs a minute of old
 /// weather rather than a whole turn.
@@ -343,9 +370,13 @@ async fn poll(shared: Arc<Shared>, place: Place, source: Source, every: Duration
                 failed += 1;
                 warn!(device_id = %id, source = source.name(), error = %format!("{e:#}"), "read failed");
                 shared.note(&place.id, source, Err(format!("{e:#}")));
+                // Warnings already said stay said while the service can't be
+                // asked, but not past their own end.
+                if source == Source::Warnings {
+                    shared.drop_ended(&id, Utc::now()).await;
+                }
                 // The weather now unread twice running: say the device is
-                // offline rather than show old weather as current. Warnings
-                // already said stay said until the service answers again.
+                // offline rather than show old weather as current.
                 if source == Source::Now {
                     misses += 1;
                     if misses >= 2 && online {
@@ -751,6 +782,55 @@ mod place_tests {
             vec!["Home", "Lake"]
         );
         assert_eq!(twice, vec!["home".to_string()]);
+    }
+
+    fn shared() -> Shared {
+        Shared {
+            publisher: DevicePublisher::test_instance("plugin.weather"),
+            notices: PluginNotices::test_instance(),
+            http: reqwest::Client::new(),
+            cfg: config::WeatherSection::default(),
+            nws_agent: String::new(),
+            state: Mutex::new(HashMap::new()),
+            status: Mutex::new(BTreeMap::new()),
+            said: Mutex::new(HashMap::new()),
+            refresh: Notify::new(),
+        }
+    }
+
+    fn warning(id: &str, until: DateTime<Utc>) -> alerts::WxAlert {
+        alerts::WxAlert {
+            id: id.into(),
+            event: "Flood Warning".into(),
+            headline: format!("Flood Warning {id}"),
+            level: 3,
+            since: None,
+            until: Some(until),
+            description: None,
+            instruction: None,
+        }
+    }
+
+    /// A warning is said until the service stops listing it or it ends.
+    /// While the service can't be reached, one whose end has passed is
+    /// unsaid anyway: a tornado warning shouldn't stand for a day because
+    /// api.weather.gov was down when it ended.
+    #[tokio::test]
+    async fn a_warning_that_has_ended_clears_while_the_service_is_down() {
+        let s = shared();
+        let now = Utc::now();
+        s.said.lock().unwrap().insert(
+            "weather.home".into(),
+            vec![
+                warning("gone", now - chrono::Duration::minutes(5)),
+                warning("on", now + chrono::Duration::hours(2)),
+            ],
+        );
+        s.drop_ended("weather.home", now).await;
+        let said = s.said.lock().unwrap()["weather.home"].clone();
+        assert_eq!(said.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), vec!["on"]);
+        let state = s.state.lock().unwrap()["weather.home"].clone();
+        assert_eq!(state["alert_count"], json!(1));
     }
 }
 
