@@ -70,7 +70,7 @@ pub fn schema_for(kind: &DeviceKind, ctx: &NodeContext) -> DeviceSchema {
         a.unit = Some("°C".into());
         a
     };
-    // What `setpoint_problem` takes.
+    // What `thermostat_problem` takes.
     let setpoint = |a: AttributeSchema| {
         ranged(
             a,

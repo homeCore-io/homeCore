@@ -961,9 +961,22 @@ fn level_cmd(level: u32) -> IsyCmd {
 /// refused rather than obeyed.
 pub const SETPOINT_RANGE: std::ops::RangeInclusive<f64> = -40.0..=45.0;
 
-/// Why a thermostat command's setpoints can't be used, if they can't: one
-/// outside [`SETPOINT_RANGE`], or heat above cool.
-pub fn setpoint_problem(payload: &Value) -> Option<String> {
+/// Why a thermostat command can't be used, if it can't: a mode it hasn't
+/// got, a setpoint outside [`SETPOINT_RANGE`], or heat above cool.
+pub fn thermostat_problem(payload: &Value) -> Option<String> {
+    for (name, takes) in [
+        (
+            "hvac_mode",
+            &["off", "heat", "cool", "auto", "fan_only"][..],
+        ),
+        ("fan_mode", &["auto", "on"][..]),
+    ] {
+        if let Some(v) = payload.get(name) {
+            if !v.as_str().is_some_and(|s| takes.contains(&s)) {
+                return Some(format!("{name} {v} isn't one of {}", takes.join(", ")));
+            }
+        }
+    }
     let num = |names: &[&str]| names.iter().find_map(|n| payload.get(*n)?.as_f64());
     let heat = num(&["heat_setpoint", "target_temp_heat"]);
     let cool = num(&["cool_setpoint", "target_temp_cool"]);

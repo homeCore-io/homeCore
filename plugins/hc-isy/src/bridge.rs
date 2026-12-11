@@ -36,8 +36,8 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
 use crate::device::{
-    classify_node, cmd_to_isy, event_to_patch, node_to_state, setpoint_problem, DeviceKind, IsyCmd,
-    NodeContext,
+    classify_node, cmd_to_isy, event_to_patch, node_to_state, thermostat_problem, DeviceKind,
+    IsyCmd, NodeContext,
 };
 use crate::isy::{
     addr_to_local_id, addr_to_previous_id, is_auth_refused, is_auth_status, parse_event_xml,
@@ -610,7 +610,7 @@ fn plan_command<'a>(
         ));
     };
     if *kind == DeviceKind::Thermostat {
-        if let Some(problem) = setpoint_problem(payload) {
+        if let Some(problem) = thermostat_problem(payload) {
             return Err(CommandResult::failed(
                 "invalid_params",
                 format!("Not sent: {problem}."),
@@ -892,6 +892,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cmds.len(), 2);
+    }
+
+    /// A mode the thermostat hasn't got is refused, not dropped while the
+    /// rest of the command goes out and is answered ok.
+    #[test]
+    fn an_unknown_mode_is_refused_with_the_rest() {
+        let r = registry();
+        let t = "isy.13_a6_99_3";
+        for p in [
+            serde_json::json!({"hvac_mode": "dry", "heat_setpoint": 20}),
+            serde_json::json!({"fan_mode": "high", "cool_setpoint": 24}),
+        ] {
+            let e = plan_command(t, &p, &r).unwrap_err();
+            assert_eq!(e.code.as_deref(), Some("invalid_params"), "{p}");
+        }
     }
 
     #[test]
