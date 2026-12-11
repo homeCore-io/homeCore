@@ -1993,7 +1993,10 @@ mod manifest_tests {
         }
         let given = json!({ "protocol": "wunderground", "interval_secs": 16, "port": 80 });
         let wu = upload_settings(&given, 8888).unwrap();
-        assert_eq!((wu.port, wu.interval, wu.protocol), (80, 16, "wunderground"));
+        assert_eq!(
+            (wu.port, wu.interval, wu.protocol),
+            (80, 16, "wunderground")
+        );
     }
 
     /// A stand-in gateway on loopback: answers every request with `{"ok":1}`.

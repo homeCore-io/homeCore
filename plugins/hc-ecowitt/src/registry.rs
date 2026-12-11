@@ -119,7 +119,8 @@ impl DeviceRegistry {
             warn!(device_id, error = %e, "Failed to publish device schema");
             return;
         }
-        self.published_attrs.insert(device_id.to_string(), described);
+        self.published_attrs
+            .insert(device_id.to_string(), described);
     }
 
     /// What the schema describes after `state` — every attribute the device
@@ -231,7 +232,8 @@ mod tests {
             "/nonexistent/config.toml",
         );
         let id = "ecowitt.temp_1";
-        let full = serde_json::json!({ "temperature": 20.5, "humidity": 40.0, "battery_low": false });
+        let full =
+            serde_json::json!({ "temperature": 20.5, "humidity": 40.0, "battery_low": false });
         let described = reg.schema_change(id, &full).expect("first sight");
         reg.published_attrs.insert(id.into(), described);
 
@@ -246,7 +248,10 @@ mod tests {
         let mut names: Vec<&String> = described.keys().collect();
         names.sort();
         assert_eq!(names, ["battery_low", "humidity", "temperature", "voltage"]);
-        assert_eq!(described["temperature"], 20.5, "described from its last value");
+        assert_eq!(
+            described["temperature"], 20.5,
+            "described from its last value"
+        );
     }
 
     /// The old id uses the prefix the operator configured, not the default.

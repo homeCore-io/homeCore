@@ -432,7 +432,10 @@ mod tests {
     /// notices.
     #[test]
     fn a_blank_gateway_ip_is_none() {
-        for text in ["[ecowitt]\ngateway_ip = \"\"\n", "[ecowitt]\ngateway_ip = \"  \"\n"] {
+        for text in [
+            "[ecowitt]\ngateway_ip = \"\"\n",
+            "[ecowitt]\ngateway_ip = \"  \"\n",
+        ] {
             let cfg: Config = toml::from_str(text).unwrap();
             assert_eq!(cfg.ecowitt.gateway_ip, None, "{text}");
         }

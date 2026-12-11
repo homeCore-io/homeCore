@@ -447,8 +447,15 @@ mod tests {
     #[test]
     fn uploads_arriving_on_loopback_clear_the_unreachable_warning() {
         let notices = PluginNotices::test_instance();
-        notices.raise(PluginNotice::warning("receiver_unreachable", "bound to loopback"));
-        check_silence(Some(Duration::from_secs(60)), &watch("127.0.0.1", None), &notices);
+        notices.raise(PluginNotice::warning(
+            "receiver_unreachable",
+            "bound to loopback",
+        ));
+        check_silence(
+            Some(Duration::from_secs(60)),
+            &watch("127.0.0.1", None),
+            &notices,
+        );
         assert!(codes(&notices).is_empty(), "{:?}", codes(&notices));
     }
 

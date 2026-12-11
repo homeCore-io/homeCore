@@ -347,9 +347,8 @@ impl Shared {
                         if dev.info.model_name != info.model_name {
                             // What it can do follows the model; a plug seen
                             // metering still meters. The schema follows.
-                            let mut caps = crate::devices::Caps::from_model(
-                                info.model_name.as_deref(),
-                            );
+                            let mut caps =
+                                crate::devices::Caps::from_model(info.model_name.as_deref());
                             caps.metering |= dev.caps.metering;
                             dev.caps = caps;
                         }
@@ -1011,8 +1010,11 @@ mod tests {
             json!({ "code": "000000", "data": { "devices": devices } })
         })
         .await;
-        let tokens =
-            crate::auth::TokenManager::new(format!("{url}/open/yolink/token"), "c".into(), "s".into());
+        let tokens = crate::auth::TokenManager::new(
+            format!("{url}/open/yolink/token"),
+            "c".into(),
+            "s".into(),
+        );
         Shared::new(
             DevicePublisher::test_instance("plugin.yolink"),
             Arc::new(YolinkApi::new(url, tokens)),

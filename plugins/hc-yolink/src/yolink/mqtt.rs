@@ -207,7 +207,11 @@ mod tests {
             serde_json::json!({ "access_token": format!("tok{k}"), "expires_in": 7200 })
         })
         .await;
-        let tokens = TokenManager::new(format!("{url}/open/yolink/token"), "ua".into(), "sec".into());
+        let tokens = TokenManager::new(
+            format!("{url}/open/yolink/token"),
+            "ua".into(),
+            "sec".into(),
+        );
         tokens.init().await.unwrap();
         assert_eq!(tokens.get_token().await.unwrap(), "tok1");
 
@@ -226,7 +230,11 @@ mod tests {
             .await
             .expect("the refusal ends the attempt");
         assert!(r.is_err());
-        assert_eq!(tokens.get_token().await.unwrap(), "tok2", "a new token for the next try");
+        assert_eq!(
+            tokens.get_token().await.unwrap(),
+            "tok2",
+            "a new token for the next try"
+        );
     }
 
     #[test]
