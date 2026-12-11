@@ -295,7 +295,7 @@ async fn run(
         let ctx = ctx.clone();
         tokio::spawn(async move {
             if let Err(e) = host::command(&ctx, &device_id, &payload).await {
-                warn!(device_id = %device_id, error = %crate::redact::redact(&e.to_string()), "command failed");
+                host::report_failure(&ctx, &device_id, &e).await;
             }
         });
     }

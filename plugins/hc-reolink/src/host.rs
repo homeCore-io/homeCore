@@ -995,16 +995,7 @@ pub async fn command(ctx: &Ctx, device_id: &str, payload: &Value) -> Result<()> 
     let action = payload.get("action").and_then(Value::as_str);
     match t.kind {
         Kind::Spotlight => {
-            let pct = payload.get("brightness_pct").and_then(Value::as_f64);
-            let on = payload.get("on").and_then(Value::as_bool);
-            let (want_on, level) = match (on, pct) {
-                (_, Some(p)) => match camera::spotlight_level(p) {
-                    Some(l) => (true, Some(l)),
-                    None => (false, None),
-                },
-                (Some(o), None) => (o, None),
-                (None, None) => return Ok(()),
-            };
+            let (want_on, level) = spotlight_want(payload)?;
             h.api
                 .one(api::set_spotlight(t.channel, want_on, level))
                 .await?;
@@ -1064,20 +1055,91 @@ pub async fn command(ctx: &Ctx, device_id: &str, payload: &Value) -> Result<()> 
             }
             Some(other) => anyhow::bail!("unknown action: {other}"),
             None => {
-                if let Some(mode) = payload.get("ir_mode").and_then(Value::as_str) {
-                    h.api.one(api::set_ir(t.channel, mode != "off")).await?;
-                    p.publish_state_for_command(
-                        device_id,
-                        &json!({ "ir_mode": if mode == "off" { "off" } else { "auto" } }),
-                        payload,
-                        p.plugin_id(),
-                    )
-                    .await?;
-                }
+                let Some(mode) = payload.get("ir_mode") else {
+                    anyhow::bail!("a camera takes `ir_mode` or one of its actions");
+                };
+                let auto = ir_auto(mode)?;
+                h.api.one(api::set_ir(t.channel, auto)).await?;
+                p.publish_state_for_command(
+                    device_id,
+                    &json!({ "ir_mode": if auto { "auto" } else { "off" } }),
+                    payload,
+                    p.plugin_id(),
+                )
+                .await?;
             }
         },
     }
     Ok(())
+}
+
+/// What a spotlight command asks: on or off, and the level to light at.
+/// `on: false` is off, whatever level comes with it; a level of 0 is off.
+fn spotlight_want(payload: &Value) -> Result<(bool, Option<u8>)> {
+    let on = match payload.get("on") {
+        None => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(v) => anyhow::bail!("`on` takes true or false, not {v}"),
+    };
+    let pct = match payload.get("brightness_pct") {
+        None => None,
+        Some(v) => match v.as_f64() {
+            Some(p) => Some(p),
+            None => anyhow::bail!("`brightness_pct` takes a number, not {v}"),
+        },
+    };
+    Ok(match (on, pct) {
+        (Some(false), _) => (false, None),
+        (_, Some(p)) => match camera::spotlight_level(p) {
+            Some(l) => (true, Some(l)),
+            None => (false, None),
+        },
+        (Some(o), None) => (o, None),
+        (None, None) => anyhow::bail!("a spotlight takes `on` or `brightness_pct`"),
+    })
+}
+
+/// `ir_mode` as infrared on when dark (`auto`) or not at all (`off`).
+fn ir_auto(mode: &Value) -> Result<bool> {
+    match mode.as_str() {
+        Some("auto") => Ok(true),
+        Some("off") => Ok(false),
+        _ => anyhow::bail!("`ir_mode` is \"auto\" or \"off\", not {mode}"),
+    }
+}
+
+/// Say how a command went when it failed, on `cmd/result`, so the rule run
+/// or person that sent it learns now rather than after core's wait. One that
+/// worked is confirmed by the state published for it.
+pub async fn report_failure(ctx: &Ctx, device_id: &str, e: &anyhow::Error) {
+    let why = crate::redact::redact(&format!("{e:#}"));
+    warn!(device_id = %device_id, error = %why, "command failed");
+    let said = plugin_sdk_rs::CommandResult::failed(error_code(&why), why);
+    if let Err(e) = ctx.publisher.publish_command_result(device_id, &said).await {
+        tracing::debug!(device_id = %device_id, error = %crate::redact::redact(&e.to_string()), "command result not published");
+    }
+}
+
+/// The `cmd/result` code for why a command failed.
+pub fn error_code(why: &str) -> &'static str {
+    let l = why.to_ascii_lowercase();
+    if l.contains("not one of this plugin's devices") || l.contains("no such camera") {
+        "not_found"
+    } else if l.contains(" takes ")
+        || l.contains("unknown action")
+        || l.contains("no such direction")
+        || l.contains("which preset")
+        || l.contains(" is \"auto\" or \"off\"")
+    {
+        "invalid_params"
+    } else if l.contains("didn't answer")
+        || l.contains("refused the connection")
+        || l.contains("broke off")
+    {
+        "unreachable"
+    } else {
+        "rejected"
+    }
 }
 
 /// A camera's device id and its spotlight's and siren's, from its local id.
@@ -1100,6 +1162,79 @@ async fn cam_of(h: &Host, id: &str) -> Result<Cam> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A spotlight told off stays off, whatever level comes with it (a
+    /// scene keeps both), and a level that isn't a number, or nothing it
+    /// takes, is refused rather than passing as done.
+    #[test]
+    fn a_spotlight_command_says_what_it_asks_or_is_refused() {
+        assert_eq!(spotlight_want(&json!({ "on": true })).unwrap(), (true, None));
+        assert_eq!(
+            spotlight_want(&json!({ "brightness_pct": 40 })).unwrap(),
+            (true, Some(40))
+        );
+        assert_eq!(
+            spotlight_want(&json!({ "brightness_pct": 0 })).unwrap(),
+            (false, None)
+        );
+        assert_eq!(
+            spotlight_want(&json!({ "on": false, "brightness_pct": 50 })).unwrap(),
+            (false, None)
+        );
+        assert_eq!(
+            spotlight_want(&json!({ "on": true, "brightness_pct": 50 })).unwrap(),
+            (true, Some(50))
+        );
+        for bad in [
+            json!({ "brightness_pct": "bright" }),
+            json!({ "on": "yes" }),
+            json!({ "_hc": {} }),
+        ] {
+            assert!(spotlight_want(&bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A command that fails is said to have failed, with why — not left for
+    /// core to call a timeout.
+    #[tokio::test]
+    async fn a_failed_command_is_said_with_a_code() {
+        let ctx = Ctx {
+            sirens: crate::siren::Sirens::new(60, 3).0,
+            publisher: DevicePublisher::test_instance("plugin.reolink"),
+            cfg: ReolinkSection::default(),
+            files_dir: PathBuf::new(),
+            go2rtc: None,
+            targets: Mutex::new(HashMap::new()),
+            alerts: Mutex::new(HashMap::new()),
+            status: Mutex::new(HashMap::new()),
+            hosts: 0,
+            live: Mutex::new(HashMap::new()),
+        };
+        let e = command(&ctx, "reolink.gone", &json!({ "on": true }))
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&format!("{e:#}")), "not_found");
+        for (why, code) in [
+            (spotlight_want(&json!({ "on": "yes" })).unwrap_err(), "invalid_params"),
+            (ir_auto(&json!("on")).unwrap_err(), "invalid_params"),
+            (
+                crate::siren::want(&json!({ "on": 1 }), 3).unwrap_err(),
+                "invalid_params",
+            ),
+            (anyhow!("https://10.0.0.5 didn't answer in 15 s. Is the address right?"), "unreachable"),
+            (anyhow!("ability error (-26)"), "rejected"),
+        ] {
+            assert_eq!(error_code(&format!("{why:#}")), code, "{why}");
+        }
+    }
+
+    #[test]
+    fn infrared_is_auto_or_off_and_nothing_else() {
+        assert!(ir_auto(&json!("auto")).unwrap());
+        assert!(!ir_auto(&json!("off")).unwrap());
+        assert!(ir_auto(&json!("on")).is_err());
+        assert!(ir_auto(&json!(true)).is_err());
+    }
 
     #[tokio::test]
     async fn finds_the_newest_still_of_a_camera_and_no_other() {
