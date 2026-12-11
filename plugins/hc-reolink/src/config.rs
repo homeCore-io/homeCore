@@ -397,16 +397,34 @@ impl Config {
 
     /// A row without an id gets one from its name, else its address, so a
     /// row added in the form can never stop the plugin.
+    /// Each id is the row's own: a configured one is kept (the first, if two
+    /// rows give the same), and one made, or given twice, takes `_2`, `_3`, …
+    /// where its first choice is taken.
     pub fn fill_ids(&mut self) {
-        for h in &mut self.reolink.hosts {
-            if h.id.trim().is_empty() {
-                let from = if h.name.trim().is_empty() {
-                    &h.address
-                } else {
-                    &h.name
-                };
-                h.id = crate::camera::slug(from);
+        let mut taken = std::collections::HashSet::new();
+        let mut to_make = Vec::new();
+        for (i, h) in self.reolink.hosts.iter().enumerate() {
+            if h.id.trim().is_empty() || !taken.insert(h.id.clone()) {
+                to_make.push(i);
             }
+        }
+        for i in to_make {
+            let h = &mut self.reolink.hosts[i];
+            let base = if !h.id.trim().is_empty() {
+                h.id.clone()
+            } else if h.name.trim().is_empty() {
+                crate::camera::slug(&h.address)
+            } else {
+                crate::camera::slug(&h.name)
+            };
+            let mut id = base.clone();
+            let mut n = 2;
+            while taken.contains(&id) {
+                id = format!("{base}_{n}");
+                n += 1;
+            }
+            taken.insert(id.clone());
+            h.id = id;
         }
     }
 }
@@ -457,6 +475,24 @@ mod tests {
         cfg.fill_ids();
         assert_eq!(cfg.reolink.hosts[0].id, "front_deck");
         assert_eq!(cfg.reolink.hosts[1].id, "10_0_0_6");
+    }
+
+    /// Each address is told apart by its id: its alerts, its status, and
+    /// whether every address has answered (only then is anything retired).
+    /// Two rows made the same id ("Front Deck" and "front-deck") shared all
+    /// of it, and nothing was ever retired.
+    #[test]
+    fn every_row_gets_an_id_of_its_own() {
+        let mut cfg: Config = toml::from_str(
+            "[[reolink.hosts]]\nname = \"Front Deck\"\naddress = \"10.0.0.5\"\n\n\
+             [[reolink.hosts]]\nname = \"front-deck\"\naddress = \"10.0.0.6\"\n\n\
+             [[reolink.hosts]]\nid = \"front_deck\"\naddress = \"10.0.0.7\"\n",
+        )
+        .unwrap();
+        cfg.fill_ids();
+        let ids: Vec<&str> = cfg.reolink.hosts.iter().map(|h| h.id.as_str()).collect();
+        // A configured id is kept; the made ones make way.
+        assert_eq!(ids, ["front_deck_2", "front_deck_3", "front_deck"]);
     }
 
     #[test]
