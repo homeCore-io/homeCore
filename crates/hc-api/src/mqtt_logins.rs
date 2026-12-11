@@ -217,6 +217,15 @@ impl DeviceLogins {
 
     /// A new password for a login; the old one stops working.
     pub fn reset(&self, user: &str) -> Result<String> {
+        // Made before a plugin took the name: the plugin has it now, and the
+        // login gives way (`BrokerLogins::accepts_as`). A new password would
+        // be put over the plugin's login in an external broker.
+        if self.taken.get().is_some_and(|t| t(user)) {
+            bail!(
+                "{user} is now a name homeCore or one of its plugins logs in with; \
+                 remove this login and give the device another"
+            );
+        }
         let _w = self.write.lock().unwrap();
         let mut file = self.read_for_change()?;
         let l = file
@@ -369,5 +378,23 @@ mod tests {
         assert!(logins.add("x", "has space", "").is_err());
         logins.add("x", "zigbee2mqtt", "").unwrap();
         assert!(logins.add("x", "zigbee2mqtt", "").is_err());
+    }
+
+    /// A login made before a plugin took its name (a plugin installed as
+    /// `zwave-js` after a device login of that name) can't be reset: the
+    /// new password would go over the plugin's login in Mosquitto.
+    #[test]
+    fn a_login_whose_name_a_plugin_took_since_can_t_be_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let logins = DeviceLogins::new(dir.path());
+        let plugin = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let p = std::sync::Arc::clone(&plugin);
+        logins.set_taken(move |n| n == "zwave-js" && p.load(std::sync::atomic::Ordering::SeqCst));
+        logins.add("x", "zwave-js", "").unwrap();
+        logins.reset("zwave-js").unwrap();
+        plugin.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(logins.reset("zwave-js").is_err());
+        // It can still be removed.
+        logins.remove("zwave-js").unwrap();
     }
 }
