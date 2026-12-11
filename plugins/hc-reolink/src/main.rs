@@ -223,15 +223,13 @@ async fn run(
     };
 
     let (tx, mut rx) = mpsc::channel::<(String, Value)>(64);
+    let dropped = client.dropped_commands();
+    let busy = publisher.clone();
     // The event loop first: see the template for why the order matters.
     tokio::spawn(async move {
         if let Err(e) = client
             .run_managed(
-                move |device_id, payload| {
-                    if tx.try_send((device_id.clone(), payload)).is_err() {
-                        warn!(device_id = %device_id, "command queue full, dropped");
-                    }
-                },
+                move |device_id, payload| queue(&tx, &dropped, &busy, device_id, payload),
                 mgmt,
             )
             .await
@@ -300,6 +298,24 @@ async fn run(
         });
     }
     Ok(())
+}
+
+/// Hand a command to the command loop. One that can't be taken is counted
+/// (the heartbeat's `dropped_commands`) and logged, and when the queue is
+/// full, answered `busy` so whoever sent it hears now.
+fn queue(
+    tx: &mpsc::Sender<(String, Value)>,
+    dropped: &plugin_sdk_rs::DroppedCommands,
+    busy: &plugin_sdk_rs::DevicePublisher,
+    device_id: String,
+    payload: Value,
+) {
+    if let Err(e) = tx.try_send((device_id.clone(), payload)) {
+        dropped.record(&device_id, &e.to_string());
+        if matches!(e, mpsc::error::TrySendError::Full(_)) {
+            busy.report_busy(&device_id, "Reolink");
+        }
+    }
 }
 
 /// The alerts this plugin can raise, about its addresses and go2rtc.
@@ -380,6 +396,24 @@ fn capabilities() -> plugin_sdk_rs::types::Capabilities {
             danger: false,
         }],
         api_scopes: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    /// A command the queue can't take is counted, as the heartbeat's
+    /// `dropped_commands` says, not only logged.
+    #[tokio::test]
+    async fn a_command_that_cant_be_queued_is_counted() {
+        let (tx, _rx) = mpsc::channel(1);
+        let dropped = plugin_sdk_rs::DroppedCommands::test_instance();
+        let busy = plugin_sdk_rs::DevicePublisher::test_instance("plugin.reolink");
+        for _ in 0..3 {
+            queue(&tx, &dropped, &busy, "reolink.cam".into(), json!({ "on": true }));
+        }
+        assert_eq!(dropped.count(), 2);
     }
 }
 
