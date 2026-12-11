@@ -993,6 +993,10 @@ impl Bridge {
         let mut topology_moved = false;
         for (uuid, answer) in answers {
             match answer {
+                // Bonded into another speaker since it was registered: it
+                // answers, but is not a speaker of its own. Online here, it
+                // went offline again at the topology read — every minute.
+                Ok(_) if self.hidden.contains(&uuid) => {}
                 Ok(state) => {
                     self.keep_polled(&uuid, state).await;
                     let was_offline = {
@@ -2259,6 +2263,51 @@ mod not_answering_tests {
         assert_eq!(
             b.current_id("den_speaker"),
             "sonos.rincon_347e5c3d12e401400"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn entry(speaker: Speaker, uuid: &str, hc_id: &str, available: bool) -> SpeakerEntry {
+        SpeakerEntry {
+            speaker,
+            uuid: uuid.into(),
+            hc_id: hc_id.into(),
+            room_name: "Living Room".into(),
+            available,
+            missed: 0,
+            last_discovered_at: Instant::now(),
+            caps: Caps::default(),
+            last_error: None,
+            anchor: None,
+            schema: None,
+            last_state: None,
+            coordinator_uuid: None,
+            last_published: None,
+            subs: None,
+        }
+    }
+
+    /// A speaker bonded into a stereo pair (or made a surround) after it was
+    /// registered still answers a poll. It is part of another speaker now:
+    /// answering must not bring it back online, only for the topology to
+    /// take it offline again — every minute, for as long as it is bonded.
+    #[tokio::test]
+    async fn a_bonded_speaker_that_answers_stays_offline() {
+        let mut cfg = SonosConfig::default();
+        cfg.api.enabled = false;
+        let (mut b, dir) = bridge_with("bonded", &cfg, &[]);
+        // The topology can't be read this minute; the poll can.
+        let (speaker, _log) =
+            crate::fake::speaker("RINCON_SAT01400", |action, _| crate::fake::quiet(action)).await;
+        b.state.write().await.speakers.insert(
+            "RINCON_SAT01400".into(),
+            entry(speaker, "RINCON_SAT01400", "sonos.rincon_sat01400", false),
+        );
+        b.hidden.insert("RINCON_SAT01400".into());
+        b.heartbeat().await;
+        assert!(
+            !b.state.read().await.speakers["RINCON_SAT01400"].available,
+            "a bonded speaker came back online"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
