@@ -58,6 +58,19 @@ async fn get_speaker(state: &AppState, room: &str) -> Result<Speaker, Box<Respon
     }
 }
 
+/// The speaker and its own UUID — its queue is named after it.
+async fn get_speaker_uuid(
+    state: &AppState,
+    room: &str,
+) -> Result<(Speaker, String), Box<Response>> {
+    let st = state.read().await;
+    match st.find_by_room(room) {
+        None => Err(not_found("room").into()),
+        Some(e) if !e.available => Err(offline().into()),
+        Some(e) => Ok((e.speaker.clone(), e.uuid.clone())),
+    }
+}
+
 /// Project raw content items (favorites/playlists) into a clean, stable list for
 /// HTTP responses: a 0-based `index` (the value `/:room/favorite/:index` expects),
 /// the Sonos object `id` for reference, plus title/uri/art. The bulky DIDL-Lite
@@ -969,20 +982,20 @@ pub async fn play_favorite(
         Ok(n) => n,
         Err(_) => return bad_req("favorite index must be an integer (see /favorites for list)"),
     };
-    let sp = match get_speaker(&state, &room).await {
+    let (sp, uuid) = match get_speaker_uuid(&state, &room).await {
         Ok(s) => s,
         Err(r) => return *r,
     };
     match content::get_favorite_by_index(&sp, idx).await {
         Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
         Ok(None) => not_found("favorite at that index"),
-        Ok(Some((uri, metadata))) => match sp.set_transport_uri(&uri, &metadata).await {
-            Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
-            Ok(()) => match sp.play().await {
+        // An album or playlist favourite goes through the queue.
+        Ok(Some((uri, metadata))) => {
+            match speaker::play_content(&sp, &uuid, &uri, &metadata).await {
                 Ok(()) => ok(),
                 Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
-            },
-        },
+            }
+        }
     }
 }
 
@@ -995,20 +1008,20 @@ pub async fn play_playlist(
         Ok(n) => n,
         Err(_) => return bad_req("playlist index must be an integer (see /playlists for list)"),
     };
-    let sp = match get_speaker(&state, &room).await {
+    let (sp, uuid) = match get_speaker_uuid(&state, &room).await {
         Ok(s) => s,
         Err(r) => return *r,
     };
     match content::get_playlist_by_index(&sp, idx).await {
         Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
         Ok(None) => not_found("playlist at that index"),
-        Ok(Some((uri, metadata))) => match sp.set_transport_uri(&uri, &metadata).await {
-            Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
-            Ok(()) => match sp.play().await {
+        // A playlist is a container: it plays through the queue.
+        Ok(Some((uri, metadata))) => {
+            match speaker::play_content(&sp, &uuid, &uri, &metadata).await {
                 Ok(()) => ok(),
                 Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
-            },
-        },
+            }
+        }
     }
 }
 
@@ -1068,4 +1081,85 @@ pub async fn sonos_notify(
     }
 
     StatusCode::OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake;
+    use crate::shared_state::SpeakerEntry;
+
+    /// A saved playlist, as ContentDirectory's Browse gives it: DIDL, as
+    /// text in the SOAP answer.
+    fn browse_answer() -> String {
+        let didl = concat!(
+            r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" "#,
+            r#"xmlns:dc="http://purl.org/dc/elements/1.1/" "#,
+            r#"xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">"#,
+            r#"<container id="SQ:3" parentID="SQ:" restricted="true">"#,
+            r#"<dc:title>Morning</dc:title>"#,
+            r#"<res protocolInfo="file:*:audio/mpegurl:*">file:///jffs/settings/savedqueues.rsq#3</res>"#,
+            r#"<upnp:class>object.container.playlistContainer</upnp:class>"#,
+            "</container></DIDL-Lite>",
+        );
+        format!(
+            "<Result>{}</Result><NumberReturned>1</NumberReturned>",
+            didl.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+        )
+    }
+
+    async fn kitchen() -> (AppState, fake::Log) {
+        let (speaker, log) = fake::speaker("RINCON_K01400", |action, _| {
+            Some(if action == "Browse" {
+                browse_answer()
+            } else {
+                String::new()
+            })
+        })
+        .await;
+        let state = crate::shared_state::new_state();
+        {
+            let mut st = state.write().await;
+            st.room_to_uuid
+                .insert("kitchen".into(), "RINCON_K01400".into());
+            st.speakers.insert(
+                "RINCON_K01400".into(),
+                SpeakerEntry {
+                    speaker,
+                    uuid: "RINCON_K01400".into(),
+                    hc_id: "sonos.rincon_k01400".into(),
+                    room_name: "Kitchen".into(),
+                    available: true,
+                    missed: 0,
+                    last_discovered_at: std::time::Instant::now(),
+                    caps: Default::default(),
+                    last_error: None,
+                    anchor: None,
+                    schema: None,
+                    last_state: None,
+                    coordinator_uuid: None,
+                    last_published: None,
+                    subs: None,
+                },
+            );
+        }
+        (state, log)
+    }
+
+    /// A playlist is a container: it plays through the queue, as the
+    /// device's `play_playlist` does. Set as the transport URI, Sonos
+    /// refuses it (UPnP 714).
+    #[tokio::test]
+    async fn a_playlist_by_number_plays_through_the_queue() {
+        let (state, log) = kitchen().await;
+        let resp =
+            play_playlist(Path(("kitchen".to_string(), "0".to_string())), State(state)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let asked = fake::actions(&log);
+        assert!(asked.contains(&"AddURIToQueue".to_string()), "{asked:?}");
+        let set = fake::body_of(&log, "SetAVTransportURI").expect("the queue is chosen");
+        assert!(set.contains("x-rincon-queue:RINCON_K01400#0"), "{set}");
+    }
 }
