@@ -18,6 +18,8 @@
 mod alerts;
 mod conditions;
 mod config;
+#[cfg(test)]
+mod fake;
 mod locations;
 mod openmeteo;
 mod schema;
@@ -480,7 +482,7 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // ---- the places ----
-    let mut cache = locations::Cache::open(config_path, &cfg.homecore.plugin_id);
+    let cache = locations::Cache::open(config_path, &cfg.homecore.plugin_id);
     let (mut entries, twice) = first_of_each_id(shared.cfg.locations.clone());
     for id in twice {
         notices.raise(
@@ -521,6 +523,7 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
         }
     }
 
+    let cache = Arc::new(tokio::sync::Mutex::new(cache));
     let mut places = Vec::new();
     for e in &entries {
         // The configured id is the device's local id, as it is. One that
@@ -542,101 +545,38 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
             }
         };
         let code = format!("place_not_found_{}", e.id);
-        let (lat, lon, country) =
-            match locations::resolve(e, &mut cache, &http, &shared.cfg.geocoding_url).await {
-                Ok(found) => {
-                    notices.clear(&code);
-                    found
-                }
-                Err(err) => {
-                    notices.raise(
-                        PluginNotice::warning(code, format!("Can't place {}: {err}", e.name))
-                            .with_remedy("Give its coordinates, or check its postal code or name."),
-                    );
-                    continue;
-                }
-            };
-        let code = format!("warnings_off_{}", e.id);
-        let alerts = match locations::alerts_for(
-            e.alerts,
-            lat,
-            lon,
-            country.as_deref(),
-            e.meteoalarm_area.as_deref(),
-        ) {
-            Ok(a) => {
-                notices.clear(&code);
-                a
-            }
-            Err(why) => {
-                notices.raise(
-                    PluginNotice::warning(code, format!("No warnings for {}: {why}", e.name))
-                        .with_remedy("Set its country and region in this plugin's settings."),
-                );
-                Alerts::Off
-            }
+        let mut why = String::new();
+        let found = locations::resolve_patiently(
+            e,
+            &cache,
+            &http,
+            &shared.cfg.geocoding_url,
+            [],
+            |err| why = err.to_string(),
+        )
+        .await;
+        let Some((lat, lon, country)) = found else {
+            notices.raise(
+                PluginNotice::warning(code.clone(), format!("Can't place {}: {why}", e.name))
+                    .with_remedy("Give its coordinates, or check its postal code or name."),
+            );
+            // Looked up again, less and less often, until it is found.
+            tokio::spawn(place_later(
+                shared.clone(),
+                e.clone(),
+                device_id,
+                cache.clone(),
+                code,
+            ));
+            continue;
         };
-        places.push(Place {
-            id: e.id.clone(),
-            device_id,
-            name: e.name.clone(),
-            latitude: lat,
-            longitude: lon,
-            country,
-            alerts,
-        });
+        notices.clear(&code);
+        places.push(place_of(&notices, e, device_id, lat, lon, country));
     }
 
     // ---- their devices ----
-    let schema = schema::device_schema();
-    let blank: Map<String, Value> = schema
-        .attributes
-        .keys()
-        .map(|k| (k.clone(), Value::Null))
-        .collect();
     for p in &places {
-        let id = p.device_id.clone();
-        // TRANSITION(plugin-identity): the id it had before ids carried the
-        // instance; core moves it, rules and history included.
-        let hardware =
-            plugin_sdk_rs::DeviceHardware::new().previously(locations::previous_id(&p.id));
-        publisher
-            .register_device_detailed(
-                &id,
-                &format!("{} weather", p.name),
-                Some("weather"),
-                None,
-                None,
-                Some(&hardware),
-            )
-            .await?;
-        publisher.register_device_schema(&id, &schema).await?;
-        // Every reading named once, null until read.
-        publisher
-            .publish_state(&id, &Value::Object(blank.clone()))
-            .await?;
-        shared
-            .state
-            .lock()
-            .expect("state")
-            .insert(id.clone(), blank.clone());
-        shared.status.lock().expect("status").insert(
-            p.id.clone(),
-            PlaceStatus {
-                device_id: id.clone(),
-                name: p.name.clone(),
-                latitude: p.latitude,
-                longitude: p.longitude,
-                country: p.country.clone(),
-                warnings_from: match p.alerts {
-                    Alerts::Nws => "US National Weather Service",
-                    Alerts::Meteoalarm { .. } => "MeteoAlarm",
-                    Alerts::Off => "none",
-                },
-                ..Default::default()
-            },
-        );
-        info!(device_id = %id, lat = p.latitude, lon = p.longitude, "place");
+        start_place(&shared, p).await?;
     }
     let live: HashSet<String> = places.iter().map(|p| p.device_id.clone()).collect();
     // Only once every place is placed: a lookup that failed this time must
@@ -648,22 +588,151 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
     }
 
     // ---- their timers ----
-    let c = &shared.cfg;
-    let secs = |s: u64, floor: u64| Duration::from_secs(s.max(floor));
     for p in places {
-        for (source, every) in [
-            (Source::Now, secs(c.current_interval_secs, 300)),
-            (Source::Forecast, secs(c.forecast_interval_secs, 600)),
-            (Source::Air, secs(c.air_quality_interval_secs, 600)),
-            (Source::Warnings, secs(c.alerts_interval_secs, 60)),
-        ] {
-            tokio::spawn(poll(shared.clone(), p.clone(), source, every));
-        }
+        spawn_timers(&shared, p);
     }
 
     // Until the event loop stops; then exit, and homeCore restarts us.
     let _ = done_rx.await;
     Ok(())
+}
+
+/// A place whose lookup failed at start, looked up again a minute later, then
+/// less and less often (at most hourly), and given its device and timers once
+/// it is found.
+async fn place_later(
+    shared: Arc<Shared>,
+    e: config::LocationEntry,
+    device_id: String,
+    cache: Arc<tokio::sync::Mutex<locations::Cache>>,
+    code: String,
+) {
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let waits = (1u32..).map(|n| Duration::from_secs((60u64 << n.min(6)).min(3600)));
+    let found = locations::resolve_patiently(
+        &e,
+        &cache,
+        &shared.http,
+        &shared.cfg.geocoding_url,
+        waits,
+        |err| warn!(place = %e.id, error = %err, "still can't place it"),
+    )
+    .await;
+    let Some((lat, lon, country)) = found else {
+        return;
+    };
+    shared.notices.clear(&code);
+    let p = place_of(&shared.notices, &e, device_id, lat, lon, country);
+    match start_place(&shared, &p).await {
+        Ok(()) => spawn_timers(&shared, p),
+        Err(err) => warn!(device_id = %p.device_id, error = %err, "couldn't register a place"),
+    }
+}
+
+/// A place found, with whose warnings it gets.
+fn place_of(
+    notices: &PluginNotices,
+    e: &config::LocationEntry,
+    device_id: String,
+    lat: f64,
+    lon: f64,
+    country: Option<String>,
+) -> Place {
+    let code = format!("warnings_off_{}", e.id);
+    let alerts = match locations::alerts_for(
+        e.alerts,
+        lat,
+        lon,
+        country.as_deref(),
+        e.meteoalarm_area.as_deref(),
+    ) {
+        Ok(a) => {
+            notices.clear(&code);
+            a
+        }
+        Err(why) => {
+            notices.raise(
+                PluginNotice::warning(code, format!("No warnings for {}: {why}", e.name))
+                    .with_remedy("Set its country and region in this plugin's settings."),
+            );
+            Alerts::Off
+        }
+    };
+    Place {
+        id: e.id.clone(),
+        device_id,
+        name: e.name.clone(),
+        latitude: lat,
+        longitude: lon,
+        country,
+        alerts,
+    }
+}
+
+/// A place's device: registered, every reading named once (null until read).
+async fn start_place(shared: &Shared, p: &Place) -> Result<()> {
+    let publisher = &shared.publisher;
+    let schema = schema::device_schema();
+    let blank: Map<String, Value> = schema
+        .attributes
+        .keys()
+        .map(|k| (k.clone(), Value::Null))
+        .collect();
+    let id = p.device_id.clone();
+    // TRANSITION(plugin-identity): the id it had before ids carried the
+    // instance; core moves it, rules and history included.
+    let hardware = plugin_sdk_rs::DeviceHardware::new().previously(locations::previous_id(&p.id));
+    publisher
+        .register_device_detailed(
+            &id,
+            &format!("{} weather", p.name),
+            Some("weather"),
+            None,
+            None,
+            Some(&hardware),
+        )
+        .await?;
+    publisher.register_device_schema(&id, &schema).await?;
+    publisher
+        .publish_state(&id, &Value::Object(blank.clone()))
+        .await?;
+    shared
+        .state
+        .lock()
+        .expect("state")
+        .insert(id.clone(), blank);
+    shared.status.lock().expect("status").insert(
+        p.id.clone(),
+        PlaceStatus {
+            device_id: id.clone(),
+            name: p.name.clone(),
+            latitude: p.latitude,
+            longitude: p.longitude,
+            country: p.country.clone(),
+            warnings_from: match p.alerts {
+                Alerts::Nws => "US National Weather Service",
+                Alerts::Meteoalarm { .. } => "MeteoAlarm",
+                Alerts::Off => "none",
+            },
+            ..Default::default()
+        },
+    );
+    info!(device_id = %id, lat = p.latitude, lon = p.longitude, "place");
+    Ok(())
+}
+
+/// Each kind of reading for a place on its own timer.
+fn spawn_timers(shared: &Arc<Shared>, p: Place) {
+    let c = &shared.cfg;
+    let secs = |s: u64, floor: u64| Duration::from_secs(s.max(floor));
+    for (source, every) in [
+        (Source::Now, secs(c.current_interval_secs, 300)),
+        (Source::Forecast, secs(c.forecast_interval_secs, 600)),
+        (Source::Air, secs(c.air_quality_interval_secs, 600)),
+        (Source::Warnings, secs(c.alerts_interval_secs, 60)),
+    ] {
+        tokio::spawn(poll(shared.clone(), p.clone(), source, every));
+    }
 }
 
 /// The `status` action: each place, where it is, whose warnings it gets, and

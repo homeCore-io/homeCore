@@ -305,9 +305,77 @@ pub async fn resolve(
     Ok((found.latitude, found.longitude, country.or(found_cc)))
 }
 
+/// [`resolve`], tried again after each of `waits` while it fails. A place
+/// given by postal code or name and looked up while the internet is still
+/// coming back (the power back on, the server up before the router) is
+/// placed once it is, not only when the plugin next restarts. `failed` hears
+/// each failure.
+pub async fn resolve_patiently(
+    e: &LocationEntry,
+    cache: &tokio::sync::Mutex<Cache>,
+    http: &reqwest::Client,
+    geocoding_url: &str,
+    waits: impl IntoIterator<Item = std::time::Duration>,
+    mut failed: impl FnMut(&anyhow::Error),
+) -> Option<(f64, f64, Option<String>)> {
+    let mut waits = waits.into_iter();
+    loop {
+        let r = resolve(e, &mut *cache.lock().await, http, geocoding_url).await;
+        match r {
+            Ok(found) => return Some(found),
+            Err(err) => {
+                failed(&err);
+                tokio::time::sleep(waits.next()?).await;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The geocoder can't be reached at first, then answers: the place is
+    /// found on a later try.
+    #[tokio::test]
+    async fn a_place_is_found_once_the_geocoder_answers() {
+        let fake = crate::fake::serve(vec![
+            (503, "{}"),
+            (200, include_str!("fixtures/geocode.json")),
+        ])
+        .await;
+        let e = LocationEntry {
+            id: "p".into(),
+            name: "P".into(),
+            latitude: None,
+            longitude: None,
+            postal_code: None,
+            country: None,
+            query: Some("Paris".into()),
+            alerts: AlertSource::Auto,
+            meteoalarm_area: None,
+        };
+        let dir = std::env::temp_dir().join(format!("hc-weather-test-{}", std::process::id()));
+        let cache = tokio::sync::Mutex::new(Cache {
+            path: dir.join(".weather-places.json"),
+            found: BTreeMap::new(),
+        });
+        let mut failures = 0;
+        let found = resolve_patiently(
+            &e,
+            &cache,
+            &reqwest::Client::new(),
+            &format!("{}/v1/search", fake.base),
+            [std::time::Duration::from_millis(1); 3],
+            |_| failures += 1,
+        )
+        .await;
+        let (lat, _, country) = found.expect("found on the second try");
+        assert!((lat - 48.85).abs() < 0.01);
+        assert_eq!(country.as_deref(), Some("FR"));
+        assert_eq!(failures, 1);
+        assert_eq!(fake.seen().len(), 2);
+    }
 
     /// The house's place (`sandbox/replica/house/devices.json`: `weather_home`).
     #[test]
