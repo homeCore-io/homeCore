@@ -673,7 +673,7 @@ const ASK_WHILE_PUSHING: Duration = Duration::from_secs(30);
 
 /// Ask what each camera sees, every `poll_secs` (rarely while push is up),
 /// until the address stops answering.
-async fn watch(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
+async fn watch(ctx: &Arc<Ctx>, host: &Arc<Host>) -> Result<()> {
     let every = Duration::from_secs(ctx.cfg.poll_secs.max(1));
     let mut ticks: u64 = 0;
     let mut use_events = true;
@@ -922,7 +922,7 @@ async fn heard_sirens(ctx: &Ctx, host: &Arc<Host>, list: &[(u32, bool)]) {
 }
 
 /// Publish what changed for one camera; a new detection gets a snapshot.
-async fn seen(ctx: &Ctx, host: &Arc<Host>, channel: u32, d: Detections) {
+async fn seen(ctx: &Arc<Ctx>, host: &Arc<Host>, channel: u32, d: Detections) {
     let (cam, before, snap) = {
         let mut cams = host.cams.lock().await;
         let Some(c) = cams.iter_mut().find(|c| c.channel == channel) else {
@@ -952,10 +952,16 @@ async fn seen(ctx: &Ctx, host: &Arc<Host>, channel: u32, d: Detections) {
             .publish_state_partial(&cam.id, &json!({ "pushed": null }))
             .await;
     }
+    // Beside the events, not in their way: a camera can take 15 s to send
+    // a still, and the next event (this one clearing, the doorbell) waits
+    // for nothing.
     if snap {
-        if let Err(e) = snapshot(ctx, host, &cam).await {
-            warn!(camera = %cam.id, error = %crate::redact::redact(&e.to_string()), "no snapshot");
-        }
+        let (ctx, host) = (ctx.clone(), host.clone());
+        tokio::spawn(async move {
+            if let Err(e) = snapshot(&ctx, &host, &cam).await {
+                warn!(camera = %cam.id, error = %crate::redact::redact(&e.to_string()), "no snapshot");
+            }
+        });
     }
 }
 
@@ -1369,6 +1375,57 @@ mod tests {
         let ctx = bare_ctx(Some(Go2rtc::new(&gone).unwrap()));
         check_go2rtc(&ctx, &[host]).await;
         assert_eq!(ctx.alerts.lock().unwrap().len(), 1);
+    }
+
+    /// A detection's snapshot is taken beside it, not in its way: a camera
+    /// slow to send a still (up to 15 s) mustn't hold up the next event —
+    /// the detection clearing, the doorbell — behind it, by push or asking.
+    #[tokio::test]
+    async fn a_slow_snapshot_holds_up_no_event() {
+        // Takes the connection and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = listener.accept().await {
+                held.push(s);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = bare_ctx(None);
+        ctx.files_dir = dir.path().to_path_buf();
+        let ctx = Arc::new(ctx);
+        let entry = serde_json::from_value(json!({
+            "id": "drive", "address": addr, "password": "pw", "https": false
+        }))
+        .unwrap();
+        let host = Host::new(entry).unwrap();
+        host.cams.lock().await.push(Cam {
+            id: "reolink.c1234".into(),
+            local: "c1234".into(),
+            spotlight: "reolink.c1234_spotlight".into(),
+            siren: "reolink.c1234_siren".into(),
+            previous: "reolink_drive".into(),
+            channel: 0,
+            name: "Drive".into(),
+            model: "RLC".into(),
+            online: true,
+            features: Features::default(),
+            presets: vec![],
+            seen: Detections::default(),
+            last_snap: None,
+        });
+        let motion = Detections {
+            motion: true,
+            ..Default::default()
+        };
+        let took = tokio::time::timeout(
+            Duration::from_secs(2),
+            seen(&ctx, &host, 0, motion),
+        )
+        .await;
+        assert!(took.is_ok(), "the event waited on its snapshot");
+        assert_eq!(host.cams.lock().await[0].seen, motion);
     }
 
     #[test]
