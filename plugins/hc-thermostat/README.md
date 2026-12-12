@@ -76,6 +76,7 @@ shows them in place of its generic ones.
   unless set; an alert says so, and it starts again when the room reaches its
   target or someone starts it); turned off when the plugin stops (SIGTERM or
   Ctrl-C — homeCore asks before it kills a plugin) or the thermostat is removed.
+  Stopping also sends again any OFF a switch hasn't confirmed, whatever it runs.
   A plug with its own auto-off is safer still.
 - **Removing** a thermostat, or giving it another switch, turns the switch it
   was running off first.

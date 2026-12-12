@@ -1404,15 +1404,26 @@ impl Controller {
         s
     }
 
-    /// Stopping: every heater this plugin may have left running is turned off.
+    /// Stopping: every heater this plugin may have left running is turned
+    /// off, and every OFF still unconfirmed (any kind — an Off thermostat's
+    /// included) is sent once more: nothing retries it after this.
     pub fn shutdown(&mut self) {
+        let mut done = HashSet::new();
         for t in self.therms.values() {
-            if t.kind() != Kind::Heater || !t.active() || t.cfg.actuator_device_id.is_empty() {
+            if t.cfg.actuator_device_id.is_empty() {
                 continue;
             }
             let observed = self.seen.get(&t.cfg.actuator_device_id).and_then(|s| s.on);
-            if observed == Some(true) || t.commanded == Some(true) {
-                info!(thermostat = %t.cfg.id, "Stopping, turning the heater off");
+            let heater_on = t.kind() == Kind::Heater
+                && t.active()
+                && (observed == Some(true) || t.commanded == Some(true));
+            let off_owed = t.commanded == Some(false) && !t.confirmed;
+            if (heater_on || off_owed) && done.insert(t.cfg.actuator_device_id.clone()) {
+                if off_owed {
+                    warn!(thermostat = %t.cfg.id, "Stopping with an OFF unconfirmed; sending it again");
+                } else {
+                    info!(thermostat = %t.cfg.id, "Stopping, turning the heater off");
+                }
                 self.fx.push(Effect::Command {
                     actuator: t.cfg.actuator_device_id.clone(),
                     payload: t
@@ -2860,6 +2871,8 @@ actuator_device_id = "den_ac"
         switch(&mut c, "mbr_ac", true, 2);
         c.take_effects();
         temp(&mut c, "garage_temp", 3.0, 4 * 3600);
+        // The MBR AC keeps cooling as asked.
+        temp(&mut c, "mbr_temp", 25.0, 4 * 3600);
         c.tick(at(4 * 3600 + 5));
         let fx = c.take_effects();
         assert!(cmds(&fx).contains(&("heater".to_string(), false)));
@@ -2884,6 +2897,30 @@ actuator_device_id = "den_ac"
         c.shutdown();
         // The heater only: an AC left running is not a fire risk.
         assert_eq!(cmds(&c.take_effects()), vec![("heater".to_string(), false)]);
+    }
+
+    /// Stopping resends an OFF not yet confirmed — an Off thermostat's, an
+    /// AC's — once; nothing would retry it afterwards.
+    #[test]
+    fn stopping_resends_an_unconfirmed_off() {
+        let mut c = started(25.0);
+        switch(&mut c, "mbr_ac", true, 1);
+        switch(&mut c, "office_ac", true, 1);
+        switch(&mut c, "heater", true, 1);
+        c.take_effects();
+        // The office set to Off; its switch never says so.
+        c.on_command("thermostat.office", &json!({"hvac_mode": "off"}), at(10));
+        // The garage heater set to Off; its switch never says so either.
+        c.on_command("thermostat.garage", &json!({"hvac_mode": "off"}), at(10));
+        c.take_effects();
+        c.shutdown();
+        let mut sent = cmds(&c.take_effects());
+        sent.sort();
+        assert_eq!(
+            sent,
+            vec![("heater".to_string(), false), ("office_ac".to_string(), false)],
+            "the MBR AC runs as asked and is left"
+        );
     }
 
     /// A heater left alone for 24 h after a hand flip, warm at 0 and off.
