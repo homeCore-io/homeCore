@@ -573,6 +573,8 @@ async fn run(
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut memory = Memory::default();
+    // Automations a removed device turned off, as of an edit count.
+    let mut off_seen: Option<(u64, Vec<RuleOff>)> = None;
     let mut primed = false;
     loop {
         tokio::select! {
@@ -588,7 +590,9 @@ async fn run(
                     }
                 }
                 Ok(_) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!(missed = n, "Alert engine: fell behind the event bus and missed events; plugin alerts in them were lost (device alerts are re-checked now)");
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                     info!("Alert engine: event bus closed, stopping");
                     return;
@@ -636,7 +640,16 @@ async fn run(
         after.extend(crate::plugin_health::alerts(&plugins, &before, now));
         after.extend(refusals(&plugins.refused, now));
         if let Some(automations) = handle.automations.get() {
-            after.extend(automations_off(&automations.read().await, &before, now));
+            // Which automations a removed device turned off changes only when
+            // the automations do: look again only after an edit, not on
+            // every pass (a pass runs after any device report).
+            let edits = automations.edits();
+            if off_seen.as_ref().is_none_or(|(at, _)| *at != edits) {
+                off_seen = Some((edits, rules_off(&automations.read().await)));
+            }
+            if let Some((_, off)) = &off_seen {
+                after.extend(alerts_for_rules_off(off, &before, now));
+            }
         }
         unignored(&mut after, &ignores, now);
         if let Ok(mut acks) = handle.acks.write() {
@@ -1116,16 +1129,19 @@ pub fn refusals(
     out
 }
 
-/// Automations a removed device turned off: each names the device by a
+/// An automation a removed device turned off, and the devices it used.
+#[derive(Debug, Clone)]
+pub struct RuleOff {
+    id: String,
+    name: String,
+    gone: Vec<String>,
+}
+
+/// The automations a removed device turned off: each names the device by a
 /// `DELETED:<id>` placeholder (see `hc_api::rule_file_store`) until someone
-/// points it at another device or deletes it, and is off until then. One
-/// alert per automation, kept from when it was first raised.
-pub fn automations_off(
-    rules: &[hc_types::rule::Rule],
-    active: &BTreeMap<String, Alert>,
-    now: DateTime<Utc>,
-) -> BTreeMap<String, Alert> {
-    let mut out = BTreeMap::new();
+/// points it at another device or deletes it, and is off until then.
+pub fn rules_off(rules: &[hc_types::rule::Rule]) -> Vec<RuleOff> {
+    let mut out = Vec::new();
     for rule in rules {
         let mut gone: Vec<String> = Vec::new();
         for r in crate::rule_resolver::device_refs(rule) {
@@ -1135,10 +1151,26 @@ pub fn automations_off(
                 }
             }
         }
-        let Some(first) = gone.first().cloned() else {
-            continue;
-        };
-        let which = match gone.as_slice() {
+        if !gone.is_empty() {
+            out.push(RuleOff {
+                id: rule.id.to_string(),
+                name: rule.name.clone(),
+                gone,
+            });
+        }
+    }
+    out
+}
+
+/// One alert per automation in `off`, kept from when it was first raised.
+pub fn alerts_for_rules_off(
+    off: &[RuleOff],
+    active: &BTreeMap<String, Alert>,
+    now: DateTime<Utc>,
+) -> BTreeMap<String, Alert> {
+    let mut out = BTreeMap::new();
+    for rule in off {
+        let which = match rule.gone.as_slice() {
             [one] => format!("{one}, which was removed"),
             many => format!("{}, which were removed", many.join(", ")),
         };
@@ -1150,7 +1182,7 @@ pub fn automations_off(
                 raised_at: active.get(&id).map(|a| a.raised_at).unwrap_or(now),
                 id,
                 kind: AlertKind::Automation,
-                device_id: first,
+                device_id: rule.gone[0].clone(),
                 rule_id: None,
                 message: format!("{} is off: it used {which}", rule.name),
                 reason,
@@ -1158,13 +1190,23 @@ pub fn automations_off(
                 acknowledged: None,
                 plugin_id: None,
                 topic: None,
-                key: Some(rule.id.to_string()),
+                key: Some(rule.id.clone()),
                 action: None,
                 device_plugin_id: None,
             },
         );
     }
     out
+}
+
+/// Automations a removed device turned off, as alerts: [`rules_off`] then
+/// [`alerts_for_rules_off`].
+pub fn automations_off(
+    rules: &[hc_types::rule::Rule],
+    active: &BTreeMap<String, Alert>,
+    now: DateTime<Utc>,
+) -> BTreeMap<String, Alert> {
+    alerts_for_rules_off(&rules_off(rules), active, now)
 }
 
 /// A plugin's name for a person, from its id: `plugin.wled` → `WLED` would

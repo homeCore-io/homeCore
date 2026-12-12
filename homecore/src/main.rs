@@ -1008,6 +1008,27 @@ async fn main() -> Result<()> {
             store.clone(),
             Some(pub_bus.clone()),
         ));
+        // Keep the gate's lookups (files, runtimes, logins) off the broker's
+        // thread, which routes every message: refresh them here instead.
+        let gate = topic_gate.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(hc_api::topic_access::REFRESH_EVERY);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                let gate = gate.clone();
+                let done = tokio::task::spawn_blocking(move || {
+                    if let Some(g) = gate.get() {
+                        g.refresh_now();
+                    }
+                })
+                .await;
+                if let Err(e) = done {
+                    // The broker falls back to refreshing on its own thread.
+                    warn!(error = %e, "Broker topic check refresh failed");
+                }
+            }
+        });
     }
     if let (Some(m), Some(logins)) = (&mosquitto_logins, live_logins.get()) {
         let (m, logins) = (Arc::clone(m), logins.clone());

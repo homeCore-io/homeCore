@@ -322,7 +322,9 @@ pub fn spawn_metrics_listener(bus: &crate::AppState, metrics: Arc<MetricsCollect
                         _ => {}
                     }
                 }
-                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Lagged(n)) => {
+                    tracing::warn!(missed = n, "Metrics: fell behind the event bus and missed events; the counters are short by them");
+                }
                 Err(RecvError::Closed) => break,
             }
         }

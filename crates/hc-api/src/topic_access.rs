@@ -170,6 +170,9 @@ fn may_read_devices(me: &str, rest: &[&str], house: &impl Houses) -> bool {
 /// How long who a login is, and which plugins there are, are kept before
 /// being looked up again: the broker asks on every message.
 const REMEMBER: std::time::Duration = std::time::Duration::from_secs(10);
+/// How often [`TopicGate::refresh_now`] should run, off the broker's thread,
+/// so the broker never waits on the lookups: well inside [`REMEMBER`].
+pub const REFRESH_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 /// A refusal of the same login and topic is logged once in this long.
 const LOG_AGAIN: std::time::Duration = std::time::Duration::from_secs(600);
 
@@ -181,6 +184,8 @@ pub struct TopicGate {
     /// Where refusals are announced (the `refused` alert).
     bus: Option<hc_core::EventBus>,
     memo: std::sync::Mutex<Memo>,
+    /// Whether the last look at which plugins there are failed (said once).
+    load_failed: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -203,6 +208,7 @@ impl TopicGate {
             state,
             bus,
             memo: Default::default(),
+            load_failed: Default::default(),
         }
     }
 
@@ -264,33 +270,104 @@ impl TopicGate {
         ok
     }
 
+    /// Look up again which plugins there are and who each login seen so far
+    /// is, without holding up the broker: the reads happen before the memo is
+    /// locked, and the broker then finds everything it asks about in memory.
+    /// Run every few seconds off the broker's thread (see [`REFRESH_EVERY`]);
+    /// [`Self::allows`] only does it itself if this hasn't run for
+    /// [`REMEMBER`].
+    pub fn refresh_now(&self) {
+        let known: Vec<String> = {
+            let memo = self.memo.lock().unwrap_or_else(|e| e.into_inner());
+            memo.who.keys().cloned().collect()
+        };
+        let (plugins, instances) = self.load();
+        let who = known
+            .into_iter()
+            .map(|user| {
+                let w = self.classify(&user, &plugins);
+                (user, w)
+            })
+            .collect();
+        let mut memo = self.memo.lock().unwrap_or_else(|e| e.into_inner());
+        memo.plugins = plugins;
+        memo.instances = instances;
+        memo.who = who;
+        memo.at = Some(std::time::Instant::now());
+    }
+
     fn refresh(&self, memo: &mut Memo) {
+        let (plugins, instances) = self.load();
+        memo.plugins = plugins;
+        memo.instances = instances;
+        memo.who.clear();
+        memo.at = Some(std::time::Instant::now());
+    }
+
+    /// Which plugins there are, and their instances. A source that can't be
+    /// read is said once when it starts failing (and again when it recovers):
+    /// its plugins are left out meanwhile, so their logins may be refused.
+    fn load(
+        &self,
+    ) -> (
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    ) {
+        use std::sync::atomic::Ordering;
         let mut plugins: std::collections::HashSet<String> = self
             .logins
             .listed
             .iter()
             .map(|(id, _)| id.clone())
             .collect();
-        if let Ok(dir) = std::fs::read_dir(&self.logins.config_plugins_dir) {
-            for entry in dir.flatten() {
-                let path = entry.path();
-                if path.extension().is_some_and(|e| e == "toml") {
-                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                        plugins.insert(stem.to_string());
+        let mut failed = false;
+        match std::fs::read_dir(&self.logins.config_plugins_dir) {
+            Ok(dir) => {
+                for entry in dir.flatten() {
+                    let path = entry.path();
+                    if path.extension().is_some_and(|e| e == "toml") {
+                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                            plugins.insert(stem.to_string());
+                        }
                     }
                 }
             }
+            Err(e) => {
+                failed = true;
+                if !self.load_failed.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        dir = %self.logins.config_plugins_dir.display(),
+                        error = %e,
+                        "Broker topic checks can't list the plugins' config files; \
+                         those plugins may be refused until it can"
+                    );
+                }
+            }
         }
-        for rt in self.logins.runtimes.list().unwrap_or_default() {
-            plugins.insert(rt.plugin_id);
+        match self.logins.runtimes.list() {
+            Ok(runtimes) => {
+                for rt in runtimes {
+                    plugins.insert(rt.plugin_id);
+                }
+            }
+            Err(e) => {
+                failed = true;
+                if !self.load_failed.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        error = %format!("{e:#}"),
+                        "Broker topic checks can't read the plugin runtimes; \
+                         their plugins may be refused until it can"
+                    );
+                }
+            }
+        }
+        if !failed && self.load_failed.swap(false, Ordering::Relaxed) {
+            tracing::info!("Broker topic checks can read the plugins again");
         }
         let mut instances: std::collections::HashSet<String> =
             plugins.iter().map(|p| instance_of(p).to_string()).collect();
         instances.insert("core".into());
-        memo.plugins = plugins;
-        memo.instances = instances;
-        memo.who.clear();
-        memo.at = Some(std::time::Instant::now());
+        (plugins, instances)
     }
 
     /// Who a login is, in the order the broker accepts them.
@@ -529,5 +606,44 @@ mod tests {
             &house()
         ));
         assert!(!may(&Who::Nobody, "stat/x", P, &house()));
+    }
+
+    /// The refresh off the broker's thread picks up a newly installed plugin
+    /// at once, and keeps who the logins already seen are, so the broker
+    /// finds them in memory instead of looking them up again.
+    #[tokio::test]
+    async fn a_refresh_finds_new_plugins_and_keeps_known_logins() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(redb::Database::create(dir.path().join("t.redb")).unwrap());
+        let plugins_dir = dir.path().join("plugins");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::write(plugins_dir.join("plugin.hue.toml"), "").unwrap();
+        let state = hc_state::StateStore::open(
+            &dir.path().join("s.redb").to_string_lossy(),
+            &dir.path().join("h.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let gate = TopicGate::new(
+            crate::plugin_runtimes::BrokerLogins {
+                runtimes: std::sync::Arc::new(hc_state::PluginRuntimeStore::new(db).unwrap()),
+                config_plugins_dir: plugins_dir.clone(),
+                listed: vec![],
+                devices: None,
+            },
+            state,
+            None,
+        );
+        let hue_state = "homecore/devices/hue/light_1/state";
+        let wled_state = "homecore/devices/wled/strip_1/state";
+        assert!(gate.allows("plugin.hue", hue_state, TopicUse::Publish));
+        assert!(!gate.allows("plugin.wled", wled_state, TopicUse::Publish));
+
+        std::fs::write(plugins_dir.join("plugin.wled.toml"), "").unwrap();
+        gate.refresh_now();
+        assert!(gate.allows("plugin.wled", wled_state, TopicUse::Publish));
+        let memo = gate.memo.lock().unwrap();
+        assert!(matches!(memo.who.get("plugin.hue"), Some(Who::Plugin(p)) if p == "plugin.hue"));
+        assert!(memo.at.is_some_and(|at| at.elapsed() < REMEMBER));
     }
 }

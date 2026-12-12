@@ -56,7 +56,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{oneshot, Mutex};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 pub const CONTROL_TOPIC: &str = "$CONTROL/dynamic-security/v1";
 pub const RESPONSE_TOPIC: &str = "$CONTROL/dynamic-security/v1/response";
@@ -383,7 +383,7 @@ impl MosquittoLogins {
                     }
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        debug!("Mosquitto logins: missed {n} bus messages");
+                        warn!(missed = n, "Mosquitto logins: fell behind the event bus and missed messages; answers in them were lost (those requests time out)");
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }

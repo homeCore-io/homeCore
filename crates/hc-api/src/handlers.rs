@@ -6336,7 +6336,9 @@ pub async fn get_plugin_stream_sse(
                     }
                 }
                 Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!(missed = n, "Progress stream: fell behind the event bus and missed events; some progress updates were not sent");
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             }
         }

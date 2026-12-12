@@ -711,7 +711,9 @@ pub fn spawn_plugin_registry_listener(
                     rec.ui = ui;
                 }
                 Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!(missed = n, "Plugin capabilities: fell behind the event bus and missed events; a plugin's capabilities may be out of date until it announces them again");
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -772,7 +774,9 @@ pub fn spawn_plugin_state_listener(raw_bus: EventBus, store: StateStore, publish
                     }
                 }
                 Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!(missed = n, "Plugin state/set: fell behind the event bus and missed messages; plugin state writes in them were lost");
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -1007,7 +1011,9 @@ impl AppState {
                                 .await;
                         }
                         Ok(_) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                            tracing::warn!(missed = n, "Streams: fell behind the event bus and missed events; a plugin going offline may not have ended its streams");
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
