@@ -34,6 +34,8 @@ pub async fn mdns_discover(window: Duration) -> (Vec<Value>, Vec<Value>) {
     let receiver = match daemon.browse(WLED_SERVICE) {
         Ok(r) => r,
         Err(e) => {
+            // The browse error is what's answered; a failed shutdown of a
+            // daemon about to be dropped adds nothing.
             let _ = daemon.shutdown();
             return (
                 Vec::new(),
@@ -81,6 +83,8 @@ pub async fn mdns_discover(window: Duration) -> (Vec<Value>, Vec<Value>) {
         }
     }
 
+    // Harmless if it fails: the browse is over and the daemon is dropped
+    // with this function either way.
     let _ = daemon.shutdown();
     (found, Vec::new())
 }

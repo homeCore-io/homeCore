@@ -46,7 +46,12 @@ async function kept(
     return copy.catalog;
   try {
     const catalog = await ask(id);
-    void host().store.put(keyOf(id), { firmware, catalog } satisfies Kept);
+    // A copy not kept only means it is asked of the controller next time.
+    void host()
+      .store.put(keyOf(id), { firmware, catalog } satisfies Kept)
+      .then((r) => {
+        if (!r.ok) console.warn(`hc-wled: the catalogue of ${id} wasn't kept: ${r.error}`);
+      });
     return catalog;
   } catch (e) {
     // Offline: the copy from another firmware beats nothing.
