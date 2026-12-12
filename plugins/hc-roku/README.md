@@ -179,12 +179,8 @@ not the address.
   lower case (`roku.yk00xf435811`). A Roku that hasn't said its serial yet
   (listed, but not answering since it was added) is not registered until it
   does.
-- **Moving from the old ids.** Earlier versions used `roku_<serial>`, a
-  `[[devices]]` `hc_id` pin, or (with no serial) the address. This version
-  moves what it remembers to the new ids and tells homeCore each Roku's old
-  id when it registers it (the pin first, else the remembered id, else
-  `roku_<serial>`), which renames the device with its rules and history. A
-  pin no longer chooses the id; actions still accept an old id.
+- **`hc_id` in `[[devices]]` is gone.** Earlier versions read it as an id
+  pin; it is now ignored, with a warning naming it, and can be removed.
 - **A Roku is its serial number.** What the plugin learns about each — its id,
   address, MACs, model, capabilities, channels and launch counts — is kept in
   homeCore, so after a restart every known Roku is there at once (a TV that is
