@@ -190,12 +190,30 @@ async fn unpair_bridge(ctx: StreamContext, params: Value, handle: UnpairHandle) 
         .await
         .is_ok()
     {
-        if let Ok(outcome) = resp_rx.await {
-            devices_removed = outcome.devices_removed;
-            was_running = outcome.matched;
+        match resp_rx.await {
+            Ok(outcome) => {
+                devices_removed = outcome.devices_removed;
+                was_running = outcome.matched;
+            }
+            Err(_) => {
+                // The runtime dropped the request without an answer: it is
+                // going away. Its devices may still be registered, so this is
+                // not "removed".
+                warn!(bridge_id = %bridge_id, "unpair: the bridge runtime stopped before answering");
+                return ctx
+                    .error(
+                        "The Hue runtime stopped before it could remove the bridge's devices; \
+                         try again once the plugin is running."
+                            .to_string(),
+                    )
+                    .await;
+            }
         }
     } else {
         warn!("unpair: runtime channel closed; clearing learned state only");
+        // Said in the run too: its devices are not removed, only the key.
+        ctx.warning("The Hue runtime is not running: the stored key is cleared, but the bridge's devices are left for the next start to clean up.", None)
+            .await?;
     }
 
     // 2. Clear the bridge from durable learned state (drops the stored app_key),

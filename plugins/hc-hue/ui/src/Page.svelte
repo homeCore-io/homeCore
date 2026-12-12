@@ -5,7 +5,7 @@
      settings. -->
 <script>
 	import Pair from './lib/Pair.svelte';
-	import { adopt, batteryLow, num } from './lib/hue.js';
+	import { adopt, batteryLow, num, refreshProblem, runStreaming } from './lib/hue.js';
 
 	let { host: hc } = $props();
 	const me = $host();
@@ -32,9 +32,11 @@
 	async function load() {
 		const r = await hc.query('rooms');
 		if (r.ok) rooms = r.data.rooms ?? [];
+		else error = `Could not read the rooms: ${r.error}`;
 		if (admin) {
 			const c = await hc.config.get();
 			if (c.ok) config = c.data;
+			else error = `Could not read the settings: ${c.error}`;
 		}
 	}
 	$effect(() => {
@@ -68,12 +70,14 @@
 	let refreshing = $state(false);
 	async function refresh() {
 		refreshing = true;
-		const r = await hc.action('refresh_devices');
-		if (!r.ok) error = r.error;
-		setTimeout(() => {
-			refreshing = false;
-			void load();
-		}, 3000);
+		error = '';
+		// A streaming action: followed to its end, so a bridge that did not
+		// answer is said here rather than lost after "accepted".
+		const r = await runStreaming(hc, 'refresh_devices');
+		const problem = refreshProblem(r);
+		if (problem) error = problem;
+		refreshing = false;
+		void load();
 	}
 
 	async function remove(b) {
@@ -84,8 +88,9 @@
 			danger: true
 		});
 		if (!ok) return;
-		const r = await hc.action('unpair_bridge', { bridge_id: b.attributes.bridge_id });
-		if (!r.ok) error = r.error;
+		error = '';
+		const r = await runStreaming(hc, 'unpair_bridge', { bridge_id: b.attributes.bridge_id });
+		if (!r.ok) error = `Could not remove ${hc.devices.label(b)}: ${r.error}`;
 	}
 
 	// A new address: the plugin checks it answers as the same bridge, keeps
