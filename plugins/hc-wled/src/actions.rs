@@ -174,6 +174,16 @@ fn error(msg: impl std::fmt::Display) -> Option<Value> {
     Some(json!({ "status": "error", "error": msg.to_string() }))
 }
 
+/// Whether an action's params name a controller (`device_id` or `host`).
+fn names_a_device(params: &Value) -> bool {
+    ["device_id", "host"].iter().any(|k| {
+        params
+            .get(k)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    })
+}
+
 /// The controller an action names, or why not.
 fn target<'a>(rt: &'a Runtime, params: &Value) -> Result<&'a DeviceConfig, Option<Value>> {
     rt.named(params).map_err(error)
@@ -518,21 +528,50 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
         }
         "list_backups" => {
             let root = rt.cfg.wled.backups_path(&rt.config_path);
-            let only = rt.named(params).ok().map(|d| d.device_id.clone());
+            // One controller when one is named, and it must be one: an
+            // unknown id used to list every controller's backups instead.
+            let only = if names_a_device(params) {
+                match target(rt, params) {
+                    Ok(d) => Some(d.device_id.clone()),
+                    Err(e) => return e,
+                }
+            } else {
+                None
+            };
             let mut out = Vec::new();
             for dev in &rt.cfg.devices {
                 if only.as_ref().is_some_and(|o| o != &dev.device_id) {
                     continue;
                 }
-                let Ok(rd) = std::fs::read_dir(root.join(&dev.local_id)) else {
-                    continue;
+                let dir = root.join(&dev.local_id);
+                let rd = match std::fs::read_dir(&dir) {
+                    Ok(rd) => rd,
+                    // None kept for it yet.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        return error(format!(
+                            "couldn't read the backups of {} ({}): {e}",
+                            dev.device_id,
+                            dir.display()
+                        ))
+                    }
                 };
-                for e in rd.flatten() {
+                for e in rd {
+                    let e = match e {
+                        Ok(e) => e,
+                        Err(e) => return error(format!("couldn't read {}: {e}", dir.display())),
+                    };
                     let name = e.file_name().to_string_lossy().to_string();
                     if !name.ends_with(".json") {
                         continue;
                     }
-                    let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                    let size = match e.metadata() {
+                        Ok(m) => m.len(),
+                        Err(err) => {
+                            warn!(file = %e.path().display(), error = %err, "can't read a backup's size");
+                            0
+                        }
+                    };
                     out.push(json!({ "device_id": dev.device_id, "file": name, "bytes": size }));
                 }
             }
@@ -1113,6 +1152,41 @@ fn reboot_targets<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn backups_of_an_unknown_controller_are_refused_not_all_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg: crate::config::WledConfig = toml::from_str(&format!(
+            "[wled]\nbackups_dir = {:?}\n\
+             [[devices]]\nhost = \"192.0.2.1\"\nhc_id = \"a\"\nname = \"A\"\n\
+             [[devices]]\nhost = \"192.0.2.2\"\nhc_id = \"b\"\nname = \"B\"\n",
+            dir.path().display().to_string()
+        ))
+        .unwrap();
+        for (d, id) in cfg.devices.iter_mut().zip(["a", "b"]) {
+            d.local_id = id.into();
+            d.device_id = format!("wled.{id}");
+            std::fs::create_dir_all(dir.path().join(id)).unwrap();
+            std::fs::write(dir.path().join(id).join(format!("{id}-1.json")), "{}").unwrap();
+        }
+        let rt = Runtime::new(
+            cfg,
+            "",
+            plugin_sdk_rs::DevicePublisher::test_instance("plugin.wled"),
+            plugin_sdk_rs::PluginNotices::test_instance(),
+        );
+        let list = |p: Value| {
+            let rt = &rt;
+            async move { run(rt, "list_backups", &p).await.unwrap() }
+        };
+        let all = list(json!({})).await;
+        assert_eq!(all["backups"].as_array().unwrap().len(), 2, "{all}");
+        let one = list(json!({ "device_id": "wled.b" })).await;
+        assert_eq!(one["backups"].as_array().unwrap().len(), 1, "{one}");
+        assert_eq!(one["backups"][0]["device_id"], "wled.b");
+        let unknown = list(json!({ "device_id": "wled.nope" })).await;
+        assert_eq!(unknown["status"], "error", "{unknown}");
+    }
 
     #[test]
     fn a_poll_interval_as_text_is_read_and_a_bad_one_refused() {
