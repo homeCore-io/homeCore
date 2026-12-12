@@ -62,26 +62,35 @@ pub fn local_id_of(uuid: &str) -> Option<String> {
 }
 
 impl Roster {
+    /// Read at start (blocking, once, before the bridge runs). No file is a
+    /// first start; one that cannot be read or parsed is said.
     pub fn load(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
             Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
                 warn!(path = %path.display(), error = %e, "Speaker roster unreadable; starting a new one");
                 Self::default()
             }),
-            Err(_) => Self::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => {
+                warn!(path = %path.display(), error = %e, "Speaker roster could not be read; starting a new one");
+                Self::default()
+            }
         }
     }
 
-    /// Write it, through a temporary file so a crash never leaves half of it.
-    pub fn save(&self, path: &Path) {
+    /// Write it, through a temporary file so a crash never leaves half of
+    /// it — on the runtime's blocking pool (`tokio::fs`), never a runtime
+    /// thread.
+    pub async fn save(&self, path: &Path) -> anyhow::Result<()> {
+        use anyhow::Context;
         let tmp = path.with_extension("json.tmp");
-        let write = serde_json::to_vec_pretty(self)
-            .map_err(anyhow::Error::from)
-            .and_then(|bytes| std::fs::write(&tmp, bytes).map_err(Into::into))
-            .and_then(|()| std::fs::rename(&tmp, path).map_err(Into::into));
-        if let Err(e) = write {
-            warn!(path = %path.display(), error = %e, "Could not save the speaker roster");
-        }
+        let bytes = serde_json::to_vec_pretty(self)?;
+        tokio::fs::write(&tmp, bytes)
+            .await
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        tokio::fs::rename(&tmp, path)
+            .await
+            .with_context(|| format!("moving it to {}", path.display()))
     }
 
     /// TRANSITION(plugin-identity): give every speaker its id from its UUID
@@ -219,8 +228,8 @@ mod tests {
         assert!(!r.remember("RINCON_A", known("sonos.rincon_a", "Study")));
     }
 
-    #[test]
-    fn it_survives_a_restart_and_a_bad_file() {
+    #[tokio::test]
+    async fn it_survives_a_restart_and_a_bad_file() {
         let dir = std::env::temp_dir().join(format!("hc-sonos-roster-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".sonos-speakers.plugin.sonos.json");
@@ -234,7 +243,7 @@ mod tests {
                 previous_id: Some("sonos_bathroom".into()),
             },
         );
-        r.save(&path);
+        r.save(&path).await.unwrap();
         assert_eq!(Roster::load(&path), r);
         assert_eq!(
             Roster::load(&path).uuid_of("sonos.rincon_a"),
@@ -243,6 +252,8 @@ mod tests {
         std::fs::write(&path, "{ not json").unwrap();
         assert_eq!(Roster::load(&path), Roster::default());
         assert_eq!(Roster::load(&dir.join("missing.json")), Roster::default());
+        // A folder that isn't there: the save fails and says so.
+        assert!(r.save(&dir.join("nowhere/x.json")).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -270,6 +270,9 @@ pub struct Bridge {
     notices: PluginNotices,
     roster: Roster,
     roster_path: PathBuf,
+    /// The roster has changes not yet on disk (a save failed, or the start's
+    /// migration): saved again on the next heartbeat.
+    roster_unsaved: bool,
     /// The last topology read, and the speakers it says are part of others.
     topology: Option<Topology>,
     hidden: HashSet<String>,
@@ -332,9 +335,10 @@ impl Bridge {
         let mut roster = Roster::load(&roster_path);
         // TRANSITION(plugin-identity): ids from the speaker's name become ids
         // from its UUID; the old one is kept to send as `previous_id`.
-        if roster.migrate(|uuid| new_id(&publisher, uuid)) {
+        // Saved when the bridge starts running.
+        let roster_unsaved = roster.migrate(|uuid| new_id(&publisher, uuid));
+        if roster_unsaved {
             info!("Speaker roster moved to ids from each speaker's UUID");
-            roster.save(&roster_path);
         }
         let not_answering = plugin_sdk_rs::NotAnswering::new(notices.clone(), "Sonos speaker")
             .with_remedy(
@@ -353,6 +357,7 @@ impl Bridge {
             notices,
             roster,
             roster_path,
+            roster_unsaved,
             topology: None,
             hidden: HashSet::new(),
             catalog: None,
@@ -403,6 +408,9 @@ impl Bridge {
         heartbeat.tick().await;
         zone_timer.tick().await;
         content_timer.tick().await;
+        if self.roster_unsaved {
+            self.save_roster().await;
+        }
         self.update_status().await;
 
         info!(
@@ -646,8 +654,20 @@ impl Bridge {
         self.declared_at.insert(uuid.to_string(), Instant::now());
     }
 
-    fn save_roster(&self) {
-        self.roster.save(&self.roster_path);
+    /// Write the roster; a failure is said and tried again each heartbeat
+    /// until it is kept.
+    async fn save_roster(&mut self) {
+        match self.roster.save(&self.roster_path).await {
+            Ok(()) => self.roster_unsaved = false,
+            Err(e) => {
+                warn!(
+                    path = %self.roster_path.display(),
+                    error = format!("{e:#}"),
+                    "Could not save the speaker roster; trying again in a minute"
+                );
+                self.roster_unsaved = true;
+            }
+        }
     }
 
     /// TRANSITION(plugin-identity): the id a speaker had before ids came from
@@ -730,7 +750,7 @@ impl Bridge {
                         previous_id: None,
                     },
                 );
-                self.save_roster();
+                self.save_roster().await;
             }
             // **Say the declaration again when asked.** `rediscover_speakers`
             // is the button somebody presses when a speaker looks wrong in
@@ -835,7 +855,7 @@ impl Bridge {
                 previous_id: None,
             },
         );
-        self.save_roster();
+        self.save_roster().await;
         self.declare(&uuid).await;
 
         // Initial state poll so homeCore has state before the first GENA event.
@@ -961,6 +981,9 @@ impl Bridge {
     /// Ask every speaker for its whole state, all at once. Two misses in a row
     /// make a speaker offline; an answer brings it back.
     async fn heartbeat(&mut self) {
+        if self.roster_unsaved {
+            self.save_roster().await;
+        }
         // Discovery is continuous, so "none yet" is only worth reporting once
         // the plugin has been up long enough for a sweep to have happened —
         // the heartbeat is that cadence.
@@ -1299,7 +1322,7 @@ impl Bridge {
                 );
                 self.declare(uuid).await;
             }
-            self.save_roster();
+            self.save_roster().await;
             self.republish_schemas().await;
         }
         for leader in leaders {
@@ -1578,7 +1601,7 @@ impl Bridge {
         self.hc_to_uuid.remove(device_id);
         self.declared_at.remove(&uuid);
         self.roster.speakers.remove(&uuid);
-        self.save_roster();
+        self.save_roster().await;
         info!(device_id, "Speaker forgotten on request");
         if let Err(e) = self
             .publisher
@@ -2129,7 +2152,7 @@ mod not_answering_tests {
                 previous_id: None,
             },
         );
-        roster.save(&roster_path);
+        roster.save(&roster_path).await.unwrap();
 
         let notices = PluginNotices::test_instance();
         let mut b = Bridge::new(
@@ -2187,7 +2210,7 @@ mod not_answering_tests {
                 },
             );
         }
-        roster.save(&roster_path);
+        std::fs::write(&roster_path, serde_json::to_vec(&roster).unwrap()).unwrap();
         let b = Bridge::new(
             cfg,
             DevicePublisher::test_instance("plugin.sonos"),
@@ -2220,7 +2243,7 @@ mod not_answering_tests {
     /// the roster file on disk says so after one start.
     #[tokio::test]
     async fn ids_come_from_the_uuid_and_the_old_one_is_previous() {
-        let (b, dir) = bridge_with(
+        let (mut b, dir) = bridge_with(
             "ids",
             &SonosConfig::default(),
             &[
@@ -2250,7 +2273,11 @@ mod not_answering_tests {
             "sonos.rincon_347e5c3d12e401400"
         );
         assert_eq!(b.current_id("sonos_nowhere"), "sonos_nowhere");
-        // The migration was saved.
+        // The migration is saved as the bridge starts running (off the
+        // runtime threads), and again each heartbeat until it is.
+        assert!(b.roster_unsaved);
+        b.save_roster().await;
+        assert!(!b.roster_unsaved);
         let on_disk = Roster::load(&b.roster_path);
         assert_eq!(
             on_disk.speakers["RINCON_B8E9372A0C9A01400"]
