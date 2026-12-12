@@ -687,6 +687,123 @@ pub async fn apply_eventstream_update(
     }
 }
 
+/// The state patch a light's event says: only what it carries, in
+/// homeCore's names and units.
+fn light_event_patch(item: &Value) -> serde_json::Map<String, Value> {
+    let mut patch = serde_json::Map::new();
+    if let Some(on) = item
+        .get("on")
+        .and_then(|o| o.get("on"))
+        .and_then(|v| v.as_bool())
+    {
+        patch.insert("on".to_string(), json!(on));
+    }
+    if let Some(brightness) = item
+        .get("dimming")
+        .and_then(|d| d.get("brightness"))
+        .and_then(|v| v.as_f64())
+    {
+        patch.insert(
+            "brightness_pct".to_string(),
+            json!(translator::published_brightness(brightness)),
+        );
+    }
+    // What is showing now: a temperature set says so with a
+    // valid mirek; a colour set invalidates it.
+    let mirek_valid = item
+        .get("color_temperature")
+        .and_then(|ct| ct.get("mirek_valid"))
+        .and_then(|v| v.as_bool());
+    // `color_temp` in kelvin; mirek stops at this edge. A
+    // mirek the bridge marks invalid (it sends one while a
+    // colour shows) or one outside any light's range is
+    // ignored rather than published as a temperature.
+    if let Some(kelvin) = item
+        .get("color_temperature")
+        .filter(|_| mirek_valid != Some(false))
+        .and_then(|ct| ct.get("mirek"))
+        .and_then(|v| v.as_u64())
+        .and_then(translator::kelvin_from_event_mirek)
+    {
+        patch.insert("color_temp".to_string(), json!(kelvin));
+    }
+    match mirek_valid {
+        Some(true) => {
+            patch.insert("color_mode".to_string(), json!("color_temp"));
+        }
+        Some(false) => {
+            // No white is showing any more. Left alone, the
+            // last one stayed in the state beside the new
+            // colour, and anything reading `color_temp` saw a
+            // temperature the lamp no longer has; a full
+            // read already leaves it out.
+            patch.insert("color_temp".to_string(), Value::Null);
+            if item.get("color").is_some() {
+                patch.insert("color_mode".to_string(), json!("color"));
+            }
+        }
+        None => {}
+    }
+    if item
+        .get("gradient")
+        .and_then(|g| g.get("points"))
+        .and_then(|p| p.as_array())
+        .is_some_and(|p| p.len() > 1)
+    {
+        patch.insert("color_mode".to_string(), json!("gradient"));
+    }
+    if let Some((x, y)) = item.get("color").and_then(|c| c.get("xy")).and_then(|xy| {
+        let x = xy.get("x")?.as_f64()?;
+        let y = xy.get("y")?.as_f64()?;
+        Some((x, y))
+    }) {
+        patch.insert("color_xy".to_string(), json!({ "x": x, "y": y }));
+    }
+    if let Some(effect) = item
+        .get("effects_v2")
+        .and_then(|e| e.get("status"))
+        .and_then(|s| s.get("effect"))
+        .or_else(|| item.get("effects").and_then(|e| e.get("status")))
+        .or_else(|| item.get("effects").and_then(|e| e.get("effect")))
+        .and_then(|v| v.as_str())
+    {
+        patch.insert("effect".to_string(), json!(effect));
+    }
+    if let Some(speed) = item
+        .get("dynamics")
+        .and_then(|d| d.get("speed"))
+        .and_then(|v| v.as_f64())
+    {
+        patch.insert("dynamic_speed".to_string(), json!(speed));
+    }
+    if let Some(status) = item
+        .get("dynamics")
+        .and_then(|d| d.get("status"))
+        .and_then(|v| v.as_str())
+    {
+        patch.insert("dynamic_status".to_string(), json!(status));
+    }
+    if let Some(points) = item
+        .get("gradient")
+        .and_then(|g| g.get("points"))
+        .and_then(|v| v.as_array())
+    {
+        let gradient_points = points
+            .iter()
+            .filter_map(|point| {
+                let xy = point.get("color")?.get("xy")?;
+                let x = xy.get("x")?.as_f64()?;
+                let y = xy.get("y")?.as_f64()?;
+                Some(json!({ "x": x, "y": y }))
+            })
+            .collect::<Vec<_>>();
+        if !gradient_points.is_empty() {
+            patch.insert("gradient_points".to_string(), Value::Array(gradient_points));
+        }
+    }
+    patch
+}
+
 async fn apply_event_item(
     publisher: &DevicePublisher,
     registry: &mut HueRegistry,
@@ -739,115 +856,7 @@ async fn apply_event_item(
                 saw_known_type = true;
                 if let Some(device_id) = registry.find_light_device_id(bridge_id, rid) {
                     applied = true;
-                    let mut patch = serde_json::Map::new();
-                    if let Some(on) = item
-                        .get("on")
-                        .and_then(|o| o.get("on"))
-                        .and_then(|v| v.as_bool())
-                    {
-                        patch.insert("on".to_string(), json!(on));
-                    }
-                    if let Some(brightness) = item
-                        .get("dimming")
-                        .and_then(|d| d.get("brightness"))
-                        .and_then(|v| v.as_f64())
-                    {
-                        patch.insert(
-                            "brightness_pct".to_string(),
-                            json!(translator::published_brightness(brightness)),
-                        );
-                    }
-                    // What is showing now: a temperature set says so with a
-                    // valid mirek; a colour set invalidates it.
-                    let mirek_valid = item
-                        .get("color_temperature")
-                        .and_then(|ct| ct.get("mirek_valid"))
-                        .and_then(|v| v.as_bool());
-                    // `color_temp` in kelvin; mirek stops at this edge. A
-                    // mirek the bridge marks invalid (it sends one while a
-                    // colour shows) or one outside any light's range is
-                    // ignored rather than published as a temperature.
-                    if let Some(kelvin) = item
-                        .get("color_temperature")
-                        .filter(|_| mirek_valid != Some(false))
-                        .and_then(|ct| ct.get("mirek"))
-                        .and_then(|v| v.as_u64())
-                        .and_then(translator::kelvin_from_event_mirek)
-                    {
-                        patch.insert("color_temp".to_string(), json!(kelvin));
-                    }
-                    match mirek_valid {
-                        Some(true) => {
-                            patch.insert("color_mode".to_string(), json!("color_temp"));
-                        }
-                        Some(false) if item.get("color").is_some() => {
-                            patch.insert("color_mode".to_string(), json!("color"));
-                        }
-                        _ => {}
-                    }
-                    if item
-                        .get("gradient")
-                        .and_then(|g| g.get("points"))
-                        .and_then(|p| p.as_array())
-                        .is_some_and(|p| p.len() > 1)
-                    {
-                        patch.insert("color_mode".to_string(), json!("gradient"));
-                    }
-                    if let Some((x, y)) =
-                        item.get("color").and_then(|c| c.get("xy")).and_then(|xy| {
-                            let x = xy.get("x")?.as_f64()?;
-                            let y = xy.get("y")?.as_f64()?;
-                            Some((x, y))
-                        })
-                    {
-                        patch.insert("color_xy".to_string(), json!({ "x": x, "y": y }));
-                    }
-                    if let Some(effect) = item
-                        .get("effects_v2")
-                        .and_then(|e| e.get("status"))
-                        .and_then(|s| s.get("effect"))
-                        .or_else(|| item.get("effects").and_then(|e| e.get("status")))
-                        .or_else(|| item.get("effects").and_then(|e| e.get("effect")))
-                        .and_then(|v| v.as_str())
-                    {
-                        patch.insert("effect".to_string(), json!(effect));
-                    }
-                    if let Some(speed) = item
-                        .get("dynamics")
-                        .and_then(|d| d.get("speed"))
-                        .and_then(|v| v.as_f64())
-                    {
-                        patch.insert("dynamic_speed".to_string(), json!(speed));
-                    }
-                    if let Some(status) = item
-                        .get("dynamics")
-                        .and_then(|d| d.get("status"))
-                        .and_then(|v| v.as_str())
-                    {
-                        patch.insert("dynamic_status".to_string(), json!(status));
-                    }
-                    if let Some(points) = item
-                        .get("gradient")
-                        .and_then(|g| g.get("points"))
-                        .and_then(|v| v.as_array())
-                    {
-                        let gradient_points = points
-                            .iter()
-                            .filter_map(|point| {
-                                let xy = point.get("color")?.get("xy")?;
-                                let x = xy.get("x")?.as_f64()?;
-                                let y = xy.get("y")?.as_f64()?;
-                                Some(json!({ "x": x, "y": y }))
-                            })
-                            .collect::<Vec<_>>();
-                        if !gradient_points.is_empty() {
-                            patch.insert(
-                                "gradient_points".to_string(),
-                                Value::Array(gradient_points),
-                            );
-                        }
-                    }
-
+                    let patch = light_event_patch(item);
                     if !patch.is_empty() {
                         publisher
                             .publish_state_partial(&device_id, &Value::Object(patch))
@@ -2087,6 +2096,30 @@ mod tests {
             &[],
             &[String::from("room:kitchen")]
         ));
+    }
+
+    #[test]
+    fn a_colour_set_clears_the_white_it_replaced() {
+        let to_colour = light_event_patch(&json!({
+            "type": "light", "id": "l1",
+            "color": { "xy": { "x": 0.6, "y": 0.3 } },
+            "color_temperature": { "mirek": 366, "mirek_valid": false }
+        }));
+        assert_eq!(to_colour.get("color_temp"), Some(&Value::Null));
+        assert_eq!(to_colour["color_mode"], json!("color"));
+
+        let to_white = light_event_patch(&json!({
+            "type": "light", "id": "l1",
+            "color_temperature": { "mirek": 366, "mirek_valid": true }
+        }));
+        assert_eq!(to_white["color_temp"], json!(2732));
+        assert_eq!(to_white["color_mode"], json!("color_temp"));
+
+        // An event that says nothing about colour leaves it alone.
+        let dim = light_event_patch(&json!({
+            "type": "light", "id": "l1", "dimming": { "brightness": 40.0 }
+        }));
+        assert!(!dim.contains_key("color_temp"));
     }
 
     #[tokio::test]
