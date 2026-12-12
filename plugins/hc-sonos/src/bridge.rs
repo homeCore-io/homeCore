@@ -728,19 +728,32 @@ impl Bridge {
             st.speakers.get_mut(&uuid).map(|entry| {
                 entry.speaker = speaker.clone();
                 entry.last_discovered_at = Instant::now();
-                let moved = entry
+                let subs_moved = entry
                     .subs
                     .as_ref()
                     .is_some_and(|s| s.host_port != host_port);
-                (moved, entry.hc_id.clone(), entry.room_name.clone())
+                (subs_moved, entry.hc_id.clone(), entry.room_name.clone())
             })
         };
-        if let Some((moved, hc_id, name)) = known {
+        if let Some((subs_moved, hc_id, name)) = known {
+            // The address it was last kept at, whether or not it has
+            // subscriptions: with the HTTP API off (or its port taken) there
+            // are none to compare, and a move must still reach the roster, or
+            // the next start probes the old address.
+            let hint_moved = self
+                .roster
+                .speakers
+                .get(&uuid)
+                .and_then(|k| k.host.as_deref())
+                != Some(host_port.as_str());
+            let moved = subs_moved || hint_moved;
             if moved {
                 // DHCP gave it a new address: same speaker (same UUID), same
                 // device id. Its subscriptions point at the old address.
                 info!(hc_id, host_port, "Speaker moved to a new address");
-                self.resubscribe(&uuid).await;
+                if subs_moved {
+                    self.resubscribe(&uuid).await;
+                }
                 self.roster.remember(
                     &uuid,
                     Known {
@@ -2363,6 +2376,32 @@ mod not_answering_tests {
             !b.state.read().await.speakers["RINCON_SAT01400"].available,
             "a bonded speaker came back online"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A speaker found at a new address with the HTTP API off (so with no
+    /// subscriptions to compare against) still has its new address kept, on
+    /// disk: the next start looks for it there, not at the old one.
+    #[tokio::test]
+    async fn a_move_is_kept_without_subscriptions() {
+        let mut cfg = SonosConfig::default();
+        cfg.api.enabled = false;
+        let uuid = "RINCON_MOVED01400";
+        let (mut b, dir) = bridge_with("moved", &cfg, &[(uuid, "sonos.rincon_moved01400", "Den")]);
+        b.roster.speakers.get_mut(uuid).unwrap().host = Some("10.9.9.9:1400".into());
+        let (speaker, _log) =
+            crate::fake::speaker(uuid, |action, _| crate::fake::quiet(action)).await;
+        let now_at = speaker_host_port(&speaker);
+        b.state.write().await.speakers.insert(
+            uuid.into(),
+            entry(speaker.clone(), uuid, "sonos.rincon_moved01400", true),
+        );
+        b.handle_discovered(speaker).await;
+        assert_eq!(
+            b.roster.speakers[uuid].host.as_deref(),
+            Some(now_at.as_str())
+        );
+        assert_eq!(Bridge::last_known_hosts(&b.roster_path), vec![now_at]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
