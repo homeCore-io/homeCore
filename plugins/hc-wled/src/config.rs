@@ -321,18 +321,8 @@ pub struct DeviceConfig {
     /// The controller's local id: its full MAC, 12 lower-case hex digits
     /// (`20500d54366c`), as `/json/info` reports it. Its homeCore device id
     /// is the plugin's instance and this (`wled.20500d54366c`).
-    ///
-    /// TRANSITION(plugin-identity): earlier versions kept the whole device id
-    /// here (`wled_54366c`); the plugin rewrites it to the MAC on its first
-    /// start and keeps the old one in `previous_id`.
     #[serde(rename = "hc_id")]
     pub local_id: String,
-    /// TRANSITION(plugin-identity): the device id an earlier version gave this
-    /// controller (`wled_54366c`), sent at registration so homeCore renames
-    /// that device, with its rules and history, to the new id. Written by the
-    /// plugin; goes with the transition layer.
-    #[serde(default)]
-    pub previous_id: Option<String>,
     /// Its homeCore device id (`wled.20500d54366c`), made from `local_id`
     /// when the plugin starts. Not in the file.
     #[serde(skip)]
@@ -351,10 +341,9 @@ pub struct DeviceConfig {
 }
 
 impl DeviceConfig {
-    /// Whether `id` names this controller: its device id or its local id —
-    /// or, TRANSITION(plugin-identity), the device id it had before.
+    /// Whether `id` names this controller: its device id or its local id.
     pub fn is(&self, id: &str) -> bool {
-        self.device_id == id || self.local_id == id || self.previous_id.as_deref() == Some(id)
+        self.device_id == id || self.local_id == id
     }
 }
 
@@ -362,8 +351,28 @@ impl WledConfig {
     pub fn load(path: &str) -> Result<Self> {
         let content =
             std::fs::read_to_string(path).with_context(|| format!("reading config: {path}"))?;
+        for key in obsolete_keys(&content) {
+            tracing::warn!(path, key, "Obsolete setting ignored; remove it");
+        }
         toml::from_str(&content).with_context(|| format!("parsing config: {path}"))
     }
+}
+
+/// Settings earlier versions read and this one ignores, as
+/// `devices[N].previous_id`: the id a controller had before 0.3, which 0.3.x
+/// wrote beside its MAC for homeCore to rename the device.
+pub fn obsolete_keys(content: &str) -> Vec<String> {
+    let Ok(doc) = content.parse::<toml::Table>() else {
+        return Vec::new(); // the parse proper says what is wrong
+    };
+    doc.get("devices")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, d)| d.get("previous_id").is_some())
+        .map(|(i, _)| format!("devices[{i}].previous_id"))
+        .collect()
 }
 #[cfg(all(test, feature = "schema"))]
 mod tests {
@@ -385,6 +394,17 @@ mod tests {
 
     /// ...and an explicit section still wins, which is how this kind of fix
     /// usually goes wrong.
+    /// An entry 0.3.x wrote with `previous_id` still loads; the key is named
+    /// obsolete and otherwise ignored.
+    #[test]
+    fn an_old_previous_id_loads_and_is_named_obsolete() {
+        let toml = "[[devices]]\nhost = \"10.0.10.75\"\nhc_id = \"20500d54366c\"\nprevious_id = \"wled_54366c\"\nname = \"Deck\"\n";
+        let cfg: WledConfig = toml::from_str(toml).unwrap();
+        assert_eq!(cfg.devices[0].local_id, "20500d54366c");
+        assert_eq!(obsolete_keys(toml), ["devices[0].previous_id"]);
+        assert!(obsolete_keys("").is_empty());
+    }
+
     #[test]
     fn an_explicit_homecore_section_beats_the_defaults() {
         let cfg: WledConfig = toml::from_str("[homecore]\nbroker_host = \"10.0.0.5\"\n").unwrap();
@@ -418,9 +438,6 @@ mod tests {
                 // stale host means editing TOML. Revisit if that bites.
                 "devices[].host",
                 "devices[].hc_id",
-                // TRANSITION(plugin-identity): written by the plugin when it
-                // moves a controller to its MAC id; not an operator setting.
-                "devices[].previous_id",
                 "devices[].poll_interval_secs",
                 // Set per controller by the `update_device` action, from its
                 // page; the default is `wled.catalog`.
@@ -544,25 +561,6 @@ pub mod devices {
         save(path, &doc)
     }
 
-    /// TRANSITION(plugin-identity): move a controller listed under an old
-    /// device id (`hc_id = "wled_54366c"`) to its MAC (`hc_id =
-    /// "20500d54366c"`), keeping the old id as `previous_id` for the rename.
-    /// Whether it was there.
-    pub fn move_to_mac(path: &str, old: &str, mac: &str) -> Result<bool> {
-        let mut doc = load(path)?;
-        let l = list(&mut doc);
-        let Some(i) = find(l, old) else {
-            return Ok(false);
-        };
-        let t = l.get_mut(i).expect("found");
-        t.insert("hc_id", value(mac));
-        if t.get("previous_id").is_none() {
-            t.insert("previous_id", value(old));
-        }
-        save(path, &doc)?;
-        Ok(true)
-    }
-
     /// Stop looking after a controller. Whether it was there.
     pub fn remove(path: &str, hc_id: &str) -> Result<bool> {
         let mut doc = load(path)?;
@@ -633,14 +631,6 @@ pub mod devices {
             assert_eq!(cfg.devices[1].area.as_deref(), Some("garage"));
             assert!(remove(path, "wled_garage").unwrap());
             assert!(!remove(path, "wled_garage").unwrap());
-            // TRANSITION(plugin-identity): the house's `wled_6ace04` moves to
-            // its MAC, the old id kept as its previous id.
-            assert!(move_to_mac(path, "wled_6ace04", "20e7c86ace04").unwrap());
-            assert!(!move_to_mac(path, "wled_6ace04", "20e7c86ace04").unwrap());
-            let cfg: crate::config::WledConfig =
-                toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-            assert_eq!(cfg.devices[0].local_id, "20e7c86ace04");
-            assert_eq!(cfg.devices[0].previous_id.as_deref(), Some("wled_6ace04"));
             assert_eq!(cfg.devices[0].host, "192.168.1.74");
             let text = std::fs::read_to_string(path).unwrap();
             assert!(

@@ -48,8 +48,6 @@ pub fn spawn_per_device(rt: crate::runtime::Runtime) {
             loop {
                 match build_attrs(&http, &base).await {
                     Ok((mut attrs, hardware, info)) => {
-                        // TRANSITION(plugin-identity): with the id it had before.
-                        let hardware = crate::identity::with_previous(&dev, hardware);
                         // Re-register with what the controller says it is.
                         // Startup registration happens from config alone,
                         // before anything has been asked — this is the first

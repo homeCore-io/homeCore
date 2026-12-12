@@ -119,32 +119,29 @@ async fn try_start(
     let notices = client.notices();
 
     // Each controller's device id is the instance and its MAC.
-    // TRANSITION(plugin-identity): controllers listed under an old id are
-    // asked their MAC and moved to it; ones that don't answer are held
-    // (not registered) until they do.
     let mut cfg = cfg.clone();
-    let held = identity::settle(&mut cfg, config_path, Duration::from_secs(5)).await;
-    identity::assign_ids(&mut cfg, &publisher);
-    if held.is_empty() {
-        notices.clear("controllers_held");
+    let skipped = identity::assign_ids(&mut cfg, &publisher);
+    if skipped.is_empty() {
+        notices.clear("controllers_without_mac");
     } else {
-        let names: Vec<String> = held
+        let names: Vec<String> = skipped
             .iter()
-            .map(|d| format!("{} ({})", d.name, d.host))
+            .map(|d| format!("{} ({}, hc_id = \"{}\")", d.name, d.host, d.local_id))
             .collect();
         notices.raise(
             PluginNotice::warning(
-                "controllers_held",
+                "controllers_without_mac",
                 format!(
-                    "Not added until they answer, to read their MAC for their new id: {}.",
+                    "Not added: their hc_id isn't the controller's MAC: {}.",
                     names.join(", ")
                 ),
             )
-            .with_remedy("Check each is powered and on the network; the plugin restarts itself once one answers."),
+            .with_remedy(
+                "Set each one's hc_id to its MAC (12 hex digits, from the controller's \
+                 /json/info), or remove it and add it again with Discover.",
+            ),
         );
     }
-    let held_ids: Vec<String> = held.iter().map(|d| d.local_id.clone()).collect();
-    identity::retry_held(held, cfg.clone(), config_path.to_string());
     let cfg = &cfg;
     let (cmd_tx, cmd_rx) = mpsc::channel(256);
 
@@ -250,8 +247,6 @@ async fn try_start(
     let schema = schema::schema_json();
     let capabilities = schema::capabilities();
     for dev in &cfg.devices {
-        // TRANSITION(plugin-identity): the id it had, for core to rename.
-        let hw = identity::with_previous(dev, plugin_sdk_rs::DeviceHardware::new());
         if let Err(e) = publisher
             .register_device_detailed(
                 &dev.device_id,
@@ -262,7 +257,7 @@ async fn try_start(
                 Some("light"),
                 dev.area.as_deref(),
                 Some(capabilities.clone()),
-                Some(&hw),
+                None,
             )
             .await
         {
@@ -288,16 +283,18 @@ async fn try_start(
     }
 
     // Reconcile against the SDK-tracked set: anything from a prior
-    // session that's no longer in `[[devices]]` gets unregistered.
-    // TRANSITION(plugin-identity): a held controller is still there under its
-    // old id; reconciling must not remove it.
+    // session that's no longer in `[[devices]]` gets unregistered. Not while
+    // an entry is skipped for its hc_id: it may be a controller registered
+    // before whose entry was mistyped, and retiring it would take its
+    // automations with it.
     let live: std::collections::HashSet<String> = cfg
         .devices
         .iter()
         .map(|d| d.device_id.clone())
-        .chain(held_ids)
         .collect();
-    if let Err(e) = publisher.reconcile_devices(live).await {
+    if !skipped.is_empty() {
+        warn!("Not retiring removed controllers this start: some entries have no valid hc_id");
+    } else if let Err(e) = publisher.reconcile_devices(live).await {
         warn!(error = %e, "reconcile_devices failed");
     }
 
