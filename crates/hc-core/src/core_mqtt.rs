@@ -39,6 +39,7 @@
 //! to a core device is confirmed.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::time::Duration;
 
 use hc_mqtt_client::PublishHandle;
@@ -47,7 +48,7 @@ use hc_types::device_id::{device_topic, split};
 use hc_types::event::Event;
 use serde_json::json;
 use tokio::sync::{broadcast, mpsc};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::core_ids::CORE;
 use crate::EventBus;
@@ -197,16 +198,40 @@ impl CoreAnswers {
 pub fn spawn(publish: PublishHandle, pub_bus: &EventBus, state: StateStore) -> CoreAnswers {
     let (tx, rx) = mpsc::channel(ANSWERS_QUEUED);
     let events = pub_bus.subscribe();
-    let publisher = Publisher {
-        publish,
-        state,
-        dirty: HashMap::new(),
-        sent: HashMap::new(),
-        answers: Vec::new(),
-    };
-    tokio::spawn(publisher.run(events, rx));
+    // The receivers outlive a publisher that panics: the next one takes them
+    // over, so the managers' answer handles stay good.
+    let queues = Arc::new(tokio::sync::Mutex::new((events, rx)));
+    tokio::spawn(async move {
+        loop {
+            let queues = Arc::clone(&queues);
+            let (publish, state) = (publish.clone(), state.clone());
+            let run = tokio::spawn(async move {
+                let mut q = queues.lock().await;
+                let (events, answers) = &mut *q;
+                Publisher {
+                    publish,
+                    state,
+                    dirty: HashMap::new(),
+                    sent: HashMap::new(),
+                    answers: Vec::new(),
+                }
+                .run(events, answers)
+                .await
+            });
+            match run.await {
+                Ok(()) => return,
+                Err(e) => {
+                    error!(error = %e, "Core devices publisher failed; starting it again");
+                    tokio::time::sleep(RESTART_AFTER).await;
+                }
+            }
+        }
+    });
     CoreAnswers { tx: Some(tx) }
 }
+
+/// How long after a failed publisher the next one starts.
+const RESTART_AFTER: Duration = Duration::from_secs(1);
 
 struct Publisher {
     publish: PublishHandle,
@@ -223,8 +248,8 @@ struct Publisher {
 impl Publisher {
     async fn run(
         mut self,
-        mut events: broadcast::Receiver<Event>,
-        mut answers: mpsc::Receiver<Answer>,
+        events: &mut broadcast::Receiver<Event>,
+        answers: &mut mpsc::Receiver<Answer>,
     ) {
         let mut link = self.publish.link();
         let _ = link.borrow_and_update();
@@ -254,7 +279,7 @@ impl Publisher {
                     }
                     // Everything already waiting, before publishing: a burst
                     // of changes to one device is one publish.
-                    self.drain(&mut events);
+                    self.drain(events);
                 }
                 a = answers.recv() => {
                     let Some(a) = a else { break };
@@ -264,7 +289,7 @@ impl Publisher {
                     }
                     // A manager announces a change before it answers: the
                     // state goes out first, as a plugin's does.
-                    self.drain(&mut events);
+                    self.drain(events);
                 }
                 changed = link.changed() => {
                     if changed.is_err() {
