@@ -75,7 +75,13 @@ pub(crate) async fn goodbye(
     let mut ids: Vec<String> = devices.lock().unwrap().snapshot().into_iter().collect();
     ids.sort();
     for id in &ids {
-        let topic = hc_types::device_id::device_topic(id, "availability");
+        let topic = match crate::device_topic(id, "availability") {
+            Ok(topic) => topic,
+            Err(e) => {
+                warn!(plugin_id = %plugin_id, error = %e, "Can't mark the device offline");
+                continue;
+            }
+        };
         let _ = client
             .publish(&topic, QoS::AtLeastOnce, true, "offline".as_bytes())
             .await;
@@ -136,7 +142,7 @@ mod tests {
                 // What a plugin leaves safe goes out before the goodbye.
                 let _ = c
                     .publish(
-                        "homecore/devices/heat.a/cmd",
+                        "homecore/devices/heat/a/cmd",
                         QoS::AtLeastOnce,
                         false,
                         "off",
@@ -158,7 +164,7 @@ mod tests {
         assert_eq!(
             said(&rx),
             vec![
-                "homecore/devices/heat.a/cmd off retained=false",
+                "homecore/devices/heat/a/cmd off retained=false",
                 "homecore/devices/light/a/availability offline retained=true",
                 "homecore/devices/light/b/availability offline retained=true",
                 "homecore/plugins/plugin.test/status offline retained=true",

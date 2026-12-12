@@ -595,7 +595,7 @@ impl PluginDiagnostics {
 }
 
 /// The outcome of acting on one command, published to
-/// `homecore/devices/{device_id}/cmd/result` with
+/// `homecore/devices/<instance>/<local>/cmd/result` with
 /// [`DevicePublisher::publish_command_result`](crate::DevicePublisher::publish_command_result).
 ///
 /// Core matches it to the most recent unconfirmed command to that device.
