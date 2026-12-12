@@ -1558,10 +1558,10 @@ fn owned_by_plugin(d: &DeviceState) -> bool {
 }
 
 /// The plugin a device with no plugin of its own (one a profile maps, or
-/// any state for an unknown device) is filed under: the part of its id before
-/// the first `_`, so `shelly_abc` belongs to `shelly`.
+/// any state for an unknown device) is filed under: its instance, so
+/// `tasmota.plug` belongs to `tasmota`.
 fn profile_plugin_id(device_id: &str) -> &str {
-    device_id.split('_').next().unwrap_or("unknown")
+    owning_instance(device_id).unwrap_or(device_id)
 }
 
 fn is_generic_plugin_external_change(change: &DeviceChange) -> bool {
@@ -2803,11 +2803,10 @@ mod profile_device_tests {
     const SHELLY_PROFILE: &str = r#"
         [ecosystem]
         name   = "shelly"
-        prefix = "shelly_"
 
         [[ecosystem.state_topics]]
         pattern   = "shellies/{device}/relay/{relay}"
-        device_id = "shelly_{device}_relay{relay}"
+        device_id = "{device}_relay{relay}"
         attribute = "on"
         coerce    = { on = "onoff_to_bool" }
 
@@ -2817,7 +2816,7 @@ mod profile_device_tests {
     "#;
 
     /// A Shelly's `online` is for its relays, whose ids are not the Shelly's
-    /// own: it used to go to `shelly_sh1`, a device made of nothing, and the
+    /// own: it used to go to `shelly.sh1`, a device made of nothing, and the
     /// relays never went offline.
     #[tokio::test]
     async fn an_ecosystems_online_topic_is_for_the_devices_it_speaks_for() {
@@ -2846,20 +2845,19 @@ mod profile_device_tests {
             .unwrap();
 
         for (id, up) in [
-            ("shelly_sh1_relay0", false),
-            ("shelly_sh1_relay1", false),
-            ("shelly_sh1_2_relay0", true),
+            ("shelly.sh1_relay0", false),
+            ("shelly.sh1_relay1", false),
+            ("shelly.sh1_2_relay0", true),
         ] {
             let d = store.get_device(id).await.unwrap().unwrap();
             assert_eq!(d.available, up, "{id}");
         }
-        assert!(store.get_device("shelly_sh1").await.unwrap().is_none());
+        assert!(store.get_device("shelly.sh1").await.unwrap().is_none());
     }
 
     const PLUG_PROFILE: &str = r#"
         [ecosystem]
         name   = "tasmota"
-        prefix = "tasmota_"
 
         [[ecosystem.state_topics]]
         pattern       = "stat/{device}/POWER"
@@ -2872,11 +2870,11 @@ mod profile_device_tests {
         pattern   = "tele/{device}/SENSOR"
         partial   = true
 
-        [ecosystem.devices.tasmota_hall]
+        [ecosystem.devices.hall]
         name = "Hall lamp"
 
         [[ecosystem.cmd_topics]]
-        source    = "homecore/devices/tasmota_{device}/cmd"
+        source    = "homecore/devices/tasmota/{device}/cmd"
         target    = "cmnd/{device}/POWER"
         attribute = "on"
     "#;
@@ -2917,13 +2915,13 @@ mod profile_device_tests {
             .await
             .unwrap();
 
-        let plug = store.get_device("tasmota_kitchen").await.unwrap().unwrap();
+        let plug = store.get_device("tasmota.kitchen").await.unwrap().unwrap();
         assert_eq!(plug.device_type.as_deref(), Some("switch"));
         assert_eq!(plug.name, "Plug kitchen");
         assert_eq!(plug.plugin_id, "tasmota");
         assert_eq!(plug.attributes["on"], serde_json::json!(true));
         let schema = store
-            .get_device_schema("tasmota_kitchen")
+            .get_device_schema("tasmota.kitchen")
             .await
             .unwrap()
             .unwrap();
@@ -2931,7 +2929,7 @@ mod profile_device_tests {
 
         // The device's own entry wins over the topic's name.
         bridge.handle_mqtt("stat/hall/POWER", b"OFF").await.unwrap();
-        let hall = store.get_device("tasmota_hall").await.unwrap().unwrap();
+        let hall = store.get_device("tasmota.hall").await.unwrap().unwrap();
         assert_eq!(hall.name, "Hall lamp");
         assert_eq!(hall.device_type.as_deref(), Some("switch"));
 
@@ -2940,9 +2938,9 @@ mod profile_device_tests {
             .handle_mqtt("tele/garage/SENSOR", br#"{"Temperature":4.5}"#)
             .await
             .unwrap();
-        let garage = store.get_device("tasmota_garage").await.unwrap().unwrap();
+        let garage = store.get_device("tasmota.garage").await.unwrap().unwrap();
         assert_eq!(garage.device_type, None);
-        assert_eq!(garage.name, "tasmota_garage");
+        assert_eq!(garage.name, "tasmota.garage");
     }
 
     /// A device made before its profile said what it was is given the type
@@ -2950,7 +2948,7 @@ mod profile_device_tests {
     #[tokio::test]
     async fn an_untyped_profile_device_is_typed_and_a_rename_kept() {
         let (bridge, store, _dir) = profile_bridge().await;
-        let mut old = DeviceState::new("tasmota_kitchen", "tasmota_kitchen", "tasmota");
+        let mut old = DeviceState::new("tasmota.kitchen", "tasmota.kitchen", "tasmota");
         old.name_override = Some("Kettle".into());
         store.upsert_device(&old).await.unwrap();
 
@@ -2958,11 +2956,11 @@ mod profile_device_tests {
             .handle_mqtt("stat/kitchen/POWER", b"ON")
             .await
             .unwrap();
-        let plug = store.get_device("tasmota_kitchen").await.unwrap().unwrap();
+        let plug = store.get_device("tasmota.kitchen").await.unwrap().unwrap();
         assert_eq!(plug.device_type.as_deref(), Some("switch"));
         assert_eq!(plug.name_override.as_deref(), Some("Kettle"));
         assert!(store
-            .get_device_schema("tasmota_kitchen")
+            .get_device_schema("tasmota.kitchen")
             .await
             .unwrap()
             .is_some());
@@ -2974,7 +2972,7 @@ mod profile_device_tests {
         let (bridge, store, _dir) = profile_bridge().await;
         store
             .forget_device(hc_state::device_store::ForgottenDevice {
-                device_id: "tasmota_kitchen".into(),
+                device_id: "tasmota.kitchen".into(),
                 plugin_id: "tasmota".into(),
                 name: "Plug kitchen".into(),
                 removed_at: Utc::now(),
@@ -2985,7 +2983,7 @@ mod profile_device_tests {
             .handle_mqtt("stat/kitchen/POWER", b"ON")
             .await
             .unwrap();
-        assert!(store.get_device("tasmota_kitchen").await.unwrap().is_none());
+        assert!(store.get_device("tasmota.kitchen").await.unwrap().is_none());
     }
 
     /// Turning an ecosystem on takes in what the broker already carried for
@@ -3009,7 +3007,7 @@ mod profile_device_tests {
             .await
             .unwrap();
         assert!(store
-            .get_device("shelly_shelly1-98CDAC_relay0")
+            .get_device("shelly-gen1.shelly1-98cdac_relay0")
             .await
             .unwrap()
             .is_none());
@@ -3017,7 +3015,7 @@ mod profile_device_tests {
         set.turn_on("shelly-gen1.toml").unwrap();
         bridge.profiles_changed().await;
         let relay = store
-            .get_device("shelly_shelly1-98CDAC_relay0")
+            .get_device("shelly-gen1.shelly1-98cdac_relay0")
             .await
             .unwrap()
             .expect("taken in from what was heard");
@@ -3036,7 +3034,7 @@ mod profile_device_tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("plugs.toml"),
-            "[ecosystem]\nname = \"plugs\"\nprefix = \"plug_\"\n\n\
+            "[ecosystem]\nname = \"plugs\"\n\n\
              [[ecosystem.state_topics]]\npattern = \"plugs/{device}/power\"\nattribute = \"on\"\n",
         )
         .unwrap();
@@ -3057,25 +3055,25 @@ mod profile_device_tests {
             .handle_mqtt("plugs/kettle/power", b"true")
             .await
             .unwrap();
-        let kettle = store.get_device("plug_kettle").await.unwrap().unwrap();
+        let kettle = store.get_device("plugs.kettle").await.unwrap().unwrap();
         assert_eq!(kettle.device_type, None);
-        assert_eq!(set.profile_of("plug_kettle").as_deref(), Some("plugs"));
+        assert_eq!(set.profile_of("plugs.kettle").as_deref(), Some("plugs"));
 
         set.set_devices(
             "plugs",
             &[crate::profiles::DeviceEntryChange {
-                device_id: "plug_kettle".into(),
+                device_id: "plugs.kettle".into(),
                 device_type: Some("switch".into()),
                 name: Some("Kettle".into()),
             }],
         )
         .unwrap();
         bridge.profiles_changed().await;
-        let kettle = store.get_device("plug_kettle").await.unwrap().unwrap();
+        let kettle = store.get_device("plugs.kettle").await.unwrap().unwrap();
         assert_eq!(kettle.device_type.as_deref(), Some("switch"));
         assert_eq!(kettle.name, "Kettle");
         assert!(store
-            .get_device_schema("plug_kettle")
+            .get_device_schema("plugs.kettle")
             .await
             .unwrap()
             .is_some());
@@ -3084,17 +3082,17 @@ mod profile_device_tests {
         set.set_devices(
             "plugs",
             &[crate::profiles::DeviceEntryChange {
-                device_id: "plug_kettle".into(),
+                device_id: "plugs.kettle".into(),
                 device_type: None,
                 name: Some("Kettle".into()),
             }],
         )
         .unwrap();
         bridge.profiles_changed().await;
-        let kettle = store.get_device("plug_kettle").await.unwrap().unwrap();
+        let kettle = store.get_device("plugs.kettle").await.unwrap().unwrap();
         assert_eq!(kettle.device_type, None);
         assert!(store
-            .get_device_schema("plug_kettle")
+            .get_device_schema("plugs.kettle")
             .await
             .unwrap()
             .is_none());

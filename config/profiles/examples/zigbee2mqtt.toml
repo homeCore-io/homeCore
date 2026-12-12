@@ -12,15 +12,16 @@
 #   Adjust field_map entries if your devices use non-standard attribute names.
 #
 # Device IDs in homeCore:
-#   Zigbee2MQTT friendly names become homeCore device IDs with the prefix below.
-#   Example: Z2M device "Living Room Light" → homeCore ID "zigbee_Living Room Light"
+#   A Zigbee2MQTT friendly name becomes the local id of a homeCore device in
+#   the profile's instance (`zigbee`): lower-cased, spaces made `_`.
+#   Example: Z2M device "Living Room Light" → homeCore ID "zigbee.living_room_light"
 #   Tip: use underscore-separated names in Z2M (e.g. "living_room_light") for
 #   cleaner device IDs.
 
 [ecosystem]
 name        = "zigbee2mqtt"
+instance    = "zigbee"
 description = "Zigbee2MQTT bridge"
-prefix      = "zigbee_"
 
 
 # ---------------------------------------------------------------------------
@@ -28,7 +29,7 @@ prefix      = "zigbee_"
 #
 # Zigbee2MQTT publishes one complete JSON object per device on a single topic.
 # All attributes present in the payload are mapped through field_map and coerce,
-# then written to homecore/devices/{prefix}{device}/state.
+# then written to homecore/devices/zigbee/{device}/state.
 #
 # field_map: rename Z2M attribute keys to homeCore canonical attribute names.
 #   Format:  z2m_key = "homecore_attribute"
@@ -143,7 +144,7 @@ json_field = "state"
 # ---------------------------------------------------------------------------
 
 [[ecosystem.cmd_topics]]
-source = "homecore/devices/zigbee_{device}/cmd"
+source = "homecore/devices/zigbee/{device}/cmd"
 target = "zigbee2mqtt/{device}/set"
 
   [ecosystem.cmd_topics.field_map]
@@ -182,10 +183,10 @@ target = "zigbee2mqtt/{device}/set"
 # wins). A device not listed keeps its readings and no controls.
 # ---------------------------------------------------------------------------
 
-# [ecosystem.devices.zigbee_living_room_light]
+# [ecosystem.devices.living_room_light]
 # device_type = "light"
 # name        = "Living room light"
 #
-# [ecosystem.devices.zigbee_hall_motion]
+# [ecosystem.devices.hall_motion]
 # device_type = "motion_sensor"
 # name        = "Hall motion"

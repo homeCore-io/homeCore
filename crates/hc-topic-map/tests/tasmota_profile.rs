@@ -69,7 +69,7 @@ fn command(topic: &str, payload: &str) -> (String, String) {
 #[test]
 fn a_dimmer_command_is_one_backlog() {
     let (topic, payload) = command(
-        "homecore/devices/tasmota_lamp/cmd",
+        "homecore/devices/tasmota/lamp/cmd",
         r#"{"on":true,"brightness_pct":80,"color_temp":3000}"#,
     );
     assert_eq!(topic, "cmnd/lamp/Backlog");
@@ -78,17 +78,17 @@ fn a_dimmer_command_is_one_backlog() {
 
 #[test]
 fn a_plain_off_is_a_backlog_of_one() {
-    let (topic, payload) = command("homecore/devices/tasmota_plug/cmd", r#"{"on":false}"#);
+    let (topic, payload) = command("homecore/devices/tasmota/plug/cmd", r#"{"on":false}"#);
     assert_eq!(topic, "cmnd/plug/Backlog");
     assert_eq!(payload, "POWER OFF");
 }
 
-/// The general entry also matches `tasmota_strip_relay1`, so the relay
+/// The general entry also matches `tasmota/strip_relay1`, so the relay
 /// entries must come first; they used to send `cmnd/strip_relay1/POWER`.
 #[test]
 fn a_relay_command_reaches_its_relay() {
     let (topic, payload) = command(
-        "homecore/devices/tasmota_strip_relay1/cmd",
+        "homecore/devices/tasmota/strip_relay1/cmd",
         r#"{"on":true}"#,
     );
     assert_eq!(topic, "cmnd/strip/POWER1");
@@ -108,14 +108,15 @@ fn device_of(topic: &str, payload: &str) -> (String, Option<String>) {
 }
 
 /// A relay's readings and its commands are one device. The relay state
-/// topics used to name it without the profile's prefix (`strip_relay1`), so
+/// topics used to name it without the profile's own part (`strip_relay1`), so
 /// its readings went to one device and its commands to another.
 #[test]
 fn a_relay_s_readings_and_commands_are_one_device() {
     let (id, device_type) = device_of("stat/strip/POWER1", "ON");
-    assert_eq!(id, "tasmota_strip_relay1");
+    assert_eq!(id, "tasmota.strip_relay1");
     assert_eq!(device_type.as_deref(), Some("switch"));
-    let (topic, _) = command(&format!("homecore/devices/{id}/cmd"), r#"{"on":true}"#);
+    let cmd = hc_types::device_id::device_topic(&id, "cmd").unwrap();
+    let (topic, _) = command(&cmd, r#"{"on":true}"#);
     assert_eq!(topic, "cmnd/strip/POWER1");
 }
 
@@ -124,7 +125,7 @@ fn a_relay_s_readings_and_commands_are_one_device() {
 #[test]
 fn a_tasmota_is_a_switch() {
     let (id, device_type) = device_of("stat/plug/POWER", "ON");
-    assert_eq!(id, "tasmota_plug");
+    assert_eq!(id, "tasmota.plug");
     assert_eq!(device_type.as_deref(), Some("switch"));
 }
 
@@ -170,7 +171,7 @@ fn an_empty_power_message_is_no_reading() {
 fn a_command_without_the_attribute_publishes_nothing() {
     let out = router_with_scripts()
         .route_outbound(
-            "homecore/devices/tasmota_x_relay1/cmd",
+            "homecore/devices/tasmota/x_relay1/cmd",
             br#"{"brightness_pct":50}"#,
         )
         .unwrap();
@@ -182,6 +183,6 @@ fn a_command_without_the_attribute_publishes_nothing() {
 #[test]
 fn a_command_to_a_device_named_like_the_pattern_does_not_panic() {
     let r = router_with_scripts();
-    let _ = r.route_outbound("homecore/devices/tasmota_relay1/cmd", br#"{"on":true}"#);
-    let _ = r.route_outbound("homecore/devices/shelly_relay0/cmd", br#"{"on":true}"#);
+    let _ = r.route_outbound("homecore/devices/tasmota/relay1/cmd", br#"{"on":true}"#);
+    let _ = r.route_outbound("homecore/devices/shelly-gen1/relay0/cmd", br#"{"on":true}"#);
 }

@@ -7,7 +7,37 @@ fn load_shelly_router() -> EcosystemRouter {
     let profiles = load_profiles_from_dir("../../config/profiles/examples")
         .expect("Failed to load example profiles");
     assert!(!profiles.is_empty(), "No profiles loaded");
-    EcosystemRouter::new(profiles, None).expect("Router build failed")
+    let r = EcosystemRouter::new(profiles, None).expect("Router build failed");
+    // Heard before they are commanded, as at any start (their reports are
+    // retained): a device's local id is lower-cased, and its own topic
+    // name, case and all, is learned from what it reports.
+    for (topic, payload) in [
+        ("shellies/shellyplug-s-AABBCC/relay/0", "on"),
+        ("shellies/shellydimmer-AABBCC/light/0", "on"),
+        ("shellies/shelly25-AABBCC/roller/0", "stop"),
+        (
+            "shellyplus2pm-083AF2123456/status/switch:0",
+            r#"{"output":true}"#,
+        ),
+        (
+            "shellyplus2pm-083AF2123456/status/switch:1",
+            r#"{"output":true}"#,
+        ),
+        ("shellypro4pm-AABBCC/status/switch:3", r#"{"output":true}"#),
+        (
+            "shellyplusdimmer-AABBCC/status/light:0",
+            r#"{"output":true}"#,
+        ),
+        (
+            "shellyplus2pm-AABBCC/status/cover:0",
+            r#"{"state":"stopped"}"#,
+        ),
+    ] {
+        r.route_inbound(topic, payload.as_bytes())
+            .unwrap_or_else(|e| panic!("{topic}: {e}"))
+            .unwrap_or_else(|| panic!("{topic} matched nothing"));
+    }
+    r
 }
 
 // ─── Gen1 tests ───────────────────────────────────────────────────────────────
@@ -23,7 +53,7 @@ fn gen1_relay_on() {
         InboundResult::State {
             device_id, payload, ..
         } => {
-            assert_eq!(device_id, "shelly_shellyplug-s-AABBCC_relay0");
+            assert_eq!(device_id, "shelly-gen1.shellyplug-s-aabbcc_relay0");
             assert_eq!(payload["on"], true);
         }
         _ => panic!("expected State"),
@@ -54,7 +84,7 @@ fn gen1_dual_relay_channel_1() {
         InboundResult::State {
             device_id, payload, ..
         } => {
-            assert_eq!(device_id, "shelly_shelly25-112233_relay1");
+            assert_eq!(device_id, "shelly-gen1.shelly25-112233_relay1");
             assert_eq!(payload["on"], true);
         }
         _ => panic!("expected State"),
@@ -72,7 +102,7 @@ fn gen1_relay_power() {
         InboundResult::State {
             device_id, payload, ..
         } => {
-            assert_eq!(device_id, "shelly_shelly1pm-AABBCC_relay0");
+            assert_eq!(device_id, "shelly-gen1.shelly1pm-aabbcc_relay0");
             assert!((payload["power_w"].as_f64().unwrap() - 57.3).abs() < 0.01);
         }
         _ => panic!("expected State"),
@@ -84,7 +114,7 @@ fn gen1_relay_cmd_on() {
     let r = load_shelly_router();
     let res = r
         .route_outbound(
-            "homecore/devices/shelly_shellyplug-s-AABBCC_relay0/cmd",
+            "homecore/devices/shelly-gen1/shellyplug-s-aabbcc_relay0/cmd",
             br#"{"on":true}"#,
         )
         .unwrap()
@@ -102,7 +132,7 @@ fn gen1_relay_cmd_off() {
     let r = load_shelly_router();
     let res = r
         .route_outbound(
-            "homecore/devices/shelly_shellyplug-s-AABBCC_relay0/cmd",
+            "homecore/devices/shelly-gen1/shellyplug-s-aabbcc_relay0/cmd",
             br#"{"on":false}"#,
         )
         .unwrap()
@@ -116,7 +146,7 @@ fn gen1_relay1_cmd() {
     let r = load_shelly_router();
     let res = r
         .route_outbound(
-            "homecore/devices/shelly_shelly25-112233_relay1/cmd",
+            "homecore/devices/shelly-gen1/shelly25-112233_relay1/cmd",
             br#"{"on":true}"#,
         )
         .unwrap()
@@ -137,7 +167,7 @@ fn gen1_ht_temperature() {
         InboundResult::State {
             device_id, payload, ..
         } => {
-            assert_eq!(device_id, "shelly_shellyhthm-AABBCC");
+            assert_eq!(device_id, "shelly-gen1.shellyhthm-aabbcc");
             assert!((payload["temperature"].as_f64().unwrap() - 22.5).abs() < 0.01);
         }
         _ => panic!("expected State"),
@@ -212,7 +242,7 @@ fn gen1_dimmer_status() {
         InboundResult::State {
             device_id, payload, ..
         } => {
-            assert_eq!(device_id, "shelly_shellydimmer-AABBCC_light0");
+            assert_eq!(device_id, "shelly-gen1.shellydimmer-aabbcc_light0");
             assert_eq!(payload["on"], true);
             assert_eq!(payload["brightness_pct"], 75);
         }
@@ -225,7 +255,7 @@ fn gen1_dimmer_cmd() {
     let r = load_shelly_router();
     let res = r
         .route_outbound(
-            "homecore/devices/shelly_shellydimmer-AABBCC_light0/cmd",
+            "homecore/devices/shelly-gen1/shellydimmer-aabbcc_light0/cmd",
             br#"{"on":false,"brightness_pct":50}"#,
         )
         .unwrap()
@@ -242,7 +272,7 @@ fn gen1_dimmer_on_with_brightness_cmd() {
     let r = load_shelly_router();
     let res = r
         .route_outbound(
-            "homecore/devices/shelly_shellydimmer-AABBCC_light0/cmd",
+            "homecore/devices/shelly-gen1/shellydimmer-aabbcc_light0/cmd",
             br#"{"on":true,"brightness_pct":80}"#,
         )
         .unwrap()
@@ -264,7 +294,7 @@ fn gen1_roller_state() {
         InboundResult::State {
             device_id, payload, ..
         } => {
-            assert_eq!(device_id, "shelly_shelly25-AABBCC_roller0");
+            assert_eq!(device_id, "shelly-gen1.shelly25-aabbcc_roller0");
             assert_eq!(payload["state"], "open");
         }
         _ => panic!("expected State"),
@@ -289,7 +319,7 @@ fn gen1_roller_cmd_open() {
     let r = load_shelly_router();
     let res = r
         .route_outbound(
-            "homecore/devices/shelly_shelly25-AABBCC_roller0/cmd",
+            "homecore/devices/shelly-gen1/shelly25-aabbcc_roller0/cmd",
             br#"{"state":"open"}"#,
         )
         .unwrap()
@@ -313,7 +343,7 @@ fn gen1_em_phase_power() {
         InboundResult::State {
             device_id, payload, ..
         } => {
-            assert_eq!(device_id, "shelly_shelly3em-AABBCC_em0");
+            assert_eq!(device_id, "shelly-gen1.shelly3em-aabbcc_em0");
             assert!((payload["power_w"].as_f64().unwrap() - 1196.5).abs() < 0.1);
         }
         _ => panic!("expected State"),
@@ -333,7 +363,7 @@ fn gen1_availability_online() {
             available,
             ..
         } => {
-            assert_eq!(device_id, "shelly_shellyplug-s-AABBCC");
+            assert_eq!(device_id, "shelly-gen1.shellyplug-s-aabbcc");
             assert!(available);
         }
         _ => panic!("expected Availability"),
@@ -366,7 +396,7 @@ fn gen2_switch0_on_with_metering() {
         InboundResult::State {
             device_id, payload, ..
         } => {
-            assert_eq!(device_id, "shelly_shellyplus2pm-083AF2123456_switch_0");
+            assert_eq!(device_id, "shelly-gen2.shellyplus2pm-083af2123456_switch_0");
             assert_eq!(payload["on"], true);
             assert!((payload["power_w"].as_f64().unwrap() - 125.4).abs() < 0.1);
             assert!((payload["energy_wh"].as_f64().unwrap() - 1234.56).abs() < 0.1);
@@ -389,7 +419,7 @@ fn gen2_switch1_off() {
         InboundResult::State {
             device_id, payload, ..
         } => {
-            assert_eq!(device_id, "shelly_shellyplus2pm-083AF2123456_switch_1");
+            assert_eq!(device_id, "shelly-gen2.shellyplus2pm-083af2123456_switch_1");
             assert_eq!(payload["on"], false);
         }
         _ => panic!("expected State"),
@@ -401,7 +431,7 @@ fn gen2_switch_cmd_on() {
     let r = load_shelly_router();
     let res = r
         .route_outbound(
-            "homecore/devices/shelly_shellyplus2pm-083AF2123456_switch_0/cmd",
+            "homecore/devices/shelly-gen2/shellyplus2pm-083af2123456_switch_0/cmd",
             br#"{"on":true}"#,
         )
         .unwrap()
@@ -419,7 +449,7 @@ fn gen2_switch1_cmd_off() {
     let r = load_shelly_router();
     let res = r
         .route_outbound(
-            "homecore/devices/shelly_shellyplus2pm-083AF2123456_switch_1/cmd",
+            "homecore/devices/shelly-gen2/shellyplus2pm-083af2123456_switch_1/cmd",
             br#"{"on":false}"#,
         )
         .unwrap()
@@ -436,7 +466,7 @@ fn gen2_pro4pm_switch3_cmd() {
     let r = load_shelly_router();
     let res = r
         .route_outbound(
-            "homecore/devices/shelly_shellypro4pm-AABBCC_switch_3/cmd",
+            "homecore/devices/shelly-gen2/shellypro4pm-aabbcc_switch_3/cmd",
             br#"{"on":true}"#,
         )
         .unwrap()
@@ -461,7 +491,7 @@ fn gen2_light_status() {
         InboundResult::State {
             device_id, payload, ..
         } => {
-            assert_eq!(device_id, "shelly_shellyplusdimmer-AABBCC_light_0");
+            assert_eq!(device_id, "shelly-gen2.shellyplusdimmer-aabbcc_light_0");
             assert_eq!(payload["on"], true);
             assert_eq!(payload["brightness_pct"], 75.0);
         }
@@ -474,7 +504,7 @@ fn gen2_light_cmd_brightness() {
     let r = load_shelly_router();
     let res = r
         .route_outbound(
-            "homecore/devices/shelly_shellyplusdimmer-AABBCC_light_0/cmd",
+            "homecore/devices/shelly-gen2/shellyplusdimmer-aabbcc_light_0/cmd",
             br#"{"on":true,"brightness_pct":60}"#,
         )
         .unwrap()
@@ -501,7 +531,7 @@ fn gen2_cover_status() {
         InboundResult::State {
             device_id, payload, ..
         } => {
-            assert_eq!(device_id, "shelly_shellyplus2pm-AABBCC_cover_0");
+            assert_eq!(device_id, "shelly-gen2.shellyplus2pm-aabbcc_cover_0");
             assert_eq!(payload["state"], "stopped");
             assert_eq!(payload["position"], 75);
         }
@@ -514,7 +544,7 @@ fn gen2_cover_cmd_position() {
     let r = load_shelly_router();
     let res = r
         .route_outbound(
-            "homecore/devices/shelly_shellyplus2pm-AABBCC_cover_0/cmd",
+            "homecore/devices/shelly-gen2/shellyplus2pm-aabbcc_cover_0/cmd",
             br#"{"position":50}"#,
         )
         .unwrap()
@@ -541,7 +571,7 @@ fn gen2_ht_temperature() {
         InboundResult::State {
             device_id, payload, ..
         } => {
-            assert_eq!(device_id, "shelly_shellyplusht-AABBCC_sensor");
+            assert_eq!(device_id, "shelly-gen2.shellyplusht-aabbcc_sensor");
             assert!((payload["temperature"].as_f64().unwrap() - 22.5).abs() < 0.01);
         }
         _ => panic!("expected State"),
@@ -562,7 +592,7 @@ fn gen2_ht_humidity() {
         InboundResult::State {
             device_id, payload, ..
         } => {
-            assert_eq!(device_id, "shelly_shellyplusht-AABBCC_sensor");
+            assert_eq!(device_id, "shelly-gen2.shellyplusht-aabbcc_sensor");
             assert!((payload["humidity"].as_f64().unwrap() - 55.2).abs() < 0.01);
         }
         _ => panic!("expected State"),
@@ -580,7 +610,7 @@ fn gen2_pro3em_em_status() {
         InboundResult::State {
             device_id, payload, ..
         } => {
-            assert_eq!(device_id, "shelly_shellypro3em-AABBCC_em");
+            assert_eq!(device_id, "shelly-gen2.shellypro3em-aabbcc_em");
             assert!((payload["power_w_a"].as_f64().unwrap() - 1196.5).abs() < 0.1);
             assert!((payload["power_w"].as_f64().unwrap() - 3706.5).abs() < 0.1);
         }
@@ -601,7 +631,7 @@ fn gen2_availability_online() {
             available,
             ..
         } => {
-            assert_eq!(device_id, "shelly_shellyplus2pm-083AF2123456");
+            assert_eq!(device_id, "shelly-gen2.shellyplus2pm-083af2123456");
             assert!(available);
         }
         _ => panic!("expected Availability"),

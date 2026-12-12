@@ -54,7 +54,9 @@ pub struct ProfileFileStatus {
     /// The profile's `name`, when it loaded.
     pub name: Option<String>,
     pub description: Option<String>,
-    pub prefix: Option<String>,
+    /// The instance its devices are in (`<instance>.<local id>`), when it
+    /// loaded.
+    pub instance: Option<String>,
     /// Whether homeCore ships a profile of this name (this file is a copy of
     /// it, possibly changed) rather than one somebody wrote.
     pub shipped: bool,
@@ -260,7 +262,7 @@ impl ProfileSet {
                         file: r.file,
                         name: Some(p.name.clone()),
                         description: p.description.clone(),
-                        prefix: Some(p.prefix.clone()),
+                        instance: Some(p.instance().to_string()),
                         shipped: shipped_names.contains(&p.name),
                         differs_from_shipped: shipped_by_name(&p.name)
                             .is_some_and(|(_, src)| !same_but_devices(&r.text, src)),
@@ -274,7 +276,7 @@ impl ProfileSet {
                         file: r.file,
                         name: None,
                         description: None,
-                        prefix: None,
+                        instance: None,
                         shipped: false,
                         differs_from_shipped: false,
                         error: Some(e),
@@ -1062,11 +1064,12 @@ fn typed_devices(text: &str) -> Vec<String> {
 fn devices_of(text: &str) -> Vec<DeviceEntryChange> {
     load_profile_str(text)
         .map(|p| {
+            let instance = p.instance().to_string();
             let mut out: Vec<DeviceEntryChange> = p
                 .devices
                 .into_iter()
-                .map(|(device_id, d)| DeviceEntryChange {
-                    device_id,
+                .map(|(local, d)| DeviceEntryChange {
+                    device_id: format!("{instance}.{local}"),
                     device_type: d.device_type,
                     name: d.name,
                 })
@@ -1191,9 +1194,17 @@ fn z2m_type(device: &serde_json::Value) -> Option<&'static str> {
 }
 
 /// A profile's text with its `[ecosystem.devices]` entries changed, keeping
-/// everything else (comments included) as it was.
+/// everything else (comments included) as it was. Each change names a device
+/// of this profile (`<instance>.<local id>`); the table is keyed by local id.
 fn with_device_entries(text: &str, changes: &[DeviceEntryChange]) -> Result<String> {
     use toml_edit::{value, DocumentMut, InlineTable, Item, Table};
+    let instance = load_profile_str(text)?.instance().to_string();
+    let local_of = |id: &str| -> Result<String> {
+        id.strip_prefix(&format!("{instance}."))
+            .filter(|l| hc_types::device_id::valid_local_id(l))
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("{id} is not a device of this profile ({instance}.<local id>)"))
+    };
     let mut doc: DocumentMut = text.parse().context("the profile isn't valid TOML")?;
     let eco = doc
         .get_mut("ecosystem")
@@ -1218,20 +1229,21 @@ fn with_device_entries(text: &str, changes: &[DeviceEntryChange]) -> Result<Stri
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let name = c.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let local = local_of(&c.device_id)?;
         if device_type.is_none() && name.is_none() {
-            devices.remove(&c.device_id);
+            devices.remove(&local);
             continue;
         }
-        if !devices.contains_key(&c.device_id) {
+        if !devices.contains_key(&local) {
             let fresh = if inline {
                 Item::Value(InlineTable::new().into())
             } else {
                 Item::Table(Table::new())
             };
-            devices.insert(&c.device_id, fresh);
+            devices.insert(&local, fresh);
         }
         let entry = devices
-            .get_mut(&c.device_id)
+            .get_mut(&local)
             .and_then(Item::as_table_like_mut)
             .ok_or_else(|| anyhow!("{}'s entry isn't a table", c.device_id))?;
         match device_type {
@@ -1268,7 +1280,6 @@ mod tests {
     const PLUG: &str = r#"# My plugs, by hand.
 [ecosystem]
 name   = "plugs"
-prefix = "plug_"
 
 [[ecosystem.state_topics]]
 pattern   = "plugs/{device}/power"
@@ -1308,7 +1319,7 @@ attribute = "on"
         set.set_devices(
             "plugs",
             &[DeviceEntryChange {
-                device_id: "plug_kettle".into(),
+                device_id: "plugs.kettle".into(),
                 device_type: Some("switch".into()),
                 name: Some("Kettle".into()),
             }],
@@ -1317,7 +1328,7 @@ attribute = "on"
         assert!(changes.has_changed().unwrap());
         let text = std::fs::read_to_string(d.path().join("plugs.toml")).unwrap();
         assert!(text.starts_with("# My plugs, by hand."));
-        assert!(text.contains("[ecosystem.devices.plug_kettle]"), "{text}");
+        assert!(text.contains("[ecosystem.devices.kettle]"), "{text}");
         let configured = set.router().unwrap().configured_devices();
         assert_eq!(configured.len(), 1);
         assert_eq!(configured[0].2.name.as_deref(), Some("Kettle"));
@@ -1326,7 +1337,7 @@ attribute = "on"
         set.set_devices(
             "plugs",
             &[DeviceEntryChange {
-                device_id: "plug_kettle".into(),
+                device_id: "plugs.kettle".into(),
                 device_type: None,
                 name: None,
             }],
@@ -1366,7 +1377,7 @@ attribute = "on"
             .set_devices(
                 "plugs",
                 &[DeviceEntryChange {
-                    device_id: "plug_kettle".into(),
+                    device_id: "plugs.kettle".into(),
                     device_type: Some("teapot".into()),
                     name: None,
                 }],
@@ -1403,7 +1414,7 @@ attribute = "on"
         set.heard_unmatched("shellies/shelly1-98CDAC/relay/0", b"on");
         let preview = set.preview("shelly-gen1.toml").unwrap();
         assert_eq!(preview.len(), 1, "{preview:?}");
-        assert_eq!(preview[0].device_id, "shelly_shelly1-98CDAC_relay0");
+        assert_eq!(preview[0].device_id, "shelly-gen1.shelly1-98cdac_relay0");
         assert_eq!(preview[0].device_type.as_deref(), Some("switch"));
 
         set.turn_on("shelly-gen1.toml").unwrap();
@@ -1450,7 +1461,7 @@ attribute = "on"
         set.set_devices(
             "tasmota",
             &[DeviceEntryChange {
-                device_id: "tasmota_hall".into(),
+                device_id: "tasmota.hall".into(),
                 device_type: Some("switch".into()),
                 name: Some("Hall".into()),
             }],
@@ -1458,11 +1469,11 @@ attribute = "on"
         .unwrap();
         assert!(!mine(&set).differs_from_shipped);
 
-        // The pre-0.1.126 relay IDs are.
+        // How its devices are named is.
         let old = set
             .source("tasmota.toml")
             .unwrap()
-            .replace("\"tasmota_{device}_relay1\"", "\"{device}_relay1\"");
+            .replace("\"{device}_relay1\"", "\"{device}_r1\"");
         set.save("tasmota.toml", &old).unwrap();
         assert!(mine(&set).differs_from_shipped);
         assert!(set.shipped_text("tasmota.toml").is_some());
@@ -1470,10 +1481,11 @@ attribute = "on"
         set.take_shipped("tasmota.toml").unwrap();
         assert!(!mine(&set).differs_from_shipped);
         let text = set.source("tasmota.toml").unwrap();
-        assert!(text.contains("tasmota_{device}_relay1"));
+        assert!(text.contains("\"{device}_relay1\"") && !text.contains("{device}_r1"));
         let kept = set.router().unwrap().configured_devices();
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].2.name.as_deref(), Some("Hall"));
+        assert_eq!(kept[0].1, "tasmota.hall");
     }
 
     #[test]
@@ -1494,9 +1506,7 @@ attribute = "on"
         assert!(set.save("device-types.toml", PLUG).is_err());
         assert!(set.save("logins.toml", PLUG).is_err());
 
-        let mine = PLUG
-            .replace("\"plugs\"", "\"sockets\"")
-            .replace("plug_", "sock_");
+        let mine = PLUG.replace("\"plugs\"", "\"sockets\"");
         set.save("sockets.toml", &mine).unwrap();
         assert!(set.file_of("sockets").is_some());
         set.delete("sockets.toml").unwrap();
@@ -1519,7 +1529,7 @@ attribute = "on"
                 name,
                 ..
             } => {
-                assert_eq!(device_id, "plug_kettle");
+                assert_eq!(device_id, "plugs.kettle");
                 assert_eq!(state["on"], serde_json::json!(true));
                 assert_eq!(device_type.as_deref(), Some("switch"));
                 assert_eq!(name.as_deref(), Some("Plug kettle"));
@@ -1561,26 +1571,26 @@ attribute = "on"
         ]);
         set.observe("zigbee2mqtt/bridge/devices", list.to_string().as_bytes());
         assert_eq!(
-            set.suggestion("zigbee_living_room_light").as_deref(),
+            set.suggestion("zigbee.living_room_light").as_deref(),
             Some("light")
         );
         assert_eq!(
-            set.suggestion("zigbee_back_door").as_deref(),
+            set.suggestion("zigbee.back_door").as_deref(),
             Some("contact_sensor")
         );
         assert_eq!(
-            set.suggested_name("zigbee_back_door").as_deref(),
+            set.suggested_name("zigbee.back_door").as_deref(),
             Some("Back door")
         );
         assert_eq!(
-            set.suggested_name("zigbee_living_room_light").as_deref(),
+            set.suggested_name("zigbee.living_room_light").as_deref(),
             Some("Living room light")
         );
         assert_eq!(
-            set.suggestion("zigbee_kitchen_plug").as_deref(),
+            set.suggestion("zigbee.kitchen_plug").as_deref(),
             Some("power_monitor")
         );
-        assert_eq!(set.suggestion("zigbee_mystery"), None);
-        assert_eq!(set.suggestion("zigbee_Coordinator"), None);
+        assert_eq!(set.suggestion("zigbee.mystery"), None);
+        assert_eq!(set.suggestion("zigbee.Coordinator"), None);
     }
 }

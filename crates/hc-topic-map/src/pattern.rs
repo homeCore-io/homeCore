@@ -181,10 +181,25 @@ pub fn id_matches(template: &str, id: &str) -> bool {
         .any(|i| id_matches(rest, &after[i..]))
 }
 
-/// Sanitize a string for use in a homeCore device ID.
-/// Replaces characters that are awkward in MQTT topics or HTTP paths.
-pub fn sanitize_id(s: &str) -> String {
-    s.replace([':', ' ', '/'], "_")
+/// A captured or rendered string made a local id (`a-z 0-9 _ -`): lower-cased,
+/// anything else made `_`, runs of `_` made one, and `_` and `-` trimmed from
+/// the ends: `Living Room` → `living_room`, `switch:0` → `switch_0`. A `{…}`
+/// placeholder left in a template is kept as it is (see [`id_matches`]). The
+/// result may still not be a valid local id (empty, too long): the caller
+/// checks.
+pub fn local_part(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars().flat_map(char::to_lowercase) {
+        let c = if c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '{' | '}') {
+            c
+        } else {
+            '_'
+        };
+        if !(c == '_' && out.ends_with('_')) {
+            out.push(c);
+        }
+    }
+    out.trim_matches(['_', '-']).to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -285,7 +300,10 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_replaces_colon() {
-        assert_eq!(sanitize_id("switch:0"), "switch_0");
+    fn a_capture_is_made_a_local_id() {
+        assert_eq!(local_part("switch:0"), "switch_0");
+        assert_eq!(local_part("Living Room/Lamp"), "living_room_lamp");
+        assert_eq!(local_part("__a  b__"), "a_b");
+        assert_eq!(local_part("sh1_relay{relay}"), "sh1_relay{relay}");
     }
 }
