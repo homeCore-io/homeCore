@@ -169,8 +169,7 @@ impl YolinkApi {
     /// List all devices associated with this account / home.
     pub async fn get_device_list(&self) -> Result<Vec<DeviceInfo>> {
         let data = self.call("Home.getDeviceList", None, None, None).await?;
-        serde_json::from_value::<Vec<DeviceInfo>>(data["devices"].clone())
-            .context("Failed to parse device list")
+        parse_device_list(&data)
     }
 
     // -----------------------------------------------------------------------
@@ -210,4 +209,30 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+/// `Home.getDeviceList`'s `devices`. An account with nothing paired may
+/// answer with no `devices` at all, which is an empty list, not a failure.
+pub fn parse_device_list(data: &Value) -> Result<Vec<DeviceInfo>> {
+    match &data["devices"] {
+        Value::Null => Ok(Vec::new()),
+        list => serde_json::from_value::<Vec<DeviceInfo>>(list.clone())
+            .context("Failed to parse device list"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_empty_account_is_an_empty_list() {
+        assert!(parse_device_list(&json!({})).unwrap().is_empty());
+        assert!(parse_device_list(&Value::Null).unwrap().is_empty());
+        assert!(parse_device_list(&json!({ "devices": [] }))
+            .unwrap()
+            .is_empty());
+        assert!(parse_device_list(&json!({ "devices": "nope" })).is_err());
+    }
 }

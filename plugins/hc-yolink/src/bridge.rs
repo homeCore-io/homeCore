@@ -309,8 +309,30 @@ impl Shared {
     pub async fn sync_inventory(&self, republish: bool) -> Result<usize> {
         let list = self.api.get_device_list().await?;
         if list.is_empty() {
-            anyhow::bail!("the hub listed no devices");
+            // An account or hub with nothing paired yet is not a failure:
+            // it used to fail startup three times and exit, and homeCore
+            // restarted it, forever. Said on the page instead, and looked at
+            // again at the next inventory. Nothing known is removed on an
+            // empty list (one could be a hub's glitch), and the leftovers
+            // from an earlier run wait for a list that has something in it.
+            let known = self.registry().devices.len();
+            warn!(
+                known,
+                "The YoLink hub listed no devices; nothing to bridge until one is paired"
+            );
+            self.notices.raise(
+                PluginNotice::warning(
+                    "no_devices",
+                    "YoLink lists no devices for this hub or account.",
+                )
+                .with_remedy(
+                    "Pair a device in the YoLink app (on this hub, for a local hub). \
+                     The plugin looks again at the next inventory, or press Rescan devices.",
+                ),
+            );
+            return Ok(known);
         }
+        self.notices.clear("no_devices");
         let first = !self.registry().inventoried;
         let mut seen = HashSet::new();
         let mut fresh = Vec::new();
