@@ -878,8 +878,20 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                 Err(e) => return e,
             };
             let host = params.get("host").and_then(Value::as_str);
-            let poll = params.get("poll_interval_secs").map(|v| v.as_u64());
-            let catalog = params.get("catalog").map(|v| v.as_str());
+            let poll = match poll_param(params.get("poll_interval_secs")) {
+                Ok(p) => p,
+                Err(e) => return error(e),
+            };
+            let catalog = match params.get("catalog") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(Value::String(s)) => Some(Some(s.as_str())),
+                Some(other) => {
+                    return error(format!(
+                        "the catalogue is kept on the `controller` or in the `app`, not {other}"
+                    ))
+                }
+            };
             match config::devices::update(&rt.config_path, &dev.local_id, host, poll, catalog) {
                 Ok(()) => ok(json!({ "restart_required": true })),
                 Err(e) => error(e),
@@ -1055,6 +1067,28 @@ fn legacy() -> Vec<Action> {
     ]
 }
 
+/// `update_device`'s `poll_interval_secs`: left out (unchanged), `null` (back
+/// to the default), or a whole number of seconds, 1 or more — as a number or
+/// as text, as a form may send it. Anything else is refused rather than read
+/// as `null`, which would quietly drop the interval set.
+fn poll_param(v: Option<&Value>) -> Result<Option<Option<u64>>, String> {
+    let secs = match v {
+        None => return Ok(None),
+        Some(Value::Null) => return Ok(Some(None)),
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) if s.trim().is_empty() => return Ok(Some(None)),
+        Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
+        Some(_) => None,
+    };
+    match secs {
+        Some(s) if s >= 1 => Ok(Some(Some(s))),
+        _ => Err(format!(
+            "`poll_interval_secs` is a whole number of seconds, 1 or more, not {}",
+            v.map(Value::to_string).unwrap_or_default()
+        )),
+    }
+}
+
 /// The devices a `reboot` reaches: the one its `host` names — by address or
 /// homeCore id — or, with no `host`, every one.
 fn reboot_targets<'a>(
@@ -1079,6 +1113,27 @@ fn reboot_targets<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_poll_interval_as_text_is_read_and_a_bad_one_refused() {
+        assert_eq!(poll_param(None), Ok(None));
+        assert_eq!(poll_param(Some(&json!(null))), Ok(Some(None)));
+        assert_eq!(poll_param(Some(&json!(30))), Ok(Some(Some(30))));
+        // A form's text: read, not taken as "back to the default".
+        assert_eq!(poll_param(Some(&json!("30"))), Ok(Some(Some(30))));
+        assert_eq!(poll_param(Some(&json!(" 45 "))), Ok(Some(Some(45))));
+        assert_eq!(poll_param(Some(&json!(""))), Ok(Some(None)));
+        for bad in [
+            json!("soon"),
+            json!(0),
+            json!("0"),
+            json!(-5),
+            json!(2.5),
+            json!(true),
+        ] {
+            assert!(poll_param(Some(&bad)).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn a_reboot_with_a_host_reaches_only_that_device() {
