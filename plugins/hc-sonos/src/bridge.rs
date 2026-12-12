@@ -900,6 +900,7 @@ impl Bridge {
             return;
         };
         let mut st = self.state.write().await;
+        let sids = st.sids.clone();
         let Some(entry) = st.speakers.get_mut(uuid) else {
             return;
         };
@@ -910,6 +911,7 @@ impl Bridge {
             speaker_host_port(&entry.speaker),
             uuid.to_string(),
             base,
+            &sids,
         ));
     }
 
@@ -1981,7 +1983,7 @@ pub fn members_of(cmd: &Value) -> Vec<String> {
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 /// Extract `"host:1400"` from a Speaker's device URL.
-fn speaker_host_port(speaker: &Speaker) -> String {
+pub(crate) fn speaker_host_port(speaker: &Speaker) -> String {
     let url = speaker.device().url();
     let host = url.host().unwrap_or("127.0.0.1");
     let port = url.port_u16().unwrap_or(1400);

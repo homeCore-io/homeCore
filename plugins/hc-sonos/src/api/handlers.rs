@@ -23,6 +23,7 @@ use super::content;
 use crate::events::{self, NotifyEvent};
 use crate::shared_state::AppState;
 use crate::speaker;
+use crate::subscription::{self, Verdict};
 
 // ---------------------------------------------------------------------------
 // Helper types / macros
@@ -1052,12 +1053,53 @@ pub async fn play_uri(
 ///
 /// Sonos sends `HTTP NOTIFY` (a non-standard HTTP method) to this endpoint.
 /// We parse the body, build a `NotifyEvent`, and forward it to the bridge via
-/// the mpsc channel.  We always return 200 OK so Sonos doesn't retry.
+/// the mpsc channel, answering 200 OK. An event under a SID this run doesn't
+/// hold (left from before a restart, or cancelled) is answered 412 — UPnP's
+/// "no such subscription" — and not acted on, and its speaker is told once
+/// to stop sending it.
 pub async fn sonos_notify(
     Path((uuid, service)): Path<(String, String)>,
+    State(state): State<AppState>,
     Extension(event_tx): Extension<mpsc::Sender<(String, NotifyEvent)>>,
+    headers: axum::http::HeaderMap,
     body: String,
 ) -> StatusCode {
+    let sid = headers
+        .get("sid")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (verdict, host) = {
+        let st = state.read().await;
+        let verdict = st.sids.check(sid, &uuid, &service);
+        let host = st
+            .speakers
+            .get(&uuid)
+            .map(|e| crate::bridge::speaker_host_port(&e.speaker));
+        (verdict, host)
+    };
+    if let Verdict::Stale { unsubscribe } = verdict {
+        debug!(
+            uuid,
+            service, sid, "NOTIFY under a SID this run doesn't hold; ignored"
+        );
+        match (unsubscribe, sid, host) {
+            (true, Some(sid), Some(host)) => {
+                subscription::unsubscribe_stale(host, &service, sid.to_string());
+            }
+            // A speaker not found yet this run: its lease lapses on its own,
+            // and its events are ignored until then.
+            (true, Some(_), None) => {
+                debug!(
+                    uuid,
+                    service, "Stale subscription from a speaker not found yet; left to lapse"
+                );
+            }
+            _ => {}
+        }
+        return StatusCode::PRECONDITION_FAILED;
+    }
+
     let event = match service.as_str() {
         "avt" => events::parse_avt(&body).map(|a| NotifyEvent::Avt(Box::new(a))),
         "rc" => events::parse_rc(&body).map(NotifyEvent::Rc),
@@ -1072,7 +1114,25 @@ pub async fn sonos_notify(
     match event {
         Some(ev) => {
             debug!(uuid, service, "GENA NOTIFY received");
-            let _ = event_tx.try_send((uuid, ev)); // drop if bridge is busy
+            match event_tx.try_send((uuid, ev)) {
+                Ok(()) => {}
+                // Not waited for: the speaker would time out and drop the
+                // subscription. The minute's poll catches the speaker up.
+                Err(mpsc::error::TrySendError::Full((uuid, _))) => {
+                    warn!(
+                        uuid,
+                        service,
+                        "Speaker event dropped: the bridge is busy; the next poll catches it up"
+                    );
+                }
+                Err(mpsc::error::TrySendError::Closed((uuid, _))) => {
+                    warn!(
+                        uuid,
+                        service, "Speaker event dropped: the bridge has stopped"
+                    );
+                    return StatusCode::SERVICE_UNAVAILABLE;
+                }
+            }
         }
         None => {
             // Could be a subscription-confirmed NOTIFY with no LastChange — ignore.
