@@ -87,10 +87,6 @@ pub const OUTCOMES_KEPT: usize = 10;
 /// for `GET /diagnostics`.
 pub const NOT_CONFIRMED_KEPT: usize = 200;
 
-/// The Matter controller's commands (commissioning and the like) change no
-/// state of their own, so are never held.
-pub const MATTER_CONTROLLER_DEVICE_ID: &str = "matter.controller";
-
 /// The words the `device_command_unconfirmed` event uses for an unconfirmed
 /// command. A command's window varies (see [`CommandConfirm::track`]); a rule
 /// step's trace says how long each device had.
@@ -311,13 +307,10 @@ impl CommandConfirm {
     }
 
     /// Whether commands to `device_id` of `plugin_id` can be held at all: a
-    /// plugin's (`plugin.*`), but not the Matter controller, whose
-    /// commissioning commands change no state of their own; and one of
-    /// core's own devices (`core.*`, see [`Self::set_core_answers`]).
-    /// Profile devices have nothing that answers.
+    /// plugin's (`plugin.*`), and one of core's own devices (`core.*`, see
+    /// [`Self::set_core_answers`]). Profile devices have nothing that answers.
     pub fn tracks(device_id: &str, plugin_id: &str) -> bool {
-        (plugin_id.starts_with("plugin.") && device_id != MATTER_CONTROLLER_DEVICE_ID)
-            || is_core(device_id, plugin_id)
+        plugin_id.starts_with("plugin.") || is_core(device_id, plugin_id)
     }
 
     /// Core answers every command to its own devices on their `cmd/result`
@@ -960,10 +953,6 @@ mod tests {
         assert_eq!(c.pending_count(), 1);
         c.cmd_result("matter_1", true, None, None);
         assert_eq!(rx.await.unwrap(), Resolution::Confirmed);
-        // The Matter controller's never are.
-        let mut ctl = s.clone();
-        ctl.device_id = MATTER_CONTROLLER_DEVICE_ID.into();
-        assert!(c.track(ctl, Some(&off())).is_none());
     }
 
     /// A report confirms a command only when it shows the command took.

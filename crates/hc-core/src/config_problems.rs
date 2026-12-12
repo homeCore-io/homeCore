@@ -1,0 +1,233 @@
+//! Entries of homeCore's own config files that are left out when the file is
+//! loaded — a mode in `modes.toml` or a helper in `glue.toml` with an id that
+//! isn't `core.<kind>_<name>`, a helper of an unknown type, a file that
+//! doesn't parse — are alerts, not only log lines: the mode or helper simply
+//! isn't there, and nothing on a screen said why.
+//!
+//! Whoever loads a file reports what it left out with
+//! [`crate::alerts::AlertsHandle::set_config_problems`], replacing what it
+//! reported before; the alert engine raises one alert per entry
+//! ([`alerts`]) and clears it once a load no longer leaves it out.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use chrono::{DateTime, Utc};
+use hc_types::alert::{Alert, AlertKind};
+use hc_types::event::AlertSeverity;
+
+/// One entry a config file's load left out, and what to do about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigProblem {
+    /// The file, as a person knows it: `modes.toml`, `glue.toml`.
+    pub file: String,
+    /// The entry, as the file names it (its `id`); empty for the file as a
+    /// whole (it didn't parse).
+    pub entry: String,
+    /// What kind of entry: "mode", "helper".
+    pub what: String,
+    /// What is wrong: "its id is not a mode id".
+    pub problem: String,
+    /// What to do: "use core.mode_night".
+    pub fix: String,
+}
+
+/// What a file's entry of a kind should be: `core.mode_night` for
+/// `mode_night` or `night`, when one can be made; `None` otherwise.
+pub fn suggested_id(id: &str, kind_prefix: &str) -> Option<String> {
+    let core = format!("{}.", crate::core_ids::CORE);
+    let local = match id.strip_prefix(&core) {
+        Some(l) => l,
+        None if id.contains('.') => return None,
+        None => id,
+    };
+    let local = hc_types::device_id::local_id(&[local])?;
+    let local = if local.starts_with(kind_prefix) {
+        local
+    } else {
+        format!("{kind_prefix}{local}")
+    };
+    let candidate = format!("{core}{local}");
+    crate::core_ids::is_core_kind(&candidate, kind_prefix).then_some(candidate)
+}
+
+/// The fix for an entry whose id isn't one of `kind_prefix`'s: the id to
+/// use, or the shape when none can be made from it.
+pub fn id_fix(id: &str, kind_prefix: &str) -> String {
+    match suggested_id(id, kind_prefix) {
+        Some(s) => format!("use {s}"),
+        None => format!("use an id like {}", crate::core_ids::expected(kind_prefix)),
+    }
+}
+
+/// The modes `modes.toml` leaves out ([`crate::mode_manager::load_modes`]):
+/// each whose id is not `core.mode_<name>`, or the whole file when it can't
+/// be read. None when the file doesn't exist.
+pub fn mode_problems(path: &Path) -> Vec<ConfigProblem> {
+    use crate::mode_manager::MODE_PREFIX;
+    let file = file_name(path, "modes.toml");
+    match crate::mode_manager::read_modes_file(path) {
+        Ok(modes) => modes
+            .iter()
+            .filter(|m| !crate::core_ids::is_core_kind(&m.id, MODE_PREFIX))
+            .map(|m| ConfigProblem {
+                file: file.clone(),
+                entry: m.id.clone(),
+                what: "mode".into(),
+                problem: "its id is not a mode id".into(),
+                fix: id_fix(&m.id, MODE_PREFIX),
+            })
+            .collect(),
+        Err(e) => vec![unreadable(file, &e)],
+    }
+}
+
+/// The problem for a file that couldn't be read or parsed at all.
+pub fn unreadable(file: String, e: &anyhow::Error) -> ConfigProblem {
+    ConfigProblem {
+        file,
+        entry: String::new(),
+        what: String::new(),
+        problem: format!("it could not be read, so nothing in it is loaded: {e:#}"),
+        fix: "correct the file".into(),
+    }
+}
+
+/// `path`'s file name, else `fallback`.
+pub fn file_name(path: &Path, fallback: &str) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+/// One alert per problem, by file: a warning, kept from when it was first
+/// raised.
+pub fn alerts(
+    problems: &BTreeMap<String, Vec<ConfigProblem>>,
+    active: &BTreeMap<String, Alert>,
+    now: DateTime<Utc>,
+) -> BTreeMap<String, Alert> {
+    let mut out = BTreeMap::new();
+    for p in problems.values().flatten() {
+        let id = format!("config:{}:{}", p.file, p.entry);
+        let fix = capitalised(&p.fix);
+        let (message, reason) = if p.entry.is_empty() {
+            (
+                format!("{}: {}. {fix}.", p.file, p.problem),
+                format!("{}. {fix}.", capitalised(&p.problem)),
+            )
+        } else {
+            (
+                format!(
+                    "{}: {} {:?} is left out: {}. {fix}.",
+                    p.file, p.what, p.entry, p.problem
+                ),
+                format!("Left out of {}: {}. {fix}.", p.file, p.problem),
+            )
+        };
+        out.insert(
+            id.clone(),
+            Alert {
+                raised_at: active.get(&id).map_or(now, |a| a.raised_at),
+                id,
+                kind: AlertKind::Config,
+                device_id: p.entry.clone(),
+                rule_id: None,
+                message,
+                reason,
+                severity: AlertSeverity::Warning,
+                acknowledged: None,
+                plugin_id: None,
+                topic: None,
+                key: Some(p.file.clone()),
+                action: None,
+                device_plugin_id: None,
+            },
+        );
+    }
+    out
+}
+
+fn capitalised(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fix_names_the_id_to_use() {
+        assert_eq!(
+            suggested_id("mode_night", "mode_").as_deref(),
+            Some("core.mode_night")
+        );
+        assert_eq!(
+            suggested_id("Night", "mode_").as_deref(),
+            Some("core.mode_night")
+        );
+        assert_eq!(
+            suggested_id("core.away", "mode_").as_deref(),
+            Some("core.mode_away")
+        );
+        assert_eq!(suggested_id("hue.x", "mode_"), None);
+        assert_eq!(id_fix("timer_tea", "timer_"), "use core.timer_tea");
+        assert!(id_fix("hue.x", "mode_").starts_with("use an id like core.mode_"));
+    }
+
+    /// A bare mode id in modes.toml is an alert naming the file, the entry
+    /// and the fix, until the file no longer has it.
+    #[test]
+    fn a_bare_mode_id_is_an_alert_until_fixed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("modes.toml");
+        use crate::mode_manager::{
+            ensure_default_modes, read_modes_file, write_modes, ModeConfig, ModeKind,
+        };
+        ensure_default_modes(&path).unwrap();
+        let mut all = read_modes_file(&path).unwrap();
+        let away = |id: &str| ModeConfig {
+            id: id.into(),
+            name: "Away".into(),
+            kind: ModeKind::Manual,
+            on_event: None,
+            off_event: None,
+            on_offset_minutes: 0,
+            off_offset_minutes: 0,
+        };
+        all.push(away("mode_away"));
+        write_modes(&path, &all).unwrap();
+        let problems = mode_problems(&path);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        let now = Utc::now();
+        let by_file = BTreeMap::from([("modes.toml".to_string(), problems)]);
+        let out = alerts(&by_file, &BTreeMap::new(), now);
+        let a = &out["config:modes.toml:mode_away"];
+        assert_eq!(a.kind, AlertKind::Config);
+        assert_eq!(a.severity, AlertSeverity::Warning);
+        assert_eq!(
+            a.message,
+            "modes.toml: mode \"mode_away\" is left out: its id is not a mode id. \
+             Use core.mode_away."
+        );
+        // Kept from when it was raised.
+        let later = now + chrono::Duration::minutes(1);
+        assert_eq!(alerts(&by_file, &out, later)[&a.id].raised_at, now);
+
+        all.pop();
+        all.push(away("core.mode_away"));
+        write_modes(&path, &all).unwrap();
+        assert!(mode_problems(&path).is_empty());
+
+        std::fs::write(&path, "[[modes]\n").unwrap();
+        let p = mode_problems(&path);
+        assert_eq!(p.len(), 1);
+        assert!(p[0].entry.is_empty());
+        assert!(p[0].problem.starts_with("it could not be read"), "{p:?}");
+    }
+}

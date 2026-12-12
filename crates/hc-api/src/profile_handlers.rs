@@ -584,7 +584,7 @@ async fn push_off(s: &AppState, logins: &crate::mqtt_logins::DeviceLogins, user:
 pub async fn device_profile(
     State(s): State<AppState>,
     AuthUser(claims): AuthUser,
-    Path(id): Path<String>,
+    crate::handlers::DeviceIdPath(id): crate::handlers::DeviceIdPath,
 ) -> Response {
     let set = match admin_profiles(&s, &claims) {
         Ok(p) => p,

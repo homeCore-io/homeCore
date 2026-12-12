@@ -3295,6 +3295,7 @@ mod profile_device_tests {
                 plugin_id: "tasmota".into(),
                 name: "Plug kitchen".into(),
                 removed_at: Utc::now(),
+                uninstalled: false,
             })
             .await
             .unwrap();

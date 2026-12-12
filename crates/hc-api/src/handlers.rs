@@ -32,8 +32,6 @@ use crate::mode_definition_store::{
 };
 use crate::AppState;
 
-use hc_core::command_confirm::MATTER_CONTROLLER_DEVICE_ID;
-
 fn mode_definition_store_for(state: &AppState) -> Option<ModeDefinitionStore> {
     state
         .modes_path
@@ -483,10 +481,45 @@ pub(crate) fn with_schemas(
         .collect()
 }
 
+/// The 400 for an id that can't be a device: device ids are
+/// `<instance>.<local id>`. Every route that takes one in its path says so
+/// the same way ([`DeviceIdPath`]); a valid id no device has stays 404.
+pub(crate) fn not_a_device_id(id: &str) -> axum::response::Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": format!("{id:?} is not a device id: device ids are <instance>.<local id>")
+        })),
+    )
+        .into_response()
+}
+
+/// A device id from the path (`/devices/{id}`…), refused with
+/// [`not_a_device_id`] when it isn't `<instance>.<local id>`. Put it after
+/// the scope guard, so an unauthenticated caller gets 401, not 400.
+pub struct DeviceIdPath(pub String);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for DeviceIdPath {
+    type Rejection = axum::response::Response;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let Path(id) = Path::<String>::from_request_parts(parts, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        if hc_types::device_id::split(&id).is_none() {
+            return Err(not_a_device_id(&id));
+        }
+        Ok(DeviceIdPath(id))
+    }
+}
+
 pub async fn get_device(
     State(s): State<AppState>,
     _: DevicesRead,
-    Path(id): Path<String>,
+    DeviceIdPath(id): DeviceIdPath,
 ) -> impl IntoResponse {
     match s.store.get_device(&id).await {
         Ok(Some(device)) => (
@@ -538,7 +571,7 @@ const ART_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub async fn device_media_art(
     State(s): State<AppState>,
     _: DevicesRead,
-    Path(id): Path<String>,
+    DeviceIdPath(id): DeviceIdPath,
 ) -> axum::response::Response {
     let err = |code: StatusCode, msg: &str| -> axum::response::Response {
         (code, Json(json!({ "error": msg }))).into_response()
@@ -633,7 +666,7 @@ pub async fn device_media_art(
 pub async fn get_device_schema(
     State(s): State<AppState>,
     _: DevicesRead,
-    Path(id): Path<String>,
+    DeviceIdPath(id): DeviceIdPath,
 ) -> impl IntoResponse {
     match s.store.get_device_schema(&id).await {
         Ok(Some(mut schema)) => {
@@ -666,20 +699,13 @@ pub async fn get_device_schema(
 pub async fn command_device(
     State(s): State<AppState>,
     DevicesCommand(claims): DevicesCommand,
-    Path(id): Path<String>,
+    DeviceIdPath(id): DeviceIdPath,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     // A command to a device homeCore doesn't know went out on MQTT anyway and
     // answered "accepted", so a mistyped id looked like it worked. The spec
-    // has always said 404. An id that can't be a device at all is 400.
-    if hc_types::device_id::split(&id).is_none() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(
-                json!({ "error": format!("{id:?} is not a device id: device ids are <instance>.<local id>") }),
-            ),
-        );
-    }
+    // has always said 404. An id that can't be a device at all is 400
+    // (`DeviceIdPath`).
     let device = match s.store.get_device(&id).await {
         Ok(Some(d)) => d,
         Ok(None) => {
@@ -808,7 +834,7 @@ pub(crate) async fn publish_device_command(
 pub async fn update_device(
     State(s): State<AppState>,
     _: DevicesWrite,
-    Path(id): Path<String>,
+    DeviceIdPath(id): DeviceIdPath,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     match s.store.get_device(&id).await {
@@ -1029,6 +1055,7 @@ async fn remember_removed(s: &AppState, before: &[DeviceState], id: &str) {
         plugin_id: d.plugin_id.clone(),
         name: d.effective_name().to_string(),
         removed_at: chrono::Utc::now(),
+        uninstalled: false,
     };
     if let Err(e) = s.store.forget_device(f).await {
         tracing::warn!(device_id = %id, error = %e, "could not remember a removed device");
@@ -1067,7 +1094,7 @@ pub async fn list_renamed_devices(State(s): State<AppState>, _: DevicesRead) -> 
 pub async fn bring_back_device(
     State(s): State<AppState>,
     _: DevicesWrite,
-    Path(id): Path<String>,
+    DeviceIdPath(id): DeviceIdPath,
 ) -> impl IntoResponse {
     match s.store.unforget_device(&id).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
@@ -1087,7 +1114,7 @@ pub async fn bring_back_device(
 pub async fn delete_device(
     State(s): State<AppState>,
     _: DevicesWrite,
-    Path(id): Path<String>,
+    DeviceIdPath(id): DeviceIdPath,
 ) -> impl IntoResponse {
     let devices_before_delete = match s.store.list_devices().await {
         Ok(devices) => devices,
@@ -1353,7 +1380,7 @@ pub struct HistoryQuery {
 pub async fn device_history(
     State(s): State<AppState>,
     _: DevicesRead,
-    Path(id): Path<String>,
+    DeviceIdPath(id): DeviceIdPath,
     Query(params): Query<HistoryQuery>,
 ) -> impl IntoResponse {
     let now = chrono::Utc::now();
@@ -1996,7 +2023,9 @@ pub async fn delete_glue(
                 .into_response()
         }
     }
-    delete_device(State(s), w, Path(id)).await.into_response()
+    delete_device(State(s), w, DeviceIdPath(id))
+        .await
+        .into_response()
 }
 
 #[cfg(test)]
@@ -2761,8 +2790,22 @@ pub async fn delete_mode(
         )
             .into_response();
     }
+    let devices_before = s.store.list_devices().await.unwrap_or_else(|e| {
+        tracing::warn!(mode_id = %id, error = %e, "delete_mode: could not read devices");
+        Vec::new()
+    });
     if let Err(e) = s.store.delete_device(&id).await {
         tracing::warn!(mode_id = %id, error = %e, "delete_mode: failed to remove device from store");
+    }
+    // Rules naming the mode are turned off and say why, as for a removed
+    // device: here too, not only from the removal event, in case its device
+    // was never stored.
+    if let Some(rfs) = &s.rule_file_store {
+        let off = rfs.device_removed(&id, devices_before).await;
+        if !off.is_empty() {
+            tracing::warn!(mode_id = %id, rules = ?off,
+                "Automations turned off: they used a mode that was deleted");
+        }
     }
     (StatusCode::NO_CONTENT, Json(json!({}))).into_response()
 }
@@ -5062,11 +5105,16 @@ fn is_plugins_device(d: &DeviceState, plugin_id: &str) -> bool {
         && hc_types::device_id::owning_instance(&d.device_id) == Some(instance)
 }
 
-/// Delete every device belonging to `plugin_id`, emitting a `device_deleted`
-/// event for each so live clients drop the tile without a manual refresh (the
-/// same event shape the plugin-unregister path in state_bridge emits), and
-/// nullifying any rule references. Shared by plugin uninstall and the
-/// `/plugins/:id/devices` wipe. Returns `(deleted, device_ids, affected_rules)`.
+/// Delete every device belonging to `plugin_id` as it is uninstalled,
+/// emitting a `device_deleted` event for each so live clients drop the tile
+/// without a manual refresh (the same event shape the plugin-unregister path
+/// in state_bridge emits), and nullifying any rule references. Each is
+/// remembered as removed ([`ForgottenDevice::uninstalled`]), so a plugin
+/// still running briefly after its Stop can't report it back; installing the
+/// plugin again brings them back ([`bring_back_uninstalled`]). Returns
+/// `(deleted, device_ids, affected_rules)`.
+///
+/// [`ForgottenDevice::uninstalled`]: hc_state::device_store::ForgottenDevice::uninstalled
 async fn remove_plugin_devices(s: &AppState, plugin_id: &str) -> (usize, Vec<String>, Vec<String>) {
     let devices_before = match s.store.list_devices().await {
         Ok(d) => d,
@@ -5103,6 +5151,21 @@ async fn remove_plugin_devices(s: &AppState, plugin_id: &str) -> (usize, Vec<Str
     let mut deleted = 0usize;
     let mut affected_rules: Vec<String> = Vec::new();
     for id in &target_ids {
+        // Before the delete, so there is no moment a late report recreates it.
+        if let Some(d) = devices_before.iter().find(|d| &d.device_id == id) {
+            let f = hc_state::device_store::ForgottenDevice {
+                device_id: id.clone(),
+                plugin_id: plugin_id.to_string(),
+                name: d.effective_name().to_string(),
+                removed_at: chrono::Utc::now(),
+                uninstalled: true,
+            };
+            if let Err(e) = s.store.forget_device(f).await {
+                tracing::warn!(device_id = %id, error = %e,
+                    "Could not remember an uninstalled plugin's device; a last report from \
+                     the plugin may bring it back");
+            }
+        }
         match s.store.delete_device(id).await {
             Ok(true) => {
                 deleted += 1;
@@ -5130,6 +5193,31 @@ async fn remove_plugin_devices(s: &AppState, plugin_id: &str) -> (usize, Vec<Str
         }
     }
     (deleted, target_ids, affected_rules)
+}
+
+/// Installing `plugin_id` again brings back the devices its uninstall kept
+/// out ([`remove_plugin_devices`]): they come back the next time it reports
+/// them. Ones a person removed one by one stay removed. A failure is logged
+/// and leaves them in `GET /devices/removed`, to bring back by hand.
+pub(crate) async fn bring_back_uninstalled(s: &AppState, plugin_id: &str) {
+    let forgotten = match s.store.list_forgotten().await {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::warn!(plugin_id, error = %e,
+                "Could not read the removed devices; the plugin's devices from before its \
+                 uninstall stay removed (bring them back under Removed devices)");
+            return;
+        }
+    };
+    for f in forgotten
+        .iter()
+        .filter(|f| f.uninstalled && f.plugin_id == plugin_id)
+    {
+        if let Err(e) = s.store.unforget_device(&f.device_id).await {
+            tracing::warn!(plugin_id, device_id = %f.device_id, error = %e,
+                "Could not bring back a device the plugin's uninstall removed");
+        }
+    }
 }
 
 /// `GET /api/v1/plugins/{id}/removal` — what uninstalling the plugin would
@@ -5833,6 +5921,7 @@ pub async fn install_plugin(
                     )
                         .into_response();
                 }
+                bring_back_uninstalled(&s, &instance).await;
 
                 if instance != id && mp.name_of(&instance).is_none() {
                     let package_name = index
@@ -5969,6 +6058,7 @@ pub async fn install_plugin(
         )
             .into_response();
     }
+    bring_back_uninstalled(&s, &record.id).await;
     // A copy is shown as "Z-Wave 2" until someone names it.
     if !record.package.is_empty() && mp.name_of(&record.id).is_none() {
         if let Err(e) = mp.set_name(&record.id, &record.name) {
@@ -7688,199 +7778,6 @@ async fn run_plugin_action(
     }
 }
 
-/// The Matter controller device's commands go nowhere unless something
-/// registered it: a `202 accepted` for a command no one carries out reads
-/// as done. hc-matter on matter-server registers no controller device; its
-/// own plugin actions (`POST /plugins/{id}/command`) do this now.
-async fn matter_controller_missing(s: &AppState) -> Option<axum::response::Response> {
-    match s.store.get_device(MATTER_CONTROLLER_DEVICE_ID).await {
-        Ok(Some(_)) => None,
-        Ok(None) => Some(
-            (
-                StatusCode::NOT_FOUND,
-                Json(json!({
-                    "error": "matter controller device not found; use the Matter plugin's own actions"
-                })),
-            )
-                .into_response(),
-        ),
-        Err(e) => Some(
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e.to_string() })),
-            )
-                .into_response(),
-        ),
-    }
-}
-
-pub async fn matter_commission(
-    State(s): State<AppState>,
-    PluginsWrite(claims): PluginsWrite,
-    Json(body): Json<Value>,
-) -> impl IntoResponse {
-    let Some(obj) = body.as_object() else {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({ "error": "request body must be a JSON object" })),
-        )
-            .into_response();
-    };
-    if let Some(missing) = matter_controller_missing(&s).await {
-        return missing;
-    }
-
-    let mut payload = serde_json::Map::new();
-    payload.insert(
-        "action".to_string(),
-        Value::String("commission".to_string()),
-    );
-    for (k, v) in obj {
-        payload.insert(k.clone(), v.clone());
-    }
-
-    let change = DeviceChange::homecore("api")
-        .with_actor(Some(claims.uid), Some(claims.sub))
-        .with_correlation_id(Some(Uuid::new_v4().to_string()));
-    if let Err(e) = publish_device_command(
-        &s,
-        MATTER_CONTROLLER_DEVICE_ID,
-        Value::Object(payload),
-        change,
-    )
-    .await
-    {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response();
-    }
-
-    (
-        StatusCode::ACCEPTED,
-        Json(json!({ "status": "accepted", "action": "commission" })),
-    )
-        .into_response()
-}
-
-pub async fn matter_reinterview(
-    State(s): State<AppState>,
-    PluginsWrite(claims): PluginsWrite,
-    Json(body): Json<Value>,
-) -> impl IntoResponse {
-    let Some(obj) = body.as_object() else {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({ "error": "request body must be a JSON object" })),
-        )
-            .into_response();
-    };
-    if let Some(missing) = matter_controller_missing(&s).await {
-        return missing;
-    }
-
-    let mut payload = serde_json::Map::new();
-    payload.insert(
-        "action".to_string(),
-        Value::String("reinterview".to_string()),
-    );
-    for (k, v) in obj {
-        payload.insert(k.clone(), v.clone());
-    }
-
-    let change = DeviceChange::homecore("api")
-        .with_actor(Some(claims.uid), Some(claims.sub))
-        .with_correlation_id(Some(Uuid::new_v4().to_string()));
-    if let Err(e) = publish_device_command(
-        &s,
-        MATTER_CONTROLLER_DEVICE_ID,
-        Value::Object(payload),
-        change,
-    )
-    .await
-    {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response();
-    }
-
-    (
-        StatusCode::ACCEPTED,
-        Json(json!({ "status": "accepted", "action": "reinterview" })),
-    )
-        .into_response()
-}
-
-pub async fn list_matter_nodes(State(s): State<AppState>, _: PluginsRead) -> impl IntoResponse {
-    let device = match s.store.get_device(MATTER_CONTROLLER_DEVICE_ID).await {
-        Ok(Some(d)) => d,
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "error": "matter controller device not found" })),
-            )
-                .into_response();
-        }
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
-    };
-
-    let nodes = device
-        .attributes
-        .get("commissioned_nodes")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
-
-    (StatusCode::OK, Json(json!({ "nodes": nodes }))).into_response()
-}
-
-pub async fn remove_matter_node(
-    State(s): State<AppState>,
-    PluginsWrite(claims): PluginsWrite,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    if id.trim().is_empty() {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({ "error": "node id is required" })),
-        )
-            .into_response();
-    }
-
-    if let Some(missing) = matter_controller_missing(&s).await {
-        return missing;
-    }
-    let payload = json!({
-        "action": "remove_node",
-        "node_id": id,
-    });
-
-    let change = DeviceChange::homecore("api")
-        .with_actor(Some(claims.uid), Some(claims.sub))
-        .with_correlation_id(Some(Uuid::new_v4().to_string()));
-    if let Err(e) = publish_device_command(&s, MATTER_CONTROLLER_DEVICE_ID, payload, change).await {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response();
-    }
-
-    (
-        StatusCode::ACCEPTED,
-        Json(json!({ "status": "accepted", "action": "remove_node" })),
-    )
-        .into_response()
-}
-
 // ---------- Area device assignment ----------
 
 /// `PUT /api/v1/areas/{id}/devices`
@@ -8371,8 +8268,8 @@ pub async fn orphaned_devices(State(s): State<AppState>, _: DevicesRead) -> impl
 }
 
 /// Returns rules that reference device IDs not currently registered in the
-/// device store.  Useful for finding automations broken by device
-/// renames or deletions.
+/// device store — modes included (a mode is a device, `core.mode_<name>`).
+/// Useful for finding automations broken by device renames or deletions.
 ///
 /// Response: `[{ rule_id, rule_name, stale_device_ids: [String] }]`
 pub async fn stale_refs(State(s): State<AppState>, _: AutomationsRead) -> impl IntoResponse {
@@ -8419,9 +8316,10 @@ pub async fn stale_refs(State(s): State<AppState>, _: AutomationsRead) -> impl I
 }
 
 /// Collect every device ID referenced by a rule (triggers, checks, steps),
-/// from the same list of fields the resolver uses.
+/// modes included, from the same lists of fields the resolver uses.
 fn collect_rule_device_refs(rule: &Rule) -> Vec<String> {
     let mut ids = hc_core::rule_resolver::device_refs(rule);
+    ids.extend(hc_core::rule_resolver::mode_refs(rule));
     ids.sort();
     ids.dedup();
     ids
@@ -10507,7 +10405,7 @@ token = "TOKEN-TWO"
         let resp = update_device(
             State(state.clone()),
             DevicesWrite(whitelist_claims()),
-            Path("keypad_1".to_string()),
+            DeviceIdPath("keypad_1".to_string()),
             Json(json!({ "button_names": { "2": "Overhead", "4": "All Off" } })),
         )
         .await
@@ -10529,7 +10427,7 @@ token = "TOKEN-TWO"
         let resp = update_device(
             State(state.clone()),
             DevicesWrite(whitelist_claims()),
-            Path("keypad_1".to_string()),
+            DeviceIdPath("keypad_1".to_string()),
             Json(json!({ "button_names": { "2": "  " } })),
         )
         .await
@@ -10550,7 +10448,7 @@ token = "TOKEN-TWO"
         let resp = update_device(
             State(state.clone()),
             DevicesWrite(whitelist_claims()),
-            Path("keypad_1".to_string()),
+            DeviceIdPath("keypad_1".to_string()),
             Json(json!({ "button_names": null })),
         )
         .await
@@ -10596,7 +10494,7 @@ token = "TOKEN-TWO"
                 update_device(
                     State(state),
                     DevicesWrite(whitelist_claims()),
-                    Path("door_1".to_string()),
+                    DeviceIdPath("door_1".to_string()),
                     Json(body),
                 )
                 .await
@@ -10666,7 +10564,7 @@ token = "TOKEN-TWO"
         let resp = update_device(
             State(state.clone()),
             DevicesWrite(whitelist_claims()),
-            Path("lamp_1".to_string()),
+            DeviceIdPath("lamp_1".to_string()),
             Json(json!({ "status_icon": "lightbulb" })),
         )
         .await
@@ -10687,7 +10585,7 @@ token = "TOKEN-TWO"
         let clear_resp = update_device(
             State(state.clone()),
             DevicesWrite(whitelist_claims()),
-            Path("lamp_1".to_string()),
+            DeviceIdPath("lamp_1".to_string()),
             Json(json!({ "status_icon": null })),
         )
         .await
@@ -11088,8 +10986,7 @@ mod command_device_tests {
 
     /// Room lights, alert actions, scenes and rotations go through
     /// `publish_device_command` or `track_command`: their commands are held
-    /// for confirmation too, under their own source. The Matter controller's
-    /// are not.
+    /// for confirmation too, under their own source.
     #[tokio::test]
     async fn every_way_of_commanding_a_device_is_held_for_confirmation() {
         let base = std::env::temp_dir().join(format!("hc_api_track_{}", Uuid::new_v4()));
@@ -11100,10 +10997,7 @@ mod command_device_tests {
         )
         .await
         .unwrap();
-        for (id, plugin) in [
-            ("test.lamp", "plugin.test"),
-            (MATTER_CONTROLLER_DEVICE_ID, "plugin.matter"),
-        ] {
+        for (id, plugin) in [("test.lamp", "plugin.test")] {
             let mut d = hc_types::device::DeviceState::new(id, "x", plugin);
             d.attributes.insert("on".into(), json!(false));
             store.upsert_device(&d).await.unwrap();
@@ -11132,16 +11026,6 @@ mod command_device_tests {
             &s,
             "test.lamp",
             json!({"on": false}),
-            DeviceChange::homecore("api"),
-        )
-        .await
-        .unwrap();
-        assert_eq!(alerts.commands().pending_count(), 2);
-        // Never the Matter controller's, even one that would change it.
-        publish_device_command(
-            &s,
-            MATTER_CONTROLLER_DEVICE_ID,
-            json!({"on": true}),
             DeviceChange::homecore("api"),
         )
         .await
@@ -11675,8 +11559,7 @@ mod install_tests {
 
 #[cfg(test)]
 mod bridge_edge_tests {
-    //! Where a command or a removal meets the broker: the Matter
-    //! controller's endpoints, and what a removed plugin leaves behind.
+    //! Where a removal meets the broker: what a removed plugin leaves behind.
     use super::*;
 
     fn admin() -> hc_auth::Claims {
@@ -11707,57 +11590,6 @@ mod bridge_edge_tests {
 
     fn jwt() -> hc_auth::JwtService {
         hc_auth::JwtService::new_hs256(b"unit-test-secret-32-bytes-minimum!", 24)
-    }
-
-    /// With no controller device (hc-matter on matter-server registers
-    /// none), commissioning, re-interviewing and removing a node answer
-    /// 404 and send nothing: they used to answer 202 for a command no one
-    /// carries out.
-    #[tokio::test]
-    async fn matter_controller_commands_with_no_controller_are_404() {
-        let dir = tempfile::tempdir().unwrap();
-        let bus = hc_core::EventBus::new(16);
-        let mut rx = bus.subscribe();
-        let s = AppState::new(crate::AppStateParams::new(
-            store(dir.path()).await,
-            bus,
-            jwt(),
-        ));
-        let r = matter_commission(
-            State(s.clone()),
-            PluginsWrite(admin()),
-            Json(json!({"passcode": 20202021})),
-        )
-        .await
-        .into_response();
-        assert_eq!(r.status(), StatusCode::NOT_FOUND);
-        let r = matter_reinterview(
-            State(s.clone()),
-            PluginsWrite(admin()),
-            Json(json!({"node_id": "1"})),
-        )
-        .await
-        .into_response();
-        assert_eq!(r.status(), StatusCode::NOT_FOUND);
-        let r = remove_matter_node(State(s.clone()), PluginsWrite(admin()), Path("1".into()))
-            .await
-            .into_response();
-        assert_eq!(r.status(), StatusCode::NOT_FOUND);
-        assert!(rx.try_recv().is_err(), "a command was sent");
-
-        // With one, as before.
-        s.store
-            .upsert_device(&DeviceState::new(
-                MATTER_CONTROLLER_DEVICE_ID,
-                "Matter",
-                "plugin.matter",
-            ))
-            .await
-            .unwrap();
-        let r = remove_matter_node(State(s), PluginsWrite(admin()), Path("1".into()))
-            .await
-            .into_response();
-        assert_eq!(r.status(), StatusCode::ACCEPTED);
     }
 
     /// A broker on `listener` that CONNACKs one client and returns every
@@ -11803,6 +11635,60 @@ mod bridge_edge_tests {
         })
         .await;
         heard
+    }
+
+    /// Uninstalling a plugin keeps its devices out, so a plugin still
+    /// running for a moment after its Stop can't report them back; installing
+    /// it again brings them back, but not one a person removed by hand.
+    #[tokio::test]
+    async fn uninstalled_devices_stay_out_until_the_plugin_is_installed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path()).await;
+        for id in ["hue.lamp", "hue.early", "hue.gone"] {
+            store
+                .upsert_device(&DeviceState::new(id, id, "plugin.hue"))
+                .await
+                .unwrap();
+        }
+        let s = AppState::new(crate::AppStateParams::new(
+            store.clone(),
+            hc_core::EventBus::new(64),
+            jwt(),
+        ));
+        // Removed by hand before the uninstall.
+        let r = delete_device(
+            State(s.clone()),
+            DevicesWrite(admin()),
+            DeviceIdPath("hue.gone".into()),
+        )
+        .await
+        .into_response();
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = deregister_plugin(
+            State(s.clone()),
+            PluginsWrite(admin()),
+            Path("plugin.hue".into()),
+            Query(UninstallQuery::default()),
+        )
+        .await
+        .into_response();
+        assert_eq!(r.status(), StatusCode::OK);
+        for id in ["hue.lamp", "hue.early", "hue.gone"] {
+            assert!(store.is_forgotten(id).await.unwrap(), "{id} not kept out");
+        }
+        let f = store.list_forgotten().await.unwrap();
+        assert!(f.iter().any(|f| f.device_id == "hue.lamp" && f.uninstalled));
+        assert!(f
+            .iter()
+            .any(|f| f.device_id == "hue.gone" && !f.uninstalled));
+
+        // Another plugin's install brings back nothing of this one's.
+        bring_back_uninstalled(&s, "plugin.wled").await;
+        assert!(store.is_forgotten("hue.lamp").await.unwrap());
+        bring_back_uninstalled(&s, "plugin.hue").await;
+        assert!(!store.is_forgotten("hue.lamp").await.unwrap());
+        assert!(!store.is_forgotten("hue.early").await.unwrap());
+        assert!(store.is_forgotten("hue.gone").await.unwrap());
     }
 
     /// Uninstalling a plugin removes its devices, those filed under its
@@ -11873,6 +11759,196 @@ mod bridge_edge_tests {
                 .iter()
                 .any(|t| t.contains("hue-2") || t.contains("wled")),
             "{heard:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    //! Whole-router checks: which routes exist and how they answer ids.
+    use super::*;
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use hc_auth::{Role, User};
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    /// A router over a fresh store with one admin, its token, and the state.
+    pub(super) async fn app() -> (axum::Router, String, AppState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = hc_state::StateStore::open(
+            &dir.path().join("state.redb").to_string_lossy(),
+            &dir.path().join("history.sqlite").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let u = User {
+            id: Uuid::new_v4(),
+            username: "ada".into(),
+            password_hash: hc_auth::hash_pin("correct horse").unwrap(),
+            role: Role::Admin,
+            created_at: chrono::Utc::now(),
+            token_version: 0,
+            pin_hash: None,
+        };
+        store.create_user(&u).await.unwrap();
+        const SECRET: &[u8] = b"unit-test-secret-32-bytes-minimum!";
+        let token = hc_auth::JwtService::new_hs256(SECRET, 24)
+            .issue(&u.id.to_string(), &u.username, u.role, 0)
+            .unwrap();
+        let state = AppState::new(crate::AppStateParams::new(
+            store,
+            hc_core::EventBus::new(16),
+            hc_auth::JwtService::new_hs256(SECRET, 24),
+        ));
+        (crate::router(state.clone(), None), token, state, dir)
+    }
+
+    pub(super) async fn call(
+        app: &axum::Router,
+        token: &str,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(std::net::SocketAddr::from((
+                [10, 9, 8, 7],
+                1234,
+            ))));
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// The Matter controller routes are gone: hc-matter does commissioning,
+    /// re-interviewing and removing nodes through its own plugin actions.
+    /// Even with a `matter.controller` device (which they used to command),
+    /// nothing answers them.
+    #[tokio::test]
+    async fn the_matter_controller_routes_are_gone() {
+        let (app, token, s, _dir) = app().await;
+        s.store
+            .upsert_device(&DeviceState::new(
+                "matter.controller",
+                "Matter",
+                "plugin.matter",
+            ))
+            .await
+            .unwrap();
+        for (method, uri) in [
+            ("POST", "/api/v1/plugins/matter/commission"),
+            ("POST", "/api/v1/plugins/matter/reinterview"),
+            ("GET", "/api/v1/plugins/matter/nodes"),
+            ("DELETE", "/api/v1/plugins/matter/nodes/1"),
+        ] {
+            let (st, _) = call(&app, &token, method, uri, Some(json!({}))).await;
+            assert!(
+                st == StatusCode::NOT_FOUND || st == StatusCode::METHOD_NOT_ALLOWED,
+                "{method} {uri}: {st}"
+            );
+        }
+    }
+
+    /// Every route that takes a device id in its path answers a bare one
+    /// (no instance) 400 with the shape, the same way; a valid id no device
+    /// has stays 404.
+    #[tokio::test]
+    async fn device_id_routes_refuse_a_bare_id_with_400() {
+        let (app, token, _s, _dir) = app().await;
+        let routes = [
+            ("GET", "/api/v1/devices/{}", None),
+            ("PATCH", "/api/v1/devices/{}", Some(json!({"name": "x"}))),
+            ("DELETE", "/api/v1/devices/{}", None),
+            (
+                "PATCH",
+                "/api/v1/devices/{}/state",
+                Some(json!({"on": true})),
+            ),
+            ("GET", "/api/v1/devices/{}/history", None),
+            ("GET", "/api/v1/devices/{}/schema", None),
+            ("GET", "/api/v1/devices/{}/media/art", None),
+            ("DELETE", "/api/v1/devices/removed/{}", None),
+            ("GET", "/api/v1/mqtt/devices/{}", None),
+        ];
+        for (method, uri, body) in &routes {
+            let (st, b) = call(
+                &app,
+                &token,
+                method,
+                &uri.replace("{}", "lamp"),
+                body.clone(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{method} {uri}: {b}");
+            let msg = b["error"].as_str().unwrap_or_default();
+            assert!(msg.contains("<instance>.<local id>"), "{method} {uri}: {b}");
+        }
+        for (method, uri, body) in &routes {
+            // An unknown device simply has no history; the profiles route
+            // needs a profiles folder this state has none of.
+            if uri.ends_with("/history") || uri.contains("/mqtt/") {
+                continue;
+            }
+            let (st, b) = call(
+                &app,
+                &token,
+                method,
+                &uri.replace("{}", "test.nothing"),
+                body.clone(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "{method} {uri}: {b}");
+        }
+    }
+
+    /// The stale reference report names a mode that is gone as it does a
+    /// device, but not one a deletion already marked `DELETED:`.
+    #[tokio::test]
+    async fn stale_refs_report_a_mode_that_is_gone() {
+        let (app, token, s, _dir) = app().await;
+        let rule: Rule = serde_json::from_value(json!({
+            "id": Uuid::new_v4(),
+            "name": "Away lights",
+            "enabled": true,
+            "priority": 0,
+            "trigger": { "ModeChanged": { "mode_id": "core.mode_away" } },
+            "conditions": [
+                { "ModeIs": { "mode_id": "core.mode_night", "on": true } },
+                { "ModeIs": { "mode_id": "DELETED:core.mode_guest", "on": true } }
+            ],
+            "actions": [],
+        }))
+        .unwrap();
+        s.store
+            .upsert_device(&DeviceState::new("core.mode_night", "Night", "core.mode"))
+            .await
+            .unwrap();
+        let rules = std::sync::Arc::new(hc_core::RuleSet::new(vec![rule]));
+        drop(app);
+        let mut s = s;
+        s.rules_handle = Some(rules);
+        let app = crate::router(s, None);
+        let (st, body) = call(&app, &token, "GET", "/api/v1/automations/stale-refs", None).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(
+            body[0]["stale_device_ids"],
+            json!(["core.mode_away"]),
+            "{body}"
         );
     }
 }

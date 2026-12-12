@@ -503,13 +503,18 @@ fn repoint_many(
 }
 
 /// Returns `true` if any trigger, check, or step in `rule` directly
-/// references `device_id` (does not search inside Rhai script strings).
-/// The fields searched are the resolver's own list,
-/// [`hc_core::rule_resolver::visit_device_refs_mut`].
+/// references `device_id` (does not search inside Rhai script strings):
+/// as a device, by id or name, or as a mode, by id (a mode is a device too).
+/// The fields searched are the resolver's own lists,
+/// [`hc_core::rule_resolver::visit_device_refs_mut`] and
+/// [`hc_core::rule_resolver::visit_mode_refs_mut`].
 fn rule_references_device(rule: &Rule, device_id: &str, devices: &[DeviceState]) -> bool {
     hc_core::rule_resolver::device_refs(rule)
         .iter()
         .any(|id| hc_core::rule_resolver::reference_points_to_device(id, device_id, devices))
+        || hc_core::rule_resolver::mode_refs(rule)
+            .iter()
+            .any(|id| id == device_id)
 }
 
 /// Mutably replace all occurrences of `device_id` with `placeholder` in a rule.
@@ -521,6 +526,12 @@ fn replace_device_refs(
 ) {
     let _ = hc_core::rule_resolver::visit_device_refs_mut(rule, &mut |id| {
         if hc_core::rule_resolver::reference_points_to_device(id, device_id, devices) {
+            *id = placeholder.to_string();
+        }
+        Ok(())
+    });
+    let _ = hc_core::rule_resolver::visit_mode_refs_mut(rule, &mut |id| {
+        if id == device_id {
             *id = placeholder.to_string();
         }
         Ok(())
@@ -750,6 +761,105 @@ mod tests {
             }
         }
     }
+    /// Deleting a mode turns off the rules naming it, wherever they do — a
+    /// mode moment, check or step — with the `DELETED:` placeholder a deleted
+    /// device leaves, and repointing it at another mode turns them on again.
+    #[test]
+    fn deleting_a_mode_turns_off_the_rules_naming_it() {
+        use super::{nullify_device_refs, repoint_device_refs, Rule, RuleFileStore};
+
+        let rule = |name: &str, v: serde_json::Value| -> Rule {
+            let mut base = serde_json::json!({
+                "id": uuid::Uuid::new_v4(),
+                "name": name,
+                "enabled": true,
+                "priority": 0,
+                "tags": [],
+                "trigger": "ManualTrigger",
+                "actions": [],
+            });
+            for (k, x) in v.as_object().unwrap() {
+                base[k] = x.clone();
+            }
+            serde_json::from_value(base).unwrap()
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = RuleFileStore::new(dir.path());
+        for r in [
+            rule(
+                "Check",
+                serde_json::json!({ "conditions": [
+                    { "ModeIs": { "mode_id": "core.mode_away", "on": true } }
+                ] }),
+            ),
+            rule(
+                "Moment",
+                serde_json::json!({ "trigger": { "ModeChanged": { "mode_id": "core.mode_away" } } }),
+            ),
+            rule(
+                "Step",
+                serde_json::json!({ "actions": [{ "action":
+                    { "SetMode": { "mode_id": "core.mode_away", "command": "On" } } }] }),
+            ),
+            rule(
+                "Other",
+                serde_json::json!({ "conditions": [
+                    { "ModeIs": { "mode_id": "core.mode_night", "on": true } }
+                ] }),
+            ),
+        ] {
+            store.write_rule(&r).unwrap();
+        }
+
+        let mut off = nullify_device_refs(dir.path(), "core.mode_away", &[]).unwrap();
+        off.sort();
+        assert_eq!(off, ["Check", "Moment", "Step"]);
+        let rules = || -> Vec<Rule> {
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(|e| {
+                    let path = e.unwrap().path();
+                    let text = std::fs::read_to_string(&path).ok()?;
+                    super::parse_rule_file(&path, &text)
+                })
+                .collect()
+        };
+        for r in rules() {
+            let modes = hc_core::rule_resolver::mode_refs(&r);
+            if r.name == "Other" {
+                assert!(r.enabled);
+                assert_eq!(modes, ["core.mode_night"]);
+            } else {
+                assert!(!r.enabled, "{} left on", r.name);
+                assert_eq!(modes, ["DELETED:core.mode_away"], "{}", r.name);
+                assert_eq!(
+                    r.error.as_deref(),
+                    Some("references deleted device: core.mode_away")
+                );
+            }
+        }
+        // And they are what the alert engine says are off.
+        let off = hc_core::alerts::automations_off(
+            &rules(),
+            &std::collections::BTreeMap::new(),
+            chrono::Utc::now(),
+        );
+        assert_eq!(off.len(), 3);
+        assert!(off.values().all(|a| a
+            .message
+            .ends_with("is off: it used core.mode_away, which was removed")
+            && a.reason.contains("Choose another mode")));
+
+        let mut back =
+            repoint_device_refs(dir.path(), "core.mode_away", "core.mode_guest", &[]).unwrap();
+        back.sort();
+        assert_eq!(back, ["Check", "Moment", "Step"]);
+        for r in rules().into_iter().filter(|r| r.name != "Other") {
+            assert!(r.enabled, "{} still off", r.name);
+            assert_eq!(hc_core::rule_resolver::mode_refs(&r), ["core.mode_guest"]);
+        }
+    }
+
     /// A device removed outside the API (its plugin unregistering it, a mode
     /// deleted) turns its rules off too, including one naming it by name,
     /// and the API caller of the same removal gets the same list.

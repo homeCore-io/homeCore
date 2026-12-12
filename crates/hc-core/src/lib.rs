@@ -15,6 +15,7 @@ pub mod alerts;
 pub mod battery_watcher;
 pub mod calendar_store;
 pub mod command_confirm;
+pub mod config_problems;
 pub mod core_ids;
 pub mod core_mqtt;
 pub mod device_naming;
@@ -584,8 +585,9 @@ impl Core {
 
         // Load glue device definitions from config/glue.toml (seed-only).
         if let Some(glue_path) = self.glue_path.as_ref() {
-            if let Err(e) = glue::config::load_glue_config(glue_path, &self.state).await {
-                warn!(error = %e, "Failed to load glue.toml");
+            let problems = glue::config::load_and_check(glue_path, &self.state).await;
+            if let Some(a) = &self.alerts {
+                a.set_config_problems(&glue::config::file_name_of(glue_path), problems);
             }
         }
 
@@ -599,6 +601,9 @@ impl Core {
         .with_answers(answers.clone());
         if let Some(ref path) = self.glue_path {
             glue_mgr = glue_mgr.with_config_path(path.clone());
+        }
+        if let Some(a) = &self.alerts {
+            glue_mgr = glue_mgr.with_alerts(a.clone());
         }
         tokio::spawn(glue_mgr.start());
 
@@ -636,7 +641,7 @@ impl Core {
 
         // Mode manager: solar + manual named boolean modes.
         if let Some(modes_path) = self.modes_path.clone() {
-            let mode_mgr = mode_manager::ModeManager::new(
+            let mut mode_mgr = mode_manager::ModeManager::new(
                 self.internal_bus.clone(),
                 self.pub_bus.clone(),
                 self.state.clone(),
@@ -645,6 +650,9 @@ impl Core {
                 self.startup_delay_secs,
             )
             .with_answers(answers.clone());
+            if let Some(a) = &self.alerts {
+                mode_mgr = mode_mgr.with_alerts(a.clone());
+            }
             tokio::spawn(mode_mgr.start());
         }
 
