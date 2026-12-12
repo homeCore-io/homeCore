@@ -829,6 +829,51 @@ mod tests {
         assert_eq!(co2["battery_pct"], json!(100.0));
     }
 
+    /// The batteries too: the poll used to publish `battery_raw` for the
+    /// outdoor and rain blocks (the upload: `voltage`, `battery_low`,
+    /// `battery_kind`), and let a soil sensor's `battery` overwrite its
+    /// `voltage`.
+    #[test]
+    fn both_paths_name_the_batteries_alike() {
+        let pushed = upload(&[
+            ("tempf", "68.0"),
+            ("ws90batt", "2.96"),
+            ("dailyrainin", "1.00"),
+            ("wh40batt", "1.4"),
+            ("drain_piezo", "0.10"),
+            ("wh90batt", "2.96"),
+            ("soilmoisture1", "37"),
+            ("soilbatt1", "1.5"),
+            ("pm25_ch2", "12"),
+            ("pm25batt2", "4"),
+        ]);
+        let polled = crate::parser::parse_livedata(&json!({
+            "common_list": [{ "id": "0x02", "val": "68.0", "unit": "F", "battery": "2.96" }],
+            "rain": [{ "id": "0x10", "val": "1.00 in", "battery": "1.4" }],
+            "piezoRain": [{ "id": "0x10", "val": "0.10 in", "battery": "5", "voltage": "2.96" }],
+            "ch_soil": [{ "channel": "1", "humidity": "37%", "battery": "5", "voltage": "1.5" }],
+            "ch_pm25": [{ "channel": "2", "PM25": "12", "battery": "4" }]
+        }));
+        for id in ["weather", "rain", "piezo_rain", "soil_1", "pm25_2"] {
+            let battery = |m: &Map<String, Value>| {
+                m.iter()
+                    .filter(|(k, _)| k.starts_with("batt") || k.as_str() == "voltage")
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect::<Vec<_>>()
+            };
+            let p = battery(find(&pushed, id));
+            assert!(!p.is_empty(), "{id}");
+            assert_eq!(p, battery(find(&polled, id)), "{id}");
+        }
+        // A WH65's flag on the poll reads as the flag it is.
+        let wh65 = crate::parser::parse_livedata(&json!({
+            "common_list": [{ "id": "0x02", "val": "68.0", "unit": "F", "battery": "1" }]
+        }));
+        let w = find(&wh65, "weather");
+        assert_eq!(w["battery_kind"], json!("binary"));
+        assert_eq!(w["battery_low"], json!(true));
+    }
+
     /// The poll and the upload describe the same gateway the same way.
     #[test]
     fn both_paths_agree() {

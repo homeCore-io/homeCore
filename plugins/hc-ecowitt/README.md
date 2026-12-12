@@ -95,9 +95,12 @@ Taxonomy (per Ecowitt's family-by-family spec, cross-checked against
 | **level** (0..=5)      | 0 to 5    | `<= 1`       | WH57 lightning, PM2.5 ch 1–4, leak detectors           |
 | **level** (0..=6)      | 0 to 6    | `<= 1`       | WH45 / CO2 5-in-1                                      |
 
-The poll (`get_livedata_info`) doesn't always tag the sensor model in its
-outdoor / rain blocks — those publish `battery_raw` and omit `battery_low`
-and `battery_kind` rather than guess.
+The poll (`get_livedata_info`) doesn't tag the sensor model in its outdoor
+and rain blocks, so the value says which it is, as the upload's key would
+have: `0` or `1` a WH65's flag, under 2 V an AA cell, else a supercap. Where
+an item carries its own `voltage` (the piezo gauge, soil and leaf sensors),
+that is the voltage published. Either way a device publishes the same
+battery names polled or pushed.
 
 ## Setup
 
