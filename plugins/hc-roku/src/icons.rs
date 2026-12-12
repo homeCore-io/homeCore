@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::ecp::{App, EcpClient};
 
@@ -68,19 +68,36 @@ fn extension(content_type: &str) -> &'static str {
 }
 
 impl Icons {
-    /// Icons under `files_dir/icons`, read from disk now.
+    /// Icons under `files_dir/icons`, read from disk now. Blocking file
+    /// access, but once at start, before any Roku is asked anything.
     pub fn new(files_dir: &Path) -> Self {
         let dir = files_dir.join("icons");
-        let _ = std::fs::create_dir_all(&dir);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            // Each fetch tries again (and says why it failed); until then the
+            // screens show channel tiles without icons.
+            warn!(error = %e, dir = %dir.display(), "Cannot make the channel icon folder");
+        }
         let mut index = HashMap::new();
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                if let Some((s, ext)) = name.rsplit_once('.') {
-                    if matches!(ext, "png" | "jpg" | "gif" | "webp") {
-                        index.insert(s.to_string(), name.clone());
+        match std::fs::read_dir(&dir) {
+            Ok(rd) => {
+                for e in rd {
+                    let e = match e {
+                        Ok(e) => e,
+                        Err(e) => {
+                            warn!(error = %e, dir = %dir.display(), "Cannot read a kept channel icon");
+                            continue;
+                        }
+                    };
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if let Some((s, ext)) = name.rsplit_once('.') {
+                        if matches!(ext, "png" | "jpg" | "gif" | "webp") {
+                            index.insert(s.to_string(), name.clone());
+                        }
                     }
                 }
+            }
+            Err(e) => {
+                warn!(error = %e, dir = %dir.display(), "Cannot read the kept channel icons; fetching them again")
             }
         }
         debug!(count = index.len(), dir = %dir.display(), "Channel icons on disk");
@@ -134,9 +151,22 @@ impl Icons {
         let name = format!("{key}.{}", extension(&content_type));
         // Written aside and moved into place, so a half-written icon is never
         // served.
+        // On the runtime's blocking pool (tokio::fs), so a slow disk never
+        // holds up a runtime thread and the Rokus' polls with it.
         let tmp = self.dir.join(format!(".{name}.part"));
-        std::fs::write(&tmp, &bytes).with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, self.dir.join(&name))?;
+        tokio::fs::create_dir_all(&self.dir)
+            .await
+            .with_context(|| format!("making {}", self.dir.display()))?;
+        tokio::fs::write(&tmp, &bytes)
+            .await
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        let dest = self.dir.join(&name);
+        if let Err(e) = tokio::fs::rename(&tmp, &dest).await {
+            if let Err(rm) = tokio::fs::remove_file(&tmp).await {
+                warn!(error = %rm, path = %tmp.display(), "Cannot remove a half-kept icon");
+            }
+            return Err(e).with_context(|| format!("moving the icon to {}", dest.display()));
+        }
         if let Ok(mut i) = self.index.lock() {
             i.insert(key.to_string(), name);
         }
