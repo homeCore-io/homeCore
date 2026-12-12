@@ -207,6 +207,29 @@ class Screen extends HTMLElement {
 		});
 	}
 
+	/** What went wrong with the last command or load, shown until one works. */
+	error = '';
+
+	/** A command; a refusal or failure is shown rather than dropped. */
+	async send(id, body) {
+		let r;
+		try {
+			r = await this.host.command(id, body);
+		} catch (e) {
+			r = { ok: false, error: String(e?.message ?? e) };
+		}
+		this.error = r.ok ? '' : `That didn’t work: ${r.error || 'no answer from the camera'}`;
+		this.showError();
+		return r;
+	}
+
+	showError() {
+		const el = this.shadowRoot.querySelector('.err');
+		if (!el) return;
+		el.textContent = this.error;
+		el.hidden = !this.error;
+	}
+
 	draw() {}
 }
 
@@ -226,6 +249,8 @@ const STYLE = `
 	.row { display: flex; align-items: center; gap: 8px; }
 	.grow { flex: 1; min-width: 0; }
 	.name { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+	.err { color: var(--danger, #e5484d); font-size: 12.5px; }
+	.err[hidden] { display: none; }
 `;
 
 // ---- the card ----
@@ -280,7 +305,7 @@ class CameraCard extends Screen {
 						<div class="tag seen"></div>
 					</div>
 					<div class="row foot">
-						<div class="grow"><div class="name">${this.esc(h.devices.label(d))}</div><div class="hc-quiet line"></div></div>
+						<div class="grow"><div class="name">${this.esc(h.devices.label(d))}</div><div class="hc-quiet line"></div><div class="err" role="alert" hidden></div></div>
 						${light ? `<button class="hc-pill light">☀ Spotlight</button>` : ''}
 						<button class="hc-pill open">Open ›</button>
 					</div>
@@ -303,8 +328,9 @@ class CameraCard extends Screen {
 		if (lb && light) {
 			const on = light.attributes.on === true;
 			lb.setAttribute('aria-pressed', String(on));
-			lb.onclick = () => h.command(light.device_id, { on: !on });
+			lb.onclick = () => this.send(light.device_id, { on: !on });
 		}
+		this.showError();
 	}
 }
 
@@ -325,17 +351,32 @@ class CameraPanel extends Screen {
 		this.stills = [];
 		this.presets = [];
 		this._ptz = false;
+		const problems = [];
 		const r = await h.devices.history(id, 'snapshot', { limit: 12 });
 		if (r.ok) this.stills = r.data.filter((x) => typeof x.value === 'string').reverse();
+		else problems.push(`the stills (${r.error})`);
 		try {
 			const res = await h.fetch(`/devices/${encodeURIComponent(id)}/schema`);
-			const s = res.ok ? await res.json() : {};
+			if (!res.ok) throw new Error(`HTTP ${res.status}`);
+			const s = await res.json();
 			const acts = s.actions ?? s.schema?.actions ?? [];
 			this._ptz = acts.some((x) => x.id === 'ptz_move');
 			const go = acts.find((x) => x.id === 'goto_preset');
 			const p = (go?.params ?? []).find((x) => x.name === 'preset');
 			this.presets = (p?.options ?? []).map((o) => (typeof o === 'object' ? o : { value: o, label: o }));
-		} catch {}
+		} catch (e) {
+			problems.push(`the pan/tilt and presets (${e?.message ?? e})`);
+		}
+		if (problems.length) {
+			this.error = `Couldn’t read ${problems.join(' or ')}. Trying again in 30 seconds.`;
+			clearTimeout(this.reload);
+			this.reload = setTimeout(() => {
+				if (this.#loaded !== id) return;
+				this.#loaded = '';
+				this.error = '';
+				if (this.isConnected) this.draw();
+			}, 30000);
+		}
 		this.drawn = '';
 		this.draw();
 	}
@@ -385,6 +426,7 @@ class CameraPanel extends Screen {
 							<button data-dir="left" aria-label="Left">◀</button><span class="hc-quiet" style="font-size:10px;color:#ccd">PTZ</span><button data-dir="right" aria-label="Right">▶</button>
 							<span></span><button data-dir="down" aria-label="Down">▼</button><span></span></div>` : ''}
 					</div>
+					<div class="err" role="alert" hidden></div>
 					<div><h3>It sees</h3><div class="chips sees"></div></div>
 					${light ? `<div><h3>Spotlight</h3><div class="row"><button class="hc-pill lt"></button><input class="br" type="range" min="1" max="100" /><span class="hc-num brn"></span></div></div>` : ''}
 					${siren ? `<div><h3>Siren</h3><div class="row"><button class="hc-pill sr"></button><span class="hc-quiet srn"></span></div></div>` : ''}
@@ -396,19 +438,19 @@ class CameraPanel extends Screen {
 			const $ = (s) => this.shadowRoot.querySelector(s);
 			$('.sd') && ($('.sd').onclick = () => { this.hd = false; this.draw(); });
 			$('.hd') && ($('.hd').onclick = () => { this.hd = true; this.draw(); });
-			for (const b of this.shadowRoot.querySelectorAll('.pad button')) b.onclick = () => h.command(d.device_id, { action: 'ptz_move', direction: b.dataset.dir, duration_ms: 400 });
-			for (const b of this.shadowRoot.querySelectorAll('.preset')) b.onclick = () => h.command(d.device_id, { action: 'goto_preset', preset: Number(b.dataset.id) });
-			for (const b of this.shadowRoot.querySelectorAll('.ir')) b.onclick = () => h.command(d.device_id, { ir_mode: b.dataset.v });
-			$('.snap').onclick = () => h.command(d.device_id, { action: 'take_snapshot' });
+			for (const b of this.shadowRoot.querySelectorAll('.pad button')) b.onclick = () => this.send(d.device_id, { action: 'ptz_move', direction: b.dataset.dir, duration_ms: 400 });
+			for (const b of this.shadowRoot.querySelectorAll('.preset')) b.onclick = () => this.send(d.device_id, { action: 'goto_preset', preset: Number(b.dataset.id) });
+			for (const b of this.shadowRoot.querySelectorAll('.ir')) b.onclick = () => this.send(d.device_id, { ir_mode: b.dataset.v });
+			$('.snap').onclick = () => this.send(d.device_id, { action: 'take_snapshot' });
 			if (siren)
 				$('.sr').onclick = async () => {
 					// Sounding: stop it at once. Quiet: ask first.
-					if (this.part('siren')?.attributes.on === true) h.command(siren.device_id, { on: false });
-					else if (await h.ui.confirm({ title: 'Sound the siren?', body: 'Everyone near the camera hears it, until it is stopped here or stops itself.', go: 'Sound it', danger: true })) h.command(siren.device_id, { on: true });
+					if (this.part('siren')?.attributes.on === true) this.send(siren.device_id, { on: false });
+					else if (await h.ui.confirm({ title: 'Sound the siren?', body: 'Everyone near the camera hears it, until it is stopped here or stops itself.', go: 'Sound it', danger: true })) this.send(siren.device_id, { on: true });
 				};
 			if (light) {
-				$('.lt').onclick = () => h.command(light.device_id, { on: light.attributes.on !== true });
-				$('.br').onchange = (e) => h.command(light.device_id, { brightness_pct: Number(e.target.value) });
+				$('.lt').onclick = () => this.send(light.device_id, { on: light.attributes.on !== true });
+				$('.br').onchange = (e) => this.send(light.device_id, { brightness_pct: Number(e.target.value) });
 			}
 			if (online && stream) this.play(stream);
 		}
@@ -434,6 +476,7 @@ class CameraPanel extends Screen {
 			this.shadowRoot.querySelector('.srn').textContent = on ? 'Sounding.' : 'Asks first.';
 		}
 		for (const b of this.shadowRoot.querySelectorAll('.ir')) b.setAttribute('aria-pressed', String(a.ir_mode === b.dataset.v));
+		this.showError();
 	}
 
 	/**
