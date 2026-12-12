@@ -2405,6 +2405,9 @@ mod bridge_scope_tests {
         }
         assert!(ids::belongs_to_bridge(&bridge, &bridge));
         assert!(!ids::belongs_to_bridge(&longer.device_id(), &bridge));
-        assert!(!ids::belongs_to_bridge("hue_001788fffe68_light_l1", &bridge));
+        assert!(!ids::belongs_to_bridge(
+            "hue_001788fffe68_light_l1",
+            &bridge
+        ));
     }
 }
