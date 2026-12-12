@@ -1099,10 +1099,20 @@ impl Controller {
     /// offline can't be told anything, and back online it is asked again.
     /// A sensor's schema: note the temperatures it declares in °F or K, so
     /// their readings are converted to °C. One that doesn't parse changes
-    /// nothing.
+    /// nothing, and is said: a sensor in °F would then be read as °C.
+    /// (An empty payload is a schema cleared, not one that failed.)
     pub fn on_schema(&mut self, device_id: &str, schema: &Value) {
-        let Ok(schema) = serde_json::from_value::<DeviceSchema>(schema.clone()) else {
-            return;
+        let schema = match serde_json::from_value::<DeviceSchema>(schema.clone()) {
+            Ok(s) => s,
+            Err(_) if schema.is_null() => return,
+            Err(e) => {
+                warn!(
+                    sensor = device_id,
+                    error = %e,
+                    "Couldn't read its schema, so its units are unknown; readings are taken as °C"
+                );
+                return;
+            }
         };
         let units: HashMap<String, TemperatureScale> = schema
             .attributes
