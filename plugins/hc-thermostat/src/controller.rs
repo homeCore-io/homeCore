@@ -2710,6 +2710,75 @@ actuator_device_id = "zwave.den_ac"
         );
     }
 
+    /// homeCore's own devices are on MQTT like a plugin's: a helper switch
+    /// (`core.switch_*`) as the actuator and a helper number (`core.number_*`)
+    /// as the sensor work as any plugin's would. Their state is core's whole
+    /// retained state on `homecore/devices/core/<local id>/state`; the
+    /// switch's echo confirms the command, so nothing is retried or alerted.
+    #[test]
+    fn homecores_own_switch_and_sensor_drive_a_thermostat() {
+        let mut c = Controller::new(
+            Config::parse(
+                r#"
+[[thermostat]]
+id = "porch"
+name = "Porch Heater"
+kind = "heater"
+sensor_device_ids = ["core.number_porch_temp"]
+sensor_attribute = "value"
+setpoint = 7.0
+mode = "heat"
+actuator_device_id = "core.switch_porch_heat"
+"#,
+            )
+            .unwrap(),
+        );
+        for id in ["core.number_porch_temp", "core.switch_porch_heat"] {
+            assert_eq!(
+                hc_types::device_id::device_topic(id, "state").unwrap(),
+                format!(
+                    "homecore/devices/core/{}/state",
+                    id.trim_start_matches("core.")
+                ),
+                "followed on core's branch"
+            );
+            c.on_availability(id, true, at(0));
+        }
+        // As core publishes them: the whole state, retained.
+        c.on_state_retained(
+            "core.number_porch_temp",
+            &json!({"value": 3.0, "min": -20.0, "max": 40.0, "step": 0.5}),
+            true,
+            at(0),
+        );
+        c.on_state_retained("core.switch_porch_heat", &json!({"on": false}), true, at(0));
+        c.start(at(0));
+        let fx = c.take_effects();
+        assert_eq!(sent(&fx, "core.switch_porch_heat"), [true], "{fx:?}");
+
+        // Core carries the command out and publishes the switch's new state.
+        c.on_state("core.switch_porch_heat", &json!({"on": true}), at(1));
+        let fx = c.take_effects();
+        let s = last_state(&fx, "thermostat.porch").unwrap();
+        assert_eq!(s["actuator_confirmed"], json!(true));
+        assert_eq!(s["hvac_action"], json!("heating"));
+        c.tick(at(60));
+        let fx = c.take_effects();
+        assert!(sent(&fx, "core.switch_porch_heat").is_empty(), "{fx:?}");
+        assert!(
+            c.t("porch").override_until.is_none(),
+            "an echo, not a hand flip"
+        );
+
+        // Warm enough: off, and confirmed the same way.
+        c.on_state("core.number_porch_temp", &json!({"value": 9.0}), at(120));
+        assert_eq!(sent(&c.take_effects(), "core.switch_porch_heat"), [false]);
+        c.on_state("core.switch_porch_heat", &json!({"on": false}), at(121));
+        let s = last_state(&c.take_effects(), "thermostat.porch").unwrap();
+        assert_eq!(s["actuator_confirmed"], json!(true));
+        assert_eq!(s["hvac_action"], json!("idle"));
+    }
+
     /// H3: a switch that goes offline is said at once, and asked again the
     /// moment it is back.
     #[test]
