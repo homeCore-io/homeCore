@@ -1016,7 +1016,7 @@ impl Bridge {
             (Target::Light(binding), PluginCommand::SetLightState(c)) => (
                 "set_light_state",
                 match Self::validate_light_command(binding, &c) {
-                    Ok(()) => api.execute_light_command(&binding.light_rid, &c).await,
+                    Ok(c) => api.execute_light_command(&binding.light_rid, &c).await,
                     Err(e) => Err(e),
                 },
             ),
@@ -1087,9 +1087,7 @@ impl Bridge {
                                     .map(|p| p.command(transition_ms))
                                     .map_err(anyhow::Error::msg)
                             });
-                        match part
-                            .and_then(|c| Self::validate_light_command(binding, &c).map(|()| c))
-                        {
+                        match part.and_then(|c| Self::validate_light_command(binding, &c)) {
                             Ok(c) => api.execute_light_command(&binding.light_rid, &c).await,
                             Err(e) => Err(e),
                         }
@@ -1414,7 +1412,13 @@ impl Bridge {
             && c.signal.is_none()
     }
 
-    fn validate_light_command(binding: &RegisteredLight, command: &LightCommand) -> Result<()> {
+    /// Check a command against what this light can do, and fit a colour
+    /// temperature into the light's own range: Hue's 153–500 mirek is the
+    /// widest any lamp has, and a lamp that stops at, say, 454 refuses 500.
+    fn validate_light_command(
+        binding: &RegisteredLight,
+        command: &LightCommand,
+    ) -> Result<LightCommand> {
         if Self::is_empty_light_command(command) {
             anyhow::bail!("empty light command");
         }
@@ -1439,7 +1443,14 @@ impl Bridge {
             }
         }
 
-        Ok(())
+        let mut fitted = command.clone();
+        if let Some(mirek) = command.color_temp_mirek {
+            let Some((min, max)) = binding.mirek_range else {
+                anyhow::bail!("color_temp not supported for this light");
+            };
+            fitted.color_temp_mirek = Some(mirek.clamp(min, max));
+        }
+        Ok(fitted)
     }
 
     /// A room or zone takes what all its lights share — power, brightness,
@@ -2182,6 +2193,7 @@ mod tests {
             supports_gradient: true,
             supports_identify: true,
             effect_values: vec!["candle".to_string()],
+            mirek_range: Some((153, 500)),
         };
 
         let empty = LightCommand::default();
@@ -2208,6 +2220,7 @@ mod tests {
             supports_gradient: false,
             supports_identify: false,
             effect_values: vec!["prism".to_string()],
+            mirek_range: None,
         };
 
         let gradient = LightCommand {
@@ -2233,6 +2246,47 @@ mod tests {
             ..Default::default()
         };
         assert!(Bridge::validate_light_command(&binding, &invalid_identify).is_err());
+
+        // No colour temperature on this lamp: said, not sent.
+        let warm = LightCommand {
+            color_temp_mirek: Some(300),
+            ..Default::default()
+        };
+        assert!(Bridge::validate_light_command(&binding, &warm).is_err());
+    }
+
+    #[test]
+    fn colour_temperature_fits_the_lamps_own_range() {
+        // A lamp that goes from 6535 K down to 2200 K only.
+        let binding = RegisteredLight {
+            bridge_id: "b1".to_string(),
+            light_rid: "l1".to_string(),
+            supports_gradient: false,
+            supports_identify: false,
+            effect_values: vec![],
+            mirek_range: Some((153, 454)),
+        };
+        let fit = |m: u16| {
+            let c = LightCommand {
+                color_temp_mirek: Some(m),
+                ..Default::default()
+            };
+            Bridge::validate_light_command(&binding, &c)
+                .unwrap()
+                .color_temp_mirek
+        };
+        assert_eq!(fit(500), Some(454));
+        assert_eq!(fit(300), Some(300));
+        assert_eq!(fit(153), Some(153));
+
+        let mut light = crate::hue::models::HueLight::sample();
+        light.mirek_min = Some(153);
+        light.mirek_max = Some(454);
+        assert_eq!(RegisteredLight::mirek_range_of(&light), Some((153, 454)));
+        light.mirek_max = None;
+        assert_eq!(RegisteredLight::mirek_range_of(&light), Some((153, 500)));
+        light.supports_color_temp = false;
+        assert_eq!(RegisteredLight::mirek_range_of(&light), None);
     }
 
     #[test]

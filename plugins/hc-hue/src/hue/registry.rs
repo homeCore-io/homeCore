@@ -10,6 +10,22 @@ pub struct RegisteredLight {
     pub supports_gradient: bool,
     pub supports_identify: bool,
     pub effect_values: Vec<String>,
+    /// The lamp's own colour-temperature range in mirek (min, max), or
+    /// `None` when it has no colour temperature.
+    pub mirek_range: Option<(u16, u16)>,
+}
+
+impl RegisteredLight {
+    /// The mirek range a light takes: its own where the bridge says it, Hue's
+    /// 153–500 where it does not, none without colour temperature.
+    pub fn mirek_range_of(light: &HueLight) -> Option<(u16, u16)> {
+        if !light.supports_color_temp {
+            return None;
+        }
+        let min = light.mirek_min.filter(|m| *m > 0).unwrap_or(153);
+        let max = light.mirek_max.filter(|m| *m > 0).unwrap_or(500);
+        Some(if min <= max { (min, max) } else { (153, 500) })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -221,6 +237,7 @@ impl HueRegistry {
                 supports_gradient: light.supports_gradient,
                 supports_identify: light.supports_identify,
                 effect_values: light.effect_values.clone(),
+                mirek_range: RegisteredLight::mirek_range_of(light),
             },
         );
         !existed
