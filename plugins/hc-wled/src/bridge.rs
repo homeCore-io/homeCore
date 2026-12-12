@@ -336,12 +336,15 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
                     return Ok(Done::from_echo(echoed));
                 }
             }
+            // Unread, the strip would look like it had no segments: "all"
+            // would reach none, and a new segment would take id 0 and
+            // replace the first one. So a failed read fails the command.
             let strip = if command::needs_state(cmd) || is_identify(cmd) {
                 client
                     .get_state()
                     .await
                     .map(|s| Strip::from_state(&s))
-                    .unwrap_or_default()
+                    .context("couldn't read its segments, which this command needs")?
             } else {
                 Strip::default()
             };
