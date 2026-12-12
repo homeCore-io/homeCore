@@ -790,9 +790,14 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
             ok(json!({ "channel": rt.cfg.wled.firmware_channel, "devices": devices }))
         }
         "check_firmware" => {
-            let chosen: Vec<DeviceConfig> = match rt.named(params) {
-                Ok(d) => vec![d.clone()],
-                Err(_) => rt.cfg.devices.clone(),
+            // The one named (which must be one), else every one.
+            let chosen: Vec<DeviceConfig> = if names_a_device(params) {
+                match target(rt, params) {
+                    Ok(d) => vec![d.clone()],
+                    Err(e) => return e,
+                }
+            } else {
+                rt.cfg.devices.clone()
             };
             let mut errors = Vec::new();
             for d in &chosen {
@@ -812,7 +817,28 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                     )
                 })
                 .collect();
-            ok(json!({ "devices": devices, "errors": errors }))
+            if errors.is_empty() {
+                ok(json!({ "devices": devices, "errors": errors }))
+            } else {
+                // The statuses are current as far as they could be made; the
+                // check itself didn't all work.
+                let why: Vec<String> = errors
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "{}: {}",
+                            e["device_id"].as_str().unwrap_or("?"),
+                            e["error"].as_str().unwrap_or("?")
+                        )
+                    })
+                    .collect();
+                Some(json!({
+                    "status": "error",
+                    "error": format!("couldn't check {}", why.join("; ")),
+                    "devices": devices,
+                    "errors": errors,
+                }))
+            }
         }
         "firmware_file_begin" => {
             let dev = match target(rt, params) {

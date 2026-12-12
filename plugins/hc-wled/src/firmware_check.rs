@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tracing::{debug, info};
+use tracing::{info, warn};
 
 use crate::firmware;
 use crate::runtime::Runtime;
@@ -22,7 +22,7 @@ const KEEP: Duration = Duration::from_secs(3600);
 /// and three minutes for it to come back are under ten.
 const INSTALL_GIVEN_UP_AFTER: Duration = Duration::from_secs(15 * 60);
 
-async fn releases(repo: &str, fresh: bool) -> Option<Value> {
+async fn releases(repo: &str, fresh: bool) -> Result<Value, String> {
     if !fresh {
         if let Some((at, v)) = RELEASES
             .lock()
@@ -31,7 +31,7 @@ async fn releases(repo: &str, fresh: bool) -> Option<Value> {
             .get(repo)
         {
             if at.elapsed() < KEEP {
-                return Some(v.clone());
+                return Ok(v.clone());
             }
         }
     }
@@ -42,11 +42,11 @@ async fn releases(repo: &str, fresh: bool) -> Option<Value> {
                 .unwrap()
                 .get_or_insert_with(HashMap::new)
                 .insert(repo.to_string(), (Instant::now(), v.clone()));
-            Some(v)
+            Ok(v)
         }
         Err(e) => {
-            debug!(repo, error = %e, "firmware releases unavailable");
-            None
+            warn!(repo, error = %e, "couldn't read the firmware releases; what's on offer is as last read");
+            Err(format!("couldn't read {repo}'s releases: {e}"))
         }
     }
 }
@@ -89,7 +89,8 @@ pub async fn refresh(rt: &Runtime, hc_id: &str, info: &Value, check: bool) {
     let (Some(release), Some(repo)) = (release, repo) else {
         return;
     };
-    let Some(list) = releases(&repo, false).await else {
+    // Not read (said in the log): the offers stay as last read.
+    let Ok(list) = releases(&repo, false).await else {
         return;
     };
     let offers = firmware::offers(&list, &release, rt.cfg.wled.firmware_channel());
@@ -116,12 +117,14 @@ pub async fn check_now(rt: &Runtime, hc_id: &str, host: &str) -> Result<(), Stri
         .await
         .map_err(|e| e.to_string())?;
     // A person asking wants an answer from GitHub, not from the hour-old copy.
-    if let Some(repo) = info.get("repo").and_then(Value::as_str) {
-        let _ = releases(repo, true).await;
-    }
+    let asked = match info.get("repo").and_then(Value::as_str) {
+        Some(repo) => releases(repo, true).await.map(|_| ()),
+        None => Err("the controller doesn't say where its firmware comes from".into()),
+    };
+    // What it runs is current either way.
     refresh(rt, hc_id, &info, true).await;
     rt.publish_firmware(hc_id).await;
-    Ok(())
+    asked
 }
 
 #[cfg(test)]
