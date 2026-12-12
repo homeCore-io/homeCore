@@ -322,6 +322,9 @@ class CameraPanel extends Screen {
 		const id = this.deviceId;
 		if (!h || !id || this.#loaded === id) return;
 		this.#loaded = id;
+		this.stills = [];
+		this.presets = [];
+		this._ptz = false;
 		const r = await h.devices.history(id, 'snapshot', { limit: 12 });
 		if (r.ok) this.stills = r.data.filter((x) => typeof x.value === 'string').reverse();
 		try {
@@ -348,12 +351,14 @@ class CameraPanel extends Screen {
 		const siren = this.part('siren');
 		const stream = this.hd ? a.stream_hd : a.stream;
 		// The frame is drawn once; what changes is set below, so the video plays on.
-		const key = `${d.device_id}|${stream}|${online}|${this.hasPtz}|${this.presets.length}|${this.stills.length}|${!!light}|${!!siren}`;
+		// The newest still and the strip are set below, not drawn here: a new
+		// still must show without stopping the video.
+		const key = `${d.device_id}|${stream}|${online}|${this.hasPtz}|${this.presets.length}|${!!light}|${!!siren}`;
 		if (this.drawn !== key) {
 			this.drawn = key;
+			this.stripDrawn = undefined;
 			this.live?.stop();
 			this.live = undefined;
-			const snap = this.snapUrl(a);
 			this.shadowRoot.innerHTML = `<style>${STYLE}
 					.wrap { display: flex; flex-direction: column; gap: 14px; }
 					.pad { position: absolute; z-index: 2; right: 12px; bottom: 12px; width: 108px; height: 108px; border-radius: 50%; background: rgba(0,0,0,.55); display: grid; grid-template: repeat(3, 1fr) / repeat(3, 1fr); place-items: center; }
@@ -372,7 +377,7 @@ class CameraPanel extends Screen {
 				</style>
 				<div class="wrap">
 					<div class="view">
-						${snap ? `<img class="under" src="${this.esc(snap)}" alt="" />` : ''}
+						<img class="under" alt="" hidden />
 						${online && stream ? `<video muted autoplay playsinline></video><span class="tag live">Connecting…</span>` : `<span class="tag live" data-state="still">${online ? (a.stream ? '' : 'No live video: go2rtc isn’t set') : 'Offline'}</span>`}
 						${a.stream_hd ? `<div class="q"><button class="hc-pill sd" aria-pressed="${!this.hd}">SD</button><button class="hc-pill hd" aria-pressed="${this.hd}">HD</button></div>` : ''}
 						${this.hasPtz ? `<div class="pad">
@@ -385,11 +390,7 @@ class CameraPanel extends Screen {
 					${siren ? `<div><h3>Siren</h3><div class="row"><button class="hc-pill sr"></button><span class="hc-quiet srn"></span></div></div>` : ''}
 					${this.presets.length ? `<div><h3>Go to</h3><div class="row" style="flex-wrap:wrap">${this.presets.map((p) => `<button class="hc-pill preset" data-id="${this.esc(p.value)}">${this.esc(p.label ?? p.value)}</button>`).join('')}</div></div>` : ''}
 					${'ir_mode' in a ? `<div><h3>At night</h3><div class="row"><button class="hc-pill ir" data-v="auto">Infrared when dark</button><button class="hc-pill ir" data-v="off">No infrared</button></div></div>` : ''}
-					<div><h3>Newest stills</h3><div class="strip">${
-						this.stills.length
-							? this.stills.map((s) => `<figure><img src="${this.esc(h.fileUrl?.(s.value) ?? '')}" alt="" loading="lazy" onerror="this.parentElement.remove()" /><figcaption>${this.esc(when(s.at))}</figcaption></figure>`).join('')
-							: '<span class="hc-quiet">None yet: one is taken when it sees something.</span>'
-					}</div></div>
+					<div><h3>Newest stills</h3><div class="strip"></div></div>
 					<div class="row"><button class="hc-pill snap">Take a still now</button><span class="hc-quiet">${this.esc(a.model ?? '')}</span></div>
 				</div>`;
 			const $ = (s) => this.shadowRoot.querySelector(s);
@@ -412,6 +413,7 @@ class CameraPanel extends Screen {
 			if (online && stream) this.play(stream);
 		}
 		// What changes often.
+		this.showStill(a);
 		this.shadowRoot.querySelector('.sees').innerHTML = DETECTS.filter(([k]) => k in a)
 			.map(([k, label]) => `<span class="${a[k] ? 'on' : ''}">${label}</span>`)
 			.join('');
@@ -432,6 +434,30 @@ class CameraPanel extends Screen {
 			this.shadowRoot.querySelector('.srn').textContent = on ? 'Sounding.' : 'Asks first.';
 		}
 		for (const b of this.shadowRoot.querySelectorAll('.ir')) b.setAttribute('aria-pressed', String(a.ir_mode === b.dataset.v));
+	}
+
+	/**
+	 * The newest still under the video, and the strip of stills: a still
+	 * taken since the panel opened joins the strip at the front.
+	 */
+	showStill(a) {
+		const h = this.host;
+		if (typeof a.snapshot === 'string' && a.snapshot && this.stills[0]?.value !== a.snapshot) {
+			this.stills = [{ at: a.snapshot_at, value: a.snapshot }, ...this.stills.filter((s) => s.value !== a.snapshot)].slice(0, 12);
+		}
+		const snap = this.snapUrl(a);
+		const img = this.shadowRoot.querySelector('.view img.under');
+		if (img) {
+			if (snap && img.getAttribute('src') !== snap) img.setAttribute('src', snap);
+			img.hidden = !snap;
+		}
+		const strip = this.shadowRoot.querySelector('.strip');
+		const key = this.stills.map((s) => s.value).join('|');
+		if (!strip || this.stripDrawn === key) return;
+		this.stripDrawn = key;
+		strip.innerHTML = this.stills.length
+			? this.stills.map((s) => `<figure><img src="${this.esc(h.fileUrl?.(s.value) ?? '')}" alt="" loading="lazy" onerror="this.parentElement.remove()" /><figcaption>${this.esc(when(s.at))}</figcaption></figure>`).join('')
+			: '<span class="hc-quiet">None yet: one is taken when it sees something.</span>';
 	}
 
 	get hasPtz() {
