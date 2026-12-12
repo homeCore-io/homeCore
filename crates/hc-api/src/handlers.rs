@@ -5037,6 +5037,20 @@ pub async fn list_plugin_status(State(s): State<AppState>, _: PluginsRead) -> im
     (StatusCode::OK, Json(json!(list)))
 }
 
+/// Whether `d` is `plugin_id`'s: registered by it, or in its instance's
+/// branch and filed under the instance itself, as a device is whose state or
+/// availability arrived before its registration (`hue.x` under `hue`).
+fn is_plugins_device(d: &DeviceState, plugin_id: &str) -> bool {
+    if d.plugin_id == plugin_id {
+        return true;
+    }
+    let instance = hc_types::device_id::instance_of(plugin_id);
+    instance != plugin_id
+        && instance != "core"
+        && d.plugin_id == instance
+        && hc_types::device_id::owning_instance(&d.device_id) == Some(instance)
+}
+
 /// Delete every device belonging to `plugin_id`, emitting a `device_deleted`
 /// event for each so live clients drop the tile without a manual refresh (the
 /// same event shape the plugin-unregister path in state_bridge emits), and
@@ -5052,9 +5066,28 @@ async fn remove_plugin_devices(s: &AppState, plugin_id: &str) -> (usize, Vec<Str
     };
     let target_ids: Vec<String> = devices_before
         .iter()
-        .filter(|d| d.plugin_id == plugin_id)
+        .filter(|d| is_plugins_device(d, plugin_id))
         .map(|d| d.device_id.clone())
         .collect();
+
+    // What the broker keeps for them goes too. Otherwise, with a broker
+    // that outlives core (Mosquitto), it hands their last state and
+    // availability over at the next start and each comes back as a device
+    // with no plugin. The plugin can't clear them: it has been stopped.
+    if let Some(ph) = &s.publish {
+        for id in &target_ids {
+            for kind in ["state", "availability", "schema", "alerts"] {
+                let Some(topic) = hc_types::device_id::device_topic(id, kind) else {
+                    continue;
+                };
+                if let Err(e) = ph.publish_retained(&topic, Vec::new()).await {
+                    tracing::warn!(device_id = %id, topic, error = %e,
+                        "Could not clear a removed device's retained topic; it may come back \
+                         as a device with no plugin when core next starts");
+                }
+            }
+        }
+    }
 
     let mut deleted = 0usize;
     let mut affected_rules: Vec<String> = Vec::new();
@@ -5107,7 +5140,10 @@ pub async fn plugin_removal_preview(
                 .into_response();
         }
     };
-    let its: Vec<&DeviceState> = devices.iter().filter(|d| d.plugin_id == id).collect();
+    let its: Vec<&DeviceState> = devices
+        .iter()
+        .filter(|d| is_plugins_device(d, &id))
+        .collect();
     let known = s.plugins.read().await.contains_key(&id);
     if !known && its.is_empty() {
         return (
@@ -5225,9 +5261,11 @@ pub async fn deregister_plugin(
             tracing::warn!(plugin_id = %id, error = %e, "Failed to delete plugin learned state");
         }
         if let Some(ref publish) = s.publish {
-            let _ = publish
-                .publish_retained(&format!("homecore/plugins/{id}/state"), Vec::new())
-                .await;
+            let topic = format!("homecore/plugins/{id}/state");
+            if let Err(e) = publish.publish_retained(&topic, Vec::new()).await {
+                tracing::warn!(plugin_id = %id, topic, error = %e,
+                    "Could not clear a removed plugin's retained learned state");
+            }
         }
     }
 
@@ -5235,9 +5273,12 @@ pub async fn deregister_plugin(
     //     would otherwise mint it a new one on the next core start.
     let keys_removed = crate::plugin_access::remove_plugin_keys(&s.store, &id).await;
     if let Some(ref publish) = s.publish {
-        let _ = publish
-            .publish_retained(&format!("homecore/plugins/{id}/capabilities"), Vec::new())
-            .await;
+        let topic = format!("homecore/plugins/{id}/capabilities");
+        if let Err(e) = publish.publish_retained(&topic, Vec::new()).await {
+            tracing::warn!(plugin_id = %id, topic, error = %e,
+                "Could not clear a removed plugin's retained manifest; it may get a new key at \
+                 the next start");
+        }
     }
 
     // 3b. If it lives on a runtime, withdrawing the placement *is* the uninstall
@@ -7636,6 +7677,32 @@ async fn run_plugin_action(
     }
 }
 
+/// The Matter controller device's commands go nowhere unless something
+/// registered it: a `202 accepted` for a command no one carries out reads
+/// as done. hc-matter on matter-server registers no controller device; its
+/// own plugin actions (`POST /plugins/{id}/command`) do this now.
+async fn matter_controller_missing(s: &AppState) -> Option<axum::response::Response> {
+    match s.store.get_device(MATTER_CONTROLLER_DEVICE_ID).await {
+        Ok(Some(_)) => None,
+        Ok(None) => Some(
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "error": "matter controller device not found; use the Matter plugin's own actions"
+                })),
+            )
+                .into_response(),
+        ),
+        Err(e) => Some(
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response(),
+        ),
+    }
+}
+
 pub async fn matter_commission(
     State(s): State<AppState>,
     PluginsWrite(claims): PluginsWrite,
@@ -7648,6 +7715,9 @@ pub async fn matter_commission(
         )
             .into_response();
     };
+    if let Some(missing) = matter_controller_missing(&s).await {
+        return missing;
+    }
 
     let mut payload = serde_json::Map::new();
     payload.insert(
@@ -7695,6 +7765,9 @@ pub async fn matter_reinterview(
         )
             .into_response();
     };
+    if let Some(missing) = matter_controller_missing(&s).await {
+        return missing;
+    }
 
     let mut payload = serde_json::Map::new();
     payload.insert(
@@ -7771,6 +7844,9 @@ pub async fn remove_matter_node(
             .into_response();
     }
 
+    if let Some(missing) = matter_controller_missing(&s).await {
+        return missing;
+    }
     let payload = json!({
         "action": "remove_node",
         "node_id": id,
@@ -11583,5 +11659,209 @@ mod install_tests {
             assert_ne!(ab["installed"], bb["installed"], "round {round}: {ab} {bb}");
             assert_eq!(s.managed_plugins.as_ref().unwrap().records().len(), 3);
         }
+    }
+}
+
+#[cfg(test)]
+mod bridge_edge_tests {
+    //! Where a command or a removal meets the broker: the Matter
+    //! controller's endpoints, and what a removed plugin leaves behind.
+    use super::*;
+
+    fn admin() -> hc_auth::Claims {
+        let uid = Uuid::new_v4();
+        hc_auth::Claims {
+            sub: "kim".into(),
+            uid: uid.to_string(),
+            exp: u64::MAX,
+            role: hc_auth::Role::Admin,
+            scopes: hc_auth::Role::Admin.scopes(),
+            actor: Some(hc_auth::Actor::User {
+                uid,
+                username: "kim".into(),
+            }),
+            tv: 0,
+            sid: None,
+        }
+    }
+
+    async fn store(root: &std::path::Path) -> hc_state::StateStore {
+        hc_state::StateStore::open(
+            root.join("state.redb").to_str().unwrap(),
+            root.join("history.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn jwt() -> hc_auth::JwtService {
+        hc_auth::JwtService::new_hs256(b"unit-test-secret-32-bytes-minimum!", 24)
+    }
+
+    /// With no controller device (hc-matter on matter-server registers
+    /// none), commissioning, re-interviewing and removing a node answer
+    /// 404 and send nothing: they used to answer 202 for a command no one
+    /// carries out.
+    #[tokio::test]
+    async fn matter_controller_commands_with_no_controller_are_404() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = hc_core::EventBus::new(16);
+        let mut rx = bus.subscribe();
+        let s = AppState::new(crate::AppStateParams::new(
+            store(dir.path()).await,
+            bus,
+            jwt(),
+        ));
+        let r = matter_commission(
+            State(s.clone()),
+            PluginsWrite(admin()),
+            Json(json!({"passcode": 20202021})),
+        )
+        .await
+        .into_response();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let r = matter_reinterview(
+            State(s.clone()),
+            PluginsWrite(admin()),
+            Json(json!({"node_id": "1"})),
+        )
+        .await
+        .into_response();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let r = remove_matter_node(State(s.clone()), PluginsWrite(admin()), Path("1".into()))
+            .await
+            .into_response();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        assert!(rx.try_recv().is_err(), "a command was sent");
+
+        // With one, as before.
+        s.store
+            .upsert_device(&DeviceState::new(
+                MATTER_CONTROLLER_DEVICE_ID,
+                "Matter",
+                "plugin.matter",
+            ))
+            .await
+            .unwrap();
+        let r = remove_matter_node(State(s), PluginsWrite(admin()), Path("1".into()))
+            .await
+            .into_response();
+        assert_eq!(r.status(), StatusCode::ACCEPTED);
+    }
+
+    /// A broker on `listener` that CONNACKs one client and returns every
+    /// retained PUBLISH it hears within `window`, by topic.
+    async fn retained_heard(
+        listener: tokio::net::TcpListener,
+        window: std::time::Duration,
+    ) -> Vec<String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn packet(sock: &mut tokio::net::TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+            let first = sock.read_u8().await?;
+            let (mut len, mut shift) = (0usize, 0);
+            loop {
+                let b = sock.read_u8().await?;
+                len |= ((b & 0x7f) as usize) << shift;
+                if b & 0x80 == 0 {
+                    break;
+                }
+                shift += 7;
+            }
+            let mut body = vec![0; len];
+            sock.read_exact(&mut body).await?;
+            Ok((first, body))
+        }
+        let (mut sock, _) = listener.accept().await.unwrap();
+        assert_eq!(packet(&mut sock).await.unwrap().0 >> 4, 1, "CONNECT");
+        sock.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
+        let mut heard = Vec::new();
+        let _ = tokio::time::timeout(window, async {
+            while let Ok((first, body)) = packet(&mut sock).await {
+                if first >> 4 == 3 {
+                    let len = u16::from_be_bytes([body[0], body[1]]) as usize;
+                    let topic = String::from_utf8(body[2..2 + len].to_vec()).unwrap();
+                    if (first >> 1) & 3 > 0 {
+                        let at = 2 + len;
+                        let _ = sock.write_all(&[0x40, 0x02, body[at], body[at + 1]]).await;
+                    }
+                    if first & 1 == 1 {
+                        heard.push(topic);
+                    }
+                }
+            }
+        })
+        .await;
+        heard
+    }
+
+    /// Uninstalling a plugin removes its devices, those filed under its
+    /// instance before they registered included, and clears what the
+    /// broker keeps for them: otherwise a broker that outlives core hands
+    /// their state over at the next start and they come back with no plugin.
+    #[tokio::test]
+    async fn uninstalling_a_plugin_clears_its_devices_retained_topics() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (client, _rx) = hc_mqtt_client::MqttClient::new(hc_mqtt_client::MqttClientConfig {
+            broker_port: port,
+            client_id: "test.api".into(),
+            ..Default::default()
+        });
+        let handle = client.publish_handle();
+        let broker = tokio::spawn(retained_heard(listener, std::time::Duration::from_secs(2)));
+        let run = tokio::spawn(client.run());
+        handle.wait_connected().await.unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path()).await;
+        for (id, plugin) in [
+            ("hue.lamp", "plugin.hue"),
+            ("hue.early", "hue"),
+            ("hue-2.lamp", "plugin.hue-2"),
+            ("wled.strip", "plugin.wled"),
+        ] {
+            store
+                .upsert_device(&DeviceState::new(id, id, plugin))
+                .await
+                .unwrap();
+        }
+        let mut params =
+            crate::AppStateParams::new(store.clone(), hc_core::EventBus::new(64), jwt());
+        params.publish = Some(handle);
+        let s = AppState::new(params);
+        let r = deregister_plugin(
+            State(s),
+            PluginsWrite(admin()),
+            Path("plugin.hue".into()),
+            Query(UninstallQuery::default()),
+        )
+        .await
+        .into_response();
+        assert_eq!(r.status(), StatusCode::OK);
+        let heard = broker.await.unwrap();
+        run.abort();
+
+        let left: Vec<String> = store
+            .list_devices()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|d| d.device_id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        assert_eq!(left, ["hue-2.lamp", "wled.strip"]);
+        for id in ["lamp", "early"] {
+            for kind in ["state", "availability", "schema", "alerts"] {
+                let t = format!("homecore/devices/hue/{id}/{kind}");
+                assert!(heard.contains(&t), "{t} not cleared: {heard:?}");
+            }
+        }
+        assert!(
+            !heard
+                .iter()
+                .any(|t| t.contains("hue-2") || t.contains("wled")),
+            "{heard:?}"
+        );
     }
 }
