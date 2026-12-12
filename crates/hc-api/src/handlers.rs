@@ -2656,7 +2656,9 @@ pub async fn patch_mode(
         mode.off_offset_minutes = m;
     }
     let cfg = mode.clone();
-    if let Err(e) = hc_core::mode_manager::write_modes(&path, &modes) {
+    // Only this mode's entry: `modes` leaves out entries that aren't valid
+    // modes, and writing it whole would drop them from the file.
+    if let Err(e) = hc_core::mode_manager::replace_mode(&path, &cfg) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string() })),

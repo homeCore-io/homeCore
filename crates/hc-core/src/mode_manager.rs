@@ -249,6 +249,18 @@ pub fn append_mode(path: &Path, mode: ModeConfig) -> Result<()> {
     write_modes(path, &modes)
 }
 
+/// Write `mode` over the entry of `modes.toml` with its id, keeping every
+/// other entry as written — one [`load_modes`] left out included, so a change
+/// to one mode never drops an entry waiting to be fixed in the file.
+pub fn replace_mode(path: &Path, mode: &ModeConfig) -> Result<()> {
+    let mut modes = read_modes_file(path)?;
+    let Some(entry) = modes.iter_mut().find(|m| m.id == mode.id) else {
+        anyhow::bail!("mode '{}' not found in modes.toml", mode.id);
+    };
+    *entry = mode.clone();
+    write_modes(path, &modes)
+}
+
 /// Remove a mode entry from `modes.toml`.
 pub fn remove_mode(path: &Path, id: &str) -> Result<()> {
     let mut modes = read_modes_file(path)?;
@@ -460,8 +472,15 @@ impl ModeManager {
                     match event {
                         Ok(Event::MqttMessage { topic, payload, .. }) => {
                             if let Some(mode_id) = parse_mode_cmd_topic(&topic) {
-                                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&crate::glue::action_as_command(&payload)) {
-                                    self.handle_mode_cmd(&mode_id, &v, &mut modes).await;
+                                // A command that does nothing says so: a rule's
+                                // SetMode to a mode that follows the sun, or to
+                                // a mode that isn't there, did nothing quietly.
+                                let done = match serde_json::from_slice::<serde_json::Value>(&crate::glue::action_as_command(&payload)) {
+                                    Ok(v) => self.handle_mode_cmd(&mode_id, &v, &mut modes).await,
+                                    Err(e) => Err(anyhow::anyhow!("not JSON: {e}")),
+                                };
+                                if let Err(e) = done {
+                                    warn!(%mode_id, error = %e, "ModeManager: mode command not carried out");
                                 }
                             }
                         }
@@ -650,9 +669,9 @@ impl ModeManager {
         mode_id: &str,
         cmd: &serde_json::Value,
         modes: &mut [ModeConfig],
-    ) {
+    ) -> Result<()> {
         let Some(mode_idx) = modes.iter().position(|m| m.id == mode_id) else {
-            return;
+            anyhow::bail!("there is no such mode in modes.toml");
         };
         let mode = &modes[mode_idx];
 
@@ -679,13 +698,16 @@ impl ModeManager {
                 cmd.get("on").and_then(|v| v.as_bool())
             };
 
-            if let Some(on) = new_on {
-                info!(mode_id, on, "ModeManager: manual mode command");
-                let mode_cfg = modes[mode_idx].clone();
-                let change = extract_change_from_command_payload(cmd).unwrap_or_default();
-                self.write_mode_state(&mode_cfg, on, Some(change)).await;
-            }
-            return;
+            let Some(on) = new_on else {
+                anyhow::bail!(
+                    "a manual mode takes {{\"command\": \"on\" | \"off\" | \"toggle\"}} or {{\"on\": true | false}}"
+                );
+            };
+            info!(mode_id, on, "ModeManager: manual mode command");
+            let mode_cfg = modes[mode_idx].clone();
+            let change = extract_change_from_command_payload(cmd).unwrap_or_default();
+            self.write_mode_state(&mode_cfg, on, Some(change)).await;
+            return Ok(());
         }
 
         // ── Solar mode: offset changes ────────────────────────────────────
@@ -700,36 +722,41 @@ impl ModeManager {
             changed = true;
         }
 
-        if changed {
-            info!(
-                mode_id,
-                on_off = mode.on_offset_minutes,
-                off_off = mode.off_offset_minutes,
-                "ModeManager: offset updated"
+        if !changed {
+            anyhow::bail!(
+                "a mode that follows the sun is turned on and off by it: it takes on_offset_minutes and off_offset_minutes only"
             );
-            // Write back to modes.toml — watcher will reload and reschedule.
-            if let Err(e) = write_modes(&self.modes_path, modes) {
-                warn!(error = %e, "ModeManager: failed to write updated offsets to modes.toml");
-            }
-            // The reload that follows sees the config it already has (changed
-            // in place above), so it wouldn't touch the device: today's on and
-            // off times are worked out again here, and the state with them.
-            let mode_cfg = modes[mode_idx].clone();
-            if let Some((on_edge, off_edge)) = mode_cfg.solar_window() {
-                let now = hc_time::now_local();
-                let on = solar_mode_is_on(
-                    self.location.latitude,
-                    self.location.longitude,
-                    now.date_naive(),
-                    now.time(),
-                    on_edge,
-                    off_edge,
-                )
-                .unwrap_or(false);
-                let change = extract_change_from_command_payload(cmd).unwrap_or_default();
-                self.write_mode_state(&mode_cfg, on, Some(change)).await;
-            }
         }
+        info!(
+            mode_id,
+            on_off = mode.on_offset_minutes,
+            off_off = mode.off_offset_minutes,
+            "ModeManager: offset updated"
+        );
+        // Write back to modes.toml — watcher will reload and reschedule.
+        // Only this mode's entry: `modes` holds the valid ones alone.
+        if let Err(e) = replace_mode(&self.modes_path, &modes[mode_idx]) {
+            warn!(error = %e, "ModeManager: failed to write updated offsets to modes.toml");
+        }
+        // The reload that follows sees the config it already has (changed
+        // in place above), so it wouldn't touch the device: today's on and
+        // off times are worked out again here, and the state with them.
+        let mode_cfg = modes[mode_idx].clone();
+        if let Some((on_edge, off_edge)) = mode_cfg.solar_window() {
+            let now = hc_time::now_local();
+            let on = solar_mode_is_on(
+                self.location.latitude,
+                self.location.longitude,
+                now.date_naive(),
+                now.time(),
+                on_edge,
+                off_edge,
+            )
+            .unwrap_or(false);
+            let change = extract_change_from_command_payload(cmd).unwrap_or_default();
+            self.write_mode_state(&mode_cfg, on, Some(change)).await;
+        }
+        Ok(())
     }
 
     /// Reconcile running modes against a freshly loaded config.
@@ -919,5 +946,140 @@ mod tests {
             pre_on, post_on,
             "DST transition shouldn't change the answer for the same UTC probe time"
         );
+    }
+
+    fn guest_mode_with_a_bare_id() -> ModeConfig {
+        ModeConfig {
+            id: "mode_guest".into(),
+            name: "Guest".into(),
+            kind: ModeKind::Manual,
+            on_event: None,
+            off_event: None,
+            on_offset_minutes: 0,
+            off_offset_minutes: 0,
+        }
+    }
+
+    /// A mode left out for its id stays in `modes.toml` "to be fixed there":
+    /// changing another mode's offset rewrote the file from the valid modes
+    /// alone and dropped it.
+    #[tokio::test]
+    async fn an_offset_change_keeps_a_mode_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("modes.toml");
+        ensure_default_modes(&path).unwrap();
+        let mut all = read_modes_file(&path).unwrap();
+        all.push(guest_mode_with_a_bare_id());
+        write_modes(&path, &all).unwrap();
+
+        let state = StateStore::open(
+            dir.path().join("state.redb").to_str().unwrap(),
+            dir.path().join("history.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let manager = ModeManager::new(
+            EventBus::new(16),
+            EventBus::new(16),
+            state,
+            LocationConfig::default(),
+            path.clone(),
+            0,
+        );
+        let mut modes = load_modes(&path).unwrap();
+        assert!(!modes.iter().any(|m| m.id == "mode_guest"), "left out");
+        manager
+            .handle_mode_cmd(
+                MODE_NIGHT_ID,
+                &json!({ "on_offset_minutes": 15 }),
+                &mut modes,
+            )
+            .await
+            .expect("an offset is taken");
+
+        let written = read_modes_file(&path).unwrap();
+        assert!(
+            written.iter().any(|m| m.id == "mode_guest"),
+            "the entry left out is still in the file: {written:?}"
+        );
+        let night = written.iter().find(|m| m.id == MODE_NIGHT_ID).unwrap();
+        assert_eq!(night.on_offset_minutes, 15, "the change is written");
+    }
+
+    /// A mode command that does nothing said nothing: a rule's SetMode to a
+    /// mode that follows the sun, to a mode that isn't there, or with a
+    /// command a manual mode doesn't take. Each is now an error the manager
+    /// warns of; one it carries out is not.
+    #[tokio::test]
+    async fn a_mode_command_that_does_nothing_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("modes.toml");
+        ensure_default_modes(&path).unwrap();
+        append_mode(
+            &path,
+            ModeConfig {
+                id: "core.mode_guest".into(),
+                ..guest_mode_with_a_bare_id()
+            },
+        )
+        .unwrap();
+        let state = StateStore::open(
+            dir.path().join("state.redb").to_str().unwrap(),
+            dir.path().join("history.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let manager = ModeManager::new(
+            EventBus::new(16),
+            EventBus::new(16),
+            state.clone(),
+            LocationConfig::default(),
+            path.clone(),
+            0,
+        );
+        let mut modes = load_modes(&path).unwrap();
+        let on = json!({ "command": "on" });
+
+        let sun = manager
+            .handle_mode_cmd(MODE_NIGHT_ID, &on, &mut modes)
+            .await
+            .unwrap_err();
+        assert!(sun.to_string().contains("follows the sun"), "{sun}");
+        assert!(manager
+            .handle_mode_cmd("core.mode_ghost", &on, &mut modes)
+            .await
+            .is_err());
+        assert!(manager
+            .handle_mode_cmd("core.mode_guest", &json!({ "command": "up" }), &mut modes)
+            .await
+            .is_err());
+
+        manager
+            .handle_mode_cmd("core.mode_guest", &on, &mut modes)
+            .await
+            .expect("a manual mode turns on");
+        let guest = state.get_device("core.mode_guest").await.unwrap().unwrap();
+        assert_eq!(guest.attributes.get("on"), Some(&json!(true)));
+    }
+
+    #[test]
+    fn replacing_a_mode_keeps_the_others_as_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("modes.toml");
+        ensure_default_modes(&path).unwrap();
+        let mut all = read_modes_file(&path).unwrap();
+        all.push(guest_mode_with_a_bare_id());
+        write_modes(&path, &all).unwrap();
+        let mut day = default_mode_day();
+        day.name = "Daytime".into();
+        replace_mode(&path, &day).unwrap();
+        let written = read_modes_file(&path).unwrap();
+        assert_eq!(written.len(), 3, "{written:?}");
+        assert!(written
+            .iter()
+            .any(|m| m.id == MODE_DAY_ID && m.name == "Daytime"));
+        let mut ghost = default_mode_day();
+        ghost.id = "core.mode_ghost".into();
+        assert!(replace_mode(&path, &ghost).is_err(), "no such mode");
     }
 }

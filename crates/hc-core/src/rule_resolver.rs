@@ -89,6 +89,25 @@ pub fn visit_device_refs_mut(
     rule: &mut Rule,
     f: &mut dyn FnMut(&mut String) -> Result<()>,
 ) -> Result<()> {
+    visit_refs_mut(rule, &mut |kind, reference| match kind {
+        Ref::Device => f(reference),
+        Ref::Mode => Ok(()),
+    })
+}
+
+/// What a reference a rule holds names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ref {
+    /// A device, by id or by name: the fields [`visit_device_refs_mut`] visits.
+    Device,
+    /// A mode, by its id (`core.mode_night`): a mode moment, check or step,
+    /// and the modes of a per-mode step.
+    Mode,
+}
+
+type Visit<'a> = dyn FnMut(Ref, &mut String) -> Result<()> + 'a;
+
+fn visit_refs_mut(rule: &mut Rule, f: &mut Visit<'_>) -> Result<()> {
     for trigger in rule.all_triggers_mut() {
         visit_trigger(trigger, f)?;
     }
@@ -97,6 +116,37 @@ pub fn visit_device_refs_mut(
     }
     for RuleAction { action, .. } in &mut rule.actions {
         visit_action(action, f)?;
+    }
+    Ok(())
+}
+
+/// Every mode `rule` names, in the order they are visited, duplicates
+/// included.
+pub fn mode_refs(rule: &Rule) -> Vec<String> {
+    let mut copy = rule.clone();
+    let mut refs = Vec::new();
+    let _ = visit_refs_mut(&mut copy, &mut |kind, r| {
+        if kind == Ref::Mode {
+            refs.push(r.clone());
+        }
+        Ok(())
+    });
+    refs
+}
+
+/// A mode is named by its id, `core.mode_<name>`. Any other reference can
+/// never match a mode — a mode check would always be false, a mode moment
+/// never come — so the rule is broken, and says why, rather than doing
+/// nothing quietly (an id from before core's ids moved, `mode_night`).
+fn check_mode_refs(rule: &Rule) -> Result<()> {
+    use crate::mode_manager::MODE_PREFIX;
+    for id in mode_refs(rule) {
+        if !crate::core_ids::is_core_kind(&id, MODE_PREFIX) {
+            anyhow::bail!(
+                "mode reference '{id}' is not a mode id: a mode is {}",
+                crate::core_ids::expected(MODE_PREFIX)
+            );
+        }
     }
     Ok(())
 }
@@ -113,35 +163,29 @@ pub fn device_refs(rule: &Rule) -> Vec<String> {
     refs
 }
 
-fn visit_filter(
-    filter: &mut AlertFilter,
-    f: &mut dyn FnMut(&mut String) -> Result<()>,
-) -> Result<()> {
+fn visit_filter(filter: &mut AlertFilter, f: &mut Visit<'_>) -> Result<()> {
     for device_ref in &mut filter.device_ids {
-        f(device_ref)?;
+        f(Ref::Device, device_ref)?;
     }
     Ok(())
 }
 
-fn visit_trigger(
-    trigger: &mut Trigger,
-    f: &mut dyn FnMut(&mut String) -> Result<()>,
-) -> Result<()> {
+fn visit_trigger(trigger: &mut Trigger, f: &mut Visit<'_>) -> Result<()> {
     match trigger {
         Trigger::DeviceStateChanged {
             device_id,
             device_ids,
             ..
         } => {
-            f(device_id)?;
+            f(Ref::Device, device_id)?;
             for device_ref in device_ids {
-                f(device_ref)?;
+                f(Ref::Device, device_ref)?;
             }
         }
         Trigger::DeviceAvailabilityChanged { device_id, .. }
         | Trigger::ButtonEvent { device_id, .. }
         | Trigger::NumericThreshold { device_id, .. } => {
-            f(device_id)?;
+            f(Ref::Device, device_id)?;
         }
         Trigger::DeviceBatteryLow {
             device_id: Some(device_id),
@@ -149,7 +193,7 @@ fn visit_trigger(
         | Trigger::DeviceBatteryRecovered {
             device_id: Some(device_id),
         } => {
-            f(device_id)?;
+            f(Ref::Device, device_id)?;
         }
         Trigger::AlertRaised { filter }
         | Trigger::AlertCleared { filter }
@@ -157,21 +201,23 @@ fn visit_trigger(
         | Trigger::AlertActiveFor { filter, .. } => {
             visit_filter(filter, f)?;
         }
+        Trigger::ModeChanged {
+            mode_id: Some(mode_id),
+            ..
+        } => f(Ref::Mode, mode_id)?,
         _ => {}
     }
     Ok(())
 }
 
-fn visit_condition(
-    condition: &mut Condition,
-    f: &mut dyn FnMut(&mut String) -> Result<()>,
-) -> Result<()> {
+fn visit_condition(condition: &mut Condition, f: &mut Visit<'_>) -> Result<()> {
     match condition {
         Condition::DeviceState { device_id, .. }
         | Condition::TimeElapsed { device_id, .. }
         | Condition::DeviceLastChange { device_id, .. } => {
-            f(device_id)?;
+            f(Ref::Device, device_id)?;
         }
+        Condition::ModeIs { mode_id, .. } => f(Ref::Mode, mode_id)?,
         Condition::AlertActive { filter, .. } | Condition::NoAlertActive { filter } => {
             visit_filter(filter, f)?;
         }
@@ -188,44 +234,58 @@ fn visit_condition(
     Ok(())
 }
 
-fn visit_actions(
-    actions: &mut [Action],
-    f: &mut dyn FnMut(&mut String) -> Result<()>,
-) -> Result<()> {
+fn visit_actions(actions: &mut [Action], f: &mut Visit<'_>) -> Result<()> {
     for action in actions {
         visit_action(action, f)?;
     }
     Ok(())
 }
 
-fn visit_action(action: &mut Action, f: &mut dyn FnMut(&mut String) -> Result<()>) -> Result<()> {
+fn visit_action(action: &mut Action, f: &mut Visit<'_>) -> Result<()> {
     match action {
-        Action::SetDeviceState { device_id, .. }
-        | Action::SetDeviceStatePerMode { device_id, .. }
-        | Action::FadeDevice { device_id, .. } => {
-            f(device_id)?;
+        Action::SetDeviceState { device_id, .. } | Action::FadeDevice { device_id, .. } => {
+            f(Ref::Device, device_id)?;
         }
+        Action::SetDeviceStatePerMode {
+            device_id, modes, ..
+        } => {
+            f(Ref::Device, device_id)?;
+            for entry in modes {
+                f(Ref::Mode, &mut entry.mode)?;
+            }
+        }
+        Action::DelayPerMode { modes, .. } => {
+            for entry in modes {
+                f(Ref::Mode, &mut entry.mode)?;
+            }
+        }
+        Action::ActivateScenePerMode { modes, .. } => {
+            for entry in modes {
+                f(Ref::Mode, &mut entry.mode)?;
+            }
+        }
+        Action::SetMode { mode_id, .. } => f(Ref::Mode, mode_id)?,
         Action::WaitForEvent {
             device_id: Some(device_id),
             ..
         } => {
-            f(device_id)?;
+            f(Ref::Device, device_id)?;
         }
         Action::Notify {
             picture_from: Some(device_id),
             ..
         } => {
-            f(device_id)?;
+            f(Ref::Device, device_id)?;
         }
         Action::PlayFromRotation {
             device_id: Some(device_id),
             ..
         } => {
-            f(device_id)?;
+            f(Ref::Device, device_id)?;
         }
         Action::CaptureDeviceState { device_ids, .. } => {
             for device_ref in device_ids {
-                f(device_ref)?;
+                f(Ref::Device, device_ref)?;
             }
         }
         Action::IgnoreAlerts { filter, .. } => visit_filter(filter, f)?,
@@ -275,6 +335,7 @@ pub fn compile_rule(rule: &Rule, devices: &[DeviceState]) -> Result<Rule> {
     if let Some(why) = crate::alert_links::deleted_trigger(rule) {
         anyhow::bail!(why);
     }
+    check_mode_refs(rule)?;
     let mut compiled = rule.clone();
     compiled.error = None;
 
@@ -634,5 +695,80 @@ mod tests {
         let mut refs = super::device_refs(&rule);
         refs.sort();
         assert_eq!(refs, ["b1", "c1", "f1", "n1", "o1", "p1"]);
+    }
+
+    /// Every place a rule names a mode, nested steps and checks included.
+    fn every_mode_ref(id: &str) -> Rule {
+        let per_mode = json!([{ "mode": id, "state": { "on": true } }]);
+        rule_with(
+            serde_json::from_value(json!({ "ModeChanged": { "mode_id": id } })).unwrap(),
+            vec![serde_json::from_value(
+                json!({ "Not": { "condition": { "ModeIs": { "mode_id": id, "on": true } } } }),
+            )
+            .unwrap()],
+            vec![
+                step(json!({ "SetMode": { "mode_id": id, "command": "On" } })),
+                step(json!({ "SetDeviceStatePerMode": {
+                    "device_id": "lamp_1", "modes": per_mode
+                } })),
+                step(json!({ "Parallel": { "actions": [
+                    { "DelayPerMode": { "modes": [{ "mode": id, "duration_secs": 1 }] } },
+                    { "ActivateScenePerMode": { "modes": [{
+                        "mode": id, "scene_id": "11111111-0000-0000-0000-000000000001"
+                    }] } }
+                ] } })),
+                step(json!({ "Conditional": {
+                    "condition": { "ModeIs": { "mode_id": id, "on": false } },
+                    "then_actions": []
+                } })),
+            ],
+        )
+    }
+
+    #[test]
+    fn mode_refs_lists_every_mode_a_rule_names() {
+        let refs = super::mode_refs(&every_mode_ref("core.mode_night"));
+        assert_eq!(refs.len(), 7, "{refs:?}");
+        assert!(refs.iter().all(|r| r == "core.mode_night"));
+        assert_eq!(
+            super::device_refs(&every_mode_ref("core.mode_night")),
+            ["lamp_1"],
+            "a mode isn't a device reference"
+        );
+    }
+
+    /// A mode named by an id from before core's ids moved (`mode_night`)
+    /// never matches: the check was always false and the moment never came,
+    /// and nothing said so. The rule is broken instead, saying why.
+    #[test]
+    fn a_mode_named_without_its_instance_breaks_the_rule() {
+        let devices = lamp_and_camera();
+        assert!(compile_rule(&every_mode_ref("core.mode_night"), &devices).is_ok());
+        let err = compile_rule(&every_mode_ref("mode_night"), &devices)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("'mode_night'"), "{err}");
+        assert!(err.contains("core.mode_"), "names the shape: {err}");
+
+        // Each place on its own.
+        let only = |value: serde_json::Value| {
+            rule_with(
+                serde_json::from_value(json!({ "ModeChanged": {} })).unwrap(),
+                vec![],
+                vec![step(value)],
+            )
+        };
+        for bad in [
+            only(json!({ "SetMode": { "mode_id": "mode_away", "command": "Off" } })),
+            only(json!({ "DelayPerMode": { "modes": [{ "mode": "away", "duration_secs": 1 }] } })),
+            rule_with(
+                serde_json::from_value(json!({ "ModeChanged": { "mode_id": "hue.mode_x" } }))
+                    .unwrap(),
+                vec![],
+                vec![],
+            ),
+        ] {
+            assert!(compile_rule(&bad, &devices).is_err(), "{bad:?}");
+        }
     }
 }
