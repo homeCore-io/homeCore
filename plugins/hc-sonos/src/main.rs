@@ -178,8 +178,19 @@ async fn try_start(
             .with_custom_handler(move |cmd| match cmd["action"].as_str()? {
                 "rediscover_speakers" => {
                     mark(&redeclare_for_rescan);
-                    let _ = rescan_tx.try_send(());
-                    Some(serde_json::json!({ "status": "ok" }))
+                    match rescan_tx.try_send(()) {
+                        // Full: a rescan is already waiting, and answers this too.
+                        Ok(()) | Err(mpsc::error::TrySendError::Full(())) => {
+                            Some(serde_json::json!({ "status": "ok" }))
+                        }
+                        Err(mpsc::error::TrySendError::Closed(())) => {
+                            error!("Rescan asked for, but the discovery task has stopped");
+                            Some(serde_json::json!({
+                                "status": "error",
+                                "error": "speaker discovery has stopped; restart the plugin",
+                            }))
+                        }
+                    }
                 }
                 "status" => {
                     let mut v = status_for_action

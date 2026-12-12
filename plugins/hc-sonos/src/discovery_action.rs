@@ -65,17 +65,23 @@ pub async fn discover_speakers_streaming(
             Ok(u) => u,
             Err(e) => {
                 warn!(host_port, error = %e, "discover_speakers: uuid() failed");
-                let _ = ctx
-                    .item_add(json!({
-                        "host_port": host_port,
-                        "status": "unreachable",
-                        "error": e.to_string(),
-                    }))
-                    .await;
+                ctx.item_add(json!({
+                    "host_port": host_port,
+                    "status": "unreachable",
+                    "error": e.to_string(),
+                }))
+                .await?;
                 continue;
             }
         };
-        let room_name = speaker.name().await.unwrap_or_else(|_| String::new());
+        let room_name = match speaker.name().await {
+            Ok(n) => n,
+            Err(e) => {
+                // Listed without a room name; the bridge reads it again.
+                warn!(host_port, error = %e, "discover_speakers: name() failed");
+                String::new()
+            }
+        };
 
         let entry = json!({
             "uuid": uuid,
@@ -84,7 +90,7 @@ pub async fn discover_speakers_streaming(
             "status": "discovered",
         });
         entries.push(entry.clone());
-        let _ = ctx.item_add(entry).await;
+        ctx.item_add(entry).await?;
         count += 1;
 
         // Forward to the bridge so it registers / refreshes the
@@ -98,7 +104,9 @@ pub async fn discover_speakers_streaming(
     // The sweep task should already be done at this point (sender
     // dropped → channel closed), but await it to surface any panic
     // and free the join handle.
-    let _ = sweep_handle.await;
+    if let Err(e) = sweep_handle.await {
+        warn!(error = %e, "discover_speakers: the sweep task failed");
+    }
 
     ctx.progress(
         Some(90),

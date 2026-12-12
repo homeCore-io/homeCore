@@ -584,6 +584,7 @@ static OWN_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Set once at startup, from `[homecore] plugin_id`.
 pub fn set_own_id(id: &str) {
+    // Harmless if already set: a startup retry sets the same id again.
     let _ = OWN_ID.set(id.to_string());
 }
 
