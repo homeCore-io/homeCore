@@ -251,16 +251,31 @@ pub struct SonosConfig {
     pub api: ApiConfig,
     #[serde(default)]
     pub logging: plugin_sdk_rs::logging::LoggingConfig,
-    #[serde(default)]
-    pub devices: Vec<DeviceConfig>,
 }
 
 impl SonosConfig {
     pub fn load(path: &str) -> Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading config from {path}"))?;
-        toml::from_str(&text).context("parsing config TOML")
+        let cfg = toml::from_str(&text).context("parsing config TOML")?;
+        if has_obsolete_devices(&text) {
+            tracing::warn!(
+                path,
+                "[[devices]] in the config no longer does anything: a speaker's id comes \
+                 from its UUID, and its name and room are set in homeCore. Remove it."
+            );
+        }
+        Ok(cfg)
     }
+}
+
+/// Whether the file still has the `[[devices]]` array of earlier versions
+/// (`uuid`, `hc_id`, `name`, `area`): it pinned speaker ids, which now
+/// come from the UUID. Unknown keys are ignored, so it still loads; it is
+/// named in a warning so the operator can remove it.
+fn has_obsolete_devices(text: &str) -> bool {
+    text.parse::<toml::Table>()
+        .is_ok_and(|t| t.contains_key("devices"))
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -315,44 +330,6 @@ impl Default for SonosSection {
             manual_hosts: vec![],
         }
     }
-}
-
-/// A pre-configured speaker entry, matched to a discovered speaker by UUID.
-///
-/// TRANSITION(plugin-identity): **only `hc_id` still takes effect, and only as
-/// the speaker's previous id.** It used to pin the speaker's device id; ids
-/// now come from the UUID (`sonos.rincon_…`), and a pinned id is sent to
-/// homeCore as the id the device had, so it is renamed with its rules.
-///
-/// `name` and `area` are **ignored**: the label now follows what Sonos itself
-/// reports, so renaming a speaker in the Sonos app reaches homeCore instead of
-/// being masked by a value written here once. To pin a label or a room against
-/// that sync, set the override in homeCore (`name_override` / `area_override`),
-/// which this plugin never touches. The fields are retained so existing config
-/// files keep parsing.
-#[derive(Deserialize, Clone, Debug)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct DeviceConfig {
-    /// Sonos speaker UUID (e.g. "RINCON_347E5C3D12E401400").
-    pub uuid: String,
-    /// TRANSITION(plugin-identity): the device id an earlier version gave this
-    /// speaker (e.g. "sonos_living_room"), sent as its previous id so homeCore
-    /// renames that device to the UUID one.
-    pub hc_id: String,
-    /// Ignored. Retained so existing config files keep parsing; the label now
-    /// follows what Sonos reports. Pin one via homeCore's `name_override`.
-    #[allow(
-        dead_code,
-        reason = "kept for config back-compat; superseded by name_override"
-    )]
-    pub name: String,
-    /// Ignored. Retained for config back-compat; pin a room via homeCore's
-    /// `area_override` instead.
-    #[allow(
-        dead_code,
-        reason = "kept for config back-compat; superseded by area_override"
-    )]
-    pub area: Option<String>,
 }
 
 /// HTTP API configuration.  The API runs its own Axum server, completely
@@ -431,6 +408,16 @@ pub const PACKAGE: &str = "plugin.sonos";
 mod ssdp_tests {
     use super::*;
 
+    /// An old file with `[[devices]]` pins still loads; the array is only
+    /// said to be obsolete.
+    #[test]
+    fn an_old_devices_array_loads_and_is_flagged() {
+        let text = "[sonos]\n\n[[devices]]\nuuid = \"RINCON_A\"\nhc_id = \"sonos_den\"\nname = \"Den\"\n";
+        assert!(toml::from_str::<SonosConfig>(text).is_ok());
+        assert!(has_obsolete_devices(text));
+        assert!(!has_obsolete_devices("[sonos]\n"));
+    }
+
     #[test]
     fn ssdp_is_on_unless_switched_off() {
         let on: SonosConfig = toml::from_str("[sonos]\n").unwrap();
@@ -471,15 +458,6 @@ mod tests {
             &[
                 // Bootstrap identity fixed at install, not an operator setting.
                 "homecore.plugin_id",
-                // The Speakers table binds to the live device registry, so its
-                // edits go to /devices and never reach this file's [[devices]]
-                // array. `uuid`/`hc_id` pin identity; `name`/`area` are inert,
-                // retained only so existing config files keep parsing (use
-                // homeCore's name_override / area_override instead).
-                "devices[].uuid",
-                "devices[].hc_id",
-                "devices[].name",
-                "devices[].area",
             ],
         );
         assert!(

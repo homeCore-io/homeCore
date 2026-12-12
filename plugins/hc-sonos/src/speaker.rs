@@ -1343,8 +1343,8 @@ mod heartbeat_floor_tests {
             sleep_timer_secs: None,
             transport_uri: None,
             group_volume: None,
-            group_coordinator: Some("sonos_office_1".into()),
-            group_members: vec!["sonos_office_1".into()],
+            group_coordinator: Some("sonos.rincon_office1".into()),
+            group_members: vec!["sonos.rincon_office1".into()],
             available_favorites: vec!["ALT Radio".into()],
             available_playlists: vec![],
             available_favorite_items: vec![serde_json::json!({"title": "ALT Radio"})],
@@ -1486,8 +1486,8 @@ mod grouping_tests {
             position: Some(78),
             transport_uri: Some("x-rincon-queue:RINCON_O1#0".into()),
             group_volume: Some(14),
-            group_coordinator: Some("sonos_office_1".into()),
-            group_members: vec!["sonos_office_1".into(), "sonos_office_2".into()],
+            group_coordinator: Some("sonos.rincon_office1".into()),
+            group_members: vec!["sonos.rincon_office1".into(), "sonos.rincon_office2".into()],
             ..Default::default()
         }
     }
@@ -1499,8 +1499,8 @@ mod grouping_tests {
             muted: true,
             bass: 3,
             transport_uri: Some("x-rincon:RINCON_O1".into()),
-            group_coordinator: Some("sonos_office_1".into()),
-            group_members: vec!["sonos_office_1".into(), "sonos_office_2".into()],
+            group_coordinator: Some("sonos.rincon_office1".into()),
+            group_members: vec!["sonos.rincon_office1".into(), "sonos.rincon_office2".into()],
             ..Default::default()
         }
     }
