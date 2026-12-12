@@ -138,7 +138,7 @@ async fn try_start(
             )
             .with_remedy(
                 "Set each one's hc_id to its MAC (12 hex digits, from the controller's \
-                 /json/info), or remove it and add it again with Discover.",
+                 /json/info), or add it again from Discover: its entry takes the MAC.",
             ),
         );
     }
