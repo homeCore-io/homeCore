@@ -18,8 +18,20 @@ use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
-/// Renew a token this long before it runs out.
+/// Renew a token this long before it runs out, at most.
 const RENEW_EARLY: Duration = Duration::from_secs(300);
+
+/// The shortest a token is used for before renewing, however short its lease:
+/// a lease that runs out sooner is caught by `call`'s sign-in-again.
+const RENEW_FLOOR: Duration = Duration::from_secs(10);
+
+/// How long after signing in to sign in again. A lease of `RENEW_EARLY` or
+/// less would otherwise be renewed on every call: such a lease is renewed
+/// halfway through instead.
+pub fn renew_after(lease: Duration) -> Duration {
+    let early = RENEW_EARLY.min(lease / 2);
+    lease.saturating_sub(early).max(RENEW_FLOOR)
+}
 
 /// What went wrong with one command.
 #[derive(Debug, Clone, PartialEq)]
@@ -475,23 +487,18 @@ impl Reolink {
         }
     }
 
-    /// The token, signing in first if there's none or it's about to run out.
+    /// The token, signing in first if there's none or it's due for renewal.
     /// The lock keeps sign-ins one at a time.
     async fn token(&self) -> Result<String> {
         let mut s = self.session.lock().await;
-        if let Some((t, until)) = s.as_ref() {
-            if Instant::now() + RENEW_EARLY < *until {
+        if let Some((t, renew_at)) = s.as_ref() {
+            if Instant::now() < *renew_at {
                 return Ok(t.clone());
             }
         }
         // An old token is given back first, so it doesn't hold a session.
         if let Some((old, _)) = s.take() {
-            let _ = self
-                .http
-                .post(self.url("Logout", Some(&old)))
-                .json(&json!([cmd("Logout", json!({}))]))
-                .send()
-                .await;
+            self.give_back(&old).await;
         }
         let body = json!([{
             "cmd": "Login",
@@ -509,19 +516,31 @@ impl Reolink {
             .await
             .map_err(|e| crate::redact::http_error(e).context("not a Reolink answer"))?;
         let (token, lease) = parse_login(&answer).map_err(|e| anyhow!(LoginRefused(e)))?;
-        *s = Some((token.clone(), Instant::now() + Duration::from_secs(lease)));
+        let renew_at = Instant::now() + renew_after(Duration::from_secs(lease));
+        *s = Some((token.clone(), renew_at));
         Ok(token)
+    }
+
+    /// Give a token back. A failure is only logged: the token runs out by
+    /// itself at the end of its lease, but a camera with few sessions may
+    /// refuse sign-ins until it does, so it is worth seeing.
+    async fn give_back(&self, token: &str) {
+        let sent = self
+            .http
+            .post(self.url("Logout", Some(token)))
+            .json(&json!([cmd("Logout", json!({}))]))
+            .send()
+            .await;
+        if let Err(e) = sent {
+            tracing::warn!("couldn't sign out an old session: {}", self.unreachable(&e));
+        }
     }
 
     /// Give the session back (on stopping).
     pub async fn logout(&self) {
-        if let Some((t, _)) = self.session.lock().await.take() {
-            let _ = self
-                .http
-                .post(self.url("Logout", Some(&t)))
-                .json(&json!([cmd("Logout", json!({}))]))
-                .send()
-                .await;
+        let old = self.session.lock().await.take();
+        if let Some((t, _)) = old {
+            self.give_back(&t).await;
         }
     }
 
@@ -649,6 +668,20 @@ mod tests {
         let e = parse_login(&refused).unwrap_err();
         assert_eq!(e.rsp_code, -7);
         assert!(e.needs_login());
+    }
+
+    #[test]
+    fn a_short_lease_is_kept_for_a_while_not_renewed_on_every_call() {
+        let s = Duration::from_secs;
+        // A long lease: renewed five minutes before it runs out.
+        assert_eq!(renew_after(s(3600)), s(3300));
+        // A lease of five minutes or less: renewed halfway, never at once.
+        assert_eq!(renew_after(s(300)), s(150));
+        assert_eq!(renew_after(s(120)), s(60));
+        // Even a lease of nothing is used for a few seconds; a refused token
+        // signs in again in `call`.
+        assert_eq!(renew_after(s(0)), RENEW_FLOOR);
+        assert!(renew_after(s(1)) > Duration::ZERO);
     }
 
     #[test]
