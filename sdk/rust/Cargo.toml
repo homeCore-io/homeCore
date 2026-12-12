@@ -30,11 +30,17 @@ hc-time    = { path = "../../crates/hc-time" }
 # files in pieces over the management channel.
 sha2       = "0.10"
 base64     = "0.23"
+# Behind `testing`: the recording publisher (src/testing.rs). The same
+# flume rumqttc builds on, for `AsyncClient::from_senders`.
+flume      = { version = "0.11", optional = true }
 
 [features]
 default = []
 # Enabled by plugins via `plugin-sdk-rs/schema` from their own `schema` feature.
 schema = ["dep:schemars"]
+# A `DevicePublisher` that records what it sends, for plugins' tests: add
+# the SDK under `[dev-dependencies]` with this feature.
+testing = ["dep:flume"]
 
 [dev-dependencies]
 # A client whose requests a test can read back: rumqttc's AsyncClient::from_senders.

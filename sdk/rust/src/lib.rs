@@ -39,6 +39,8 @@ pub mod streaming;
 mod sub_acks;
 pub mod supervised;
 mod telemetry;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod ui;
 pub mod upload;
 
@@ -499,9 +501,7 @@ impl DevicePublisher {
     /// from the device's permanent upstream identity. An error for a local
     /// id outside `a-z 0-9 _ -` or longer than 64.
     pub fn device_id(&self, local: &str) -> Result<String> {
-        hc_types::device_id::device_id_for(self.plugin_id(), local).with_context(|| {
-            format!("not a valid local device id: {local:?} (a-z 0-9 _ -, at most 64)")
-        })
+        device_id_of(self.plugin_id(), local)
     }
 
     async fn clear_retained_topic(&self, topic: &str) -> Result<()> {
@@ -703,7 +703,10 @@ impl DevicePublisher {
     ///
     /// Its alerts go too: cleared first, while core still knows the device and
     /// can end them, and no longer held, so a reconnect does not say them
-    /// again for a device that is gone.
+    /// again for a device that is gone. So does its command subscription: no
+    /// longer tracked, so a reconnect does not subscribe a retired device's
+    /// `cmd` topic again, and unsubscribed — an unsubscribe the client can't
+    /// send is an error, once the device is otherwise retired.
     pub async fn unregister_device(&self, plugin_id: &str, device_id: &str) -> Result<()> {
         let alerts_topic = device_topic(device_id, "alerts")?;
         self.alerts.lock().unwrap().remove(&alerts_topic);
@@ -722,6 +725,16 @@ impl DevicePublisher {
             .await
             .context("unregister_device failed")?;
         self.devices.lock().unwrap().remove(device_id);
+        let cmd_topic = device_topic(device_id, "cmd")?;
+        self.telemetry.forget_subscription(&cmd_topic);
+        let was_subscribed = self.subscriptions.lock().unwrap().remove(&cmd_topic);
+        if was_subscribed {
+            unsubscribe_topics(&self.client, &[&cmd_topic])
+                .await
+                .with_context(|| {
+                    format!("{device_id} is retired, but its command topic is still subscribed")
+                })?;
+        }
         Ok(())
     }
 
@@ -1719,9 +1732,7 @@ impl PluginClient {
     /// from the device's permanent upstream identity. An error for a local
     /// id outside `a-z 0-9 _ -` or longer than 64.
     pub fn device_id(&self, local: &str) -> Result<String> {
-        hc_types::device_id::device_id_for(self.plugin_id(), local).with_context(|| {
-            format!("not a valid local device id: {local:?} (a-z 0-9 _ -, at most 64)")
-        })
+        device_id_of(self.plugin_id(), local)
     }
 
     /// Return a clone of the underlying MQTT client handle.
@@ -2815,6 +2826,22 @@ pub(crate) async fn unsubscribe_topics(client: &AsyncClient, topics: &[&str]) ->
     first.map_or(Ok(()), Err)
 }
 
+/// A plugin's device id for `local` (see [`DevicePublisher::device_id`]).
+/// The error says which part is wrong: a plugin id that names no valid
+/// instance (`plugin.core`, say), or the local id.
+fn device_id_of(plugin_id: &str, local: &str) -> Result<String> {
+    use hc_types::device_id::{instance_of, valid_instance, INSTANCE_MAX};
+    if !valid_instance(instance_of(plugin_id)) {
+        anyhow::bail!(
+            "plugin id {plugin_id:?} names no valid instance, so its devices can have no ids \
+             (plugin.<a-z 0-9 ->, at most {INSTANCE_MAX}, not plugin.core)"
+        );
+    }
+    hc_types::device_id::device_id_for(plugin_id, local).with_context(|| {
+        format!("not a valid local device id: {local:?} (a-z 0-9 _ -, at most 64)")
+    })
+}
+
 /// The topic for `kind` (`state`, `cmd`, …) of a device:
 /// `homecore/devices/<instance>/<local id>/<kind>`. Registration refuses an id
 /// that isn't `<instance>.<local id>` ([`check_registrable`]), so one reaching
@@ -3476,6 +3503,26 @@ mod registration_tests {
             .await
             .unwrap();
         assert!(p.known_devices().contains("hue.abc"));
+    }
+
+    /// `device_id` says whether the plugin id or the local id is wrong.
+    #[test]
+    fn device_id_says_which_part_is_wrong() {
+        let err = DevicePublisher::test_instance("plugin.core")
+            .device_id("abc")
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("plugin id \"plugin.core\" names no valid instance"),
+            "{err}"
+        );
+        let err = DevicePublisher::test_instance("plugin.hue")
+            .device_id("A b")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("not a valid local device id"),
+            "{err}"
+        );
     }
 
     /// Past registration, an id without topics is an error naming it, never
@@ -4501,6 +4548,35 @@ mod robustness_tests {
                 if pb.topic == "homecore/devices/lock/a/alerts" && pb.retain && pb.payload.is_empty())
         });
         assert!(cleared, "the retained alerts must be cleared");
+    }
+
+    /// A retired device's command topic is no longer tracked (a reconnect
+    /// would subscribe it again) and is unsubscribed.
+    #[tokio::test]
+    async fn an_unregistered_device_s_commands_are_unsubscribed_and_not_tracked() {
+        let (tx, rx) = flume::unbounded();
+        let mut p = DevicePublisher::test_instance("plugin.test");
+        p.client = AsyncClient::from_senders(tx);
+        p.register_device_full("test.a", "A", None, None, None)
+            .await
+            .unwrap();
+        p.subscribe_commands("test.a").await.unwrap();
+        p.subscribe_commands("test.b").await.unwrap();
+        let _ = rx.drain();
+
+        p.unregister_device("plugin.test", "test.a").await.unwrap();
+
+        let subs = p.subscriptions.lock().unwrap().clone();
+        assert!(!subs.contains("homecore/devices/test/a/cmd"), "{subs:?}");
+        assert!(subs.contains("homecore/devices/test/b/cmd"));
+        let unsubscribed = rx.try_iter().any(|r| {
+            matches!(r, Request::Unsubscribe(u)
+                if u.topics.iter().any(|t| t == "homecore/devices/test/a/cmd"))
+        });
+        assert!(
+            unsubscribed,
+            "the retired device's cmd topic must be unsubscribed"
+        );
     }
 
     #[tokio::test]

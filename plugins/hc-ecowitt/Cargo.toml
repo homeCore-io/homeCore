@@ -39,3 +39,7 @@ reqwest      = { version = "0.13", default-features = false, features = ["json",
 [features]
 default = ["schema"]
 schema = ["dep:schemars", "plugin-sdk-rs/schema"]
+
+[dev-dependencies]
+# The recording publisher, to test what the plugin sends.
+plugin-sdk-rs = { path = "../../sdk/rust", features = ["testing"] }

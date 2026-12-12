@@ -503,9 +503,15 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
 
     // The event loop first, before anything is registered (see the template).
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let cmd_publisher = publisher.clone();
     tokio::spawn(async move {
-        // Nothing here takes commands; the weather is read, not set.
-        if let Err(e) = client.run_managed(|_, _| {}, mgmt).await {
+        // Nothing here takes commands; the weather is read, not set. A
+        // command for a place is refused at once, never left to time out.
+        let on_command = move |device_id: String, _payload: Value| {
+            let p = cmd_publisher.clone();
+            tokio::spawn(async move { refuse_command(&p, &device_id).await });
+        };
+        if let Err(e) = client.run_managed(on_command, mgmt).await {
             error!(error = %e, "SDK event loop exited");
         }
         // Harmless if it fails: nobody waiting means run() has already ended.
@@ -723,6 +729,11 @@ async fn start_place(shared: &Shared, p: &Place) -> Result<()> {
         )
         .await?;
     publisher.register_device_schema(&id, &schema).await?;
+    // Subscribed only to refuse: a command for a place gets an answer
+    // instead of waiting for homeCore to give up on it.
+    if let Err(e) = publisher.subscribe_commands(&id).await {
+        warn!(device_id = %id, error = %e, "couldn't subscribe to commands; one sent here will time out");
+    }
     publisher
         .publish_state(&id, &Value::Object(blank.clone()))
         .await?;
@@ -749,6 +760,23 @@ async fn start_place(shared: &Shared, p: &Place) -> Result<()> {
     );
     info!(device_id = %id, lat = p.latitude, lon = p.longitude, "place");
     Ok(())
+}
+
+/// What a command for a place gets: the weather is read, not set. Said at
+/// once on the device's `cmd/result`, rather than the command waiting
+/// unanswered until homeCore gives up on it.
+async fn refuse_command(publisher: &DevicePublisher, device_id: &str) {
+    warn!(
+        device_id,
+        "Command for a weather place refused: the weather can't be set"
+    );
+    let refusal = plugin_sdk_rs::CommandResult::failed(
+        "read_only",
+        "A weather place only reports the weather; there is nothing to set on it.",
+    );
+    if let Err(e) = publisher.publish_command_result(device_id, &refusal).await {
+        warn!(device_id, error = %e, "couldn't answer a command");
+    }
 }
 
 /// Each kind of reading for a place on its own timer.
@@ -964,8 +992,12 @@ mod place_tests {
     }
 
     fn shared() -> Shared {
+        shared_with(DevicePublisher::test_instance("plugin.weather"))
+    }
+
+    fn shared_with(publisher: DevicePublisher) -> Shared {
         Shared {
-            publisher: DevicePublisher::test_instance("plugin.weather"),
+            publisher,
             notices: PluginNotices::test_instance(),
             http: reqwest::Client::new(),
             cfg: config::WeatherSection::default(),
@@ -1041,6 +1073,39 @@ mod place_tests {
                 .is_none_or(|m| !m.contains_key("temperature")),
             "not remembered as published"
         );
+    }
+
+    /// A place takes no commands, but it hears them: one sent to it is
+    /// refused at once on its `cmd/result` instead of waiting for homeCore
+    /// to give up on it.
+    #[tokio::test]
+    async fn a_command_for_a_place_is_heard_and_refused() {
+        let (publisher, recorder) = DevicePublisher::recording("plugin.weather");
+        let s = shared_with(publisher.clone());
+        let p = Place {
+            id: "home".into(),
+            device_id: "weather.home".into(),
+            name: "Home".into(),
+            latitude: 1.0,
+            longitude: 2.0,
+            country: None,
+            alerts: Alerts::Off,
+        };
+        start_place(&s, &p).await.unwrap();
+        let sent = recorder.take();
+        assert!(
+            sent.iter().any(|x| *x
+                == plugin_sdk_rs::testing::Sent::Subscribe(
+                    "homecore/devices/weather/home/cmd".into()
+                )),
+            "{sent:?}"
+        );
+
+        refuse_command(&publisher, "weather.home").await;
+        let results = recorder.published_on("homecore/devices/weather/home/cmd/result");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0]["ok"], false, "{}", results[0]);
+        assert_eq!(results[0]["code"], "read_only", "{}", results[0]);
     }
 }
 

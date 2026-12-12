@@ -391,7 +391,7 @@ impl Bridge {
             let reconciled = if held.is_empty() {
                 self.publisher.reconcile_devices(live).await
             } else {
-                info!(
+                warn!(
                     ?held,
                     "Not retiring removed Rokus this start: some configured ones haven't said their serial"
                 );
