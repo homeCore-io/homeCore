@@ -559,6 +559,20 @@ pub fn set_value_outcome(answer: &Value) -> Result<(), String> {
     }
 }
 
+/// Whether the device itself confirmed a `node.set_value` (Supervision):
+/// 255 Success, or 1 Working — it took it and is getting there. 254
+/// (SuccessUnsupervised) and the old schemas' bare `success` only say the
+/// controller sent it.
+pub fn set_value_supervised(answer: &Value) -> bool {
+    matches!(
+        answer
+            .get("result")
+            .and_then(|r| r.get("status"))
+            .and_then(Value::as_u64),
+        Some(1 | 255)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

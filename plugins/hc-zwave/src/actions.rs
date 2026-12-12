@@ -12,7 +12,7 @@
 use crate::bridge::{self, Shared};
 use crate::lock;
 use crate::translator::Write;
-use crate::zwclient::{set_value_outcome, REQUEST_TIMEOUT};
+use crate::zwclient::REQUEST_TIMEOUT;
 use plugin_sdk_rs::types::{Action, Capabilities, Concurrency, ItemOp, RequiresRole};
 use serde_json::{json, Value};
 use std::future::Future;
@@ -374,14 +374,9 @@ async fn set_config_param(s: &Shared, node_id: u32, cmd: &Value) -> Value {
         options: None,
         attribute: format!("param {param}"),
     };
-    // Configuration's property is a number on the wire.
-    let mut msg = bridge::set_value_msg(node_id, &w);
-    msg["valueId"]["property"] = json!(param);
-    match s.client.request(msg, bridge::SET_VALUE_TIMEOUT).await {
-        Ok(answer) => match set_value_outcome(&answer) {
-            Ok(()) => ok(json!({ "param": param, "value": value })),
-            Err(e) => err(e),
-        },
+    // Taken by the device, not only sent: see `crate::confirm`.
+    match bridge::set_value(s, node_id, &w).await {
+        Ok(()) => ok(json!({ "param": param, "value": value })),
         Err(e) => err(e),
     }
 }

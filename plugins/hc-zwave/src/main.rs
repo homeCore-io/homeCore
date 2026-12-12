@@ -15,6 +15,7 @@ mod actions;
 mod battery;
 mod bridge;
 mod config;
+mod confirm;
 mod convert;
 mod inclusion;
 mod lock;

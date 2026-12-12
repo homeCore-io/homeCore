@@ -7,8 +7,10 @@
 //! 3. Handle events as they come: values, notifications, statistics, a node
 //!    waking, sleeping, dying or coming back, a node ready after its
 //!    interview, nodes added and removed.
-//! 4. Device commands go out as `node.set_value`, each waiting for its own
-//!    answer; a failure is said on the device (`last_command_error`) and as a
+//! 4. Device commands go out as `node.set_value`, one node's one at a time
+//!    in order, each waiting for its own answer and, if the device did not
+//!    confirm it itself, checked against the device ([`crate::confirm`]);
+//!    a failure is said on the device (`last_command_error`) and as a
 //!    `plugin_command_result` event.
 //! 5. When the connection goes, every device is marked offline; on the next
 //!    connection everything is published again, online.
@@ -1452,18 +1454,10 @@ async fn node_worker(s: Arc<Shared>, node_id: u32, mut rx: mpsc::Receiver<(Strin
 
 /// The `node.set_value` for one write.
 pub fn set_value_msg(node_id: u32, w: &translator::Write) -> Value {
-    let mut value_id = json!({
-        "commandClass": w.command_class,
-        "endpoint": w.endpoint,
-        "property": w.property,
-    });
-    if let Some(pk) = &w.property_key {
-        value_id["propertyKey"] = pk.clone();
-    }
     let mut msg = json!({
         "command": "node.set_value",
         "nodeId": node_id,
-        "valueId": value_id,
+        "valueId": value_id(w.command_class, w.endpoint, &w.property, w.property_key.as_ref()),
         "value": w.value,
     });
     if let Some(options) = &w.options {
@@ -1472,8 +1466,30 @@ pub fn set_value_msg(node_id: u32, w: &translator::Write) -> Value {
     msg
 }
 
-/// Send one `node.set_value` and say how it went. A code's value is never in
-/// the answer's error.
+/// A zwave-js value id. A Configuration parameter's property is a number on
+/// the wire.
+pub fn value_id(cc: u32, endpoint: u32, property: &str, property_key: Option<&Value>) -> Value {
+    let property = match (cc, property.parse::<u64>()) {
+        (112, Ok(n)) => json!(n),
+        _ => json!(property),
+    };
+    let mut id = json!({
+        "commandClass": cc,
+        "endpoint": endpoint,
+        "property": property,
+    });
+    if let Some(pk) = property_key {
+        id["propertyKey"] = pk.clone();
+    }
+    id
+}
+
+/// Send one `node.set_value` and say how it went: taken by the device, or
+/// not. A code's value is never in the answer's error.
+///
+/// "Sent" is not "taken". A device that confirms with Supervision is
+/// believed; one that doesn't (zwave-js answers "success, unsupervised") is
+/// checked against what it then reports, or asked — see [`crate::confirm`].
 pub async fn set_value(s: &Shared, node_id: u32, w: &translator::Write) -> Result<(), String> {
     info!(
         node_id,
@@ -1485,14 +1501,16 @@ pub async fn set_value(s: &Shared, node_id: u32, w: &translator::Write) -> Resul
     if w.command_class != 99 {
         debug!(node_id, value = %w.value, "node.set_value value");
     }
-    match s
+    let answer = s
         .client
         .request(set_value_msg(node_id, w), SET_VALUE_TIMEOUT)
         .await
-    {
-        Ok(answer) => zwclient::set_value_outcome(&answer),
-        Err(e) => Err(e.message),
+        .map_err(|e| e.message)?;
+    zwclient::set_value_outcome(&answer)?;
+    if zwclient::set_value_supervised(&answer) {
+        return Ok(());
     }
+    crate::confirm::confirm(s, node_id, w).await
 }
 
 async fn execute_command(s: &Shared, device_id: &str, cmd: &Value) {
@@ -1976,6 +1994,14 @@ mod tests {
         assert!(msg.get("options").is_none());
         assert_eq!(msg["valueId"]["propertyKey"], 1);
         assert_eq!(msg["valueId"]["endpoint"], 2);
+        // A setting's property is a number on the wire.
+        let p = translator::Write {
+            command_class: 112,
+            property: "3".into(),
+            property_key: None,
+            ..w
+        };
+        assert_eq!(set_value_msg(4, &p)["valueId"]["property"], 3);
     }
 
     /// M9: only mains-powered nodes are polled at startup — a lock is not.
@@ -2296,6 +2322,91 @@ mod tests {
             Some(paired - Duration::from_secs(9)),
             paired
         ));
+    }
+
+    /// An unsupervised write ("success" from the controller only) is
+    /// checked against the device. A switch already reporting what was asked
+    /// for is taken without asking; a thermostat that says another mode when
+    /// asked fails the command, with what it says.
+    #[tokio::test]
+    async fn an_unsupervised_write_is_checked_against_the_device() {
+        let s = shared();
+        switch_node(&s, 5);
+        s.net().nodes.get_mut(&5).unwrap().upsert_value(NodeValue {
+            command_class: 37,
+            endpoint: 0,
+            property: "currentValue".into(),
+            property_key: None,
+            value: Some(json!(true)),
+            metadata: None,
+        });
+        let mut sent = s.client.test_connect();
+        let on = translator::Write {
+            command_class: 37,
+            endpoint: 0,
+            property: "targetValue".into(),
+            property_key: None,
+            value: json!(true),
+            options: None,
+            attribute: "on".into(),
+        };
+        let s2 = s.clone();
+        let task = tokio::spawn(async move { set_value(&s2, 5, &on).await });
+        let msg = next_sent(&mut sent).await;
+        s.client.test_answer(
+            msg["messageId"].as_str().unwrap(),
+            Ok(json!({ "result": { "status": 254 } })),
+        );
+        assert_eq!(task.await.unwrap(), Ok(()));
+        assert!(sent.try_recv().is_err(), "nothing more was asked");
+
+        // A mode: zwave-js shows the new one either way, so the device is
+        // asked — and says it is still heating.
+        let mode = translator::Write {
+            command_class: 64,
+            endpoint: 0,
+            property: "mode".into(),
+            property_key: None,
+            value: json!(2),
+            options: None,
+            attribute: "hvac_mode".into(),
+        };
+        let s2 = s.clone();
+        let task = tokio::spawn(async move { set_value(&s2, 5, &mode).await });
+        let msg = next_sent(&mut sent).await;
+        s.client.test_answer(
+            msg["messageId"].as_str().unwrap(),
+            Ok(json!({ "result": { "status": 254 } })),
+        );
+        let poll = next_sent(&mut sent).await;
+        assert_eq!(poll["command"], "node.poll_value");
+        assert_eq!(poll["valueId"]["property"], "mode");
+        s.client.test_answer(
+            poll["messageId"].as_str().unwrap(),
+            Ok(json!({ "value": 1 })),
+        );
+        let e = task.await.unwrap().unwrap_err();
+        assert!(e.contains("did not take it") && e.contains('1'), "{e}");
+
+        // Supervised: the device said so itself, nothing is asked.
+        let mode = translator::Write {
+            command_class: 64,
+            endpoint: 0,
+            property: "mode".into(),
+            property_key: None,
+            value: json!(2),
+            options: None,
+            attribute: "hvac_mode".into(),
+        };
+        let s2 = s.clone();
+        let task = tokio::spawn(async move { set_value(&s2, 5, &mode).await });
+        let msg = next_sent(&mut sent).await;
+        s.client.test_answer(
+            msg["messageId"].as_str().unwrap(),
+            Ok(json!({ "result": { "status": 255 } })),
+        );
+        assert_eq!(task.await.unwrap(), Ok(()));
+        assert!(sent.try_recv().is_err(), "nothing more was asked");
     }
 
     /// A command for a device that is not this network's is answered, not

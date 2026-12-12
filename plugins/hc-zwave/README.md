@@ -36,6 +36,14 @@ when the network says so** (`node removed`, not when replaced) or on
 tolerant value by value (`src/types.rs`); a result without a node list is
 refused.
 
+A node's commands run one at a time, in the order they came (one worker per
+node; actions that write to it take the same turn). A write counts as done
+when the device says so: Supervision's "success" or "working" is believed; an
+unsupervised one is checked against the reading the device then reports, or
+by asking it (`node.poll_value`), and fails with what it reports if that is
+not what was asked (`src/confirm.rs`). Codes are never read back, nor
+anything on a sleeping device.
+
 A device command's result is reported on the device (`last_command_error`,
 null once one succeeds) and as a `plugin_command_result` event. Changes caused
 by a command (and a lock's RF event right after one) are published with the
