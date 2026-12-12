@@ -32,8 +32,6 @@ use crate::mode_definition_store::{
 };
 use crate::AppState;
 
-use hc_core::command_confirm::MATTER_CONTROLLER_DEVICE_ID;
-
 fn mode_definition_store_for(state: &AppState) -> Option<ModeDefinitionStore> {
     state
         .modes_path
@@ -7679,199 +7677,6 @@ async fn run_plugin_action(
     }
 }
 
-/// The Matter controller device's commands go nowhere unless something
-/// registered it: a `202 accepted` for a command no one carries out reads
-/// as done. hc-matter on matter-server registers no controller device; its
-/// own plugin actions (`POST /plugins/{id}/command`) do this now.
-async fn matter_controller_missing(s: &AppState) -> Option<axum::response::Response> {
-    match s.store.get_device(MATTER_CONTROLLER_DEVICE_ID).await {
-        Ok(Some(_)) => None,
-        Ok(None) => Some(
-            (
-                StatusCode::NOT_FOUND,
-                Json(json!({
-                    "error": "matter controller device not found; use the Matter plugin's own actions"
-                })),
-            )
-                .into_response(),
-        ),
-        Err(e) => Some(
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e.to_string() })),
-            )
-                .into_response(),
-        ),
-    }
-}
-
-pub async fn matter_commission(
-    State(s): State<AppState>,
-    PluginsWrite(claims): PluginsWrite,
-    Json(body): Json<Value>,
-) -> impl IntoResponse {
-    let Some(obj) = body.as_object() else {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({ "error": "request body must be a JSON object" })),
-        )
-            .into_response();
-    };
-    if let Some(missing) = matter_controller_missing(&s).await {
-        return missing;
-    }
-
-    let mut payload = serde_json::Map::new();
-    payload.insert(
-        "action".to_string(),
-        Value::String("commission".to_string()),
-    );
-    for (k, v) in obj {
-        payload.insert(k.clone(), v.clone());
-    }
-
-    let change = DeviceChange::homecore("api")
-        .with_actor(Some(claims.uid), Some(claims.sub))
-        .with_correlation_id(Some(Uuid::new_v4().to_string()));
-    if let Err(e) = publish_device_command(
-        &s,
-        MATTER_CONTROLLER_DEVICE_ID,
-        Value::Object(payload),
-        change,
-    )
-    .await
-    {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response();
-    }
-
-    (
-        StatusCode::ACCEPTED,
-        Json(json!({ "status": "accepted", "action": "commission" })),
-    )
-        .into_response()
-}
-
-pub async fn matter_reinterview(
-    State(s): State<AppState>,
-    PluginsWrite(claims): PluginsWrite,
-    Json(body): Json<Value>,
-) -> impl IntoResponse {
-    let Some(obj) = body.as_object() else {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({ "error": "request body must be a JSON object" })),
-        )
-            .into_response();
-    };
-    if let Some(missing) = matter_controller_missing(&s).await {
-        return missing;
-    }
-
-    let mut payload = serde_json::Map::new();
-    payload.insert(
-        "action".to_string(),
-        Value::String("reinterview".to_string()),
-    );
-    for (k, v) in obj {
-        payload.insert(k.clone(), v.clone());
-    }
-
-    let change = DeviceChange::homecore("api")
-        .with_actor(Some(claims.uid), Some(claims.sub))
-        .with_correlation_id(Some(Uuid::new_v4().to_string()));
-    if let Err(e) = publish_device_command(
-        &s,
-        MATTER_CONTROLLER_DEVICE_ID,
-        Value::Object(payload),
-        change,
-    )
-    .await
-    {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response();
-    }
-
-    (
-        StatusCode::ACCEPTED,
-        Json(json!({ "status": "accepted", "action": "reinterview" })),
-    )
-        .into_response()
-}
-
-pub async fn list_matter_nodes(State(s): State<AppState>, _: PluginsRead) -> impl IntoResponse {
-    let device = match s.store.get_device(MATTER_CONTROLLER_DEVICE_ID).await {
-        Ok(Some(d)) => d,
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "error": "matter controller device not found" })),
-            )
-                .into_response();
-        }
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
-    };
-
-    let nodes = device
-        .attributes
-        .get("commissioned_nodes")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
-
-    (StatusCode::OK, Json(json!({ "nodes": nodes }))).into_response()
-}
-
-pub async fn remove_matter_node(
-    State(s): State<AppState>,
-    PluginsWrite(claims): PluginsWrite,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    if id.trim().is_empty() {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({ "error": "node id is required" })),
-        )
-            .into_response();
-    }
-
-    if let Some(missing) = matter_controller_missing(&s).await {
-        return missing;
-    }
-    let payload = json!({
-        "action": "remove_node",
-        "node_id": id,
-    });
-
-    let change = DeviceChange::homecore("api")
-        .with_actor(Some(claims.uid), Some(claims.sub))
-        .with_correlation_id(Some(Uuid::new_v4().to_string()));
-    if let Err(e) = publish_device_command(&s, MATTER_CONTROLLER_DEVICE_ID, payload, change).await {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response();
-    }
-
-    (
-        StatusCode::ACCEPTED,
-        Json(json!({ "status": "accepted", "action": "remove_node" })),
-    )
-        .into_response()
-}
-
 // ---------- Area device assignment ----------
 
 /// `PUT /api/v1/areas/{id}/devices`
@@ -11079,8 +10884,7 @@ mod command_device_tests {
 
     /// Room lights, alert actions, scenes and rotations go through
     /// `publish_device_command` or `track_command`: their commands are held
-    /// for confirmation too, under their own source. The Matter controller's
-    /// are not.
+    /// for confirmation too, under their own source.
     #[tokio::test]
     async fn every_way_of_commanding_a_device_is_held_for_confirmation() {
         let base = std::env::temp_dir().join(format!("hc_api_track_{}", Uuid::new_v4()));
@@ -11091,10 +10895,7 @@ mod command_device_tests {
         )
         .await
         .unwrap();
-        for (id, plugin) in [
-            ("test.lamp", "plugin.test"),
-            (MATTER_CONTROLLER_DEVICE_ID, "plugin.matter"),
-        ] {
+        for (id, plugin) in [("test.lamp", "plugin.test")] {
             let mut d = hc_types::device::DeviceState::new(id, "x", plugin);
             d.attributes.insert("on".into(), json!(false));
             store.upsert_device(&d).await.unwrap();
@@ -11123,16 +10924,6 @@ mod command_device_tests {
             &s,
             "test.lamp",
             json!({"on": false}),
-            DeviceChange::homecore("api"),
-        )
-        .await
-        .unwrap();
-        assert_eq!(alerts.commands().pending_count(), 2);
-        // Never the Matter controller's, even one that would change it.
-        publish_device_command(
-            &s,
-            MATTER_CONTROLLER_DEVICE_ID,
-            json!({"on": true}),
             DeviceChange::homecore("api"),
         )
         .await
@@ -11666,8 +11457,7 @@ mod install_tests {
 
 #[cfg(test)]
 mod bridge_edge_tests {
-    //! Where a command or a removal meets the broker: the Matter
-    //! controller's endpoints, and what a removed plugin leaves behind.
+    //! Where a removal meets the broker: what a removed plugin leaves behind.
     use super::*;
 
     fn admin() -> hc_auth::Claims {
@@ -11698,57 +11488,6 @@ mod bridge_edge_tests {
 
     fn jwt() -> hc_auth::JwtService {
         hc_auth::JwtService::new_hs256(b"unit-test-secret-32-bytes-minimum!", 24)
-    }
-
-    /// With no controller device (hc-matter on matter-server registers
-    /// none), commissioning, re-interviewing and removing a node answer
-    /// 404 and send nothing: they used to answer 202 for a command no one
-    /// carries out.
-    #[tokio::test]
-    async fn matter_controller_commands_with_no_controller_are_404() {
-        let dir = tempfile::tempdir().unwrap();
-        let bus = hc_core::EventBus::new(16);
-        let mut rx = bus.subscribe();
-        let s = AppState::new(crate::AppStateParams::new(
-            store(dir.path()).await,
-            bus,
-            jwt(),
-        ));
-        let r = matter_commission(
-            State(s.clone()),
-            PluginsWrite(admin()),
-            Json(json!({"passcode": 20202021})),
-        )
-        .await
-        .into_response();
-        assert_eq!(r.status(), StatusCode::NOT_FOUND);
-        let r = matter_reinterview(
-            State(s.clone()),
-            PluginsWrite(admin()),
-            Json(json!({"node_id": "1"})),
-        )
-        .await
-        .into_response();
-        assert_eq!(r.status(), StatusCode::NOT_FOUND);
-        let r = remove_matter_node(State(s.clone()), PluginsWrite(admin()), Path("1".into()))
-            .await
-            .into_response();
-        assert_eq!(r.status(), StatusCode::NOT_FOUND);
-        assert!(rx.try_recv().is_err(), "a command was sent");
-
-        // With one, as before.
-        s.store
-            .upsert_device(&DeviceState::new(
-                MATTER_CONTROLLER_DEVICE_ID,
-                "Matter",
-                "plugin.matter",
-            ))
-            .await
-            .unwrap();
-        let r = remove_matter_node(State(s), PluginsWrite(admin()), Path("1".into()))
-            .await
-            .into_response();
-        assert_eq!(r.status(), StatusCode::ACCEPTED);
     }
 
     /// A broker on `listener` that CONNACKs one client and returns every
@@ -11865,5 +11604,107 @@ mod bridge_edge_tests {
                 .any(|t| t.contains("hue-2") || t.contains("wled")),
             "{heard:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    //! Whole-router checks: which routes exist and how they answer ids.
+    use super::*;
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use hc_auth::{Role, User};
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    /// A router over a fresh store with one admin, its token, and the state.
+    pub(super) async fn app() -> (axum::Router, String, AppState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = hc_state::StateStore::open(
+            &dir.path().join("state.redb").to_string_lossy(),
+            &dir.path().join("history.sqlite").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let u = User {
+            id: Uuid::new_v4(),
+            username: "ada".into(),
+            password_hash: hc_auth::hash_pin("correct horse").unwrap(),
+            role: Role::Admin,
+            created_at: chrono::Utc::now(),
+            token_version: 0,
+            pin_hash: None,
+        };
+        store.create_user(&u).await.unwrap();
+        const SECRET: &[u8] = b"unit-test-secret-32-bytes-minimum!";
+        let token = hc_auth::JwtService::new_hs256(SECRET, 24)
+            .issue(&u.id.to_string(), &u.username, u.role, 0)
+            .unwrap();
+        let state = AppState::new(crate::AppStateParams::new(
+            store,
+            hc_core::EventBus::new(16),
+            hc_auth::JwtService::new_hs256(SECRET, 24),
+        ));
+        (crate::router(state.clone(), None), token, state, dir)
+    }
+
+    pub(super) async fn call(
+        app: &axum::Router,
+        token: &str,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(std::net::SocketAddr::from((
+                [10, 9, 8, 7],
+                1234,
+            ))));
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// The Matter controller routes are gone: hc-matter does commissioning,
+    /// re-interviewing and removing nodes through its own plugin actions.
+    /// Even with a `matter.controller` device (which they used to command),
+    /// nothing answers them.
+    #[tokio::test]
+    async fn the_matter_controller_routes_are_gone() {
+        let (app, token, s, _dir) = app().await;
+        s.store
+            .upsert_device(&DeviceState::new(
+                "matter.controller",
+                "Matter",
+                "plugin.matter",
+            ))
+            .await
+            .unwrap();
+        for (method, uri) in [
+            ("POST", "/api/v1/plugins/matter/commission"),
+            ("POST", "/api/v1/plugins/matter/reinterview"),
+            ("GET", "/api/v1/plugins/matter/nodes"),
+            ("DELETE", "/api/v1/plugins/matter/nodes/1"),
+        ] {
+            let (st, _) = call(&app, &token, method, uri, Some(json!({}))).await;
+            assert!(
+                st == StatusCode::NOT_FOUND || st == StatusCode::METHOD_NOT_ALLOWED,
+                "{method} {uri}: {st}"
+            );
+        }
     }
 }

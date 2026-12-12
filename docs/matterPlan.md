@@ -520,15 +520,13 @@ Authenticate and subscribe to homeCore MQTT topics:
 - **Plugin status**: `homecore/plugins/matter/status` (startup, heartbeat, shutdown)
 - **Plugin metrics**: `homecore/plugins/matter/metrics` (commissioned_nodes, bridged_endpoints, etc.)
 
-### API Routes Expected in homeCore
-```
-GET    /api/v1/plugins/matter/status           # Plugin health + node count
-POST   /api/v1/plugins/matter/commission       # Start commissioning
-GET    /api/v1/plugins/matter/nodes            # List commissioned nodes
-POST   /api/v1/plugins/matter/nodes/{id}/reinterview  # Refresh endpoints
-DELETE /api/v1/plugins/matter/nodes/{id}       # Unpair node
-GET    /api/v1/plugins/matter/metrics          # Runtime metrics
-```
+### API Routes
+Core has no Matter-specific routes. Commissioning, re-interviewing and removing
+nodes are hc-matter's own plugin actions, called through
+`POST /api/v1/plugins/{id}/command`. (The `/plugins/matter/commission`,
+`/plugins/matter/nodes`, `/plugins/matter/reinterview` and
+`DELETE /plugins/matter/nodes/{id}` routes this plan once listed were removed:
+they commanded a `matter.controller` device that hc-matter no longer registers.)
 
 ---
 
@@ -574,7 +572,7 @@ GET    /api/v1/plugins/matter/metrics          # Runtime metrics
 
 **Exit Criteria**:
 - ✅ Commission 2+ different Matter device types, survive plugin restart
-- ✅ Control from homeCore REST API (`POST /api/v1/plugins/matter/commission`, etc.)
+- ✅ Control from homeCore REST API (now through the plugin's own actions, `POST /api/v1/plugins/{id}/command`)
 - ✅ State updates appear in homeCore UI (via MQTT state topic)
 - ✅ Subscriptions survive network blip (re-attach automatically)
 

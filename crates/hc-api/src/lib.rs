@@ -1734,19 +1734,6 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
             "/plugins/{id}/devices",
             delete(handlers::delete_plugin_devices),
         )
-        .route(
-            "/plugins/matter/commission",
-            post(handlers::matter_commission),
-        )
-        .route("/plugins/matter/nodes", get(handlers::list_matter_nodes))
-        .route(
-            "/plugins/matter/reinterview",
-            post(handlers::matter_reinterview),
-        )
-        .route(
-            "/plugins/matter/nodes/{id}",
-            delete(handlers::remove_matter_node),
-        )
         // Events
         .route("/events", get(handlers::list_events))
         // Calendars

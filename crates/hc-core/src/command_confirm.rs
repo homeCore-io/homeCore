@@ -83,10 +83,6 @@ pub const OUTCOMES_KEPT: usize = 10;
 /// for `GET /diagnostics`.
 pub const NOT_CONFIRMED_KEPT: usize = 200;
 
-/// The Matter controller's commands (commissioning and the like) change no
-/// state of their own, so are never held.
-pub const MATTER_CONTROLLER_DEVICE_ID: &str = "matter.controller";
-
 /// The words the `device_command_unconfirmed` event uses for an unconfirmed
 /// command. A command's window varies (see [`CommandConfirm::track`]); a rule
 /// step's trace says how long each device had.
@@ -295,13 +291,11 @@ impl CommandConfirm {
         let _ = self.inner.bus.set(bus);
     }
 
-    /// Whether commands to `device_id` of `plugin_id` can be held at all: a
-    /// plugin's (`plugin.*`), but not the Matter controller, whose
-    /// commissioning commands change no state of their own. Core's own
-    /// devices (`core.*`) and profile devices have no plugin to hold to
-    /// account.
-    pub fn tracks(device_id: &str, plugin_id: &str) -> bool {
-        plugin_id.starts_with("plugin.") && device_id != MATTER_CONTROLLER_DEVICE_ID
+    /// Whether commands to a device of `plugin_id` can be held at all: a
+    /// plugin's (`plugin.*`). Core's own devices (`core.*`) and profile
+    /// devices have no plugin to hold to account.
+    pub fn tracks(plugin_id: &str) -> bool {
+        plugin_id.starts_with("plugin.")
     }
 
     /// Whether `plugin_id` has said how a command went since core started.
@@ -324,7 +318,7 @@ impl CommandConfirm {
         sent: Sent,
         current: Option<&HashMap<String, JsonValue>>,
     ) -> Option<oneshot::Receiver<Resolution>> {
-        if !Self::tracks(&sent.device_id, &sent.plugin_id) {
+        if !Self::tracks(&sent.plugin_id) {
             return None;
         }
         let answers = {
@@ -927,10 +921,6 @@ mod tests {
         assert_eq!(c.pending_count(), 1);
         c.cmd_result("matter_1", true, None, None);
         assert_eq!(rx.await.unwrap(), Resolution::Confirmed);
-        // The Matter controller's never are.
-        let mut ctl = s.clone();
-        ctl.device_id = MATTER_CONTROLLER_DEVICE_ID.into();
-        assert!(c.track(ctl, Some(&off())).is_none());
     }
 
     /// A report confirms a command only when it shows the command took.
