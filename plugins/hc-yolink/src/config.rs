@@ -133,18 +133,19 @@ pub fn config_descriptor() -> serde_json::Value {
                         .label("Full refresh every")
                         .unit("secs")
                         .default(3600)
-                        .min(1),
+                        // The plugin holds it to a minute at least.
+                        .min(60),
                 )
                 .field(
                     Field::duration("yolink.inventory_interval_secs")
                         .label("Re-scan for new devices every")
                         .unit("secs")
-                        .min(1)
+                        .min(60)
                         .placeholder("Same as full refresh")
                         .help(
-                            "How often to look for newly paired devices. Lower it \
-                             to about 300 while you are adding hardware, so it \
-                             appears without a restart.",
+                            "How often to read the device list again. A newly \
+                             paired device is also picked up at its first report, \
+                             so this rarely needs lowering.",
                         ),
                 )
                 .field(
