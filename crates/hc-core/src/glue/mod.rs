@@ -144,6 +144,8 @@ pub struct GlueManager {
     pub_bus: EventBus,
     state: StateStore,
     glue_path: Option<PathBuf>,
+    /// Where what glue.toml's reload leaves out is reported.
+    alerts: Option<crate::alerts::AlertsHandle>,
 }
 
 impl GlueManager {
@@ -153,7 +155,14 @@ impl GlueManager {
             pub_bus,
             state,
             glue_path: None,
+            alerts: None,
         }
+    }
+
+    /// Report what a reload of glue.toml leaves out as alerts.
+    pub fn with_alerts(mut self, alerts: crate::alerts::AlertsHandle) -> Self {
+        self.alerts = Some(alerts);
+        self
     }
 
     pub fn with_config_path(mut self, path: PathBuf) -> Self {
@@ -271,8 +280,9 @@ impl GlueManager {
                     while reload_rx.try_recv().is_ok() {}
                     if let Some(ref path) = self.glue_path {
                         info!("glue.toml changed — reloading");
-                        if let Err(e) = config::load_glue_config(path, &self.state).await {
-                            warn!(error = %e, "Glue hot-reload failed");
+                        let problems = config::load_and_check(path, &self.state).await;
+                        if let Some(a) = &self.alerts {
+                            a.set_config_problems(&config::file_name_of(path), problems);
                         }
                     }
                 }
@@ -487,6 +497,75 @@ mod tests {
         let mut dev = DeviceState::new(device_id, device_id, GLUE_PLUGIN_ID);
         dev.device_type = Some(device_type.to_string());
         dev
+    }
+
+    /// A helper glue.toml leaves out — a bare id, an unknown type, or the
+    /// whole file when it doesn't parse — is reported for an alert, on a
+    /// reload too, and no longer once the file is fixed.
+    #[tokio::test]
+    async fn helpers_left_out_of_glue_toml_are_reported_on_reload() {
+        let state = store().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("glue.toml");
+        std::fs::write(
+            &path,
+            "[[glue]]\ntype = \"timer\"\nid = \"timer_tea\"\nname = \"Tea\"\n\n\
+             [[glue]]\ntype = \"gizmo\"\nid = \"core.gizmo_x\"\nname = \"X\"\n\n\
+             [[glue]]\ntype = \"switch\"\nid = \"core.switch_ok\"\nname = \"Ok\"\n",
+        )
+        .unwrap();
+        let p = config::load_and_check(&path, &state).await;
+        assert_eq!(p.len(), 2, "{p:?}");
+        assert_eq!(p[0].entry, "timer_tea");
+        assert_eq!(p[0].fix, "use core.timer_tea");
+        assert_eq!(p[1].entry, "core.gizmo_x");
+        assert!(state.get_device("core.switch_ok").await.unwrap().is_some());
+
+        std::fs::write(&path, "[[glue]\n").unwrap();
+        let p = config::load_and_check(&path, &state).await;
+        assert_eq!(p.len(), 1);
+        assert!(p[0].entry.is_empty(), "{p:?}");
+
+        // Hot reload: the manager reports what each reload leaves out.
+        let alerts = crate::alerts::AlertsHandle::new();
+        let manager = GlueManager::new(EventBus::new(16), EventBus::new(16), state.clone())
+            .with_config_path(path.clone())
+            .with_alerts(alerts.clone());
+        let task = tokio::spawn(manager.start());
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let reported = |want: &'static [&'static str]| {
+            let alerts = alerts.clone();
+            async move {
+                for _ in 0..100 {
+                    let entries: Vec<String> = alerts
+                        .list_config_problems()
+                        .into_iter()
+                        .map(|p| p.entry)
+                        .collect();
+                    if entries == want {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                panic!(
+                    "never reported {want:?}: {:?}",
+                    alerts.list_config_problems()
+                );
+            }
+        };
+        std::fs::write(
+            &path,
+            "[[glue]]\ntype = \"timer\"\nid = \"timer_tea\"\nname = \"Tea\"\n",
+        )
+        .unwrap();
+        reported(&["timer_tea"]).await;
+        std::fs::write(
+            &path,
+            "[[glue]]\ntype = \"timer\"\nid = \"core.timer_tea\"\nname = \"Tea\"\n",
+        )
+        .unwrap();
+        reported(&[]).await;
+        task.abort();
     }
 
     /// A member's change is announced on the public bus; the group must

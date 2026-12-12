@@ -155,12 +155,42 @@ pub fn id_prefix(glue_type: &str) -> Option<&'static str> {
     })
 }
 
-/// Load glue.toml and seed any devices not yet in the state store.
-pub async fn load_glue_config(path: &Path, store: &StateStore) -> Result<()> {
+/// The name glue.toml's problems are reported under.
+pub fn file_name_of(path: &Path) -> String {
+    crate::config_problems::file_name(path, "glue.toml")
+}
+
+/// [`load_glue_config`], with what it left out as config problems — the
+/// whole file when it can't be read — for the alert engine
+/// ([`crate::alerts::AlertsHandle::set_config_problems`]).
+pub async fn load_and_check(
+    path: &Path,
+    store: &StateStore,
+) -> Vec<crate::config_problems::ConfigProblem> {
+    match load_glue_config(path, store).await {
+        Ok(problems) => problems,
+        Err(e) => {
+            warn!(error = %e, path = %path.display(), "Failed to load glue.toml");
+            vec![crate::config_problems::unreadable(
+                crate::config_problems::file_name(path, "glue.toml"),
+                &e,
+            )]
+        }
+    }
+}
+
+/// Load glue.toml and seed any devices not yet in the state store. Returns
+/// the entries left out (an unknown type, an id not of its type).
+pub async fn load_glue_config(
+    path: &Path,
+    store: &StateStore,
+) -> Result<Vec<crate::config_problems::ConfigProblem>> {
+    let mut problems = Vec::new();
     if !path.exists() {
         info!("No glue.toml found at {} — skipping", path.display());
-        return Ok(());
+        return Ok(problems);
     }
+    let file = crate::config_problems::file_name(path, "glue.toml");
 
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to read {}", path.display()))?;
@@ -177,6 +207,15 @@ pub async fn load_glue_config(path: &Path, store: &StateStore) -> Result<()> {
             Some(p) => p,
             None => {
                 warn!(id = %entry.id, r#type = %entry.glue_type, "glue.toml: unknown type, skipping");
+                problems.push(crate::config_problems::ConfigProblem {
+                    file: file.clone(),
+                    entry: entry.id.clone(),
+                    what: "helper".into(),
+                    problem: format!("its type {:?} is not one homeCore has", entry.glue_type),
+                    fix: "use switch, timer, counter, number, select, text, button, datetime, \
+                          group, threshold or schedule"
+                        .into(),
+                });
                 continue;
             }
         };
@@ -189,6 +228,13 @@ pub async fn load_glue_config(path: &Path, store: &StateStore) -> Result<()> {
                 expected = %crate::core_ids::expected(prefix),
                 "glue.toml: id is not a device id of its type, skipping"
             );
+            problems.push(crate::config_problems::ConfigProblem {
+                file: file.clone(),
+                entry: entry.id.clone(),
+                what: "helper".into(),
+                problem: format!("its id is not a {} id", entry.glue_type),
+                fix: crate::config_problems::id_fix(&entry.id, prefix),
+            });
             continue;
         }
         let device_id = entry.id.clone();
@@ -335,8 +381,8 @@ pub async fn load_glue_config(path: &Path, store: &StateStore) -> Result<()> {
         }
     }
 
-    info!(created, updated, skipped, path = %path.display(), "Glue config loaded");
-    Ok(())
+    info!(created, updated, skipped, left_out = problems.len(), path = %path.display(), "Glue config loaded");
+    Ok(problems)
 }
 
 #[derive(Copy, Clone)]

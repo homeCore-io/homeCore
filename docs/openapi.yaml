@@ -11032,10 +11032,10 @@ components:
       properties:
         id:
           type: string
-          description: Stable while the condition lasts — `wet:{device}`, `rule:{rule}:{device}`, `plugin:{plugin}:{topic}:{device}[:{key}]`, `automation:{automation}`.
+          description: Stable while the condition lasts — `wet:{device}`, `rule:{rule}:{device}`, `plugin:{plugin}:{topic}:{device}[:{key}]`, `automation:{automation}`, `config:{file}:{entry}`.
         kind:
           type: string
-          enum: [wet, smoke, carbon_monoxide, offline, jammed, low_battery, rule, plugin, automation, refused]
+          enum: [wet, smoke, carbon_monoxide, offline, jammed, low_battery, rule, plugin, automation, refused, config]
           description: |
             `automation`: an automation turned off because a device it used
             was removed. `key` is the automation's id and `device_id` the
@@ -11045,6 +11045,15 @@ components:
             own (another plugin's device, or a topic its login may not use).
             `plugin_id` and `device_id` are that plugin; it clears ten
             minutes after the last refusal.
+            `config`: an entry of homeCore's own config files left out when
+            the file was loaded (at start or on a hot reload) — a mode in
+            `modes.toml` or a helper in `glue.toml` whose id isn't
+            `core.<kind>_<name>`, a helper of an unknown type, or the whole
+            file when it doesn't parse. `key` is the file, `device_id` the
+            entry's id (empty for the whole file); the message names the fix
+            ("Use core.mode_away."). A warning, sent to `[alerts]
+            notify_channel` like the other built-in kinds; it clears when a
+            load no longer leaves the entry out. Added with the core-ids move.
         device_id:
           type: string
         rule_id:
@@ -11188,7 +11197,7 @@ components:
       properties:
         kind:
           type: string
-          enum: [wet, smoke, carbon_monoxide, offline, jammed, low_battery, rule, plugin, automation, refused]
+          enum: [wet, smoke, carbon_monoxide, offline, jammed, low_battery, rule, plugin, automation, refused, config]
         plugin_id:
           type: string
           description: |
@@ -11247,7 +11256,7 @@ components:
           readOnly: true
         kind:
           type: string
-          enum: [wet, smoke, carbon_monoxide, offline, jammed, low_battery, rule, plugin, automation, refused]
+          enum: [wet, smoke, carbon_monoxide, offline, jammed, low_battery, rule, plugin, automation, refused, config]
           description: Only this kind; every kind when left out.
         device_id:
           type: string

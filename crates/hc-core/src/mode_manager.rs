@@ -162,7 +162,7 @@ fn default_mode_day() -> ModeConfig {
 
 /// Every entry of `modes.toml` as written, valid or not: for changing the
 /// file without losing what is in it. Empty when the file does not yet exist.
-fn read_modes_file(path: &Path) -> Result<Vec<ModeConfig>> {
+pub(crate) fn read_modes_file(path: &Path) -> Result<Vec<ModeConfig>> {
     if !path.exists() {
         return Ok(vec![]);
     }
@@ -377,6 +377,8 @@ pub struct ModeManager {
     location: LocationConfig,
     modes_path: PathBuf,
     startup_delay_secs: u64,
+    /// Where what modes.toml's load leaves out is reported.
+    alerts: Option<crate::alerts::AlertsHandle>,
 }
 
 impl ModeManager {
@@ -395,6 +397,23 @@ impl ModeManager {
             location,
             modes_path,
             startup_delay_secs,
+            alerts: None,
+        }
+    }
+
+    /// Report the modes a load of modes.toml leaves out as alerts.
+    pub fn with_alerts(mut self, alerts: crate::alerts::AlertsHandle) -> Self {
+        self.alerts = Some(alerts);
+        self
+    }
+
+    /// Say what modes.toml's last load left out ([`crate::config_problems`]).
+    fn report_problems(&self) {
+        if let Some(a) = &self.alerts {
+            a.set_config_problems(
+                &crate::config_problems::file_name(&self.modes_path, "modes.toml"),
+                crate::config_problems::mode_problems(&self.modes_path),
+            );
         }
     }
 
@@ -410,6 +429,7 @@ impl ModeManager {
                 vec![]
             }
         };
+        self.report_problems();
 
         // Wait for plugins to connect and subscribe before publishing initial
         // mode states.  Without this delay, commands triggered by the initial
@@ -465,6 +485,7 @@ impl ModeManager {
                         }
                         Err(e) => warn!(error = %e, "ModeManager: reload parse error — keeping existing"),
                     }
+                    self.report_problems();
                 }
 
                 // ── Event bus: offset-change commands ─────────────────────
@@ -958,6 +979,44 @@ mod tests {
             on_offset_minutes: 0,
             off_offset_minutes: 0,
         }
+    }
+
+    /// The mode manager reports the modes modes.toml's load leaves out, and
+    /// that none are once the file is fixed.
+    #[tokio::test]
+    async fn a_mode_left_out_is_reported_until_fixed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("modes.toml");
+        ensure_default_modes(&path).unwrap();
+        let mut all = read_modes_file(&path).unwrap();
+        all.push(guest_mode_with_a_bare_id());
+        write_modes(&path, &all).unwrap();
+        let state = StateStore::open(
+            dir.path().join("state.redb").to_str().unwrap(),
+            dir.path().join("history.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let alerts = crate::alerts::AlertsHandle::new();
+        let manager = ModeManager::new(
+            EventBus::new(16),
+            EventBus::new(16),
+            state,
+            LocationConfig::default(),
+            path.clone(),
+            0,
+        )
+        .with_alerts(alerts.clone());
+        manager.report_problems();
+        let p = alerts.list_config_problems();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].entry, "mode_guest");
+        assert_eq!(p[0].fix, "use core.mode_guest");
+
+        all.retain(|m| m.id != "mode_guest");
+        write_modes(&path, &all).unwrap();
+        manager.report_problems();
+        assert!(alerts.list_config_problems().is_empty());
     }
 
     /// A mode left out for its id stays in `modes.toml` "to be fixed there":
