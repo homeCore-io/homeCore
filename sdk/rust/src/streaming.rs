@@ -389,10 +389,15 @@ impl StreamContext {
 
     async fn publish(&self, ev: Value) -> Result<()> {
         let bytes = serde_json::to_vec(&ev)?;
+        // Logged here as well as returned: plugins often drop the result of
+        // a progress line, and a failure must still leave a trace.
         self.client
             .publish(&self.stream_topic, QoS::AtLeastOnce, true, bytes)
             .await
-            .map_err(|e| anyhow!("publish stream event failed: {e}"))
+            .map_err(|e| {
+                tracing::warn!(topic = %self.stream_topic, error = %e, "Couldn't publish a stream event");
+                anyhow!("publish stream event failed: {e}")
+            })
     }
 }
 
@@ -422,18 +427,23 @@ pub(crate) async fn finalize_stream(
             "message": msg,
             "data": { "reason": "plugin_dropped_stream" },
         });
-        if let Ok(bytes) = serde_json::to_vec(&ev) {
-            let _ = client
-                .publish(stream_topic, QoS::AtLeastOnce, true, bytes)
-                .await;
+        let bytes = serde_json::to_vec(&ev).unwrap_or_default();
+        if let Err(e) = client
+            .publish(stream_topic, QoS::AtLeastOnce, true, bytes)
+            .await
+        {
+            tracing::warn!(topic = stream_topic, error = %e, "Couldn't send the stream's closing error");
         }
     }
 
     // Retained clear — an empty retained payload deletes the prior
     // retained event so late subscribers don't see a stale terminal.
-    let _ = client
+    if let Err(e) = client
         .publish(stream_topic, QoS::AtLeastOnce, true, Vec::<u8>::new())
-        .await;
+        .await
+    {
+        tracing::warn!(topic = stream_topic, error = %e, "Couldn't clear the stream's retained event");
+    }
 }
 
 #[cfg(test)]

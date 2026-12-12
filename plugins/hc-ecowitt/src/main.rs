@@ -233,9 +233,15 @@ async fn try_start(
         error!(error = %e, "Failed to publish plugin status");
     }
 
-    // Start SDK event loop (weather sensors are read-only — no commands).
+    // Start SDK event loop. Weather sensors are read-only: a command for one
+    // is answered at once with a refusal, never left unanswered.
+    let cmd_publisher = publisher.clone();
+    let on_command = move |device_id: String, _payload: serde_json::Value| {
+        let p = cmd_publisher.clone();
+        tokio::spawn(async move { registry::refuse_command(&p, &device_id).await });
+    };
     tokio::spawn(async move {
-        if let Err(e) = client.run_managed(|_device_id, _payload| {}, mgmt).await {
+        if let Err(e) = client.run_managed(on_command, mgmt).await {
             error!(error = %e, "SDK event loop exited with error");
         }
     });

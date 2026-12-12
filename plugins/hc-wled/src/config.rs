@@ -493,17 +493,30 @@ pub mod devices {
     }
 
     /// Add a controller. Its id is fixed from here on; adding one that is
-    /// there already (by id or address) is refused.
+    /// there already (by id or address) is refused — except an entry at the
+    /// same address whose `hc_id` isn't a MAC (an id from before 0.3, which
+    /// the plugin skips at start): that entry takes `hc_id` and keeps the
+    /// rest, so adding it again is how it is put right from the plugin's page.
     pub fn add(path: &str, hc_id: &str, host: &str, name: &str, area: Option<&str>) -> Result<()> {
         let mut doc = load(path)?;
         let l = list(&mut doc);
         if find(l, hc_id).is_some() {
             bail!("{hc_id} is already one of this plugin's controllers");
         }
-        if l.iter()
-            .any(|t| t.get("host").and_then(|v| v.as_str()) == Some(host))
-        {
-            bail!("{host} is already one of this plugin's controllers");
+        let at_host = l
+            .iter()
+            .position(|t| t.get("host").and_then(|v| v.as_str()) == Some(host));
+        if let Some(i) = at_host {
+            let t = l.get_mut(i).expect("found");
+            let listed_by_mac = t
+                .get("hc_id")
+                .and_then(|v| v.as_str())
+                .is_some_and(crate::identity::is_local_id);
+            if listed_by_mac {
+                bail!("{host} is already one of this plugin's controllers");
+            }
+            t.insert("hc_id", value(hc_id));
+            return save(path, &doc);
         }
         let mut t = Table::new();
         t.insert("host", value(host));
@@ -606,22 +619,27 @@ pub mod devices {
             .unwrap();
             add(
                 path,
-                "wled_garage",
+                "aabbccddeeff",
                 "192.168.1.80",
                 "Garage strip",
                 Some("garage"),
             )
             .unwrap();
             assert!(add(path, "wled_x", "192.168.1.80", "Again", None).is_err());
+            // The entry from before 0.3 at .74 (skipped at start: its hc_id
+            // isn't a MAC) is put right by adding the controller again; one
+            // listed by its MAC is not taken over.
+            add(path, "20e7c86ace04", "192.168.1.74", "Again", None).unwrap();
+            assert!(add(path, "20e7c86ace05", "192.168.1.74", "Third", None).is_err());
             update(
                 path,
-                "wled_garage",
+                "aabbccddeeff",
                 Some("192.168.1.81"),
                 Some(Some(15)),
                 Some(Some("app")),
             )
             .unwrap();
-            assert!(update(path, "wled_garage", None, None, Some(Some("cloud"))).is_err());
+            assert!(update(path, "aabbccddeeff", None, None, Some(Some("cloud"))).is_err());
             let cfg: crate::config::WledConfig =
                 toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
             assert_eq!(cfg.devices.len(), 2);
@@ -629,9 +647,11 @@ pub mod devices {
             assert_eq!(cfg.devices[1].poll_interval_secs, Some(15));
             assert_eq!(cfg.devices[1].catalog.as_deref(), Some("app"));
             assert_eq!(cfg.devices[1].area.as_deref(), Some("garage"));
-            assert!(remove(path, "wled_garage").unwrap());
-            assert!(!remove(path, "wled_garage").unwrap());
+            assert!(remove(path, "aabbccddeeff").unwrap());
+            assert!(!remove(path, "aabbccddeeff").unwrap());
             assert_eq!(cfg.devices[0].host, "192.168.1.74");
+            assert_eq!(cfg.devices[0].local_id, "20e7c86ace04");
+            assert_eq!(cfg.devices[0].name, "wled-6ace04", "its name is kept");
             let text = std::fs::read_to_string(path).unwrap();
             assert!(
                 text.contains("# my WLEDs") && text.contains("# half a minute"),

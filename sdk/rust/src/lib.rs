@@ -1034,11 +1034,12 @@ impl DevicePublisher {
         let topic_partial = device_topic(device_id, "state/partial")?;
         self.telemetry.forget_subscription(&topic_full);
         self.telemetry.forget_subscription(&topic_partial);
-        let _ = self.client.unsubscribe(&topic_full).await;
-        let _ = self.client.unsubscribe(&topic_partial).await;
-        let mut subs = self.subscriptions.lock().unwrap();
-        subs.remove(&topic_full);
-        subs.remove(&topic_partial);
+        {
+            let mut subs = self.subscriptions.lock().unwrap();
+            subs.remove(&topic_full);
+            subs.remove(&topic_partial);
+        }
+        unsubscribe_topics(&self.client, &[&topic_full, &topic_partial]).await?;
         Ok(())
     }
 
@@ -1061,8 +1062,8 @@ impl DevicePublisher {
     pub async fn unsubscribe_availability(&self, device_id: &str) -> Result<()> {
         let topic = device_topic(device_id, "availability")?;
         self.telemetry.forget_subscription(&topic);
-        let _ = self.client.unsubscribe(&topic).await;
         self.subscriptions.lock().unwrap().remove(&topic);
+        unsubscribe_topics(&self.client, &[&topic]).await?;
         Ok(())
     }
 
@@ -1085,8 +1086,8 @@ impl DevicePublisher {
     pub async fn unsubscribe_schema(&self, device_id: &str) -> Result<()> {
         let topic = device_topic(device_id, "schema")?;
         self.telemetry.forget_subscription(&topic);
-        let _ = self.client.unsubscribe(&topic).await;
         self.subscriptions.lock().unwrap().remove(&topic);
+        unsubscribe_topics(&self.client, &[&topic]).await?;
         Ok(())
     }
 
@@ -2193,11 +2194,12 @@ impl PluginClient {
         let topic_partial = device_topic(device_id, "state/partial")?;
         self.telemetry.forget_subscription(&topic_full);
         self.telemetry.forget_subscription(&topic_partial);
-        let _ = self.client.unsubscribe(&topic_full).await;
-        let _ = self.client.unsubscribe(&topic_partial).await;
-        let mut subs = self.subscriptions.lock().unwrap();
-        subs.remove(&topic_full);
-        subs.remove(&topic_partial);
+        {
+            let mut subs = self.subscriptions.lock().unwrap();
+            subs.remove(&topic_full);
+            subs.remove(&topic_partial);
+        }
+        unsubscribe_topics(&self.client, &[&topic_full, &topic_partial]).await?;
         debug!(device_id, "Unsubscribed from external device state");
         Ok(())
     }
@@ -2459,29 +2461,35 @@ impl PluginClient {
                             && parts[3] == "manage"
                             && parts[4] == "cmd"
                         {
-                            if let Ok(cmd) = serde_json::from_slice::<Value>(&p.payload) {
-                                // On its own task: an action that takes a minute (a
-                                // firmware install waiting for its controller to come
-                                // back) must not stop this loop — while it ran inline,
-                                // nothing else was read, not even keep-alives.
-                                let mgmt = mgmt.clone();
-                                let client = self.client.clone();
-                                tokio::spawn(async move {
-                                    let resp = dispatch_management_cmd(&mgmt, &client, &cmd).await;
-                                    let resp_topic = format!(
-                                        "homecore/plugins/{}/manage/response",
-                                        mgmt.plugin_id
-                                    );
-                                    let _ = client
-                                        .publish(
-                                            &resp_topic,
-                                            QoS::AtLeastOnce,
-                                            false,
-                                            serde_json::to_vec(&resp).unwrap_or_default(),
-                                        )
-                                        .await;
-                                });
-                            }
+                            let cmd = match serde_json::from_slice::<Value>(&p.payload) {
+                                Ok(cmd) => cmd,
+                                Err(e) => {
+                                    warn!(topic = %p.topic, error = %e, "Non-JSON management command; not answered");
+                                    continue;
+                                }
+                            };
+                            // On its own task: an action that takes a minute (a
+                            // firmware install waiting for its controller to come
+                            // back) must not stop this loop — while it ran inline,
+                            // nothing else was read, not even keep-alives.
+                            let mgmt = mgmt.clone();
+                            let client = self.client.clone();
+                            tokio::spawn(async move {
+                                let resp = dispatch_management_cmd(&mgmt, &client, &cmd).await;
+                                let resp_topic =
+                                    format!("homecore/plugins/{}/manage/response", mgmt.plugin_id);
+                                if let Err(e) = client
+                                    .publish(
+                                        &resp_topic,
+                                        QoS::AtLeastOnce,
+                                        false,
+                                        serde_json::to_vec(&resp).unwrap_or_default(),
+                                    )
+                                    .await
+                                {
+                                    warn!(topic = %resp_topic, error = %e, "Couldn't send a management command's answer");
+                                }
+                            });
                         }
                     }
                 }
@@ -2789,6 +2797,22 @@ pub(crate) fn spawn_heartbeat(
             last_sent = Some(tokio::time::Instant::now());
         }
     });
+}
+
+/// Unsubscribe from each of `topics`, trying them all; the first failure
+/// comes back as an error naming its topic (the caller has already stopped
+/// tracking them, so a reconnect doesn't restore them either way).
+pub(crate) async fn unsubscribe_topics(client: &AsyncClient, topics: &[&str]) -> Result<()> {
+    let mut first: Option<anyhow::Error> = None;
+    for topic in topics {
+        if let Err(e) = client.unsubscribe(*topic).await {
+            warn!(topic, error = %e, "Couldn't unsubscribe");
+            first.get_or_insert_with(|| {
+                anyhow::Error::new(e).context(format!("unsubscribe {topic} failed"))
+            });
+        }
+    }
+    first.map_or(Ok(()), Err)
 }
 
 /// The topic for `kind` (`state`, `cmd`, …) of a device:
@@ -3466,6 +3490,28 @@ mod registration_tests {
         assert!(p.subscribe_commands("hue_abc").await.is_err());
         assert!(p.unregister_device("plugin.hue", "hue_abc").await.is_err());
         assert!(rx.try_recv().is_err());
+    }
+
+    /// An unsubscribe the client can't send is an error the plugin sees, not
+    /// an `Ok` — and the topics are no longer tracked, so a reconnect doesn't
+    /// bring them back.
+    #[tokio::test]
+    async fn a_failed_unsubscribe_is_an_error() {
+        let (tx, rx) = flume::unbounded();
+        let mut p = DevicePublisher::test_instance("plugin.thermostat");
+        p.client = AsyncClient::from_senders(tx);
+        p.subscribe_state("lutron.10").await.unwrap();
+        p.subscribe_availability("lutron.10").await.unwrap();
+        p.subscribe_schema("lutron.10").await.unwrap();
+        drop(rx); // the event loop is gone
+        let err = p.unsubscribe_state("lutron.10").await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("homecore/devices/lutron/10/state"),
+            "{err:#}"
+        );
+        assert!(p.unsubscribe_availability("lutron.10").await.is_err());
+        assert!(p.unsubscribe_schema("lutron.10").await.is_err());
+        assert!(p.subscriptions.lock().unwrap().is_empty());
     }
 
     /// A snapshot from before ids carried their instance loses those ids,

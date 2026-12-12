@@ -1,6 +1,6 @@
 //! Dynamic device registry — auto-registers devices with homeCore on first sight.
 
-use plugin_sdk_rs::DevicePublisher;
+use plugin_sdk_rs::{CommandResult, DevicePublisher};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::path::Path;
@@ -176,8 +176,40 @@ fn remove_dead_snapshot(config_path: &str) {
     }
 }
 
+/// What a command for one of this plugin's devices gets: Ecowitt sensors
+/// only report, so there is nothing to set. Said at once on the device's
+/// `cmd/result`, rather than the command waiting unanswered until homeCore
+/// gives up on it.
+pub fn command_refusal() -> CommandResult {
+    CommandResult::failed(
+        "read_only",
+        "Ecowitt sensors only report readings; there is nothing to set on them.",
+    )
+}
+
+/// Refuse a command for `device_id` (see [`command_refusal`]).
+pub async fn refuse_command(publisher: &DevicePublisher, device_id: &str) {
+    warn!(
+        device_id,
+        "Command for an Ecowitt device refused: its readings can't be set"
+    );
+    if let Err(e) = publisher
+        .publish_command_result(device_id, &command_refusal())
+        .await
+    {
+        warn!(device_id, error = %e, "Couldn't answer a command");
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_command_is_refused_as_read_only() {
+        let r = serde_json::to_value(super::command_refusal()).unwrap();
+        assert_eq!(r["ok"], false, "{r}");
+        assert_eq!(r["code"], "read_only", "{r}");
+    }
+
     use super::*;
 
     /// The house's ecowitt devices' local ids
