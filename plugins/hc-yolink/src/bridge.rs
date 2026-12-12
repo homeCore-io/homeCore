@@ -739,9 +739,25 @@ fn said(e: &anyhow::Error) -> String {
             "The hub is busy ({}) — too many requests to it in a minute; try again shortly",
             a.code
         ),
-        Some(a) => format!("YoLink said no ({}: {})", a.code, a.desc),
-        None => format!("The hub didn't answer: {e}"),
+        Some(a) if a.is_token_refused() || ApiError::kind_of(&a.code) == "auth_failed" => format!(
+            "YoLink refused the sign-in ({}: {}) — check the Client ID and Secret under Configuration",
+            a.code,
+            a.words()
+        ),
+        Some(a) => format!("YoLink said no ({}: {})", a.code, a.words()),
+        None => format!("The hub didn't answer: {e:#}"),
     }
+}
+
+/// The YoLink code a [`said`] message carries: `(020104` → `020104`.
+fn code_in(e: &str) -> Option<&str> {
+    e.match_indices('(').find_map(|(i, _)| {
+        let rest = &e[i + 1..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        (end >= 3).then(|| &rest[..end])
+    })
 }
 
 /// The attributes a command sets, without homeCore's own metadata
@@ -760,8 +776,11 @@ fn operation_of(cmd: &Value) -> String {
 
 /// A failure's kind, for `plugin_command_result`.
 pub fn error_code(e: &str) -> &'static str {
+    if let Some(code) = code_in(e) {
+        return ApiError::kind_of(code);
+    }
     let l = e.to_ascii_lowercase();
-    if l.contains("000201") || l.contains("couldn't reach") {
+    if l.contains("couldn't reach") {
         "unreachable"
     } else if l.contains("busy") || l.contains("020104") || l.contains("010301") {
         "rate_limited"
@@ -1066,7 +1085,7 @@ mod tests {
         );
         assert_eq!(
             error_code("YoLink said no (010200: params is not valid)"),
-            "rejected"
+            "invalid_params"
         );
     }
 
@@ -1174,5 +1193,42 @@ mod tests {
         }
         .into();
         assert_eq!(error_code(&said(&e)), "unreachable");
+    }
+
+    /// Every documented code is in words, and its kind reaches cmd/result.
+    #[test]
+    fn api_codes_are_said_plainly() {
+        let said_of = |code: &str| {
+            said(
+                &ApiError {
+                    code: code.into(),
+                    desc: String::new(),
+                }
+                .into(),
+            )
+        };
+        let s = said_of("010203");
+        assert_eq!(
+            s,
+            "YoLink said no (010203: this device doesn't support that command)"
+        );
+        assert_eq!(error_code(&s), "unsupported");
+        let s = said_of("010102");
+        assert!(s.starts_with("YoLink refused the sign-in (010102"), "{s}");
+        assert_eq!(error_code(&s), "auth_failed");
+        assert_eq!(error_code(&said_of("010200")), "invalid_params");
+        assert_eq!(error_code(&said_of("010301")), "rate_limited");
+        assert_eq!(error_code(&said_of("020101")), "not_found");
+        assert_eq!(error_code(&said_of("010000")), "unavailable");
+        // An unknown code keeps YoLink's own words.
+        let s = said(
+            &ApiError {
+                code: "123456".into(),
+                desc: "Something new".into(),
+            }
+            .into(),
+        );
+        assert_eq!(s, "YoLink said no (123456: Something new)");
+        assert_eq!(error_code(&s), "rejected");
     }
 }
