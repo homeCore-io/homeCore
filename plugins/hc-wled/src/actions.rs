@@ -202,6 +202,19 @@ fn backup_file(rt: &Runtime, dev: &DeviceConfig, name: &str) -> Result<std::path
         .join(name))
 }
 
+/// A per-controller read's answer: ok when every controller answered, else an
+/// error naming those that didn't (with what was read from the rest).
+fn refreshed(devices: serde_json::Map<String, Value>, failed: Vec<String>) -> Option<Value> {
+    if failed.is_empty() {
+        return Some(json!({ "status": "ok", "devices": devices }));
+    }
+    Some(json!({
+        "status": "error",
+        "error": format!("couldn't read {}", failed.join(", ")),
+        "devices": devices,
+    }))
+}
+
 /// A kept backup: missing, unreadable and damaged each said as such.
 fn read_backup(path: &std::path::Path, name: &str) -> Result<Value, String> {
     let bytes = std::fs::read(path).map_err(|e| {
@@ -431,48 +444,64 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                     let client = WledClient::new(&d.host);
                     let (effects, palettes) =
                         futures_util::join!(client.get_effect_names(), client.get_palette_names());
-                    (d, effects.ok(), palettes.ok())
+                    (d, effects, palettes)
                 }))
                 .await;
 
             let mut per_device = serde_json::Map::new();
+            let mut failed = Vec::new();
             for (d, effects, palettes) in results {
+                let mut why = Vec::new();
+                for (what, e) in [
+                    ("effects", effects.as_ref().err()),
+                    ("palettes", palettes.as_ref().err()),
+                ] {
+                    if let Some(e) = e {
+                        warn!(host = %d.host, error = %e, "couldn't read its {what}");
+                        why.push(format!("{what}: {e}"));
+                    }
+                }
+                if !why.is_empty() {
+                    failed.push(format!("{} ({})", d.device_id, why.join("; ")));
+                }
                 per_device.insert(
                     d.device_id.clone(),
                     json!({
                         "host": d.host,
-                        "effects": effects,
-                        "palettes": palettes,
+                        "effects": effects.ok(),
+                        "palettes": palettes.ok(),
+                        "errors": why,
                     }),
                 );
             }
-            Some(json!({
-                "status": "ok",
-                "devices": per_device,
-            }))
+            refreshed(per_device, failed)
         }
         "refresh_presets" => {
             let results =
                 futures_util::future::join_all(rt.cfg.devices.iter().map(|d| async move {
                     let client = WledClient::new(&d.host);
-                    (d, client.get_presets().await.ok())
+                    (d, client.get_presets().await)
                 }))
                 .await;
 
             let mut per_device = serde_json::Map::new();
+            let mut failed = Vec::new();
             for (d, presets) in results {
+                let error = presets.as_ref().err().map(|e| {
+                    warn!(host = %d.host, error = %e, "couldn't read its presets");
+                    failed.push(format!("{} ({e})", d.device_id));
+                    e.to_string()
+                });
                 per_device.insert(
                     d.device_id.clone(),
                     json!({
                         "host": d.host,
-                        "presets": presets,
+                        "presets": presets.ok(),
+                        "error": error,
                     }),
                 );
             }
-            Some(json!({
-                "status": "ok",
-                "devices": per_device,
-            }))
+            refreshed(per_device, failed)
         }
         "reboot" => {
             // `host` narrows it to one device, named by its address or its
