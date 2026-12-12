@@ -363,20 +363,8 @@ impl Bridge {
             Effect::Register(entry) => {
                 async {
                     let id = p.device_id(&entry.id)?;
-                    // TRANSITION(plugin-identity): the id it had before ids
-                    // carried the instance; core moves it, rules and history
-                    // included.
-                    let hardware = plugin_sdk_rs::DeviceHardware::new()
-                        .previously(config::previous_id(&entry.id));
-                    p.register_device_detailed(
-                        &id,
-                        &entry.name,
-                        Some("thermostat"),
-                        None,
-                        None,
-                        Some(&hardware),
-                    )
-                    .await?;
+                    p.register_device_full(&id, &entry.name, Some("thermostat"), None, None)
+                        .await?;
                     // Retained: a client connecting later still knows what this
                     // device's attributes mean and which commands it takes.
                     crate::schema::publish(p, &id, entry.kind()).await?;

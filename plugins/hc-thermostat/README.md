@@ -10,11 +10,11 @@ Each thermostat runs **an AC, a heater or a fan** (its `kind`): an AC or a fan
 cools (modes Cool and Off), a heater heats (Heat and Off). It is a `thermostat`
 device, `<instance>.<id>` (`thermostat.office_ac`).
 
-Its id used to be `thermostat_<id>`; the first time the plugin registers it
-after the update, homeCore moves it to the new id with its rules and history.
 A thermostat's sensors and switch are other plugins' devices, named in the
-settings by their ids: when those plugins move to new ids, the ids here have
-to be changed by hand (the plugin does not follow other plugins' renames yet).
+settings by their full device ids (`yolink.d88b4c01000413df`, `zwave.38`). One
+named by anything else (an id without its plugin's instance) is never heard
+from: the plugin page says which with a notice, and `set_sensors` and
+`set_actuator` refuse it.
 
 ## Its screens
 
@@ -132,8 +132,8 @@ The target and the mode are attribute writes: `{"setpoint": 21.5}`,
 { "action": "set_hysteresis", "value": 1.0 }
 { "action": "set_aggregation", "value": "max" }
 { "action": "set_short_cycle", "min_on_secs": 180, "min_off_secs": 300 }
-{ "action": "set_sensors", "sensor_ids": ["yolink_a", "yolink_b"] }
-{ "action": "set_actuator", "device_id": "zwave_39" }
+{ "action": "set_sensors", "sensor_ids": ["yolink.d88b4c01000413df", "yolink.d88b4c01000bbe76"] }
+{ "action": "set_actuator", "device_id": "zwave.39" }
 { "action": "recalculate" }
 ```
 
@@ -188,12 +188,12 @@ takes effect without a reload action (`reload_config` is gone).
 id                  = "office_ac"          # becomes thermostat.office_ac; a-z, 0-9, _ and -, at most 64
 name                = "Office AC Thermostat"
 kind                = "ac"                 # ac | heater | fan; absent: heat → heater, else ac
-sensor_device_ids   = ["yolink_office"]
+sensor_device_ids   = ["yolink.d88b4c01000413df"]
 aggregation         = "average"            # average | min | max
 setpoint            = 20.0                 # °C (68 °F is 20 °C)
 hysteresis          = 1.0                  # °C, split either side (max 5)
 mode                = "cool"
-actuator_device_id  = "zwave_38"
+actuator_device_id  = "zwave.38"
 min_on_secs         = 180                  # max 3600
 min_off_secs        = 300
 # max_run_secs        = 14400              # absent: 4 h for a heater, none otherwise
