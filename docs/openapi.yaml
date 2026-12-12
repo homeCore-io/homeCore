@@ -10198,14 +10198,17 @@ paths:
         - `state.redb` — device registry, rules, scenes, areas, users
         - `history.db` — time-series history (SQLite)
         - `config/homecore.toml`, `config/modes.toml`,
-          `config/mode_definitions.json` (each optional)
+          `config/mode_definitions.json`, `config/glue.toml` (virtual
+          devices; each optional)
         - `rules/*.ron` (and legacy `*.toml`)
         - `plugins/<plugin_id>/config.toml` for each registered plugin
           (optional per plugin)
         - `calendars/*` — the calendars rules check
 
-        Not included: the audit log (`audit.db`). The archive is built whole
-        in memory before the first byte is sent, so allow it time.
+        Not included: the audit log (`audit.db`). The archive is written to a
+        temporary file beside the kept backups before the first byte is sent
+        (so allow it time, and disk for it), then streamed with a
+        `Content-Length`.
 
         Plugin configs are keyed by plugin id, not absolute path, so a backup
         taken on host A restores correctly on host B.
@@ -10308,7 +10311,7 @@ paths:
             type: string
       responses:
         "200":
-          description: Zip archive, as `POST /system/backup` makes
+          description: Zip archive, as `POST /system/backup` makes, streamed from its file
           content:
             application/zip:
               schema:
@@ -10320,6 +10323,12 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           description: No such backup
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: The backup is there but could not be read
           content:
             application/json:
               schema:
