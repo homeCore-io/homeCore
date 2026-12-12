@@ -132,13 +132,16 @@ pub fn spawn_per_device(rt: crate::runtime::Runtime) {
                                     .get_state_info()
                                     .await
                                 {
-                                    let _ = rt
+                                    if let Err(e) = rt
                                         .publisher
                                         .publish_state_partial(
                                             &dev.device_id,
                                             &crate::state::attributes(&st, info.as_ref()),
                                         )
-                                        .await;
+                                        .await
+                                    {
+                                        warn!(hc_id = %dev.device_id, error = %e, "couldn't publish the state after a restart");
+                                    }
                                 }
                             }
                         }

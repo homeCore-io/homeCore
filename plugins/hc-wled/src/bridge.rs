@@ -49,7 +49,9 @@ pub async fn run(rt: Runtime, mut cmd_rx: mpsc::Receiver<(String, Value)>) {
                 "not_found",
                 "This WLED isn't one the plugin looks after any more.",
             );
-            let _ = rt.publisher.publish_command_result(&hc_id, &said).await;
+            if let Err(e) = rt.publisher.publish_command_result(&hc_id, &said).await {
+                warn!(hc_id, error = %e, "couldn't answer the command");
+            }
             continue;
         };
         let rt = rt.clone();
@@ -664,10 +666,13 @@ async fn run_websocket(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
             Ok(mut ws) => {
                 info!(hc_id = %dev.device_id, "WebSocket connected");
                 rt.mark(&dev, true).await;
-                let _ = rt
+                if let Err(e) = rt
                     .publisher
                     .publish_state_partial(&dev.device_id, &json!({ "connection": "push" }))
-                    .await;
+                    .await
+                {
+                    warn!(hc_id = %dev.device_id, error = %e, "couldn't publish the connection");
+                }
                 let mut live = Live::new(WS_PING_EVERY, WS_SILENT_AFTER);
                 let why = loop {
                     let text = match live.next_text(&mut ws).await {
@@ -693,19 +698,25 @@ async fn run_websocket(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
             }
             Err(e) => {
                 debug!(hc_id = %dev.device_id, error = %e, "WebSocket connect failed; polling");
-                let _ = rt
+                if let Err(e) = rt
                     .publisher
                     .publish_state_partial(&dev.device_id, &json!({ "connection": "poll" }))
-                    .await;
+                    .await
+                {
+                    warn!(hc_id = %dev.device_id, error = %e, "couldn't publish the connection");
+                }
                 match client.get_state_info().await {
                     Ok((st, info)) => {
-                        let _ = rt
+                        if let Err(e) = rt
                             .publisher
                             .publish_state_partial(
                                 &dev.device_id,
                                 &state::attributes(&st, info.as_ref()),
                             )
-                            .await;
+                            .await
+                        {
+                            warn!(hc_id = %dev.device_id, error = %e, "Failed to publish polled state");
+                        }
                         rt.mark(&dev, true).await;
                     }
                     Err(_) => {

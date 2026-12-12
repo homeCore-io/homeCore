@@ -91,7 +91,9 @@ impl Runtime {
     /// Say whether `dev` answered: its availability, and the plugin-page
     /// warning listing the controllers that do not.
     pub async fn mark(&self, dev: &DeviceConfig, online: bool) {
-        let _ = self.publisher.set_available(&dev.device_id, online).await;
+        if let Err(e) = self.publisher.set_available(&dev.device_id, online).await {
+            warn!(hc_id = %dev.device_id, online, error = %e, "couldn't publish availability");
+        }
         if online {
             self.not_answering.answered(&dev.device_id);
         } else {
@@ -192,7 +194,9 @@ impl Runtime {
             .get(hc_id)
             .map(|s| s.attributes());
         if let Some(a) = attrs {
-            let _ = self.publisher.publish_state_partial(hc_id, &a).await;
+            if let Err(e) = self.publisher.publish_state_partial(hc_id, &a).await {
+                warn!(hc_id, error = %e, "couldn't publish the firmware status");
+            }
         }
         self.publish_alerts(hc_id).await;
     }

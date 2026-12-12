@@ -284,8 +284,9 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
         // nothing.
         "republish_devices" => {
             let mut republished = 0usize;
+            let mut failed: Vec<String> = Vec::new();
             for dev in &rt.cfg.devices {
-                if rt
+                if let Err(e) = rt
                     .publisher
                     .register_device_full(
                         &dev.device_id,
@@ -295,19 +296,34 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                         Some(crate::schema::capabilities()),
                     )
                     .await
-                    .is_err()
                 {
+                    warn!(hc_id = %dev.device_id, error = %e, "couldn't republish the registration");
+                    failed.push(dev.device_id.clone());
                     continue;
                 }
-                let _ = rt
+                if let Err(e) = rt
                     .publisher
                     .register_device_schema_json(&dev.device_id, &rt.schema_for(&dev.device_id))
-                    .await;
+                    .await
+                {
+                    warn!(hc_id = %dev.device_id, error = %e, "couldn't republish the schema");
+                    failed.push(dev.device_id.clone());
+                    continue;
+                }
                 rt.wake(&dev.device_id);
                 republished += 1;
             }
             info!(republished, "Republished device registrations and schemas");
-            Some(json!({ "status": "ok", "republished": republished }))
+            if failed.is_empty() {
+                Some(json!({ "status": "ok", "republished": republished }))
+            } else {
+                Some(json!({
+                    "status": "error",
+                    "error": format!("couldn't republish {}", failed.join(", ")),
+                    "republished": republished,
+                    "failed": failed,
+                }))
+            }
         }
         "discover_devices" => {
             // PRIMARY: mDNS browse for `_wled._tcp.local.` — finds every WLED
