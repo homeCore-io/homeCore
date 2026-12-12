@@ -25,7 +25,7 @@ use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// The scope commanding a device takes (`DevicesCommand` in core accepts it,
 /// or `devices:write`, which also lets a key rename and delete devices).
@@ -98,6 +98,7 @@ pub async fn send(
     if status.is_success() {
         return Outcome::Sent;
     }
+    // Only for the words of the failure, which is reported either way.
     let body = res.text().await.unwrap_or_default();
     let said = serde_json::from_str::<Value>(&body)
         .ok()
@@ -110,9 +111,35 @@ pub async fn send(
     }
 }
 
+/// The HTTP client for homeCore's API, with [`REQUEST_TIMEOUT`]. It falls
+/// back (said at error) to a plain one, which only fails the same way.
+pub fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .unwrap_or_else(|e| {
+            error!(error = %e, "Couldn't build the HTTP client; using a plain one");
+            reqwest::Client::new()
+        })
+}
+
 enum Job {
     Send { actuator: String, payload: Value },
-    Drain(oneshot::Sender<()>),
+    /// Answered with how many commands are kept unsent for want of access.
+    Drain(oneshot::Sender<usize>),
+}
+
+/// How waiting for the queue went.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Drained {
+    /// Everything was tried.
+    Done,
+    /// Everything was tried; these many are kept for want of access.
+    Kept(usize),
+    /// Still sending at the timeout.
+    TimedOut,
+    /// The sending task has stopped.
+    Gone,
 }
 
 /// The handle the bridge holds: queue a command, wait for the queue to empty
@@ -140,10 +167,7 @@ impl Switcher {
     ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let notice = Arc::new(Mutex::new(None));
-        let http = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .unwrap_or_default();
+        let http = http_client();
         let task = Task {
             http,
             access,
@@ -159,17 +183,47 @@ impl Switcher {
 
     /// Queue a command to a switch.
     pub fn command(&self, actuator: &str, payload: Value) {
-        let _ = self.tx.send(Job::Send {
+        let job = Job::Send {
             actuator: actuator.to_string(),
             payload,
-        });
+        };
+        if self.tx.send(job).is_err() {
+            // The sending task is gone (it only ends when this handle does,
+            // or by a panic): nothing can switch. The controller keeps the
+            // command unconfirmed and its alert up.
+            error!(actuator, "The switch sender has stopped; command not sent");
+        }
     }
 
     /// Wait until everything queued so far has been tried, or `timeout`.
-    pub async fn drain(&self, timeout: Duration) {
+    /// Says (at error) what may not have reached homeCore: stopping is the
+    /// last chance to send a heater's OFF.
+    pub async fn drain(&self, timeout: Duration) -> Drained {
         let (tx, rx) = oneshot::channel();
-        if self.tx.send(Job::Drain(tx)).is_ok() {
-            let _ = tokio::time::timeout(timeout, rx).await;
+        if self.tx.send(Job::Drain(tx)).is_err() {
+            error!("The switch sender has stopped; queued commands may not have been sent");
+            return Drained::Gone;
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(0)) => Drained::Done,
+            Ok(Ok(kept)) => {
+                error!(
+                    commands = kept,
+                    "Stopping with switch commands kept for want of REST access; they are not sent"
+                );
+                Drained::Kept(kept)
+            }
+            Ok(Err(_)) => {
+                error!("The switch sender stopped while sending; commands may not have been sent");
+                Drained::Gone
+            }
+            Err(_) => {
+                error!(
+                    waited_ms = timeout.as_millis() as u64,
+                    "Switch commands still being sent when stopping; they may not arrive"
+                );
+                Drained::TimedOut
+            }
         }
     }
 
@@ -201,7 +255,8 @@ impl Task {
             tokio::select! {
                 job = rx.recv() => match job {
                     Some(Job::Send { actuator, payload }) => self.command(actuator, payload).await,
-                    Some(Job::Drain(done)) => { let _ = done.send(()); }
+                    // Whoever asked may have stopped waiting: nothing to tell.
+                    Some(Job::Drain(done)) => { let _ = done.send(self.kept.len()); }
                     None => break,
                 },
                 changed = self.access.changed(), if access_open => {
@@ -543,7 +598,11 @@ mod tests {
         sw.command("zwave.40", json!({"on": true}));
         // The later command to the same switch replaces the earlier one.
         sw.command("zwave.39", json!({"on": false}));
-        sw.drain(Duration::from_secs(2)).await;
+        assert_eq!(
+            sw.drain(Duration::from_secs(2)).await,
+            Drained::Kept(2),
+            "stopping now would say two are unsent"
+        );
         assert!(
             seen.lock().unwrap().is_empty(),
             "nothing goes without a key"
