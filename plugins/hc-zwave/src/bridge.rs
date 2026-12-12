@@ -156,6 +156,14 @@ impl Shared {
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(256);
         let names = CodeNames::load(CodeNames::path_for(config_path, publisher.plugin_id()));
+        if let Some(why) = names.problem() {
+            notices.raise(
+                PluginNotice::warning("code_names_unreadable", why.to_string()).with_remedy(
+                    "Who each lock code is for has to be named again on the Codes tab. The \
+                     codes themselves are on the locks and unaffected.",
+                ),
+            );
+        }
         Arc::new(Self {
             cfg,
             client: ZwClient::new(),
@@ -962,7 +970,9 @@ pub async fn forget_node(s: &Shared, node_id: u32) -> Result<()> {
     let device_id = s.device_id(node_id);
     s.net().nodes.remove(&node_id);
     s.translator.forget_node(node_id);
-    s.names.forget_node(node_id);
+    if let Err(e) = s.names.forget_node(node_id).await {
+        warn!(node_id, error = %e, "The node's code names were not forgotten on disk");
+    }
     s.cleaned
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1197,7 +1207,9 @@ async fn on_value(s: &Arc<Shared>, node_id: u32, args: &Value) -> Result<()> {
             a.new_value.as_u64(),
         ) {
             if s.names.of(node_id).contains_key(&slot) {
-                s.names.set(node_id, slot, None);
+                if let Err(e) = s.names.set(node_id, slot, None).await {
+                    warn!(node_id, slot, error = %e, "A cleared code's name was not forgotten on disk");
+                }
                 republish_schema(s, node_id).await;
             }
         }

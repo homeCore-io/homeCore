@@ -113,7 +113,8 @@ name and room step writes `node.set_name` / `node.set_location`.
 
 Alert `overload` (current state, per device). A jammed lock is homeCore's own
 "Jammed" alert, from the shared `jammed` attribute, not one of this plugin's.
-Notices `not_configured`, `server_unreachable`.
+Notices `not_configured`, `server_unreachable`, `code_names_unreadable` (the
+code-names file could not be read; it is set aside, never overwritten).
 
 ## Signal
 

@@ -144,7 +144,14 @@ async fn try_start(
     let notices = client.notices();
     let (cmd_tx, cmd_rx) = mpsc::channel::<(String, serde_json::Value)>(256);
 
-    let shared = bridge::Shared::new(cfg.clone(), config_path, publisher, notices.clone());
+    // It reads the code names from disk: off the runtime.
+    let shared = {
+        let (cfg, config_path, notices) = (cfg.clone(), config_path.to_string(), notices.clone());
+        tokio::task::spawn_blocking(move || {
+            bridge::Shared::new(cfg, &config_path, publisher, notices)
+        })
+        .await?
+    };
 
     let for_handler = shared.clone();
     let mgmt = client

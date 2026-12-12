@@ -550,8 +550,13 @@ async fn set_user_code(s: &Shared, node_id: u32, cmd: &Value) -> Value {
         None => {}
     }
     if person.is_some() || cmd.get("code").is_some() {
-        s.names.set(node_id, slot, person);
+        let kept = s.names.set(node_id, slot, person).await;
         bridge::republish_schema(s, node_id).await;
+        if let Err(e) = kept {
+            return err(format!(
+                "Code {slot} is as asked on the lock, but who it is for: {e}"
+            ));
+        }
     }
     ok(json!({ "slot": slot, "name": person }))
 }
@@ -572,9 +577,12 @@ async fn clear_user_code(s: &Shared, node_id: u32, slot: u32) -> Value {
     match bridge::set_value(s, node_id, &w).await {
         Ok(()) => {
             note_slot(s, node_id, slot, 0);
-            s.names.set(node_id, slot, None);
+            let kept = s.names.set(node_id, slot, None).await;
             bridge::republish_schema(s, node_id).await;
-            ok(json!({ "slot": slot }))
+            match kept {
+                Ok(()) => ok(json!({ "slot": slot })),
+                Err(e) => err(format!("Code {slot} is cleared on the lock, but {e}")),
+            }
         }
         Err(e) => err(code_error(&e)),
     }
@@ -1243,16 +1251,16 @@ mod tests {
     fn a_code_sent_as_a_number_is_refused_not_ignored() {
         let s = shared();
         s.net.lock().unwrap().nodes.insert(46, lock_node());
-        s.names.set(46, 1, Some("Family"));
-        let r = tokio::runtime::Builder::new_current_thread()
+        let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .unwrap()
-            .block_on(set_user_code(
-                &s,
-                46,
-                &json!({ "slot": 1, "code": 16180339, "person": "Cleaner" }),
-            ));
+            .unwrap();
+        rt.block_on(s.names.set(46, 1, Some("Family"))).unwrap();
+        let r = rt.block_on(set_user_code(
+            &s,
+            46,
+            &json!({ "slot": 1, "code": 16180339, "person": "Cleaner" }),
+        ));
         assert_eq!(r["status"], "error", "{r}");
         assert!(!r.to_string().contains("16180339"));
         assert_eq!(s.names.of(46).get(&1).map(String::as_str), Some("Family"));
