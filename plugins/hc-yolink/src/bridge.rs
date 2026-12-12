@@ -47,6 +47,9 @@ use crate::yolink::types::{is_device_unreachable, ApiError, DeviceInfo, YolinkRe
 /// [`SWEEP_EVERY`].
 const SWEEP_SETTLE: Duration = Duration::from_secs(20);
 const SWEEP_EVERY: Duration = Duration::from_secs(600);
+/// A report from a device not in the list reads the list again, at most
+/// this often.
+const STRANGER_EVERY: Duration = Duration::from_secs(120);
 /// How often the silence watcher looks.
 const WATCH_EVERY: Duration = Duration::from_secs(60);
 
@@ -76,6 +79,12 @@ pub struct Registry {
     pub metering: BTreeSet<String>,
     /// The hub, when the list includes it.
     pub hub: Option<DeviceInfo>,
+    /// Listed, but not bridged (the hub, kinds not supported): a report
+    /// from one is not a sign of a new device.
+    pub not_bridged: HashSet<String>,
+    /// Reported but not listed, and the list already read again for them;
+    /// forgotten at each hourly inventory.
+    pub strangers: HashSet<String>,
     pub inventoried: bool,
 }
 
@@ -103,6 +112,8 @@ pub struct Shared {
     pub poll_now: Notify,
     pub rescan: Notify,
     sweep: Notify,
+    /// A report from a device the list did not have: one just paired.
+    stranger: Notify,
     store: PathBuf,
 }
 
@@ -143,6 +154,7 @@ impl Shared {
             poll_now: Notify::new(),
             rescan: Notify::new(),
             sweep: Notify::new(),
+            stranger: Notify::new(),
             store,
         })
     }
@@ -207,7 +219,18 @@ impl Shared {
         let (hc_id, fx, learnt) = {
             let mut reg = self.registry();
             let Some(dev) = reg.devices.get_mut(yl_id) else {
-                debug!(device_id = %yl_id, "Report for a device not in the hub's list, ignoring");
+                if reg.not_bridged.contains(yl_id) {
+                    trace!(device_id = %yl_id, "Report from a device this plugin does not bridge");
+                } else if !reg.strangers.insert(yl_id.to_string()) {
+                    // Already asked for; the list did not have it. Asked
+                    // again after the next hourly inventory.
+                    debug!(device_id = %yl_id, "Report from a device the hub does not list, ignoring");
+                } else {
+                    // Most likely one just paired: read the list now rather
+                    // than at the next hourly inventory.
+                    info!(device_id = %yl_id, "Report from a device not in the hub's list; reading the list again");
+                    self.stranger.notify_one();
+                }
                 return;
             };
             let Some(r) = read(&dev.kind, &dev.caps, data) else {
@@ -339,14 +362,17 @@ impl Shared {
         let mut renamed = Vec::new();
         {
             let mut reg = self.registry();
+            reg.not_bridged.clear();
             for info in list {
                 let kind = DeviceKind::from_yolink_type(&info.device_type);
                 if kind == DeviceKind::Hub {
+                    reg.not_bridged.insert(info.device_id.clone());
                     reg.hub = Some(info);
                     continue;
                 }
                 if !kind.is_supported() {
                     debug!(device_type = %info.device_type, "Skipping unsupported device type");
+                    reg.not_bridged.insert(info.device_id.clone());
                     continue;
                 }
                 let id = info.device_id.clone();
@@ -404,10 +430,22 @@ impl Shared {
             };
             // Names this kind no longer publishes, removed from homeCore.
             if let Some(gone) = crate::schema::retired_state(&kind) {
-                let _ = self.publisher.publish_state_partial(&hc_id, &gone).await;
+                if let Err(e) = self.publisher.publish_state_partial(&hc_id, &gone).await {
+                    warn!(hc_id, error = %e, "Could not clear the names this kind no longer uses");
+                }
             }
             if let Err(e) = self.publisher.subscribe_commands(&hc_id).await {
                 warn!(hc_id, error = %e, "Failed to subscribe commands");
+            }
+        }
+        // One found after startup (just paired) is read now, not at the
+        // next hourly poll. At startup the first poll does it.
+        if !first {
+            for id in &fresh {
+                let info = self.registry().devices.get(id).map(|d| d.info.clone());
+                if let Some(info) = info {
+                    self.poll_one(id, &info).await;
+                }
             }
         }
 
@@ -844,16 +882,30 @@ pub async fn poll_loop(s: Arc<Shared>) {
     let mut inv = tokio::time::interval(s.opts.inventory_interval);
     inv.tick().await;
     let mut last_sweep: Option<Instant> = None;
+    let mut last_stranger: Option<Instant> = None;
     loop {
         tokio::select! {
+            _ = s.stranger.notified() => {
+                // At most once per STRANGER_EVERY: a device the hub reports
+                // but never lists (a shared one) must not hammer the API.
+                if let Some(t) = last_stranger.filter(|t| t.elapsed() < STRANGER_EVERY) {
+                    tokio::time::sleep(STRANGER_EVERY - t.elapsed()).await;
+                }
+                last_stranger = Some(Instant::now());
+                if let Err(e) = s.sync_inventory(false).await {
+                    warn!(error = %e, "Reading the hub's device list for a new device failed");
+                }
+            }
             _ = poll.tick() => s.poll_all("hourly").await,
             _ = inv.tick() => {
+                s.registry().strangers.clear();
                 if let Err(e) = s.sync_inventory(false).await {
                     warn!(error = %e, "Reading the hub's device list failed");
                 }
             }
             _ = s.poll_now.notified() => s.poll_all("asked").await,
             _ = s.rescan.notified() => {
+                s.registry().strangers.clear();
                 if let Err(e) = s.sync_inventory(true).await {
                     warn!(error = %e, "Rescan failed");
                 }
