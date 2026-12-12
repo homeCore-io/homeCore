@@ -396,6 +396,8 @@ fn is_identify(cmd: &Value) -> bool {
 }
 
 /// Flash it white for three seconds, then put back what it was showing.
+/// Identified again during the flash, it puts back what it showed before the
+/// first, not the white.
 async fn identify(
     rt: &Runtime,
     dev: &DeviceConfig,
@@ -403,22 +405,32 @@ async fn identify(
     strip: &Strip,
     cmd: &Value,
 ) -> Result<Done> {
-    let before = client.get_state().await.ok();
+    // Without what it shows now it couldn't be put back: no flash.
+    let now = client
+        .get_state()
+        .await
+        .context("couldn't read what it shows, to put it back after the flash")?;
     let flash = command::build(&json!({ "identify": true }), strip).context("identify")?;
-    client.post_state(&flash).await?;
+    let turn = rt.identify_begin(&dev.device_id, now);
+    if let Err(e) = client.post_state(&flash).await {
+        // Not flashed, as far as is known. An earlier identify may still be
+        // flashing and now leaves the putting back to this one: do it now.
+        if let Some(before) = rt.identify_end(&dev.device_id, turn) {
+            if let Err(e) = client
+                .post_state(&command::restore_after_identify(&before))
+                .await
+            {
+                warn!(hc_id = %dev.device_id, error = %e, "couldn't put back what it showed before identifying");
+            }
+        }
+        return Err(e);
+    }
     tokio::time::sleep(Duration::from_secs(3)).await;
-    if let Some(b) = before {
-        let segs: Vec<Value> = b
-            .get("seg")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .map(|s| json!({ "id": s["id"], "col": s["col"], "fx": s["fx"] }))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let back = json!({ "on": b["on"], "bri": b["bri"], "seg": segs });
-        client.post_state(&back).await?;
+    if let Some(before) = rt.identify_end(&dev.device_id, turn) {
+        client
+            .post_state(&command::restore_after_identify(&before))
+            .await
+            .context("flashed, but couldn't put back what it showed")?;
     }
     Ok(Done::from_echo(publish_now(rt, dev, Some(cmd)).await))
 }

@@ -332,6 +332,44 @@ fn number(v: &Value) -> Option<f64> {
 
 /// The body to `POST /json/state` for `cmd`, or `None` when it says nothing
 /// WLED would act on. `strip` answers the words that depend on the strip.
+/// What puts a controller back as `before` (its `/json/state`) after an
+/// identify's flash: on and brightness, each segment's look, and a running
+/// playlist, which the flash stopped, started again.
+pub fn restore_after_identify(before: &Value) -> Value {
+    const LOOK: [&str; 14] = [
+        "id", "on", "bri", "col", "fx", "pal", "sx", "ix", "c1", "c2", "c3", "o1", "o2", "o3",
+    ];
+    let segs: Vec<Value> = before
+        .get("seg")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_object)
+                .map(|s| {
+                    let mut out = Map::new();
+                    for k in LOOK {
+                        if let Some(v) = s.get(k) {
+                            out.insert(k.into(), v.clone());
+                        }
+                    }
+                    Value::Object(out)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut back = Map::new();
+    for k in ["on", "bri"] {
+        if let Some(v) = before.get(k) {
+            back.insert(k.into(), v.clone());
+        }
+    }
+    back.insert("seg".into(), Value::Array(segs));
+    if let Some(pl) = before.get("pl").and_then(Value::as_i64).filter(|p| *p > 0) {
+        back.insert("ps".into(), json!(pl));
+    }
+    Value::Object(back)
+}
+
 pub fn build(cmd: &Value, strip: &Strip) -> Option<Value> {
     let src = cmd.as_object()?;
     let mut body = Map::new();
@@ -752,5 +790,34 @@ mod tests {
         let b = one(json!({"raw": {"lor": 2, "v": true}}));
         assert_eq!(b, json!({"lor": 2, "v": true}));
         assert!(build(&json!({"nothing": 1}), &Strip::default()).is_none());
+    }
+
+    #[test]
+    fn after_identify_its_whole_look_and_playlist_come_back() {
+        let before = json!({
+            "on": true, "bri": 77, "pl": 12, "ps": 3,
+            "seg": [
+                { "id": 0, "start": 0, "stop": 30, "on": true, "bri": 200, "col": [[1, 2, 3]], "fx": 9, "pal": 4, "sx": 10, "ix": 20, "c1": 5, "o1": true, "n": "Left" },
+                { "id": 1, "col": [[9, 9, 9]], "fx": 0 }
+            ]
+        });
+        let back = restore_after_identify(&before);
+        assert_eq!(back["on"], true);
+        assert_eq!(back["bri"], 77);
+        // The playlist the flash stopped starts again.
+        assert_eq!(back["ps"], 12);
+        let s0 = &back["seg"][0];
+        for k in [
+            "id", "on", "bri", "col", "fx", "pal", "sx", "ix", "c1", "o1",
+        ] {
+            assert_eq!(s0[k], before["seg"][0][k], "{k}");
+        }
+        // Not its bounds or name.
+        assert!(s0.get("start").is_none() && s0.get("n").is_none());
+        assert_eq!(back["seg"][1]["col"], json!([[9, 9, 9]]));
+        // No playlist running: none started.
+        assert!(restore_after_identify(&json!({ "pl": -1, "seg": [] }))
+            .get("ps")
+            .is_none());
     }
 }
