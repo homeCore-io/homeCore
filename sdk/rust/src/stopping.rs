@@ -82,20 +82,28 @@ pub(crate) async fn goodbye(
                 continue;
             }
         };
-        let _ = client
+        if let Err(e) = client
             .publish(&topic, QoS::AtLeastOnce, true, "offline".as_bytes())
-            .await;
+            .await
+        {
+            warn!(plugin_id = %plugin_id, device_id = %id, error = %e, "Couldn't mark the device offline");
+        }
     }
-    let _ = client
+    if let Err(e) = client
         .publish(
             format!("homecore/plugins/{plugin_id}/status"),
             QoS::AtLeastOnce,
             true,
             "offline".as_bytes(),
         )
-        .await;
+        .await
+    {
+        warn!(plugin_id = %plugin_id, error = %e, "Couldn't mark the plugin offline");
+    }
     info!(plugin_id = %plugin_id, devices = ids.len(), "Plugin stopping; its devices are offline");
-    let _ = client.disconnect().await;
+    if let Err(e) = client.disconnect().await {
+        warn!(plugin_id = %plugin_id, error = %e, "Couldn't disconnect cleanly");
+    }
 }
 
 #[cfg(test)]

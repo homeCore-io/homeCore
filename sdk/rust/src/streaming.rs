@@ -422,18 +422,23 @@ pub(crate) async fn finalize_stream(
             "message": msg,
             "data": { "reason": "plugin_dropped_stream" },
         });
-        if let Ok(bytes) = serde_json::to_vec(&ev) {
-            let _ = client
-                .publish(stream_topic, QoS::AtLeastOnce, true, bytes)
-                .await;
+        let bytes = serde_json::to_vec(&ev).unwrap_or_default();
+        if let Err(e) = client
+            .publish(stream_topic, QoS::AtLeastOnce, true, bytes)
+            .await
+        {
+            tracing::warn!(topic = stream_topic, error = %e, "Couldn't send the stream's closing error");
         }
     }
 
     // Retained clear — an empty retained payload deletes the prior
     // retained event so late subscribers don't see a stale terminal.
-    let _ = client
+    if let Err(e) = client
         .publish(stream_topic, QoS::AtLeastOnce, true, Vec::<u8>::new())
-        .await;
+        .await
+    {
+        tracing::warn!(topic = stream_topic, error = %e, "Couldn't clear the stream's retained event");
+    }
 }
 
 #[cfg(test)]
