@@ -494,30 +494,22 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
         );
     }
     let house = entries.is_empty();
+    let mut house_at = None;
     if house {
         match plugin_sdk_rs::wait_house_location(Duration::from_secs(5)).await {
             Some(here) => {
-                notices.clear("no_house_location");
-                entries.push(config::LocationEntry {
-                    id: "home".into(),
-                    name: "Home".into(),
-                    latitude: Some(here.latitude),
-                    longitude: Some(here.longitude),
-                    postal_code: None,
-                    country: None,
-                    query: None,
-                    alerts: config::AlertSource::Auto,
-                    meteoalarm_area: None,
-                });
+                notices.clear(NO_HOUSE_LOCATION);
+                house_at = Some(here);
+                entries.push(house_entry(here));
             }
             None => notices.raise(
                 PluginNotice::warning(
-                    "no_house_location",
-                    "No places are set, and homeCore didn't say where the house is.",
+                    NO_HOUSE_LOCATION,
+                    "No places are set, and homeCore hasn't said where the house is yet.",
                 )
                 .with_remedy(
-                    "Add a place in this plugin's settings, or update homeCore so it shares \
-                     its location with plugins.",
+                    "Set the house's location in homeCore's settings (the house appears here \
+                     within a minute), or add a place in this plugin's settings.",
                 ),
             ),
         }
@@ -584,8 +576,16 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
     }
 
     // ---- their timers ----
+    let mut house_timers = Vec::new();
     for p in places {
-        spawn_timers(&shared, p);
+        let timers = spawn_timers(&shared, p);
+        if house {
+            house_timers = timers;
+        }
+    }
+    // The house's place follows homeCore's [location]: set later, or moved.
+    if house {
+        tokio::spawn(follow_house(shared.clone(), house_at, house_timers));
     }
 
     // Until the event loop stops; then exit, and homeCore restarts us.
@@ -620,7 +620,9 @@ async fn place_later(
     shared.notices.clear(&code);
     let p = place_of(&shared.notices, &e, device_id, lat, lon, country);
     match start_place(&shared, &p).await {
-        Ok(()) => spawn_timers(&shared, p),
+        Ok(()) => {
+            spawn_timers(&shared, p);
+        }
         Err(err) => warn!(device_id = %p.device_id, error = %err, "couldn't register a place"),
     }
 }
@@ -718,16 +720,96 @@ async fn start_place(shared: &Shared, p: &Place) -> Result<()> {
 }
 
 /// Each kind of reading for a place on its own timer.
-fn spawn_timers(shared: &Arc<Shared>, p: Place) {
+fn spawn_timers(shared: &Arc<Shared>, p: Place) -> Vec<tokio::task::JoinHandle<()>> {
     let c = &shared.cfg;
     let secs = |s: u64, floor: u64| Duration::from_secs(s.max(floor));
-    for (source, every) in [
+    [
         (Source::Now, secs(c.current_interval_secs, 300)),
         (Source::Forecast, secs(c.forecast_interval_secs, 600)),
         (Source::Air, secs(c.air_quality_interval_secs, 600)),
         (Source::Warnings, secs(c.alerts_interval_secs, 60)),
-    ] {
-        tokio::spawn(poll(shared.clone(), p.clone(), source, every));
+    ]
+    .into_iter()
+    .map(|(source, every)| tokio::spawn(poll(shared.clone(), p.clone(), source, every)))
+    .collect()
+}
+
+const NO_HOUSE_LOCATION: &str = "no_house_location";
+
+/// How often to look whether homeCore's [location] has been set or moved.
+const HOUSE_CHECK: Duration = Duration::from_secs(60);
+
+/// The house as a place, when no places are configured.
+fn house_entry(here: plugin_sdk_rs::HouseLocation) -> config::LocationEntry {
+    config::LocationEntry {
+        id: "home".into(),
+        name: "Home".into(),
+        latitude: Some(here.latitude),
+        longitude: Some(here.longitude),
+        postal_code: None,
+        country: None,
+        query: None,
+        alerts: config::AlertSource::Auto,
+        meteoalarm_area: None,
+    }
+}
+
+/// Whether the house's place has to be (re)started: homeCore says where the
+/// house is, and it isn't where the place already is.
+fn house_moved(
+    at: Option<plugin_sdk_rs::HouseLocation>,
+    now: Option<plugin_sdk_rs::HouseLocation>,
+) -> Option<plugin_sdk_rs::HouseLocation> {
+    now.filter(|here| at != Some(*here))
+}
+
+/// With no places configured, the weather is the house's, and the house's
+/// location was read once at start: set afterwards, the plugin said "no
+/// house location" until restarted; moved, it went on reporting the old
+/// place. It is looked at every minute, and the house's place started, or
+/// its timers started again at the new spot, when it changes.
+async fn follow_house(
+    shared: Arc<Shared>,
+    mut at: Option<plugin_sdk_rs::HouseLocation>,
+    mut timers: Vec<tokio::task::JoinHandle<()>>,
+) {
+    loop {
+        tokio::time::sleep(HOUSE_CHECK).await;
+        let Some(here) = house_moved(at, plugin_sdk_rs::house_location()) else {
+            continue;
+        };
+        info!(
+            lat = here.latitude,
+            lon = here.longitude,
+            "homeCore's house location changed; following it"
+        );
+        let e = house_entry(here);
+        let device_id = match locations::device_id(&shared.publisher, &e.id) {
+            Ok(id) => id,
+            Err(why) => {
+                warn!(error = %why, "the house's place has no device id");
+                continue;
+            }
+        };
+        let p = place_of(
+            &shared.notices,
+            &e,
+            device_id,
+            here.latitude,
+            here.longitude,
+            None,
+        );
+        if let Err(err) = start_place(&shared, &p).await {
+            // Tried again on the next look.
+            warn!(device_id = %p.device_id, error = %err, "couldn't start the house's place");
+            continue;
+        }
+        shared.notices.clear(NO_HOUSE_LOCATION);
+        for t in timers.drain(..) {
+            t.abort();
+        }
+        timers = spawn_timers(&shared, p);
+        at = Some(here);
     }
 }
 
@@ -906,6 +988,27 @@ mod place_tests {
 mod retry_tests {
     use super::retry_after;
     use std::time::Duration;
+
+    /// The house's location was read once at start: one set later was never
+    /// used, and one moved was never followed.
+    #[test]
+    fn the_house_is_followed_when_it_is_set_or_moved() {
+        let a = plugin_sdk_rs::HouseLocation {
+            latitude: 45.0,
+            longitude: -75.0,
+        };
+        let b = plugin_sdk_rs::HouseLocation {
+            latitude: 45.5,
+            longitude: -75.0,
+        };
+        assert_eq!(super::house_moved(None, None), None, "still not said");
+        assert_eq!(super::house_moved(None, Some(a)), Some(a), "set later");
+        assert_eq!(super::house_moved(Some(a), Some(a)), None, "unchanged");
+        assert_eq!(super::house_moved(Some(a), Some(b)), Some(b), "moved");
+        assert_eq!(super::house_moved(Some(a), None), None, "keep the last one");
+        let e = super::house_entry(b);
+        assert_eq!((e.id.as_str(), e.latitude, e.longitude), ("home", Some(45.5), Some(-75.0)));
+    }
 
     #[test]
     fn a_failed_read_is_tried_again_sooner_but_never_later_than_usual() {
