@@ -287,11 +287,8 @@ async fn try_start(
     // an entry is skipped for its hc_id: it may be a controller registered
     // before whose entry was mistyped, and retiring it would take its
     // automations with it.
-    let live: std::collections::HashSet<String> = cfg
-        .devices
-        .iter()
-        .map(|d| d.device_id.clone())
-        .collect();
+    let live: std::collections::HashSet<String> =
+        cfg.devices.iter().map(|d| d.device_id.clone()).collect();
     if !skipped.is_empty() {
         warn!("Not retiring removed controllers this start: some entries have no valid hc_id");
     } else if let Err(e) = publisher.reconcile_devices(live).await {

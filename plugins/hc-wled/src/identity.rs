@@ -38,7 +38,9 @@ pub fn assign_ids(cfg: &mut WledConfig, publisher: &DevicePublisher) -> Vec<Devi
         let id = if is_local_id(&d.local_id) {
             publisher.device_id(&d.local_id)
         } else {
-            Err(anyhow::anyhow!("`hc_id` must be the controller's MAC, 12 hex digits"))
+            Err(anyhow::anyhow!(
+                "`hc_id` must be the controller's MAC, 12 hex digits"
+            ))
         };
         match id {
             Ok(id) => {

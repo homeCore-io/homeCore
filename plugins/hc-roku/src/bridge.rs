@@ -591,7 +591,7 @@ impl Bridge {
             Ok((mut entry, rx)) => {
                 entry.serial = Some(serial.to_string());
                 entry.area = dev.area.clone();
-                        self.register(entry, rx).await;
+                self.register(entry, rx).await;
                 self.remember(&hc_id).await;
             }
             Err(e) => error!(host = %dev.host, error = %e, "Could not build ECP client"),
@@ -1755,7 +1755,10 @@ impl Bridge {
 
     /// The ids an action names (`hc_id`), or every Roku.
     async fn targets(&self, cmd: &Value) -> Result<Vec<String>, String> {
-        let said = cmd.get("hc_id").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let said = cmd
+            .get("hc_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
         let devs = self.devices.read().await;
         match said {
             Some(id) if devs.contains_key(id) => Ok(vec![id.to_string()]),
@@ -2030,7 +2033,10 @@ mod tests {
         let known = b.known.read().await;
         assert_eq!(known.len(), 2);
         assert_eq!(known["X00300CR4TPA"].hc_id, "roku.x00300cr4tpa");
-        assert_eq!(known["X00300CR4TPA"].name.as_deref(), Some("65\" TCL Roku TV"));
+        assert_eq!(
+            known["X00300CR4TPA"].name.as_deref(),
+            Some("65\" TCL Roku TV")
+        );
         assert_eq!(known["YL0001073725"].hc_id, "roku.yl0001073725");
         let doc = serde_json::to_value(&*known).unwrap();
         assert!(doc["X00300CR4TPA"].get("previous_id").is_none());
@@ -2599,7 +2605,10 @@ mod worker_tests {
         assert_eq!(d.serial.as_deref(), Some("YK00XF435811"));
         assert!(d.configured);
         drop(devs);
-        assert_eq!(b.known.read().await["YK00XF435811"].hc_id, "roku.yk00xf435811");
+        assert_eq!(
+            b.known.read().await["YK00XF435811"].hc_id,
+            "roku.yk00xf435811"
+        );
     }
 
     /// A remembered Roku is registered under its serial's id, even one

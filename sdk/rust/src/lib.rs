@@ -2838,7 +2838,10 @@ pub(crate) fn check_registrable(plugin_id: &str, device_id: &str) -> Result<()> 
              at most 64): build it with device_id(local)"
         ),
     };
-    error!(plugin_id, device_id, "Not registering the device: {refused}");
+    error!(
+        plugin_id,
+        device_id, "Not registering the device: {refused}"
+    );
     anyhow::bail!("not registering the device: {refused}")
 }
 

@@ -381,7 +381,11 @@ mod tests {
                     false,
                     QoS::AtLeastOnce
                 ),
-                ("homecore/devices/example/tv/state".into(), true, QoS::AtLeastOnce),
+                (
+                    "homecore/devices/example/tv/state".into(),
+                    true,
+                    QoS::AtLeastOnce
+                ),
                 (
                     "homecore/devices/example/tv/availability".into(),
                     true,
@@ -419,7 +423,11 @@ mod tests {
     #[tokio::test]
     async fn a_connect_restores_the_session_and_a_failure_says_how_long_to_wait() {
         let (session, rx) = captured("plugin.example");
-        session.publisher().subscribe_commands("example.tv").await.unwrap();
+        session
+            .publisher()
+            .subscribe_commands("example.tv")
+            .await
+            .unwrap();
         session.set_manifest(Manifest::default()).await.unwrap();
         while rx.try_recv().is_ok() {}
         let connack = Ok(Event::Incoming(Packet::ConnAck(ConnAck {
