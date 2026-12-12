@@ -275,7 +275,9 @@ async fn went_offline(ctx: &Ctx, host: &Host, e: &anyhow::Error) {
     ctx.set_status(&host.entry.id, json!({ "ok": false, "why": reason }));
     for c in host.cams.lock().await.iter() {
         for id in c.device_ids() {
-            let _ = ctx.publisher.set_available(&id, false).await;
+            if let Err(e) = ctx.publisher.set_available(&id, false).await {
+                warn!(device = %id, error = %e, "couldn't publish it offline");
+            }
         }
     }
 }
@@ -321,7 +323,12 @@ async fn connect(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
             json!({ "User": { "userName": e.username } }),
         ))
         .await
-        .unwrap_or(Value::Null);
+        .unwrap_or_else(|err| {
+            // Its cameras are still added, but without what this would have
+            // shown: spotlight, siren, PTZ. Until the next connect.
+            warn!(host = %e.id, error = %crate::redact::redact(&err.to_string()), "couldn't read what its cameras can do; spotlight, siren and PTZ are left out");
+            Value::Null
+        });
 
     // What each channel was this run, for a camera whose uid the NVR leaves
     // out now (it does, for one that is off).
@@ -348,7 +355,10 @@ async fn connect(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
         // TRANSITION(plugin-identity): the id it had, from the host's id.
         let previous = camera::old_camera_id(&e.id, dev.hub.then_some(ch.channel));
         let mut f = api::parse_abilities(&api::ability_for(&ability, ch.channel));
-        let (seen, sees) = read_events(host, ch.channel).await.unwrap_or_default();
+        let (seen, sees) = read_events(host, ch.channel).await.unwrap_or_else(|err| {
+            warn!(host = %e.id, channel = ch.channel + 1, error = %crate::redact::redact(&err.to_string()), "couldn't read what it detects; added with motion only");
+            Default::default()
+        });
         f.person = sees.person;
         f.vehicle = sees.vehicle;
         f.animal = sees.animal;
@@ -359,7 +369,10 @@ async fn connect(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
                 .one(api::cmd("GetPtzPreset", json!({ "channel": ch.channel })))
                 .await
                 .map(|v| api::parse_presets(&v))
-                .unwrap_or_default()
+                .unwrap_or_else(|err| {
+                    warn!(host = %e.id, channel = ch.channel + 1, error = %crate::redact::redact(&err.to_string()), "couldn't read its PTZ presets");
+                    Vec::new()
+                })
         } else {
             Vec::new()
         };
@@ -376,7 +389,10 @@ async fn connect(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
                 .one(api::cmd("GetChnTypeInfo", json!({ "channel": ch.channel })))
                 .await
                 .map(|v| api::parse_type_info(&v))
-                .unwrap_or_default()
+                .unwrap_or_else(|err| {
+                    warn!(host = %e.id, channel = ch.channel + 1, error = %crate::redact::redact(&err.to_string()), "couldn't read its model");
+                    String::new()
+                })
         } else {
             dev.model.clone()
         };
@@ -696,6 +712,8 @@ async fn watch(ctx: &Arc<Ctx>, host: &Arc<Host>) -> Result<()> {
     let mut events_refused = 0;
     let mut since = Duration::ZERO;
     let mut looked = Instant::now();
+    // Channels whose GetEvents is failing, said once each.
+    let mut failing: std::collections::HashSet<u32> = std::collections::HashSet::new();
     loop {
         tokio::time::sleep(every).await;
         since += every;
@@ -760,11 +778,24 @@ async fn watch(ctx: &Arc<Ctx>, host: &Arc<Host>) -> Result<()> {
                 use_events = false;
                 continue;
             }
-            channels
-                .iter()
-                .zip(r)
-                .filter_map(|(ch, x)| x.ok().map(|v| (*ch, api::parse_events(&v).0)))
-                .collect()
+            let mut out = Vec::new();
+            for (ch, x) in channels.iter().zip(r) {
+                match x {
+                    Ok(v) => {
+                        if failing.remove(ch) {
+                            info!(host = %host.entry.id, channel = ch + 1, "answering what it sees again");
+                        }
+                        out.push((*ch, api::parse_events(&v).0));
+                    }
+                    // Said once, not every poll, until it answers again.
+                    Err(e) => {
+                        if failing.insert(*ch) {
+                            warn!(host = %host.entry.id, channel = ch + 1, error = %e, "couldn't read what it sees");
+                        }
+                    }
+                }
+            }
+            out
         } else {
             let mut out = Vec::new();
             for ch in &channels {
@@ -930,7 +961,9 @@ async fn light_now(
         news.then(|| light_state(on, bright))
     };
     if let Some(state) = publish {
-        let _ = ctx.publisher.publish_state_partial(&id, &state).await;
+        if let Err(e) = ctx.publisher.publish_state_partial(&id, &state).await {
+            warn!(device = %id, error = %e, "couldn't publish the spotlight");
+        }
     }
 }
 
@@ -994,17 +1027,19 @@ async fn seen(ctx: &Arc<Ctx>, host: &Arc<Host>, channel: u32, d: Detections) {
         (c.clone(), before, snap)
     };
     let p = &ctx.publisher;
-    let _ = p
+    if let Err(e) = p
         .publish_state_partial(&cam.id, &camera::detections_state(&d, &cam.features))
-        .await;
+        .await
+    {
+        warn!(device = %cam.id, error = %e, "couldn't publish what it sees");
+    }
     // A press is a moment: set, then cleared, so the same button twice is two.
     if cam.features.doorbell && d.visitor && !before.visitor {
-        let _ = p
-            .publish_state_partial(&cam.id, &json!({ "pushed": 1 }))
-            .await;
-        let _ = p
-            .publish_state_partial(&cam.id, &json!({ "pushed": null }))
-            .await;
+        for pushed in [json!({ "pushed": 1 }), json!({ "pushed": null })] {
+            if let Err(e) = p.publish_state_partial(&cam.id, &pushed).await {
+                warn!(device = %cam.id, error = %e, "couldn't publish the doorbell press");
+            }
+        }
     }
     // Beside the events, not in their way: a camera can take 15 s to send
     // a still, and the next event (this one clearing, the doorbell) waits
@@ -1072,7 +1107,9 @@ async fn rename_snapshots(dir: &std::path::Path, old: &str, local: &str) {
         return;
     }
     for (ms, path) in snapshots_of(dir, old).await {
-        let _ = tokio::fs::rename(&path, dir.join(format!("{local}-{ms}.jpg"))).await;
+        if let Err(e) = tokio::fs::rename(&path, dir.join(format!("{local}-{ms}.jpg"))).await {
+            warn!(file = %path.display(), error = %e, "couldn't move a still to the camera's new name");
+        }
     }
 }
 
@@ -1081,7 +1118,12 @@ async fn prune(dir: &std::path::Path, camera: &str, keep: usize) {
     let mine = snapshots_of(dir, camera).await;
     let extra = mine.len().saturating_sub(keep);
     for (_, path) in mine.into_iter().take(extra) {
-        let _ = tokio::fs::remove_file(path).await;
+        // Gone already is fine; anything else leaves stills piling up.
+        if let Err(e) = tokio::fs::remove_file(&path).await {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                warn!(file = %path.display(), error = %e, "couldn't remove an old still");
+            }
+        }
     }
 }
 

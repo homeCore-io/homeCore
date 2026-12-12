@@ -237,7 +237,11 @@ impl Sirens {
             .and_then(|r| r.ends)
             .is_some_and(|e| Instant::now() < e);
         if playing_times {
-            let _ = host.api.one(api::siren_manual(channel, true)).await;
+            // A timed run stops only from manual; if this fails, the stop
+            // below may leave it sounding, which the log should say.
+            if let Err(e) = host.api.one(api::siren_manual(channel, true)).await {
+                warn!(device, error = %e, "couldn't switch a timed siren to manual before stopping it");
+            }
         }
         host.api.one(api::siren_manual(channel, false)).await?;
         self.runs.lock().expect("sirens").remove(device);

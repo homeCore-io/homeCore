@@ -319,7 +319,9 @@ async fn run(
                 Ok(host::Done::Echoed) => {}
                 Ok(host::Done::Unsaid) => {
                     let ok = plugin_sdk_rs::CommandResult::ok();
-                    let _ = ctx.publisher.publish_command_result(&device_id, &ok).await;
+                    if let Err(e) = ctx.publisher.publish_command_result(&device_id, &ok).await {
+                        tracing::warn!(device = %device_id, error = %e, "couldn't answer the command");
+                    }
                 }
                 Err(e) => host::report_failure(&ctx, &device_id, &e).await,
             }
