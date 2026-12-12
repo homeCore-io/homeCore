@@ -412,7 +412,8 @@ mod ssdp_tests {
     /// said to be obsolete.
     #[test]
     fn an_old_devices_array_loads_and_is_flagged() {
-        let text = "[sonos]\n\n[[devices]]\nuuid = \"RINCON_A\"\nhc_id = \"sonos_den\"\nname = \"Den\"\n";
+        let text =
+            "[sonos]\n\n[[devices]]\nuuid = \"RINCON_A\"\nhc_id = \"sonos_den\"\nname = \"Den\"\n";
         assert!(toml::from_str::<SonosConfig>(text).is_ok());
         assert!(has_obsolete_devices(text));
         assert!(!has_obsolete_devices("[sonos]\n"));

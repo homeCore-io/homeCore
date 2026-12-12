@@ -706,7 +706,7 @@ impl Bridge {
                         hc_id,
                         name,
                         host: Some(host_port),
-                        },
+                    },
                 );
                 self.save_roster().await;
             }
@@ -1270,14 +1270,7 @@ impl Bridge {
                     }
                 };
                 let host = self.roster.speakers.get(uuid).and_then(|k| k.host.clone());
-                self.roster.remember(
-                    uuid,
-                    Known {
-                        hc_id,
-                        name,
-                        host,
-                        },
-                );
+                self.roster.remember(uuid, Known { hc_id, name, host });
                 self.declare(uuid).await;
             }
             self.save_roster().await;
@@ -1424,9 +1417,7 @@ impl Bridge {
                 leader,
                 members,
                 reply,
-            } => {
-                self.start_group(leader, members, Reply::Action(reply))
-            }
+            } => self.start_group(leader, members, Reply::Action(reply)),
             Request::Forget { device_id, reply } => {
                 let answer = self.forget(&device_id).await;
                 let _ = reply.send(answer);
@@ -1966,7 +1957,10 @@ mod members_tests {
             ids(json!(["sonos.rincon_office2", "sonos.rincon_bathroom"])),
             vec!["sonos.rincon_office2", "sonos.rincon_bathroom"]
         );
-        assert_eq!(ids(json!("sonos.rincon_office2")), vec!["sonos.rincon_office2"]);
+        assert_eq!(
+            ids(json!("sonos.rincon_office2")),
+            vec!["sonos.rincon_office2"]
+        );
         assert!(ids(json!([])).is_empty());
         assert!(ids(json!(null)).is_empty());
         assert!(ids(json!("")).is_empty());
