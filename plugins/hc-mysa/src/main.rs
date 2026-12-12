@@ -338,9 +338,7 @@ fn take_command(
 /// Attribute writes for one thermostat merged, later values winning, in the
 /// order each thermostat was first asked; actions kept as they came. Each
 /// carries how many commands went into it, so each can be answered.
-fn coalesce(
-    queued: Vec<(String, serde_json::Value)>,
-) -> Vec<(String, serde_json::Value, usize)> {
+fn coalesce(queued: Vec<(String, serde_json::Value)>) -> Vec<(String, serde_json::Value, usize)> {
     let mut out: Vec<(String, serde_json::Value, usize)> = Vec::new();
     for (id, payload) in queued {
         let is_action = payload.get("action").is_some();

@@ -388,7 +388,9 @@ async fn poll(shared: Arc<Shared>, place: Place, source: Source, every: Duration
                         // is tried again on the next read.
                         match shared.publisher.publish_availability(&id, true).await {
                             Ok(()) => online = true,
-                            Err(e) => warn!(device_id = %id, error = %e, "couldn't say the place is online"),
+                            Err(e) => {
+                                warn!(device_id = %id, error = %e, "couldn't say the place is online")
+                            }
                         }
                     }
                 }
@@ -409,7 +411,9 @@ async fn poll(shared: Arc<Shared>, place: Place, source: Source, every: Duration
                     if misses >= 2 && online {
                         match shared.publisher.publish_availability(&id, false).await {
                             Ok(()) => online = false,
-                            Err(e) => warn!(device_id = %id, error = %e, "couldn't say the place is offline"),
+                            Err(e) => {
+                                warn!(device_id = %id, error = %e, "couldn't say the place is offline")
+                            }
                         }
                     }
                 }
@@ -1067,7 +1071,10 @@ mod retry_tests {
         assert_eq!(super::house_moved(Some(a), Some(b)), Some(b), "moved");
         assert_eq!(super::house_moved(Some(a), None), None, "keep the last one");
         let e = super::house_entry(b);
-        assert_eq!((e.id.as_str(), e.latitude, e.longitude), ("home", Some(45.5), Some(-75.0)));
+        assert_eq!(
+            (e.id.as_str(), e.latitude, e.longitude),
+            ("home", Some(45.5), Some(-75.0))
+        );
     }
 
     #[test]

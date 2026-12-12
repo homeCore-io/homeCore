@@ -472,7 +472,10 @@ mod tests {
         let a = json!({"references": "s1,id-1,2026-01-01T00:00:00Z s2,id-2,2026-01-01T00:00:00Z"});
         assert_eq!(cap_references(&a), vec!["id-1", "id-2"]);
         assert!(cap_references(&json!({})).is_empty());
-        assert_eq!(cap_references(&json!({"references": ["s,id-3,t"]})), vec!["id-3"]);
+        assert_eq!(
+            cap_references(&json!({"references": ["s,id-3,t"]})),
+            vec!["id-3"]
+        );
     }
 
     #[test]

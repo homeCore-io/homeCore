@@ -992,7 +992,8 @@ mod tests {
     /// (offline) until Mysa reads it again.
     #[tokio::test]
     async fn a_thermostat_mysa_cannot_read_is_not_left_online() {
-        let devices = r#"{"devices":[{"id":"bb-1","name":"Living Room","model":"BB-V2-0"}],"total":1}"#;
+        let devices =
+            r#"{"devices":[{"id":"bb-1","name":"Living Room","model":"BB-V2-0"}],"total":1}"#;
         let fake = crate::fake::serve(vec![
             (200, devices),
             (200, r#"{"bb-1":{"error":"device_unreachable"}}"#),
