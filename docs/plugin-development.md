@@ -110,6 +110,14 @@ the plugin's, unique within the instance. The device's topics follow the id:
 `hc_types::device_id` is the one parser and builder (`split`,
 `device_topic`, `parse_device_topic`, `local_id`); the SDKs mirror it.
 
+homeCore's own devices (`core.mode_night`, `core.timer_<name>`,
+`core.switch_<name>` and the other helpers) are on MQTT the same way, in the
+`core` branch: their whole state, `online` and schema are retained on
+`homecore/devices/core/<local id>/state|availability|schema`, and each command
+to one is answered on its `cmd/result`. A plugin that follows devices (a
+thermostat driving a helper switch) subscribes to a core device exactly as to
+any other plugin's.
+
 - **Build every id with the SDK**, never by formatting a prefix:
   `publisher.device_id(local)?` (or `client.device_id`), and
   `plugin_sdk_rs::local_id(&[hub, serial])` for a local id from parts

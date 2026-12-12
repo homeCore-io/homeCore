@@ -71,6 +71,19 @@ the one parser/builder (`split`, `device_topic`, `parse_device_topic`,
 are `<profile instance>.<local id>` (`tasmota.kitchen`). An id without an
 instance is no device id: core refuses it wherever one is required.
 
+Core's own devices are on MQTT like a plugin's (`hc_core::core_mqtt`): core
+publishes each one's whole state, `online` and schema, retained, on
+`homecore/devices/core/<local id>/{state,availability,schema}` (at start, on
+every change and reconnect; cleared with an empty retained message when the
+device is removed), and answers every command to one on its `cmd/result`
+(`bad_payload`, `not_found`, `invalid_state`, `unsupported`, `internal`). A
+plugin follows a `core.switch_*` as it follows any device. The managers never
+wait on the broker: a publisher task follows the public bus (one pending entry
+per device, latest state wins) and results go through a bounded queue. The
+state bridge ignores core's own state/availability/schema heard back (core is
+their source) and takes `cmd/result`, so `command_confirm` holds and confirms
+commands to core devices like a plugin's.
+
 ```
 # Device state  (adapter → broker → core)
 homecore/devices/{instance}/{local_id}/state            # full state JSON, retained=true
@@ -101,7 +114,7 @@ homecore/system/log                           # structured log stream (optional)
 
 **Design rationale:**
 - Retained messages on `state` and `availability` → new subscribers get last-known state immediately
-- Separate `cmd` topics → state flows one direction, commands the other; core never writes to `state`
+- Separate `cmd` topics → state flows one direction, commands the other; core never writes to a plugin's `state` (only its own devices', in the `core` branch)
 - `state/partial` → high-frequency sensors send diffs, not full blobs
 - The instance in the topic → the broker can tell whose a device is from the topic alone, so permissions are per plugin, never per device
 

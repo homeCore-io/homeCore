@@ -104,6 +104,9 @@ mode = "any"
 - Listen on `homecore/devices/core/<type>_<name>/cmd`
 - Persist state in redb (survive restarts)
 - Emit DeviceStateChanged events (trigger rules like any other device)
+- Are on MQTT like a plugin's devices: state, availability and schema retained
+  on `homecore/devices/core/<type>_<name>/…`, each command answered on its
+  `cmd/result` (`hc_core::core_mqtt`)
 
 ### Migration path
 
