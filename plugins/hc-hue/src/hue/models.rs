@@ -29,18 +29,6 @@ impl BridgeTarget {
     pub fn resource_device_id(&self, rid: &str) -> String {
         super::ids::device_id(&self.bridge_id, Some(rid))
     }
-
-    /// TRANSITION(plugin-identity): the bridge's id before ids carried their
-    /// instance (`hue_<bridge>_bridge`).
-    pub fn previous_device_id(&self) -> String {
-        super::ids::previous_bridge_id(&self.bridge_id)
-    }
-
-    /// TRANSITION(plugin-identity): a resource's id before ids carried their
-    /// instance (`hue_<bridge>_<kind>_<rid>`).
-    pub fn previous_resource_id(&self, kind: &str, rid: &str) -> String {
-        super::ids::previous_id(&self.bridge_id, kind, rid)
-    }
 }
 
 #[derive(Debug, Clone)]

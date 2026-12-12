@@ -90,100 +90,48 @@ pub fn belongs_to_bridge(device_id: &str, bridge_device_id: &str) -> bool {
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
 }
 
-/// hc-hue's id cleaning before ids carried their instance: every character
-/// but a letter or digit to `_`, lower-cased, nothing collapsed.
-fn sanitize_id(input: &str) -> String {
-    input
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
-// TRANSITION(plugin-identity): the ids from before ids carried their instance,
-// sent as each device's previous id so core renames it with its rules,
-// history and scenes. Goes with the transition layer.
-
-/// A bridge's old id: `hue_<bridge>_bridge`.
-pub fn previous_bridge_id(bridge_id: &str) -> String {
-    format!("hue_{}_bridge", sanitize_id(bridge_id))
-}
-
-/// A resource's old id: `hue_<bridge>_<kind>_<rid>`, the kind `light`,
-/// `group` (a room's or zone's grouped light), `scene`, or a sensor's Hue
-/// resource type (`motion`, `temperature`, `button`…).
-pub fn previous_id(bridge_id: &str, kind: &str, rid: &str) -> String {
-    format!(
-        "hue_{}_{}_{}",
-        sanitize_id(bridge_id),
-        sanitize_id(kind),
-        sanitize_id(rid)
-    )
-}
-
-/// What every old id of a bridge started with: `hue_<bridge>_`.
-pub fn previous_bridge_prefix(bridge_id: &str) -> String {
-    format!("hue_{}_", sanitize_id(bridge_id))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const BRIDGE: &str = "001788fffe6841b3";
 
-    /// Real devices of the house's bridge, kind by kind: new id and old.
+    /// Real devices of the house's bridge, kind by kind.
     #[test]
-    fn house_ids_new_and_previous() {
+    fn house_ids() {
         // The bridge (its API says the id in upper case).
         assert_eq!(device_id("001788FFFE6841B3", None), "hue.001788fffe6841b3");
         assert_eq!(device_id(BRIDGE, None), "hue.001788fffe6841b3");
-        assert_eq!(
-            previous_bridge_id("001788FFFE6841B3"),
-            "hue_001788fffe6841b3_bridge"
-        );
-        for (kind, rid, new, old) in [
+        for (kind, rid, new) in [
             // Living Room Floor Lamp
             (
                 "light",
                 "019f9c7b-e17d-4bf0-86c6-30610690fd62",
                 "hue.001788fffe6841b3_019f9c7b-e17d-4bf0-86c6-30610690fd62",
-                "hue_001788fffe6841b3_light_019f9c7b_e17d_4bf0_86c6_30610690fd62",
             ),
-            // Office Motion: 64 characters before, the longest in the house.
+            // Office Motion
             (
                 "motion",
                 "f8574a7d-4263-497e-95bb-373a302154a2",
                 "hue.001788fffe6841b3_f8574a7d-4263-497e-95bb-373a302154a2",
-                "hue_001788fffe6841b3_motion_f8574a7d_4263_497e_95bb_373a302154a2",
             ),
             // Tropical twilight
             (
                 "scene",
                 "01ca0aeb-6a64-418e-96e3-f79181ccb06c",
                 "hue.001788fffe6841b3_01ca0aeb-6a64-418e-96e3-f79181ccb06c",
-                "hue_001788fffe6841b3_scene_01ca0aeb_6a64_418e_96e3_f79181ccb06c",
             ),
             // A room's grouped light (none published in the house; same shape).
             (
                 "group",
                 "f891081e-6c3a-4d0b-9f40-1a2b3c4d5e6f",
                 "hue.001788fffe6841b3_f891081e-6c3a-4d0b-9f40-1a2b3c4d5e6f",
-                "hue_001788fffe6841b3_group_f891081e_6c3a_4d0b_9f40_1a2b3c4d5e6f",
             ),
         ] {
             assert_eq!(device_id(BRIDGE, Some(rid)), new, "{kind}");
-            assert_eq!(previous_id(BRIDGE, kind, rid), old, "{kind}");
-            assert_eq!(previous_id("001788FFFE6841B3", kind, rid), old, "{kind}");
             assert!(new.len() - "hue.".len() <= 64);
             assert!(is_own(new));
             assert!(belongs_to_bridge(new, &device_id(BRIDGE, None)));
-            assert!(old.starts_with(&previous_bridge_prefix(BRIDGE)));
         }
     }
 

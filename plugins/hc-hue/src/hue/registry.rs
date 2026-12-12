@@ -357,15 +357,8 @@ impl HueRegistry {
 
     /// The Hue scene a command names by its homeCore device id.
     pub fn scene_rid_for(&self, device_id: &str) -> Option<String> {
-        if let Some(b) = self.scenes_by_device_id.get(device_id) {
-            return Some(b.scene_rid.clone());
-        }
-        // TRANSITION(plugin-identity): a command still naming a scene by its
-        // old id (`hue_<bridge>_scene_<rid>`), from somewhere core's rename
-        // didn't reach.
         self.scenes_by_device_id
-            .values()
-            .find(|b| super::ids::previous_id(&b.bridge_id, "scene", &b.scene_rid) == device_id)
+            .get(device_id)
             .map(|b| b.scene_rid.clone())
     }
 
@@ -734,10 +727,10 @@ mod tests {
         }
     }
 
-    /// A command names a scene by its device id; one still carrying the old id
-    /// (the house's "Read" scene) finds it too, until the transition ends.
+    /// A command names a scene by its device id, and only by that: the id
+    /// from before ids carried their instance finds nothing.
     #[test]
-    fn a_scene_by_its_device_id_or_its_old_one() {
+    fn a_scene_by_its_device_id_only() {
         let mut registry = HueRegistry::default();
         let rid = "35643f80-6f9b-4069-8cc1-44959cf0cc29";
         let mut s = scene(
@@ -752,7 +745,7 @@ mod tests {
             registry
                 .scene_rid_for("hue_001788fffe6841b3_scene_35643f80_6f9b_4069_8cc1_44959cf0cc29")
                 .as_deref(),
-            Some(rid)
+            None
         );
         assert_eq!(registry.scene_rid_for("hue.001788fffe6841b3_other"), None);
     }
