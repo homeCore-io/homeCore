@@ -84,6 +84,12 @@ const SCOPES: &str = "openid openapi offline_access";
 /// just inside the deadline doesn't 401 on its way to the API.
 const RENEW_MARGIN: Duration = Duration::minutes(5);
 
+/// How long an access token is taken to last when the token answer has no
+/// `expires_in`. Without one the token never counted as fresh and was renewed
+/// before every call. One that ends sooner is caught by the 401, which renews
+/// and retries.
+const ASSUMED_LIFETIME: Duration = Duration::hours(1);
+
 /// How long a sign-in that was started may take to come back.
 const PENDING_TTL: Duration = Duration::minutes(10);
 
@@ -153,6 +159,21 @@ impl Tokens {
         match (&self.access_token, self.expires_at) {
             (Some(t), Some(exp)) if !t.is_empty() => exp - now > RENEW_MARGIN,
             _ => false,
+        }
+    }
+}
+
+/// How long a token answer's access token lasts: its `expires_in`, or
+/// [`ASSUMED_LIFETIME`] when it has none (or a nonsense one).
+fn lifetime(expires_in: Option<i64>) -> Duration {
+    match expires_in {
+        Some(s) if s > 0 => Duration::seconds(s.min(Duration::days(30).num_seconds())),
+        other => {
+            info!(
+                expires_in = ?other,
+                "NuHeat's token answer gave no lifetime; taking it to last an hour"
+            );
+            ASSUMED_LIFETIME
         }
     }
 }
@@ -483,7 +504,10 @@ impl Auth {
             .await
             .context("reaching the NuHeat identity server")?;
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = response
+            .text()
+            .await
+            .context("reading the identity server's answer")?;
         if !status.is_success() {
             // OAuth2's own reason: `invalid_grant` for a spent or expired
             // refresh token, `invalid_client` for a client NuHeat set up
@@ -498,7 +522,7 @@ impl Auth {
             serde_json::from_str(&body).context("reading the token response")?;
         Ok(Tokens {
             access_token: Some(parsed.access_token),
-            expires_at: parsed.expires_in.map(|s| Utc::now() + Duration::seconds(s)),
+            expires_at: Some(Utc::now() + lifetime(parsed.expires_in)),
             refresh_token: parsed.refresh_token,
             linked_at: None,
             account: None,
@@ -867,6 +891,33 @@ mod tests {
             .unwrap_err();
         assert!(e.to_string().contains("access_denied"));
         assert!(!a.is_linked());
+    }
+
+    /// A token answer with no `expires_in` left a token that never counted as
+    /// fresh, so every call to NuHeat renewed it first.
+    #[tokio::test]
+    async fn a_token_with_no_lifetime_is_not_renewed_on_every_call() {
+        let (base, seen) = token_server(vec![(
+            200,
+            r#"{"access_token":"A2","refresh_token":"R2"}"#.into(),
+        )])
+        .await;
+        let a = auth_with(AuthSettings {
+            identity_base: Some(base),
+            ..AuthSettings::default()
+        });
+        a.set_tokens(Tokens {
+            access_token: Some("A1".into()),
+            expires_at: Some(Utc::now() - Duration::minutes(1)),
+            refresh_token: Some("R1".into()),
+            ..Tokens::default()
+        });
+        assert_eq!(a.bearer().await.unwrap(), "A2");
+        assert_eq!(a.bearer().await.unwrap(), "A2");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(a.expires_in().unwrap() > Duration::minutes(55));
+        assert_eq!(lifetime(Some(i64::MAX)), Duration::days(30));
+        assert_eq!(lifetime(Some(0)), ASSUMED_LIFETIME);
     }
 
     #[tokio::test]
