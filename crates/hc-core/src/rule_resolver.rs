@@ -95,6 +95,20 @@ pub fn visit_device_refs_mut(
     })
 }
 
+/// Every place a rule names a mode (`core.mode_<name>`): a mode moment,
+/// check or step, and the modes of a per-mode step. Device delete and
+/// repoint use it, with [`visit_device_refs_mut`], so a deleted mode turns
+/// off the rules naming it as a deleted device does.
+pub fn visit_mode_refs_mut(
+    rule: &mut Rule,
+    f: &mut dyn FnMut(&mut String) -> Result<()>,
+) -> Result<()> {
+    visit_refs_mut(rule, &mut |kind, reference| match kind {
+        Ref::Mode => f(reference),
+        Ref::Device => Ok(()),
+    })
+}
+
 /// What a reference a rule holds names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ref {

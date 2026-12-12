@@ -2781,8 +2781,22 @@ pub async fn delete_mode(
         )
             .into_response();
     }
+    let devices_before = s.store.list_devices().await.unwrap_or_else(|e| {
+        tracing::warn!(mode_id = %id, error = %e, "delete_mode: could not read devices");
+        Vec::new()
+    });
     if let Err(e) = s.store.delete_device(&id).await {
         tracing::warn!(mode_id = %id, error = %e, "delete_mode: failed to remove device from store");
+    }
+    // Rules naming the mode are turned off and say why, as for a removed
+    // device: here too, not only from the removal event, in case its device
+    // was never stored.
+    if let Some(rfs) = &s.rule_file_store {
+        let off = rfs.device_removed(&id, devices_before).await;
+        if !off.is_empty() {
+            tracing::warn!(mode_id = %id, rules = ?off,
+                "Automations turned off: they used a mode that was deleted");
+        }
     }
     (StatusCode::NO_CONTENT, Json(json!({}))).into_response()
 }
@@ -8245,8 +8259,8 @@ pub async fn orphaned_devices(State(s): State<AppState>, _: DevicesRead) -> impl
 }
 
 /// Returns rules that reference device IDs not currently registered in the
-/// device store.  Useful for finding automations broken by device
-/// renames or deletions.
+/// device store — modes included (a mode is a device, `core.mode_<name>`).
+/// Useful for finding automations broken by device renames or deletions.
 ///
 /// Response: `[{ rule_id, rule_name, stale_device_ids: [String] }]`
 pub async fn stale_refs(State(s): State<AppState>, _: AutomationsRead) -> impl IntoResponse {
@@ -8293,9 +8307,10 @@ pub async fn stale_refs(State(s): State<AppState>, _: AutomationsRead) -> impl I
 }
 
 /// Collect every device ID referenced by a rule (triggers, checks, steps),
-/// from the same list of fields the resolver uses.
+/// modes included, from the same lists of fields the resolver uses.
 fn collect_rule_device_refs(rule: &Rule) -> Vec<String> {
     let mut ids = hc_core::rule_resolver::device_refs(rule);
+    ids.extend(hc_core::rule_resolver::mode_refs(rule));
     ids.sort();
     ids.dedup();
     ids
@@ -11890,5 +11905,41 @@ mod route_tests {
             .await;
             assert_eq!(st, StatusCode::NOT_FOUND, "{method} {uri}: {b}");
         }
+    }
+
+    /// The stale reference report names a mode that is gone as it does a
+    /// device, but not one a deletion already marked `DELETED:`.
+    #[tokio::test]
+    async fn stale_refs_report_a_mode_that_is_gone() {
+        let (app, token, s, _dir) = app().await;
+        let rule: Rule = serde_json::from_value(json!({
+            "id": Uuid::new_v4(),
+            "name": "Away lights",
+            "enabled": true,
+            "priority": 0,
+            "trigger": { "ModeChanged": { "mode_id": "core.mode_away" } },
+            "conditions": [
+                { "ModeIs": { "mode_id": "core.mode_night", "on": true } },
+                { "ModeIs": { "mode_id": "DELETED:core.mode_guest", "on": true } }
+            ],
+            "actions": [],
+        }))
+        .unwrap();
+        s.store
+            .upsert_device(&DeviceState::new("core.mode_night", "Night", "core.mode"))
+            .await
+            .unwrap();
+        let rules = std::sync::Arc::new(hc_core::RuleSet::new(vec![rule]));
+        drop(app);
+        let mut s = s;
+        s.rules_handle = Some(rules);
+        let app = crate::router(s, None);
+        let (st, body) = call(&app, &token, "GET", "/api/v1/automations/stale-refs", None).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(
+            body[0]["stale_device_ids"],
+            json!(["core.mode_away"]),
+            "{body}"
+        );
     }
 }

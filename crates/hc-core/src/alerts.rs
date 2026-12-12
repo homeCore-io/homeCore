@@ -1137,14 +1137,17 @@ pub struct RuleOff {
     gone: Vec<String>,
 }
 
-/// The automations a removed device turned off: each names the device by a
+/// The automations a removed device or mode turned off: each names it by a
 /// `DELETED:<id>` placeholder (see `hc_api::rule_file_store`) until someone
-/// points it at another device or deletes it, and is off until then.
+/// points it at another or deletes it, and is off until then.
 pub fn rules_off(rules: &[hc_types::rule::Rule]) -> Vec<RuleOff> {
     let mut out = Vec::new();
     for rule in rules {
         let mut gone: Vec<String> = Vec::new();
-        for r in crate::rule_resolver::device_refs(rule) {
+        let refs = crate::rule_resolver::device_refs(rule)
+            .into_iter()
+            .chain(crate::rule_resolver::mode_refs(rule));
+        for r in refs {
             if let Some(id) = r.strip_prefix(hc_types::alert::DELETED_RULE) {
                 if !gone.iter().any(|g| g == id) {
                     gone.push(id.to_string());
@@ -1174,7 +1177,12 @@ pub fn alerts_for_rules_off(
             [one] => format!("{one}, which was removed"),
             many => format!("{}, which were removed", many.join(", ")),
         };
-        let reason = format!("Off: it used {which}. Choose another device for it, or delete it.");
+        let modes = rule
+            .gone
+            .iter()
+            .all(|g| crate::core_ids::is_core_kind(g, crate::mode_manager::MODE_PREFIX));
+        let what = if modes { "mode" } else { "device" };
+        let reason = format!("Off: it used {which}. Choose another {what} for it, or delete it.");
         let id = format!("automation:{}", rule.id);
         out.insert(
             id.clone(),

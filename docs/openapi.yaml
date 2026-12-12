@@ -4722,7 +4722,9 @@ paths:
       summary: List rules that reference device IDs no longer in the device registry
       description: |
         Walks every rule's trigger, conditions and actions, collects the device IDs they
-        reference, and reports the ones that are not registered in the device store.
+        reference — modes included (`ModeIs`, `ModeChanged`, `SetMode`, per-mode steps;
+        a mode is a device, `core.mode_<name>`) — and reports the ones that are not
+        registered in the device store.
         Useful for finding automations broken by a device rename or deletion.
         IDs already rewritten to the `DELETED:` placeholder by device deletion are excluded.
         Rules with no stale references are omitted from the result.
@@ -8572,6 +8574,13 @@ paths:
         managed rules it generated, and removes its device from the registry
         (device-removal failure is logged, not surfaced).  The built-in solar modes
         `core.mode_night` and `core.mode_day` cannot be deleted (400).
+
+        Rules naming the mode — a mode moment (`ModeChanged`), check
+        (`ModeIs`), step (`SetMode`) or per-mode step — are handled as for a
+        deleted device: the reference becomes `DELETED:<mode id>`, the rule is
+        turned off with `error: "references deleted device: <mode id>"`, and an
+        `automation` alert says it is off. Repointing the placeholder at
+        another mode (`POST /automations/repoint`) turns it on again.
 
         Requires scope `devices:write`.
       tags: [devices]
