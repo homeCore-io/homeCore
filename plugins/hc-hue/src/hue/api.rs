@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 use super::models::{
     AccessoryCommand, BridgeTarget, HueAuxDevice, HueGroupedLight, HueLight, HueScene,
@@ -31,6 +31,185 @@ pub enum EventstreamSignal {
         bridge_id: String,
         live: bool,
     },
+}
+
+/// An event stream that has carried nothing at all, not even a comment, for
+/// this long is taken for dead and reconnected.
+///
+/// Hue's documentation promises no heartbeat: the bridge sends `: hi` when
+/// the stream opens and then only events. A house with sensors hears from
+/// them every few minutes at most (light level, temperature, connectivity),
+/// but a quiet house can go longer — so this is a bound on how long a dead
+/// connection goes unnoticed, not a claim about the bridge. Two minutes keeps
+/// that short, and a healthy quiet stream reconnected this often costs one
+/// request and a read, about what the 60 s resync already does.
+pub const EVENTSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// One event-stream line longer than this, with no end in sight, is dropped
+/// and the stream reconnected. Hue's events are a few kilobytes; a scene
+/// recall over a big house is tens. The limit is only so a stream that never
+/// sends a newline cannot grow the buffer without bound.
+pub const EVENTSTREAM_MAX_LINE_BYTES: usize = 1024 * 1024;
+
+/// The longest wait between attempts while the stream keeps failing.
+pub const EVENTSTREAM_MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// A stream up this long counts as having worked: the next drop starts the
+/// backoff again from the configured reconnect delay.
+const EVENTSTREAM_STABLE_AFTER: Duration = Duration::from_secs(60);
+
+/// Reconnect delays: `base`, doubling while attempts keep failing, up to
+/// [`EVENTSTREAM_MAX_BACKOFF`].
+#[derive(Debug)]
+struct Backoff {
+    base: Duration,
+    failures: u32,
+}
+
+impl Backoff {
+    fn new(base_secs: u64) -> Self {
+        Self {
+            base: Duration::from_secs(base_secs.max(1)).min(EVENTSTREAM_MAX_BACKOFF),
+            failures: 0,
+        }
+    }
+
+    /// One more failure: how long to wait before the next attempt, and how
+    /// many failures in a row that makes.
+    fn fail(&mut self) -> (Duration, u32) {
+        let delay = self
+            .base
+            .saturating_mul(1u32 << self.failures.min(16))
+            .min(EVENTSTREAM_MAX_BACKOFF);
+        self.failures = self.failures.saturating_add(1);
+        (delay, self.failures)
+    }
+
+    fn reset(&mut self) {
+        self.failures = 0;
+    }
+
+    fn failures(&self) -> u32 {
+        self.failures
+    }
+
+    /// The first failure of a run is a warning, and every tenth after it, so
+    /// a bridge that stays away is still said to be away without a line every
+    /// minute.
+    fn worth_a_warning(failures: u32) -> bool {
+        failures == 1 || failures % 10 == 0
+    }
+}
+
+/// Why one connection's stream ended.
+#[derive(Debug, PartialEq)]
+enum StreamEnd {
+    /// The bridge ended it.
+    Closed,
+    /// Reading failed.
+    Error(String),
+    /// Nothing arrived for the idle timeout.
+    Idle,
+    /// A line passed the length limit without ending.
+    LineTooLong(usize),
+    /// Nobody listens any more: stop.
+    ReceiverGone,
+}
+
+#[derive(Debug)]
+struct Pumped {
+    end: StreamEnd,
+    /// `data:` lines passed on.
+    events: usize,
+}
+
+/// Read one connection's stream, passing every `data:` line on, until it
+/// ends, errors, goes silent for `idle`, or a line passes `max_line`.
+async fn pump_eventstream<S, B, E>(
+    stream: S,
+    bridge_id: &str,
+    notify_tx: &mpsc::Sender<EventstreamSignal>,
+    idle: Duration,
+    max_line: usize,
+) -> Pumped
+where
+    S: futures_util::Stream<Item = std::result::Result<B, E>>,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    futures_util::pin_mut!(stream);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut events = 0usize;
+    loop {
+        let chunk = match tokio::time::timeout(idle, stream.next()).await {
+            Err(_) => {
+                return Pumped {
+                    end: StreamEnd::Idle,
+                    events,
+                }
+            }
+            Ok(None) => {
+                return Pumped {
+                    end: StreamEnd::Closed,
+                    events,
+                }
+            }
+            Ok(Some(Err(e))) => {
+                return Pumped {
+                    end: StreamEnd::Error(e.to_string()),
+                    events,
+                }
+            }
+            Ok(Some(Ok(chunk))) => chunk,
+        };
+        buf.extend_from_slice(chunk.as_ref());
+        // Split on whole lines only, so a UTF-8 character cut across two
+        // chunks is put back together before it is read.
+        while let Some(idx) = buf.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = buf.drain(..=idx).collect();
+            let line = String::from_utf8_lossy(&line);
+            let Some(payload) = line.trim().strip_prefix("data:").map(str::trim) else {
+                // `: hi`, blank separators, `id:`/`event:` fields.
+                continue;
+            };
+            if payload.is_empty() {
+                continue;
+            }
+            let signal = match serde_json::from_str::<serde_json::Value>(payload) {
+                Ok(value) => {
+                    events += 1;
+                    EventstreamSignal::Data {
+                        bridge_id: bridge_id.to_string(),
+                        payload: value,
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        bridge = %bridge_id,
+                        error = %e,
+                        bytes = payload.len(),
+                        "A Hue event could not be read; reading the whole bridge instead"
+                    );
+                    EventstreamSignal::Refresh {
+                        bridge_id: bridge_id.to_string(),
+                        reason: "eventstream_parse_error".to_string(),
+                    }
+                }
+            };
+            if notify_tx.send(signal).await.is_err() {
+                return Pumped {
+                    end: StreamEnd::ReceiverGone,
+                    events,
+                };
+            }
+        }
+        if buf.len() > max_line {
+            return Pumped {
+                end: StreamEnd::LineTooLong(buf.len()),
+                events,
+            };
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -992,10 +1171,18 @@ impl HueApiClient {
             .context("Hue scene activation failed")
     }
 
-    /// Follow the bridge's event stream for as long as the runtime listens,
-    /// reconnecting after `reconnect_secs` whenever it drops. Says when the
-    /// stream is up and when it goes, so the runtime knows whether it can
-    /// trust what it hears or has to ask.
+    /// Follow the bridge's event stream for as long as the runtime listens.
+    /// Says when the stream is up and when it goes, so the runtime knows
+    /// whether it can trust what it hears or has to ask, and asks for a full
+    /// read after every reconnect: whatever changed in the gap was said to
+    /// nobody.
+    ///
+    /// Nothing here fails quietly. A connection that cannot be made, a
+    /// stream that ends or errors, and one that goes silent for
+    /// [`EVENTSTREAM_IDLE_TIMEOUT`] are all logged and retried, with a delay
+    /// that starts at `reconnect_secs` and doubles up to
+    /// [`EVENTSTREAM_MAX_BACKOFF`] while it keeps failing. A stream that has
+    /// been down a while is raised as a notice by the runtime.
     ///
     /// Every `data:` line is passed on. They used to be dropped when one came
     /// within half a second of the last, which is exactly when a scene recall
@@ -1005,79 +1192,144 @@ impl HueApiClient {
         notify_tx: mpsc::Sender<EventstreamSignal>,
         reconnect_secs: u64,
     ) -> Result<()> {
-        let sleep_dur = Duration::from_secs(reconnect_secs.max(1));
         let bridge_id = self.target.bridge_id.clone();
         let live = |up: bool| EventstreamSignal::Live {
             bridge_id: bridge_id.clone(),
             live: up,
         };
+        // The stream is meant to stay open, so only the connection may time
+        // out; silence is caught by the idle timeout instead. Not the shared
+        // client: its 8 s total timeout would cut the stream every 8 s (it
+        // used to be the fallback when this one could not be built).
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(8))
+            .danger_accept_invalid_certs(accepts_any_certificate(&self.target))
+            .build()
+            .context("cannot build the HTTP client for the Hue event stream")?;
+        let url = format!("https://{}/eventstream/clip/v2", self.target.host);
+        let mut backoff = Backoff::new(reconnect_secs);
+        // Whether the runtime has been told the stream is up.
+        let mut announced_live = false;
 
         loop {
             let Some(app_key) = self.current_app_key() else {
                 bail!("cannot start eventstream without app_key configured");
             };
-            // The stream is meant to stay open; only the connection may time out.
-            let client = Client::builder()
-                .connect_timeout(Duration::from_secs(8))
-                .danger_accept_invalid_certs(accepts_any_certificate(&self.target))
-                .build()
-                .unwrap_or_else(|_| self.http_client());
-            let url = format!("https://{}/eventstream/clip/v2", self.target.host);
-            let response = client
+            let connected = match client
                 .get(&url)
                 .header("hue-application-key", &app_key)
                 .header("Accept", "text/event-stream")
                 .send()
                 .await
-                .ok()
-                .and_then(|r| r.error_for_status().ok());
-
-            let Some(response) = response else {
-                tokio::time::sleep(sleep_dur).await;
-                continue;
+            {
+                Ok(r) if r.status().is_success() => Ok(r),
+                Ok(r) => Err(format!("the bridge answered {}", r.status())),
+                Err(e) => Err(format!("{:#}", anyhow::Error::from(e))),
             };
-            if notify_tx.send(live(true)).await.is_err() {
+            let response = match connected {
+                Ok(r) => r,
+                Err(error) => {
+                    if announced_live {
+                        announced_live = false;
+                        if notify_tx.send(live(false)).await.is_err() {
+                            return Ok(());
+                        }
+                    }
+                    let (delay, failures) = backoff.fail();
+                    if Backoff::worth_a_warning(failures) {
+                        warn!(
+                            bridge = %bridge_id,
+                            %error,
+                            failures,
+                            retry_in_secs = delay.as_secs(),
+                            "Cannot connect to the Hue event stream; retrying"
+                        );
+                    } else {
+                        debug!(
+                            bridge = %bridge_id,
+                            %error,
+                            failures,
+                            retry_in_secs = delay.as_secs(),
+                            "Cannot connect to the Hue event stream; retrying"
+                        );
+                    }
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            };
+
+            let up_since = tokio::time::Instant::now();
+            info!(
+                bridge = %bridge_id,
+                failures_before = backoff.failures(),
+                "Hue event stream connected"
+            );
+            // Back from a silent spell without having said it was gone: the
+            // runtime still thinks it is up, so ask for the read directly.
+            let hello = if announced_live {
+                EventstreamSignal::Refresh {
+                    bridge_id: bridge_id.clone(),
+                    reason: "eventstream_reconnected".to_string(),
+                }
+            } else {
+                live(true)
+            };
+            if notify_tx.send(hello).await.is_err() {
                 return Ok(());
             }
+            announced_live = true;
 
-            let mut stream = response.bytes_stream();
-            let mut buf: Vec<u8> = Vec::new();
-            while let Some(chunk) = stream.next().await {
-                let Ok(chunk) = chunk else {
-                    break;
-                };
-                buf.extend_from_slice(&chunk);
-                // Split on whole lines only, so a UTF-8 character cut across
-                // two chunks is put back together before it is read.
-                while let Some(idx) = buf.iter().position(|b| *b == b'\n') {
-                    let line: Vec<u8> = buf.drain(..=idx).collect();
-                    let line = String::from_utf8_lossy(&line);
-                    let Some(payload) = line.trim().strip_prefix("data:").map(str::trim) else {
-                        continue;
-                    };
-                    if payload.is_empty() {
-                        continue;
-                    }
-                    let signal = match serde_json::from_str::<serde_json::Value>(payload) {
-                        Ok(value) => EventstreamSignal::Data {
-                            bridge_id: bridge_id.clone(),
-                            payload: value,
-                        },
-                        Err(_) => EventstreamSignal::Refresh {
-                            bridge_id: bridge_id.clone(),
-                            reason: "eventstream_parse_error".to_string(),
-                        },
-                    };
-                    if notify_tx.send(signal).await.is_err() {
-                        return Ok(());
-                    }
+            let pumped = pump_eventstream(
+                response.bytes_stream(),
+                &bridge_id,
+                &notify_tx,
+                EVENTSTREAM_IDLE_TIMEOUT,
+                EVENTSTREAM_MAX_LINE_BYTES,
+            )
+            .await;
+            // Only a stream that stayed up a while, or carried something,
+            // ends a run of failures; one that drops at once keeps backing off.
+            if pumped.events > 0 || up_since.elapsed() >= EVENTSTREAM_STABLE_AFTER {
+                backoff.reset();
+            }
+            let up_secs = up_since.elapsed().as_secs();
+            match pumped.end {
+                StreamEnd::ReceiverGone => return Ok(()),
+                StreamEnd::Idle => {
+                    // The bridge has sent nothing at all for this long. A
+                    // quiet house can do that, but so can a connection that
+                    // died without a word (the bridge rebooted, a router
+                    // dropped the session), and a dead one never ends by
+                    // itself. Reconnecting costs one request and the read
+                    // that follows; a stream left dead costs every change.
+                    info!(
+                        bridge = %bridge_id,
+                        idle_secs = EVENTSTREAM_IDLE_TIMEOUT.as_secs(),
+                        "Nothing from the Hue event stream for a while; reconnecting to make sure it is alive"
+                    );
+                    continue;
+                }
+                StreamEnd::Closed => {
+                    warn!(bridge = %bridge_id, up_secs, "The Hue bridge closed its event stream; reconnecting");
+                }
+                StreamEnd::Error(error) => {
+                    warn!(bridge = %bridge_id, %error, up_secs, "The Hue event stream failed; reconnecting");
+                }
+                StreamEnd::LineTooLong(len) => {
+                    warn!(
+                        bridge = %bridge_id,
+                        bytes = len,
+                        limit = EVENTSTREAM_MAX_LINE_BYTES,
+                        "A Hue event-stream line grew past the limit without ending; dropping it and reconnecting"
+                    );
                 }
             }
-
+            announced_live = false;
             if notify_tx.send(live(false)).await.is_err() {
                 return Ok(());
             }
-            tokio::time::sleep(sleep_dur).await;
+            let (delay, _) = backoff.fail();
+            tokio::time::sleep(delay).await;
         }
     }
 
@@ -1674,6 +1926,104 @@ mod tests {
 
     use serde_json::json;
     use serde_json::Value;
+
+    type Chunk = std::result::Result<Vec<u8>, String>;
+
+    async fn pump(chunks: Vec<Chunk>, then_hang: bool, max_line: usize) -> (Pumped, Vec<String>) {
+        let (tx, mut rx) = mpsc::channel(64);
+        let head = futures_util::stream::iter(chunks);
+        let pumped = if then_hang {
+            let s = head.chain(futures_util::stream::pending());
+            pump_eventstream(s, "b1", &tx, Duration::from_millis(200), max_line).await
+        } else {
+            pump_eventstream(head, "b1", &tx, Duration::from_millis(200), max_line).await
+        };
+        drop(tx);
+        let mut seen = Vec::new();
+        while let Some(s) = rx.recv().await {
+            seen.push(match s {
+                EventstreamSignal::Data { payload, .. } => format!("data:{payload}"),
+                EventstreamSignal::Refresh { reason, .. } => format!("refresh:{reason}"),
+                EventstreamSignal::Live { live, .. } => format!("live:{live}"),
+            });
+        }
+        (pumped, seen)
+    }
+
+    fn ok(s: &str) -> Chunk {
+        Ok(s.as_bytes().to_vec())
+    }
+
+    #[tokio::test]
+    async fn the_stream_passes_events_split_across_chunks() {
+        let (p, seen) = pump(
+            vec![
+                ok(": hi\n\n"),
+                ok("data: [{\"a\""),
+                ok(":1}]\n\ndata: oops\n"),
+            ],
+            false,
+            1024,
+        )
+        .await;
+        assert_eq!(p.end, StreamEnd::Closed);
+        assert_eq!(p.events, 1);
+        assert_eq!(
+            seen,
+            vec![
+                "data:[{\"a\":1}]".to_string(),
+                "refresh:eventstream_parse_error".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_silent_stream_is_noticed() {
+        // Connected, said hello, then nothing: a connection that died
+        // without a word must not be followed forever.
+        let (p, _) = pump(vec![ok(": hi\n\n")], true, 1024).await;
+        assert_eq!(p.end, StreamEnd::Idle);
+    }
+
+    #[tokio::test]
+    async fn a_read_error_ends_the_stream() {
+        let (p, _) = pump(vec![ok(": hi\n"), Err("reset".into())], false, 1024).await;
+        assert_eq!(p.end, StreamEnd::Error("reset".into()));
+    }
+
+    #[tokio::test]
+    async fn a_line_without_end_cannot_grow_the_buffer_for_ever() {
+        let (p, seen) = pump(
+            vec![
+                ok("data: [1]\n"),
+                ok(&"x".repeat(600)),
+                ok(&"x".repeat(600)),
+            ],
+            true,
+            1000,
+        )
+        .await;
+        assert_eq!(p.end, StreamEnd::LineTooLong(1200));
+        assert_eq!(seen, vec!["data:[1]".to_string()]);
+    }
+
+    #[test]
+    fn reconnects_back_off_and_start_again_after_a_good_spell() {
+        let mut b = Backoff::new(3);
+        let delays: Vec<u64> = (0..7).map(|_| b.fail().0.as_secs()).collect();
+        assert_eq!(delays, vec![3, 6, 12, 24, 48, 60, 60]);
+        b.reset();
+        assert_eq!(b.fail(), (Duration::from_secs(3), 1));
+        // Zero means "as soon as sensible", not a busy loop.
+        assert_eq!(Backoff::new(0).fail().0, Duration::from_secs(1));
+        for _ in 0..100 {
+            b.fail();
+        }
+        assert_eq!(b.fail().0, EVENTSTREAM_MAX_BACKOFF);
+        assert!(Backoff::worth_a_warning(1));
+        assert!(!Backoff::worth_a_warning(2));
+        assert!(Backoff::worth_a_warning(10));
+    }
 
     fn test_client() -> HueApiClient {
         HueApiClient::new(BridgeTarget {

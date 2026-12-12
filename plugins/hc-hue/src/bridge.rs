@@ -233,7 +233,17 @@ impl Bridge {
         let tx = tx.clone();
         let reconnect_secs = self.cfg.hue.eventstream_reconnect_secs;
         let task = tokio::spawn(async move {
-            let _ = api.run_eventstream(tx, reconnect_secs).await;
+            // It retries every failure itself; an error out of it means it
+            // could not start at all (no app key, no HTTP client). Said loud:
+            // this bridge now reports changes only at the resync, and its
+            // stream-down notice will follow.
+            if let Err(e) = api.run_eventstream(tx, reconnect_secs).await {
+                tracing::error!(
+                    bridge = %api.target().bridge_id,
+                    error = %format!("{e:#}"),
+                    "The Hue event stream stopped for good; changes arrive only at the resync"
+                );
+            }
         });
         // One stream per bridge: two would say every event twice.
         if let Some(older) = self.streams.insert(bridge_id, task) {
