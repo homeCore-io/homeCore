@@ -296,17 +296,39 @@ pub fn read(kind: &DeviceKind, caps: &Caps, data: &Value) -> Option<Reading> {
     let state = b["state"].as_str();
 
     match kind {
-        DeviceKind::Outlet
-        | DeviceKind::SmartPlug
-        | DeviceKind::Switch
-        | DeviceKind::MultiOutlet => {
+        DeviceKind::Outlet | DeviceKind::SmartPlug | DeviceKind::Switch => {
             a.insert("on".into(), json!(relay_is_on(state?)));
             r.power_raw = num(&b["power"]);
         }
+        DeviceKind::MultiOutlet => {
+            // `state` is one word per socket: `["closed", "open", …]`, the
+            // USB ports first (bit 0 of `chs`), then outlet 1, 2, …
+            match &b["state"] {
+                Value::Array(socks) => {
+                    let ons: Vec<bool> = socks
+                        .iter()
+                        .map(|s| s.as_str().is_some_and(relay_is_on))
+                        .collect();
+                    if ons.is_empty() {
+                        return None;
+                    }
+                    a.insert("on".into(), json!(ons.iter().any(|x| *x)));
+                    for (i, on) in ons.iter().enumerate().take(MULTI_OUTLET_SOCKETS + 1) {
+                        a.insert(socket_attr(i), json!(on));
+                    }
+                }
+                // Not what the docs say, but a single word is still a state.
+                Value::String(s) => {
+                    a.insert("on".into(), json!(relay_is_on(s)));
+                }
+                _ => return None,
+            }
+        }
         DeviceKind::Siren => {
-            let on = state.map(relay_is_on).unwrap_or(false);
-            a.insert("on".into(), json!(on));
-            a.insert("alarm".into(), json!(b["alarm"].as_bool().unwrap_or(on)));
+            // "alert" is sounding; "normal" is quiet; "off" is quiet too.
+            let sounding = state? == "alert";
+            a.insert("on".into(), json!(sounding));
+            a.insert("alarm".into(), json!(sounding));
         }
         DeviceKind::DoorSensor => {
             match state? {
@@ -446,6 +468,29 @@ fn relay_is_on(state_str: &str) -> bool {
     matches!(state_str, "open" | "on")
 }
 
+/// The outlets on a MultiOutlet (YS6801: four, plus its USB ports, which
+/// switch together as one socket).
+pub const MULTI_OUTLET_SOCKETS: usize = 4;
+
+/// A MultiOutlet socket's attribute: 0 is the USB ports, then the outlets.
+pub fn socket_attr(index: usize) -> String {
+    if index == 0 {
+        "usb_on".into()
+    } else {
+        format!("outlet_{index}_on")
+    }
+}
+
+/// The socket an attribute names, as its index in `state` and its bit in
+/// `chs`.
+fn socket_of(attr: &str) -> Option<usize> {
+    if attr == "usb_on" {
+        return Some(0);
+    }
+    let n: usize = attr.strip_prefix("outlet_")?.strip_suffix("_on")?.parse().ok()?;
+    (1..=MULTI_OUTLET_SOCKETS).contains(&n).then_some(n)
+}
+
 impl DeviceKind {
     /// `Outlet.powerReport`: an hourly history, `{"watts": [{"time", "watt"}]}`.
     ///
@@ -472,7 +517,7 @@ impl DeviceKind {
             .ok_or_else(|| anyhow::anyhow!("a command is an object of attributes"))?;
         let mut calls = Vec::new();
         match self {
-            Self::Outlet | Self::SmartPlug | Self::Switch | Self::MultiOutlet | Self::Siren => {
+            Self::Outlet | Self::SmartPlug | Self::Switch => {
                 let on = cmd["on"]
                     .as_bool()
                     .ok_or_else(|| anyhow::anyhow!("needs a boolean 'on'"))?;
@@ -481,6 +526,48 @@ impl DeviceKind {
                     "setState",
                     json!({ "state": if on { "open" } else { "close" } }),
                 ));
+            }
+            Self::MultiOutlet => {
+                // `chs` picks the sockets: bit 0 the USB ports, bit n outlet
+                // n; 0xFF all of them. One call per word.
+                let (mut open, mut close) = (0u32, 0u32);
+                if let Some(v) = obj.get("on") {
+                    let on = v
+                        .as_bool()
+                        .ok_or_else(|| anyhow::anyhow!("'on' needs true or false"))?;
+                    calls.push((
+                        "setState",
+                        json!({ "chs": 0xFF, "state": if on { "open" } else { "close" } }),
+                    ));
+                }
+                for (k, v) in obj {
+                    let Some(i) = socket_of(k) else { continue };
+                    let on = v
+                        .as_bool()
+                        .ok_or_else(|| anyhow::anyhow!("'{k}' needs true or false"))?;
+                    if on {
+                        open |= 1 << i;
+                    } else {
+                        close |= 1 << i;
+                    }
+                }
+                for (mask, word) in [(open, "open"), (close, "close")] {
+                    if mask != 0 {
+                        calls.push(("setState", json!({ "chs": mask, "state": word })));
+                    }
+                }
+                if calls.is_empty() {
+                    bail!(
+                        "a power strip takes 'on', 'usb_on' or 'outlet_1_on' … 'outlet_{MULTI_OUTLET_SOCKETS}_on'"
+                    );
+                }
+            }
+            Self::Siren => {
+                let on = cmd["on"]
+                    .as_bool()
+                    .ok_or_else(|| anyhow::anyhow!("needs a boolean 'on'"))?;
+                // `{"state": {"alarm": true}}` starts it; false stops it.
+                calls.push(("setState", json!({ "state": { "alarm": on } })));
             }
             Self::LockV2 => {
                 if let Some(v) = obj.get("locked") {
@@ -953,6 +1040,83 @@ mod tests {
         assert!(DeviceKind::DoorSensor
             .translate_command(&json!({ "on": true }))
             .is_err());
+    }
+
+    /// The docs: `Siren.setState` takes `{"state": {"alarm": true}}`, and
+    /// its state is "normal", "alert" or "off". It used to be sent
+    /// `{"state": "open"}` and read "open" as sounding.
+    #[test]
+    fn a_siren_sounds_on_alarm_and_reads_alert() {
+        assert_eq!(
+            DeviceKind::Siren
+                .translate_command(&json!({ "on": true }))
+                .unwrap(),
+            vec![("setState", json!({ "state": { "alarm": true } }))]
+        );
+        assert_eq!(
+            DeviceKind::Siren
+                .translate_command(&json!({ "on": false }))
+                .unwrap()[0]
+                .1,
+            json!({ "state": { "alarm": false } })
+        );
+        let a = attrs(DeviceKind::Siren, json!({ "state": "alert", "battery": 4 }));
+        assert_eq!(a["on"], json!(true));
+        assert_eq!(a["alarm"], json!(true));
+        for quiet in ["normal", "off"] {
+            assert_eq!(
+                attrs(DeviceKind::Siren, json!({ "state": quiet }))["on"],
+                json!(false)
+            );
+        }
+        // A getState wrapped like a sensor's reads the same.
+        let nested = json!({ "online": true, "state": { "state": "alert", "battery": 4 } });
+        assert_eq!(attrs(DeviceKind::Siren, nested)["on"], json!(true));
+        assert!(read(&DeviceKind::Siren, &Caps::default(), &json!({})).is_none());
+    }
+
+    /// The docs: a MultiOutlet's `state` is an array, one word per socket,
+    /// and `setState` takes a `chs` mask (`0x0A` = outlets 1 and 3, so bit 0
+    /// is the USB ports). It used to read `state` as a string — so nothing
+    /// was ever published — and send no `chs`.
+    #[test]
+    fn a_power_strip_reads_each_socket_and_masks_commands() {
+        let a = attrs(
+            DeviceKind::MultiOutlet,
+            json!({ "state": ["closed", "open", "closed", "open", "closed"], "delays": [{ "on": 0, "off": 0 }] }),
+        );
+        assert_eq!(a["on"], json!(true));
+        assert_eq!(a["usb_on"], json!(false));
+        assert_eq!(a["outlet_1_on"], json!(true));
+        assert_eq!(a["outlet_2_on"], json!(false));
+        assert_eq!(a["outlet_3_on"], json!(true));
+        assert_eq!(a["outlet_4_on"], json!(false));
+        let off = attrs(
+            DeviceKind::MultiOutlet,
+            json!({ "state": ["closed", "closed", "closed", "closed", "closed"] }),
+        );
+        assert_eq!(off["on"], json!(false));
+
+        let k = DeviceKind::MultiOutlet;
+        assert_eq!(
+            k.translate_command(&json!({ "on": true })).unwrap(),
+            vec![("setState", json!({ "chs": 0xFF, "state": "open" }))]
+        );
+        assert_eq!(
+            k.translate_command(&json!({ "outlet_1_on": true, "outlet_3_on": true }))
+                .unwrap(),
+            vec![("setState", json!({ "chs": 0x0A, "state": "open" }))]
+        );
+        assert_eq!(
+            k.translate_command(&json!({ "usb_on": false, "outlet_2_on": true }))
+                .unwrap(),
+            vec![
+                ("setState", json!({ "chs": 0x04, "state": "open" })),
+                ("setState", json!({ "chs": 0x01, "state": "close" })),
+            ]
+        );
+        assert!(k.translate_command(&json!({ "outlet_5_on": true })).is_err());
+        assert!(k.translate_command(&json!({ "outlet_1_on": "yes" })).is_err());
     }
 
     #[test]

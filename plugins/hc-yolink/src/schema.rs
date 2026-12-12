@@ -16,7 +16,9 @@ use plugin_sdk_rs::types::schema::{
 };
 use std::collections::HashMap;
 
-use crate::devices::{Caps, DeviceKind, LOCK_ACTIONS, LOCK_METHODS};
+use crate::devices::{
+    socket_attr, Caps, DeviceKind, LOCK_ACTIONS, LOCK_METHODS, MULTI_OUTLET_SOCKETS,
+};
 
 /// A read-only attribute of `kind`, labelled for display.
 fn ro(kind: AttributeKind, label: &str) -> AttributeSchema {
@@ -96,6 +98,26 @@ pub fn schema_for(kind: &DeviceKind, caps: &Caps) -> Option<DeviceSchema> {
                     "power_w".into(),
                     ro_unit(AttributeKind::Float, "Power draw", "W"),
                 );
+            }
+            if *kind == DeviceKind::MultiOutlet {
+                // `on` is any socket on, and turns them all; each socket
+                // has its own too.
+                for i in 0..=MULTI_OUTLET_SOCKETS {
+                    let label = if i == 0 {
+                        "USB ports".to_string()
+                    } else {
+                        format!("Outlet {i}")
+                    };
+                    a.insert(
+                        socket_attr(i),
+                        AttributeSchema::new(AttributeKind::Bool)
+                            .labelled(&label)
+                            .with_states(BoolStates {
+                                when_true: StateLabel::verbed("on", "turns on"),
+                                when_false: StateLabel::verbed("off", "turns off"),
+                            }),
+                    );
+                }
             }
         }
 
@@ -491,7 +513,11 @@ mod tests {
         ];
         let cases: Vec<(DeviceKind, serde_json::Value)> = vec![
             (DeviceKind::Switch, json!({ "state": "open", "power": 125 })),
-            (DeviceKind::Siren, json!({ "state": "open", "alarm": true })),
+            (DeviceKind::Siren, json!({ "state": "alert", "battery": 4 })),
+            (
+                DeviceKind::MultiOutlet,
+                json!({ "state": ["closed", "open", "closed", "open", "open"], "delays": [] }),
+            ),
             (
                 DeviceKind::DoorSensor,
                 json!({ "state": "open", "battery": 4 }),

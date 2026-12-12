@@ -72,7 +72,8 @@ Names and units follow homeCore's shared device vocabulary.
 | LockV2 | `locked` (writable), `open` (the door), `auto_lock_secs` (writable), `sound_level` (writable, named 0 mute … 3 high), `last_lock_action`, `last_lock_method`, `last_lock_event`, `last_alert`, `last_alert_at`, `last_alert_source`, battery, `last_seen`, `last_command_error` |
 | Lock (v1) | `locked` (writable), the lock history, battery, `last_command_error` |
 | Outlet / Switch | `on` (writable), `power_w` (metering plugs only), `last_command_error` |
-| Siren | `on` (writable), `alarm` |
+| MultiOutlet | `on` (writable: any socket on; writing it turns every socket), `usb_on`, `outlet_1_on` … `outlet_4_on` (each writable), `last_command_error` |
+| Siren | `on` (writable: sounding when YoLink says `alert`), `alarm` (the same, read-only), `last_command_error` |
 
 - `battery_pct` is YoLink's 0–4 scale × 25; `battery_low` is level ≤ 1 or the
   device's own low-battery flag (core's battery alert follows it).
