@@ -671,6 +671,24 @@ pub async fn check_go2rtc(ctx: &Ctx, hosts: &[Arc<Host>]) {
 /// While push is up, asking is only a backstop.
 const ASK_WHILE_PUSHING: Duration = Duration::from_secs(30);
 
+/// How often an NVR or Hub is asked which cameras it has: one added, taken
+/// away, or given its uid since is then registered or retired.
+const LOOK_FOR_CAMERAS: Duration = Duration::from_secs(300);
+
+/// Whether an NVR's cameras differ from those registered: a camera in a slot
+/// not registered (once the NVR gives its uid, which its id is made from), or
+/// a registered one whose slot is now empty or gone.
+fn cameras_changed(known: &[u32], now: &[api::ChannelInfo]) -> bool {
+    let now: Vec<&api::ChannelInfo> = now.iter().filter(|c| !c.empty()).collect();
+    let added = now
+        .iter()
+        .any(|c| !known.contains(&c.channel) && !c.uid.trim().is_empty());
+    let gone = known
+        .iter()
+        .any(|k| !now.iter().any(|c| c.channel == *k));
+    added || gone
+}
+
 /// Ask what each camera sees, every `poll_secs` (rarely while push is up),
 /// until the address stops answering.
 async fn watch(ctx: &Arc<Ctx>, host: &Arc<Host>) -> Result<()> {
@@ -679,6 +697,7 @@ async fn watch(ctx: &Arc<Ctx>, host: &Arc<Host>) -> Result<()> {
     let mut use_events = true;
     let mut events_refused = 0;
     let mut since = Duration::ZERO;
+    let mut looked = Instant::now();
     loop {
         tokio::time::sleep(every).await;
         since += every;
@@ -688,23 +707,37 @@ async fn watch(ctx: &Arc<Ctx>, host: &Arc<Host>) -> Result<()> {
         since = Duration::ZERO;
         ticks += 1;
         // An NVR's cameras come and go: look again now and then.
-        if *host.hub.lock().expect("hub") && ticks.is_multiple_of(30) {
+        let hub = *host.hub.lock().expect("hub");
+        if hub && (ticks.is_multiple_of(30) || looked.elapsed() >= LOOK_FOR_CAMERAS) {
+            looked = Instant::now();
             let chans = api::parse_channels(
                 &host
                     .api
                     .one(api::cmd("GetChannelstatus", json!({})))
                     .await?,
             );
-            let mut cams = host.cams.lock().await;
-            for c in cams.iter_mut() {
-                if let Some(ch) = chans.iter().find(|x| x.channel == c.channel) {
-                    if ch.online != c.online {
-                        c.online = ch.online;
-                        for id in c.device_ids() {
-                            let _ = ctx.publisher.set_available(&id, ch.online).await;
+            let changed = {
+                let mut cams = host.cams.lock().await;
+                for c in cams.iter_mut() {
+                    if let Some(ch) = chans.iter().find(|x| x.channel == c.channel) {
+                        if ch.online != c.online {
+                            c.online = ch.online;
+                            for id in c.device_ids() {
+                                if let Err(e) = ctx.publisher.set_available(&id, ch.online).await {
+                                    warn!(device = %id, error = %e, "couldn't publish availability");
+                                }
+                            }
                         }
                     }
                 }
+                let known: Vec<u32> = cams.iter().map(|c| c.channel).collect();
+                cameras_changed(&known, &chans)
+            };
+            if changed {
+                // Registered afresh, as on reconnecting: new cameras added,
+                // removed ones retired.
+                info!(host = %host.entry.id, "its cameras changed; adding them again");
+                connect(ctx, host).await?;
             }
         }
         let channels: Vec<u32> = host
@@ -1613,6 +1646,28 @@ mod tests {
     /// the serial is made up, the house's isn't in the replica), and a
     /// camera behind an NVR — TRANSITION(plugin-identity): with the ids they
     /// had, from the configured host id.
+    #[test]
+    fn an_nvrs_new_and_removed_cameras_are_noticed() {
+        let ch = |channel: u32, uid: &str, online: bool| api::ChannelInfo {
+            channel,
+            name: if uid.is_empty() && !online { String::new() } else { format!("Cam {channel}") },
+            online,
+            model: String::new(),
+            uid: uid.into(),
+        };
+        let empty = |channel| ch(channel, "", false);
+        // As registered: nothing to do, even with empty slots listed.
+        assert!(!cameras_changed(&[0, 1], &[ch(0, "a", true), ch(1, "b", false), empty(2)]));
+        // A camera put in slot 3.
+        assert!(cameras_changed(&[0, 1], &[ch(0, "a", true), ch(1, "b", true), ch(2, "c", true)]));
+        // One in a slot that has no uid yet: waited for, not added over and over.
+        assert!(!cameras_changed(&[0], &[ch(0, "a", true), ch(1, "", true)]));
+        // A camera taken away: its slot is empty now.
+        assert!(cameras_changed(&[0, 1], &[ch(0, "a", true), empty(1)]));
+        // Or no longer listed at all.
+        assert!(cameras_changed(&[0, 1], &[ch(0, "a", true)]));
+    }
+
     #[test]
     fn a_cameras_ids_new_and_previous() {
         let p = DevicePublisher::test_instance("plugin.reolink");
