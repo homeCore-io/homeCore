@@ -38,6 +38,11 @@ impl Liveness {
         self.keepalive_at = None;
     }
 
+    /// How long since anything was heard.
+    pub fn quiet_for(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.last_heard)
+    }
+
     /// Whether to send a keepalive now.
     pub fn keepalive_due(&self, now: Instant) -> bool {
         self.keepalive_at.is_none() && now >= self.next_keepalive

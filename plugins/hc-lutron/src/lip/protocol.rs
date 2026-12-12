@@ -310,6 +310,22 @@ pub fn cmd_timeclock_execute(timeclock_id: u32, event_index: u32) -> String {
 /// keepalive may draw no reply at all.
 pub const QUERY_TIME: &str = "?SYSTEM,1";
 
+/// A `~ERROR,N` line in words, from the Integration Guide's table, and the
+/// `cmd/result` code that goes with it.
+pub fn error_words(code: &str) -> (&'static str, String) {
+    let words = match code.trim() {
+        "1" => "the repeater refused it: wrong number of parameters".into(),
+        "2" => return ("not_found", "the repeater doesn't know that integration ID".into()),
+        "3" => "the repeater refused it: that device can't do this".into(),
+        "4" => "the repeater refused it: a value was out of range".into(),
+        "5" => "the repeater refused it: a value was malformed".into(),
+        "6" => "the repeater doesn't support that command".into(),
+        "" => "the repeater refused it".into(),
+        n => format!("the repeater refused it (error {n})"),
+    };
+    ("rejected", words)
+}
+
 /// `?OUTPUT,{id},1`
 pub fn query_output(integration_id: u32) -> String {
     format!("?OUTPUT,{integration_id},1")
@@ -402,6 +418,14 @@ mod tests {
             LipMessage::parse("~SYSTEM,x,1"),
             LipMessage::Unknown(_)
         ));
+    }
+
+    #[test]
+    fn errors_have_words_and_a_kind() {
+        assert_eq!(error_words("2").0, "not_found");
+        assert_eq!(error_words("4").0, "rejected");
+        assert!(error_words("4").1.contains("out of range"));
+        assert!(error_words("77").1.contains("error 77"));
     }
 
     #[test]
