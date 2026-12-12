@@ -840,6 +840,8 @@ paths:
               on: true
               brightness_pct: 70
       responses:
+        "400":
+          description: "The id is not a device id (`<instance>.<local id>`)"
         "202":
           description: |
             Command accepted and published to MQTT. `correlation_id` is the id
@@ -1783,6 +1785,8 @@ paths:
             schema:
               $ref: "#/components/schemas/SceneCreate"
       responses:
+        "400":
+          description: "A key of `states` is not a device id (`<instance>.<local id>`); `invalid_device_ids` lists them"
         "201":
           description: Created scene
           content:
@@ -1823,6 +1827,8 @@ paths:
             schema:
               $ref: "#/components/schemas/SceneCreate"
       responses:
+        "400":
+          description: "A key of `states` is not a device id (`<instance>.<local id>`); `invalid_device_ids` lists them"
         "200":
           description: Updated scene
           content:
@@ -2113,6 +2119,8 @@ paths:
           schema:
             type: string
       responses:
+        "400":
+          description: "`device_id` is not a device id (`<instance>.<local id>`)"
         "200":
           description: Array of log entries (newest first)
           content:
@@ -2484,7 +2492,7 @@ paths:
         - **plugins**, about their own devices or themselves: a plugin declares
           the kinds it can raise on its manifest (`alert_kinds`, listed at
           `GET /alerts/kinds`) and publishes, retained on
-          `homecore/devices/{id}/alerts` (or `homecore/plugins/{id}/alerts`
+          `homecore/devices/<instance>/<local id>/alerts` (or `homecore/plugins/{id}/alerts`
           for itself), the JSON array of those true now — an empty array
           clears them. A plugin speaks only for devices it registered, never
           raises `critical` (capped at `error`), and a kind that is off —
@@ -2960,7 +2968,8 @@ paths:
 
         **Filtering (optional):**
         - `type` — comma-separated event type names (e.g. `device_state_changed,rule_fired`)
-        - `device_id` — only forward events for this device
+        - `device_id` — only forward events for this device; an id that is not
+          `<instance>.<local id>` is refused (400) before the upgrade
 
         **Snapshot (optional):** with `snapshot=true` the first frame is the
         house as it stands — `{"type": "snapshot", "timestamp", "devices",
@@ -6038,14 +6047,14 @@ paths:
       operationId: listRenamedDevices
       summary: Devices that moved to a new id
       description: |
-        A device moves to a new id once, when its plugin moves to ids that
-        carry the plugin's instance (`hue_abc` → `hue.abc`) and says what
-        each device was called before. homeCore moves its automations,
-        history, scenes and the rest itself; this list is for clients that
-        keep device ids of their own (saved pages and cards, scripts) to
-        follow them. A device moved twice lists each earlier id with its
-        latest. Part of the move to instance ids: goes once every plugin is
-        on them. Needs `devices:read`.
+        homeCore's own devices moved once, at the first start of this version,
+        from bare ids to `core.<id>` (`mode_night` → `core.mode_night`), as did
+        earlier plugin devices to `<instance>.<local id>`. homeCore moves its
+        automations, history, scenes and the rest itself; this list is for
+        clients that keep device ids of their own (saved pages and cards,
+        scripts) to follow them. A device moved twice lists each earlier id
+        with its latest. TRANSITION(core-ids): removed the release after. Needs
+        `devices:read`.
       tags: [devices]
       security:
         - bearerAuth: []
@@ -8082,12 +8091,13 @@ paths:
       operationId: createGlue
       summary: Create a glue (virtual helper) device
       description: |
-        Creates a virtual device with `plugin_id` `core.glue`.  The `id` is prefixed
-        automatically with the type's prefix if not already present
-        (`switch` → `switch_`, `timer` → `timer_`, `counter` → `counter_`,
-        `number` → `number_`, `select` → `select_`, `text` → `text_`,
-        `button` → `button_`, `datetime` → `datetime_`, `group` → `group_`,
-        `threshold` → `threshold_`, `schedule` → `schedule_`).
+        Creates a virtual device with `plugin_id` `core.glue`. `id` is its device id
+        in full, `core.<type>_<name>`: `core.switch_…`, `core.timer_…`,
+        `core.counter_…`, `core.number_…`, `core.select_…`, `core.text_…`,
+        `core.button_…`, `core.datetime_…`, `core.group_…`, `core.threshold_…`,
+        `core.schedule_…`. Anything else is refused (400) with the shape it must
+        have; nothing is added to it. The response is the new device (its id in
+        `device_id`).
 
         Type-specific default attributes seeded from `config`:
 
@@ -8123,7 +8133,7 @@ paths:
                   description: Glue device type
                 id:
                   type: string
-                  description: Device id slug — the type prefix is added if missing
+                  description: The device id, `core.<type>_<name>` (e.g. `core.timer_garage_close`)
                 name:
                   type: string
                   description: Display name
@@ -8295,7 +8305,7 @@ paths:
                       properties:
                         id:
                           type: string
-                          description: Must start with `mode_`
+                          description: The mode's device id, `core.mode_<name>`
                         name:
                           type: string
                         kind:
@@ -8361,7 +8371,9 @@ paths:
       operationId: createMode
       summary: Create a mode
       description: |
-        Appends a new mode to `config/modes.toml`.  `id` must start with `mode_`.
+        Appends a new mode to `config/modes.toml`. `id` is the mode's device id,
+        `core.mode_<name>` (`a-z 0-9 _ -`); anything else is refused (400) with the
+        shape it must have. The response is the mode, its id in `id`.
         The created config is always written with no solar events and zero offsets
         (`on_event`/`off_event` cannot be supplied through this endpoint), so a
         `kind: solar` mode created here has no sun events attached.
@@ -8387,7 +8399,7 @@ paths:
               properties:
                 id:
                   type: string
-                  description: Must start with `mode_`
+                  description: The mode's device id, `core.mode_<name>`
                 name:
                   type: string
                 kind:
@@ -8428,7 +8440,7 @@ paths:
                     type: string
                     enum: [solar, manual]
         "400":
-          description: "`id` does not start with `mode_`"
+          description: "`id` is not `core.mode_<name>`"
           content:
             application/json:
               schema:
@@ -8487,7 +8499,7 @@ paths:
           required: true
           schema:
             type: string
-          description: Mode identifier (e.g. `mode_night`)
+          description: Mode id, which is its device id (e.g. `core.mode_night`)
       responses:
         "200":
           description: Mode config + state + definition
@@ -8592,7 +8604,7 @@ paths:
           required: true
           schema:
             type: string
-          description: Mode identifier (e.g. `mode_night`)
+          description: Mode id, which is its device id (e.g. `core.mode_night`)
       requestBody:
         required: true
         content:
@@ -8636,7 +8648,7 @@ paths:
         Removes the mode from `modes.toml`, deletes its criteria definition and any
         managed rules it generated, and removes its device from the registry
         (device-removal failure is logged, not surfaced).  The built-in solar modes
-        `mode_night` and `mode_day` cannot be deleted (400).
+        `core.mode_night` and `core.mode_day` cannot be deleted (400).
 
         Requires scope `devices:write`.
       tags: [devices]
@@ -8648,13 +8660,13 @@ paths:
           required: true
           schema:
             type: string
-          description: Mode identifier (e.g. `mode_vacation`)
+          description: Mode identifier (e.g. `core.mode_vacation`)
       responses:
         # The handler returns 204 with an empty JSON object body attached.
         "204":
           description: Mode deleted
         "400":
-          description: "`mode_night` / `mode_day` are built-in and cannot be deleted"
+          description: "`core.mode_night` / `core.mode_day` are built-in and cannot be deleted"
           content:
             application/json:
               schema:

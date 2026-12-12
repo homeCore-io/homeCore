@@ -72,7 +72,7 @@ core/crates/hc-core/src/
 ```toml
 [[glue]]
 type = "timer"
-id   = "timer_bathroom"
+id   = "core.timer_bathroom"
 name = "Bathroom Timer"
 
 [[glue]]
@@ -100,8 +100,8 @@ mode = "any"
 ### All glue devices
 
 - Register as `plugin_id = "core.glue"` with `device_type` set to the subtype
-- Publish state to `homecore/devices/{id}/state`
-- Listen on `homecore/devices/{id}/cmd`
+- Device id `core.<type>_<name>` (`core.timer_bathroom`)
+- Listen on `homecore/devices/core/<type>_<name>/cmd`
 - Persist state in redb (survive restarts)
 - Emit DeviceStateChanged events (trigger rules like any other device)
 

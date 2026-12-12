@@ -175,6 +175,7 @@ pub fn event_device_id(event: &Event) -> Option<&str> {
         | Event::DeviceBatteryLow { device_id, .. }
         | Event::DeviceBatteryRecovered { device_id, .. }
         | Event::DeviceRemoved { device_id, .. }
+        // TRANSITION(core-ids)
         | Event::DeviceRenamed { to: device_id, .. }
         | Event::AlertCleared { device_id, .. } => Some(device_id),
         Event::AlertRaised { alert, .. } => Some(&alert.device_id),
@@ -214,6 +215,7 @@ pub fn event_type_name(event: &Event) -> &'static str {
         Event::DeviceBatteryRecovered { .. } => "device_battery_recovered",
         Event::DeviceAdded { .. } => "device_added",
         Event::DeviceRemoved { .. } => "device_removed",
+        // TRANSITION(core-ids)
         Event::DeviceRenamed { .. } => "device_renamed",
         Event::DeviceMetadataChanged { .. } => "device_metadata_changed",
         Event::RoomChanged { .. } => "room_changed",

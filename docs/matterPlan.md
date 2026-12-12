@@ -359,7 +359,7 @@ Reference integration points:
 
 #### 2. **WebSocket Bridge** (`src/ws-bridge.ts`)
 - **Outbound**: Publish device state updates as homeCore MQTT messages
-- **Inbound**: Subscribe to command topics (`homecore/devices/{id}/cmd`) via WS event stream
+- **Inbound**: Subscribe to command topics (`homecore/devices/<instance>/<local id>/cmd`) via WS event stream
 - Bidirectional message routing (validate schema, retry on disconnect)
 - Reconnection logic with exponential backoff
 - Deduplication: only send state if changed
@@ -515,8 +515,8 @@ Authenticate and subscribe to homeCore MQTT topics:
 ```
 
 ### MQTT Topics Used
-- **Subscribe (inbound)**: `homecore/devices/{device_id}/cmd`
-- **Publish (outbound)**: `homecore/devices/{device_id}/state`
+- **Subscribe (inbound)**: `homecore/devices/<instance>/<local id>/cmd`
+- **Publish (outbound)**: `homecore/devices/<instance>/<local id>/state`
 - **Plugin status**: `homecore/plugins/matter/status` (startup, heartbeat, shutdown)
 - **Plugin metrics**: `homecore/plugins/matter/metrics` (commissioned_nodes, bridged_endpoints, etc.)
 

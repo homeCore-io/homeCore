@@ -72,8 +72,8 @@ port = 1883
 # [[broker.clients]]
 # id       = "plugin.zigbee"
 # password = "plugin-zigbee-password"
-# allow_pub = ["homecore/devices/zigbee_+/state", "homecore/plugins/zigbee/+"]
-# allow_sub = ["homecore/devices/zigbee_+/cmd"]
+# allow_pub = ["homecore/devices/zigbee/+/state", "homecore/plugins/zigbee/+"]
+# allow_sub = ["homecore/devices/zigbee/+/cmd"]
 
 # ---------------------------------------------------------------------------
 # Location  (used for sunrise/sunset calculations)
@@ -370,17 +370,7 @@ enabled = false
 # chat_id   = "-100123456789"                              # group/channel (negative) or user ID (positive)
 
 # ---------------------------------------------------------------------------
-# Topic maps for non-standard devices (Tasmota, Shelly, ESPHome, etc.)
+# Non-standard devices (Tasmota, Shelly, Zigbee2MQTT…) are taken in by
+# ecosystem profiles in config/profiles/ (examples in config/profiles/examples/):
+# each is an instance of its own, its devices `<instance>.<local id>`.
 # ---------------------------------------------------------------------------
-# [[topic_map]]
-# source_pattern  = "stat/{device}/POWER"
-# target_template = "homecore/devices/tasmota_{device}/state"
-# transform       = "tasmota_power_to_state"
-
-# [[topic_map]]
-# source_pattern     = "shellies/{device}/relay/0"
-# target_template    = "homecore/devices/shelly_{device}/state"
-# transform          = "shelly_relay_to_state"
-# cmd_source_pattern = "homecore/devices/shelly_{device}/cmd"
-# cmd_target_template= "shellies/{device}/relay/0/command"
-# cmd_transform      = "homecore_cmd_to_shelly_relay"

@@ -219,9 +219,9 @@ plugins/hc-*     plugin-sdk-rs (every Rust plugin)
 
 - Device ids are `<instance>.<local id>` and their topics `homecore/devices/<instance>/<local id>/…`
   (`hc_types::device_id`; plan in `claude-notes/plans/plugin_identity.md`). Build ids with the SDK
-  helpers. <!-- TRANSITION(plugin-identity) --> Ids without an instance keep the flat
-  `homecore/devices/<id>/…` topics until the transition ends, and a registration may carry
-  `previous_id` to rename an existing device with its rules and history.
+  helpers. Core's own devices are `core.<local id>` (`core.mode_night`), a profile's
+  `<profile instance>.<local id>`; an id without an instance is refused wherever a device id is
+  required.
 - A device's `state/partial` is treated as a JSON merge-patch for top-level attributes.
   A partial payload value of `null` removes that attribute from stored device state instead of
   storing a literal JSON null.
@@ -918,8 +918,8 @@ allow_sub = ["homecore/#"]
 [[broker.clients]]
 id       = "plugin.zigbee"
 password = "zigbee-plugin-password"
-allow_pub = ["homecore/devices/zigbee_+/state", "homecore/plugins/zigbee/+"]
-allow_sub = ["homecore/devices/zigbee_+/cmd"]
+allow_pub = ["homecore/devices/zigbee/+/state", "homecore/plugins/zigbee/+"]
+allow_sub = ["homecore/devices/zigbee/+/cmd"]
 
 [[broker.clients]]
 id       = "plugin.wled"
@@ -933,9 +933,7 @@ The `allow_pub` / `allow_sub` fields of a `[[broker.clients]]` entry are
 file. Plugins homeCore installs don't need an entry at all, and their topics
 **are** checked on both brokers, per plugin (its branch
 `homecore/devices/<instance>/…`), never per device: see "MQTT ACL model" in
-`CLAUDE.md`, `hc_api::topic_access` and `hc_api::mosquitto_logins`. (The
-`zigbee_+` patterns above are the old flat ids; a plugin now owns
-`homecore/devices/<instance>/+/…`.)
+`CLAUDE.md`, `hc_api::topic_access` and `hc_api::mosquitto_logins`.
 
 #### Plugin config when auth is enabled
 
@@ -1039,8 +1037,8 @@ allow_sub = ["homecore/#"]
 [[broker.clients]]
 id       = "plugin.zigbee"
 password = "zigbee-secret"
-allow_pub = ["homecore/devices/zigbee_+/state", "homecore/plugins/zigbee/+"]
-allow_sub = ["homecore/devices/zigbee_+/cmd"]
+allow_pub = ["homecore/devices/zigbee/+/state", "homecore/plugins/zigbee/+"]
+allow_sub = ["homecore/devices/zigbee/+/cmd"]
 ```
 
 ---
@@ -2300,7 +2298,7 @@ Every action supports an optional `enabled` field (default `true`). Set `enabled
 
 | `type` value | Key fields | What it does |
 |---|---|---|
-| `SetDeviceState` | `device_id`, `state` | Publishes to `homecore/devices/{id}/cmd` — device plugin applies it. |
+| `SetDeviceState` | `device_id`, `state` | Publishes to `homecore/devices/<instance>/<local id>/cmd` — device plugin applies it. |
 | `SetDeviceStatePerMode` | `device_id`, `modes`, `default_state?` | Applies a different state depending on which mode is active. First matching mode wins; falls back to `default_state` if none match. See [Action: SetDeviceStatePerMode](#action-setdevicestatepermode). |
 | `PublishMqtt` | `topic`, `payload`, `retain` | Raw MQTT publish. |
 | `CallService` | `url`, `method`, `body`, `timeout_ms?`, `retries?`, `response_event?` | Outbound HTTP request. Methods: `GET POST PUT PATCH DELETE`. `timeout_ms` defaults to 10 000. `retries` retries on network errors and 5xx only (4xx fails immediately); backoff: 500 ms → 1 000 ms → 2 000 ms → 4 000 ms. If `response_event` is set, the response body (JSON) is published to `homecore/events/{response_event}` so downstream rules can react to it. |
@@ -2986,7 +2984,7 @@ to        = true
 | `to` | no | `true` = online only, `false` = offline only, omit = both directions |
 
 **Notes:**
-- Availability changes arrive from the `homecore/devices/{id}/availability` MQTT topic (`"online"` / `"offline"`).
+- Availability changes arrive from the `homecore/devices/<instance>/<local id>/availability` MQTT topic (`"online"` / `"offline"`).
 - This trigger fires on the **transition** — it will not fire again for the same direction unless the device first transitions the other way.
 - The WS event stream emits `device_availability_changed` events you can monitor independently.
 
@@ -5502,7 +5500,7 @@ These are always registered — call them freely in any `RunScript` action.
 
 #### `set_device_state(id, map)`
 
-Publishes a command to `homecore/devices/{id}/cmd`.
+Publishes a command to `homecore/devices/<instance>/<local id>/cmd`.
 
 ```rhai
 set_device_state("plug_office", #{ on: true });
@@ -6155,7 +6153,7 @@ on = false
 homeCore has two categories of native (core-managed) device types in addition to plugin-managed
 devices. Both appear as first-class devices in the state store and are fully visible via
 `GET /api/v1/devices`. They accept commands on the standard
-`homecore/devices/{id}/cmd` MQTT topic and emit `DeviceStateChanged` events so the rule engine
+`homecore/devices/<instance>/<local id>/cmd` MQTT topic and emit `DeviceStateChanged` events so the rule engine
 can trigger on them.
 
 Both are helpers: `plugin_id = "core.glue"`, made with `POST /api/v1/glue` and listed by
@@ -6552,7 +6550,7 @@ which is the point of publishing one, and the direction facets are heading —
 otherwise shows a scene with no status until somebody reloads the page.
 
 Emitted from both paths that write the schema slot in `state_bridge`: the
-`homecore/devices/{id}/schema` topic, and the built-in resolved from a
+`homecore/devices/<instance>/<local id>/schema` topic, and the built-in resolved from a
 `device_type` when a type registry is loaded.
 
 **Not emitted for core-owned devices** — glue devices and modes write their

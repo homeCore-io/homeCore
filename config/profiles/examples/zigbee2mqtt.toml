@@ -135,7 +135,7 @@ json_field = "state"
 # Outbound — commands from homeCore to Zigbee2MQTT
 #
 # homeCore sends {"on": true, "brightness_pct": 80} or {"action": "toggle"} to
-# homecore/devices/{id}/cmd. The mapper renames attributes back to Z2M keys and
+# homecore/devices/<instance>/<local id>/cmd. The mapper renames attributes back to Z2M keys and
 # converts them, then publishes to zigbee2mqtt/{device}/set.
 #
 # A coercion here is looked up by homeCore's name first, then by the Z2M key —
