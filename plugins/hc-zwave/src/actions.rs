@@ -121,12 +121,18 @@ pub fn handle(s: &Arc<Shared>, cmd: &Value) -> Option<Value> {
         "set_config_param" => match device_node(&s, cmd) {
             Ok(n) => {
                 let cmd = cmd.clone();
-                run(async move { set_config_param(&s, n, &cmd).await })
+                run(async move {
+                    let _turn = s.node_turn(n).await;
+                    set_config_param(&s, n, &cmd).await
+                })
             }
             Err(e) => e,
         },
         "reset_config_params" => match device_node(&s, cmd) {
-            Ok(n) => run(async move { reset_config_params(&s, n).await }),
+            Ok(n) => run(async move {
+                let _turn = s.node_turn(n).await;
+                reset_config_params(&s, n).await
+            }),
             Err(e) => e,
         },
         "list_user_codes" => match device_node(&s, cmd) {
@@ -136,12 +142,18 @@ pub fn handle(s: &Arc<Shared>, cmd: &Value) -> Option<Value> {
         "set_user_code" => match device_node(&s, cmd) {
             Ok(n) => {
                 let cmd = cmd.clone();
-                run(async move { set_user_code(&s, n, &cmd).await })
+                run(async move {
+                    let _turn = s.node_turn(n).await;
+                    set_user_code(&s, n, &cmd).await
+                })
             }
             Err(e) => e,
         },
         "clear_user_code" => match (device_node(&s, cmd), slot_of(cmd.get("slot"))) {
-            (Ok(n), Some(slot)) => run(async move { clear_user_code(&s, n, slot).await }),
+            (Ok(n), Some(slot)) => run(async move {
+                let _turn = s.node_turn(n).await;
+                clear_user_code(&s, n, slot).await
+            }),
             (Err(e), _) => e,
             (_, None) => err("clear_user_code needs 'slot'"),
         },
@@ -152,7 +164,10 @@ pub fn handle(s: &Arc<Shared>, cmd: &Value) -> Option<Value> {
         ) {
             (Ok(n), Some(slot), Some(enabled)) => run(async move {
                 let device_id = s.device_id(n);
-                let r = set_code_enabled(&s, n, slot, enabled).await;
+                let r = {
+                    let _turn = s.node_turn(n).await;
+                    set_code_enabled(&s, n, slot, enabled).await
+                };
                 bridge::report(&s, &device_id, "set_code_enabled", r.clone()).await;
                 match r {
                     Ok(()) => ok(json!({ "slot": slot, "enabled": enabled })),

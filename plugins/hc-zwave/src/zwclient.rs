@@ -371,6 +371,22 @@ impl ZwClient {
         })
     }
 
+    /// A stand-in connection for tests: ready, with what is sent handed to
+    /// the test, which answers with [`ZwClient::test_answer`].
+    #[cfg(test)]
+    pub fn test_connect(&self) -> mpsc::UnboundedReceiver<Message> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        *self.inner.out.lock().unwrap() = Some((u64::MAX, tx));
+        self.set_ready(true);
+        rx
+    }
+
+    /// Answer a request sent on a [`ZwClient::test_connect`] connection.
+    #[cfg(test)]
+    pub fn test_answer(&self, id: &str, answer: Result<Value, ZwError>) {
+        self.answer(id, answer);
+    }
+
     /// End the current connection, if any.
     pub fn close(&self) {
         // Dropping the outbox ends the connection task, which tells everyone.

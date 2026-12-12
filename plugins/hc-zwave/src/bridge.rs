@@ -131,6 +131,9 @@ pub struct Shared {
     /// The last command sent to each node, with the attributes it wrote and
     /// when — so the change it causes is credited to whoever asked.
     recent: Mutex<HashMap<u32, Sent>>,
+    /// Each node's turn: whoever writes to a node holds it, so writes to one
+    /// node never overlap.
+    turns: Mutex<HashMap<u32, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// A command sent to a node: its payload, the attributes it wrote, and when.
@@ -163,7 +166,21 @@ impl Shared {
             alerts: Mutex::new(HashMap::new()),
             backup: Mutex::new(None),
             recent: Mutex::new(HashMap::new()),
+            turns: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Wait for a node's turn: device commands and actions that write to the
+    /// node take turns, first come first served.
+    pub async fn node_turn(&self, node_id: u32) -> tokio::sync::OwnedMutexGuard<()> {
+        let turn = self
+            .turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(node_id)
+            .or_default()
+            .clone();
+        turn.lock_owned().await
     }
 
     /// A node's device id (`zwave.46`).
@@ -1274,12 +1291,68 @@ fn on_metadata(s: &Shared, node_id: u32, args: &Value) {
 // Device commands
 // ---------------------------------------------------------------------------
 
-/// Take device commands as they come, each on its own task so a slow lock
+/// How many commands may wait for one node before more are refused.
+pub const NODE_QUEUE: usize = 32;
+
+/// Take device commands as they come and hand each to its node's worker.
+///
+/// **One worker per node**, so a node's commands reach Z-Wave JS one at a
+/// time in the order they came: "off" then "on" can't arrive as "on" then
+/// "off". Each used to run on a task of its own, and two to the same node
+/// raced each other. Different nodes still run side by side — a slow lock
 /// does not hold up a switch.
 async fn command_intake(s: Arc<Shared>, mut cmd_rx: mpsc::Receiver<(String, Value)>) {
+    let mut workers: HashMap<u32, mpsc::Sender<(String, Value)>> = HashMap::new();
     while let Some((device_id, cmd)) = cmd_rx.recv().await {
-        let s = s.clone();
-        tokio::spawn(async move { execute_command(&s, &device_id, &cmd).await });
+        let Some(node_id) = s.node_of(&device_id) else {
+            warn!(
+                device_id,
+                "A command for a device that is not one of this network's"
+            );
+            report(
+                &s,
+                &device_id,
+                "set",
+                Err("this is not one of this Z-Wave network's devices".into()),
+            )
+            .await;
+            continue;
+        };
+        let tx = workers.entry(node_id).or_insert_with(|| {
+            let (tx, rx) = mpsc::channel(NODE_QUEUE);
+            tokio::spawn(node_worker(s.clone(), node_id, rx));
+            tx
+        });
+        if let Err(e) = tx.try_send((device_id, cmd)) {
+            let (device_id, why) = match e {
+                mpsc::error::TrySendError::Full((id, _)) => (
+                    id,
+                    "too many commands are waiting for this device; this one was not sent",
+                ),
+                // The worker never ends while its sender is held; said all
+                // the same rather than dropped.
+                mpsc::error::TrySendError::Closed((id, _)) => {
+                    workers.remove(&node_id);
+                    (
+                        id,
+                        "the device's command worker stopped; this one was not sent",
+                    )
+                }
+            };
+            s.publisher.dropped_commands().record(&device_id, why);
+            report(&s, &device_id, "set", Err(why.into())).await;
+        }
+    }
+    warn!("The command channel closed; no more device commands will be taken");
+}
+
+/// One node's commands, one after another. Each holds the node's turn
+/// ([`Shared::node_turn`]) so an action writing to the same node — a code, a
+/// setting — waits for it too.
+async fn node_worker(s: Arc<Shared>, node_id: u32, mut rx: mpsc::Receiver<(String, Value)>) {
+    while let Some((device_id, cmd)) = rx.recv().await {
+        let _turn = s.node_turn(node_id).await;
+        execute_command(&s, &device_id, &cmd).await;
     }
 }
 
@@ -1330,6 +1403,13 @@ pub async fn set_value(s: &Shared, node_id: u32, w: &translator::Write) -> Resul
 
 async fn execute_command(s: &Shared, device_id: &str, cmd: &Value) {
     let Some(node_id) = s.node_of(device_id) else {
+        report(
+            s,
+            device_id,
+            "set",
+            Err("this is not one of this Z-Wave network's devices".into()),
+        )
+        .await;
         return;
     };
     // Every command is answered: core settles a device's commands oldest
@@ -1429,6 +1509,10 @@ pub fn error_code(e: &str) -> &'static str {
     let l = e.to_ascii_lowercase();
     if l.contains("not connected") {
         "not_connected"
+    } else if l.contains("too many commands") {
+        "busy"
+    } else if l.contains("not one of this z-wave network") {
+        "unknown_device"
     } else if l.contains("did not answer") || l.contains("closed before") {
         "no_answer"
     } else if l.contains("unknown action") {
@@ -1443,7 +1527,36 @@ pub fn error_code(e: &str) -> &'static str {
 /// Say how a command went: on the device (`last_command_error`, null once
 /// one succeeds), as `cmd/result`, and as a `plugin_command_result` event.
 pub async fn report(s: &Shared, device_id: &str, operation: &str, result: Result<(), String>) {
-    if let Err(e) = &result {
+    note_on_device(s, device_id, operation, &result).await;
+    // `cmd/result` first: homeCore then ignores this plugin's older
+    // `plugin_command_result` events, which any plugin could send.
+    let said = match &result {
+        Ok(()) => plugin_sdk_rs::CommandResult::ok(),
+        Err(e) => plugin_sdk_rs::CommandResult::failed(error_code(e), e.as_str()),
+    };
+    if let Err(e) = s.publisher.publish_command_result(device_id, &said).await {
+        warn!(device_id, error = %e, "Could not publish the command result");
+    }
+    result_event(s, device_id, operation, &result).await;
+}
+
+/// Say how something done to a device went that was not a device command
+/// (an action from the plugin's page): on the device and as an event, but
+/// not as a `cmd/result`, which core would take as the answer to whatever
+/// device command was waiting.
+pub async fn note_result(
+    s: &Shared,
+    device_id: &str,
+    operation: &str,
+    result: &Result<(), String>,
+) {
+    note_on_device(s, device_id, operation, result).await;
+    result_event(s, device_id, operation, result).await;
+}
+
+/// `last_command_error` on the device, when it changes.
+async fn note_on_device(s: &Shared, device_id: &str, operation: &str, result: &Result<(), String>) {
+    if let Err(e) = result {
         warn!(device_id, operation, error = %e, "Command failed");
     }
     let now = result.as_ref().err().cloned();
@@ -1453,32 +1566,32 @@ pub async fn report(s: &Shared, device_id: &str, operation: &str, result: Result
         before.flatten() != now
     };
     if changed {
-        let _ = s
+        if let Err(e) = s
             .publisher
             .publish_state_partial(device_id, &json!({ "last_command_error": now }))
-            .await;
+            .await
+        {
+            warn!(device_id, error = %e, "Could not say the command's error on the device");
+        }
         // homeCore takes any state as a sign of life; while Z-Wave JS is
         // away, say again that the device is not reachable.
         if !s.client.is_ready() {
-            let _ = s.publisher.publish_availability(device_id, false).await;
+            if let Err(e) = s.publisher.publish_availability(device_id, false).await {
+                warn!(device_id, error = %e, "Could not say the device is unavailable");
+            }
         }
     }
-    // `cmd/result` first: homeCore then ignores this plugin's older
-    // `plugin_command_result` events, which any plugin could send.
-    let said = match &result {
-        Ok(()) => plugin_sdk_rs::CommandResult::ok(),
-        Err(e) => plugin_sdk_rs::CommandResult::failed(error_code(e), e.as_str()),
-    };
-    if let Err(e) = s.publisher.publish_command_result(device_id, &said).await {
-        debug!(device_id, error = %e, "Could not publish the command result");
-    }
+}
+
+/// The `plugin_command_result` event.
+async fn result_event(s: &Shared, device_id: &str, operation: &str, result: &Result<(), String>) {
     let mut payload = json!({
         "plugin_id": s.publisher.plugin_id(),
         "device_id": device_id,
         "operation": operation,
         "success": result.is_ok(),
     });
-    if let Err(e) = &result {
+    if let Err(e) = result {
         payload["error"] = json!(e);
         payload["error_code"] = json!(error_code(e));
     }
@@ -1487,7 +1600,7 @@ pub async fn report(s: &Shared, device_id: &str, operation: &str, result: Result
         .publish_event("plugin_command_result", &payload)
         .await
     {
-        debug!(device_id, error = %e, "Could not publish the command result");
+        warn!(device_id, error = %e, "Could not publish the command result event");
     }
 }
 
@@ -1974,5 +2087,96 @@ mod tests {
         assert_eq!(nodes.len(), 1);
         let known: Vec<u32> = s.net().nodes.keys().copied().collect();
         assert_eq!(known, vec![5, 9]);
+    }
+
+    /// A switch node (mains), known to the translator and the network.
+    fn switch_node(s: &Shared, node_id: u32) {
+        let n = node(json!({
+            "nodeId": node_id, "isListening": true,
+            "values": [
+                { "commandClass": 37, "endpoint": 0, "property": "currentValue", "value": false },
+                { "commandClass": 37, "endpoint": 0, "property": "targetValue", "value": false }
+            ]
+        }));
+        s.translator.learn_node(&n);
+        s.net().nodes.insert(node_id, n);
+    }
+
+    /// The next frame sent on a test connection, parsed.
+    async fn next_sent(
+        sent: &mut mpsc::UnboundedReceiver<tokio_tungstenite::tungstenite::Message>,
+    ) -> Value {
+        match tokio::time::timeout(Duration::from_secs(5), sent.recv()).await {
+            Ok(Some(tokio_tungstenite::tungstenite::Message::Text(t))) => {
+                serde_json::from_str(&t).unwrap()
+            }
+            other => panic!("nothing sent: {other:?}"),
+        }
+    }
+
+    /// Commands to one node used to run each on a task of its own, so "on"
+    /// then "off" could reach Z-Wave JS as "off" then "on". Now a node's
+    /// commands go one at a time, in order — and another node's are not held
+    /// up by them.
+    #[tokio::test]
+    async fn a_nodes_commands_go_one_at_a_time_in_the_order_they_came() {
+        let s = shared();
+        switch_node(&s, 5);
+        switch_node(&s, 6);
+        let mut sent = s.client.test_connect();
+        let (tx, rx) = mpsc::channel(8);
+        tokio::spawn(command_intake(s.clone(), rx));
+        for on in [true, false] {
+            tx.send(("zwave.5".into(), json!({ "on": on })))
+                .await
+                .unwrap();
+        }
+        let first = next_sent(&mut sent).await;
+        assert_eq!(
+            (first["nodeId"].as_u64(), first["value"].as_bool()),
+            (Some(5), Some(true))
+        );
+        // The second waits for the first's answer…
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), sent.recv())
+                .await
+                .is_err(),
+            "the second command went before the first was answered"
+        );
+        // …while another node's goes at once.
+        tx.send(("zwave.6".into(), json!({ "on": true })))
+            .await
+            .unwrap();
+        let other = next_sent(&mut sent).await;
+        assert_eq!(other["nodeId"], 6);
+        s.client.test_answer(
+            first["messageId"].as_str().unwrap(),
+            Ok(json!({ "result": { "status": 255 } })),
+        );
+        let second = next_sent(&mut sent).await;
+        assert_eq!(
+            (second["nodeId"].as_u64(), second["value"].as_bool()),
+            (Some(5), Some(false))
+        );
+    }
+
+    /// A command for a device that is not this network's is answered, not
+    /// dropped.
+    #[tokio::test]
+    async fn a_command_for_a_device_not_ours_is_answered() {
+        let s = shared();
+        let (tx, rx) = mpsc::channel(8);
+        tokio::spawn(command_intake(s.clone(), rx));
+        tx.send(("zwave.046".into(), json!({ "on": true })))
+            .await
+            .unwrap();
+        for _ in 0..50 {
+            if answered(&s, "zwave.046").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let said = answered(&s, "zwave.046").flatten().unwrap();
+        assert_eq!(error_code(&said), "unknown_device");
     }
 }
