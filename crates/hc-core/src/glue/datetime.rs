@@ -64,11 +64,10 @@ pub async fn handle_cmd(
         .to_string();
 
     let new_val = match cmd.as_str() {
-        "set" => value
-            .get("value")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
+        "set" => match value.get("value").and_then(|v| v.as_str()) {
+            Some(s) => s.to_string(),
+            None => return Err(CmdFailure::bad_payload("set needs a date/time text value")),
+        },
         "clear" => String::new(),
         _ => {
             return Err(CmdFailure::bad_payload(format!("no command {cmd:?}")));
