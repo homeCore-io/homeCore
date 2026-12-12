@@ -430,14 +430,17 @@ impl Bridge {
         reply: Option<oneshot::Sender<Result<Value, String>>>,
     ) {
         let tx = self.devices.read().await.get(hc_id).map(|d| d.tx.clone());
+        let op = operation_of(&cmd);
         let Some(tx) = tx else {
-            warn!(hc_id, "Command for unknown device");
+            // Answered on cmd/result too, so the sender is not left waiting.
+            let why = format!("unknown device '{hc_id}'");
             if let Some(r) = reply {
-                let _ = r.send(Err(format!("unknown device '{hc_id}'")));
+                // The asker may have stopped waiting; nothing to tell then.
+                let _ = r.send(Err(why.clone()));
             }
+            self.report(hc_id, &op, Err(why)).await;
             return;
         };
-        let op = operation_of(&cmd);
         let job = Job::Command {
             cmd,
             at: Instant::now(),
@@ -844,6 +847,12 @@ impl Bridge {
             return;
         }
         let Some(c) = self.context_for(hc_id).await else {
+            // Forgotten while the command waited: answered, not dropped.
+            let why = format!("unknown device '{hc_id}'");
+            if let Some(r) = reply {
+                let _ = r.send(Err(why.clone()));
+            }
+            self.report(hc_id, &op, Err(why)).await;
             return;
         };
         let ctx = CommandContext {
@@ -973,7 +982,7 @@ impl Bridge {
             Err(e) => plugin_sdk_rs::CommandResult::failed(error_code(e), e.as_str()),
         };
         if let Err(e) = self.publisher.publish_command_result(hc_id, &said).await {
-            debug!(hc_id, error = %e, "Could not publish the command result");
+            warn!(hc_id, error = %e, "Could not publish the command result");
         }
         let mut payload = json!({
             "plugin_id": self.publisher.plugin_id(),
@@ -1207,7 +1216,9 @@ impl Bridge {
 
         if was != Some(true) {
             info!(hc_id, model = ?info.get("model-name"), "Roku answering");
-            let _ = self.publisher.publish_availability(hc_id, true).await;
+            if let Err(e) = self.publisher.publish_availability(hc_id, true).await {
+                warn!(hc_id, error = %e, "Could not publish availability");
+            }
             if !info.ecp_control_enabled() {
                 warn!(
                     hc_id,
@@ -1438,7 +1449,9 @@ impl Bridge {
         }
         // A state publish is homeCore's sign that a device is there.
         if !online {
-            let _ = self.publisher.publish_availability(hc_id, false).await;
+            if let Err(e) = self.publisher.publish_availability(hc_id, false).await {
+                warn!(hc_id, error = %e, "Could not publish availability");
+            }
         }
     }
 
@@ -1462,10 +1475,17 @@ impl Bridge {
                     Ok(true) => got += 1,
                     Ok(false) => {}
                     Err(e) => {
-                        let refused = e
-                            .downcast_ref::<EcpError>()
-                            .is_some_and(|x| matches!(x, EcpError::Forbidden));
-                        debug!(hc_id, app = %app.id, error = %e, "Icon not fetched");
+                        let ecp = e.downcast_ref::<EcpError>();
+                        let refused = ecp.is_some_and(|x| matches!(x, EcpError::Forbidden));
+                        if ecp.is_some() {
+                            // The Roku's own answer (off, refusing, no icon):
+                            // the tile shows its colour and the next poll asks
+                            // again; a refusal is the control alert's to say.
+                            debug!(hc_id, app = %app.id, error = %e, "Icon not fetched");
+                        } else {
+                            // Kept icons on disk failed: say so.
+                            warn!(hc_id, app = %app.id, error = %e, "Icon not kept");
+                        }
                         if refused {
                             break;
                         }
@@ -1525,7 +1545,10 @@ impl Bridge {
                 json!({ "devices": &*known })
             };
             if let Err(e) = self.state_writer.persist(&doc).await {
-                warn!(error = %e, "Failed to keep what was learnt about the Rokus");
+                warn!(error = %e, "Failed to keep what was learnt about the Rokus; trying again in 30 s");
+                // Tried again until it is kept, not left for the next change.
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                self.persist_now.notify_one();
             }
         }
     }
@@ -1928,7 +1951,9 @@ impl Bridge {
             self.known.write().await.retain(|_, k| k.hc_id != hc_id);
         }
         self.persist_now.notify_one();
-        let _ = self.publisher.set_alerts(hc_id, &[]).await;
+        if let Err(e) = self.publisher.set_alerts(hc_id, &[]).await {
+            warn!(hc_id, error = %e, "Could not clear a forgotten Roku's alerts");
+        }
         if let Err(e) = self
             .publisher
             .unregister_device(self.publisher.plugin_id(), hc_id)
