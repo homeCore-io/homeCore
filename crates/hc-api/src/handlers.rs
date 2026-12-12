@@ -1698,7 +1698,10 @@ pub async fn create_glue(
     // reading as "nothing matches" when it may already be satisfied. Evaluate
     // it once now so it is correct the moment it exists.
     if dev.device_type.as_deref() == Some("group") {
-        hc_core::glue::group::recalculate(&s.store, &s.event_bus, &device_id).await;
+        if let Err(e) = hc_core::glue::group::recalculate(&s.store, &s.event_bus, &device_id).await
+        {
+            tracing::warn!(%device_id, error = %e, "new group not recalculated");
+        }
     }
 
     // Re-read, so the response carries the evaluated counts rather than the
@@ -1939,7 +1942,13 @@ pub async fn update_glue(
         "schedule" => {
             hc_core::glue::schedule::recalculate(&s.store, &s.event_bus, &dev.device_id).await
         }
-        "group" => hc_core::glue::group::recalculate(&s.store, &s.event_bus, &dev.device_id).await,
+        "group" => {
+            if let Err(e) =
+                hc_core::glue::group::recalculate(&s.store, &s.event_bus, &dev.device_id).await
+            {
+                tracing::warn!(device_id = %dev.device_id, error = %e, "group not recalculated after its settings changed");
+            }
+        }
         // A moved line or flap guard: above or below it now, not at the next reading.
         "threshold" => {
             hc_core::glue::threshold::recalculate(&s.store, &s.event_bus, &dev.device_id).await

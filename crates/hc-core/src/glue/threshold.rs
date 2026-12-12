@@ -91,11 +91,14 @@ pub async fn recalculate(state: &StateStore, pub_bus: &EventBus, device_id: &str
     }
 
     let change = DeviceChange::homecore("threshold_recalculate");
-    apply_state_update(state, pub_bus, device_id, change, |attrs| {
+    if let Err(e) = apply_state_update(state, pub_bus, device_id, change, |attrs| {
         attrs.insert("above".into(), json!(new_above));
         attrs.insert("source_value".into(), json!(val));
     })
-    .await;
+    .await
+    {
+        warn!(%device_id, error = %e, "Glue: could not update the device");
+    }
 }
 
 /// Check if a device_id is the source of a threshold device.

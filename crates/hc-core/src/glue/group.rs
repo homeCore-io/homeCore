@@ -31,11 +31,12 @@
 //! Groups also auto-recalculate when any member device's state changes.
 
 use super::apply_state_update;
+use crate::core_mqtt::{CmdFailure, CmdOutcome};
 use crate::EventBus;
 use hc_state::StateStore;
 use hc_types::device::DeviceChange;
 use serde_json::json;
-use tracing::{debug, warn};
+use tracing::debug;
 
 pub const GROUP_ID_PREFIX: &str = "group_";
 
@@ -55,13 +56,14 @@ fn is_truthy(v: &serde_json::Value) -> bool {
 }
 
 /// Recalculate a group device's `on` state from its member devices.
-pub async fn recalculate(state: &StateStore, pub_bus: &EventBus, device_id: &str) {
+pub async fn recalculate(state: &StateStore, pub_bus: &EventBus, device_id: &str) -> CmdOutcome {
     let dev = match state.get_device(device_id).await {
         Ok(Some(d)) => d,
-        Ok(None) => return,
+        Ok(None) => return Err(CmdFailure::not_found(format!("no device {device_id}"))),
         Err(e) => {
-            warn!(%device_id, error = %e, "Group: read failed");
-            return;
+            return Err(CmdFailure::internal(format!(
+                "could not read the device: {e}"
+            )))
         }
     };
 
@@ -133,7 +135,7 @@ pub async fn recalculate(state: &StateStore, pub_bus: &EventBus, device_id: &str
         attrs.insert("active_count".into(), json!(active_count));
         attrs.insert("member_count".into(), json!(member_count));
     })
-    .await;
+    .await
 }
 
 /// Check if a device_id is a member of a group device.
@@ -162,19 +164,24 @@ pub async fn is_member(state: &StateStore, group_device_id: &str, member_device_
     members.iter().any(|v| v.as_str() == Some(canonical))
 }
 
-/// Handle explicit commands (only "recalculate" for now).
-pub async fn handle_cmd(state: &StateStore, pub_bus: &EventBus, device_id: &str, payload: &[u8]) {
-    let value: serde_json::Value = match serde_json::from_slice(payload) {
-        Ok(v) => v,
-        Err(_) => {
-            warn!(%device_id, "Group: invalid JSON");
-            return;
-        }
-    };
+/// Handle explicit commands: only `recalculate` (the default).
+pub async fn handle_cmd(
+    state: &StateStore,
+    pub_bus: &EventBus,
+    device_id: &str,
+    payload: &[u8],
+) -> CmdOutcome {
+    let value: serde_json::Value = serde_json::from_slice(payload)
+        .map_err(|e| CmdFailure::bad_payload(format!("not JSON: {e}")))?;
     let cmd = value
         .get("command")
         .and_then(|v| v.as_str())
         .unwrap_or("recalculate");
+    if cmd != "recalculate" {
+        return Err(CmdFailure::bad_payload(format!(
+            "a group has no command {cmd:?}: only recalculate"
+        )));
+    }
     debug!(%device_id, %cmd, "Group command");
-    recalculate(state, pub_bus, device_id).await;
+    recalculate(state, pub_bus, device_id).await
 }

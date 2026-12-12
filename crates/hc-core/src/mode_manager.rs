@@ -43,6 +43,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
+use crate::core_mqtt::{CmdFailure, CmdOutcome, CoreAnswers};
 use crate::scheduler::solar_event_time;
 use crate::{EventBus, LocationConfig};
 use hc_state::StateStore;
@@ -377,6 +378,7 @@ pub struct ModeManager {
     location: LocationConfig,
     modes_path: PathBuf,
     startup_delay_secs: u64,
+    answers: CoreAnswers,
 }
 
 impl ModeManager {
@@ -395,7 +397,14 @@ impl ModeManager {
             location,
             modes_path,
             startup_delay_secs,
+            answers: CoreAnswers::none(),
         }
+    }
+
+    /// Where how each command went is said (its `cmd/result`).
+    pub fn with_answers(mut self, answers: CoreAnswers) -> Self {
+        self.answers = answers;
+        self
     }
 
     pub async fn start(self) {
@@ -411,27 +420,55 @@ impl ModeManager {
             }
         };
 
+        // Listening for commands from the start: subscribed only after the
+        // wait below, a command sent meanwhile (a rule's SetMode at startup)
+        // was never seen, and never answered.
+        let mut bus_rx = self.bus.subscribe();
+        let mut early: Vec<(String, Vec<u8>)> = Vec::new();
+
         // Wait for plugins to connect and subscribe before publishing initial
         // mode states.  Without this delay, commands triggered by the initial
         // state (e.g. "mode_night on → turn on wled_deck") are published before
         // the plugin has subscribed to its cmd topic and are silently dropped.
+        // Mode commands that come meanwhile are kept, and carried out once
+        // the modes have their state.
         if self.startup_delay_secs > 0 {
             info!(
                 secs = self.startup_delay_secs,
                 "ModeManager: waiting for plugins to initialise"
             );
-            tokio::time::sleep(Duration::from_secs(self.startup_delay_secs)).await;
+            let wait = tokio::time::sleep(Duration::from_secs(self.startup_delay_secs));
+            tokio::pin!(wait);
+            loop {
+                tokio::select! {
+                    _ = &mut wait => break,
+                    event = bus_rx.recv() => match event {
+                        Ok(Event::MqttMessage { topic, payload, .. }) => {
+                            if let Some(mode_id) = parse_mode_cmd_topic(&topic) {
+                                early.push((mode_id, payload));
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                            warn!("ModeManager lagged by {n} events while starting; mode commands in them are lost");
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    },
+                }
+            }
         }
 
         // Set correct on/off state after plugins are ready.
         self.apply_initial_states(&modes).await;
+        for (mode_id, payload) in early {
+            self.command(&mode_id, &payload, &mut modes).await;
+        }
 
         let (reload_tx, mut reload_rx) = mpsc::channel::<()>(4);
         let _watcher = ModeWatcher::start(self.modes_path.clone(), reload_tx)
             .map_err(|e| warn!(error = %e, "ModeManager: watcher failed to start"))
             .ok();
 
-        let mut bus_rx = self.bus.subscribe();
         info!("ModeManager started");
 
         loop {
@@ -472,16 +509,7 @@ impl ModeManager {
                     match event {
                         Ok(Event::MqttMessage { topic, payload, .. }) => {
                             if let Some(mode_id) = parse_mode_cmd_topic(&topic) {
-                                // A command that does nothing says so: a rule's
-                                // SetMode to a mode that follows the sun, or to
-                                // a mode that isn't there, did nothing quietly.
-                                let done = match serde_json::from_slice::<serde_json::Value>(&crate::glue::action_as_command(&payload)) {
-                                    Ok(v) => self.handle_mode_cmd(&mode_id, &v, &mut modes).await,
-                                    Err(e) => Err(anyhow::anyhow!("not JSON: {e}")),
-                                };
-                                if let Err(e) = done {
-                                    warn!(%mode_id, error = %e, "ModeManager: mode command not carried out");
-                                }
+                                self.command(&mode_id, &payload, &mut modes).await;
                             }
                         }
                         Ok(_) => {}
@@ -531,12 +559,12 @@ impl ModeManager {
                     };
                     let on = solar_mode_is_on(lat, lon, today, now_time, on_edge, off_edge)
                         .unwrap_or(false);
-                    self.write_mode_state(mode, on, None).await;
+                    let _ = self.write_mode_state(mode, on, None).await;
                 }
                 ModeKind::Manual => {
                     // Only initialise if device doesn't exist yet.
                     if let Ok(None) = self.state.get_device(&mode.id).await {
-                        self.write_mode_state(mode, false, None).await;
+                        let _ = self.write_mode_state(mode, false, None).await;
                     }
                 }
             }
@@ -546,12 +574,18 @@ impl ModeManager {
     async fn flip_mode(&self, mode_id: &str, new_on: bool, modes: &[ModeConfig]) {
         if let Some(mode) = modes.iter().find(|m| m.id == mode_id) {
             info!(mode_id, on = new_on, "ModeManager: solar transition");
-            self.write_mode_state(mode, new_on, None).await;
+            let _ = self.write_mode_state(mode, new_on, None).await;
         }
     }
 
     /// Persist the device state for a mode and publish `DeviceStateChanged`.
-    async fn write_mode_state(&self, mode: &ModeConfig, on: bool, change: Option<DeviceChange>) {
+    /// An error (also warned of here) when it couldn't be saved.
+    async fn write_mode_state(
+        &self,
+        mode: &ModeConfig,
+        on: bool,
+        change: Option<DeviceChange>,
+    ) -> CmdOutcome {
         let today = hc_time::now_local().date_naive();
         let lat = self.location.latitude;
         let lon = self.location.longitude;
@@ -617,7 +651,9 @@ impl ModeManager {
 
         if let Err(e) = crate::glue::upsert_device_with_schema(&self.state, &dev).await {
             warn!(device_id = %mode.id, error = %e, "ModeManager: failed to persist device state");
-            return;
+            return Err(CmdFailure::internal(format!(
+                "could not save the mode's state: {e}"
+            )));
         }
 
         let current = dev.attributes;
@@ -655,6 +691,21 @@ impl ModeManager {
             changed,
             change,
         });
+        Ok(())
+    }
+
+    /// A command on a mode's topic, carried out and answered. A command that
+    /// does nothing says so: a rule's SetMode to a mode that follows the sun,
+    /// or to a mode that isn't there, did nothing quietly. How it went is the
+    /// command's `cmd/result`.
+    async fn command(&self, mode_id: &str, payload: &[u8], modes: &mut [ModeConfig]) {
+        let done = match serde_json::from_slice::<serde_json::Value>(
+            &crate::glue::action_as_command(payload),
+        ) {
+            Ok(v) => self.handle_mode_cmd(mode_id, &v, modes).await,
+            Err(e) => Err(CmdFailure::bad_payload(format!("not JSON: {e}"))),
+        };
+        self.answers.answer(mode_id, done);
     }
 
     /// Handle commands arriving on the event bus.
@@ -669,9 +720,11 @@ impl ModeManager {
         mode_id: &str,
         cmd: &serde_json::Value,
         modes: &mut [ModeConfig],
-    ) -> Result<()> {
+    ) -> CmdOutcome {
         let Some(mode_idx) = modes.iter().position(|m| m.id == mode_id) else {
-            anyhow::bail!("there is no such mode in modes.toml");
+            return Err(CmdFailure::not_found(format!(
+                "there is no mode {mode_id} in modes.toml"
+            )));
         };
         let mode = &modes[mode_idx];
 
@@ -699,15 +752,14 @@ impl ModeManager {
             };
 
             let Some(on) = new_on else {
-                anyhow::bail!(
-                    "a manual mode takes {{\"command\": \"on\" | \"off\" | \"toggle\"}} or {{\"on\": true | false}}"
-                );
+                return Err(CmdFailure::bad_payload(
+                    "a manual mode takes {\"command\": \"on\" | \"off\" | \"toggle\"} or {\"on\": true | false}",
+                ));
             };
             info!(mode_id, on, "ModeManager: manual mode command");
             let mode_cfg = modes[mode_idx].clone();
             let change = extract_change_from_command_payload(cmd).unwrap_or_default();
-            self.write_mode_state(&mode_cfg, on, Some(change)).await;
-            return Ok(());
+            return self.write_mode_state(&mode_cfg, on, Some(change)).await;
         }
 
         // ── Solar mode: offset changes ────────────────────────────────────
@@ -723,9 +775,9 @@ impl ModeManager {
         }
 
         if !changed {
-            anyhow::bail!(
-                "a mode that follows the sun is turned on and off by it: it takes on_offset_minutes and off_offset_minutes only"
-            );
+            return Err(CmdFailure::unsupported(
+                "a mode that follows the sun is turned on and off by it: it takes on_offset_minutes and off_offset_minutes only",
+            ));
         }
         info!(
             mode_id,
@@ -735,9 +787,13 @@ impl ModeManager {
         );
         // Write back to modes.toml — watcher will reload and reschedule.
         // Only this mode's entry: `modes` holds the valid ones alone.
-        if let Err(e) = replace_mode(&self.modes_path, &modes[mode_idx]) {
-            warn!(error = %e, "ModeManager: failed to write updated offsets to modes.toml");
-        }
+        // Not written, the change is lost at the next reload or restart:
+        // the command failed, though today's times follow it until then.
+        let written = replace_mode(&self.modes_path, &modes[mode_idx]).map_err(|e| {
+            CmdFailure::internal(format!(
+                "could not write the new offsets to modes.toml: {e}"
+            ))
+        });
         // The reload that follows sees the config it already has (changed
         // in place above), so it wouldn't touch the device: today's on and
         // off times are worked out again here, and the state with them.
@@ -754,9 +810,9 @@ impl ModeManager {
             )
             .unwrap_or(false);
             let change = extract_change_from_command_payload(cmd).unwrap_or_default();
-            self.write_mode_state(&mode_cfg, on, Some(change)).await;
+            self.write_mode_state(&mode_cfg, on, Some(change)).await?;
         }
-        Ok(())
+        written
     }
 
     /// Reconcile running modes against a freshly loaded config.
@@ -807,7 +863,7 @@ impl ModeManager {
                         }
                     }
                 };
-                self.write_mode_state(new_mode, on, None).await;
+                let _ = self.write_mode_state(new_mode, on, None).await;
             }
         }
     }

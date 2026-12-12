@@ -111,8 +111,11 @@ pub async fn recalculate(state: &StateStore, pub_bus: &EventBus, device_id: &str
     }
 
     let change = DeviceChange::homecore("schedule_tick");
-    apply_state_update(state, pub_bus, device_id, change, |attrs| {
+    if let Err(e) = apply_state_update(state, pub_bus, device_id, change, |attrs| {
         attrs.insert("active".into(), json!(is_active));
     })
-    .await;
+    .await
+    {
+        warn!(%device_id, error = %e, "Glue: could not update the device");
+    }
 }

@@ -65,6 +65,13 @@ impl PublishHandle {
         *self.link.borrow()
     }
 
+    /// Whether the client is connected, to watch: it changes as the
+    /// connection comes and goes. For a publisher that must send its retained
+    /// messages again whenever core is back on the broker.
+    pub fn link(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.link.clone()
+    }
+
     /// Wait up to [`COMMAND_GRACE`] for the broker connection; an error
     /// ([`BrokerUnavailable`]) if it doesn't come. Device commands check this
     /// before they are sent, and before they are tracked for confirmation, so

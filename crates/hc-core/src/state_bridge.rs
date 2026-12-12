@@ -313,6 +313,20 @@ impl StateBridge {
         if let Some(t) = cmd {
             self.record_pending_command_change(&t.device_id(), payload);
         }
+        // Core's own devices' state, availability and schema, as core
+        // published them (`core_mqtt`): core is their source, so taking them
+        // in again would write each change twice. A plugin can't write on
+        // core's branch (the broker's topic rules). Their `cmd/result` goes
+        // on: it is how a command to a core device is confirmed.
+        if let Some(t) = dev.as_ref().filter(|t| {
+            t.instance == crate::core_ids::CORE
+                && matches!(
+                    t.kind,
+                    "state" | "state/partial" | "availability" | "schema"
+                )
+        }) {
+            return self.core_echo(&t.device_id(), topic, payload, retain).await;
+        }
 
         // --- Outbound: relay mapped cmd topics to native device topics ---
         let router = self.router();
@@ -549,6 +563,44 @@ impl StateBridge {
             topic,
             "Topic not handled by any profile or canonical pattern — ignored"
         );
+        Ok(())
+    }
+
+    /// Core's own publish of one of its devices' state, availability or
+    /// schema, heard back: not taken in (core is its source). One the broker
+    /// kept for a device core no longer has — removed while core was away
+    /// from an external broker — is cleared, so a plugin following it
+    /// doesn't go on reading a device that is gone.
+    async fn core_echo(
+        &self,
+        device_id: &str,
+        topic: &str,
+        payload: &[u8],
+        retain: bool,
+    ) -> Result<()> {
+        if !retain || payload.is_empty() {
+            return Ok(());
+        }
+        if self.store.get_device(device_id).await?.is_some() {
+            return Ok(());
+        }
+        match &self.publish {
+            Some(ph) => match ph.publish_retained(topic, Vec::new()).await {
+                Ok(()) => info!(
+                    topic,
+                    "Cleared a retained message for a core device that no longer exists"
+                ),
+                Err(e) => warn!(
+                    topic,
+                    error = %e,
+                    "Could not clear a retained message for a core device that no longer exists"
+                ),
+            },
+            None => warn!(
+                topic,
+                "A retained message for a core device that no longer exists; no broker connection to clear it"
+            ),
+        }
         Ok(())
     }
 
@@ -2619,6 +2671,128 @@ mod alert_tests {
             heard,
             [(
                 "homecore/devices/mode_night/state".to_string(),
+                Vec::new(),
+                true
+            )]
+        );
+    }
+
+    /// Core's own devices' state, availability and schema, heard back from
+    /// the broker (core publishes them, `core_mqtt`), are not taken in:
+    /// nothing written, no change announced. One the broker kept for a core
+    /// device that is gone is cleared. A `cmd/result` on core's branch still
+    /// settles a command.
+    #[tokio::test]
+    async fn core_does_not_take_in_its_own_devices_publishes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (client, _rx) = hc_mqtt_client::MqttClient::new(hc_mqtt_client::MqttClientConfig {
+            broker_port: port,
+            client_id: "test.bridge".into(),
+            ..Default::default()
+        });
+        let handle = client.publish_handle();
+        let broker = tokio::spawn(broker_hearing(listener, std::time::Duration::from_secs(2)));
+        let run = tokio::spawn(client.run());
+        handle.wait_connected().await.unwrap();
+
+        let (_dir, store, bridge) = identity_bridge().await;
+        let mut heat = DeviceState::new("core.switch_heat", "Heat", "core.glue");
+        heat.attributes
+            .insert("on".into(), serde_json::json!(false));
+        store.upsert_device(&heat).await.unwrap();
+        let alerts = Arc::new(std::sync::RwLock::new(
+            crate::alerts::PluginAlerts::default(),
+        ));
+        let commands = crate::command_confirm::CommandConfirm::new(
+            alerts,
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        commands.set_core_answers();
+        let bridge = bridge.with_publish(handle).with_commands(commands.clone());
+        let mut changes = bridge.pub_bus.subscribe();
+
+        for (topic, payload) in [
+            (
+                "homecore/devices/core/switch_heat/state",
+                &br#"{"on":true}"#[..],
+            ),
+            (
+                "homecore/devices/core/switch_heat/state/partial",
+                br#"{"on":true}"#,
+            ),
+            ("homecore/devices/core/switch_heat/availability", b"offline"),
+            (
+                "homecore/devices/core/switch_heat/schema",
+                br#"{"attributes":{}}"#,
+            ),
+        ] {
+            bridge.handle_message(topic, payload, true).await.unwrap();
+            bridge.handle_message(topic, payload, false).await.unwrap();
+        }
+        let now = store.get_device("core.switch_heat").await.unwrap().unwrap();
+        assert_eq!(
+            now.attributes["on"],
+            serde_json::json!(false),
+            "not written"
+        );
+        assert_eq!(now.available, heat.available, "availability untouched");
+        assert!(store
+            .get_device_schema("core.switch_heat")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(changes.try_recv().is_err(), "nothing announced");
+
+        // Kept by the broker for a device that is gone: cleared.
+        bridge
+            .handle_message(
+                "homecore/devices/core/switch_gone/state",
+                br#"{"on":true}"#,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(store
+            .get_device("core.switch_gone")
+            .await
+            .unwrap()
+            .is_none());
+
+        // An answer on core's branch settles the command it answers.
+        let rx = commands
+            .track(
+                crate::command_confirm::Sent {
+                    device_id: "core.switch_heat".into(),
+                    device_name: None,
+                    plugin_id: "core.glue".into(),
+                    command: serde_json::json!({"action": "on"}),
+                    source: "rule".into(),
+                    source_id: None,
+                    correlation_id: None,
+                },
+                Some(&now.attributes),
+            )
+            .expect("held");
+        bridge
+            .handle_message(
+                "homecore/devices/core/switch_heat/cmd/result",
+                br#"{"ok":true}"#,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rx.await.unwrap(),
+            crate::command_confirm::Resolution::Confirmed
+        );
+
+        let heard = broker.await.unwrap();
+        run.abort();
+        assert_eq!(
+            heard,
+            [(
+                "homecore/devices/core/switch_gone/state".to_string(),
                 Vec::new(),
                 true
             )]
