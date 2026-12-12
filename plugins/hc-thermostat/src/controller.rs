@@ -1519,6 +1519,12 @@ impl Controller {
                 device_id,
                 "Command for a thermostat this plugin doesn't have"
             );
+            // Answered all the same: the sender would otherwise wait.
+            self.fx.push(Effect::CommandResult {
+                device_id: device_id.to_string(),
+                operation: operation_of(payload),
+                error: Some(format!("no thermostat {device_id} here")),
+            });
             return;
         };
         let op = operation_of(payload);
@@ -2717,6 +2723,19 @@ actuator_device_id = "den_ac"
             Value::Null,
             "Off: a hand flip is no override"
         );
+    }
+
+    /// A command for a thermostat that isn't here (removed, say) is answered
+    /// with an error, not left unanswered.
+    #[test]
+    fn a_command_for_a_missing_thermostat_is_answered() {
+        let mut c = started(25.0);
+        c.take_effects();
+        c.on_command("thermostat.gone", &json!({"setpoint": 21.0}), at(5));
+        let r = results(&c.take_effects());
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].0, "setpoint");
+        assert!(r[0].1.as_ref().unwrap().contains("no thermostat"));
     }
 
     /// State or alerts that didn't reach the broker go again on the next pass.
