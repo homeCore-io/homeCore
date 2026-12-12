@@ -98,7 +98,9 @@ async fn read_unheard(
             Ok(None) => debug!(device = %id, "homeCore has no state for it yet"),
             // Its thermostat says what that leaves it without (a reading
             // missing, a switch unknown); asked again in a minute.
-            Err(e) => warn!(device = %id, error = %e, "Could not read it from homeCore; trying again in a minute"),
+            Err(e) => {
+                warn!(device = %id, error = %e, "Could not read it from homeCore; trying again in a minute")
+            }
         }
     }
     true

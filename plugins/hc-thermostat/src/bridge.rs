@@ -555,8 +555,14 @@ mod tests {
 
     #[test]
     fn a_newer_learned_write_supersedes_by_key() {
-        assert!(same_keys(&json!({"runtime": {}}), &json!({"runtime": {"a": 1}})));
-        assert!(!same_keys(&json!({"runtime": {}}), &json!({"thermostats": {}})));
+        assert!(same_keys(
+            &json!({"runtime": {}}),
+            &json!({"runtime": {"a": 1}})
+        ));
+        assert!(!same_keys(
+            &json!({"runtime": {}}),
+            &json!({"thermostats": {}})
+        ));
     }
 
     #[test]

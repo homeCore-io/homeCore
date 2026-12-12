@@ -124,7 +124,10 @@ pub fn http_client() -> reqwest::Client {
 }
 
 enum Job {
-    Send { actuator: String, payload: Value },
+    Send {
+        actuator: String,
+        payload: Value,
+    },
     /// Answered with how many commands are kept unsent for want of access.
     Drain(oneshot::Sender<usize>),
 }

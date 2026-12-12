@@ -1228,7 +1228,9 @@ impl Controller {
         // Nothing at all heard from any of its sensors yet — not even an old
         // reading or "offline" — while its grace runs: not quiet, unknown.
         let heard_any = t.cfg.sensor_device_ids.iter().any(|s| {
-            readings.get(&rkey(s, &t.cfg.sensor_attribute)).is_some_and(|r| r.at.is_some())
+            readings
+                .get(&rkey(s, &t.cfg.sensor_attribute))
+                .is_some_and(|r| r.at.is_some())
                 || seen.get(s).and_then(|x| x.online) == Some(false)
         });
         let waiting_for_first = t.grace_until.is_some() && fresh.is_empty() && !heard_any;
@@ -1265,9 +1267,7 @@ impl Controller {
         } else if t.entering_off {
             safety = true;
             Some(false)
-        } else if !active
-            || t.override_until.is_some()
-            || (waiting_for_first && !t.max_run_tripped)
+        } else if !active || t.override_until.is_some() || (waiting_for_first && !t.max_run_tripped)
         {
             None
         } else if t.stale {
@@ -1718,7 +1718,7 @@ impl Controller {
                     t.cfg.sensor_device_ids = ids;
                 }
                 if let Some(a) = attr {
-                    if a !=t.cfg.sensor_attribute {
+                    if a != t.cfg.sensor_attribute {
                         // A sensor already followed says it again only on its
                         // next report; homeCore is asked for it within a
                         // minute (`current.rs`).
@@ -2079,7 +2079,10 @@ fn state_payload(
         .sensor_device_ids
         .iter()
         .map(|s| {
-            let r = readings.get(&rkey(s, &t.cfg.sensor_attribute)).cloned().unwrap_or_default();
+            let r = readings
+                .get(&rkey(s, &t.cfg.sensor_attribute))
+                .cloned()
+                .unwrap_or_default();
             let online = seen.get(s).and_then(|x| x.online) != Some(false);
             let current = online
                 && r.value.is_some()
@@ -2242,8 +2245,7 @@ fn alerts_of(t: &Thermo, sw: &Seen) -> Vec<PluginAlert> {
             ),
         };
         a.push(
-            PluginAlert::new("max_run_exceeded", reason)
-            .action(AlertAction {
+            PluginAlert::new("max_run_exceeded", reason).action(AlertAction {
                 label: "Start it again".into(),
                 id: "resume".into(),
                 target: AlertActionTarget::Device,
@@ -2806,7 +2808,11 @@ actuator_device_id = "den_ac"
         assert_eq!(s["hvac_action"], json!("off"));
 
         // "Send it again" sends now.
-        c.on_command("thermostat.mbr", &json!({"action": "resync"}), at(4 * 3600 + 1));
+        c.on_command(
+            "thermostat.mbr",
+            &json!({"action": "resync"}),
+            at(4 * 3600 + 1),
+        );
         assert_eq!(sent(&c.take_effects(), "mbr_ac"), [false]);
 
         // It obeys: the alert clears, and it is the household's again.
@@ -2816,7 +2822,10 @@ actuator_device_id = "den_ac"
             alert_topics(&fx, "thermostat.mbr").unwrap(),
             Vec::<String>::new()
         );
-        assert_eq!(last_state(&fx, "thermostat.mbr").unwrap()["reason"], json!("off"));
+        assert_eq!(
+            last_state(&fx, "thermostat.mbr").unwrap()["reason"],
+            json!("off")
+        );
         switch(&mut c, "mbr_ac", true, 4 * 3600 + 100);
         c.tick(at(5 * 3600));
         assert!(sent(&c.take_effects(), "mbr_ac").is_empty());
@@ -3037,7 +3046,10 @@ actuator_device_id = "den_ac"
         sent.sort();
         assert_eq!(
             sent,
-            vec![("heater".to_string(), false), ("office_ac".to_string(), false)],
+            vec![
+                ("heater".to_string(), false),
+                ("office_ac".to_string(), false)
+            ],
             "the MBR AC runs as asked and is left"
         );
     }
@@ -3675,12 +3687,18 @@ override_secs = 86400
         switch(&mut c, "heater", false, 0);
         c.start(at(0));
         let fx = c.take_effects();
-        assert_eq!(c.readings[&rkey("garage_temp", "temperature")].value, Some(10.0));
+        assert_eq!(
+            c.readings[&rkey("garage_temp", "temperature")].value,
+            Some(10.0)
+        );
         // The settling pass: off, as 10 °C is over its 7 °C.
         assert_eq!(sent(&fx, "heater"), [false]);
         // Over MQTT the plugin's own °F is still converted.
         temp(&mut c, "garage_temp", 50.0, 10);
-        assert_eq!(c.readings[&rkey("garage_temp", "temperature")].value, Some(10.0));
+        assert_eq!(
+            c.readings[&rkey("garage_temp", "temperature")].value,
+            Some(10.0)
+        );
     }
 
     /// An entry from before kinds is a heater because it heats. Set to Off it
