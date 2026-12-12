@@ -15,7 +15,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use super::protocol::{monitoring_commands, LipMessage};
+use super::protocol::{monitoring_commands, LipMessage, QUERY_TIME};
 
 // ---------------------------------------------------------------------------
 // Reader
@@ -230,13 +230,15 @@ async fn wait_for_prompt(reader: &mut LipReader) -> Result<()> {
     .map_err(|_| anyhow::anyhow!("timeout waiting for GNET>"))?
 }
 
-/// Send a bare `\r\n` keepalive heartbeat.  The controller responds with `GNET>`,
-/// which is handled normally in the main event loop (ignored as Prompt).
+/// Send a keepalive: ask the repeater the time ([`QUERY_TIME`]).
+///
+/// This used to be a bare CR/LF, answered only by the `GNET>` prompt — which
+/// the session turns off at login (`#MONITORING,12,2`), so a quiet house
+/// could leave the keepalive unanswered and the session dropped every minute
+/// or so. A query is answered whatever the prompt setting, with a
+/// `~SYSTEM,1,…` line the reader parses as [`LipMessage::System`].
 pub async fn send_keepalive(write_tx: &mpsc::Sender<String>) -> Result<()> {
-    write_tx
-        .send("\r\n".to_string())
-        .await
-        .map_err(|_| anyhow::anyhow!("LIP write channel closed"))
+    send_line(write_tx, QUERY_TIME).await
 }
 
 #[cfg(test)]
@@ -268,6 +270,22 @@ mod tests {
             .await
             .expect("a line, not a wait")
             .unwrap()
+    }
+
+    /// **The keepalive nobody answered.** With the prompt off
+    /// (`#MONITORING,12,2`), a bare CR/LF may draw nothing from a real
+    /// repeater, so a quiet house dropped its session every minute or so.
+    /// The keepalive is a question now, and its answer a line of its own.
+    #[tokio::test]
+    async fn the_keepalive_is_a_question_the_repeater_answers() {
+        let (tx, mut rx) = mpsc::channel(1);
+        send_keepalive(&tx).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap(), "?SYSTEM,1\r\n");
+        let mut r = reader_fed(b"~SYSTEM,1,21:04:59\r\n").await;
+        assert!(matches!(
+            next(&mut r).await,
+            LipMessage::System { action: 1, .. }
+        ));
     }
 
     #[tokio::test]

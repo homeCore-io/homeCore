@@ -453,6 +453,10 @@ impl Bridge {
                 debug!("GNET> prompt received");
             }
 
+            LipMessage::System { action, value } => {
+                debug!(action, value, "Repeater answered a system query");
+            }
+
             LipMessage::Error(e) => {
                 warn!(lip_error = %e, "RA2 returned error");
             }
@@ -1437,6 +1441,10 @@ mod session_tests {
     /// A repeater that hangs up on the first `refuse` connections, then logs
     /// each later one in and hands over every line it is sent. Each session's
     /// sender says something to the plugin; dropping it ends that session.
+    ///
+    /// Like a real one after `#MONITORING,12,2`, it prints no prompt once
+    /// logged in. It answers `?SYSTEM,1` with the time, and refuses anything
+    /// for integration ID 99 with `~ERROR,2` (no such object).
     struct Repeater {
         port: u16,
         lines: mpsc::UnboundedReceiver<String>,
@@ -1471,8 +1479,17 @@ mod session_tests {
                         tokio::select! {
                             l = r.next_line() => match l {
                                 Ok(Some(l)) => {
+                                    let answer: &[u8] = if l == "?SYSTEM,1" {
+                                        b"~SYSTEM,1,12:00:00\r\n"
+                                    } else if l.starts_with("#OUTPUT,99,")
+                                        || l.starts_with("#DEVICE,99,")
+                                    {
+                                        b"~ERROR,2\r\n"
+                                    } else {
+                                        b""
+                                    };
                                     let _ = line_tx.send(l);
-                                    let _ = w.write_all(b"GNET> ").await;
+                                    let _ = w.write_all(answer).await;
                                 }
                                 _ => return,
                             },

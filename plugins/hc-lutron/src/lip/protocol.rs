@@ -28,6 +28,11 @@ pub enum LipMessage {
         integration_id: u32,
         state: OccupancyState,
     },
+    /// `~SYSTEM,{action},{value}` — the answer to a `?SYSTEM` query, such as
+    /// `~SYSTEM,1,12:30:15` for the time. The keepalive asks for the time,
+    /// and every command is followed by the same question, so this line is
+    /// how the plugin knows the repeater has worked through what it was sent.
+    System { action: u32, value: String },
     /// `GNET> ` ready prompt
     Prompt,
     /// `~ERROR,...`
@@ -95,6 +100,13 @@ impl LipMessage {
             "OUTPUT" => Self::parse_output(&parts),
             "DEVICE" => Self::parse_device(&parts),
             "GROUP" => Self::parse_group(&parts),
+            "SYSTEM" => match parts[1].parse::<u32>() {
+                Ok(action) => Self::System {
+                    action,
+                    value: parts[2..].join(","),
+                },
+                Err(_) => Self::Unknown(line.to_string()),
+            },
             _ => Self::Unknown(line.to_string()),
         }
     }
@@ -292,6 +304,12 @@ pub fn cmd_timeclock_execute(timeclock_id: u32, event_index: u32) -> String {
     format!("#TIMECLOCK,{timeclock_id},5,{event_index}")
 }
 
+/// `?SYSTEM,1` — ask the repeater the time. Always answered, with
+/// `~SYSTEM,1,HH:MM:SS`, whatever the session's monitoring settings: unlike
+/// the `GNET>` prompt, which `#MONITORING,12,2` turns off, so a bare CR/LF
+/// keepalive may draw no reply at all.
+pub const QUERY_TIME: &str = "?SYSTEM,1";
+
 /// `?OUTPUT,{id},1`
 pub fn query_output(integration_id: u32) -> String {
     format!("?OUTPUT,{integration_id},1")
@@ -369,6 +387,20 @@ mod tests {
         assert!(matches!(
             LipMessage::parse("~OUTPUT,7,2"),
             LipMessage::Output { .. }
+        ));
+    }
+
+    /// The keepalive's answer is a line of its own, not an unknown one.
+    #[test]
+    fn the_time_answer_is_recognised() {
+        let LipMessage::System { action, value } = LipMessage::parse("~SYSTEM,1,12:30:15") else {
+            panic!("expected a System line");
+        };
+        assert_eq!(action, 1);
+        assert_eq!(value, "12:30:15");
+        assert!(matches!(
+            LipMessage::parse("~SYSTEM,x,1"),
+            LipMessage::Unknown(_)
         ));
     }
 
