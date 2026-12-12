@@ -303,9 +303,32 @@ async fn run(
     );
     let _ = tx.send(Event::Start);
 
-    // Until the SDK stops the plugin (see the stop handler above).
-    let _ = run_handle.await;
-    actor.abort();
+    // Until the SDK stops the plugin (see the stop handler above). The events
+    // sent to the actor above and in the handlers (`let _ = tx.send(…)`) can
+    // only fail once it has ended, which is watched here.
+    let mut run_handle = run_handle;
+    let mut actor = actor;
+    tokio::select! {
+        r = &mut run_handle => {
+            if let Err(e) = r {
+                error!(error = %e, "The plugin's event loop ended abnormally");
+            }
+            actor.abort();
+        }
+        r = &mut actor => {
+            // It ends by itself only after Shutdown (the stop handler is then
+            // finishing) — or by a panic, after which nothing would switch,
+            // nothing would be turned off and the plugin would look alive.
+            // Exit instead, so homeCore restarts it and it settles again.
+            if let Err(e) = r {
+                error!(error = %e, "The thermostat controller stopped unexpectedly; exiting so homeCore restarts the plugin");
+                std::process::exit(1);
+            }
+            if let Err(e) = run_handle.await {
+                error!(error = %e, "The plugin's event loop ended abnormally");
+            }
+        }
+    }
     Ok(())
 }
 
