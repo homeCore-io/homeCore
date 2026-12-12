@@ -77,13 +77,11 @@ and re-subscribed there), and so does one that sleeps for a week. The plugin
 remembers every speaker in `.sonos-speakers.<plugin_id>.json` beside the
 config, so one asleep at start is still shown, offline.
 
-**Moving from the old ids.** Earlier versions made the id from the speaker's
-name (`sonos_office_1`) and kept it in that file, or took it from a
-`[[devices]]` `hc_id` pin. On its first start this version moves each
-speaker to its UUID id and tells homeCore the old one, which renames the
-device with its rules, history and scenes. A `[[devices]]` pin now only says
-which id the speaker had before; it no longer chooses its id. Actions that
-still name a speaker by its old id (a "group with" in a rule) are understood.
+A `[[devices]]` array left in the config from an earlier version (`uuid`,
+`hc_id`, `name`, `area`) no longer does anything; the plugin says so in a
+warning at start. A speaker remembered under one of those old ids is
+forgotten (with a warning) and remembered again, under its UUID id, when it
+is next found.
 
 **Satellites and a stereo pair's second speaker are not speakers.** A
 home-theatre set's surrounds and Sub, and the second half of a stereo pair,

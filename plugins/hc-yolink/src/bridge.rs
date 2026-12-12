@@ -38,7 +38,7 @@ use tracing::{debug, info, trace, warn};
 
 use crate::config::Mode;
 use crate::devices::{read, DeviceKind};
-use crate::state::{iso, local_of, previous_id, Dev, Effects, Source};
+use crate::state::{iso, local_of, Dev, Effects, Source};
 use crate::yolink::api::YolinkApi;
 use crate::yolink::mqtt::FeedEvent;
 use crate::yolink::types::{is_device_unreachable, ApiError, DeviceInfo, YolinkReport};
@@ -315,10 +315,7 @@ impl Shared {
                 return;
             }
             dev.hardware_sent = Some(now.clone());
-            // TRANSITION(plugin-identity): say the old id so core renames it.
-            let mut hw = DeviceHardware::new()
-                .manufacturer("YoLink")
-                .previously(previous_id(&dev.info.device_id));
+            let mut hw = DeviceHardware::new().manufacturer("YoLink");
             hw.model = now.0;
             hw.sw_version = now.1;
             (

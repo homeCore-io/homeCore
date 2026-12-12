@@ -1397,18 +1397,16 @@ mod tests {
         let dev = |host: &str, id: &str| DeviceConfig {
             host: host.into(),
             local_id: id.into(),
-            previous_id: None,
             device_id: format!("wled.{id}"),
             name: id.into(),
             area: None,
             poll_interval_secs: None,
             catalog: None,
         };
-        let mut devices = [
+        let devices = [
             dev("10.0.0.1", "20500d54366c"),
             dev("10.0.0.2", "20e7c86ace04"),
         ];
-        devices[1].previous_id = Some("wled_6ace04".into());
         let hosts = |p: Value| -> Vec<String> {
             reboot_targets(&p, &devices)
                 .unwrap()
@@ -1422,8 +1420,8 @@ mod tests {
         );
         assert_eq!(hosts(json!({ "host": "wled.20500d54366c" })), ["10.0.0.1"]);
         assert_eq!(hosts(json!({ "host": "20500d54366c" })), ["10.0.0.1"]);
-        // TRANSITION(plugin-identity): by the id it had before.
-        assert_eq!(hosts(json!({ "host": "wled_6ace04" })), ["10.0.0.2"]);
+        // An id from before 0.3 names no controller.
+        assert!(reboot_targets(&json!({ "host": "wled_6ace04" }), &devices).is_err());
         assert_eq!(hosts(json!({ "action": "reboot" })).len(), 2);
         assert_eq!(hosts(json!({ "host": " " })).len(), 2);
         assert!(reboot_targets(&json!({ "host": "10.9.9.9" }), &devices).is_err());

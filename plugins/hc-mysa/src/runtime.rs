@@ -421,15 +421,10 @@ impl Runtime {
             );
         }
 
-        let mut live: HashSet<String> = wanted
+        let live: HashSet<String> = wanted
             .iter()
             .filter_map(|d| self.device_id(&d.id))
             .collect();
-        // TRANSITION(plugin-identity): a thermostat not yet registered under
-        // its new id (no capabilities yet) still has its old one in the
-        // SDK's persisted set; that one is renamed on registration, never
-        // retired as stale.
-        live.extend(wanted.iter().map(|d| device::previous_id(&d.id)));
         match self.publisher.reconcile_devices(live).await {
             Ok(report) => {
                 for id in &report.stale_unregistered {
@@ -505,18 +500,13 @@ impl Runtime {
         };
 
         if first_time {
-            // TRANSITION(plugin-identity): the id it had before ids carried
-            // the instance; core moves it, rules and history included.
-            let hardware =
-                plugin_sdk_rs::DeviceHardware::new().previously(device::previous_id(&d.id));
             self.publisher
-                .register_device_detailed(
+                .register_device_full(
                     &device_id,
                     &name,
                     Some("thermostat"),
                     self.area.as_deref(),
                     None,
-                    Some(&hardware),
                 )
                 .await?;
             self.publisher.subscribe_commands(&device_id).await?;

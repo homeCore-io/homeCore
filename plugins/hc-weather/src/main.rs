@@ -713,17 +713,13 @@ async fn start_place(shared: &Shared, p: &Place) -> Result<()> {
         .map(|k| (k.clone(), Value::Null))
         .collect();
     let id = p.device_id.clone();
-    // TRANSITION(plugin-identity): the id it had before ids carried the
-    // instance; core moves it, rules and history included.
-    let hardware = plugin_sdk_rs::DeviceHardware::new().previously(locations::previous_id(&p.id));
     publisher
-        .register_device_detailed(
+        .register_device_full(
             &id,
             &format!("{} weather", p.name),
             Some("weather"),
             None,
             None,
-            Some(&hardware),
         )
         .await?;
     publisher.register_device_schema(&id, &schema).await?;

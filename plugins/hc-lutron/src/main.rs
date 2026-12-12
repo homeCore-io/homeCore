@@ -11,7 +11,7 @@ mod ui_actions;
 
 use anyhow::Result;
 use plugin_sdk_rs::types::PluginNotice;
-use plugin_sdk_rs::{DeviceHardware, PluginClient, PluginConfig};
+use plugin_sdk_rs::{PluginClient, PluginConfig};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -321,14 +321,12 @@ async fn try_start(
     // Registration uses DevicePublisher (not PluginClient, which is consumed).
     for dev in &devices {
         if let Err(e) = publisher
-            .register_device_detailed(
+            .register_device_full(
                 &dev.hc_id,
                 &dev.config.name,
                 Some(dev.homecore_device_type()),
                 dev.config.area.as_deref(),
                 None,
-                // TRANSITION(plugin-identity): the id it had, for core to rename.
-                Some(&DeviceHardware::new().previously(dev.config.previous_id())),
             )
             .await
         {
@@ -345,14 +343,12 @@ async fn try_start(
     // --- Register scenes with homeCore ---------------------------------------
     for scene in &scenes {
         if let Err(e) = publisher
-            .register_device_detailed(
+            .register_device_full(
                 &scene.hc_id,
                 &scene.config.name,
                 Some("scene"),
                 None,
                 None,
-                // TRANSITION(plugin-identity): the id it had, for core to rename.
-                Some(&DeviceHardware::new().previously(scene.config.previous_id())),
             )
             .await
         {
@@ -369,14 +365,12 @@ async fn try_start(
     // --- Register timeclock events with homeCore -----------------------------
     for tc in &time_clocks {
         if let Err(e) = publisher
-            .register_device_detailed(
+            .register_device_full(
                 &tc.hc_id,
                 &tc.config.name,
                 Some("timeclock_event"),
                 tc.config.area.as_deref(),
                 None,
-                // TRANSITION(plugin-identity): the id it had, for core to rename.
-                Some(&DeviceHardware::new().previously(tc.config.previous_id())),
             )
             .await
         {

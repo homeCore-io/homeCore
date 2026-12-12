@@ -37,7 +37,7 @@ use crate::speaker::Caps;
 
 /// The speakers this plugin knows, `(device id, name)`, for naming a group's
 /// leader: `group_coordinator` is a device id, and with these as its options
-/// every client says "Office-1" instead of `sonos_office_1`.
+/// every client says "Office-1" instead of `sonos.rincon_office1`.
 pub type Roster<'a> = &'a [(String, String)];
 
 fn ro(kind: AttributeKind, display: &str) -> AttributeSchema {
@@ -673,12 +673,12 @@ mod tests {
     #[test]
     fn the_group_leader_is_said_by_name() {
         let roster = vec![
-            ("sonos_office_1".to_string(), "Office-1".to_string()),
-            ("sonos_bathroom".to_string(), "Bathroom".to_string()),
+            ("sonos.rincon_office1".to_string(), "Office-1".to_string()),
+            ("sonos.rincon_bathroom".to_string(), "Bathroom".to_string()),
         ];
         let a = attributes(Caps::default(), &roster).attributes;
         let opts = a["group_coordinator"].options.as_ref().unwrap();
-        assert_eq!(opts[0].value, "sonos_office_1");
+        assert_eq!(opts[0].value, "sonos.rincon_office1");
         assert_eq!(opts[0].label.as_deref(), Some("Office-1"));
         // The whole schema serialises, actions and all.
         let v = device_schema_json(ALL, &roster);

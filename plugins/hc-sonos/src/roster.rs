@@ -11,14 +11,10 @@
 //! instead of saying nothing about it, and give discovery the last address
 //! each speaker was seen at.
 //!
-//! TRANSITION(plugin-identity): ids used to be made from the speaker's name
-//! (`Office-1` → `sonos_office_1`) and kept here. [`Roster::migrate`] moves
-//! each old id to `previous_id` and puts the new one in its place, and the
-//! speaker is registered with that previous id so core renames the device
-//! (and its rules, history and scenes) to the new one.
-//!
 //! Nothing here ever removes a speaker on its own. `forget_speaker` is the one
-//! way out, and somebody has to ask for it.
+//! way out, and somebody has to ask for it — except a speaker remembered
+//! under an id that isn't its UUID's ([`Roster::drop_foreign_ids`]), which
+//! has no topics and is remembered again when it is next found.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -33,11 +29,6 @@ pub struct Known {
     /// `host:port` it last answered at.
     #[serde(default)]
     pub host: Option<String>,
-    /// TRANSITION(plugin-identity): the id it had before ids came from the
-    /// UUID (`sonos_office_1`), sent at registration so core renames the
-    /// device. Goes with the transition layer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,34 +84,31 @@ impl Roster {
             .with_context(|| format!("moving it to {}", path.display()))
     }
 
-    /// TRANSITION(plugin-identity): give every speaker its id from its UUID
-    /// (`id_of`), keeping an id it had from before as its `previous_id`.
-    /// Run once at load; a second run changes nothing. `true` when anything
-    /// changed, so the caller saves it.
-    pub fn migrate(&mut self, id_of: impl Fn(&str) -> Option<String>) -> bool {
-        let mut changed = false;
-        for (uuid, k) in self.speakers.iter_mut() {
-            let Some(new) = id_of(uuid) else {
-                continue;
-            };
-            if k.hc_id == new {
-                continue;
+    /// Drop every speaker whose id isn't the one its UUID gives (`id_of`),
+    /// such as a name-made id (`sonos_office_1`) from before homeCore 0.3:
+    /// it has no topics. Each is named in a warning, and remembered again,
+    /// with its id, when it is next found. `true` when any went, so the
+    /// caller saves the roster.
+    pub fn drop_foreign_ids(&mut self, id_of: impl Fn(&str) -> Option<String>) -> bool {
+        let before = self.speakers.len();
+        self.speakers.retain(|uuid, k| {
+            let keep = id_of(uuid).as_deref() == Some(k.hc_id.as_str());
+            if !keep {
+                warn!(
+                    uuid,
+                    id = %k.hc_id,
+                    name = %k.name,
+                    "Forgetting a remembered speaker whose id isn't its UUID's; \
+                     it is remembered again when it is next found"
+                );
             }
-            let old = std::mem::replace(&mut k.hc_id, new);
-            if k.previous_id.is_none() && !old.is_empty() {
-                k.previous_id = Some(old);
-            }
-            changed = true;
-        }
-        changed
+            keep
+        });
+        self.speakers.len() != before
     }
 
-    /// Remember a speaker. `true` when anything changed. A previous id it
-    /// had is kept when `known` doesn't say one.
-    pub fn remember(&mut self, uuid: &str, mut known: Known) -> bool {
-        if known.previous_id.is_none() {
-            known.previous_id = self.speakers.get(uuid).and_then(|k| k.previous_id.clone());
-        }
+    /// Remember a speaker. `true` when anything changed.
+    pub fn remember(&mut self, uuid: &str, known: Known) -> bool {
         if self.speakers.get(uuid) == Some(&known) {
             return false;
         }
@@ -135,16 +123,6 @@ impl Roster {
             .find(|(_, k)| k.hc_id == hc_id)
             .map(|(u, _)| u.as_str())
     }
-
-    /// TRANSITION(plugin-identity): the speaker's id now, for an id it had
-    /// before (`sonos_office_1`), so an action still naming the old one (a
-    /// "group with" in a rule) finds it.
-    pub fn current_id_of(&self, previous: &str) -> Option<&str> {
-        self.speakers
-            .values()
-            .find(|k| k.previous_id.as_deref() == Some(previous))
-            .map(|k| k.hc_id.as_str())
-    }
 }
 
 #[cfg(test)]
@@ -156,7 +134,6 @@ mod tests {
             hc_id: id.into(),
             name: name.into(),
             host: None,
-            previous_id: None,
         }
     }
 
@@ -173,10 +150,10 @@ mod tests {
         assert_eq!(local_id_of(""), None);
     }
 
-    /// TRANSITION(plugin-identity): the house's `sonos_office_1` (named
-    /// "Office-1") becomes `sonos.rincon_…`, remembering the old id.
+    /// A speaker remembered under a name-made id from before homeCore 0.3
+    /// is dropped, with a warning; one under its UUID's id stays.
     #[test]
-    fn migrate_moves_the_old_id_to_previous() {
+    fn a_speaker_under_an_old_id_is_dropped() {
         let mut r = Roster::default();
         r.remember(
             "RINCON_347E5C3D12E401400",
@@ -184,47 +161,25 @@ mod tests {
         );
         r.remember(
             "RINCON_B8E9372A0C9A01400",
-            known("sonos_bathroom", "Bathroom"),
+            known("sonos.rincon_b8e9372a0c9a01400", "Bathroom"),
         );
-        assert!(r.migrate(new_id));
-        let k = &r.speakers["RINCON_347E5C3D12E401400"];
-        assert_eq!(k.hc_id, "sonos.rincon_347e5c3d12e401400");
-        assert_eq!(k.previous_id.as_deref(), Some("sonos_office_1"));
-        assert_eq!(k.name, "Office-1");
+        assert!(r.drop_foreign_ids(new_id));
         assert_eq!(
-            r.current_id_of("sonos_bathroom"),
-            Some("sonos.rincon_b8e9372a0c9a01400")
+            r.speakers.keys().collect::<Vec<_>>(),
+            ["RINCON_B8E9372A0C9A01400"]
         );
         // A second run (every start) changes nothing.
-        let before = r.clone();
-        assert!(!r.migrate(new_id));
-        assert_eq!(r, before);
+        assert!(!r.drop_foreign_ids(new_id));
     }
 
-    /// A new id that later changes again (another instance name) keeps the
-    /// first previous id: that is the one core's device still has until the
-    /// first rename lands.
+    /// Renamed in the Sonos app: same speaker, same id, new name.
     #[test]
-    fn migrate_keeps_the_first_previous_id() {
+    fn remembering_a_rename_keeps_the_id() {
         let mut r = Roster::default();
-        r.remember("RINCON_A", known("sonos_office_1", "Office-1"));
-        r.migrate(new_id);
-        r.migrate(|u| local_id_of(u).map(|l| format!("sonos-2.{l}")));
-        let k = &r.speakers["RINCON_A"];
-        assert_eq!(k.hc_id, "sonos-2.rincon_a");
-        assert_eq!(k.previous_id.as_deref(), Some("sonos_office_1"));
-    }
-
-    #[test]
-    fn remembering_keeps_the_previous_id() {
-        let mut r = Roster::default();
-        r.remember("RINCON_A", known("sonos_office_1", "Office-1"));
-        r.migrate(new_id);
-        // Renamed "Study" in the Sonos app: same speaker, same id.
+        r.remember("RINCON_A", known("sonos.rincon_a", "Office-1"));
         assert!(r.remember("RINCON_A", known("sonos.rincon_a", "Study")));
-        let k = &r.speakers["RINCON_A"];
-        assert_eq!(k.hc_id, "sonos.rincon_a");
-        assert_eq!(k.previous_id.as_deref(), Some("sonos_office_1"));
+        assert_eq!(r.speakers["RINCON_A"].name, "Study");
+        assert_eq!(r.speakers["RINCON_A"].hc_id, "sonos.rincon_a");
         assert!(!r.remember("RINCON_A", known("sonos.rincon_a", "Study")));
     }
 
@@ -240,7 +195,6 @@ mod tests {
                 hc_id: "sonos.rincon_a".into(),
                 name: "Bathroom".into(),
                 host: Some("10.0.0.7:1400".into()),
-                previous_id: Some("sonos_bathroom".into()),
             },
         );
         r.save(&path).await.unwrap();
@@ -257,16 +211,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// TRANSITION(plugin-identity): a roster written before the new ids
-    /// (no `previous_id`) still reads.
+    /// A roster saved by 0.3.x still carries each speaker's `previous_id`:
+    /// it reads, and the key is gone from the next save.
     #[test]
-    fn an_old_roster_file_reads() {
+    fn a_roster_with_previous_ids_reads() {
         let r: Roster = serde_json::from_str(
-            r#"{"speakers":{"RINCON_A":{"hc_id":"sonos_office_1","name":"Office-1","host":"10.0.0.7:1400"}}}"#,
+            r#"{"speakers":{"RINCON_A":{"hc_id":"sonos.rincon_a","name":"Office-1","host":"10.0.0.7:1400","previous_id":"sonos_office_1"}}}"#,
         )
         .unwrap();
-        assert_eq!(r.speakers["RINCON_A"].hc_id, "sonos_office_1");
-        assert_eq!(r.speakers["RINCON_A"].previous_id, None);
+        assert_eq!(r.speakers["RINCON_A"].hc_id, "sonos.rincon_a");
+        assert!(!serde_json::to_string(&r).unwrap().contains("previous_id"));
     }
 
     #[test]

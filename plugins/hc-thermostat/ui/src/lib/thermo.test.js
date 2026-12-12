@@ -219,7 +219,7 @@ describe('holds', () => {
 describe('the house', () => {
 	const house = [
 		{
-			device_id: 'zwave_38',
+			device_id: 'zwave.38',
 			name: 'Outlet - Office AC',
 			device_type: 'switch',
 			plugin_id: 'plugin.zwave',
@@ -227,7 +227,7 @@ describe('the house', () => {
 			attributes: { on: false }
 		},
 		{
-			device_id: 'zwave_39',
+			device_id: 'zwave.39',
 			name: 'Outlet - MBR AC',
 			device_type: 'switch',
 			plugin_id: 'plugin.zwave',
@@ -277,30 +277,29 @@ describe('the house', () => {
 	];
 
 	it('offers plugs and switches only — not lights, locks, thermostats or flags', () => {
-		expect(house.filter(isSwitch).map((d) => d.device_id)).toEqual(['zwave_38', 'zwave_39']);
+		expect(house.filter(isSwitch).map((d) => d.device_id)).toEqual(['zwave.38', 'zwave.39']);
 		expect(house.filter(isSensor).map((d) => d.device_id)).toEqual(['yl_temp']);
 	});
 
-	it("reads a thermostat's settings id from its device id, new or old", () => {
+	it("reads a thermostat's settings id from its device id", () => {
 		expect(configId({ device_id: 'thermostat.office_ac' })).toBe('office_ac');
 		expect(configId({ device_id: 'thermostat-2.den' })).toBe('den');
-		expect(configId({ device_id: 'thermostat_office_ac' })).toBe('office_ac');
 	});
 
 	it('marks a plug already run by a thermostat, with rooms', () => {
 		const c = choices(
 			house,
 			rooms,
-			[{ ...mbr, attributes: { ...mbr.attributes, actuator_device_id: 'zwave_39' } }],
+			[{ ...mbr, attributes: { ...mbr.attributes, actuator_device_id: 'zwave.39' } }],
 			(d) => d.name
 		);
 		expect(c.plugs).toEqual([
 			expect.objectContaining({
-				id: 'zwave_39',
+				id: 'zwave.39',
 				room: 'Master Bedroom',
 				usedBy: 'Master Bedroom AC Thermostat'
 			}),
-			expect.objectContaining({ id: 'zwave_38', room: 'Office', usedBy: null })
+			expect.objectContaining({ id: 'zwave.38', room: 'Office', usedBy: null })
 		]);
 		expect(c.sensors[0]).toMatchObject({ id: 'yl_temp', room: 'Office', temperature: 23 });
 	});

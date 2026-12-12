@@ -630,13 +630,6 @@ impl DeviceConfig {
     pub fn local_id(&self) -> String {
         numeric_local_id(&[&self.integration_id.to_string()])
     }
-
-    /// TRANSITION(plugin-identity): the id this device had before ids carried
-    /// their instance, `lutron_{integration_id}`, sent as `previous_id` so
-    /// core renames it. Goes with the transition layer.
-    pub fn previous_id(&self) -> String {
-        format!("lutron_{}", self.integration_id)
-    }
 }
 
 /// A local id made of a word and numbers, which [`plugin_sdk_rs::local_id`]
@@ -681,13 +674,6 @@ impl TimeclockConfig {
             &self.event_index.to_string(),
         ])
     }
-
-    /// TRANSITION(plugin-identity): the id this event had before ids carried
-    /// their instance, sent as `previous_id` so core renames it. Goes with the
-    /// transition layer.
-    pub fn previous_id(&self) -> String {
-        format!("lutron_tc_{}_{}", self.timeclock_id, self.event_index)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -720,20 +706,6 @@ impl SceneConfig {
             &self.main_repeater_id.to_string(),
             &self.button_component.to_string(),
         ])
-    }
-
-    /// TRANSITION(plugin-identity): the id this scene had before ids carried
-    /// their instance, `lutron_scene_{slug of its name}` from the name it has
-    /// now, sent as `previous_id` so core renames it. Goes with the transition
-    /// layer.
-    pub fn previous_id(&self) -> String {
-        let slug = self
-            .name
-            .to_lowercase()
-            .chars()
-            .map(|c| if c.is_alphanumeric() { c } else { '_' })
-            .collect::<String>();
-        format!("lutron_scene_{slug}")
     }
 }
 
@@ -906,10 +878,9 @@ mod load_tests {
 
     /// Local ids from the repeater's numbers: a device by its integration ID,
     /// a timeclock event by clock and event, a scene by the phantom button it
-    /// lives on (not its name, so a rename keeps it). Each is valid as it is,
-    /// and the previous ids are exactly the old formulas (TRANSITION).
+    /// lives on (not its name, so a rename keeps it). Each is valid as it is.
     #[test]
-    fn ids_new_and_previous() {
+    fn local_ids_come_from_the_repeater_numbers() {
         let cfg = Config::parse(
             r#"
             [[devices]]
@@ -935,14 +906,10 @@ mod load_tests {
         .unwrap();
         let d = &cfg.devices[0];
         assert_eq!(d.local_id(), "72");
-        assert_eq!(d.previous_id(), "lutron_72");
         let tc = &cfg.time_clocks[0];
         assert_eq!(tc.local_id(), "tc_1_3");
-        assert_eq!(tc.previous_id(), "lutron_tc_1_3");
         assert_eq!(cfg.scenes[0].local_id(), "scene_1_5");
-        assert_eq!(cfg.scenes[0].previous_id(), "lutron_scene_ext__flash");
         assert_eq!(cfg.scenes[1].local_id(), "scene_2_17");
-        assert_eq!(cfg.scenes[1].previous_id(), "lutron_scene_deck_on");
         for local in [
             d.local_id(),
             tc.local_id(),

@@ -329,15 +329,9 @@ impl Runtime {
             .iter()
             .filter_map(|t| self.device_id(&t.serial_number))
             .collect();
-        // TRANSITION(plugin-identity): a thermostat whose registration under
-        // its new id failed this poll still has its old id in the SDK's
-        // persisted set; that one is renamed on registration, never retired
-        // as stale.
-        live.extend(wanted.iter().map(|t| device::previous_id(&t.serial_number)));
         // One that couldn't be read is still on the account.
         for serial in unreadable.iter().filter_map(|u| u.serial.as_deref()) {
             live.extend(self.device_id(serial));
-            live.insert(device::previous_id(serial));
         }
         if unreadable.iter().any(|u| u.serial.is_none()) {
             // Which thermostat it was isn't known, so none can be said to be
@@ -443,18 +437,13 @@ impl Runtime {
         };
 
         if first_time {
-            // TRANSITION(plugin-identity): the id it had before ids carried
-            // the instance; core moves it, rules and history included.
-            let hardware = plugin_sdk_rs::DeviceHardware::new()
-                .previously(device::previous_id(&t.serial_number));
             self.publisher
-                .register_device_detailed(
+                .register_device_full(
                     &device_id,
                     name,
                     Some("thermostat"),
                     self.area.as_deref(),
                     None,
-                    Some(&hardware),
                 )
                 .await?;
             // Registration and command subscription are separate calls, and

@@ -217,12 +217,29 @@ impl DeviceTrackerInner {
         match std::fs::read_to_string(&path) {
             Ok(body) => match serde_json::from_str::<Vec<String>>(&body) {
                 Ok(ids) => {
+                    // An id that isn't `<instance>.<local id>` has no topics
+                    // and can't be one of this plugin's devices (homeCore
+                    // before 0.3 wrote such ids): named, dropped and the file
+                    // written again without it, so it is said once.
+                    let (ids, foreign): (Vec<String>, Vec<String>) = ids
+                        .into_iter()
+                        .partition(|id| hc_types::device_id::split(id).is_some());
                     debug!(
                         path = %path.display(),
                         count = ids.len(),
                         "Loaded published-device snapshot"
                     );
                     self.set.extend(ids);
+                    if !foreign.is_empty() {
+                        warn!(
+                            path = %path.display(), ids = ?foreign,
+                            "Dropping ids without an instance from the published-device \
+                             snapshot: they have no topics and can't be reconciled"
+                        );
+                        self.persist_path = Some(path);
+                        self.save();
+                        return;
+                    }
                 }
                 Err(e) => warn!(
                     path = %path.display(), error = %e,
@@ -496,7 +513,7 @@ impl DevicePublisher {
 
     // ── Full state publishing ────────────────────────────────────────────
 
-    /// Publish a full device state to `homecore/devices/{device_id}/state` (retained).
+    /// Publish a full device state to `homecore/devices/<instance>/<local>/state` (retained).
     pub async fn publish_state(&self, device_id: &str, state: &Value) -> Result<()> {
         self.publish_state_with_change(device_id, state, None).await
     }
@@ -508,7 +525,7 @@ impl DevicePublisher {
         state: &Value,
         change: Option<&DeviceChange>,
     ) -> Result<()> {
-        let topic = hc_types::device_id::device_topic(device_id, "state");
+        let topic = device_topic(device_id, "state")?;
         let payload = match change {
             Some(change) => serde_json::to_vec(&with_state_change_metadata(state.clone(), change))?,
             None => serde_json::to_vec(state)?,
@@ -548,7 +565,7 @@ impl DevicePublisher {
         patch: &Value,
         change: Option<&DeviceChange>,
     ) -> Result<()> {
-        let topic = hc_types::device_id::device_topic(device_id, "state/partial");
+        let topic = device_topic(device_id, "state/partial")?;
         let payload = match change {
             Some(change) => serde_json::to_vec(&with_state_change_metadata(patch.clone(), change))?,
             None => serde_json::to_vec(patch)?,
@@ -577,7 +594,7 @@ impl DevicePublisher {
 
     /// Publish `"online"` or `"offline"` to the device's availability topic (retained).
     pub async fn set_available(&self, device_id: &str, available: bool) -> Result<()> {
-        let topic = hc_types::device_id::device_topic(device_id, "availability");
+        let topic = device_topic(device_id, "availability")?;
         let payload = if available { "online" } else { "offline" };
         self.client
             .publish(&topic, QoS::AtLeastOnce, true, payload.as_bytes())
@@ -599,11 +616,8 @@ impl DevicePublisher {
         device_id: &str,
         alerts: &[hc_types::alert::PluginAlert],
     ) -> Result<()> {
-        self.publish_alerts(
-            hc_types::device_id::device_topic(device_id, "alerts"),
-            alerts,
-        )
-        .await
+        self.publish_alerts(device_topic(device_id, "alerts")?, alerts)
+            .await
     }
 
     /// The same for the plugin's alerts about itself — a login that expired,
@@ -653,7 +667,7 @@ impl DevicePublisher {
         device_id: &str,
         schema: &hc_types::DeviceSchema,
     ) -> Result<()> {
-        let topic = hc_types::device_id::device_topic(device_id, "schema");
+        let topic = device_topic(device_id, "schema")?;
         let payload = serde_json::to_vec(schema).context("serialising device schema")?;
         check_fits(&topic, payload.len())?;
         self.client
@@ -673,7 +687,7 @@ impl DevicePublisher {
     /// anything new. The `Value` costs compile-time checking of the shape,
     /// which the builders give back.
     pub async fn register_device_schema_json(&self, device_id: &str, schema: &Value) -> Result<()> {
-        let topic = hc_types::device_id::device_topic(device_id, "schema");
+        let topic = device_topic(device_id, "schema")?;
         let payload = serde_json::to_vec(schema).context("serialising device schema")?;
         check_fits(&topic, payload.len())?;
         self.client
@@ -691,18 +705,13 @@ impl DevicePublisher {
     /// can end them, and no longer held, so a reconnect does not say them
     /// again for a device that is gone.
     pub async fn unregister_device(&self, plugin_id: &str, device_id: &str) -> Result<()> {
-        let alerts_topic = hc_types::device_id::device_topic(device_id, "alerts");
+        let alerts_topic = device_topic(device_id, "alerts")?;
         self.alerts.lock().unwrap().remove(&alerts_topic);
         self.clear_retained_topic(&alerts_topic).await?;
-        self.clear_retained_topic(&hc_types::device_id::device_topic(device_id, "state"))
-            .await?;
-        self.clear_retained_topic(&hc_types::device_id::device_topic(
-            device_id,
-            "availability",
-        ))
-        .await?;
-        self.clear_retained_topic(&hc_types::device_id::device_topic(device_id, "schema"))
-            .await?;
+        for kind in ["state", "availability", "schema"] {
+            self.clear_retained_topic(&device_topic(device_id, kind)?)
+                .await?;
+        }
         self.client
             .publish(
                 format!("homecore/plugins/{plugin_id}/unregister"),
@@ -719,7 +728,7 @@ impl DevicePublisher {
     // ── Command results and self-reporting ───────────────────────────────
 
     /// Say how a command went: publishes `result` to
-    /// `homecore/devices/{device_id}/cmd/result` (QoS 1, not retained).
+    /// `homecore/devices/<instance>/<local>/cmd/result` (QoS 1, not retained).
     ///
     /// Optional. Core counts a command confirmed when the device reports the
     /// attributes it set, or a state carrying its correlation id, in time
@@ -733,7 +742,7 @@ impl DevicePublisher {
         device_id: &str,
         result: &CommandResult,
     ) -> Result<()> {
-        let topic = hc_types::device_id::device_topic(device_id, "cmd/result");
+        let topic = device_topic(device_id, "cmd/result")?;
         let bytes = serde_json::to_vec(result).context("serialise command result")?;
         self.client
             .publish(&topic, QoS::AtLeastOnce, false, bytes)
@@ -830,6 +839,10 @@ impl DevicePublisher {
 
     /// Register a device, including what the hardware actually is and what it
     /// sits behind. See [`PluginClient::register_device_detailed`].
+    ///
+    /// `device_id` must be `<instance>.<local id>` in this plugin's instance
+    /// (build it with [`Self::device_id`]); any other id is refused with an
+    /// error naming it, logged here too, and nothing is sent.
     pub async fn register_device_detailed(
         &self,
         device_id: &str,
@@ -839,6 +852,7 @@ impl DevicePublisher {
         capabilities: Option<Value>,
         hardware: Option<&DeviceHardware>,
     ) -> Result<()> {
+        check_registrable(&self.plugin_id, device_id)?;
         let topic = format!("homecore/plugins/{}/register", self.plugin_id);
         let mut payload = serde_json::json!({
             "device_id": device_id,
@@ -860,8 +874,6 @@ impl DevicePublisher {
                 ("model", &hw.model),
                 ("sw_version", &hw.sw_version),
                 ("parent_device_id", &hw.parent_device_id),
-                // TRANSITION(plugin-identity): the per-device rename.
-                ("previous_id", &hw.previous_id),
             ] {
                 if let Some(v) = value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     payload[key] = Value::String(v.to_string());
@@ -874,19 +886,7 @@ impl DevicePublisher {
             .publish(&topic, QoS::AtLeastOnce, false, bytes)
             .await
             .context("DevicePublisher::register_device_full failed")?;
-        {
-            let mut known = self.devices.lock().unwrap();
-            known.insert(device_id);
-            // TRANSITION(plugin-identity): the old id is renamed by core, not
-            // a device this plugin still has (reconcile would remove it).
-            if let Some(prev) = hardware
-                .and_then(|h| h.previous_id.as_deref())
-                .map(str::trim)
-                .filter(|p| !p.is_empty() && *p != device_id)
-            {
-                known.remove(prev);
-            }
-        }
+        self.devices.lock().unwrap().insert(device_id);
         Ok(())
     }
 
@@ -995,7 +995,7 @@ impl DevicePublisher {
     /// This mirrors [`PluginClient::subscribe_commands`] but can be called
     /// from spawned tasks that only hold a `DevicePublisher` handle.
     pub async fn subscribe_commands(&self, device_id: &str) -> Result<()> {
-        let topic = hc_types::device_id::device_topic(device_id, "cmd");
+        let topic = device_topic(device_id, "cmd")?;
         self.telemetry
             .subscriptions
             .subscribe(&self.client, &topic, QoS::AtLeastOnce)
@@ -1010,8 +1010,8 @@ impl DevicePublisher {
     ///
     /// Mirrors [`PluginClient::subscribe_state`].
     pub async fn subscribe_state(&self, device_id: &str) -> Result<()> {
-        let topic_full = hc_types::device_id::device_topic(device_id, "state");
-        let topic_partial = hc_types::device_id::device_topic(device_id, "state/partial");
+        let topic_full = device_topic(device_id, "state")?;
+        let topic_partial = device_topic(device_id, "state/partial")?;
         self.telemetry
             .subscriptions
             .subscribe(&self.client, &topic_full, QoS::AtLeastOnce)
@@ -1030,8 +1030,8 @@ impl DevicePublisher {
 
     /// Remove a subscription previously added with [`subscribe_state`].
     pub async fn unsubscribe_state(&self, device_id: &str) -> Result<()> {
-        let topic_full = hc_types::device_id::device_topic(device_id, "state");
-        let topic_partial = hc_types::device_id::device_topic(device_id, "state/partial");
+        let topic_full = device_topic(device_id, "state")?;
+        let topic_partial = device_topic(device_id, "state/partial")?;
         self.telemetry.forget_subscription(&topic_full);
         self.telemetry.forget_subscription(&topic_partial);
         let _ = self.client.unsubscribe(&topic_full).await;
@@ -1043,11 +1043,11 @@ impl DevicePublisher {
     }
 
     /// Subscribe to whether a device this plugin does **not** own is online
-    /// (`homecore/devices/{id}/availability`, retained). Messages go to
+    /// (`homecore/devices/<instance>/<local>/availability`, retained). Messages go to
     /// [`ManagementHandle::with_availability_handler`]. Tracked, so a
     /// reconnect restores it.
     pub async fn subscribe_availability(&self, device_id: &str) -> Result<()> {
-        let topic = hc_types::device_id::device_topic(device_id, "availability");
+        let topic = device_topic(device_id, "availability")?;
         self.telemetry
             .subscriptions
             .subscribe(&self.client, &topic, QoS::AtLeastOnce)
@@ -1059,7 +1059,7 @@ impl DevicePublisher {
 
     /// Remove a subscription added with [`subscribe_availability`].
     pub async fn unsubscribe_availability(&self, device_id: &str) -> Result<()> {
-        let topic = hc_types::device_id::device_topic(device_id, "availability");
+        let topic = device_topic(device_id, "availability")?;
         self.telemetry.forget_subscription(&topic);
         let _ = self.client.unsubscribe(&topic).await;
         self.subscriptions.lock().unwrap().remove(&topic);
@@ -1067,11 +1067,11 @@ impl DevicePublisher {
     }
 
     /// Subscribe to the schema of a device this plugin does **not** own
-    /// (`homecore/devices/{id}/schema`, retained). Messages go to
+    /// (`homecore/devices/<instance>/<local>/schema`, retained). Messages go to
     /// [`ManagementHandle::with_schema_handler`]. Tracked, so a reconnect
     /// restores it.
     pub async fn subscribe_schema(&self, device_id: &str) -> Result<()> {
-        let topic = hc_types::device_id::device_topic(device_id, "schema");
+        let topic = device_topic(device_id, "schema")?;
         self.telemetry
             .subscriptions
             .subscribe(&self.client, &topic, QoS::AtLeastOnce)
@@ -1083,7 +1083,7 @@ impl DevicePublisher {
 
     /// Remove a subscription added with [`subscribe_schema`].
     pub async fn unsubscribe_schema(&self, device_id: &str) -> Result<()> {
-        let topic = hc_types::device_id::device_topic(device_id, "schema");
+        let topic = device_topic(device_id, "schema")?;
         self.telemetry.forget_subscription(&topic);
         let _ = self.client.unsubscribe(&topic).await;
         self.subscriptions.lock().unwrap().remove(&topic);
@@ -1415,7 +1415,7 @@ impl ManagementHandle {
     }
 
     /// Hear whether devices this plugin does **not** own are online: `f` gets
-    /// `(device_id, online)` for each `homecore/devices/{id}/availability`
+    /// `(device_id, online)` for each `homecore/devices/<instance>/<local>/availability`
     /// message on a topic subscribed with
     /// [`DevicePublisher::subscribe_availability`] (retained, so once at
     /// subscribe and again on every change). `"online"` / `"offline"` (and
@@ -1433,7 +1433,7 @@ impl ManagementHandle {
     }
 
     /// Hear the schemas of devices this plugin does **not** own: `f` gets
-    /// `(device_id, schema)` for each `homecore/devices/{id}/schema` message
+    /// `(device_id, schema)` for each `homecore/devices/<instance>/<local>/schema` message
     /// on a topic subscribed with [`DevicePublisher::subscribe_schema`]
     /// (retained, so once at subscribe and again on every change). A cleared
     /// topic is not passed on.
@@ -1500,11 +1500,6 @@ pub struct DeviceHardware {
     /// The device this one sits behind — a bulb's bridge, a node's
     /// controller, an outlet's strip. Advisory; nothing routes through it.
     pub parent_device_id: Option<String>,
-    /// TRANSITION(plugin-identity): the id this device had before ids carried
-    /// their instance (`hue_abc`, now `hue.abc`). Core renames the device,
-    /// its rules, history and scenes to the new id the first time it sees it.
-    /// Goes when every plugin is on the new ids.
-    pub previous_id: Option<String>,
 }
 
 impl DeviceHardware {
@@ -1527,12 +1522,6 @@ impl DeviceHardware {
     /// registers — a bridge, a controller, a strip.
     pub fn behind(mut self, device_id: impl Into<String>) -> Self {
         self.parent_device_id = Some(device_id.into());
-        self
-    }
-    /// TRANSITION(plugin-identity): the id this device was registered under
-    /// before ids carried their instance; core renames it to this one.
-    pub fn previously(mut self, device_id: impl Into<String>) -> Self {
-        self.previous_id = Some(device_id.into());
         self
     }
 }
@@ -1825,7 +1814,7 @@ impl PluginClient {
         state: &Value,
         change: Option<&DeviceChange>,
     ) -> Result<()> {
-        let topic = hc_types::device_id::device_topic(device_id, "state");
+        let topic = device_topic(device_id, "state")?;
         let payload = match change {
             Some(change) => serde_json::to_vec(&with_state_change_metadata(state.clone(), change))?,
             None => serde_json::to_vec(state)?,
@@ -1865,7 +1854,7 @@ impl PluginClient {
         patch: &Value,
         change: Option<&DeviceChange>,
     ) -> Result<()> {
-        let topic = hc_types::device_id::device_topic(device_id, "state/partial");
+        let topic = device_topic(device_id, "state/partial")?;
         let payload = match change {
             Some(change) => serde_json::to_vec(&with_state_change_metadata(patch.clone(), change))?,
             None => serde_json::to_vec(patch)?,
@@ -1894,7 +1883,7 @@ impl PluginClient {
 
     /// Publish `"online"` or `"offline"` to the device's availability topic.
     pub async fn set_available(&self, device_id: &str, available: bool) -> Result<()> {
-        let topic = hc_types::device_id::device_topic(device_id, "availability");
+        let topic = device_topic(device_id, "availability")?;
         let payload = if available { "online" } else { "offline" };
         self.client
             .publish(&topic, QoS::AtLeastOnce, true, payload.as_bytes())
@@ -1916,22 +1905,8 @@ impl PluginClient {
         name: &str,
         capabilities: Value,
     ) -> Result<()> {
-        let topic = format!("homecore/plugins/{}/register", self.config.plugin_id);
-        let payload = serde_json::json!({
-            "device_id": device_id,
-            "plugin_id": self.config.plugin_id,
-            "name": name,
-            "capabilities": capabilities,
-        });
-        let bytes = serde_json::to_vec(&payload)?;
-        check_fits(&topic, bytes.len())?;
-        self.client
-            .publish(&topic, QoS::AtLeastOnce, false, bytes)
+        self.register_device_detailed(device_id, name, None, None, Some(capabilities), None)
             .await
-            .context("register_device failed")?;
-        self.devices.lock().unwrap().insert(device_id);
-        info!(device_id, "Device registered");
-        Ok(())
     }
 
     /// Register a device by type name.
@@ -1997,54 +1972,9 @@ impl PluginClient {
         capabilities: Option<Value>,
         hardware: Option<&DeviceHardware>,
     ) -> Result<()> {
-        let topic = format!("homecore/plugins/{}/register", self.config.plugin_id);
-        let mut payload = serde_json::json!({
-            "device_id":   device_id,
-            "plugin_id":   self.config.plugin_id,
-            "name":        name,
-        });
-        if let Some(dt) = device_type {
-            payload["device_type"] = serde_json::Value::String(dt.to_string());
-        }
-        if let Some(a) = area {
-            payload["area"] = serde_json::Value::String(a.to_string());
-        }
-        if let Some(c) = capabilities {
-            payload["capabilities"] = c;
-        }
-        if let Some(hw) = hardware {
-            for (key, value) in [
-                ("manufacturer", &hw.manufacturer),
-                ("model", &hw.model),
-                ("sw_version", &hw.sw_version),
-                ("parent_device_id", &hw.parent_device_id),
-                // TRANSITION(plugin-identity): the per-device rename.
-                ("previous_id", &hw.previous_id),
-            ] {
-                if let Some(v) = value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    payload[key] = serde_json::Value::String(v.to_string());
-                }
-            }
-        }
-        let bytes = serde_json::to_vec(&payload)?;
-        check_fits(&topic, bytes.len())?;
-        self.client
-            .publish(&topic, QoS::AtLeastOnce, false, bytes)
-            .await
-            .context("register_device_full failed")?;
-        {
-            let mut known = self.devices.lock().unwrap();
-            known.insert(device_id);
-            // TRANSITION(plugin-identity): the old id is renamed by core, not
-            // a device this plugin still has (reconcile would remove it).
-            if let Some(prev) = hardware
-                .and_then(|h| h.previous_id.as_deref())
-                .map(str::trim)
-                .filter(|p| !p.is_empty() && *p != device_id)
-            {
-                known.remove(prev);
-            }
-        }
+        self.device_publisher()
+            .register_device_detailed(device_id, name, device_type, area, capabilities, hardware)
+            .await?;
         info!(device_id, "Device registered");
         Ok(())
     }
@@ -2058,7 +1988,7 @@ impl PluginClient {
         device_id: &str,
         schema: &hc_types::DeviceSchema,
     ) -> Result<()> {
-        let topic = hc_types::device_id::device_topic(device_id, "schema");
+        let topic = device_topic(device_id, "schema")?;
         let payload = serde_json::to_vec(schema).context("serialising device schema")?;
         check_fits(&topic, payload.len())?;
         self.client
@@ -2078,7 +2008,7 @@ impl PluginClient {
     /// anything new. The `Value` costs compile-time checking of the shape,
     /// which the builders give back.
     pub async fn register_device_schema_json(&self, device_id: &str, schema: &Value) -> Result<()> {
-        let topic = hc_types::device_id::device_topic(device_id, "schema");
+        let topic = device_topic(device_id, "schema")?;
         let payload = serde_json::to_vec(schema).context("serialising device schema")?;
         check_fits(&topic, payload.len())?;
         self.client
@@ -2211,7 +2141,7 @@ impl PluginClient {
     /// The subscription is tracked and automatically restored on MQTT reconnect
     /// (clean_session=true loses subscriptions on disconnect).
     pub async fn subscribe_commands(&self, device_id: &str) -> Result<()> {
-        let topic = hc_types::device_id::device_topic(device_id, "cmd");
+        let topic = device_topic(device_id, "cmd")?;
         self.telemetry
             .subscriptions
             .subscribe(&self.client, &topic, QoS::AtLeastOnce)
@@ -2233,8 +2163,8 @@ impl PluginClient {
     ///
     /// Use [`run_managed_with_state`] to receive these messages in a callback.
     pub async fn subscribe_state(&self, device_id: &str) -> Result<()> {
-        let topic_full = hc_types::device_id::device_topic(device_id, "state");
-        let topic_partial = hc_types::device_id::device_topic(device_id, "state/partial");
+        let topic_full = device_topic(device_id, "state")?;
+        let topic_partial = device_topic(device_id, "state/partial")?;
         self.telemetry
             .subscriptions
             .subscribe(&self.client, &topic_full, QoS::AtLeastOnce)
@@ -2259,8 +2189,8 @@ impl PluginClient {
 
     /// Remove a subscription previously added with [`subscribe_state`].
     pub async fn unsubscribe_state(&self, device_id: &str) -> Result<()> {
-        let topic_full = hc_types::device_id::device_topic(device_id, "state");
-        let topic_partial = hc_types::device_id::device_topic(device_id, "state/partial");
+        let topic_full = device_topic(device_id, "state")?;
+        let topic_partial = device_topic(device_id, "state/partial")?;
         self.telemetry.forget_subscription(&topic_full);
         self.telemetry.forget_subscription(&topic_partial);
         let _ = self.client.unsubscribe(&topic_full).await;
@@ -2275,7 +2205,7 @@ impl PluginClient {
     /// Subscribe to whether a device this plugin does **not** own is online.
     /// See [`DevicePublisher::subscribe_availability`].
     pub async fn subscribe_availability(&self, device_id: &str) -> Result<()> {
-        let topic = hc_types::device_id::device_topic(device_id, "availability");
+        let topic = device_topic(device_id, "availability")?;
         self.telemetry
             .subscriptions
             .subscribe(&self.client, &topic, QoS::AtLeastOnce)
@@ -2433,17 +2363,12 @@ impl PluginClient {
                         continue;
                     }
 
-                    // A device's topics, flat (`homecore/devices/{id}/…`) or
-                    // in its instance's branch (`…/{instance}/{local}/…`).
+                    // A device's topics, in its instance's branch:
+                    // `homecore/devices/<instance>/<local id>/<kind>`.
                     if let Some(dt) = hc_types::device_id::parse_device_topic(&p.topic) {
-                        let copy = dt.is_transition_copy();
-                        let device_id = dt.device_id;
+                        let device_id = dt.device_id();
                         match dt.kind {
-                            // A command for one of this plugin's devices. The
-                            // flat copy core also sends during the transition
-                            // is never ours to act on twice.
-                            // TRANSITION(plugin-identity): goes with the doubled commands.
-                            "cmd" if copy => {}
+                            // A command for one of this plugin's devices.
                             "cmd" => match serde_json::from_slice::<Value>(&p.payload) {
                                 Ok(cmd) => on_command(device_id, cmd),
                                 Err(e) => {
@@ -2495,6 +2420,9 @@ impl PluginClient {
                             },
                             _ => {}
                         }
+                        continue;
+                    }
+                    if not_a_device_topic(&p.topic) {
                         continue;
                     }
 
@@ -2861,6 +2789,60 @@ pub(crate) fn spawn_heartbeat(
             last_sent = Some(tokio::time::Instant::now());
         }
     });
+}
+
+/// The topic for `kind` (`state`, `cmd`, …) of a device:
+/// `homecore/devices/<instance>/<local id>/<kind>`. Registration refuses an id
+/// that isn't `<instance>.<local id>` ([`check_registrable`]), so one reaching
+/// here is a bug in the plugin; it comes back as an error naming the id, never
+/// a message on some other topic.
+pub(crate) fn device_topic(device_id: &str, kind: &str) -> Result<String> {
+    hc_types::device_id::device_topic(device_id, kind).with_context(|| {
+        format!(
+            "device id {device_id:?} has no topics: it isn't `<instance>.<local id>` \
+             (build it with device_id(local))"
+        )
+    })
+}
+
+/// Whether `topic` is under `homecore/devices/` but not a device topic
+/// (`homecore/devices/<instance>/<local id>/<kind>`), such as the flat
+/// `homecore/devices/<id>/cmd` of homeCore before 0.3: said with a warning
+/// and not acted on.
+pub(crate) fn not_a_device_topic(topic: &str) -> bool {
+    if !topic.starts_with("homecore/devices/") {
+        return false;
+    }
+    warn!(
+        topic,
+        "Ignoring a message on a topic that isn't a device's \
+         (homecore/devices/<instance>/<local id>/<kind>)"
+    );
+    true
+}
+
+/// Whether `plugin_id` may register `device_id`: it must be
+/// `<instance>.<local id>` in this plugin's own instance, the only shape that
+/// has topics and the only one core accepts from this plugin. Logged here as
+/// well as returned, so a plugin that drops the error still leaves a line.
+pub(crate) fn check_registrable(plugin_id: &str, device_id: &str) -> Result<()> {
+    let instance = hc_types::device_id::instance_of(plugin_id);
+    let refused = match hc_types::device_id::split(device_id) {
+        Some((owner, _)) if owner == instance => return Ok(()),
+        Some((owner, _)) => format!(
+            "device id {device_id:?} is instance `{owner}`'s, not this plugin's \
+             (`{instance}`): build it with device_id(local)"
+        ),
+        None => format!(
+            "device id {device_id:?} isn't `{instance}.<local id>` (local id: a-z 0-9 _ -, \
+             at most 64): build it with device_id(local)"
+        ),
+    };
+    error!(
+        plugin_id,
+        device_id, "Not registering the device: {refused}"
+    );
+    anyhow::bail!("not registering the device: {refused}")
 }
 
 /// The largest MQTT packet this client sends. Matches homeCore's broker,
@@ -3441,6 +3423,70 @@ mod device_snapshot_path_tests {
             f("/c/backups", "plugin.zwave-2"),
             Path::new("/c/backups.zwave-2")
         );
+    }
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+
+    /// Only `<instance>.<local id>` in the plugin's own instance is
+    /// registered; anything else is an error the plugin sees, nothing is
+    /// sent and nothing is tracked.
+    #[tokio::test]
+    async fn an_id_without_topics_is_refused_at_registration() {
+        let (tx, rx) = flume::unbounded();
+        let mut p = DevicePublisher::test_instance("plugin.hue");
+        p.client = AsyncClient::from_senders(tx);
+        for bad in ["hue_abc", "lutron.10", "hue.A b", "hue."] {
+            let err = p
+                .register_device_full(bad, "Lamp", None, None, None)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(bad), "{err}");
+        }
+        assert!(rx.try_recv().is_err(), "nothing sent for a refused id");
+        assert!(p.known_devices().is_empty());
+
+        p.register_device_full("hue.abc", "Lamp", None, None, None)
+            .await
+            .unwrap();
+        assert!(p.known_devices().contains("hue.abc"));
+    }
+
+    /// Past registration, an id without topics is an error naming it, never
+    /// a message on some other topic.
+    #[tokio::test]
+    async fn publishing_for_an_id_without_topics_is_an_error() {
+        let (tx, rx) = flume::unbounded();
+        let mut p = DevicePublisher::test_instance("plugin.hue");
+        p.client = AsyncClient::from_senders(tx);
+        let err = p.publish_state("hue_abc", &json!({})).await.unwrap_err();
+        assert!(err.to_string().contains("hue_abc"), "{err}");
+        assert!(p.subscribe_commands("hue_abc").await.is_err());
+        assert!(p.unregister_device("plugin.hue", "hue_abc").await.is_err());
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// A snapshot from before ids carried their instance loses those ids,
+    /// once: the file is written again without them.
+    #[test]
+    fn a_snapshot_drops_ids_without_an_instance_and_is_rewritten() {
+        let dir = std::env::temp_dir().join(format!(
+            "hc-sdk-snapshot-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("snapshot.json");
+        std::fs::write(&path, r#"["hue_abc", "hue.abc"]"#).unwrap();
+        let mut inner = DeviceTrackerInner::default();
+        inner.enable_persistence(path.clone());
+        assert_eq!(inner.snapshot(), HashSet::from(["hue.abc".to_string()]));
+        let saved: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved, ["hue.abc"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
@@ -4041,12 +4087,12 @@ mod robustness_tests {
             .unwrap();
         let publisher = driver.session().publisher();
         publisher
-            .register_device_full("driven_1", "Driven", Some("switch"), None, None)
+            .register_device_full("driven.d1", "Driven", Some("switch"), None, None)
             .await
             .unwrap();
-        publisher.subscribe_commands("driven_1").await.unwrap();
+        publisher.subscribe_commands("driven.d1").await.unwrap();
         publisher
-            .publish_availability("driven_1", true)
+            .publish_availability("driven.d1", true)
             .await
             .unwrap();
 
@@ -4055,7 +4101,7 @@ mod robustness_tests {
         wopts.set_credentials("internal.core", "core-pw");
         let (watcher, mut wloop) = AsyncClient::new(wopts, 16);
         watcher
-            .subscribe("homecore/devices/driven_1/availability", QoS::AtLeastOnce)
+            .subscribe("homecore/devices/driven/d1/availability", QoS::AtLeastOnce)
             .await
             .unwrap();
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -4075,7 +4121,7 @@ mod robustness_tests {
         .await;
         watcher
             .publish(
-                "homecore/devices/driven_1/cmd",
+                "homecore/devices/driven/d1/cmd",
                 QoS::AtLeastOnce,
                 false,
                 br#"{"on":true}"#.to_vec(),
@@ -4085,7 +4131,7 @@ mod robustness_tests {
         wait_for("the command", 10, || !heard.lock().unwrap().is_empty()).await;
         assert_eq!(
             heard.lock().unwrap()[0],
-            ("driven_1".to_string(), json!({"on": true}))
+            ("driven.d1".to_string(), json!({"on": true}))
         );
 
         driver.shutdown().await;
@@ -4168,9 +4214,9 @@ mod robustness_tests {
 
         // Through the SDK: refused before it is sent, naming the topic.
         let big = json!({ "blob": "x".repeat(300_000) });
-        let err = publisher.publish_state("big_dev", &big).await.unwrap_err();
+        let err = publisher.publish_state("big.dev", &big).await.unwrap_err();
         assert!(
-            err.to_string().contains("homecore/devices/big_dev/state"),
+            err.to_string().contains("homecore/devices/big/dev/state"),
             "{err}"
         );
         assert_eq!(connects(), 1, "the connection is untouched");
@@ -4178,7 +4224,7 @@ mod robustness_tests {
         // Past the SDK, straight to rumqttc: refused on this side, which
         // costs the connection — but that is not being replaced.
         raw.publish(
-            "homecore/devices/big_dev/state",
+            "homecore/devices/big/dev/state",
             QoS::AtLeastOnce,
             false,
             vec![b'x'; 300_000],
@@ -4329,7 +4375,7 @@ mod robustness_tests {
         let (tx, rx) = flume::unbounded();
         let mut p = DevicePublisher::test_instance("plugin.hue");
         p.client = AsyncClient::from_senders(tx);
-        for id in ["hue_a_1", "hue_a_2", "hue_b_1"] {
+        for id in ["hue.a_1", "hue.a_2", "hue.b_1"] {
             p.register_device_full(id, id, None, None, None)
                 .await
                 .unwrap();
@@ -4337,15 +4383,15 @@ mod robustness_tests {
         while rx.try_recv().is_ok() {}
 
         // Bridge a answered with only one of its devices; b didn't answer.
-        let live: HashSet<String> = ["hue_a_1".to_string()].into();
+        let live: HashSet<String> = ["hue.a_1".to_string()].into();
         let report = p
-            .reconcile_devices_in_scope(live, |id| id.starts_with("hue_a_"))
+            .reconcile_devices_in_scope(live, |id| id.starts_with("hue.a_"))
             .await
             .unwrap();
-        assert_eq!(report.stale_unregistered, ["hue_a_2"]);
+        assert_eq!(report.stale_unregistered, ["hue.a_2"]);
         let known = p.devices.lock().unwrap().snapshot();
-        assert!(known.contains("hue_a_1") && known.contains("hue_b_1"));
-        assert!(!known.contains("hue_a_2"));
+        assert!(known.contains("hue.a_1") && known.contains("hue.b_1"));
+        assert!(!known.contains("hue.a_2"));
         let unregistered: Vec<String> = rx
             .try_iter()
             .filter_map(|r| match r {
@@ -4356,7 +4402,7 @@ mod robustness_tests {
             })
             .filter_map(|v| v["device_id"].as_str().map(str::to_string))
             .collect();
-        assert_eq!(unregistered, ["hue_a_2"]);
+        assert_eq!(unregistered, ["hue.a_2"]);
     }
 
     #[tokio::test]

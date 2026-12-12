@@ -76,31 +76,20 @@ pub fn slots(pages: &[Value]) -> Option<HashMap<u32, bool>> {
     (!out.is_empty()).then_some(out)
 }
 
-/// A known device id's local id: `ecowitt.temp_3` → `temp_3`.
-/// TRANSITION(plugin-identity): or an id from before ids carried the
-/// instance, `{device_prefix}_temp_3`, for a device that has not reported
-/// since and so still has it. Goes with the per-device rename.
-fn local_of<'a>(device_id: &'a str, old_prefix: &str) -> Option<&'a str> {
-    match device_id.split_once('.') {
-        Some((_, local)) => Some(local),
-        None => device_id.strip_prefix(old_prefix)?.strip_prefix('_'),
-    }
-}
-
-/// The devices among `known` with no sensor behind them now. `old_prefix`
-/// is the configured `device_prefix` (TRANSITION, see [`local_of`]).
+/// The devices among `known` with no sensor behind them now. A known id is
+/// `<instance>.<local id>` (`ecowitt.temp_3`); one without an instance is no
+/// device of this plugin's and is never judged.
 pub fn unbacked(
     known: &HashSet<String>,
     reported: &HashSet<String>,
     slots: &HashMap<u32, bool>,
-    old_prefix: &str,
 ) -> HashSet<String> {
     known
         .iter()
         .filter(|id| !reported.contains(*id))
         .filter(|id| {
-            local_of(id, old_prefix)
-                .and_then(feeding_slots)
+            id.split_once('.')
+                .and_then(|(_, local)| feeding_slots(local))
                 .is_some_and(|feeds| {
                     feeds
                         .iter()
@@ -192,10 +181,7 @@ mod tests {
     fn a_bucket_gauge_with_no_bucket_paired_has_nothing_behind_it() {
         let s = slots(&ws90_gateway()).unwrap();
         let known = set(&["ecowitt.rain", "ecowitt.piezo_rain", "ecowitt.lightning"]);
-        assert_eq!(
-            unbacked(&known, &set(&[]), &s, "ecowitt"),
-            set(&["ecowitt.rain"])
-        );
+        assert_eq!(unbacked(&known, &set(&[]), &s), set(&["ecowitt.rain"]));
     }
 
     #[test]
@@ -203,10 +189,7 @@ mod tests {
         // CH2 has a sensor paired (a flat battery, say) but isn't reporting.
         let s = slots(&ws90_gateway()).unwrap();
         let known = set(&["ecowitt.temp_2", "ecowitt.temp_8"]);
-        assert_eq!(
-            unbacked(&known, &set(&[]), &s, "ecowitt"),
-            set(&["ecowitt.temp_8"])
-        );
+        assert_eq!(unbacked(&known, &set(&[]), &s), set(&["ecowitt.temp_8"]));
     }
 
     #[test]
@@ -214,14 +197,14 @@ mod tests {
         let mut pages = ws90_gateway();
         pages.push(json!([{ "type": "0", "id": "EC" }]));
         let s = slots(&pages).unwrap();
-        assert!(unbacked(&set(&["ecowitt.rain"]), &set(&[]), &s, "ecowitt").is_empty());
+        assert!(unbacked(&set(&["ecowitt.rain"]), &set(&[]), &s).is_empty());
     }
 
     #[test]
     fn a_device_reported_this_run_is_never_retired() {
         let s = slots(&ws90_gateway()).unwrap();
         let known = set(&["ecowitt.rain"]);
-        assert!(unbacked(&known, &known, &s, "ecowitt").is_empty());
+        assert!(unbacked(&known, &known, &s).is_empty());
     }
 
     #[test]
@@ -236,20 +219,16 @@ mod tests {
             "ecowitt.leak_1", // its slot isn't in this list
             "other_rain",
         ]);
-        assert!(unbacked(&known, &set(&[]), &s, "ecowitt").is_empty());
+        assert!(unbacked(&known, &set(&[]), &s).is_empty());
     }
 
-    /// TRANSITION(plugin-identity): a device that has not reported since the
-    /// new ids still has its old one, under the configured prefix, and can
-    /// still be retired.
+    /// An id without an instance (from before 0.3) is not one of this
+    /// plugin's devices: never judged, so never retired.
     #[test]
-    fn devices_still_under_their_old_ids_are_judged_too() {
+    fn ids_without_an_instance_are_never_judged() {
         let s = slots(&ws90_gateway()).unwrap();
-        let known = set(&["wx_rain", "wx_temp_8", "wx_temp_2", "ecowitt_temp_8"]);
-        assert_eq!(
-            unbacked(&known, &set(&[]), &s, "wx"),
-            set(&["wx_rain", "wx_temp_8"])
-        );
+        let known = set(&["ecowitt_rain", "ecowitt_temp_8", "ecowitt.temp_8"]);
+        assert_eq!(unbacked(&known, &set(&[]), &s), set(&["ecowitt.temp_8"]));
     }
 
     #[test]

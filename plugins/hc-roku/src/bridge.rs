@@ -21,9 +21,7 @@
 //! A Roku is its serial number, and so is its device id: the instance and
 //! the serial in lower case (`roku.yk00xf435811`). A configured Roku whose
 //! serial isn't known yet is held — probed, not registered — until it says
-//! it; an address is never an id. TRANSITION(plugin-identity): each is
-//! registered with the id it had before (config pin, learned id, or
-//! `roku_<serial>`) so core renames the device.
+//! it; an address is never an id.
 //!
 //! The serial → device id map, with each one's
 //! address, MACs, capabilities, catalogue and launch counts, is kept in the
@@ -129,12 +127,6 @@ pub struct Known {
     /// How often each channel was opened from homeCore.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub launches: BTreeMap<String, u32>,
-    /// TRANSITION(plugin-identity): the id it had before ids came from the
-    /// serial through the SDK (`roku_x00300cr4tpa`, now `roku.x00300cr4tpa`),
-    /// sent at registration so core renames the device. Goes with the
-    /// transition layer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous_id: Option<String>,
 }
 
 /// Where `media_position` was true, and when. A screen counts on from here
@@ -216,9 +208,6 @@ pub struct DeviceEntry {
     /// Its address answers as another Roku: it is being looked for.
     pub moved: bool,
     pub last_seen: Option<DateTime<Utc>>,
-    /// TRANSITION(plugin-identity): the id it had before, sent when it is
-    /// registered so core renames that device to this one.
-    pub previous_id: Option<String>,
 }
 
 impl DeviceEntry {
@@ -317,24 +306,33 @@ impl Bridge {
         }
         if let Some(map) = doc.get("devices").and_then(Value::as_object) {
             let mut known = self.known.write().await;
-            let mut moved = false;
+            let mut corrected = false;
             for (serial, entry) in map {
-                match serde_json::from_value::<Known>(entry.clone()) {
-                    Ok(mut k) if !k.hc_id.is_empty() => {
-                        // TRANSITION(plugin-identity): an id from before
-                        // (`roku_…`, or a config pin) becomes the serial's,
-                        // the old one kept to send as `previous_id`.
-                        if let Some(id) = self.id_for_serial(serial) {
-                            moved |= migrate_known(&mut k, id);
+                let k = match serde_json::from_value::<Known>(entry.clone()) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        warn!(serial, error = %e, "Unreadable learned Roku entry; skipped");
+                        continue;
+                    }
+                };
+                match learned_id(k, self.id_for_serial(serial)) {
+                    Ok((k, replaced)) => {
+                        if let Some(old) = &replaced {
+                            warn!(
+                                serial,
+                                old = %old,
+                                id = %k.hc_id,
+                                "Learned Roku had an id that isn't its serial's; using the serial's"
+                            );
                         }
+                        corrected |= replaced.is_some();
                         known.insert(serial.clone(), k);
                     }
-                    _ => warn!(serial, "Unreadable learned Roku entry; skipped"),
+                    Err(why) => warn!(serial, "Learned Roku skipped: {why}"),
                 }
             }
             info!(count = known.len(), "Applied learned Roku identities");
-            if moved {
-                info!("Learned Rokus moved to ids from their serials");
+            if corrected {
                 self.persist_now.notify_one();
             }
         }
@@ -358,7 +356,7 @@ impl Bridge {
             self.learned.send_replace(true);
         }
 
-        // Configured devices first: they carry pinned ids.
+        // Configured devices first: they carry their room and poll interval.
         let configured: Vec<DeviceConfig> = self.cfg.devices.clone();
         for dev in &configured {
             self.add_configured(dev).await;
@@ -381,18 +379,25 @@ impl Bridge {
                 }
             }
         } else {
-            // What is registered now, and — TRANSITION(plugin-identity) — the
-            // old id of each configured Roku still held for its serial, so
-            // reconciling doesn't remove the device it will be renamed from.
-            let mut live: HashSet<String> = self.devices.read().await.keys().cloned().collect();
-            live.extend(
-                configured
-                    .iter()
-                    .filter(|d| self.is_held(&d.host, d.port.unwrap_or(crate::ecp::DEFAULT_PORT)))
-                    .map(|d| d.hc_id.clone())
-                    .filter(|id| !id.is_empty()),
-            );
-            match self.publisher.reconcile_devices(live).await {
+            // What is registered now is the inventory. A configured Roku still
+            // held for its serial has no id yet, so it can't be told apart from a
+            // device that is gone: nothing is retired until every one has said it.
+            let held: Vec<String> = configured
+                .iter()
+                .filter(|d| self.is_held(&d.host, d.port.unwrap_or(crate::ecp::DEFAULT_PORT)))
+                .map(|d| d.host.clone())
+                .collect();
+            let live: HashSet<String> = self.devices.read().await.keys().cloned().collect();
+            let reconciled = if held.is_empty() {
+                self.publisher.reconcile_devices(live).await
+            } else {
+                info!(
+                    ?held,
+                    "Not retiring removed Rokus this start: some configured ones haven't said their serial"
+                );
+                Ok(Default::default())
+            };
+            match reconciled {
                 Ok(report) if !report.stale_unregistered.is_empty() => {
                     info!(
                         retired = ?report.stale_unregistered,
@@ -514,7 +519,6 @@ impl Bridge {
                 model: known.and_then(|k| k.model.clone()),
                 moved: false,
                 last_seen: None,
-                previous_id: None,
             },
             rx,
         ))
@@ -526,48 +530,6 @@ impl Bridge {
         plugin_sdk_rs::local_id(&[serial]).and_then(|l| self.publisher.device_id(&l).ok())
     }
 
-    /// TRANSITION(plugin-identity): the id a Roku had before, for core to
-    /// rename: its `[[devices]]` pin (the operator's id, the one rules
-    /// named); else what the learned state kept from before; else, for a
-    /// Roku not remembered at all, the old formula (`roku_<serial>`).
-    async fn previous_for(&self, serial: &str, dev: Option<&DeviceConfig>) -> Option<String> {
-        let new = self.id_for_serial(serial);
-        let pin = dev.map(|d| d.hc_id.trim()).filter(|p| !p.is_empty());
-        let prev = match pin {
-            Some(p) => Some(p.to_string()),
-            None => match self.known.read().await.get(serial) {
-                Some(k) => k.previous_id.clone(),
-                None => Some(old_device_id(serial)),
-            },
-        };
-        prev.filter(|p| Some(p) != new.as_ref())
-    }
-
-    /// TRANSITION(plugin-identity): a Roku named by the id it had before (an
-    /// action's `hc_id` saved somewhere) is the one with that previous id
-    /// now; any other id is returned as it is.
-    async fn current_id(&self, said: &str) -> String {
-        if self.devices.read().await.contains_key(said) {
-            return said.to_string();
-        }
-        if let Some(d) = self
-            .devices
-            .read()
-            .await
-            .values()
-            .find(|d| d.previous_id.as_deref() == Some(said))
-        {
-            return d.hc_id.clone();
-        }
-        self.known
-            .read()
-            .await
-            .values()
-            .find(|k| k.previous_id.as_deref() == Some(said))
-            .map(|k| k.hc_id.clone())
-            .unwrap_or_else(|| said.to_string())
-    }
-
     fn is_held(&self, host: &str, port: u16) -> bool {
         self.held
             .lock()
@@ -576,28 +538,17 @@ impl Bridge {
     }
 
     /// A configured Roku: registered under its serial's id when the serial is
-    /// known (remembered for its pinned id or its address); otherwise held
+    /// known (remembered for its address); otherwise held
     /// until it says its serial — an address is not an identity.
     async fn add_configured(self: &Arc<Self>, dev: &DeviceConfig) {
         let port = dev.port.unwrap_or(crate::ecp::DEFAULT_PORT);
-        let pin = dev.hc_id.trim();
-        let known = {
-            let known = self.known.read().await;
-            let by_pin = (!pin.is_empty())
-                .then(|| {
-                    known
-                        .iter()
-                        .find(|(_, k)| k.hc_id == pin || k.previous_id.as_deref() == Some(pin))
-                })
-                .flatten();
-            by_pin
-                .or_else(|| {
-                    known.iter().find(|(_, k)| {
-                        k.host == dev.host && k.port.unwrap_or(crate::ecp::DEFAULT_PORT) == port
-                    })
-                })
-                .map(|(s, k)| (s.clone(), k.clone()))
-        };
+        let known = self
+            .known
+            .read()
+            .await
+            .iter()
+            .find(|(_, k)| k.host == dev.host && k.port.unwrap_or(crate::ecp::DEFAULT_PORT) == port)
+            .map(|(s, k)| (s.clone(), k.clone()));
         match known {
             Some((serial, k)) => self.add_configured_as(dev, &serial, Some(&k)).await,
             None => self.hold(dev),
@@ -629,7 +580,6 @@ impl Bridge {
             None => self.known.read().await.get(serial).cloned(),
         };
         let port = dev.port.unwrap_or(crate::ecp::DEFAULT_PORT);
-        let previous = self.previous_for(serial, Some(dev)).await;
         match self.new_entry(
             &hc_id,
             &dev.host,
@@ -641,7 +591,6 @@ impl Bridge {
             Ok((mut entry, rx)) => {
                 entry.serial = Some(serial.to_string());
                 entry.area = dev.area.clone();
-                entry.previous_id = previous;
                 self.register(entry, rx).await;
                 self.remember(&hc_id).await;
             }
@@ -696,11 +645,7 @@ impl Bridge {
             .unwrap_or_else(|| format!("Roku {}", k.hc_id));
         let port = k.port.unwrap_or(crate::ecp::DEFAULT_PORT);
         match self.new_entry(&k.hc_id, &k.host, port, &name, None, Some((serial, k))) {
-            Ok((mut entry, rx)) => {
-                // TRANSITION(plugin-identity): the id it had before.
-                entry.previous_id = k.previous_id.clone().filter(|p| *p != k.hc_id);
-                self.register(entry, rx).await
-            }
+            Ok((entry, rx)) => self.register(entry, rx).await,
             Err(e) => error!(host = %k.host, error = %e, "Could not build ECP client"),
         }
     }
@@ -710,13 +655,7 @@ impl Bridge {
     async fn register(self: &Arc<Self>, entry: DeviceEntry, rx: mpsc::Receiver<Job>) {
         let hc_id = entry.hc_id.clone();
         let (name, area) = (entry.name.clone(), entry.area.clone());
-        // TRANSITION(plugin-identity): the id it had before, so core renames
-        // that device (rules, history, scenes) to this one.
-        let mut hw = plugin_sdk_rs::DeviceHardware::new();
-        if let Some(p) = &entry.previous_id {
-            hw = hw.previously(p);
-        }
-        info!(hc_id = %hc_id, host = %entry.host, name = %name, previous = ?entry.previous_id, "Registering Roku");
+        info!(hc_id = %hc_id, host = %entry.host, name = %name, "Registering Roku");
         self.devices.write().await.insert(hc_id.clone(), entry);
 
         // `area` is passed only when the operator set it in config: room
@@ -729,7 +668,7 @@ impl Bridge {
                 Some("media_player"),
                 area.as_deref(),
                 None,
-                Some(&hw),
+                None,
             )
             .await
         {
@@ -1161,7 +1100,7 @@ impl Bridge {
             model.clone().unwrap_or_default(),
             info.software_version().unwrap_or_default().to_string(),
         );
-        let (was, register_hw, remember, name, want_icons, previous) = {
+        let (was, register_hw, remember, name, want_icons) = {
             let mut devs = self.devices.write().await;
             let d = devs.get_mut(hc_id)?;
             let was = d.online;
@@ -1210,7 +1149,6 @@ impl Bridge {
                 caps_changed || macs_changed || model_changed || apps_changed,
                 d.name.clone(),
                 want_icons,
-                d.previous_id.clone(),
             )
         };
 
@@ -1239,12 +1177,6 @@ impl Bridge {
                 )
                 .model(hw.0.clone())
                 .sw_version(hw.1.clone());
-            // TRANSITION(plugin-identity): the id it had before, in case this
-            // is the registration core sees first.
-            let hardware = match previous {
-                Some(p) => hardware.previously(p),
-                None => hardware,
-            };
             if let Err(e) = self
                 .publisher
                 .register_device_detailed(
@@ -1522,7 +1454,6 @@ impl Bridge {
                     caps: Some(d.caps.clone()),
                     apps: d.snapshot.apps.clone(),
                     launches: d.launches.clone(),
-                    previous_id: d.previous_id.clone(),
                 },
             )
         };
@@ -1728,7 +1659,6 @@ impl Bridge {
         if self.devices.read().await.contains_key(&hc_id) {
             return Some(hc_id);
         }
-        let previous = self.previous_for(serial_now, None).await;
         let name = info
             .display_name()
             .map(str::to_string)
@@ -1739,7 +1669,6 @@ impl Bridge {
             return None;
         };
         entry.serial = serial;
-        entry.previous_id = previous;
         entry.caps = Caps::from_info(&info);
         self.register(entry, rx).await;
         self.remember(&hc_id).await;
@@ -1826,13 +1755,12 @@ impl Bridge {
 
     /// The ids an action names (`hc_id`), or every Roku.
     async fn targets(&self, cmd: &Value) -> Result<Vec<String>, String> {
-        // TRANSITION(plugin-identity): one named by its old id.
-        let said = match cmd.get("hc_id").and_then(Value::as_str) {
-            Some(s) if !s.is_empty() => Some(self.current_id(s).await),
-            _ => None,
-        };
+        let said = cmd
+            .get("hc_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
         let devs = self.devices.read().await;
-        match said.as_deref() {
+        match said {
             Some(id) if devs.contains_key(id) => Ok(vec![id.to_string()]),
             Some(id) => Err(format!("unknown device '{id}'")),
             None => Ok(devs.keys().cloned().collect()),
@@ -1910,9 +1838,6 @@ impl Bridge {
         let Some(inner) = cmd.get("command").cloned() else {
             return json!({ "status": "error", "error": "send_command requires 'command'" });
         };
-        // TRANSITION(plugin-identity): one named by its old id.
-        let resolved = self.current_id(hc_id).await;
-        let hc_id = resolved.as_str();
         let (reply, rx) = oneshot::channel();
         self.enqueue(hc_id, inner, Some(reply)).await;
         match tokio::time::timeout(Duration::from_secs(40), rx).await {
@@ -1929,9 +1854,6 @@ impl Bridge {
         let Some(hc_id) = cmd["hc_id"].as_str().or(cmd["device_id"].as_str()) else {
             return json!({ "status": "error", "error": "forget_device requires 'hc_id'" });
         };
-        // TRANSITION(plugin-identity): one named by its old id.
-        let resolved = self.current_id(hc_id).await;
-        let hc_id = resolved.as_str();
         let serial = {
             let devs = self.devices.read().await;
             match devs.get(hc_id) {
@@ -2051,30 +1973,17 @@ pub fn error_code(e: &str) -> &'static str {
     }
 }
 
-/// TRANSITION(plugin-identity): the id an earlier version gave a Roku it
-/// discovered: `roku_` and the serial in lower case (`roku_x00300cr4tpa`).
-/// Sent as the previous id of a Roku nothing else remembers.
-fn old_device_id(serial: &str) -> String {
-    let slug: String = serial
-        .to_lowercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    format!("roku_{slug}")
-}
-
-/// TRANSITION(plugin-identity): move a remembered Roku to its new id, keeping
-/// the one it had as its previous id (the first one, if it moves twice).
-/// Whether anything changed.
-fn migrate_known(k: &mut Known, id: String) -> bool {
+/// A remembered Roku with its device id checked: a Roku's id is its serial's,
+/// so `id` (the serial's) wins. `Some(old)` beside it when the remembered id
+/// was another one, now replaced; an error when no id can be made from the
+/// serial.
+fn learned_id(mut k: Known, id: Option<String>) -> Result<(Known, Option<String>), &'static str> {
+    let id = id.ok_or("no device id can be made from its serial")?;
     if k.hc_id == id {
-        return false;
+        return Ok((k, None));
     }
     let old = std::mem::replace(&mut k.hc_id, id);
-    if k.previous_id.is_none() && !old.is_empty() {
-        k.previous_id = Some(old);
-    }
-    true
+    Ok((k, Some(old)))
 }
 
 #[cfg(test)]
@@ -2109,75 +2018,44 @@ mod tests {
         assert_eq!(b.id_for_serial(""), None);
     }
 
-    /// TRANSITION(plugin-identity): what earlier versions minted, sent as the
-    /// previous id of a Roku nothing remembers.
-    #[test]
-    fn the_old_id_is_roku_and_the_serial() {
-        assert_eq!(old_device_id("YL0001073725"), "roku_yl0001073725");
-    }
-
-    /// TRANSITION(plugin-identity): previous id — a config pin first, then
-    /// the learned state's, then the old formula for one never remembered;
-    /// none for one first remembered under its new id.
+    /// A remembered Roku's id is its serial's: one remembered under another
+    /// id is put right (and written back); one whose serial makes no id is
+    /// skipped. An action naming a Roku by any other id finds nothing.
     #[tokio::test]
-    async fn the_previous_id_is_the_pin_then_learned_then_the_formula() {
-        let b = bare_bridge(
-            "[[devices]]\nhost = \"192.0.2.40\"\nhc_id = \"office_tv\"\nname = \"Office TV\"\n",
-        );
-        b.apply_learned_state(&json!({ "devices": {
-            "YK00XF435811": { "hc_id": "office_tv", "host": "192.0.2.40" },
-            "X00300CR4TPA": { "hc_id": "roku_x00300cr4tpa", "host": "192.0.2.41" },
-            "YL0001073725": { "hc_id": "roku.yl0001073725", "host": "192.0.2.42" },
-        }}))
-        .await;
-        let dev = b.cfg.devices[0].clone();
-        assert_eq!(
-            b.previous_for("YK00XF435811", Some(&dev)).await.as_deref(),
-            Some("office_tv")
-        );
-        assert_eq!(
-            b.previous_for("X00300CR4TPA", None).await.as_deref(),
-            Some("roku_x00300cr4tpa")
-        );
-        assert_eq!(b.previous_for("YL0001073725", None).await, None);
-        assert_eq!(
-            b.previous_for("P0A070000007", None).await.as_deref(),
-            Some("roku_p0a070000007")
-        );
-        // An old id still finds the Roku.
-        assert_eq!(b.current_id("roku_x00300cr4tpa").await, "roku.x00300cr4tpa");
-        assert_eq!(b.current_id("office_tv").await, "roku.yk00xf435811");
-        assert_eq!(b.current_id("roku_nowhere").await, "roku_nowhere");
-    }
-
-    /// TRANSITION(plugin-identity): the learned state moves to the new ids,
-    /// keeping the old ones, and is written back.
-    #[tokio::test]
-    async fn learned_state_moves_to_the_new_ids() {
+    async fn a_learned_roku_takes_its_serials_id() {
         let b = bare_bridge("");
         b.apply_learned_state(&json!({ "devices": {
             "X00300CR4TPA": { "hc_id": "roku_x00300cr4tpa", "host": "192.0.2.41", "name": "65\" TCL Roku TV" },
+            "YL0001073725": { "hc_id": "roku.yl0001073725", "host": "192.0.2.42" },
+            "!!!": { "hc_id": "roku.x", "host": "192.0.2.43" },
         }}))
         .await;
         let known = b.known.read().await;
-        let k = &known["X00300CR4TPA"];
-        assert_eq!(k.hc_id, "roku.x00300cr4tpa");
-        assert_eq!(k.previous_id.as_deref(), Some("roku_x00300cr4tpa"));
-        assert_eq!(k.name.as_deref(), Some("65\" TCL Roku TV"));
+        assert_eq!(known.len(), 2);
+        assert_eq!(known["X00300CR4TPA"].hc_id, "roku.x00300cr4tpa");
+        assert_eq!(
+            known["X00300CR4TPA"].name.as_deref(),
+            Some("65\" TCL Roku TV")
+        );
+        assert_eq!(known["YL0001073725"].hc_id, "roku.yl0001073725");
         let doc = serde_json::to_value(&*known).unwrap();
-        assert_eq!(doc["X00300CR4TPA"]["previous_id"], "roku_x00300cr4tpa");
+        assert!(doc["X00300CR4TPA"].get("previous_id").is_none());
     }
 
     #[test]
-    fn migrating_twice_keeps_the_first_previous_id() {
-        let mut k = Known {
-            hc_id: "roku_x00300cr4tpa".into(),
+    fn a_learned_id_is_checked_against_the_serial() {
+        let k = |id: &str| Known {
+            hc_id: id.into(),
             ..Default::default()
         };
-        assert!(migrate_known(&mut k, "roku.x00300cr4tpa".into()));
-        assert!(!migrate_known(&mut k, "roku.x00300cr4tpa".into()));
-        assert!(migrate_known(&mut k, "roku-2.x00300cr4tpa".into()));
-        assert_eq!(k.previous_id.as_deref(), Some("roku_x00300cr4tpa"));
+        let (same, replaced) =
+            learned_id(k("roku.x00300cr4tpa"), Some("roku.x00300cr4tpa".into())).unwrap();
+        assert_eq!((same.hc_id.as_str(), replaced), ("roku.x00300cr4tpa", None));
+        let (moved, replaced) =
+            learned_id(k("roku_x00300cr4tpa"), Some("roku.x00300cr4tpa".into())).unwrap();
+        assert_eq!(moved.hc_id, "roku.x00300cr4tpa");
+        assert_eq!(replaced.as_deref(), Some("roku_x00300cr4tpa"));
+        assert!(learned_id(k("roku.x"), None).is_err());
     }
 
     /// M10: published again only when it jumps — not every poll it plays.
@@ -2252,7 +2130,6 @@ mod tests {
                 version: Some("2.23".into()),
             }],
             launches: BTreeMap::from([("837".into(), 4)]),
-            previous_id: Some("roku_yk00xf435811".into()),
         };
         let back: Known = serde_json::from_value(serde_json::to_value(&new).unwrap()).unwrap();
         assert_eq!(back, new);
@@ -2360,9 +2237,7 @@ mod worker_tests {
         let mut toml = String::from("[roku]\ndiscovery_enabled = false\nwake_on_lan = false\n");
         for (id, host, port) in devices {
             toml.push_str(&format!(
-                "[[devices]]\nhc_id = \"{pin}\"\nname = \"{id}\"\nhost = \"{host}\"\nport = {port}\n",
-                // TRANSITION(plugin-identity): pinned to the id it had before.
-                pin = id.replacen("roku.", "roku_", 1),
+                "[[devices]]\nname = \"{id}\"\nhost = \"{host}\"\nport = {port}\n",
             ));
         }
         let cfg: RokuConfig = toml::from_str(&toml).unwrap();
@@ -2697,8 +2572,7 @@ mod worker_tests {
     }
 
     /// A configured Roku is registered under its serial's id once it says
-    /// it — TRANSITION(plugin-identity): with its pinned old id as the
-    /// previous id — and one that hasn't said it is held, not registered
+    /// it; one that hasn't said it is held, not registered
     /// under its address.
     #[tokio::test]
     async fn a_configured_roku_is_held_until_its_serial_is_read() {
@@ -2728,21 +2602,19 @@ mod worker_tests {
         until("first poll", || online(&b, "roku.yk00xf435811")).await;
         let devs = b.devices.read().await;
         let d = &devs["roku.yk00xf435811"];
-        assert_eq!(d.previous_id.as_deref(), Some("roku_yk00xf435811"));
         assert_eq!(d.serial.as_deref(), Some("YK00XF435811"));
         assert!(d.configured);
         drop(devs);
-        let known = b.known.read().await;
         assert_eq!(
-            known["YK00XF435811"].previous_id.as_deref(),
-            Some("roku_yk00xf435811")
+            b.known.read().await["YK00XF435811"].hc_id,
+            "roku.yk00xf435811"
         );
     }
 
-    /// A Roku remembered from before the new ids is registered under its
-    /// serial's id with its old one as the previous id.
+    /// A remembered Roku is registered under its serial's id, even one
+    /// remembered under another.
     #[tokio::test]
-    async fn a_remembered_roku_registers_with_its_old_id() {
+    async fn a_remembered_roku_registers_under_its_serials_id() {
         let (_r, host, port, _log) = roku("X00300CR4TPA", "Ready").await;
         let b = bridge(&[]);
         b.learned.send_replace(false);
@@ -2753,11 +2625,6 @@ mod worker_tests {
         let k = b.known.read().await["X00300CR4TPA"].clone();
         b.add_known("X00300CR4TPA", &k).await;
         until("first poll", || online(&b, "roku.x00300cr4tpa")).await;
-        assert_eq!(
-            b.devices.read().await["roku.x00300cr4tpa"]
-                .previous_id
-                .as_deref(),
-            Some("roku_x00300cr4tpa")
-        );
+        assert!(!b.devices.read().await.contains_key("roku_x00300cr4tpa"));
     }
 }

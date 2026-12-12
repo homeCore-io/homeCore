@@ -128,9 +128,6 @@ pub struct Cam {
     /// Its spotlight's and siren's device ids (used only if it has them).
     pub spotlight: String,
     pub siren: String,
-    /// TRANSITION(plugin-identity): its id before (`reolink_<host>[_<n>]`),
-    /// from the configured host id; its spotlight and siren add their suffix.
-    pub previous: String,
     pub channel: u32,
     pub name: String,
     pub model: String,
@@ -352,8 +349,6 @@ async fn connect(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
             unnamed.push(ch.channel);
             continue;
         };
-        // TRANSITION(plugin-identity): the id it had, from the host's id.
-        let previous = camera::old_camera_id(&e.id, dev.hub.then_some(ch.channel));
         let mut f = api::parse_abilities(&api::ability_for(&ability, ch.channel));
         let (seen, sees) = read_events(host, ch.channel).await.unwrap_or_else(|err| {
             warn!(host = %e.id, channel = ch.channel + 1, error = %crate::redact::redact(&err.to_string()), "couldn't read what it detects; added with motion only");
@@ -401,7 +396,6 @@ async fn connect(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
             local,
             spotlight,
             siren,
-            previous,
             channel: ch.channel,
             name,
             model,
@@ -490,18 +484,8 @@ async fn read_events(host: &Host, channel: u32) -> Result<(Detections, Features)
 
 async fn register(ctx: &Ctx, host: &Arc<Host>, c: &Cam) -> Result<()> {
     let p = &ctx.publisher;
-    // TRANSITION(plugin-identity): each device with the id it had before, so
-    // core renames it (rules, history, scenes) to the new one.
-    let was = |old: String| plugin_sdk_rs::DeviceHardware::new().previously(old);
-    p.register_device_detailed(
-        &c.id,
-        &c.name,
-        Some("camera"),
-        None,
-        None,
-        Some(&was(c.previous.clone())),
-    )
-    .await?;
+    p.register_device_full(&c.id, &c.name, Some("camera"), None, None)
+        .await?;
     p.register_device_schema_json(&c.id, &camera::camera_schema(&c.features, &c.presets))
         .await?;
     p.subscribe_commands(&c.id).await?;
@@ -539,8 +523,6 @@ async fn register(ctx: &Ctx, host: &Arc<Host>, c: &Cam) -> Result<()> {
     }
     // Its newest still from before a restart, so its card isn't blank until it sees something.
     let snaps = ctx.files_dir.join("snap");
-    // TRANSITION(plugin-identity): stills kept under the old id move to the new name.
-    rename_snapshots(&snaps, &c.previous, &c.local).await;
     if let Some((rel, ms)) = newest_snapshot(&snaps, &c.local).await {
         state["snapshot"] = json!(rel);
         if let Some(at) = chrono::DateTime::from_timestamp_millis(ms) {
@@ -563,13 +545,12 @@ async fn register(ctx: &Ctx, host: &Arc<Host>, c: &Cam) -> Result<()> {
 
     if c.features.spotlight {
         let id = c.spotlight.clone();
-        p.register_device_detailed(
+        p.register_device_full(
             &id,
             &format!("{} spotlight", c.name),
             Some("light"),
             None,
             None,
-            Some(&was(camera::old_child_id(&c.previous, "spotlight"))),
         )
         .await?;
         p.register_device_schema(&id, &camera::spotlight_schema())
@@ -595,15 +576,8 @@ async fn register(ctx: &Ctx, host: &Arc<Host>, c: &Cam) -> Result<()> {
     }
     if c.features.siren {
         let id = c.siren.clone();
-        p.register_device_detailed(
-            &id,
-            &format!("{} siren", c.name),
-            Some("siren"),
-            None,
-            None,
-            Some(&was(camera::old_child_id(&c.previous, "siren"))),
-        )
-        .await?;
+        p.register_device_full(&id, &format!("{} siren", c.name), Some("siren"), None, None)
+            .await?;
         p.register_device_schema_json(&id, &camera::siren_schema())
             .await?;
         p.subscribe_commands(&id).await?;
@@ -1099,20 +1073,6 @@ async fn newest_snapshot(dir: &std::path::Path, camera: &str) -> Option<(String,
     Some((format!("snap/{camera}-{ms}.jpg"), ms))
 }
 
-/// TRANSITION(plugin-identity): a camera's stills, kept under its old id
-/// (`reolink_driveway-<ms>.jpg`), renamed to its local id. Nothing to do
-/// once they have been.
-async fn rename_snapshots(dir: &std::path::Path, old: &str, local: &str) {
-    if old == local {
-        return;
-    }
-    for (ms, path) in snapshots_of(dir, old).await {
-        if let Err(e) = tokio::fs::rename(&path, dir.join(format!("{local}-{ms}.jpg"))).await {
-            warn!(file = %path.display(), error = %e, "couldn't move a still to the camera's new name");
-        }
-    }
-}
-
 /// The camera's snapshots past the newest `keep`, removed.
 async fn prune(dir: &std::path::Path, camera: &str, keep: usize) {
     let mine = snapshots_of(dir, camera).await;
@@ -1475,7 +1435,6 @@ mod tests {
             local: "c1234".into(),
             spotlight: "reolink.c1234_spotlight".into(),
             siren: "reolink.c1234_siren".into(),
-            previous: "reolink_drive".into(),
             channel: 0,
             name: "Drive".into(),
             model: "RLC".into(),
@@ -1544,7 +1503,6 @@ mod tests {
             local: "c1234".into(),
             spotlight: "reolink.c1234_spotlight".into(),
             siren: "reolink.c1234_siren".into(),
-            previous: "reolink_drive".into(),
             channel: 0,
             name: "Drive".into(),
             model: "RLC".into(),
@@ -1684,8 +1642,7 @@ mod tests {
 
     /// A camera's devices: the house's driveway camera (a camera on its own;
     /// the serial is made up, the house's isn't in the replica), and a
-    /// camera behind an NVR — TRANSITION(plugin-identity): with the ids they
-    /// had, from the configured host id.
+    /// camera behind an NVR.
     #[test]
     fn an_nvrs_new_and_removed_cameras_are_noticed() {
         let ch = |channel: u32, uid: &str, online: bool| api::ChannelInfo {
@@ -1719,7 +1676,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cameras_ids_new_and_previous() {
+    fn a_cameras_ids_come_from_its_serial() {
         let p = DevicePublisher::test_instance("plugin.reolink");
         let local = camera::camera_local("C1234ABCD5678", None).unwrap();
         assert_eq!(
@@ -1730,47 +1687,16 @@ mod tests {
                 "reolink.c1234abcd5678_siren".to_string(),
             ))
         );
-        let old = camera::old_camera_id("driveway", None);
-        assert_eq!(old, "reolink_driveway");
-        assert_eq!(
-            camera::old_child_id(&old, "spotlight"),
-            "reolink_driveway_spotlight"
-        );
 
         let local = camera::camera_local("N0000ABCD9999", Some("95270008A6281Y33")).unwrap();
         assert_eq!(
             device_ids(&p, &local).unwrap().0,
             "reolink.n0000abcd9999_95270008a6281y33"
         );
-        assert_eq!(camera::old_camera_id("nvr", Some(0)), "reolink_nvr_1");
         // Its streams in go2rtc keep the prefix this plugin owns.
         assert_eq!(
             camera::stream_names(&local).0,
             "reolink_n0000abcd9999_95270008a6281y33"
         );
-    }
-
-    /// TRANSITION(plugin-identity): stills kept under the old id are found
-    /// under the new one; another camera's are left alone.
-    #[tokio::test]
-    async fn old_stills_move_to_the_new_name() {
-        let dir = tempfile::tempdir().unwrap();
-        for n in [
-            "reolink_driveway-5.jpg",
-            "reolink_driveway-12.jpg",
-            "reolink_garden-7.jpg",
-        ] {
-            std::fs::write(dir.path().join(n), b"x").unwrap();
-        }
-        rename_snapshots(dir.path(), "reolink_driveway", "c1234abcd5678").await;
-        assert_eq!(
-            newest_snapshot(dir.path(), "c1234abcd5678").await,
-            Some(("snap/c1234abcd5678-12.jpg".to_string(), 12))
-        );
-        assert_eq!(newest_snapshot(dir.path(), "reolink_driveway").await, None);
-        assert!(dir.path().join("reolink_garden-7.jpg").exists());
-        // Again: nothing left to move.
-        rename_snapshots(dir.path(), "reolink_driveway", "c1234abcd5678").await;
-        assert_eq!(snapshots_of(dir.path(), "c1234abcd5678").await.len(), 2);
     }
 }

@@ -141,7 +141,6 @@ pub async fn mark_offline(publisher: &DevicePublisher, state: &GatewayDeviceStat
 /// missing some endpoints) still get a meaningful device record.
 pub async fn refresh(
     publisher: &DevicePublisher,
-    old_prefix: &str,
     plugin_id: &str,
     ip: &str,
     password: &str,
@@ -171,9 +170,6 @@ pub async fn refresh(
     let local = gateway_local_id(&mac)
         .ok_or_else(|| anyhow::anyhow!("gateway MAC {mac:?} makes no device id"))?;
     let hc_id = publisher.device_id(&local)?;
-    // TRANSITION(plugin-identity): the id the gateway had before ids carried
-    // the instance (`{device_prefix}_gw_<mac>`); core moves it to this one.
-    let previous = crate::registry::previous_id(old_prefix, &local);
 
     // First-cycle: register the device. We use device_type "gateway"
     // — same string the wider homeCore catalog uses for hubs/bridges.
@@ -184,14 +180,7 @@ pub async fn refresh(
         if g.is_none() {
             let name = derive_gateway_name(&device_info);
             if let Err(e) = publisher
-                .register_device_detailed(
-                    &hc_id,
-                    &name,
-                    Some("gateway"),
-                    None,
-                    None,
-                    Some(&plugin_sdk_rs::DeviceHardware::new().previously(&previous)),
-                )
+                .register_device_full(&hc_id, &name, Some("gateway"), None, None)
                 .await
             {
                 warn!(hc_id = %hc_id, error = %e, "register gateway device failed");
@@ -214,8 +203,7 @@ pub async fn refresh(
     // Filled from /get_version below, then sent with the registration rather
     // than only as attributes — a model and a firmware are what the thing is,
     // not something it is currently doing.
-    // TRANSITION(plugin-identity): previously(), as on the first registration.
-    let mut hardware = plugin_sdk_rs::DeviceHardware::new().previously(&previous);
+    let mut hardware = plugin_sdk_rs::DeviceHardware::new();
     attrs.insert("ip".into(), json!(ip));
     attrs.insert("mac".into(), json!(mac));
     if let Some(v) = device_info.get("date").and_then(Value::as_str) {
@@ -411,8 +399,7 @@ fn derive_gateway_name(device_info: &Value) -> String {
 mod tests {
     use super::*;
 
-    /// The house's gateway: `ecowitt_gw_7c87cebe93c4` becomes
-    /// `ecowitt.gw_7c87cebe93c4`, whichever way the firmware writes the MAC.
+    /// The house's gateway is `ecowitt.gw_7c87cebe93c4`, whichever way the firmware writes the MAC.
     #[test]
     fn gateway_ids_from_the_mac() {
         let publisher = DevicePublisher::test_instance("plugin.ecowitt");
@@ -422,10 +409,6 @@ mod tests {
             assert_eq!(
                 publisher.device_id(&local).unwrap(),
                 "ecowitt.gw_7c87cebe93c4"
-            );
-            assert_eq!(
-                crate::registry::previous_id("ecowitt", &local),
-                "ecowitt_gw_7c87cebe93c4"
             );
         }
         assert_eq!(gateway_local_id(""), None);

@@ -108,13 +108,6 @@ pub fn local_of(yolink_id: &str) -> Option<String> {
     plugin_sdk_rs::local_id(&[yolink_id])
 }
 
-// TRANSITION(plugin-identity): the id a device had before ids carried their
-// instance (`yolink_d88b4c01000413df`), sent as its previous id so core
-// renames it. Goes with the transition layer.
-pub fn previous_id(yolink_id: &str) -> String {
-    format!("yolink_{yolink_id}")
-}
-
 pub fn iso(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
@@ -690,22 +683,13 @@ mod tests {
     #[test]
     fn device_ids_are_the_yolink_device_id_in_the_instance() {
         let publisher = plugin_sdk_rs::DevicePublisher::test_instance("plugin.yolink");
-        for (yl, new, old) in [
-            (
-                "d88b4c01000413df",
-                "yolink.d88b4c01000413df",
-                "yolink_d88b4c01000413df",
-            ),
-            (
-                "d88b4c01000bbe76",
-                "yolink.d88b4c01000bbe76",
-                "yolink_d88b4c01000bbe76",
-            ),
+        for (yl, new) in [
+            ("d88b4c01000413df", "yolink.d88b4c01000413df"),
+            ("d88b4c01000bbe76", "yolink.d88b4c01000bbe76"),
         ] {
             let local = local_of(yl).unwrap();
             assert_eq!(local, yl);
             assert_eq!(publisher.device_id(&local).unwrap(), new);
-            assert_eq!(previous_id(yl), old);
         }
         // A second instance keeps the same local id.
         let second = plugin_sdk_rs::DevicePublisher::test_instance("plugin.yolink-2");
@@ -713,11 +697,10 @@ mod tests {
             second.device_id("d88b4c01000413df").unwrap(),
             "yolink-2.d88b4c01000413df"
         );
-        // Upper case from the hub still makes a valid id; its previous id is as it was.
+        // Upper case from the hub still makes a valid id.
         assert_eq!(
             local_of("D88B4C01000413DF").as_deref(),
             Some("d88b4c01000413df")
         );
-        assert_eq!(previous_id("D88B4C01000413DF"), "yolink_D88B4C01000413DF");
     }
 }

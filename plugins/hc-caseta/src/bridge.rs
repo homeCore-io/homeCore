@@ -192,8 +192,7 @@ impl Bridge {
                     Some(dev.homecore_device_type()),
                     dev.config.area.as_deref(),
                     None,
-                    // TRANSITION(plugin-identity): the id it had, for core to rename.
-                    Some(&hardware.clone().previously(dev.config.previous_id())),
+                    Some(&hardware),
                 )
                 .await
             {
@@ -230,8 +229,7 @@ impl Bridge {
                     Some("scene"),
                     scene.config.area.as_deref(),
                     None,
-                    // TRANSITION(plugin-identity): the id it had, for core to rename.
-                    Some(&hardware.clone().previously(scene.previous_id.clone())),
+                    Some(&hardware),
                 )
                 .await
             {

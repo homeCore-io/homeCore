@@ -22,7 +22,7 @@ use crate::lip::protocol::{
     LED_COMPONENT_OFFSET, PHANTOM_LED_COMPONENT_OFFSET, QUERY_TIME,
 };
 use plugin_sdk_rs::types::PluginNotice;
-use plugin_sdk_rs::{DeviceHardware, DevicePublisher, PluginNotices, PluginStateWriter};
+use plugin_sdk_rs::{DevicePublisher, PluginNotices, PluginStateWriter};
 
 /// Why a command was not sent while there is no session.
 const REPEATER_AWAY: &str = "The Main Repeater is not connected, so this was not sent";
@@ -1186,22 +1186,6 @@ impl Bridge {
     /// after start, then whenever it changes. Republishes each keypad whose
     /// names changed.
     async fn adopt_button_names(&mut self, doc: &serde_json::Value) {
-        // TRANSITION(plugin-identity): names kept under the old device ids
-        // move to the local ids, once. Used at once; core sends the document
-        // back with them moved.
-        let migrated;
-        let doc = match crate::labels::migrate_old_keys(doc) {
-            Some(change) => {
-                if let Err(e) = self.state_writer.persist(&change).await {
-                    warn!(error = %e, "Failed to move button names to the new device ids");
-                } else {
-                    info!("Button names moved to the new device ids");
-                }
-                migrated = crate::labels::merged(doc, &change);
-                &migrated
-            }
-            None => doc,
-        };
         let mut all = crate::labels::from_doc(doc);
         let mut changed = Vec::new();
         for (id, dev) in self.devices.iter_mut() {
@@ -1279,14 +1263,12 @@ impl Bridge {
         for dev in self.devices.values() {
             if let Err(e) = self
                 .publisher
-                .register_device_detailed(
+                .register_device_full(
                     &dev.hc_id,
                     &dev.config.name,
                     Some(dev.homecore_device_type()),
                     dev.config.area.as_deref(),
                     None,
-                    // TRANSITION(plugin-identity): the id it had, for core to rename.
-                    Some(&DeviceHardware::new().previously(dev.config.previous_id())),
                 )
                 .await
             {
@@ -1329,14 +1311,12 @@ impl Bridge {
         for scene in &self.scenes {
             if let Err(e) = self
                 .publisher
-                .register_device_detailed(
+                .register_device_full(
                     &scene.hc_id,
                     &scene.config.name,
                     Some("scene"),
                     None,
                     None,
-                    // TRANSITION(plugin-identity): the id it had, for core to rename.
-                    Some(&DeviceHardware::new().previously(scene.config.previous_id())),
                 )
                 .await
             {
@@ -1379,14 +1359,12 @@ impl Bridge {
         for tc in &self.time_clocks {
             if let Err(e) = self
                 .publisher
-                .register_device_detailed(
+                .register_device_full(
                     &tc.hc_id,
                     &tc.config.name,
                     Some("timeclock_event"),
                     tc.config.area.as_deref(),
                     None,
-                    // TRANSITION(plugin-identity): the id it had, for core to rename.
-                    Some(&DeviceHardware::new().previously(tc.config.previous_id())),
                 )
                 .await
             {
