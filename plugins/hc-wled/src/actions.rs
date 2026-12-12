@@ -462,18 +462,33 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
             .await;
 
             let mut rebooted = Vec::new();
+            let mut failed = Vec::new();
             for (d, outcome) in outcomes {
-                match outcome {
+                match outcome.map_err(|e| (reboot_refused(&e), e)) {
                     Ok(()) => rebooted.push(d.host.clone()),
-                    Err(e) => {
+                    Err((false, e)) => {
+                        // Sent, but no answer: most likely it went down
+                        // before answering, as a reboot does.
+                        info!(host = %d.host, error = %e, "no answer to the reboot; taken as rebooting");
+                        rebooted.push(d.host.clone());
+                    }
+                    Err((true, e)) => {
                         warn!(host = %d.host, error = %e, "reboot failed");
+                        failed.push(json!({ "host": d.host, "error": e.to_string() }));
                     }
                 }
             }
-            Some(json!({
-                "status": "ok",
-                "rebooted": rebooted,
-            }))
+            if failed.is_empty() {
+                Some(json!({ "status": "ok", "rebooted": rebooted }))
+            } else {
+                let hosts: Vec<&str> = failed.iter().filter_map(|f| f["host"].as_str()).collect();
+                Some(json!({
+                    "status": "error",
+                    "error": format!("couldn't reboot {}", hosts.join(", ")),
+                    "rebooted": rebooted,
+                    "failed": failed,
+                }))
+            }
         }
         "get_catalog" => {
             let dev = match target(rt, params) {
@@ -509,7 +524,16 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
             let restart = params.get("restart").and_then(Value::as_bool) == Some(true);
             if restart {
                 rt.expect_restart(&dev.device_id);
-                let _ = WledClient::new(&dev.host).reboot().await;
+                if let Err(e) = WledClient::new(&dev.host).reboot().await {
+                    if reboot_refused(&e) {
+                        warn!(host = %dev.host, error = %e, "settings saved, but the restart failed");
+                        rt.wake(&dev.device_id);
+                        return error(format!(
+                            "the settings are saved, but the controller didn't restart to take them: {e}"
+                        ));
+                    }
+                    info!(host = %dev.host, error = %e, "no answer to the restart; taken as restarting");
+                }
             }
             rt.wake(&dev.device_id);
             ok(json!({ "restarted": restart }))
@@ -1106,6 +1130,17 @@ fn legacy() -> Vec<Action> {
     ]
 }
 
+/// Whether a reboot request certainly failed: it couldn't be sent, or the
+/// controller answered it with an error. A request sent but left without an
+/// answer (timed out, cut off) is a controller going down before answering,
+/// as a rebooting WLED may — not a failure.
+fn reboot_refused(e: &anyhow::Error) -> bool {
+    match e.downcast_ref::<reqwest::Error>() {
+        Some(r) => r.is_connect() || r.is_builder() || r.is_status(),
+        None => true,
+    }
+}
+
 /// `update_device`'s `poll_interval_secs`: left out (unchanged), `null` (back
 /// to the default), or a whole number of seconds, 1 or more — as a number or
 /// as text, as a form may send it. Anything else is refused rather than read
@@ -1186,6 +1221,44 @@ mod tests {
         assert_eq!(one["backups"][0]["device_id"], "wled.b");
         let unknown = list(json!({ "device_id": "wled.nope" })).await;
         assert_eq!(unknown["status"], "error", "{unknown}");
+    }
+
+    #[tokio::test]
+    async fn a_reboot_that_couldnt_be_sent_failed_one_left_unanswered_didnt() {
+        // Nothing listening: it couldn't be sent.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let quick = reqwest::Client::builder()
+            .timeout(Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let e = quick
+            .get(format!("http://127.0.0.1:{port}/win&RB=1"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(reboot_refused(
+            &anyhow::Error::new(e).context("GET /win&RB=1")
+        ));
+        // Taken, but never answered: it went down to reboot.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = silent.local_addr().unwrap();
+        let hold = tokio::spawn(async move {
+            let (_s, _) = silent.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let e = quick
+            .get(format!("http://{addr}/win&RB=1"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(!reboot_refused(
+            &anyhow::Error::new(e).context("GET /win&RB=1")
+        ));
+        hold.abort();
+        // The controller answered with an error.
+        assert!(reboot_refused(&anyhow::anyhow!("WLED reboot failed: 500")));
     }
 
     #[test]
