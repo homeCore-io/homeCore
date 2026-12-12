@@ -64,7 +64,9 @@ shows them in place of its generic ones.
   homeCore restarts, and a sensor's plugin needs a moment to say it again.
 - **Someone flips the switch** while it heats or cools: a manual override. It
   is left alone for `override_secs` (1 h), or until the target or mode changes,
-  or `resume`.
+  or `resume` — but never past `max_run_secs`: a switch turned on by hand that
+  reaches its longest run is turned off, the override ends, and the
+  `max_run_exceeded` alert says so.
 - **Off means off, then hands off.** Setting Off sends one OFF; after that the
   switch is the household's. An Off thermostat is never switched at start.
 - **Heaters, always.** Turned off after `max_run_secs` without a break (4 h

@@ -338,6 +338,11 @@ struct Thermo {
     hold: Option<Hold>,
     max_run_tripped: bool,
     tripped_at: Option<DateTime<Utc>>,
+    /// The longest run ended a hand-flip override at this time. Keeps the
+    /// `max_run_exceeded` alert up — even once the room no longer wants the
+    /// switch on — until a person changes it or the thermostat runs the
+    /// switch again itself.
+    override_cut: Option<DateTime<Utc>>,
     /// Just added, or given new sensors: their first readings are on their
     /// way, so having none yet is not "quiet".
     grace_until: Option<DateTime<Utc>>,
@@ -379,6 +384,7 @@ impl Thermo {
             hold: None,
             max_run_tripped: false,
             tripped_at: None,
+            override_cut: None,
             grace_until: None,
             day_start: None,
             run_secs_today: 0,
@@ -446,6 +452,7 @@ impl Thermo {
         self.override_at = None;
         self.max_run_tripped = false;
         self.tripped_at = None;
+        self.override_cut = None;
     }
 
     fn reset_switch(&mut self) {
@@ -1184,6 +1191,14 @@ impl Controller {
                 }
             }
         }
+        // A hand flip doesn't outlast the longest run: a heater is never left
+        // running. The override ends here, and the alert says why.
+        if t.max_run_tripped && t.override_until.is_some() {
+            warn!(thermostat = %id, "Longest run reached during a hand-flip override; ending the override");
+            t.override_until = None;
+            t.override_at = None;
+            t.override_cut = Some(now);
+        }
 
         // What the switch should be: None is "leave it alone".
         let mut safety = false;
@@ -1193,7 +1208,10 @@ impl Controller {
         } else if t.entering_off {
             safety = true;
             Some(false)
-        } else if !active || t.override_until.is_some() || waiting_for_first {
+        } else if !active
+            || t.override_until.is_some()
+            || (waiting_for_first && !t.max_run_tripped)
+        {
             None
         } else if t.stale {
             t.calling = false;
@@ -1304,6 +1322,10 @@ impl Controller {
             // `on_since` kept from the last run is not this one.
             if w && (t.on_since.is_none() || now_on != Some(true)) {
                 t.on_since = Some(now);
+            }
+            if w {
+                // Running it again itself: the cut override is history.
+                t.override_cut = None;
             }
             if !w && observed.is_none() {
                 t.on_since = None;
@@ -1990,7 +2012,7 @@ fn state_payload(
         "sensors_stale"
     } else if t.override_until.is_some() {
         "override"
-    } else if t.max_run_tripped {
+    } else if t.max_run_tripped || t.override_cut.is_some() {
         "max_run_exceeded"
     } else if t.not_responding {
         "actuator_not_responding"
@@ -2080,19 +2102,25 @@ fn alerts_of(t: &Thermo, sw: &Seen) -> Vec<PluginAlert> {
             }),
         );
     }
-    if t.max_run_tripped {
+    if t.max_run_tripped || t.override_cut.is_some() {
         let secs = t.cfg.max_run_secs();
+        let reason = match t.override_cut {
+            Some(cut) => format!(
+                "Switched on by hand and ran {} without a break, so the override was ended \
+                 and it was turned off at {}",
+                words_secs(secs),
+                clock(cut)
+            ),
+            None => format!(
+                "Ran {} without a break, so it was turned off{}",
+                words_secs(secs),
+                t.tripped_at
+                    .map(|x| format!(" at {}", clock(x)))
+                    .unwrap_or_default()
+            ),
+        };
         a.push(
-            PluginAlert::new(
-                "max_run_exceeded",
-                format!(
-                    "Ran {} without a break, so it was turned off{}",
-                    words_secs(secs),
-                    t.tripped_at
-                        .map(|x| format!(" at {}", clock(x)))
-                        .unwrap_or_default()
-                ),
-            )
+            PluginAlert::new("max_run_exceeded", reason)
             .action(AlertAction {
                 label: "Start it again".into(),
                 id: "resume".into(),
@@ -2777,6 +2805,79 @@ actuator_device_id = "den_ac"
         c.shutdown();
         // The heater only: an AC left running is not a fire risk.
         assert_eq!(cmds(&c.take_effects()), vec![("heater".to_string(), false)]);
+    }
+
+    /// A heater left alone for 24 h after a hand flip, warm at 0 and off.
+    fn long_override_heater() -> Controller {
+        let mut c = Controller::new(
+            Config::parse(
+                r#"
+[[thermostat]]
+id = "shed"
+name = "Shed Heater"
+kind = "heater"
+sensor_device_ids = ["shed_temp"]
+setpoint = 7.0
+mode = "heat"
+actuator_device_id = "shed_heater"
+override_secs = 86400
+"#,
+            )
+            .unwrap(),
+        );
+        temp(&mut c, "shed_temp", 15.0, 0);
+        switch(&mut c, "shed_heater", false, 0);
+        c.start(at(0));
+        c.take_effects();
+        c
+    }
+
+    /// The longest run holds during a hand-flip override too: the heater
+    /// goes off, the override ends, and the max-run alert says so — and
+    /// stays until a person changes something.
+    #[test]
+    fn a_hand_flip_override_does_not_outlast_the_longest_run() {
+        let mut c = long_override_heater();
+        switch(&mut c, "shed_heater", true, 100);
+        let fx = c.take_effects();
+        assert!(sent(&fx, "shed_heater").is_empty());
+        assert_eq!(
+            last_state(&fx, "thermostat.shed").unwrap()["reason"],
+            json!("override")
+        );
+        for h in 1..=4 {
+            temp(&mut c, "shed_temp", 15.0, h * 3600);
+        }
+        c.tick(at(100 + 4 * 3600 - 10));
+        assert!(sent(&c.take_effects(), "shed_heater").is_empty());
+        c.tick(at(100 + 4 * 3600 + 1));
+        let fx = c.take_effects();
+        assert_eq!(sent(&fx, "shed_heater"), [false], "{fx:?}");
+        let s = last_state(&fx, "thermostat.shed").unwrap();
+        assert_eq!(s["override_until"], Value::Null);
+        assert_eq!(s["reason"], json!("max_run_exceeded"));
+        assert_eq!(
+            alert_topics(&fx, "thermostat.shed").unwrap(),
+            ["max_run_exceeded"]
+        );
+        // Off now, and the room doesn't want heat: the alert stays all the same.
+        switch(&mut c, "shed_heater", false, 100 + 4 * 3600 + 2);
+        c.tick(at(100 + 4 * 3600 + 600));
+        c.take_effects();
+        assert!(c.t("shed").override_cut.is_some());
+        assert!(alerts_of(c.t("shed"), &Seen::default())[0]
+            .reason
+            .contains("by hand"));
+        // A person changing the target ends it.
+        c.on_command(
+            "thermostat.shed",
+            &json!({"setpoint": 8.0}),
+            at(100 + 4 * 3600 + 700),
+        );
+        assert_eq!(
+            alert_topics(&c.take_effects(), "thermostat.shed").unwrap(),
+            Vec::<String>::new()
+        );
     }
 
     /// The garage heater running on a 3 °C reading heard at 0.
