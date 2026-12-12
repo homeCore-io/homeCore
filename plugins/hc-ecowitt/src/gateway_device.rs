@@ -30,6 +30,9 @@ pub struct GatewayDevice {
     /// when the set changes and not on every poll. Same rule the sensor
     /// registry follows.
     pub published_attrs: Vec<String>,
+    /// Said offline after a refresh failed; said online again at the next
+    /// that works.
+    pub offline: bool,
 }
 
 pub type GatewayDeviceState = Arc<Mutex<Option<GatewayDevice>>>;
@@ -37,6 +40,95 @@ pub type GatewayDeviceState = Arc<Mutex<Option<GatewayDevice>>>;
 /// Build the empty cell the poller writes its registration into.
 pub fn new_state() -> GatewayDeviceState {
     Arc::new(Mutex::new(None))
+}
+
+/// The MAC of this plugin's gateway, once it has been seen.
+pub async fn known_mac(state: &GatewayDeviceState) -> Option<String> {
+    state.lock().await.as_ref().map(|d| d.mac.clone())
+}
+
+/// A different console answers at the address this plugin's gateway had —
+/// a DHCP lease that moved, or an address another console now holds. It
+/// used to be taken as this plugin's gateway: a second gateway device
+/// appeared and the first went stale, still shown online.
+#[derive(Debug)]
+pub struct OtherGateway {
+    pub ip: String,
+    pub found: String,
+    pub known: String,
+}
+
+impl std::fmt::Display for OtherGateway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a different gateway (MAC {}) answers at {}; this plugin's gateway is {}",
+            self.found, self.ip, self.known
+        )
+    }
+}
+
+impl std::error::Error for OtherGateway {}
+
+/// The gateway's MAC at `ip`: `/get_device_info`'s `sta_mac` (GW2000),
+/// else `/get_network_info`'s `mac` (GW1100), else `/get_device_info`'s
+/// `mac`. With `/get_network_info`'s answer, for reuse.
+async fn mac_and_info(ip: &str) -> Result<(String, Value, Option<Value>)> {
+    let device_info = http_get_json(&format!("http://{ip}/get_device_info")).await?;
+    let network_info = match http_get_json(&format!("http://{ip}/get_network_info")).await {
+        Ok(v) => Some(v),
+        Err(e) => {
+            debug!(ip, error = %e, "No /get_network_info");
+            None
+        }
+    };
+    let mac = device_info
+        .get("sta_mac")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            network_info
+                .as_ref()
+                .and_then(|v| v.get("mac"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| device_info.get("mac").and_then(Value::as_str))
+        .map(str::to_string)
+        .unwrap_or_default();
+    if mac.is_empty() {
+        anyhow::bail!("no MAC in /get_device_info or /get_network_info; cannot key gateway device");
+    }
+    Ok((mac, device_info, network_info))
+}
+
+/// The gateway's MAC at `ip`, normalised (`7c87cebe93c4`).
+pub async fn mac_at(ip: &str) -> Result<String> {
+    Ok(normalize_mac(&mac_and_info(ip).await?.0))
+}
+
+/// Whether two MACs, written any way, are the same.
+pub fn same_mac(a: &str, b: &str) -> bool {
+    let (a, b) = (normalize_mac(a), normalize_mac(b));
+    !a.is_empty() && a == b
+}
+
+/// Say the gateway offline after a refresh failed, once.
+pub async fn mark_offline(publisher: &DevicePublisher, state: &GatewayDeviceState) {
+    let hc_id = {
+        let mut g = state.lock().await;
+        match g.as_mut() {
+            Some(dev) if !dev.offline => {
+                dev.offline = true;
+                dev.hc_id.clone()
+            }
+            _ => return,
+        }
+    };
+    if let Err(e) = publisher.publish_availability(&hc_id, false).await {
+        warn!(hc_id, error = %e, "Failed to say the gateway is offline");
+        if let Some(dev) = state.lock().await.as_mut() {
+            dev.offline = false;
+        }
+    }
 }
 
 /// Drive one refresh cycle: pull /get_device_info, /get_version,
@@ -61,34 +153,20 @@ pub async fn refresh(
     // firmware rev we've seen. If both fail we abandon the cycle —
     // the rest of the endpoints would just pile up errors against
     // an unreachable host.
-    let device_info_url = format!("http://{ip}/get_device_info");
-    let device_info = http_get_json(&device_info_url).await?;
-
-    // Probe network info upfront — both for MAC fallback and to reuse
-    // its fields below for the network.* attributes.
-    let network_url = format!("http://{ip}/get_network_info");
-    let network_info = http_get_json(&network_url).await.ok();
-
-    let mac = device_info
-        .get("sta_mac")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| {
-            network_info
-                .as_ref()
-                .and_then(|v| v.get("mac"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .or_else(|| {
-            device_info
-                .get("mac")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .unwrap_or_default();
-    if mac.is_empty() {
-        anyhow::bail!("no MAC in /get_device_info or /get_network_info; cannot key gateway device");
+    // Network info is fetched up front — both for the MAC fallback and for
+    // the network.* attributes below.
+    let (mac, device_info, network_info) = mac_and_info(ip).await?;
+    // This plugin's gateway is the one it first saw, by MAC: a different
+    // console at the same address is not it.
+    if let Some(known) = known_mac(state).await {
+        if !same_mac(&known, &mac) {
+            return Err(OtherGateway {
+                ip: ip.to_string(),
+                found: mac,
+                known,
+            }
+            .into());
+        }
     }
     let local = gateway_local_id(&mac)
         .ok_or_else(|| anyhow::anyhow!("gateway MAC {mac:?} makes no device id"))?;
@@ -119,12 +197,13 @@ pub async fn refresh(
                 warn!(hc_id = %hc_id, error = %e, "register gateway device failed");
                 return Err(e);
             }
-            let _ = publisher.publish_availability(&hc_id, true).await;
             info!(plugin_id = %plugin_id, hc_id = %hc_id, mac = %mac, "Registered virtual gateway device");
             *g = Some(GatewayDevice {
                 hc_id: hc_id.clone(),
                 mac: mac.clone(),
                 published_attrs: Vec::new(),
+                // Said online below, with the first state.
+                offline: true,
             });
         }
     }
@@ -261,7 +340,7 @@ pub async fn refresh(
         )
         .await
     {
-        debug!(hc_id = %hc_id, error = %e, "gateway identity re-register failed");
+        warn!(hc_id = %hc_id, error = %e, "gateway identity re-register failed");
     }
 
     // The sensors have described themselves since the registry was written;
@@ -289,6 +368,14 @@ pub async fn refresh(
     publisher
         .publish_state(&hc_id, &Value::Object(attrs))
         .await?;
+    // Online at the first refresh, and again after one that failed.
+    let back = state.lock().await.as_ref().is_some_and(|d| d.offline);
+    if back {
+        publisher.publish_availability(&hc_id, true).await?;
+        if let Some(dev) = state.lock().await.as_mut() {
+            dev.offline = false;
+        }
+    }
     debug!(hc_id = %hc_id, "gateway state refreshed");
     Ok(())
 }

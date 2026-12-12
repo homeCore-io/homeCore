@@ -165,3 +165,4 @@ what it was at startup.
 | `receiver_unreachable` | Bound to loopback with no poller configured, so nothing can reach it — the silent failure above. |
 | `no_reports_received` | No data has arrived since startup: no upload, and no poll that returned readings. |
 | `gateway_silent` | Data was arriving (by upload or poll) and then stopped. |
+| `gateway_moved` | A different console (another MAC) answers at the gateway's address. The gateway device shows offline and is looked for by MAC; one that is found is followed. |

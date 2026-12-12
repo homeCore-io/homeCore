@@ -1,6 +1,5 @@
 //! Dynamic device registry — auto-registers devices with homeCore on first sight.
 
-
 use plugin_sdk_rs::{DeviceHardware, DevicePublisher};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -185,7 +184,9 @@ fn remove_dead_snapshot(config_path: &str) {
     match std::fs::remove_file(&dead) {
         Ok(()) => info!(path = %dead.display(), "Removed an unused device-id file"),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => warn!(path = %dead.display(), error = %e, "Could not remove an unused device-id file"),
+        Err(e) => {
+            warn!(path = %dead.display(), error = %e, "Could not remove an unused device-id file")
+        }
     }
 }
 

@@ -164,6 +164,13 @@ async fn try_start(
     // cgi-bin endpoints on firmware revisions that gate writes
     // behind the local web-UI login (e.g., GW1100 with a password).
     let gateway_password = cfg.ecowitt.gateway_password.clone();
+    // The console as a device: its MAC says which console is this plugin's.
+    let gateway_state = gateway_device::new_state();
+    // The address the gateway last answered at, with its own MAC. What the
+    // hourly retirement asks for the paired sensors — never a console that
+    // merely answers at a cached address.
+    let verified_gateway: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
 
     // Enable management protocol + capability manifest.
     let mgmt = client
@@ -181,6 +188,8 @@ async fn try_start(
             manual_hosts,
             cache_path: cache_path_for_handler,
             gateway_password,
+            configured: cfg.ecowitt.gateway_ip.clone(),
+            device_state: Arc::clone(&gateway_state),
         }));
 
     // Streaming action: set_custom_server. Auto-detect + POST +
@@ -370,12 +379,16 @@ async fn try_start(
         let cache_path = cache_path.clone();
         let gateway_cache = std::sync::Arc::clone(&gateway_ip);
         let password = cfg.ecowitt.gateway_password.clone();
-        let device_state = gateway_device::new_state();
+        let device_state = Arc::clone(&gateway_state);
+        let verified = Arc::clone(&verified_gateway);
+        let notices = notices.clone();
         tokio::spawn(async move {
             // Brief grace period so the SDK loop is ready to accept
             // publish() calls before the first refresh fires.
             tokio::time::sleep(Duration::from_secs(3)).await;
             let mut interval = tokio::time::interval(Duration::from_secs(300));
+            // When the lost gateway was last looked for by broadcast.
+            let mut last_search: Option<std::time::Instant> = None;
             loop {
                 interval.tick().await;
                 let ip = match resolve_gateway_for_poller(
@@ -392,7 +405,7 @@ async fn try_start(
                         continue;
                     }
                 };
-                if let Err(e) = gateway_device::refresh(
+                let e = match gateway_device::refresh(
                     &publisher,
                     &old_prefix,
                     &plugin_id,
@@ -402,7 +415,58 @@ async fn try_start(
                 )
                 .await
                 {
-                    warn!(error = %e, "gateway-device refresh failed");
+                    Ok(()) => {
+                        if let Ok(mut v) = verified.lock() {
+                            *v = Some(ip);
+                        }
+                        notices.clear("gateway_moved");
+                        continue;
+                    }
+                    Err(e) => e,
+                };
+                warn!(ip = %ip, error = %e, "gateway-device refresh failed");
+                if let Ok(mut v) = verified.lock() {
+                    *v = None;
+                }
+                gateway_device::mark_offline(&publisher, &device_state).await;
+                let other = e.downcast_ref::<gateway_device::OtherGateway>().is_some();
+                if other {
+                    notices.raise(
+                        PluginNotice::warning("gateway_moved", e.to_string()).with_remedy(
+                            if configured_ip.is_some() {
+                                "Set [ecowitt].gateway_ip to this gateway's address (give it \
+                                 a static DHCP lease), or clear it so the plugin finds the \
+                                 gateway itself."
+                            } else {
+                                "The plugin looks for its gateway by MAC. Give it a static \
+                                 DHCP lease, or set [ecowitt].gateway_ip."
+                            },
+                        ),
+                    );
+                }
+                // A cached address is looked for again, by the gateway's
+                // MAC: at once when another console answers there, else at
+                // most hourly. A configured one is the operator's to change.
+                if configured_ip.is_some() {
+                    continue;
+                }
+                let Some(mac) = gateway_device::known_mac(&device_state).await else {
+                    continue;
+                };
+                let due =
+                    other || last_search.is_none_or(|t| t.elapsed() >= Duration::from_secs(3600));
+                if !due {
+                    continue;
+                }
+                last_search = Some(std::time::Instant::now());
+                match find_gateway_by_mac(&mac, &manual_hosts).await {
+                    Some(found) if found != ip => {
+                        info!(mac = %mac, from = %ip, to = %found, "The gateway moved; following it");
+                        update_cache(&gateway_cache, &cache_path, &found);
+                        interval.reset_immediately();
+                    }
+                    Some(_) => {}
+                    None => warn!(mac = %mac, "The gateway was not found on the network"),
                 }
             }
         });
@@ -416,24 +480,17 @@ async fn try_start(
     {
         let publisher = retire_publisher;
         let shared = Arc::clone(&shared);
-        let manual_hosts = cfg.ecowitt.manual_hosts.clone();
-        let configured_ip = cfg.ecowitt.gateway_ip.clone();
-        let cache_path = cache_path.clone();
-        let gateway_cache = std::sync::Arc::clone(&gateway_ip);
+        let verified = Arc::clone(&verified_gateway);
         let since_path = unpaired_since_path(config_path, &cfg.homecore.plugin_id);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(15 * 60)).await;
             let mut interval = tokio::time::interval(Duration::from_secs(60 * 60));
             loop {
                 interval.tick().await;
-                let Some(ip) = resolve_gateway_for_poller(
-                    &gateway_cache,
-                    configured_ip.as_deref(),
-                    &manual_hosts,
-                    &cache_path,
-                )
-                .await
-                else {
+                // Only the gateway as last confirmed by its MAC: another
+                // console's sensor list would retire this one's sensors.
+                let Some(ip) = verified.lock().ok().and_then(|v| v.clone()) else {
+                    warn!("Not checking for unpaired sensors: the gateway hasn't answered lately");
                     continue;
                 };
                 retire_unpaired(&publisher, &shared, &ip, &since_path).await;
@@ -818,6 +875,55 @@ struct ActionContext {
     manual_hosts: Vec<String>,
     cache_path: std::path::PathBuf,
     gateway_password: String,
+    /// `[ecowitt].gateway_ip`: when set, the gateway, whatever discovery finds.
+    configured: Option<String>,
+    /// The gateway device, whose MAC says which console is this plugin's.
+    device_state: gateway_device::GatewayDeviceState,
+}
+
+/// Which discovered console is this plugin's gateway: the configured
+/// address always; else the one with the gateway's known MAC; else the
+/// cached one, while it answered or while the gateway is known (another
+/// console is not it); else the first found. Discovery used to take the
+/// first console that answered, replacing the gateway every task here
+/// polls — and the one whose sensor list retires devices.
+fn pick_gateway(
+    found: &[serde_json::Value],
+    configured: Option<&str>,
+    known_mac: Option<&str>,
+    cached: Option<&str>,
+) -> Option<String> {
+    if let Some(c) = configured {
+        return Some(c.to_string());
+    }
+    let ip_of = |v: &serde_json::Value| {
+        v.get("ip")
+            .or_else(|| v.get("host"))
+            .and_then(|s| s.as_str())
+            .map(str::to_string)
+    };
+    let mac_of = |v: &serde_json::Value| {
+        v.get("mac")
+            .or_else(|| v.pointer("/info/sta_mac"))
+            .or_else(|| v.pointer("/info/mac"))
+            .and_then(|s| s.as_str())
+            .map(str::to_string)
+    };
+    if let Some(known) = known_mac {
+        if let Some(ip) = found
+            .iter()
+            .find(|v| mac_of(v).is_some_and(|m| gateway_device::same_mac(&m, known)))
+            .and_then(ip_of)
+        {
+            return Some(ip);
+        }
+    }
+    if let Some(c) = cached {
+        if known_mac.is_some() || found.iter().any(|v| ip_of(v).as_deref() == Some(c)) {
+            return Some(c.to_string());
+        }
+    }
+    found.first().and_then(ip_of).or(cached.map(str::to_string))
 }
 
 /// The management handler for the plugin's own actions.
@@ -843,16 +949,7 @@ fn action_handler(
         let cmd = cmd.clone();
         let ctx = ctx.clone();
         Some(Box::pin(async move {
-            run_action(
-                &action,
-                &cmd,
-                ctx.gateway,
-                &ctx.manual_hosts,
-                &ctx.cache_path,
-                &ctx.gateway_password,
-            )
-            .await
-            .unwrap_or_else(|| {
+            run_action(&action, &cmd, &ctx).await.unwrap_or_else(|| {
                 serde_json::json!({
                     "status": "error",
                     "error": format!("action '{action}' failed or is unknown"),
@@ -869,20 +966,28 @@ fn action_handler(
 async fn run_action(
     action: &str,
     cmd: &serde_json::Value,
-    gateway_cache: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-    manual_hosts: &[String],
-    cache_path: &std::path::Path,
-    gateway_password: &str,
+    ctx: &ActionContext,
 ) -> Option<serde_json::Value> {
     use serde_json::json;
     use std::time::Duration;
+    let gateway_cache = Arc::clone(&ctx.gateway);
+    let manual_hosts: &[String] = &ctx.manual_hosts;
+    let cache_path: &std::path::Path = &ctx.cache_path;
+    let gateway_password: &str = &ctx.gateway_password;
+    let configured = ctx.configured.as_deref();
+    let device_state = &ctx.device_state;
 
     if action == "discover_gateways" {
         // UDP broadcast first — picks up everything on the same
         // broadcast domain.
-        let mut found = udp_discovery::discover_gateways(Duration::from_secs(3))
-            .await
-            .unwrap_or_default();
+        let (mut found, udp_error) =
+            match udp_discovery::discover_gateways(Duration::from_secs(3)).await {
+                Ok(f) => (f, None),
+                Err(e) => {
+                    warn!(error = %e, "UDP gateway discovery could not run");
+                    (Vec::new(), Some(e.to_string()))
+                }
+            };
 
         // Then HTTP-probe each manual_host. These are typically
         // consoles on VLANs the broadcast can't reach. Add their
@@ -919,16 +1024,13 @@ async fn run_action(
         .await;
         found.extend(probed.into_iter().flatten());
 
-        let selected = found
-            .first()
-            .and_then(|v| v.get("ip").and_then(|s| s.as_str()).map(str::to_string))
-            .or_else(|| {
-                found
-                    .first()
-                    .and_then(|v| v.get("host").and_then(|s| s.as_str()).map(str::to_string))
-            });
+        let cached = gateway_cache.lock().ok().and_then(|g| g.clone());
+        let known = gateway_device::known_mac(device_state).await;
+        let selected = pick_gateway(&found, configured, known.as_deref(), cached.as_deref());
         if let Some(ref ip) = selected {
-            update_cache(&gateway_cache, cache_path, ip);
+            if configured.is_none() && cached.as_deref() != Some(ip.as_str()) {
+                update_cache(&gateway_cache, cache_path, ip);
+            }
         }
 
         // Say what happened in a sentence. Returning an empty array and
@@ -942,7 +1044,16 @@ async fn run_action(
         // succeed no matter how many gateways are on the LAN. That is the same
         // limitation homeCore-io/docker documents for the mDNS/SSDP plugins,
         // and it is invisible from in here: the send succeeds, nothing answers.
-        let message = if found.is_empty() {
+        let mut message = if let (true, Some(e)) = (found.is_empty(), &udp_error) {
+            format!(
+                "The UDP broadcast could not be sent ({e}), and {}.",
+                if manual_hosts.is_empty() {
+                    "no manual_hosts are configured".to_string()
+                } else {
+                    format!("none of the {} manual_hosts answered", manual_hosts.len())
+                }
+            )
+        } else if found.is_empty() {
             if manual_hosts.is_empty() {
                 "No gateways answered the UDP broadcast, and no manual_hosts \
                  are configured. If homeCore runs in a container on a bridge \
@@ -965,6 +1076,11 @@ async fn run_action(
                 if found.len() == 1 { "" } else { "s" }
             )
         };
+        if let (Some(c), Some(s)) = (&cached, &selected) {
+            if c == s && found.len() > 1 {
+                message.push_str(&format!(" Kept this plugin's gateway at {c}."));
+            }
+        }
 
         return Some(json!({
             "status": "ok",
@@ -1097,7 +1213,9 @@ async fn resolve_gateway_ip(
     if let Some(host) = cmd.get("host").and_then(|v| v.as_str()) {
         let host = host.trim();
         if !host.is_empty() {
-            update_cache(cache, cache_path, host);
+            // For this action only. It used to become the cached gateway,
+            // so asking one other console a question made it the gateway
+            // every background task polled (and retired sensors against).
             return Ok(host.to_string());
         }
     }
@@ -1162,18 +1280,21 @@ async fn resolve_gateway_ip(
     ))
 }
 
-/// Resolver for the gateway-device poller.
-///
-/// Same precedence as `resolve_gateway_ip` (cached → configured →
-/// manual_hosts) but **does not** fall back to UDP discovery — that's
-/// noisy to fire every 5 minutes from a background task. If nothing
-/// responds, returns None and the poller skips this cycle silently.
+/// Resolver for the gateway-device poller: the configured `gateway_ip`
+/// (always, as the config says it wins), else the cached IP, else the first
+/// `manual_hosts` entry that answers. No UDP discovery — that's noisy to
+/// fire every 5 minutes from a background task; the poller looks for its
+/// gateway by MAC when it is lost ([`find_gateway_by_mac`]). `None` when
+/// nothing answers.
 async fn resolve_gateway_for_poller(
     cache: &std::sync::Arc<std::sync::Mutex<Option<String>>>,
     configured: Option<&str>,
     manual_hosts: &[String],
     cache_path: &std::path::Path,
 ) -> Option<String> {
+    if let Some(ip) = configured.filter(|s| !s.is_empty()) {
+        return Some(ip.to_string());
+    }
     if let Some(ip) = cache
         .lock()
         .ok()
@@ -1181,10 +1302,6 @@ async fn resolve_gateway_for_poller(
         .filter(|s| !s.is_empty())
     {
         return Some(ip);
-    }
-    if let Some(ip) = configured.filter(|s| !s.is_empty()) {
-        update_cache(cache, cache_path, ip);
-        return Some(ip.to_string());
     }
     for host in manual_hosts {
         let url = format!("http://{host}/get_device_info?");
@@ -1194,6 +1311,35 @@ async fn resolve_gateway_for_poller(
         }
     }
     None
+}
+
+/// Where the gateway with `mac` is now: the `manual_hosts` first, then a
+/// UDP broadcast. For when it stopped answering at its cached address, or a
+/// different console answers there.
+async fn find_gateway_by_mac(mac: &str, manual_hosts: &[String]) -> Option<String> {
+    for host in manual_hosts {
+        if gateway_device::mac_at(host)
+            .await
+            .is_ok_and(|m| gateway_device::same_mac(&m, mac))
+        {
+            return Some(host.clone());
+        }
+    }
+    match udp_discovery::discover_gateways(std::time::Duration::from_secs(3)).await {
+        Ok(found) => found
+            .iter()
+            .find(|v| {
+                v.get("mac")
+                    .and_then(|s| s.as_str())
+                    .is_some_and(|m| gateway_device::same_mac(m, mac))
+            })
+            .and_then(|v| v.get("ip").and_then(|s| s.as_str()))
+            .map(str::to_string),
+        Err(e) => {
+            warn!(error = %e, "UDP discovery for the gateway could not run");
+            None
+        }
+    }
 }
 
 /// Update the in-memory + on-disk cache of the resolved gateway IP.
@@ -1207,6 +1353,7 @@ fn update_cache(
     if let Ok(mut g) = cache.lock() {
         *g = Some(ip.to_string());
     }
+    // The config folder; a failure here shows as the write's failure below.
     if let Some(parent) = cache_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -1934,6 +2081,62 @@ async fn push_custom_server(
 }
 
 #[cfg(test)]
+mod gateway_pick_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn found() -> Vec<serde_json::Value> {
+        vec![
+            json!({ "ip": "10.0.0.7", "mac": "AA:AA:AA:AA:AA:AA" }),
+            json!({ "ip": "10.0.0.9", "mac": "7C:87:CE:BE:93:C4" }),
+            json!({ "host": "10.1.0.5", "ip": "10.1.0.5", "source": "manual_hosts",
+                    "info": { "sta_mac": "bb:bb:bb:bb:bb:bb" } }),
+        ]
+    }
+
+    /// The gateway is followed by MAC, wherever it now is.
+    #[test]
+    fn the_known_gateway_is_found_by_its_mac() {
+        let f = found();
+        assert_eq!(
+            pick_gateway(&f, None, Some("7c87cebe93c4"), Some("10.0.0.3")).as_deref(),
+            Some("10.0.0.9")
+        );
+        assert_eq!(
+            pick_gateway(&f, None, Some("bbbbbbbbbbbb"), None).as_deref(),
+            Some("10.1.0.5")
+        );
+    }
+
+    /// Another console answering first does not replace the gateway.
+    #[test]
+    fn another_console_does_not_replace_the_gateway() {
+        let f = found();
+        // Known but not found: the cached address is kept.
+        assert_eq!(
+            pick_gateway(&f, None, Some("cccccccccccc"), Some("10.0.0.3")).as_deref(),
+            Some("10.0.0.3")
+        );
+        // Not known yet, cached one answered: kept.
+        assert_eq!(
+            pick_gateway(&f, None, None, Some("10.0.0.9")).as_deref(),
+            Some("10.0.0.9")
+        );
+        // The configured address always.
+        assert_eq!(
+            pick_gateway(&f, Some("10.0.0.50"), Some("7c87cebe93c4"), None).as_deref(),
+            Some("10.0.0.50")
+        );
+        // Nothing known or cached: the first found.
+        assert_eq!(
+            pick_gateway(&f, None, None, None).as_deref(),
+            Some("10.0.0.7")
+        );
+        assert_eq!(pick_gateway(&[], None, None, None), None);
+    }
+}
+
+#[cfg(test)]
 mod manifest_tests {
     use super::*;
 
@@ -2036,6 +2239,8 @@ mod manifest_tests {
             manual_hosts: Vec::new(),
             cache_path: dir.join(".cached-gateway-ip"),
             gateway_password: String::new(),
+            configured: None,
+            device_state: gateway_device::new_state(),
         });
         let cmd = serde_json::json!({ "action": "get_gateway_info", "host": host });
         let reply = tokio::time::timeout(Duration::from_secs(4), handler(&cmd).unwrap())
@@ -2043,5 +2248,7 @@ mod manifest_tests {
             .expect("answered");
         assert_eq!(reply["status"], "ok", "{reply}");
         assert_eq!(reply["info"]["ok"], 1);
+        // A `host` is for that action only: it doesn't become the gateway.
+        assert!(!dir.join(".cached-gateway-ip").exists());
     }
 }

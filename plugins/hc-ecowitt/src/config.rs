@@ -432,10 +432,9 @@ mod tests {
     /// password) and is gone; a config that still has it loads.
     #[test]
     fn an_old_config_with_gateway_username_still_loads() {
-        let cfg: Config = toml::from_str(
-            "[ecowitt]\ngateway_username = \"admin\"\ngateway_password = \"x\"\n",
-        )
-        .expect("a removed field must not stop the plugin");
+        let cfg: Config =
+            toml::from_str("[ecowitt]\ngateway_username = \"admin\"\ngateway_password = \"x\"\n")
+                .expect("a removed field must not stop the plugin");
         assert_eq!(cfg.ecowitt.gateway_password, "x");
     }
 
