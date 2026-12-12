@@ -80,10 +80,9 @@ listen_port = 8888
 # `set_custom_server` action on firmware revisions that gate writes
 # behind the login (e.g., GW1100 with a password configured). Leave
 # `gateway_password` blank if no password is set on the gateway.
-# Username defaults to "admin" — most firmware ignores this field
-# (the gateway hard-codes "admin") but it's exposed for forward
-# compatibility.
-# gateway_username = "admin"
+# The console's login has no username. Upgrading: `gateway_username`
+# was never sent and has been removed; delete it from your config (a
+# config that still has it loads, and the line is ignored).
 # gateway_password = ""
 
 # The plugin persists its successfully-resolved gateway IP into

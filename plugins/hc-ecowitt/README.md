@@ -134,6 +134,13 @@ and `battery_kind` rather than guess.
    Or skip it: run `set_custom_server` from the plugin's Actions and it pushes
    its own listen URL into the gateway's settings for you.
 
+4. To let `set_custom_server` write to a console with a web-UI password, set
+   `gateway_password`. The console's login has no username.
+
+   **Upgrading:** `gateway_username` was never sent to the console and has
+   been removed. Delete it from the config; one that still has it loads and
+   the line is ignored.
+
 ### In a container
 
 A Docker **bridge** network defeats two of the three paths. Gateway discovery

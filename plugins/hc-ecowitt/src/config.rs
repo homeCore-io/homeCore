@@ -115,18 +115,12 @@ pub fn config_descriptor() -> serde_json::Value {
                      measurements never requires this.",
                 )
                 .field(
-                    Field::text("ecowitt.gateway_username")
-                        .label("Username")
-                        .default("admin")
-                        .help(
-                            "Most Ecowitt firmware hard-codes `admin` and checks \
-                             only the password.",
-                        ),
-                )
-                .field(
                     Field::secret("ecowitt.gateway_password")
                         .label("Password")
-                        .help("Leave blank if the console's web UI has no password set."),
+                        .help(
+                            "The console's web UI password; it has no username. \
+                             Leave blank if none is set.",
+                        ),
                 ),
         )
         .section(
@@ -270,7 +264,6 @@ impl Default for EcowittConfig {
             manual_hosts: Vec::new(),
             poll_interval_secs: default_poll_interval(),
             device_prefix: default_device_prefix(),
-            gateway_username: default_gateway_username(),
             gateway_password: String::new(),
         }
     }
@@ -367,13 +360,6 @@ pub struct EcowittConfig {
     /// Default: "ecowitt".
     #[serde(default = "default_device_prefix")]
     pub device_prefix: String,
-    /// Username for the gateway's local web UI. Most Ecowitt firmware
-    /// hard-codes this to "admin" and only checks the password — kept
-    /// here for forward-compatibility and so the field is visible in
-    /// config for installations that need to override it.
-    #[allow(dead_code)]
-    #[serde(default = "default_gateway_username")]
-    pub gateway_username: String,
     /// Password for the gateway's local web UI. Leave blank if the
     /// gateway has no password set. Required for `set_*` cgi-bin
     /// endpoints on firmware revisions that gate writes behind the
@@ -399,9 +385,6 @@ fn default_poll_interval() -> u64 {
 }
 fn default_device_prefix() -> String {
     "ecowitt".into()
-}
-fn default_gateway_username() -> String {
-    "admin".into()
 }
 
 /// This plugin's own id as published. A copy of it runs as another id
@@ -443,6 +426,17 @@ mod tests {
         assert_eq!(cfg.ecowitt.gateway_ip.as_deref(), Some("192.0.2.10"));
         let cfg: Config = toml::from_str("[ecowitt]\n").unwrap();
         assert_eq!(cfg.ecowitt.gateway_ip, None);
+    }
+
+    /// `gateway_username` was never sent (the console's login takes only a
+    /// password) and is gone; a config that still has it loads.
+    #[test]
+    fn an_old_config_with_gateway_username_still_loads() {
+        let cfg: Config = toml::from_str(
+            "[ecowitt]\ngateway_username = \"admin\"\ngateway_password = \"x\"\n",
+        )
+        .expect("a removed field must not stop the plugin");
+        assert_eq!(cfg.ecowitt.gateway_password, "x");
     }
 
     /// ...and an explicit section still wins, which is how this kind of fix
