@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
-use tracing::{debug, warn};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::types::{RawEvent, VersionMsg};
@@ -304,8 +304,21 @@ impl ZwClient {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
-        if let Some(tx) = waiting {
-            let _ = tx.send(answer);
+        match waiting {
+            // A caller that stopped waiting just now: as late as the next
+            // case.
+            Some(tx) => {
+                if tx.send(answer).is_err() {
+                    warn!(id, "An answer came after its caller stopped waiting");
+                }
+            }
+            // It timed out, and was said to have failed: say that it did
+            // get an answer after all, and which.
+            None => warn!(
+                id,
+                ok = answer.is_ok(),
+                "An answer came after its caller had given up on it"
+            ),
         }
     }
 
@@ -334,6 +347,7 @@ impl ZwClient {
             .drain()
             .collect();
         for (_, tx) in waiting {
+            // A caller that already stopped waiting has said its own failure.
             let _ = tx.send(Err(ZwError::new(
                 "disconnected",
                 "the connection to Z-Wave JS closed before it answered",
@@ -410,7 +424,10 @@ impl ZwClient {
                 }
             };
             me.drop_connection(generation);
+            // The connection is already over; a close that fails changes
+            // nothing.
             let _ = sink.close().await;
+            // Fails only when the session has already gone.
             let _ = in_tx.send(Incoming::Closed(why));
         });
 
@@ -464,12 +481,14 @@ impl ZwClient {
         in_tx: &mpsc::UnboundedSender<Incoming>,
     ) {
         let Ok(frame) = serde_json::from_str::<Value>(text) else {
-            debug!(bytes = text.len(), "A frame that is not JSON — ignored");
+            warn!(bytes = text.len(), "A frame that is not JSON — ignored");
             return;
         };
         match frame.get("type").and_then(Value::as_str) {
             Some("version") => match serde_json::from_value::<VersionMsg>(frame) {
                 Ok(v) => {
+                    // Only the first greeting is waited for; and if `open` gave
+                    // up on it, it has already said why.
                     if let Some(tx) = version_tx.take() {
                         let _ = tx.send(v);
                     }
@@ -481,17 +500,31 @@ impl ZwClient {
             },
             Some("result") => {
                 let Some(id) = frame.get("messageId").and_then(Value::as_str) else {
+                    warn!(
+                        bytes = text.len(),
+                        "A result with no messageId — nobody to give it to"
+                    );
                     return;
                 };
                 let id = id.to_string();
                 self.answer(&id, result_of(&frame));
             }
             Some("event") => {
-                if let Some(ev) = frame.get("event").cloned().and_then(RawEvent::from_value) {
-                    let _ = in_tx.send(Incoming::Event(ev));
+                match frame.get("event").cloned().and_then(RawEvent::from_value) {
+                    // Fails only when the session has already gone.
+                    Some(ev) => {
+                        let _ = in_tx.send(Incoming::Event(ev));
+                    }
+                    None => warn!(
+                        bytes = text.len(),
+                        "An event frame that does not parse — ignored"
+                    ),
                 }
             }
-            _ => debug!(bytes = text.len(), "A frame of a type this does not know"),
+            _ => warn!(
+                bytes = text.len(),
+                "A frame of a type this does not know — ignored"
+            ),
         }
     }
 }

@@ -43,7 +43,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio::time::Instant;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 /// How long the controller listens for a device to add.
 pub const INCLUSION_WINDOW: Duration = Duration::from_secs(240);
@@ -280,7 +280,13 @@ pub fn valid_pin(pin: &str) -> bool {
 /// Wait for a `respond`, or a cancel. `None` on cancel.
 async fn answer_or_cancel(ctx: &StreamContext) -> Option<Value> {
     tokio::select! {
-        r = ctx.await_respond() => r.ok(),
+        r = ctx.await_respond() => match r {
+            Ok(v) => Some(v),
+            Err(e) => {
+                warn!(error = %e, "The answer to a step could not be read; stopping");
+                None
+            }
+        },
         _ = ctx.wait_canceled() => None,
     }
 }
@@ -571,7 +577,8 @@ async fn include_node(ctx: StreamContext, params: Value, s: Arc<Shared>) -> Resu
                         ctx.progress(Some(35), Some("interview"), Some(&interview_line(node_id, model.as_deref(), security.as_deref(), "starting"))).await?;
                     }
                     ControllerEvent::InterviewStage { node_id, stage } if Some(node_id) == added => {
-                        // What it is becomes known as the interview goes.
+                        // What it is becomes known as the interview goes. Only
+                        // words on the screen: a failed read leaves them out.
                         if model.is_none() {
                             if let Ok(r) = s
                                 .client
@@ -699,7 +706,12 @@ async fn name_step(
         }
     }
     if let Err(e) = bridge::refresh_node(s, node_id).await {
-        debug!(node_id, error = %e, "Could not read the new node back");
+        warn!(node_id, error = %e, "Could not read the new node back");
+        ctx.warning(
+            format!("Its name and room may not show in homeCore until it next reports: {e}"),
+            None,
+        )
+        .await?;
     }
     ctx.complete(json!({
         "nodes_added": [node_id],

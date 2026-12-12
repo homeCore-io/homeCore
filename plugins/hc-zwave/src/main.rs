@@ -97,6 +97,9 @@ fn init_logging(
         #[serde(default)]
         logging: plugin_sdk_rs::logging::LoggingConfig,
     }
+    // Only the logging settings, before there is a log to say anything in:
+    // an unreadable config gets default logging here, and `Config::load`
+    // then fails on it loudly. Blocking, but nothing else runs yet.
     let bootstrap: Bootstrap = std::fs::read_to_string(config_path)
         .ok()
         .and_then(|s| toml::from_str(&s).ok())

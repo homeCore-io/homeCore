@@ -538,7 +538,7 @@ pub async fn republish_schema(s: &Shared, node_id: u32) {
     };
     let state = build_state(&node, &s.translator);
     if let Err(e) = publish_schema(s, &node, &state).await {
-        debug!(node_id, error = %e, "Could not republish the schema");
+        warn!(node_id, error = %e, "Could not republish the schema");
     }
 }
 
@@ -590,7 +590,7 @@ async fn say_alerts(s: &Shared, device_id: &str, patch: &Value, force: bool) {
         })
         .collect();
     if let Err(e) = s.publisher.set_alerts(device_id, &alerts).await {
-        debug!(device_id, error = %e, "Could not say the alerts");
+        warn!(device_id, error = %e, "Could not say the alerts");
     }
 }
 
@@ -708,10 +708,10 @@ async fn went_offline(s: &Shared, why: &str) {
         net.nodes.keys().copied().collect()
     };
     for id in ids {
-        let _ = s
-            .publisher
-            .publish_availability(&s.device_id(id), false)
-            .await;
+        let device_id = s.device_id(id);
+        if let Err(e) = s.publisher.publish_availability(&device_id, false).await {
+            warn!(device_id, error = %e, "Could not say the device is unavailable");
+        }
     }
     s.notices.raise(
         PluginNotice::error(
@@ -742,8 +742,12 @@ fn apply_state(s: &Shared, answer: &Value) -> Result<Vec<NodeState>> {
     };
     let mut nodes = Vec::with_capacity(raw_nodes.len());
     for raw in raw_nodes {
-        if let Some(n) = NodeState::from_value(raw) {
-            nodes.push(n);
+        match NodeState::from_value(raw) {
+            Some(n) => nodes.push(n),
+            None => warn!(
+                node_id = ?raw.get("nodeId"),
+                "A node in the list did not parse; what was known of it is kept"
+            ),
         }
     }
     let mut net = s.net();
@@ -856,6 +860,7 @@ fn should_poll(node: &NodeState) -> bool {
 /// Poll each mains node's primary state, in the background, one at a time.
 async fn refresh_primary_state(s: Arc<Shared>, nodes: Vec<NodeState>) {
     let mut polled = 0usize;
+    let mut failed = 0usize;
     for node in nodes.iter().filter(|n| should_poll(n)) {
         for (cc, ep, prop) in primary_state_values_to_poll(node) {
             let r = s
@@ -870,14 +875,23 @@ async fn refresh_primary_state(s: Arc<Shared>, nodes: Vec<NodeState>) {
                 )
                 .await;
             if let Err(e) = r {
-                debug!(node_id = node.node_id, cc, error = %e, "A startup poll failed");
+                warn!(node_id = node.node_id, cc, error = %e, "A startup poll failed; its reading may be old");
                 if e.code == "not_connected" || e.code == "disconnected" {
+                    warn!(polled, "The startup poll stopped: the connection went");
                     return;
                 }
+                failed += 1;
             }
             polled += 1;
             tokio::time::sleep(POLL_DELAY).await;
         }
+    }
+    if failed > 0 {
+        warn!(
+            polled,
+            failed, "Refreshed primary-state values, some failed"
+        );
+        return;
     }
     info!(polled, "Refreshed primary-state values");
 }
@@ -888,6 +902,7 @@ async fn refresh_primary_state(s: Arc<Shared>, nodes: Vec<NodeState>) {
 
 async fn on_event(s: &Arc<Shared>, ev: RawEvent) {
     if let Some(ce) = decode_controller_event(&ev) {
+        // Fails only when no stream is listening: nobody to tell.
         let _ = s.events.send(ce);
     }
     let r = match (ev.source.as_str(), ev.event.as_str()) {
@@ -895,7 +910,7 @@ async fn on_event(s: &Arc<Shared>, ev: RawEvent) {
         _ => on_node_event(s, &ev).await,
     };
     if let Err(e) = r {
-        debug!(event = %ev.event, error = %e, "An event could not be handled");
+        warn!(event = %ev.event, error = %e, "An event could not be handled");
     }
 }
 
@@ -915,7 +930,7 @@ async fn on_controller_event(s: &Arc<Shared>, ev: &RawEvent) -> Result<()> {
                 .and_then(Value::as_u64)
                 .map(|n| n as u32)
             else {
-                return Ok(());
+                bail!("a node removed event without a node id");
             };
             // RemoveNodeReason 3/4: replaced. The new device takes the same
             // node id, so the homeCore device — its room, its automations —
@@ -1132,8 +1147,9 @@ async fn on_node_event(s: &Arc<Shared>, ev: &RawEvent) -> Result<()> {
 }
 
 async fn on_value(s: &Arc<Shared>, node_id: u32, args: &Value) -> Result<()> {
+    // Said without the frame: it may carry a code.
     let Ok(a) = serde_json::from_value::<ValueUpdatedArgs>(args.clone()) else {
-        return Ok(());
+        bail!("node {node_id}: a value event that does not parse");
     };
     // A lock's code: not held, not logged, not published.
     if crate::types::is_code_value(a.command_class, &a.property) {
@@ -1324,8 +1340,9 @@ async fn publish_lock_event(s: &Shared, node_id: u32, e: LockEvent) -> Result<()
 }
 
 async fn on_value_removed(s: &Shared, node_id: u32, args: &Value) -> Result<()> {
+    // Said without the frame: it may carry a code.
     let Ok(a) = serde_json::from_value::<ValueUpdatedArgs>(args.clone()) else {
-        return Ok(());
+        bail!("node {node_id}: a value event that does not parse");
     };
     let key = crate::types::value_key(
         a.command_class,
