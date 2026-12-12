@@ -683,9 +683,7 @@ fn cameras_changed(known: &[u32], now: &[api::ChannelInfo]) -> bool {
     let added = now
         .iter()
         .any(|c| !known.contains(&c.channel) && !c.uid.trim().is_empty());
-    let gone = known
-        .iter()
-        .any(|k| !now.iter().any(|c| c.channel == *k));
+    let gone = known.iter().any(|k| !now.iter().any(|c| c.channel == *k));
     added || gone
 }
 
@@ -1650,16 +1648,26 @@ mod tests {
     fn an_nvrs_new_and_removed_cameras_are_noticed() {
         let ch = |channel: u32, uid: &str, online: bool| api::ChannelInfo {
             channel,
-            name: if uid.is_empty() && !online { String::new() } else { format!("Cam {channel}") },
+            name: if uid.is_empty() && !online {
+                String::new()
+            } else {
+                format!("Cam {channel}")
+            },
             online,
             model: String::new(),
             uid: uid.into(),
         };
         let empty = |channel| ch(channel, "", false);
         // As registered: nothing to do, even with empty slots listed.
-        assert!(!cameras_changed(&[0, 1], &[ch(0, "a", true), ch(1, "b", false), empty(2)]));
+        assert!(!cameras_changed(
+            &[0, 1],
+            &[ch(0, "a", true), ch(1, "b", false), empty(2)]
+        ));
         // A camera put in slot 3.
-        assert!(cameras_changed(&[0, 1], &[ch(0, "a", true), ch(1, "b", true), ch(2, "c", true)]));
+        assert!(cameras_changed(
+            &[0, 1],
+            &[ch(0, "a", true), ch(1, "b", true), ch(2, "c", true)]
+        ));
         // One in a slot that has no uid yet: waited for, not added over and over.
         assert!(!cameras_changed(&[0], &[ch(0, "a", true), ch(1, "", true)]));
         // A camera taken away: its slot is empty now.
