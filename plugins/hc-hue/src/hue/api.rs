@@ -97,7 +97,7 @@ impl Backoff {
     /// a bridge that stays away is still said to be away without a line every
     /// minute.
     fn worth_a_warning(failures: u32) -> bool {
-        failures == 1 || failures % 10 == 0
+        failures == 1 || failures.is_multiple_of(10)
     }
 }
 
