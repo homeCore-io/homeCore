@@ -96,10 +96,14 @@ pub struct EcosystemRouter {
     cmd_entries: Vec<CompiledCmd>,
     rhai_engine: Engine,
     rhai_ast: Option<AST>,
-    /// A device's topic captures as they were, where its id had to change
-    /// them (`zigbee2mqtt/Living Room` is `zigbee_Living_Room`): a command
-    /// goes to the device's own topic, not one made from its id.
-    raw_vars: std::sync::Mutex<HashMap<String, HashMap<String, String>>>,
+    /// Per instance, topic captures as they were where an id had to change
+    /// them (`zigbee2mqtt/Living Room` is `zigbee.living_room`,
+    /// `shellyplus1-A8032A` is `…-a8032a`), by what the id made of them: a
+    /// command goes to the device's own topic, not one made from its id.
+    /// Learned from any of the instance's topics, availability too, so the
+    /// retained `online` a device or bridge announces on (re)connect teaches
+    /// its name before its first state report.
+    raw_vars: std::sync::Mutex<HashMap<Arc<str>, HashMap<String, String>>>,
 }
 
 impl EcosystemRouter {
@@ -409,12 +413,7 @@ impl EcosystemRouter {
         // Resolve device ID.
         let local = resolve_local_id(config, &entry.segments, vars)?;
         let device_id = format!("{}.{local}", entry.instance);
-        if vars.values().any(|v| local_part(v) != *v) {
-            self.raw_vars
-                .lock()
-                .unwrap()
-                .insert(device_id.clone(), vars.clone());
-        }
+        self.learn_raw_vars(&entry.instance, vars);
         let device = describe_device(entry, &local, vars);
 
         // Apply optional Rhai transform on the raw payload first.
@@ -509,6 +508,7 @@ impl EcosystemRouter {
         raw_payload: &[u8],
     ) -> Result<Option<InboundResult>> {
         let config = &entry.config;
+        self.learn_raw_vars(&entry.instance, vars);
         let device_var = device_capture(&entry.segments, vars);
 
         let device_id = match device_var {
@@ -592,19 +592,37 @@ impl EcosystemRouter {
         Ok(None)
     }
 
-    /// Put back what a device's id changed in its captures: a capture from
-    /// the id (`Living_Room`) is the topic's (`Living Room`) when that is
-    /// what the id was made from.
+    /// Remember the captures of an instance's topic that its ids change.
+    fn learn_raw_vars(&self, instance: &Arc<str>, vars: &HashMap<String, String>) {
+        let changed: Vec<(String, String)> = vars
+            .values()
+            .filter_map(|v| {
+                let id = local_part(v);
+                (id != *v && !id.is_empty()).then(|| (id, v.clone()))
+            })
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        let mut raw = self.raw_vars.lock().unwrap();
+        let known = raw.entry(Arc::clone(instance)).or_default();
+        known.extend(changed);
+    }
+
+    /// Put back what an id changed in a command topic's captures: a capture
+    /// (`living_room`) is the topic's (`Living Room`) when that is what the
+    /// instance's ids were made from.
     fn restore_raw_vars(&self, topic: &str, vars: &mut HashMap<String, String>) {
-        let Some(id) = hc_types::device_id::parse_device_topic(topic).map(|t| t.device_id()) else {
+        let Some(instance) = hc_types::device_id::parse_device_topic(topic).map(|t| t.instance)
+        else {
             return;
         };
         let raw = self.raw_vars.lock().unwrap();
-        let Some(was) = raw.get(&id) else {
+        let Some(was) = raw.get(instance) else {
             return;
         };
-        for (k, v) in vars.iter_mut() {
-            if let Some(r) = was.get(k).filter(|r| local_part(r) == *v) {
+        for v in vars.values_mut() {
+            if let Some(r) = was.get(v.as_str()) {
                 *v = r.clone();
             }
         }
@@ -614,7 +632,10 @@ impl EcosystemRouter {
     /// so a reload doesn't send commands astray until each reports again.
     pub fn learn_from(&self, older: &EcosystemRouter) {
         let was = older.raw_vars.lock().unwrap().clone();
-        self.raw_vars.lock().unwrap().extend(was);
+        let mut raw = self.raw_vars.lock().unwrap();
+        for (instance, names) in was {
+            raw.entry(instance).or_default().extend(names);
+        }
     }
 
     fn apply_cmd(
@@ -1193,6 +1214,76 @@ attribute = "on"
     }
 
     // --- No match ---
+
+    /// A Shelly's MAC is upper case in its topics and lower case in its id.
+    /// A command before the device's first state report (after a restart)
+    /// still goes to its own topic, once its retained `online` was heard; and
+    /// a command for one channel learns from a report on another.
+    #[test]
+    fn a_command_goes_to_the_device_s_own_topic_once_any_of_its_topics_was_heard() {
+        let r = make_router(SHELLY_PROFILE);
+        r.route_inbound("shellies/shelly1-A8032A/online", b"true")
+            .unwrap()
+            .unwrap();
+        let out = r
+            .route_outbound(
+                "homecore/devices/shelly/shelly1-a8032a/cmd",
+                br#"{"on":true}"#,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            out[0].target_topic,
+            "shellies/shelly1-A8032A/relay/0/command"
+        );
+
+        // A device never heard from goes where its id says.
+        let out = r
+            .route_outbound(
+                "homecore/devices/shelly/shelly1-b00000/cmd",
+                br#"{"on":true}"#,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            out[0].target_topic,
+            "shellies/shelly1-b00000/relay/0/command"
+        );
+
+        // What was learned survives a reload.
+        let newer = make_router(SHELLY_PROFILE);
+        newer.learn_from(&r);
+        let out = newer
+            .route_outbound(
+                "homecore/devices/shelly/shelly1-a8032a/cmd",
+                br#"{"on":false}"#,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            out[0].target_topic,
+            "shellies/shelly1-A8032A/relay/0/command"
+        );
+    }
+
+    #[test]
+    fn gen2_channels_share_what_one_of_them_taught() {
+        let r = example("shelly-gen2");
+        r.route_inbound(
+            "shellyplus2pm-A8032ABC/status/switch:1",
+            br#"{"id":1,"output":true}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let out = r
+            .route_outbound(
+                "homecore/devices/shelly-gen2/shellyplus2pm-a8032abc_switch_0/cmd",
+                br#"{"on":true}"#,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(out[0].target_topic, "shellyplus2pm-A8032ABC/rpc");
+    }
 
     #[test]
     fn no_match_returns_none() {
