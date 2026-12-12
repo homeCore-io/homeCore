@@ -306,8 +306,10 @@ async fn try_start(
         while let Ok(next) = cmd_rx.try_recv() {
             queued.push(next);
         }
-        for (device_id, payload) in coalesce(queued) {
-            rt.apply(&device_id, &payload).await;
+        for (device_id, payload, commands) in coalesce(queued) {
+            // Each command merged into this one is answered: core holds
+            // each for its own cmd/result and settles them oldest first.
+            rt.apply_merged(&device_id, &payload, commands).await;
         }
     }
     Ok(())
@@ -334,9 +336,12 @@ fn take_command(
 }
 
 /// Attribute writes for one thermostat merged, later values winning, in the
-/// order each thermostat was first asked; actions kept as they came.
-fn coalesce(queued: Vec<(String, serde_json::Value)>) -> Vec<(String, serde_json::Value)> {
-    let mut out: Vec<(String, serde_json::Value)> = Vec::new();
+/// order each thermostat was first asked; actions kept as they came. Each
+/// carries how many commands went into it, so each can be answered.
+fn coalesce(
+    queued: Vec<(String, serde_json::Value)>,
+) -> Vec<(String, serde_json::Value, usize)> {
+    let mut out: Vec<(String, serde_json::Value, usize)> = Vec::new();
     for (id, payload) in queued {
         let is_action = payload.get("action").is_some();
         let merge_into = (!is_action)
@@ -345,18 +350,19 @@ fn coalesce(queued: Vec<(String, serde_json::Value)>) -> Vec<(String, serde_json
                 // past an action queued between.
                 out.iter_mut()
                     .rev()
-                    .find(|(other, _)| *other == id)
-                    .filter(|(_, p)| p.get("action").is_none() && p.is_object())
+                    .find(|(other, _, _)| *other == id)
+                    .filter(|(_, p, _)| p.get("action").is_none() && p.is_object())
             })
             .flatten();
         match (merge_into, payload.as_object()) {
-            (Some((_, existing)), Some(fields)) => {
+            (Some((_, existing, commands)), Some(fields)) => {
                 let target = existing.as_object_mut().expect("checked above");
                 for (k, v) in fields {
                     target.insert(k.clone(), v.clone());
                 }
+                *commands += 1;
             }
-            _ => out.push((id, payload)),
+            _ => out.push((id, payload, 1)),
         }
     }
     out
@@ -543,10 +549,10 @@ mod tests {
         assert_eq!(
             out,
             vec![
-                ("a".to_string(), json!({ "heat_setpoint": 21.0 })),
-                ("b".to_string(), json!({ "hvac_mode": "cool" })),
-                ("a".to_string(), json!({ "action": "hold" })),
-                ("a".to_string(), json!({ "fan_mode": "auto" })),
+                ("a".to_string(), json!({ "heat_setpoint": 21.0 }), 2),
+                ("b".to_string(), json!({ "hvac_mode": "cool" }), 1),
+                ("a".to_string(), json!({ "action": "hold" }), 1),
+                ("a".to_string(), json!({ "fan_mode": "auto" }), 1),
             ]
         );
     }

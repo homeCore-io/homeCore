@@ -515,13 +515,29 @@ impl Runtime {
 
     /// Apply one command to one thermostat, and say how it went on
     /// `cmd/result`: refused with why, or done. Returns what it said.
+    #[cfg(test)]
     pub async fn apply(&self, device_id: &str, payload: &Value) -> CommandResult {
+        self.apply_merged(device_id, payload, 1).await
+    }
+
+    /// [`Self::apply`] for `commands` commands merged into one: each is
+    /// answered with how the merged one went, since core holds each for its
+    /// own result.
+    pub async fn apply_merged(
+        &self,
+        device_id: &str,
+        payload: &Value,
+        commands: usize,
+    ) -> CommandResult {
+        let commands = commands.max(1);
         let said = match self.carry_out(device_id, payload).await {
             Ok(read_back) => {
                 // Said before the read-back's state, which carries the
                 // command's correlation id: each settles this command, and a
                 // result after it would settle the next one instead.
-                self.say(device_id, CommandResult::ok()).await;
+                for _ in 0..commands {
+                    self.say(device_id, CommandResult::ok()).await;
+                }
                 if let Some((d, s)) = read_back {
                     if let Err(e) = self.publish(&d, Some(&s), Some(payload)).await {
                         warn!(device_id, error = %e, "Could not publish after a command");
@@ -531,7 +547,9 @@ impl Runtime {
             }
             Err(said) => said,
         };
-        self.say(device_id, said.clone()).await;
+        for _ in 0..commands {
+            self.say(device_id, said.clone()).await;
+        }
         said
     }
 
@@ -541,7 +559,7 @@ impl Runtime {
             .publish_command_result(device_id, &said)
             .await
         {
-            debug!(device_id, error = %e, "Could not publish the command result");
+            warn!(device_id, error = %e, "Could not publish the command result");
         }
     }
 
