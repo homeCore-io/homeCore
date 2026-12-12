@@ -433,13 +433,7 @@ impl HueApiClient {
         }
 
         let response = req.send().await.context("raw command request failed")?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_else(|_| String::new());
-            bail!("raw command failed: status={status} body={text}");
-        }
-
-        Ok(())
+        bridge_accepted(response, "raw command failed: ").await
     }
 
     /// Everything the bridge knows, in one request — see [`Resources`].
@@ -876,12 +870,7 @@ impl HueApiClient {
             req = req.json(&b);
         }
         let response = req.send().await.context("request failed")?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            bail!("status={status} body={text}");
-        }
-        Ok(())
+        bridge_accepted(response, "").await
     }
 
     pub fn aux_devices(&self, r: &Resources) -> Vec<HueAuxDevice> {
@@ -1041,12 +1030,7 @@ impl HueApiClient {
             .send()
             .await
             .context("request failed")?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            bail!("status={status} body={text}");
-        }
-        Ok(())
+        bridge_accepted(response, "").await
     }
 
     pub async fn execute_accessory_command(
@@ -1105,14 +1089,7 @@ impl HueApiClient {
             .send()
             .await
             .context("Hue accessory command request failed")?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_else(|_| String::new());
-            bail!("Hue accessory command failed: status={status} body={text}");
-        }
-
-        Ok(())
+        bridge_accepted(response, "Hue accessory command failed: ").await
     }
 
     pub async fn execute_entertainment_command(
@@ -1137,14 +1114,7 @@ impl HueApiClient {
             .send()
             .await
             .context("Hue entertainment command request failed")?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_else(|_| String::new());
-            bail!("Hue entertainment command failed: status={status} body={text}");
-        }
-
-        Ok(())
+        bridge_accepted(response, "Hue entertainment command failed: ").await
     }
 
     pub fn slugify(input: &str) -> String {
@@ -1587,6 +1557,58 @@ fn accepts_any_certificate(target: &BridgeTarget) -> bool {
     target.allow_self_signed || !target.verify_tls
 }
 
+/// Whether the bridge took a write. A status outside 2xx is a refusal, and
+/// so is a 2xx whose body lists errors: CLIP v2 answers 207 with `errors`
+/// ("device (light) has communication issues, command (.on) may not have
+/// effect") and the v1 API answers 200 with `[{"error": …}]`. Those used to
+/// be taken as "ok" because only the status was read.
+async fn bridge_accepted(response: reqwest::Response, prefix: &str) -> Result<()> {
+    let status = response.status();
+    let text = match response.text().await {
+        Ok(t) => t,
+        Err(e) if status.is_success() => {
+            // It said yes; only the details were lost on the way.
+            warn!(%status, error = %e, "Could not read the Hue bridge's answer to a write");
+            return Ok(());
+        }
+        Err(e) => format!("(unreadable: {e})"),
+    };
+    if !status.is_success() {
+        bail!("{prefix}status={status} body={text}");
+    }
+    if let Some(why) = refusal_in(&text) {
+        bail!("{prefix}the bridge answered {status} but reported: {why}");
+    }
+    Ok(())
+}
+
+/// The errors a bridge's 2xx answer lists, in its own words, or `None`.
+fn refusal_in(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let describe = |e: &serde_json::Value| {
+        e.get("description")
+            .and_then(|d| d.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| e.to_string())
+    };
+    let errors: Vec<String> = match &value {
+        // CLIP v2: { "data": [...], "errors": [{ "description": … }] }
+        serde_json::Value::Object(o) => o
+            .get("errors")
+            .and_then(|e| e.as_array())
+            .map(|a| a.iter().map(describe).collect())
+            .unwrap_or_default(),
+        // v1: [{ "success": … }, { "error": { "description": … } }]
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(|i| i.get("error"))
+            .map(describe)
+            .collect(),
+        _ => Vec::new(),
+    };
+    (!errors.is_empty()).then(|| errors.join("; "))
+}
+
 /// `open` from a contact sensor's report: Hue says `contact` when the two
 /// halves touch (closed) and `no_contact` when they part (open).
 pub(crate) fn open_from_contact_report(state: &str) -> bool {
@@ -2012,6 +2034,30 @@ mod tests {
         .await;
         assert_eq!(p.end, StreamEnd::LineTooLong(1200));
         assert_eq!(seen, vec!["data:[1]".to_string()]);
+    }
+
+    #[test]
+    fn a_yes_that_lists_errors_is_a_refusal() {
+        assert_eq!(
+            refusal_in(r#"{"data":[{"rid":"l1","rtype":"light"}],"errors":[]}"#),
+            None
+        );
+        assert_eq!(
+            refusal_in(
+                r#"{"data":[{"rid":"l1"}],"errors":[{"description":"device (light) has communication issues, command (.on) may not have effect"}]}"#
+            )
+            .as_deref(),
+            Some("device (light) has communication issues, command (.on) may not have effect")
+        );
+        assert_eq!(
+            refusal_in(
+                r#"[{"success":{"/x":1}},{"error":{"type":7,"description":"invalid value"}}]"#
+            )
+            .as_deref(),
+            Some("invalid value")
+        );
+        assert_eq!(refusal_in(""), None);
+        assert_eq!(refusal_in("not json"), None);
     }
 
     #[test]
