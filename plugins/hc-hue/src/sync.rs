@@ -32,6 +32,16 @@ pub struct SyncConfig {
     pub publish_entertainment_configurations: bool,
 }
 
+/// A device's schema could not be sent (too big for the broker, broker
+/// away): said, not dropped. Not a reason to stop reading the bridge — the
+/// device's state still goes out — so it is not passed on. *Refresh devices*
+/// says every schema again.
+fn said_schema(device_id: &str, said: anyhow::Result<()>) {
+    if let Err(e) = said {
+        warn!(device_id, error = %format!("{e:#}"), "Could not send a Hue device's schema to homeCore; Refresh devices sends it again");
+    }
+}
+
 pub async fn refresh_bridge_state(
     publisher: &DevicePublisher,
     registry: &mut HueRegistry,
@@ -171,10 +181,12 @@ pub async fn refresh_bridge_state(
                     &light_schema,
                     translator::light_actions(light),
                 );
-                publisher
-                    .register_device_schema_json(&light.device_id, &with)
-                    .await
-                    .ok();
+                said_schema(
+                    &light.device_id,
+                    publisher
+                        .register_device_schema_json(&light.device_id, &with)
+                        .await,
+                );
                 debug!(device_id = %light.device_id, name = %light.name, "Registered Hue light device");
             }
 
@@ -236,13 +248,13 @@ pub async fn refresh_bridge_state(
                         )
                         .await?;
                     publisher.subscribe_commands(&group.device_id).await?;
-                    publisher
+                    let said = publisher
                         .register_device_schema_json(
                             &group.device_id,
                             &translator::group_schema(&group),
                         )
-                        .await
-                        .ok();
+                        .await;
+                    said_schema(&group.device_id, said);
                     debug!(device_id = %group.device_id, name = %group.name, "Registered Hue grouped-light device");
                 }
 
@@ -287,22 +299,22 @@ pub async fn refresh_bridge_state(
                     )
                     .await?;
                 publisher.subscribe_commands(&scene.device_id).await?;
-                publisher
+                let said = publisher
                     .register_device_schema_json(
                         &scene.device_id,
                         &translator::scene_schema_for(&scene),
                     )
-                    .await
-                    .ok();
+                    .await;
+                said_schema(&scene.device_id, said);
                 debug!(device_id = %scene.device_id, name = %scene.name, "Registered Hue scene device");
             } else if registry.scene_status_support_changed(&scene) {
-                publisher
+                let said = publisher
                     .register_device_schema_json(
                         &scene.device_id,
                         &translator::scene_schema_for(&scene),
                     )
-                    .await
-                    .ok();
+                    .await;
+                said_schema(&scene.device_id, said);
             }
 
             publisher

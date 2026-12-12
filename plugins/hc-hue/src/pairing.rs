@@ -80,10 +80,12 @@ impl PairingHandle {
     }
 
     pub(crate) fn learned(&self) -> Value {
+        // A poisoned lock still holds the learned state: reading `{}` here
+        // would make every paired bridge look unpaired.
         self.learned_state
             .lock()
-            .ok()
-            .and_then(|l| l.clone())
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
             .unwrap_or_else(|| json!({}))
     }
 

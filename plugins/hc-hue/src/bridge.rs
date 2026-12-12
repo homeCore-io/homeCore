@@ -395,6 +395,18 @@ impl Bridge {
         }
     }
 
+    /// The bridge device's `live`: whether its event stream is up, which the
+    /// plugin page shows as "Live" or "Checked every … s".
+    async fn publish_live(&self, device_id: &str, live: bool) {
+        if let Err(e) = self
+            .publisher
+            .publish_state_partial(device_id, &json!({ "live": live }))
+            .await
+        {
+            warn!(device_id, live, error = %e, "Could not publish whether the Hue event stream is up");
+        }
+    }
+
     /// The event stream of `bridge_id` went up or down.
     fn note_stream(&mut self, bridge_id: &str, live: bool, now: Instant) {
         if live {
@@ -524,10 +536,7 @@ impl Bridge {
                 // The refresh says the bridge's whole state; whether its event
                 // stream is up is the runtime's to add.
                 let live = self.live.get(&target.bridge_id).copied().unwrap_or(false);
-                let _ = self
-                    .publisher
-                    .publish_state_partial(&target.device_id(), &json!({ "live": live }))
-                    .await;
+                self.publish_live(&target.device_id(), live).await;
                 self.reachability.insert(target.bridge_id.clone(), None);
                 self.last_good_refresh
                     .insert(target.bridge_id.clone(), chrono::Utc::now());
@@ -639,6 +648,10 @@ impl Bridge {
                             let mut failed_count = 0usize;
                             let mut unanswered = Vec::new();
                             let total = self.apis.len();
+                            // The progress sends below can only fail when the
+                            // action that asked has ended (cancelled, the page
+                            // closed); the refresh itself goes on and reports
+                            // failures through `refresh`. Harmless to drop.
                             if let Some(p) = &progress {
                                 let _ = p
                                     .send(RefreshEvent::AllStart {
@@ -775,6 +788,8 @@ impl Bridge {
                 req = unpair_rx.recv() => {
                     if let Some(req) = req {
                         let outcome = self.unpair(&req.bridge_id).await;
+                        // Fails only when the action that asked has gone; the
+                        // unpair is done either way and logged in `unpair`.
                         let _ = req.resp.send(outcome);
                     }
                     // Sender dropped → this arm just won't fire again.
@@ -910,10 +925,7 @@ impl Bridge {
                     .cloned()
                 {
                     let device_id = api.target().device_id();
-                    let _ = self
-                        .publisher
-                        .publish_state_partial(&device_id, &json!({ "live": live }))
-                        .await;
+                    self.publish_live(&device_id, live).await;
                     // Back after a gap: whatever changed meanwhile
                     // was said to nobody, so read it.
                     if live && !was {
@@ -1276,12 +1288,15 @@ impl Bridge {
                         break;
                     }
                     Err(e) if Self::is_link_button_not_pressed_error(&e.to_string()) => {
-                        let _ = publisher
+                        if let Err(e) = publisher
                             .publish_state_partial(
                                 &device_id,
                                 &json!({ "pairing_last_phase": "waiting_link_button" }),
                             )
-                            .await;
+                            .await
+                        {
+                            warn!(device_id, error = %e, "Could not publish the pairing phase");
+                        }
                         tokio::time::sleep(Duration::from_secs(2)).await;
                     }
                     Err(e) => {
@@ -1293,7 +1308,9 @@ impl Bridge {
             let patch = match outcome {
                 Ok(app_key) => {
                     let delta = {
-                        let mut cell = learned.lock().unwrap();
+                        // A poisoned lock still holds the learned state; a
+                        // pairing must not be lost to an earlier panic.
+                        let mut cell = learned.lock().unwrap_or_else(|p| p.into_inner());
                         let current = cell.clone().unwrap_or_else(|| json!({}));
                         let delta = crate::config::build_bridge_state_delta(
                             &current,
@@ -1308,7 +1325,11 @@ impl Bridge {
                     }
                     let mut paired = api.target().clone();
                     paired.app_key = Some(app_key);
-                    let _ = new_bridge_tx.send(paired).await;
+                    if new_bridge_tx.send(paired).await.is_err() {
+                        // The key is kept; the runtime is going away and the
+                        // next start uses it.
+                        warn!(device_id, "Paired, but the Hue runtime has stopped; the bridge is used after the plugin restarts");
+                    }
                     json!({ "pairing_in_progress": false, "pairing_status": "paired",
                             "pairing_last_phase": "paired", "pairing_last_result": "success",
                             "pairing_last_error": null })
@@ -1320,7 +1341,9 @@ impl Bridge {
                             "pairing_last_error": e })
                 }
             };
-            let _ = publisher.publish_state_partial(&device_id, &patch).await;
+            if let Err(e) = publisher.publish_state_partial(&device_id, &patch).await {
+                warn!(device_id, error = %e, "Could not publish how pairing ended");
+            }
         });
     }
 

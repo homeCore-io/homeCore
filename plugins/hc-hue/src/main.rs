@@ -98,10 +98,21 @@ fn init_logging(
         #[serde(default)]
         logging: plugin_sdk_rs::logging::LoggingConfig,
     }
-    let bootstrap: Bootstrap = std::fs::read_to_string(config_path)
-        .ok()
-        .and_then(|s| toml::from_str(&s).ok())
-        .unwrap_or_default();
+    // Logging is not up yet, so a config that cannot be read for its logging
+    // settings is said on stderr (homeCore keeps a plugin's stderr); the
+    // config load proper reports it again, through the log.
+    let bootstrap: Bootstrap = match std::fs::read_to_string(config_path)
+        .map_err(anyhow::Error::from)
+        .and_then(|s| toml::from_str(&s).map_err(anyhow::Error::from))
+    {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!(
+                "hc-hue: logging settings not read from {config_path}: {e:#}; using defaults"
+            );
+            Bootstrap::default()
+        }
+    };
     plugin_sdk_rs::logging::init_logging(config_path, "hc-hue", "hc_hue=info", &bootstrap.logging)
 }
 
