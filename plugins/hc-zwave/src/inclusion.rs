@@ -11,7 +11,8 @@
 //! which go to zwave-js (`node.set_name` / `node.set_location`) and so to
 //! homeCore's registration. With `replace_device_id`, the same flow replaces a
 //! failed node: the new device takes its node id, so its homeCore device —
-//! room, history, automations — carries on.
+//! room, history, automations — carries on. A replacement is secured with S2
+//! (S0 if the device it replaces had only S0): see [`replace_strategy`].
 //!
 //! The DSK zwave-js shows is only known *after* the keys are granted (it comes
 //! from the key exchange), so the PIN is asked for before it — exactly what
@@ -294,6 +295,42 @@ async fn stop_inclusion(s: &Shared) {
         .await;
 }
 
+/// zwave-js `InclusionStrategy` numbers.
+const STRATEGY_DEFAULT: u8 = 0;
+const STRATEGY_S0: u8 = 3;
+const STRATEGY_S2: u8 = 4;
+
+/// The strategy for replacing a failed node.
+///
+/// `controller.replace_failed_node` takes only Insecure, Security_S0 or
+/// Security_S2 (zwave-js `ReplaceNodeOptions`); Default (0) is an inclusion
+/// strategy only, and a replacement started with it was bootstrapped with no
+/// security at all — a lock replaced that way could not be locked. So:
+///
+/// - **S2** (4) by default. A replacement with S2 asks for its keys (and the
+///   PIN) as an inclusion does, and the screen already answers that; a
+///   device that has no S2 is added without it, as Default would.
+/// - **S0** (3) when the node it replaces had S0 and no S2 — an old lock
+///   whose replacement is the same model. S2 would add it with no security,
+///   since only Default falls back from S2 to S0.
+fn replace_strategy(old: Option<&NodeState>) -> u8 {
+    let Some(old) = old else {
+        return STRATEGY_S2;
+    };
+    let has_cc = |cc: u32| old.values.iter().any(|v| v.command_class == cc);
+    let s0_only = match old.highest_security_class {
+        Some(7) => true,
+        Some(0..=2) => false,
+        // Unknown: by the security command classes it had values for.
+        _ => has_cc(152) && !has_cc(159),
+    };
+    if s0_only {
+        STRATEGY_S0
+    } else {
+        STRATEGY_S2
+    }
+}
+
 /// The command that starts it: inclusion, or the replacement of the failed
 /// device `replace_device_id` names — which must be one of this network's,
 /// or nothing starts (an ordinary inclusion in its place would add a device
@@ -311,12 +348,12 @@ fn inclusion_start(s: &Shared, params: &Value) -> Result<Value, String> {
             json!({
                 "command": "controller.replace_failed_node",
                 "nodeId": node_id,
-                "options": { "strategy": 0 },
+                "options": { "strategy": replace_strategy(s.node(node_id).as_ref()) },
             })
         }
         None => json!({
             "command": "controller.begin_inclusion",
-            "options": { "strategy": 0 },
+            "options": { "strategy": STRATEGY_DEFAULT },
         }),
     })
 }
@@ -919,6 +956,51 @@ mod tests {
         assert_eq!(
             inclusion_start(&s, &json!({ "replace_device_id": "" })).unwrap()["command"],
             "controller.begin_inclusion"
+        );
+    }
+
+    /// Replacing used strategy 0 (Default), which `replace_failed_node` does
+    /// not take: the replacement — a lock, say — got no security. It is S2,
+    /// or S0 where the device it replaces had only S0.
+    #[test]
+    fn a_replacement_is_included_securely() {
+        let s = shared();
+        let strategy = |s: &Shared| {
+            inclusion_start(s, &json!({ "replace_device_id": "zwave.5" })).unwrap()["options"]
+                ["strategy"]
+                .clone()
+        };
+        // Not known: S2.
+        assert_eq!(strategy(&s), STRATEGY_S2);
+        for (node, want) in [
+            (json!({ "nodeId": 5, "highestSecurityClass": 2 }), STRATEGY_S2),
+            (json!({ "nodeId": 5, "highestSecurityClass": 0 }), STRATEGY_S2),
+            (json!({ "nodeId": 5, "highestSecurityClass": -1 }), STRATEGY_S2),
+            (json!({ "nodeId": 5, "highestSecurityClass": 7 }), STRATEGY_S0),
+            (
+                json!({ "nodeId": 5, "values": [
+                    { "commandClass": 152, "endpoint": 0, "property": "x", "value": 1 }
+                ] }),
+                STRATEGY_S0,
+            ),
+            (
+                json!({ "nodeId": 5, "values": [
+                    { "commandClass": 152, "endpoint": 0, "property": "x", "value": 1 },
+                    { "commandClass": 159, "endpoint": 0, "property": "y", "value": 1 }
+                ] }),
+                STRATEGY_S2,
+            ),
+        ] {
+            s.net()
+                .nodes
+                .insert(5, NodeState::from_value(&node).unwrap());
+            assert_eq!(strategy(&s), want, "{node}");
+        }
+        // An ordinary inclusion stays Default: S2 where the device has it,
+        // S0 or none where it does not.
+        assert_eq!(
+            inclusion_start(&s, &json!({})).unwrap()["options"]["strategy"],
+            STRATEGY_DEFAULT
         );
     }
 

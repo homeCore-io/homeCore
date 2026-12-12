@@ -94,7 +94,9 @@ bool}` on a lock (declared in its schema, admin).
 returned; errors about them are the plugin's own fixed sentences. Slot names
 are kept in `.zwave-code-names.json` beside the config — never codes.
 
-**Inclusion** uses zwave-js's Default strategy. On `grant security classes`
+**Inclusion** uses zwave-js's Default strategy; replacing a failed device uses
+S2 (S0 when the device it replaces had only S0), since `replace_failed_node`
+takes no Default and was otherwise not secured. On `grant security classes`
 the screen answers once — `strongest` / `basic` / `none` and the PIN — and the
 PIN is sent when zwave-js asks for it (the DSK only exists after the grant). The
 name and room step writes `node.set_name` / `node.set_location`.
