@@ -935,11 +935,12 @@ async fn apply_event_item(
                     // in the Hue app sends the scene's new actions too.
                     let changes = registry
                         .scene_matcher_mut(bridge_id)
-                        .map(|m| m.on_scene_event(rid, item))
+                        .map(|m| m.on_scene_event(bridge_id, rid, item))
+                        // No matcher yet: this bridge's scenes have not been
+                        // read, and that first read says what this would.
                         .unwrap_or_default();
                     if let Some(actions) = &changes.actions {
-                        let lights: Vec<Value> =
-                            actions.iter().map(translator::scene_light_entry).collect();
+                        let lights = translator::scene_light_entries(actions);
                         publisher
                             .publish_state_partial(&device_id, &json!({ "lights": lights }))
                             .await?;

@@ -502,6 +502,18 @@ fn apply_scene_action() -> Action {
         .sentence("set {device} as in the scene {scene_id}")
 }
 
+/// A scene's `lights`: each light's part, by its device id. A part whose
+/// light has no device id (none could be made; `ids::device_id` has said
+/// why in the log) is left out: an entry naming device `""` points nowhere
+/// and a screen or rule reading it would act on nothing.
+pub fn scene_light_entries(lights: &[SceneLight]) -> Vec<Value> {
+    lights
+        .iter()
+        .filter(|l| !l.device_id.is_empty())
+        .map(scene_light_entry)
+        .collect()
+}
+
 /// One light's part of a scene, in the light's own attribute names.
 pub fn scene_light_entry(l: &SceneLight) -> Value {
     let mut e = json!({ "device_id": l.device_id });
@@ -863,11 +875,7 @@ pub fn scene_state(scene: &HueScene) -> Value {
     if scene.smart {
         state["smart"] = json!(true);
     } else {
-        state["lights"] = json!(scene
-            .lights
-            .iter()
-            .map(scene_light_entry)
-            .collect::<Vec<_>>());
+        state["lights"] = json!(scene_light_entries(&scene.lights));
     }
     state["dynamic_capable"] = json!(scene.dynamic_capable);
 
@@ -1365,6 +1373,16 @@ mod scene_schema_tests {
         let schema = scene_schema_for(&relax());
         assert_eq!(schema["attributes"]["lights"]["kind"], "json");
         plugin_sdk_rs::conformance::check_device_schema_json(&schema).assert_ok();
+    }
+
+    #[test]
+    fn a_part_without_a_device_id_is_left_out() {
+        let mut s = relax();
+        s.lights[1].device_id = String::new();
+        let state = scene_state(&s);
+        let lights = state["lights"].as_array().expect("lights");
+        assert_eq!(lights.len(), 2);
+        assert!(lights.iter().all(|l| l["device_id"] != ""));
     }
 
     #[test]
