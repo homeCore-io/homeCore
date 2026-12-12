@@ -66,6 +66,10 @@ use crate::{audit, auth_middleware::AuthUser, AppState};
 pub struct BackupPaths {
     pub state_db_path: PathBuf,
     pub history_db_path: PathBuf,
+    /// Whether the archive holds the history. A backup made only to undo a
+    /// change that leaves history alone (or changes it reversibly) skips it:
+    /// on a large house copying it takes minutes.
+    pub with_history: bool,
     pub config_path: PathBuf,
     pub rules_dir: PathBuf,
     /// One entry per registered plugin. On backup, each entry's file is
@@ -423,7 +427,9 @@ fn build_zip(paths: &BackupPaths) -> anyhow::Result<Vec<u8>> {
 
     // ── Databases ──────────────────────────────────────────────────────────
     add_file(&mut zip, &paths.state_db_path, "state.redb", opts)?;
-    add_history(&mut zip, &paths.history_db_path, opts)?;
+    if paths.with_history {
+        add_history(&mut zip, &paths.history_db_path, opts)?;
+    }
 
     // ── Config files ───────────────────────────────────────────────────────
     add_file_opt(&mut zip, &paths.config_path, "config/homecore.toml", opts)?;
@@ -915,6 +921,7 @@ mod tests {
         BackupPaths {
             state_db_path: state_db,
             history_db_path: history_db,
+            with_history: true,
             config_path,
             rules_dir,
             plugin_configs,
@@ -952,6 +959,20 @@ mod tests {
 
     /// The history goes in as a snapshot that holds what is still in its
     /// WAL, and a restore drops the WAL the replaced database left behind.
+    /// A backup made only to undo a change that leaves history alone skips
+    /// it (copying a large history takes minutes), and keeps everything else.
+    #[test]
+    fn a_backup_without_history_has_everything_else() {
+        let dir = tempdir().unwrap();
+        let mut paths = make_paths(dir.path(), Vec::new());
+        paths.with_history = false;
+        let zip_bytes = build_zip(&paths).unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(&zip_bytes)).unwrap();
+        assert!(archive.by_name("history.db").is_err());
+        assert!(archive.by_name("state.redb").is_ok());
+        assert!(archive.by_name("config/homecore.toml").is_ok());
+    }
+
     #[test]
     fn history_is_snapshotted_and_a_stale_wal_is_dropped_on_restore() {
         let dir = tempdir().unwrap();
