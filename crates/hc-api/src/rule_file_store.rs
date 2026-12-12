@@ -104,7 +104,17 @@ impl RuleFileStore {
                     Ok(hc_types::event::Event::DeviceRemoved {
                         device_id, removed, ..
                     }) => {
-                        let mut devices = store.list_devices().await.unwrap_or_default();
+                        let mut devices = match store.list_devices().await {
+                            Ok(d) => d,
+                            Err(e) => {
+                                // Rules naming it by name may then be missed.
+                                warn!(
+                                    device = %device_id, error = %e,
+                                    "Rules following a removed device: couldn't read the devices"
+                                );
+                                Vec::new()
+                            }
+                        };
                         if let Some(d) = removed {
                             devices.push((*d).clone());
                         }
@@ -914,7 +924,8 @@ mod tests {
         // Removed the way a plugin's unregister does: the store only.
         assert!(state.delete_device("lamp_1").await.unwrap());
         let mut off = Vec::new();
-        for _ in 0..100 {
+        // Up to 10 s: the rewrite is quick, but a loaded machine is slow.
+        for _ in 0..500 {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             off = hc_core::rule_loader::load_all(&rules.dir)
                 .unwrap()

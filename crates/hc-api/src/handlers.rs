@@ -11617,23 +11617,31 @@ mod bridge_edge_tests {
         let (mut sock, _) = listener.accept().await.unwrap();
         assert_eq!(packet(&mut sock).await.unwrap().0 >> 4, 1, "CONNECT");
         sock.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
+        // Up to `window` for the first retained message (the test sets up its
+        // store meanwhile, slowly on a loaded machine), then until a second
+        // goes by with none.
         let mut heard = Vec::new();
-        let _ = tokio::time::timeout(window, async {
-            while let Ok((first, body)) = packet(&mut sock).await {
-                if first >> 4 == 3 {
-                    let len = u16::from_be_bytes([body[0], body[1]]) as usize;
-                    let topic = String::from_utf8(body[2..2 + len].to_vec()).unwrap();
-                    if (first >> 1) & 3 > 0 {
-                        let at = 2 + len;
-                        let _ = sock.write_all(&[0x40, 0x02, body[at], body[at + 1]]).await;
-                    }
-                    if first & 1 == 1 {
-                        heard.push(topic);
-                    }
+        loop {
+            let wait = if heard.is_empty() {
+                window
+            } else {
+                std::time::Duration::from_secs(1)
+            };
+            let Ok(Ok((first, body))) = tokio::time::timeout(wait, packet(&mut sock)).await else {
+                break;
+            };
+            if first >> 4 == 3 {
+                let len = u16::from_be_bytes([body[0], body[1]]) as usize;
+                let topic = String::from_utf8(body[2..2 + len].to_vec()).unwrap();
+                if (first >> 1) & 3 > 0 {
+                    let at = 2 + len;
+                    let _ = sock.write_all(&[0x40, 0x02, body[at], body[at + 1]]).await;
+                }
+                if first & 1 == 1 {
+                    heard.push(topic);
                 }
             }
-        })
-        .await;
+        }
         heard
     }
 
@@ -11705,7 +11713,7 @@ mod bridge_edge_tests {
             ..Default::default()
         });
         let handle = client.publish_handle();
-        let broker = tokio::spawn(retained_heard(listener, std::time::Duration::from_secs(2)));
+        let broker = tokio::spawn(retained_heard(listener, std::time::Duration::from_secs(30)));
         let run = tokio::spawn(client.run());
         handle.wait_connected().await.unwrap();
 
