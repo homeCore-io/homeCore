@@ -699,6 +699,8 @@ paths:
       parameters:
         - $ref: "#/components/parameters/DeviceId"
       responses:
+        "400":
+          $ref: "#/components/responses/InvalidDeviceId"
         "200":
           description: Device state and schema
           content:
@@ -752,6 +754,8 @@ paths:
               canonical_name: living_room.floor_lamp
               status_icon: lightbulb
       responses:
+        "400":
+          $ref: "#/components/responses/InvalidDeviceId"
         "200":
           description: Updated device state
           content:
@@ -786,6 +790,8 @@ paths:
       parameters:
         - $ref: "#/components/parameters/DeviceId"
       responses:
+        "400":
+          $ref: "#/components/responses/InvalidDeviceId"
         "200":
           description: Device deleted; any automations it broke are listed
           content:
@@ -841,7 +847,7 @@ paths:
               brightness_pct: 70
       responses:
         "400":
-          description: "The id is not a device id (`<instance>.<local id>`)"
+          $ref: "#/components/responses/InvalidDeviceId"
         "202":
           description: |
             Command accepted and published to MQTT. `correlation_id` is the id
@@ -908,6 +914,8 @@ paths:
       parameters:
         - $ref: "#/components/parameters/DeviceId"
       responses:
+        "400":
+          $ref: "#/components/responses/InvalidDeviceId"
         "200":
           description: Image bytes
           content:
@@ -974,6 +982,8 @@ paths:
             type: integer
             minimum: 3
       responses:
+        "400":
+          $ref: "#/components/responses/InvalidDeviceId"
         "200":
           description: |
             Array of historical state snapshots, newest first.
@@ -5071,6 +5081,8 @@ paths:
       parameters:
         - $ref: "#/components/parameters/DeviceId"
       responses:
+        "400":
+          $ref: "#/components/responses/InvalidDeviceId"
         "200":
           description: Device capability schema
           content:
@@ -5912,6 +5924,8 @@ paths:
           schema:
             type: string
       responses:
+        "400":
+          $ref: "#/components/responses/InvalidDeviceId"
         "200":
           description: Its ecosystem
         "404":
@@ -6024,6 +6038,8 @@ paths:
       parameters:
         - $ref: "#/components/parameters/DeviceId"
       responses:
+        "400":
+          $ref: "#/components/responses/InvalidDeviceId"
         "204":
           description: No longer kept out
         "404":
@@ -10423,7 +10439,7 @@ components:
       required: true
       schema:
         type: string
-      description: Device identifier (e.g. `light.living_room_main`)
+      description: Device id, `<instance>.<local id>` (e.g. `hue.light_7`)
 
     AlertRuleId:
       name: id
@@ -10509,6 +10525,17 @@ components:
 
     UnprocessableEntity:
       description: The request is well formed but can't be used; `error` says why
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+    InvalidDeviceId:
+      description: |
+        The id isn't a device id: device ids are `<instance>.<local id>`
+        (`hue.light_7`, `core.mode_night`). `error` says so. A valid id that
+        names no device is 404 instead. (A leftover device stored under a
+        bare id can still be removed with `DELETE /devices`.)
       content:
         application/json:
           schema:

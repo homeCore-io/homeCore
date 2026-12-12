@@ -481,10 +481,45 @@ pub(crate) fn with_schemas(
         .collect()
 }
 
+/// The 400 for an id that can't be a device: device ids are
+/// `<instance>.<local id>`. Every route that takes one in its path says so
+/// the same way ([`DeviceIdPath`]); a valid id no device has stays 404.
+pub(crate) fn not_a_device_id(id: &str) -> axum::response::Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": format!("{id:?} is not a device id: device ids are <instance>.<local id>")
+        })),
+    )
+        .into_response()
+}
+
+/// A device id from the path (`/devices/{id}`…), refused with
+/// [`not_a_device_id`] when it isn't `<instance>.<local id>`. Put it after
+/// the scope guard, so an unauthenticated caller gets 401, not 400.
+pub struct DeviceIdPath(pub String);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for DeviceIdPath {
+    type Rejection = axum::response::Response;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let Path(id) = Path::<String>::from_request_parts(parts, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        if hc_types::device_id::split(&id).is_none() {
+            return Err(not_a_device_id(&id));
+        }
+        Ok(DeviceIdPath(id))
+    }
+}
+
 pub async fn get_device(
     State(s): State<AppState>,
     _: DevicesRead,
-    Path(id): Path<String>,
+    DeviceIdPath(id): DeviceIdPath,
 ) -> impl IntoResponse {
     match s.store.get_device(&id).await {
         Ok(Some(device)) => (
@@ -536,7 +571,7 @@ const ART_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub async fn device_media_art(
     State(s): State<AppState>,
     _: DevicesRead,
-    Path(id): Path<String>,
+    DeviceIdPath(id): DeviceIdPath,
 ) -> axum::response::Response {
     let err = |code: StatusCode, msg: &str| -> axum::response::Response {
         (code, Json(json!({ "error": msg }))).into_response()
@@ -631,7 +666,7 @@ pub async fn device_media_art(
 pub async fn get_device_schema(
     State(s): State<AppState>,
     _: DevicesRead,
-    Path(id): Path<String>,
+    DeviceIdPath(id): DeviceIdPath,
 ) -> impl IntoResponse {
     match s.store.get_device_schema(&id).await {
         Ok(Some(mut schema)) => {
@@ -664,20 +699,13 @@ pub async fn get_device_schema(
 pub async fn command_device(
     State(s): State<AppState>,
     DevicesCommand(claims): DevicesCommand,
-    Path(id): Path<String>,
+    DeviceIdPath(id): DeviceIdPath,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     // A command to a device homeCore doesn't know went out on MQTT anyway and
     // answered "accepted", so a mistyped id looked like it worked. The spec
-    // has always said 404. An id that can't be a device at all is 400.
-    if hc_types::device_id::split(&id).is_none() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(
-                json!({ "error": format!("{id:?} is not a device id: device ids are <instance>.<local id>") }),
-            ),
-        );
-    }
+    // has always said 404. An id that can't be a device at all is 400
+    // (`DeviceIdPath`).
     let device = match s.store.get_device(&id).await {
         Ok(Some(d)) => d,
         Ok(None) => {
@@ -806,7 +834,7 @@ pub(crate) async fn publish_device_command(
 pub async fn update_device(
     State(s): State<AppState>,
     _: DevicesWrite,
-    Path(id): Path<String>,
+    DeviceIdPath(id): DeviceIdPath,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     match s.store.get_device(&id).await {
@@ -1065,7 +1093,7 @@ pub async fn list_renamed_devices(State(s): State<AppState>, _: DevicesRead) -> 
 pub async fn bring_back_device(
     State(s): State<AppState>,
     _: DevicesWrite,
-    Path(id): Path<String>,
+    DeviceIdPath(id): DeviceIdPath,
 ) -> impl IntoResponse {
     match s.store.unforget_device(&id).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
@@ -1085,7 +1113,7 @@ pub async fn bring_back_device(
 pub async fn delete_device(
     State(s): State<AppState>,
     _: DevicesWrite,
-    Path(id): Path<String>,
+    DeviceIdPath(id): DeviceIdPath,
 ) -> impl IntoResponse {
     let devices_before_delete = match s.store.list_devices().await {
         Ok(devices) => devices,
@@ -1351,7 +1379,7 @@ pub struct HistoryQuery {
 pub async fn device_history(
     State(s): State<AppState>,
     _: DevicesRead,
-    Path(id): Path<String>,
+    DeviceIdPath(id): DeviceIdPath,
     Query(params): Query<HistoryQuery>,
 ) -> impl IntoResponse {
     let now = chrono::Utc::now();
@@ -1985,7 +2013,9 @@ pub async fn delete_glue(
                 .into_response()
         }
     }
-    delete_device(State(s), w, Path(id)).await.into_response()
+    delete_device(State(s), w, DeviceIdPath(id))
+        .await
+        .into_response()
 }
 
 #[cfg(test)]
@@ -10303,7 +10333,7 @@ token = "TOKEN-TWO"
         let resp = update_device(
             State(state.clone()),
             DevicesWrite(whitelist_claims()),
-            Path("keypad_1".to_string()),
+            DeviceIdPath("keypad_1".to_string()),
             Json(json!({ "button_names": { "2": "Overhead", "4": "All Off" } })),
         )
         .await
@@ -10325,7 +10355,7 @@ token = "TOKEN-TWO"
         let resp = update_device(
             State(state.clone()),
             DevicesWrite(whitelist_claims()),
-            Path("keypad_1".to_string()),
+            DeviceIdPath("keypad_1".to_string()),
             Json(json!({ "button_names": { "2": "  " } })),
         )
         .await
@@ -10346,7 +10376,7 @@ token = "TOKEN-TWO"
         let resp = update_device(
             State(state.clone()),
             DevicesWrite(whitelist_claims()),
-            Path("keypad_1".to_string()),
+            DeviceIdPath("keypad_1".to_string()),
             Json(json!({ "button_names": null })),
         )
         .await
@@ -10392,7 +10422,7 @@ token = "TOKEN-TWO"
                 update_device(
                     State(state),
                     DevicesWrite(whitelist_claims()),
-                    Path("door_1".to_string()),
+                    DeviceIdPath("door_1".to_string()),
                     Json(body),
                 )
                 .await
@@ -10462,7 +10492,7 @@ token = "TOKEN-TWO"
         let resp = update_device(
             State(state.clone()),
             DevicesWrite(whitelist_claims()),
-            Path("lamp_1".to_string()),
+            DeviceIdPath("lamp_1".to_string()),
             Json(json!({ "status_icon": "lightbulb" })),
         )
         .await
@@ -10483,7 +10513,7 @@ token = "TOKEN-TWO"
         let clear_resp = update_device(
             State(state.clone()),
             DevicesWrite(whitelist_claims()),
-            Path("lamp_1".to_string()),
+            DeviceIdPath("lamp_1".to_string()),
             Json(json!({ "status_icon": null })),
         )
         .await
@@ -11705,6 +11735,58 @@ mod route_tests {
                 st == StatusCode::NOT_FOUND || st == StatusCode::METHOD_NOT_ALLOWED,
                 "{method} {uri}: {st}"
             );
+        }
+    }
+
+    /// Every route that takes a device id in its path answers a bare one
+    /// (no instance) 400 with the shape, the same way; a valid id no device
+    /// has stays 404.
+    #[tokio::test]
+    async fn device_id_routes_refuse_a_bare_id_with_400() {
+        let (app, token, _s, _dir) = app().await;
+        let routes = [
+            ("GET", "/api/v1/devices/{}", None),
+            ("PATCH", "/api/v1/devices/{}", Some(json!({"name": "x"}))),
+            ("DELETE", "/api/v1/devices/{}", None),
+            (
+                "PATCH",
+                "/api/v1/devices/{}/state",
+                Some(json!({"on": true})),
+            ),
+            ("GET", "/api/v1/devices/{}/history", None),
+            ("GET", "/api/v1/devices/{}/schema", None),
+            ("GET", "/api/v1/devices/{}/media/art", None),
+            ("DELETE", "/api/v1/devices/removed/{}", None),
+            ("GET", "/api/v1/mqtt/devices/{}", None),
+        ];
+        for (method, uri, body) in &routes {
+            let (st, b) = call(
+                &app,
+                &token,
+                method,
+                &uri.replace("{}", "lamp"),
+                body.clone(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{method} {uri}: {b}");
+            let msg = b["error"].as_str().unwrap_or_default();
+            assert!(msg.contains("<instance>.<local id>"), "{method} {uri}: {b}");
+        }
+        for (method, uri, body) in &routes {
+            // An unknown device simply has no history; the profiles route
+            // needs a profiles folder this state has none of.
+            if uri.ends_with("/history") || uri.contains("/mqtt/") {
+                continue;
+            }
+            let (st, b) = call(
+                &app,
+                &token,
+                method,
+                &uri.replace("{}", "test.nothing"),
+                body.clone(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "{method} {uri}: {b}");
         }
     }
 }
