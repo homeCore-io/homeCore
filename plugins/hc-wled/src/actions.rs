@@ -235,14 +235,23 @@ async fn catalogue(host: &str) -> anyhow::Result<Value> {
         client.get_json("/json/palettes"),
     );
     let names = names?;
-    let meta = meta.unwrap_or(Value::Array(vec![]));
+    // Without these (older firmware has neither) the catalogue still names
+    // every effect and palette, only without their controls and colours.
+    let meta = meta.unwrap_or_else(|e| {
+        warn!(host, error = %e, "no effect controls (/json/fxdata) in the catalogue");
+        Value::Array(vec![])
+    });
     let pal_names = pal_names?;
     // Palette colours come a page at a time; `m` says how many pages.
     let mut colours = serde_json::Map::new();
     let mut page = 0;
     loop {
-        let Ok(p) = client.get_json(&format!("/json/palx?page={page}")).await else {
-            break;
+        let p = match client.get_json(&format!("/json/palx?page={page}")).await {
+            Ok(p) => p,
+            Err(e) => {
+                warn!(host, page, error = %e, "palette colours stop short in the catalogue");
+                break;
+            }
         };
         if let Some(o) = p.get("p").and_then(Value::as_object) {
             colours.extend(o.clone());
@@ -272,7 +281,10 @@ async fn catalogue(host: &str) -> anyhow::Result<Value> {
             ))
         })
         .collect();
-    let (ver, _, _) = firmware::identify(host).await.unwrap_or_default();
+    let (ver, _, _) = firmware::identify(host).await.unwrap_or_else(|e| {
+        warn!(host, error = %e, "the catalogue doesn't say which firmware it is from");
+        Default::default()
+    });
     Ok(json!({
         "firmware": ver,
         "fetched_at": chrono::Utc::now().to_rfc3339(),
