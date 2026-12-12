@@ -43,7 +43,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio::time::Instant;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 /// How long the controller listens for a device to add.
 pub const INCLUSION_WINDOW: Duration = Duration::from_secs(240);
@@ -285,15 +285,44 @@ async fn answer_or_cancel(ctx: &StreamContext) -> Option<Value> {
     }
 }
 
-async fn stop_inclusion(s: &Shared) {
-    let _ = s
+/// Tell the controller to stop listening (`controller.stop_inclusion`, …).
+/// A refusal is logged and said on the stream as a warning, so a controller
+/// left listening is not a secret.
+async fn stop(ctx: &StreamContext, s: &Shared, command: &str, doing: &str) {
+    if let Err(e) = s
         .client
-        .request(
-            json!({ "command": "controller.stop_inclusion" }),
-            Duration::from_secs(10),
-        )
-        .await;
+        .request(json!({ "command": command }), Duration::from_secs(10))
+        .await
+    {
+        warn!(command, error = %e, "The controller was not told to stop");
+        if let Err(e2) = ctx
+            .warning(
+                format!("The controller may still be {doing}: it was not told to stop ({e})"),
+                None,
+            )
+            .await
+        {
+            warn!(error = %e2, "Could not say so on the stream");
+        }
+    }
 }
+
+async fn stop_inclusion(ctx: &StreamContext, s: &Shared) {
+    stop(
+        ctx,
+        s,
+        "controller.stop_inclusion",
+        "listening for a device",
+    )
+    .await;
+}
+
+/// The connection to Z-Wave JS went while a stream waited on its events,
+/// which then stop coming with no word. Said at once, instead of waiting
+/// out the action's whole time.
+const LOST: &str = "The connection to Z-Wave JS was lost, so this can't be followed any \
+                    further. The plugin page shows the network as it is once the \
+                    connection is back.";
 
 /// zwave-js `InclusionStrategy` numbers.
 const STRATEGY_DEFAULT: u8 = 0;
@@ -394,17 +423,26 @@ async fn include_node(ctx: StreamContext, params: Value, s: Arc<Shared>) -> Resu
         tokio::select! {
             biased;
             _ = ctx.wait_canceled() => {
-                stop_inclusion(&s).await;
+                stop_inclusion(&ctx, &s).await;
                 return ctx.canceled().await;
             }
             _ = tokio::time::sleep_until(deadline), if added.is_none() => {
-                stop_inclusion(&s).await;
+                stop_inclusion(&ctx, &s).await;
                 return ctx.error("No device was found in 4 minutes. Put it in pairing mode near the controller and try again.").await;
+            }
+            _ = s.client.lost() => {
+                return ctx.error(match added {
+                    Some(n) => format!("{LOST} Node {n} was added; it is published once its interview is done."),
+                    None => LOST.to_string(),
+                }).await;
             }
             ev = events.recv() => {
                 let ev = match ev {
                     Ok(ev) => ev,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                        warn!(missed, "Adding a device: some of the controller's news was missed");
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Closed) => {
                         return ctx.error("The plugin stopped listening to the controller").await;
                     }
@@ -442,7 +480,7 @@ async fn include_node(ctx: StreamContext, params: Value, s: Arc<Shared>) -> Resu
                         )
                         .await?;
                         let Some(resp) = answer_or_cancel(&ctx).await else {
-                            stop_inclusion(&s).await;
+                            stop_inclusion(&ctx, &s).await;
                             return ctx.canceled().await;
                         };
                         let answer = resp.get("grant").and_then(Value::as_str).unwrap_or("strongest");
@@ -451,7 +489,7 @@ async fn include_node(ctx: StreamContext, params: Value, s: Arc<Shared>) -> Resu
                             match resp.get("pin").and_then(Value::as_str).map(str::trim) {
                                 Some(p) if valid_pin(p) => pin = Some(p.to_string()),
                                 _ => {
-                                    stop_inclusion(&s).await;
+                                    stop_inclusion(&ctx, &s).await;
                                     return ctx.error("The PIN is the five digits printed first on the device's label").await;
                                 }
                             }
@@ -488,7 +526,7 @@ async fn include_node(ctx: StreamContext, params: Value, s: Arc<Shared>) -> Resu
                                 )
                                 .await?;
                                 let Some(resp) = answer_or_cancel(&ctx).await else {
-                                    stop_inclusion(&s).await;
+                                    stop_inclusion(&ctx, &s).await;
                                     return ctx.canceled().await;
                                 };
                                 resp.get("pin").and_then(Value::as_str).unwrap_or_default().trim().to_string()
@@ -691,14 +729,13 @@ async fn exclude_node(ctx: StreamContext, _params: Value, s: Arc<Shared>) -> Res
         Ok(_) => {}
         Err(e) => return ctx.error(e.message).await,
     }
-    let stop = |s: Arc<Shared>| async move {
-        let _ = s
-            .client
-            .request(
-                json!({ "command": "controller.stop_exclusion" }),
-                Duration::from_secs(10),
-            )
-            .await;
+    let stop_exclusion = || {
+        stop(
+            &ctx,
+            &s,
+            "controller.stop_exclusion",
+            "listening for a device to remove",
+        )
     };
     ctx.progress(
         Some(5),
@@ -711,17 +748,21 @@ async fn exclude_node(ctx: StreamContext, _params: Value, s: Arc<Shared>) -> Res
         tokio::select! {
             biased;
             _ = ctx.wait_canceled() => {
-                stop(s.clone()).await;
+                stop_exclusion().await;
                 return ctx.canceled().await;
             }
             _ = tokio::time::sleep_until(deadline) => {
-                stop(s.clone()).await;
+                stop_exclusion().await;
                 return ctx.error("Nothing was removed in a minute. Press the device's pairing button while this is waiting.").await;
             }
+            _ = s.client.lost() => return ctx.error(LOST).await,
             ev = events.recv() => {
                 let ev = match ev {
                     Ok(ev) => ev,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                        warn!(missed, "Removing a device: some of the controller's news was missed");
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Closed) => return ctx.error("The plugin stopped listening to the controller").await,
                 };
                 match ev {
@@ -773,14 +814,47 @@ async fn rebuild_routes(ctx: StreamContext, _params: Value, s: Arc<Shared>) -> R
         tokio::select! {
             biased;
             _ = ctx.wait_canceled() => {
-                let _ = s.client.request(json!({ "command": "controller.stop_rebuilding_routes" }), Duration::from_secs(10)).await;
-                s.net().rebuilding = false;
+                match s.client.request(json!({ "command": "controller.stop_rebuilding_routes" }), Duration::from_secs(10)).await {
+                    Ok(_) => s.net().rebuilding = false,
+                    // Still rebuilding, as far as anyone knows: the page
+                    // keeps saying so.
+                    Err(e) => {
+                        warn!(error = %e, "The controller was not told to stop rebuilding routes");
+                        ctx.warning(format!("The controller may still be rebuilding routes: it was not told to stop ({e})"), None).await?;
+                    }
+                }
                 return ctx.canceled().await;
+            }
+            // It used to wait out the action's 30 minutes for events that
+            // stopped with the connection.
+            _ = s.client.lost() => {
+                return ctx.error(format!("{LOST} The controller may still be rebuilding routes.")).await;
             }
             ev = events.recv() => {
                 let ev = match ev {
                     Ok(ev) => ev,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                        warn!(missed, "Rebuilding routes: some progress was missed");
+                        // The end may have been among what was missed; the
+                        // network's own record of it is not.
+                        let (rebuilding, progress) = {
+                            let net = s.net();
+                            (net.rebuilding, net.rebuild_progress.clone())
+                        };
+                        if !rebuilding {
+                            let result = json!(progress);
+                            let counts = |state: &str| progress.values().filter(|v| *v == state).count();
+                            return ctx
+                                .complete(json!({
+                                    "done": counts("done"),
+                                    "failed": counts("failed"),
+                                    "skipped": counts("skipped"),
+                                    "result": result,
+                                }))
+                                .await;
+                        }
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Closed) => return ctx.error("The plugin stopped listening to the controller").await,
                 };
                 match ev {

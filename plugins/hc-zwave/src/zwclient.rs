@@ -192,6 +192,21 @@ impl ZwClient {
         .unwrap_or(false)
     }
 
+    /// Resolves once the connection is not ready — at once if it is not now.
+    /// For anything that waits on Z-Wave JS's events, which stop with no word
+    /// when the connection goes.
+    pub async fn lost(&self) {
+        let mut rx = self.inner.ready.subscribe();
+        loop {
+            if !*rx.borrow_and_update() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     /// Send a command once the connection is ready, and wait for its answer.
     pub async fn request(&self, cmd: Value, timeout: Duration) -> Result<Value, ZwError> {
         if !self.is_ready() {
@@ -735,6 +750,28 @@ mod tests {
         assert!(!c.wait_ready(Duration::from_millis(50)).await);
         c.set_ready(true);
         assert!(c.wait_ready(Duration::from_millis(50)).await);
+    }
+
+    /// `lost` is how a stream waiting on events (rebuilding routes, adding
+    /// a device) learns the connection went — it used to wait out its whole
+    /// time, 30 minutes for a rebuild.
+    #[tokio::test]
+    async fn lost_resolves_when_the_connection_goes() {
+        let c = ZwClient::new();
+        // Not connected now: at once.
+        tokio::time::timeout(Duration::from_millis(100), c.lost())
+            .await
+            .expect("not connected is lost");
+        c.set_ready(true);
+        let c2 = c.clone();
+        let waiting = tokio::spawn(async move { c2.lost().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+        c.set_ready(false);
+        tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("noticed")
+            .unwrap();
     }
 
     /// An answer reaches the caller it belongs to, and only that one.
