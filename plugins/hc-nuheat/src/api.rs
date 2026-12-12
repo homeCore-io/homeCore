@@ -334,7 +334,11 @@ impl NuHeatApi {
                 });
             return Err(ApiError::RateLimited { retry_after });
         }
-        let body = response.text().await.unwrap_or_default();
+        // An answer cut off part way is a failed call, not an empty body.
+        let body = response
+            .text()
+            .await
+            .map_err(|e| ApiError::Transport(e.to_string()))?;
         if !status.is_success() {
             return Err(ApiError::Api {
                 status: status.as_u16(),

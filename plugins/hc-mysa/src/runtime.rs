@@ -709,8 +709,10 @@ impl Runtime {
                 },
                 s,
             ))),
+            // The write was taken; only the read-back failed. The next poll
+            // publishes the truth.
             Err(e) => {
-                debug!(device_id, error = %e, "Could not read back after a command");
+                warn!(device_id, error = %e, "Could not read back after a command");
                 Ok(None)
             }
         }

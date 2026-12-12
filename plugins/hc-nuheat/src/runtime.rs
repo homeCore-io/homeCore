@@ -550,7 +550,7 @@ impl Runtime {
             .publish_command_result(device_id, &said)
             .await
         {
-            debug!(device_id, error = %e, "Could not publish the command result");
+            warn!(device_id, error = %e, "Could not publish the command result");
         }
     }
 
@@ -699,7 +699,7 @@ impl Runtime {
             // The write succeeded; only the read-back did not. The next poll
             // publishes the truth, so this is a log line and not a notice.
             Err(e) => {
-                debug!(device_id, error = %e, "Could not read back after a command");
+                warn!(device_id, error = %e, "Could not read back after a command");
                 Ok(None)
             }
         }
