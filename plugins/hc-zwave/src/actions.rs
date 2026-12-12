@@ -315,6 +315,11 @@ async fn get_config_params(s: &Shared, node_id: u32, refresh: bool) -> Value {
         {
             return err(e);
         }
+        // The values it read arrive as events ahead of the answer, but are
+        // handled after it: wait for them, or the answer is the old values.
+        if let Err(e) = s.client.caught_up(REQUEST_TIMEOUT).await {
+            return err(format!("The settings were read, but not taken in: {e}"));
+        }
     }
     match s.node(node_id) {
         Some(n) => ok(json!({ "device_id": s.device_id(node_id), "params": config_params(&n) })),

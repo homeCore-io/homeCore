@@ -90,6 +90,8 @@ struct Inner {
     out: Mutex<Option<(u64, mpsc::UnboundedSender<Message>)>>,
     generation: std::sync::atomic::AtomicU64,
     pending: Mutex<Pending>,
+    /// The live connection's event queue, with its number, for barriers.
+    events: Mutex<Option<(u64, mpsc::UnboundedSender<Incoming>)>>,
     /// Connected and past the handshake: device commands may go.
     ready: watch::Sender<bool>,
     /// How often to ping, and how long silence means the connection is gone.
@@ -117,6 +119,9 @@ pub enum Incoming {
     Event(RawEvent),
     /// The connection ended; why, in words that carry no frame content.
     Closed(String),
+    /// Answer once every event before it has been handled: see
+    /// [`ZwClient::caught_up`].
+    Barrier(oneshot::Sender<()>),
 }
 
 /// One live connection.
@@ -149,6 +154,7 @@ impl ZwClient {
             inner: Arc::new(Inner {
                 out: Mutex::new(None),
                 pending: Mutex::new(HashMap::new()),
+                events: Mutex::new(None),
                 generation: std::sync::atomic::AtomicU64::new(0),
                 ready,
                 ping_every,
@@ -233,6 +239,40 @@ impl ZwClient {
         }
     }
 
+    /// Wait until every event that arrived before now has been handled.
+    ///
+    /// An answer reaches its caller at once, but the events that came before
+    /// it on the wire — the values a refresh read, say — wait their turn in
+    /// the session's queue. A caller that reads what the plugin knows right
+    /// after an answer calls this first, or it reads it from before.
+    ///
+    /// Never call it from the session's own event handling: it waits for
+    /// that very loop.
+    pub async fn caught_up(&self, limit: Duration) -> Result<(), ZwError> {
+        let (tx, rx) = oneshot::channel();
+        let queued = self
+            .inner
+            .events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|(_, events)| events.send(Incoming::Barrier(tx)).is_ok());
+        if !queued {
+            return Err(ZwError::not_connected());
+        }
+        match tokio::time::timeout(limit, rx).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(ZwError::new(
+                "disconnected",
+                "the connection to Z-Wave JS closed before its news was read",
+            )),
+            Err(_) => Err(ZwError::new(
+                "timeout",
+                format!("Z-Wave JS's news was not read within {} s", limit.as_secs()),
+            )),
+        }
+    }
+
     fn forget(&self, id: &str) {
         self.inner
             .pending
@@ -262,6 +302,12 @@ impl ZwClient {
             match out.as_ref() {
                 Some((g, _)) if *g != generation => return,
                 _ => *out = None,
+            }
+        }
+        {
+            let mut events = self.inner.events.lock().unwrap_or_else(|e| e.into_inner());
+            if events.as_ref().is_some_and(|(g, _)| *g == generation) {
+                *events = None;
             }
         }
         self.set_ready(false);
@@ -297,6 +343,8 @@ impl ZwClient {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
         *self.inner.out.lock().unwrap_or_else(|e| e.into_inner()) = Some((generation, out_tx));
+        *self.inner.events.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((generation, in_tx.clone()));
 
         let me = self.clone();
         tokio::spawn(async move {
@@ -596,6 +644,72 @@ mod tests {
         assert!(why.contains("nothing heard"), "{why}");
         assert!(t.elapsed() < Duration::from_secs(3));
         assert!(!c.is_ready());
+    }
+
+    /// The events a request's answer followed on the wire are queued ahead
+    /// of a barrier made once the answer is in: `caught_up` returns only
+    /// after they are handled (`get_config_params` with `refresh` read its
+    /// answer from before the values it had just read).
+    #[tokio::test]
+    async fn caught_up_waits_for_the_events_before_an_answer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            ws.send(Message::Text(
+                json!({ "type": "version", "driverVersion": "x", "serverVersion": "y",
+                        "minSchemaVersion": 0, "maxSchemaVersion": 40 })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(t))) = ws.next().await {
+                let req: Value = serde_json::from_str(&t).unwrap();
+                let event = json!({ "type": "event", "event": {
+                    "source": "node", "event": "value updated", "nodeId": 4,
+                    "args": { "commandClass": 112, "endpoint": 0, "property": 3, "newValue": 7 }
+                }});
+                ws.send(Message::Text(event.to_string().into()))
+                    .await
+                    .unwrap();
+                let answer = json!({ "type": "result", "success": true,
+                                     "messageId": req["messageId"], "result": {} });
+                ws.send(Message::Text(answer.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        });
+        let c = ZwClient::new();
+        let mut session = c.open(&format!("ws://{addr}")).await.unwrap();
+        c.set_ready(true);
+        c.request(
+            json!({ "command": "node.refresh_cc_values" }),
+            REQUEST_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        let c2 = c.clone();
+        let barrier = tokio::spawn(async move { c2.caught_up(Duration::from_secs(5)).await });
+        // The session loop's view: the event, then the barrier.
+        let first = session.incoming.recv().await.unwrap();
+        assert!(matches!(first, Incoming::Event(_)), "{first:?}");
+        assert!(!barrier.is_finished());
+        match session.incoming.recv().await.unwrap() {
+            Incoming::Barrier(done) => done.send(()).unwrap(),
+            other => panic!("expected the barrier, got {other:?}"),
+        }
+        barrier.await.unwrap().unwrap();
+        // With no connection, it says so rather than waiting.
+        assert_eq!(
+            ZwClient::new()
+                .caught_up(Duration::from_secs(1))
+                .await
+                .unwrap_err()
+                .code,
+            "not_connected"
+        );
     }
 
     /// A server that never says which version it is fails the connection.

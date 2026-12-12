@@ -677,6 +677,11 @@ async fn session(s: &Arc<Shared>, polled: &mut bool) -> Result<String> {
         match session.incoming.recv().await {
             Some(Incoming::Event(ev)) => on_event(s, ev).await,
             Some(Incoming::Closed(why)) => return Ok(why),
+            // Whoever asked has gone if this fails (it gave up waiting):
+            // nothing to tell.
+            Some(Incoming::Barrier(done)) => {
+                let _ = done.send(());
+            }
             None => return Ok("the connection ended".into()),
         }
     }
