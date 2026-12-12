@@ -343,13 +343,7 @@ async fn try_start(
     // --- Register scenes with homeCore ---------------------------------------
     for scene in &scenes {
         if let Err(e) = publisher
-            .register_device_full(
-                &scene.hc_id,
-                &scene.config.name,
-                Some("scene"),
-                None,
-                None,
-            )
+            .register_device_full(&scene.hc_id, &scene.config.name, Some("scene"), None, None)
             .await
         {
             warn!(hc_id = %scene.hc_id, error = %e, "Failed to register scene");

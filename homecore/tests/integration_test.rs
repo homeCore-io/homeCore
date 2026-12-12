@@ -3,8 +3,8 @@
 //! Scenario:
 //! 1. Start the embedded broker on a random port.
 //! 2. Start the state bridge + rule engine wired to a temp state store.
-//! 3. Create a rule: when `test_light` attribute `on` changes → publish cmd.
-//! 4. Publish `homecore/devices/test_light/state` → `{"on":true}`.
+//! 3. Create a rule: when `test.light` attribute `on` changes → publish cmd.
+//! 4. Publish `homecore/devices/test/light/state` → `{"on":true}`.
 //! 5. Assert `DeviceStateChanged` and `RuleFired` arrive on the bus.
 
 use anyhow::Result;
@@ -42,7 +42,7 @@ async fn a_rules_second_trigger_fires_it() -> Result<()> {
 
 fn light_trigger() -> Trigger {
     Trigger::DeviceStateChanged {
-        device_id: "test_light".into(),
+        device_id: "test.light".into(),
         device_ids: vec![],
         attribute: Some("on".into()),
         to: None,
@@ -77,7 +77,7 @@ async fn light_fires_rule(trigger: Trigger, triggers: Vec<Trigger>) -> Result<()
     let _ = std::fs::remove_file(&history_db);
     let store = StateStore::open(&state_db, &history_db).await?;
 
-    // 3. Rule: DeviceStateChanged on test_light.on → PublishMqtt cmd.
+    // 3. Rule: DeviceStateChanged on test.light.on → PublishMqtt cmd.
     let rule = Rule {
         id: Uuid::new_v4(),
         name: "test_rule".into(),
@@ -90,7 +90,7 @@ async fn light_fires_rule(trigger: Trigger, triggers: Vec<Trigger>) -> Result<()
         actions: vec![RuleAction {
             enabled: true,
             action: Action::PublishMqtt {
-                topic: "homecore/devices/test_light/cmd".into(),
+                topic: "homecore/devices/test/light/cmd".into(),
                 payload: r#"{"action":"toggle_confirmed"}"#.into(),
                 retain: false,
             },
@@ -172,7 +172,7 @@ async fn light_fires_rule(trigger: Trigger, triggers: Vec<Trigger>) -> Result<()
     // 7. Publish device state.
     virt_client
         .publish(
-            "homecore/devices/test_light/state",
+            "homecore/devices/test/light/state",
             QoS::AtLeastOnce,
             false,
             json!({"on": true}).to_string().as_bytes(),
@@ -186,7 +186,7 @@ async fn light_fires_rule(trigger: Trigger, triggers: Vec<Trigger>) -> Result<()
     let result = timeout(Duration::from_secs(8), async {
         loop {
             match bus_rx.recv().await {
-                Ok(Event::DeviceStateChanged { device_id, .. }) if device_id == "test_light" => {
+                Ok(Event::DeviceStateChanged { device_id, .. }) if device_id == "test.light" => {
                     saw_state_changed = true;
                 }
                 Ok(Event::RuleFired { rule_name, .. }) if rule_name == "test_rule" => {

@@ -123,7 +123,7 @@ async fn a_tasmota_through_its_profile_is_a_device_that_obeys() -> Result<()> {
     eventually("the plug becoming a typed device that is on", || {
         let store = store.clone();
         async move {
-            Ok(store.get_device("tasmota_plug").await?.is_some_and(|d| {
+            Ok(store.get_device("tasmota.plug").await?.is_some_and(|d| {
                 d.device_type.as_deref() == Some("switch")
                     && d.available
                     && d.attributes.get("on") == Some(&serde_json::json!(true))
@@ -131,10 +131,10 @@ async fn a_tasmota_through_its_profile_is_a_device_that_obeys() -> Result<()> {
         }
     })
     .await?;
-    let plug_device = store.get_device("tasmota_plug").await?.unwrap();
+    let plug_device = store.get_device("tasmota.plug").await?.unwrap();
     assert_eq!(plug_device.plugin_id, "tasmota");
     let schema = store
-        .get_device_schema("tasmota_plug")
+        .get_device_schema("tasmota.plug")
         .await?
         .expect("the switch schema from the catalog");
     assert!(
@@ -145,7 +145,7 @@ async fn a_tasmota_through_its_profile_is_a_device_that_obeys() -> Result<()> {
     // A command from homeCore reaches the plug, in Tasmota's words.
     publish
         .publish(
-            "homecore/devices/tasmota_plug/cmd",
+            "homecore/devices/tasmota/plug/cmd",
             br#"{"on":false}"#.to_vec(),
         )
         .await?;
@@ -181,7 +181,7 @@ async fn a_tasmota_through_its_profile_is_a_device_that_obeys() -> Result<()> {
         let store = store.clone();
         async move {
             Ok(store
-                .get_device("tasmota_plug")
+                .get_device("tasmota.plug")
                 .await?
                 .is_some_and(|d| !d.available))
         }

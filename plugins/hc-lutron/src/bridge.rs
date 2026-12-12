@@ -1311,13 +1311,7 @@ impl Bridge {
         for scene in &self.scenes {
             if let Err(e) = self
                 .publisher
-                .register_device_full(
-                    &scene.hc_id,
-                    &scene.config.name,
-                    Some("scene"),
-                    None,
-                    None,
-                )
+                .register_device_full(&scene.hc_id, &scene.config.name, Some("scene"), None, None)
                 .await
             {
                 warn!(hc_id = %scene.hc_id, error = %e, "Failed to re-register scene");

@@ -13,7 +13,7 @@ fn local_only() -> Vec<ipnet::IpNet> {
     vec!["127.0.0.1/32".parse().unwrap()]
 }
 
-const PLUGS: &str = "# My plugs.\n[ecosystem]\nname = \"plugs\"\nprefix = \"plug_\"\n\n\
+const PLUGS: &str = "# My plugs.\n[ecosystem]\nname = \"plugs\"\n\n\
     [[ecosystem.state_topics]]\npattern = \"plugs/{device}/power\"\nattribute = \"on\"\n";
 
 #[tokio::test]
@@ -51,7 +51,7 @@ async fn an_admin_sees_the_profiles_adds_the_catalog_and_types_a_device() {
     // Without the catalog, a type can't be given.
     let r = http
         .patch(format!("{base}/mqtt/profiles/plugs/devices"))
-        .json(&json!({ "changes": [{ "device_id": "plug_kettle", "device_type": "switch" }] }))
+        .json(&json!({ "changes": [{ "device_id": "plugs.kettle", "device_type": "switch" }] }))
         .send()
         .await
         .unwrap();
@@ -89,21 +89,21 @@ async fn an_admin_sees_the_profiles_adds_the_catalog_and_types_a_device() {
     // A type the catalog doesn't have changes nothing; one it has is written.
     let r = http
         .patch(format!("{base}/mqtt/profiles/plugs/devices"))
-        .json(&json!({ "changes": [{ "device_id": "plug_kettle", "device_type": "teapot" }] }))
+        .json(&json!({ "changes": [{ "device_id": "plugs.kettle", "device_type": "teapot" }] }))
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     let r = http
         .patch(format!("{base}/mqtt/profiles/plugs/devices"))
-        .json(&json!({ "changes": [{ "device_id": "plug_kettle", "device_type": "switch", "name": "Kettle" }] }))
+        .json(&json!({ "changes": [{ "device_id": "plugs.kettle", "device_type": "switch", "name": "Kettle" }] }))
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     let text = std::fs::read_to_string(folder.join("plugs.toml")).unwrap();
     assert!(text.starts_with("# My plugs."));
-    assert!(text.contains("[ecosystem.devices.plug_kettle]"), "{text}");
+    assert!(text.contains("[ecosystem.devices.kettle]"), "{text}");
     assert!(text.contains("device_type = \"switch\""), "{text}");
 
     let p: Value = http
@@ -207,7 +207,7 @@ async fn an_admin_turns_ecosystems_on_and_off_edits_tries_and_makes_logins() {
         .await
         .unwrap();
     assert_eq!(t["kind"], "state", "{t}");
-    assert_eq!(t["device_id"], "tasmota_plug");
+    assert_eq!(t["device_id"], "tasmota.plug");
     assert_eq!(t["device_type"], "switch");
 
     // Off keeps it; on brings it back with the change.

@@ -214,7 +214,12 @@ async fn try_start(
     let scenes: Vec<SceneEntry> = cfg
         .scenes
         .iter()
-        .map(|s| Ok(SceneEntry::new(s.clone(), publisher.device_id(&s.local_id())?)))
+        .map(|s| {
+            Ok(SceneEntry::new(
+                s.clone(),
+                publisher.device_id(&s.local_id())?,
+            ))
+        })
         .collect::<Result<_>>()?;
 
     // What the page lists, from the settings: each device's kind and each
