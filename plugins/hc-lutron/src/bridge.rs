@@ -114,6 +114,8 @@ pub struct Bridge {
     hold_timers: HashMap<(u32, u32), (u64, oneshot::Sender<()>)>,
     /// Presses counted, so a hold timer names the press it belongs to.
     presses: u64,
+    /// Buttons pressed (or held) and not yet released: (keypad, button).
+    down: std::collections::HashSet<(u32, u32)>,
     /// Fences sent and not yet answered, oldest first.
     fences: std::collections::VecDeque<Fence>,
     publisher: DevicePublisher,
@@ -179,6 +181,7 @@ impl Bridge {
             hc_to_tc,
             hold_timers: HashMap::new(),
             presses: 0,
+            down: std::collections::HashSet::new(),
             fences: std::collections::VecDeque::new(),
             publisher,
             lutron_cfg,
@@ -269,6 +272,7 @@ impl Bridge {
                     }
                     // Cancel any pending hold timers before reconnecting
                     self.hold_timers.clear();
+                    self.let_go_of_buttons().await;
                     if self.wait_refusing(backoff, &mut homecore_rx).await {
                         info!("Bridge shutting down");
                         return;
@@ -410,6 +414,27 @@ impl Bridge {
         };
         if let Err(e) = self.publisher.publish_state_partial(&hc_id, &patch).await {
             warn!(hc_id, error = %e, "Failed to put back the state of a refused command");
+        }
+    }
+
+    /// The session ended with buttons down. Their release, if it came, went
+    /// with the connection, so each would read "press" (or "hold") for good.
+    /// Each goes back to `release` in its `button_N` — the state only, not
+    /// the `released` event: nobody saw it let go, and a release automation
+    /// should not run for a release that did not happen.
+    async fn let_go_of_buttons(&mut self) {
+        let mut down: Vec<(u32, u32)> = self.down.drain().collect();
+        down.sort_unstable();
+        for (keypad, button) in down {
+            let Some(dev) = self.devices.get(&keypad) else {
+                continue;
+            };
+            let hc_id = dev.hc_id.clone();
+            warn!(hc_id, button, "A button was down when the session ended; shown released");
+            let patch = serde_json::json!({ format!("button_{button}"): "release" });
+            if let Err(e) = self.publisher.publish_state_partial(&hc_id, &patch).await {
+                warn!(hc_id, error = %e, "Failed to publish a button's release");
+            }
         }
     }
 
@@ -759,6 +784,7 @@ impl Bridge {
                 });
                 let _ = self.publisher.publish_state_partial(&hc_id, &patch).await;
                 self.clear_button_event(&hc_id, "pushed").await;
+                self.down.insert((integration_id, component));
 
                 // Start software hold timer (fires if button is not released within threshold)
                 let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
@@ -779,6 +805,7 @@ impl Bridge {
             }
 
             DeviceAction::Release => {
+                self.down.remove(&(integration_id, component));
                 // Cancel hold timer (press was short)
                 if let Some((_, cancel)) = self.hold_timers.remove(&(integration_id, component)) {
                     let _ = cancel.send(());
@@ -790,6 +817,7 @@ impl Bridge {
             }
 
             DeviceAction::DoubleClick => {
+                self.down.remove(&(integration_id, component));
                 // Cancel any pending hold timer
                 if let Some((_, cancel)) = self.hold_timers.remove(&(integration_id, component)) {
                     let _ = cancel.send(());
@@ -1934,6 +1962,45 @@ mod session_tests {
         for k in ["pushed", "held", "released", "double_tapped"] {
             assert!(schema["attributes"].get(k).is_some(), "{k}");
         }
+    }
+
+    /// **A button pressed for good.** A press whose release went with the
+    /// connection left `button_2` reading "press" until it was next touched.
+    /// It is put back to `release` — without the `released` event, since
+    /// nobody saw it let go.
+    #[tokio::test]
+    async fn a_button_down_when_the_session_ends_is_shown_released() {
+        let mut r = repeater(0).await;
+        let mut keypad = device(72, "Hall keypad", DeviceKind::Keypad);
+        keypad.all_buttons = vec![1, 2, 3];
+        let (b, published, ids) = bridge("plugin.lutron-letgo", r.port, vec![keypad]).await;
+        let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (_learned_tx, learned_rx) = mpsc::unbounded_channel();
+        tokio::spawn(b.run(cmd_rx, learned_rx));
+        let session = tokio::time::timeout(Duration::from_secs(5), r.logins.recv())
+            .await
+            .expect("it connects")
+            .unwrap();
+        session.send("~DEVICE,72,2,3\r\n").unwrap();
+        let partials = |p: &Published| p.json_on(&ids[0], "state/partial");
+        assert!(
+            published
+                .until(3, |p| partials(p).iter().any(|v| v["button_2"] == "press"))
+                .await
+        );
+        drop(session);
+        assert!(
+            published
+                .until(3, |p| partials(p).last().map(|v| v["button_2"].clone())
+                    == Some(json!("release")))
+                .await,
+            "{:?}",
+            partials(&published)
+        );
+        assert!(
+            !partials(&published).iter().any(|v| v["released"] == 2),
+            "no release event for a release nobody saw"
+        );
     }
 
     /// **A hold after the release.** A hold timer that ran out while the
