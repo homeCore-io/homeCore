@@ -203,11 +203,16 @@ pub async fn refuse_command(publisher: &DevicePublisher, device_id: &str) {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_command_is_refused_as_read_only() {
-        let r = serde_json::to_value(super::command_refusal()).unwrap();
-        assert_eq!(r["ok"], false, "{r}");
-        assert_eq!(r["code"], "read_only", "{r}");
+    /// A command for a sensor is answered at once on its `cmd/result`:
+    /// failed, `read_only` — never left for homeCore to time out.
+    #[tokio::test]
+    async fn a_command_is_refused_as_read_only() {
+        let (publisher, recorder) = DevicePublisher::recording("plugin.ecowitt");
+        super::refuse_command(&publisher, "ecowitt.temp_1").await;
+        let results = recorder.published_on("homecore/devices/ecowitt/temp_1/cmd/result");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0]["ok"], false, "{}", results[0]);
+        assert_eq!(results[0]["code"], "read_only", "{}", results[0]);
     }
 
     use super::*;
