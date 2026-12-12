@@ -8,6 +8,7 @@
 //! - `config/homecore.toml` — main config file (if present)
 //! - `config/modes.toml`    — modes config (if present)
 //! - `config/mode_definitions.json` — criteria-mode definitions (if present)
+//! - `config/glue.toml`     — virtual devices (if present)
 //! - `rules/*.ron`          — all rule files (if present)
 //! - `plugins/<plugin_id>/config.toml` — each registered plugin's config
 //!   file (if present). Plugin IDs are used as the archive key so a
@@ -19,7 +20,8 @@
 //! Not included: the audit log (`audit.db`), which records what happened to
 //! the house rather than what the house is.
 //!
-//! The archive is streamed as `application/zip` with a timestamped filename.
+//! The archive is written to a file (never held in memory: the history can be
+//! gigabytes) and streamed as `application/zip` with a timestamped filename.
 //! Requires Admin role.
 //!
 //! ## Restore (`POST /system/restore`)
@@ -54,7 +56,7 @@ use axum::{
 };
 use chrono::Utc;
 use serde_json::json;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 use zip::{write::SimpleFileOptions, ZipWriter};
@@ -71,6 +73,10 @@ pub struct BackupPaths {
     /// on a large house copying it takes minutes.
     pub with_history: bool,
     pub config_path: PathBuf,
+    /// The folder `modes.toml`, `mode_definitions.json` and `glue.toml` live
+    /// in (`<base>/config`). Not `config_path`'s folder: `--config` can put
+    /// homecore.toml somewhere else, and these stay where they were.
+    pub config_dir: PathBuf,
     pub rules_dir: PathBuf,
     /// One entry per registered plugin. On backup, each entry's file is
     /// archived under `plugins/<id>/config.toml`; on restore, the
@@ -139,14 +145,41 @@ async fn flush_for_backup(store: &hc_state::StateStore) {
     }
 }
 
+/// Write a backup to `dest`, streamed (nothing is held whole in memory), by
+/// way of a `.part` file beside it that is renamed into place when complete
+/// and removed if anything fails. Its size in bytes.
+pub fn write_backup_file(paths: &BackupPaths, dest: &Path) -> anyhow::Result<u64> {
+    let name = dest
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("{} is not a file name", dest.display()))?;
+    let mut part_name = std::ffi::OsString::from(".");
+    part_name.push(name);
+    part_name.push(".part");
+    let tmp = dest.with_file_name(part_name);
+    let written = (|| -> anyhow::Result<u64> {
+        let file = std::fs::File::create(&tmp)
+            .map_err(|e| anyhow::anyhow!("failed to create {}: {e}", tmp.display()))?;
+        let file = build_zip_to(paths, std::io::BufWriter::new(file))?
+            .into_inner()
+            .map_err(|e| anyhow::anyhow!("failed to write {}: {}", tmp.display(), e.error()))?;
+        file.sync_all()?;
+        let len = file.metadata()?.len();
+        std::fs::rename(&tmp, dest)
+            .map_err(|e| anyhow::anyhow!("failed to move {} into place: {e}", tmp.display()))?;
+        Ok(len)
+    })();
+    if written.is_err() {
+        // A half-written archive of a large history is gigabytes of disk.
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
 /// Make one backup into the folder and drop the oldest past `keep`.
-fn make_kept(paths: &BackupPaths, kept: &KeptBackups) -> anyhow::Result<(String, usize)> {
+fn make_kept(paths: &BackupPaths, kept: &KeptBackups) -> anyhow::Result<(String, u64)> {
     std::fs::create_dir_all(&kept.dir)?;
-    let bytes = build_zip(paths)?;
     let name = format!("{KEPT_PREFIX}{}.zip", Utc::now().format("%Y%m%dT%H%M%SZ"));
-    let tmp = kept.dir.join(format!(".{name}.part"));
-    std::fs::write(&tmp, &bytes)?;
-    std::fs::rename(&tmp, kept.dir.join(&name))?;
+    let bytes = write_backup_file(paths, &kept.dir.join(&name))?;
     for (old, _, _) in kept_list(&kept.dir)
         .into_iter()
         .skip(kept.keep.max(1) as usize)
@@ -155,7 +188,7 @@ fn make_kept(paths: &BackupPaths, kept: &KeptBackups) -> anyhow::Result<(String,
             warn!(file = %old, error = %e, "Could not remove an old backup");
         }
     }
-    Ok((name, bytes.len()))
+    Ok((name, bytes))
 }
 
 /// Make one backup into the kept folder now, with the house as it is (see
@@ -289,25 +322,73 @@ pub async fn download_kept_handler(
         )
             .into_response();
     }
-    match tokio::fs::read(kept.dir.join(&name)).await {
-        Ok(bytes) => (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, "application/zip".to_string()),
-                (
-                    header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"{name}\""),
-                ),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Err(_) => (
+    match std::fs::File::open(kept.dir.join(&name)).and_then(|f| {
+        let len = f.metadata()?.len();
+        Ok((f, len))
+    }) {
+        Ok((file, len)) => zip_download(file, len, &name),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "no such backup" })),
         )
             .into_response(),
+        Err(e) => {
+            warn!(file = %name, error = %e, "Could not open a kept backup");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("could not read {name}: {e}") })),
+            )
+                .into_response()
+        }
     }
+}
+
+/// A zip file on disk as a download, read and sent a piece at a time.
+fn zip_download(file: std::fs::File, len: u64, filename: &str) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/zip".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filename}\""),
+            ),
+            (header::CONTENT_LENGTH, len.to_string()),
+        ],
+        file_body(file, filename.to_string()),
+    )
+        .into_response()
+}
+
+/// A file as a response body, read on a blocking thread in 256 KiB pieces.
+/// A read error ends the body with that error (the client sees a cut-off
+/// download, not a short "complete" one) and is logged.
+fn file_body(mut file: std::fs::File, what: String) -> axum::body::Body {
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(4);
+    tokio::task::spawn_blocking(move || {
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx
+                        .blocking_send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                        .is_err()
+                    {
+                        // The client went away.
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    warn!(file = %what, error = %e, "Reading a backup for download failed");
+                    let _ = tx.blocking_send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+    axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
 }
 
 impl BackupPaths {
@@ -359,29 +440,18 @@ pub async fn backup_handler(State(state): State<AppState>, AuthUser(claims): Aut
     let filename = format!("homecore-backup-{timestamp}.zip");
 
     flush_for_backup(&state.store).await;
-    let result = tokio::task::spawn_blocking(move || build_zip(&paths)).await;
+    let result = tokio::task::spawn_blocking(move || build_zip_file(&paths)).await;
 
     match result {
-        Ok(Ok(bytes)) => {
+        Ok(Ok((file, len))) => {
             let mut audit_e = audit::entry_from_claims(&claims, "system.backup_created")
                 .with_target("system", "backup");
             audit_e.detail = json!({
                 "filename": filename,
-                "bytes":    bytes.len(),
+                "bytes":    len,
             });
             audit::emit(&state, audit_e).await;
-            (
-                StatusCode::OK,
-                [
-                    (header::CONTENT_TYPE, "application/zip"),
-                    (
-                        header::CONTENT_DISPOSITION,
-                        &format!("attachment; filename=\"{filename}\""),
-                    ),
-                ],
-                bytes,
-            )
-                .into_response()
+            zip_download(file, len, &filename)
         }
         Ok(Err(e)) => {
             warn!(error = %e, "Backup creation failed");
@@ -402,10 +472,41 @@ pub async fn backup_handler(State(state): State<AppState>, AuthUser(claims): Aut
     }
 }
 
-/// Build the zip archive synchronously (called inside `spawn_blocking`).
+/// Build the archive into an unnamed temporary file (gone once closed) beside
+/// the kept backups, or the state database when none are kept, and rewind it
+/// for reading. The file and its length. Blocking.
+fn build_zip_file(paths: &BackupPaths) -> anyhow::Result<(std::fs::File, u64)> {
+    let dir = match &paths.kept {
+        Some(k) => {
+            std::fs::create_dir_all(&k.dir)
+                .map_err(|e| anyhow::anyhow!("failed to create {}: {e}", k.dir.display()))?;
+            k.dir.clone()
+        }
+        None => paths
+            .state_db_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(".")),
+    };
+    let file = tempfile::tempfile_in(&dir)
+        .map_err(|e| anyhow::anyhow!("failed to make a file in {}: {e}", dir.display()))?;
+    let mut file = build_zip_to(paths, std::io::BufWriter::new(file))?
+        .into_inner()
+        .map_err(|e| anyhow::anyhow!("failed to write the backup: {}", e.error()))?;
+    let len = file.metadata()?.len();
+    file.seek(std::io::SeekFrom::Start(0))?;
+    Ok((file, len))
+}
+
+/// The archive in memory, for tests.
+#[cfg(test)]
 fn build_zip(paths: &BackupPaths) -> anyhow::Result<Vec<u8>> {
-    let buf = Cursor::new(Vec::new());
-    let mut zip = ZipWriter::new(buf);
+    Ok(build_zip_to(paths, Cursor::new(Vec::new()))?.into_inner())
+}
+
+/// Write the zip archive to `out`, each file copied in as a stream. Blocking.
+fn build_zip_to<W: Write + Seek>(paths: &BackupPaths, out: W) -> anyhow::Result<W> {
+    let mut zip = ZipWriter::new(out);
     // Every entry carries when the backup was taken (UTC), so a restore can
     // say how old it is. Without it zip stamps 1980.
     let now = Utc::now();
@@ -433,18 +534,11 @@ fn build_zip(paths: &BackupPaths) -> anyhow::Result<Vec<u8>> {
 
     // ── Config files ───────────────────────────────────────────────────────
     add_file_opt(&mut zip, &paths.config_path, "config/homecore.toml", opts)?;
-    // modes.toml lives in the same directory as the main config
-    if let Some(parent) = paths.config_path.parent() {
+    for name in CONFIG_DIR_FILES {
         add_file_opt(
             &mut zip,
-            &parent.join("modes.toml"),
-            "config/modes.toml",
-            opts,
-        )?;
-        add_file_opt(
-            &mut zip,
-            &parent.join("mode_definitions.json"),
-            "config/mode_definitions.json",
+            &paths.config_dir.join(name),
+            &format!("config/{name}"),
             opts,
         )?;
     }
@@ -492,15 +586,18 @@ fn build_zip(paths: &BackupPaths) -> anyhow::Result<Vec<u8>> {
         }
     }
 
-    let cursor = zip.finish()?;
-    Ok(cursor.into_inner())
+    Ok(zip.finish()?)
 }
+
+/// The files kept in [`BackupPaths::config_dir`] that a backup carries, as
+/// `config/<name>`.
+const CONFIG_DIR_FILES: [&str; 3] = ["modes.toml", "mode_definitions.json", "glue.toml"];
 
 /// The history database, as a consistent, compacted snapshot: the file
 /// itself can be mostly empty space and is missing what is still in its WAL.
 /// A file that won't snapshot — not SQLite, say — is copied as it is.
-fn add_history(
-    zip: &mut ZipWriter<Cursor<Vec<u8>>>,
+fn add_history<W: Write + Seek>(
+    zip: &mut ZipWriter<W>,
     path: &Path,
     opts: SimpleFileOptions,
 ) -> anyhow::Result<()> {
@@ -517,30 +614,41 @@ fn add_history(
     result
 }
 
-fn add_file(
-    zip: &mut ZipWriter<Cursor<Vec<u8>>>,
+fn add_file<W: Write + Seek>(
+    zip: &mut ZipWriter<W>,
     path: &Path,
     archive_name: &str,
     opts: SimpleFileOptions,
 ) -> anyhow::Result<()> {
-    let data = std::fs::read(path)
+    let mut f = std::fs::File::open(path)
         .map_err(|e| anyhow::anyhow!("failed to read {}: {e}", path.display()))?;
-    zip.start_file(archive_name, opts)?;
-    zip.write_all(&data)?;
+    copy_in(zip, &mut f, path, archive_name, opts)
+}
+
+/// Stream one open file into the archive. Large files (the history) go in
+/// as ZIP64 so a backup past 4 GiB is still a valid archive.
+fn copy_in<W: Write + Seek>(
+    zip: &mut ZipWriter<W>,
+    f: &mut std::fs::File,
+    path: &Path,
+    archive_name: &str,
+    opts: SimpleFileOptions,
+) -> anyhow::Result<()> {
+    let large = f.metadata().map(|m| m.len()).unwrap_or(0) >= u64::from(u32::MAX);
+    zip.start_file(archive_name, opts.large_file(large))?;
+    std::io::copy(f, zip)
+        .map_err(|e| anyhow::anyhow!("failed to copy {} into the backup: {e}", path.display()))?;
     Ok(())
 }
 
-fn add_file_opt(
-    zip: &mut ZipWriter<Cursor<Vec<u8>>>,
+fn add_file_opt<W: Write + Seek>(
+    zip: &mut ZipWriter<W>,
     path: &Path,
     archive_name: &str,
     opts: SimpleFileOptions,
 ) -> anyhow::Result<()> {
-    match std::fs::read(path) {
-        Ok(data) => {
-            zip.start_file(archive_name, opts)?;
-            zip.write_all(&data)?;
-        }
+    match std::fs::File::open(path) {
+        Ok(mut f) => copy_in(zip, &mut f, path, archive_name, opts)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // Optional file absent — skip silently
         }
@@ -594,7 +702,23 @@ pub async fn restore_handler(
             .into_response();
     }
 
-    restore_from(&state, &claims, paths, body, q.check, None).await
+    restore_from(
+        &state,
+        &claims,
+        paths,
+        Archive::Uploaded(body),
+        q.check,
+        None,
+    )
+    .await
+}
+
+/// Where the archive being restored is.
+enum Archive {
+    /// Uploaded with the request (bounded by the route's body limit).
+    Uploaded(Bytes),
+    /// A kept backup on disk, read from there: it can be gigabytes.
+    Kept(PathBuf),
 }
 
 /// `POST /system/backups/{name}/restore` — check or stage one of the backups
@@ -627,24 +751,23 @@ pub async fn restore_kept_handler(
         )
             .into_response();
     };
-    match tokio::fs::read(kept.dir.join(&name)).await {
-        Ok(bytes) => {
-            restore_from(
-                &state,
-                &claims,
-                paths,
-                Bytes::from(bytes),
-                q.check,
-                Some(name),
-            )
-            .await
-        }
-        Err(_) => (
+    let file = kept.dir.join(&name);
+    if !file.is_file() {
+        return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "no such backup" })),
         )
-            .into_response(),
+            .into_response();
     }
+    restore_from(
+        &state,
+        &claims,
+        paths,
+        Archive::Kept(file),
+        q.check,
+        Some(name),
+    )
+    .await
 }
 
 /// Check an archive, and unless only checking, stage it for the next start.
@@ -652,22 +775,35 @@ async fn restore_from(
     state: &AppState,
     claims: &hc_auth::Claims,
     paths: std::sync::Arc<BackupPaths>,
-    body: Bytes,
+    archive: Archive,
     check: bool,
     from: Option<String>,
 ) -> Response {
-    let zip_len = body.len();
-    let staged = tokio::task::spawn_blocking(move || -> anyhow::Result<RestorePlan> {
-        let plan = plan_restore(&paths, &body)?;
-        if !check {
-            stage(&paths, &body)?;
+    let staged = tokio::task::spawn_blocking(move || -> anyhow::Result<(RestorePlan, u64)> {
+        match archive {
+            Archive::Uploaded(body) => {
+                let plan = plan_restore(&paths, &body)?;
+                if !check {
+                    stage(&paths, &body)?;
+                }
+                Ok((plan, body.len() as u64))
+            }
+            Archive::Kept(file) => {
+                let f = std::fs::File::open(&file)
+                    .map_err(|e| anyhow::anyhow!("failed to read {}: {e}", file.display()))?;
+                let len = f.metadata()?.len();
+                let plan = plan_restore_from(&paths, std::io::BufReader::new(f))?;
+                if !check {
+                    stage_file(&paths, &file)?;
+                }
+                Ok((plan, len))
+            }
         }
-        Ok(plan)
     })
     .await;
 
     match staged {
-        Ok(Ok(plan)) => {
+        Ok(Ok((plan, zip_len))) => {
             if check {
                 return (
                     StatusCode::OK,
@@ -735,11 +871,12 @@ fn destination(paths: &BackupPaths, name: &Path) -> Option<PathBuf> {
         "state.redb" => Some(paths.state_db_path.clone()),
         "history.db" => Some(paths.history_db_path.clone()),
         "config/homecore.toml" => Some(paths.config_path.clone()),
-        "config/modes.toml" => paths.config_path.parent().map(|p| p.join("modes.toml")),
-        "config/mode_definitions.json" => paths
-            .config_path
-            .parent()
-            .map(|p| p.join("mode_definitions.json")),
+        _ if CONFIG_DIR_FILES
+            .iter()
+            .any(|f| name_str.strip_prefix("config/") == Some(f)) =>
+        {
+            name.file_name().map(|n| paths.config_dir.join(n))
+        }
         // e.g. "rules/my_rule.ron" → rules_dir/my_rule.ron
         _ if name_str.starts_with("rules/") => name.file_name().map(|n| paths.rules_dir.join(n)),
         _ if name_str.starts_with("calendars/") => {
@@ -772,8 +909,16 @@ fn destination(paths: &BackupPaths, name: &Path) -> Option<PathBuf> {
 /// Read an archive and say what it would do, changing nothing. Refuses one
 /// that isn't a homeCore backup.
 pub fn plan_restore(paths: &BackupPaths, zip_bytes: &[u8]) -> anyhow::Result<RestorePlan> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
-        .map_err(|e| anyhow::anyhow!("invalid ZIP archive: {e}"))?;
+    plan_restore_from(paths, Cursor::new(zip_bytes))
+}
+
+/// [`plan_restore`], reading the archive from anywhere it can seek.
+fn plan_restore_from<R: Read + Seek>(
+    paths: &BackupPaths,
+    reader: R,
+) -> anyhow::Result<RestorePlan> {
+    let mut archive =
+        zip::ZipArchive::new(reader).map_err(|e| anyhow::anyhow!("invalid ZIP archive: {e}"))?;
     let mut plan = RestorePlan {
         restored: Vec::new(),
         skipped: Vec::new(),
@@ -828,17 +973,41 @@ fn stage(paths: &BackupPaths, zip_bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// [`stage`] a kept backup, copied file to file.
+fn stage_file(paths: &BackupPaths, src: &Path) -> anyhow::Result<()> {
+    let dest = paths.pending();
+    let tmp = dest.with_extension("zip.tmp");
+    let copied = std::fs::copy(src, &tmp)
+        .map_err(|e| anyhow::anyhow!("failed to stage {}: {e}", tmp.display()))
+        .and_then(|_| {
+            std::fs::rename(&tmp, &dest)
+                .map_err(|e| anyhow::anyhow!("failed to stage {}: {e}", dest.display()))
+        });
+    if copied.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    copied?;
+    info!(path = %dest.display(), from = %src.display(), "Restore staged for the next start");
+    Ok(())
+}
+
 /// At start, before anything is opened: put a staged restore in place.
 /// Returns what it did, or `None` when nothing was staged. The staged archive
 /// is kept as `restore-applied.zip`, so it isn't applied twice.
 pub fn apply_pending(paths: &BackupPaths) -> Option<anyhow::Result<serde_json::Value>> {
     let pending = paths.pending();
-    let bytes = match std::fs::read(&pending) {
-        Ok(b) => b,
+    let file = match std::fs::File::open(&pending) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => return Some(Err(anyhow::anyhow!("reading {}: {e}", pending.display()))),
     };
-    let result = plan_restore(paths, &bytes).and_then(|_| extract_restore(paths, &bytes));
+    // Read from the file, not into memory: with the history it can be gigabytes.
+    let mut reader = std::io::BufReader::new(file);
+    let result = plan_restore_from(paths, &mut reader).and_then(|_| {
+        reader.seek(std::io::SeekFrom::Start(0))?;
+        extract_restore_from(paths, &mut reader)
+    });
+    drop(reader);
     // Applied or not, it mustn't be tried again on every start.
     let applied = pending.with_file_name(APPLIED);
     if let Err(e) = std::fs::rename(&pending, &applied) {
@@ -848,9 +1017,16 @@ pub fn apply_pending(paths: &BackupPaths) -> Option<anyhow::Result<serde_json::V
     Some(result)
 }
 
-/// Copy a backup's files to their places on this host.
+#[cfg(test)]
 fn extract_restore(paths: &BackupPaths, zip_bytes: &[u8]) -> anyhow::Result<serde_json::Value> {
-    let reader = Cursor::new(zip_bytes);
+    extract_restore_from(paths, Cursor::new(zip_bytes))
+}
+
+/// Copy a backup's files to their places on this host, each streamed.
+fn extract_restore_from<R: Read + Seek>(
+    paths: &BackupPaths,
+    reader: R,
+) -> anyhow::Result<serde_json::Value> {
     let mut archive =
         zip::ZipArchive::new(reader).map_err(|e| anyhow::anyhow!("invalid ZIP archive: {e}"))?;
 
@@ -872,9 +1048,11 @@ fn extract_restore(paths: &BackupPaths, zip_bytes: &[u8]) -> anyhow::Result<serd
         if let Some(parent) = dest.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf)?;
-        std::fs::write(&dest, &buf)
+        let mut out = std::fs::File::create(&dest)
+            .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", dest.display()))?;
+        std::io::copy(&mut file, &mut out)
+            .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", dest.display()))?;
+        out.sync_all()
             .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", dest.display()))?;
         if name_str == "history.db" {
             // A WAL left by the database being replaced belongs to it, not to
@@ -923,6 +1101,7 @@ mod tests {
             history_db_path: history_db,
             with_history: true,
             config_path,
+            config_dir: dir.join("config"),
             rules_dir,
             plugin_configs,
             plugins_store: None,
@@ -1238,6 +1417,83 @@ mod tests {
         assert!(!paths.pending().exists());
         assert!(dst.path().join(APPLIED).exists());
         assert!(apply_pending(&paths).is_none(), "applied only once");
+    }
+
+    /// The virtual devices (`glue.toml`) are part of the house: a backup
+    /// carries them, with the modes, from the config folder — not from
+    /// homecore.toml's folder, which `--config` can move — and a restore
+    /// puts them back there.
+    #[test]
+    fn glue_and_modes_come_from_the_config_folder_and_go_back_there() {
+        let src = tempdir().unwrap();
+        let mut src_paths = make_paths(src.path(), vec![]);
+        let elsewhere = src.path().join("etc/homecore.toml");
+        fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        fs::write(&elsewhere, b"# moved\n").unwrap();
+        src_paths.config_path = elsewhere;
+        fs::write(
+            src.path().join("config/glue.toml"),
+            b"[[timers]]\nid = \"t\"\n",
+        )
+        .unwrap();
+        fs::write(src.path().join("config/modes.toml"), b"[[modes]]\n").unwrap();
+        let bytes = build_zip(&src_paths).unwrap();
+
+        let dst = tempdir().unwrap();
+        let paths = make_paths(dst.path(), vec![]);
+        let plan = plan_restore(&paths, &bytes).unwrap();
+        assert!(
+            plan.restored.contains(&"config/glue.toml".to_string()),
+            "{plan:?}"
+        );
+        assert!(
+            plan.restored.contains(&"config/modes.toml".to_string()),
+            "{plan:?}"
+        );
+        extract_restore(&paths, &bytes).unwrap();
+        assert_eq!(
+            fs::read(dst.path().join("config/glue.toml")).unwrap(),
+            b"[[timers]]\nid = \"t\"\n"
+        );
+        assert!(dst.path().join("config/modes.toml").exists());
+    }
+
+    /// A backup that fails part way leaves no half-written file behind.
+    #[test]
+    fn a_failed_kept_backup_leaves_nothing_behind() {
+        let dir = tempdir().unwrap();
+        let paths = make_paths(dir.path(), vec![]);
+        fs::remove_file(&paths.state_db_path).unwrap();
+        let out = dir.path().join("backups");
+        fs::create_dir_all(&out).unwrap();
+        assert!(write_backup_file(&paths, &out.join("homecore-backup-x.zip")).is_err());
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
+    }
+
+    /// A kept backup restores from its file, and the download is the file.
+    #[tokio::test]
+    async fn a_kept_backup_is_staged_and_downloaded_from_its_file() {
+        let dir = tempdir().unwrap();
+        let paths = make_paths(dir.path(), vec![]);
+        let kept = dir.path().join("backups/homecore-backup-1.zip");
+        fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        let len = write_backup_file(&paths, &kept).unwrap();
+        assert_eq!(len, fs::metadata(&kept).unwrap().len());
+
+        let plan = plan_restore_from(&paths, fs::File::open(&kept).unwrap()).unwrap();
+        assert!(plan.restored.contains(&"state.redb".to_string()));
+        stage_file(&paths, &kept).unwrap();
+        assert_eq!(fs::read(paths.pending()).unwrap(), fs::read(&kept).unwrap());
+
+        let resp = zip_download(fs::File::open(&kept).unwrap(), len, "homecore-backup-1.zip");
+        assert_eq!(
+            resp.headers()[header::CONTENT_LENGTH].to_str().unwrap(),
+            len.to_string()
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), fs::read(&kept).unwrap().as_slice());
     }
 
     #[test]
