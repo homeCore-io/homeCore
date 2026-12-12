@@ -1443,6 +1443,19 @@ impl Controller {
         }
     }
 
+    /// Publishing a thermostat's state (`state`) or its alerts didn't reach
+    /// the broker: forget what was sent, so the next pass (the tick, 10 s at
+    /// most) sends it again instead of thinking it is there.
+    pub fn unsent(&mut self, device_id: &str, state: bool) {
+        if let Some(t) = self.therms.values_mut().find(|t| t.device_id == device_id) {
+            if state {
+                t.published = None;
+            } else {
+                t.alerts_sent = None;
+            }
+        }
+    }
+
     fn used_ids_with(&self, extra: &str) -> HashSet<String> {
         let mut s = self.used_ids();
         s.insert(extra.to_string());
@@ -2703,6 +2716,28 @@ actuator_device_id = "den_ac"
             s["override_until"],
             Value::Null,
             "Off: a hand flip is no override"
+        );
+    }
+
+    /// State or alerts that didn't reach the broker go again on the next pass.
+    #[test]
+    fn what_failed_to_publish_is_sent_again() {
+        let mut c = started(25.0);
+        switch(&mut c, "mbr_ac", false, 1);
+        c.on_availability("mbr_ac", false, at(2));
+        c.take_effects();
+        c.tick(at(5));
+        let fx = c.take_effects();
+        assert!(last_state(&fx, "thermostat.mbr").is_none(), "nothing new");
+        assert!(alert_topics(&fx, "thermostat.mbr").is_none());
+        c.unsent("thermostat.mbr", true);
+        c.unsent("thermostat.mbr", false);
+        c.tick(at(15));
+        let fx = c.take_effects();
+        assert!(last_state(&fx, "thermostat.mbr").is_some());
+        assert_eq!(
+            alert_topics(&fx, "thermostat.mbr").unwrap(),
+            ["actuator_not_responding"]
         );
     }
 

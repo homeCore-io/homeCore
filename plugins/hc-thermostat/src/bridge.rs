@@ -120,6 +120,9 @@ pub struct Bridge {
     state_writer: PluginStateWriter,
     notices: PluginNotices,
     config_path: String,
+    /// Registrations and plugin alerts that didn't reach the broker, tried
+    /// again on the next tick.
+    retry: Vec<Effect>,
 }
 
 impl Bridge {
@@ -138,6 +141,21 @@ impl Bridge {
             state_writer,
             notices,
             config_path: config_path.to_string(),
+            retry: Vec::new(),
+        }
+    }
+
+    /// What failed to go out last time, again — a registration only while
+    /// its thermostat is still here.
+    async fn retry_failed(&mut self) {
+        for e in std::mem::take(&mut self.retry) {
+            if let Effect::Register(t) = &e {
+                if !self.ctl.taken(&t.id) {
+                    continue;
+                }
+            }
+            info!("Trying again what didn't reach the broker");
+            self.apply(e).await;
         }
     }
 
@@ -196,6 +214,7 @@ impl Bridge {
                     }
                 }
                 _ = tick.tick() => {
+                    self.retry_failed().await;
                     if self.ctl.started() {
                         self.ctl.tick(Utc::now());
                     }
@@ -320,6 +339,25 @@ impl Bridge {
     }
 
     async fn apply(&mut self, e: Effect) {
+        // What to do if it fails: nothing is let go silently.
+        let on_fail = match &e {
+            Effect::PublishState { device_id, .. } => Failed::Unsent(device_id.clone(), true),
+            Effect::Alerts { device_id, .. } => Failed::Unsent(device_id.clone(), false),
+            Effect::Register(_) | Effect::PluginAlerts(_) | Effect::PersistLearned(_) => {
+                Failed::Retry(e.clone())
+            }
+            _ => Failed::Logged,
+        };
+        // A newer one supersedes one waiting to be tried again: the plugin's
+        // alerts are the whole list, learned state is merged by top-level key.
+        match &e {
+            Effect::PluginAlerts(_) => self.retry.retain(|x| !matches!(x, Effect::PluginAlerts(_))),
+            Effect::PersistLearned(doc) => self.retry.retain(|x| match x {
+                Effect::PersistLearned(old) => !same_keys(old, doc),
+                _ => true,
+            }),
+            _ => {}
+        }
         let p = &self.publisher;
         let r: anyhow::Result<()> = match e {
             Effect::Register(entry) => {
@@ -379,9 +417,11 @@ impl Bridge {
                 Ok(())
             }
             Effect::Unsubscribe(id) => {
-                let _ = p.unsubscribe_state(&id).await;
-                let _ = p.unsubscribe_schema(&id).await;
-                p.unsubscribe_availability(&id).await
+                // All three are tried; the first failure is said.
+                let state = p.unsubscribe_state(&id).await;
+                let schema = p.unsubscribe_schema(&id).await;
+                let avail = p.unsubscribe_availability(&id).await;
+                state.and(schema).and(avail)
             }
             Effect::UnsubscribeOwn(id) => p.unsubscribe_state(&id).await,
             Effect::CommandResult {
@@ -414,9 +454,40 @@ impl Bridge {
             Effect::PersistLearned(doc) => self.state_writer.persist(&doc).await,
         };
         if let Err(e) = r {
-            warn!(error = %e, "Couldn't carry out a thermostat effect");
+            match on_fail {
+                Failed::Unsent(device_id, state) => {
+                    warn!(device_id = %device_id, error = %e, "Couldn't publish; sending it again on the next tick");
+                    self.ctl.unsent(&device_id, state);
+                }
+                Failed::Retry(effect) => {
+                    warn!(error = %e, "Couldn't publish; trying again on the next tick");
+                    self.retry.push(effect);
+                }
+                Failed::Logged => warn!(error = %e, "Couldn't carry out a thermostat effect"),
+            }
         }
     }
+}
+
+/// What a failed effect leads to.
+enum Failed {
+    /// The controller forgets it sent the thermostat's state (true) or alerts.
+    Unsent(String, bool),
+    /// Tried again on the next tick.
+    Retry(Effect),
+    /// Logged: a switch command is retried by the controller; the rest
+    /// (subscriptions, results, notices) has nothing better to do.
+    Logged,
+}
+
+/// Two learned-state writes that set the same top-level keys.
+fn same_keys(a: &Value, b: &Value) -> bool {
+    let keys = |v: &Value| {
+        v.as_object()
+            .map(|o| o.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    keys(a) == keys(b)
 }
 
 /// A refusal's kind, for `plugin_command_result`.
@@ -480,6 +551,12 @@ mod tests {
                 "{a}"
             );
         }
+    }
+
+    #[test]
+    fn a_newer_learned_write_supersedes_by_key() {
+        assert!(same_keys(&json!({"runtime": {}}), &json!({"runtime": {"a": 1}})));
+        assert!(!same_keys(&json!({"runtime": {}}), &json!({"thermostats": {}})));
     }
 
     #[test]
