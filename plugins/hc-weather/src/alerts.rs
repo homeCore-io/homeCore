@@ -69,6 +69,7 @@ pub fn alert_kinds() -> Vec<PluginAlertKind> {
             ),
             severity: AlertSeverity::Error,
             default_on: true,
+            notify_by_default: false,
         },
         PluginAlertKind {
             topic: WATCH.into(),
@@ -76,6 +77,7 @@ pub fn alert_kinds() -> Vec<PluginAlertKind> {
             description: Some("Conditions are right for something dangerous; be ready.".into()),
             severity: AlertSeverity::Warning,
             default_on: true,
+            notify_by_default: false,
         },
         PluginAlertKind {
             topic: ADVISORY.into(),
@@ -87,6 +89,7 @@ pub fn alert_kinds() -> Vec<PluginAlertKind> {
             ),
             severity: AlertSeverity::Info,
             default_on: false,
+            notify_by_default: false,
         },
     ]
 }

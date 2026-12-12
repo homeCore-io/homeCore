@@ -1041,6 +1041,7 @@ pub fn alert_kinds() -> Vec<plugin_sdk_rs::types::PluginAlertKind> {
         ),
         severity: AlertSeverity::Warning,
         default_on: true,
+        notify_by_default: false,
     }]
 }
 

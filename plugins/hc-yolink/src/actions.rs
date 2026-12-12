@@ -73,6 +73,7 @@ pub fn alert_kinds() -> Vec<PluginAlertKind> {
             ),
             severity: AlertSeverity::Error,
             default_on: true,
+            notify_by_default: false,
         },
         PluginAlertKind {
             topic: "door_left_open".into(),
@@ -84,6 +85,7 @@ pub fn alert_kinds() -> Vec<PluginAlertKind> {
             ),
             severity: AlertSeverity::Warning,
             default_on: true,
+            notify_by_default: false,
         },
         PluginAlertKind {
             topic: "leak_sensor_fault".into(),
@@ -93,6 +95,7 @@ pub fn alert_kinds() -> Vec<PluginAlertKind> {
             ),
             severity: AlertSeverity::Warning,
             default_on: true,
+            notify_by_default: false,
         },
         PluginAlertKind {
             topic: "sensor_silent".into(),
@@ -104,6 +107,7 @@ pub fn alert_kinds() -> Vec<PluginAlertKind> {
             ),
             severity: AlertSeverity::Warning,
             default_on: false,
+            notify_by_default: false,
         },
     ]
 }

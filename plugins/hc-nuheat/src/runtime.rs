@@ -56,6 +56,7 @@ pub fn alert_kinds() -> Vec<PluginAlertKind> {
         ),
         severity: AlertSeverity::Error,
         default_on: true,
+        notify_by_default: false,
     }]
 }
 

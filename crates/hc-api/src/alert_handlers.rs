@@ -440,7 +440,9 @@ pub async fn delete_alert_ignore(
 
 /// `GET /alerts/kinds` — every kind of alert a plugin declared, with what the
 /// house decided about it: `enabled` is the setting or the plugin's default,
-/// `notify` the channel it is sent to, if any.
+/// `notify` the channel it is sent to, if any — for a kind the plugin
+/// declared `notify_by_default`, the house's `[alerts]` channel unless
+/// someone chose otherwise (`none` reads back as no channel).
 pub async fn list_alert_kinds(State(s): State<AppState>, _: DevicesRead) -> impl IntoResponse {
     let kinds = s
         .alerts
@@ -465,7 +467,15 @@ pub async fn list_alert_kinds(State(s): State<AppState>, _: DevicesRead) -> impl
                 "severity": hc_types::alert::plugin_severity(k.severity),
                 "default_on": k.default_on,
                 "enabled": setting.and_then(|t| t.enabled).unwrap_or(k.default_on),
-                "notify": setting.and_then(|t| t.notify.clone()),
+                "notify": match setting.and_then(|t| t.notify.as_deref()) {
+                    Some(hc_types::alert::NOTIFY_NONE) => None,
+                    Some(chosen) => Some(chosen.to_string()),
+                    None if k.notify_by_default => {
+                        s.alerts.as_ref().and_then(|a| a.notify_channel())
+                    }
+                    None => None,
+                },
+                "notify_by_default": k.notify_by_default,
             }));
         }
     }

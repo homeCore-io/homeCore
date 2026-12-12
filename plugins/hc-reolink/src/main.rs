@@ -357,6 +357,7 @@ fn alert_kinds() -> Vec<PluginAlertKind> {
             description: Some("Its cameras are offline until it answers again.".into()),
             severity: AlertSeverity::Warning,
             default_on: true,
+            notify_by_default: false,
         },
         PluginAlertKind {
             topic: "login_refused".into(),
@@ -366,6 +367,7 @@ fn alert_kinds() -> Vec<PluginAlertKind> {
             ),
             severity: AlertSeverity::Warning,
             default_on: true,
+            notify_by_default: false,
         },
         PluginAlertKind {
             topic: "account_limited".into(),
@@ -375,6 +377,7 @@ fn alert_kinds() -> Vec<PluginAlertKind> {
             ),
             severity: AlertSeverity::Info,
             default_on: true,
+            notify_by_default: false,
         },
         PluginAlertKind {
             topic: "push_down".into(),
@@ -384,6 +387,7 @@ fn alert_kinds() -> Vec<PluginAlertKind> {
             ),
             severity: AlertSeverity::Info,
             default_on: true,
+            notify_by_default: false,
         },
         PluginAlertKind {
             topic: "no_serial".into(),
@@ -393,6 +397,7 @@ fn alert_kinds() -> Vec<PluginAlertKind> {
             ),
             severity: AlertSeverity::Warning,
             default_on: true,
+            notify_by_default: false,
         },
         PluginAlertKind {
             topic: "go2rtc_unreachable".into(),
@@ -400,6 +405,7 @@ fn alert_kinds() -> Vec<PluginAlertKind> {
             description: Some("Cameras still report what they see; there's no live video.".into()),
             severity: AlertSeverity::Warning,
             default_on: true,
+            notify_by_default: false,
         },
     ]
 }

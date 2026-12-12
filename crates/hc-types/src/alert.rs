@@ -164,7 +164,17 @@ pub struct PluginAlertKind {
     /// it on (false) — right for news that isn't a problem.
     #[serde(default = "yes")]
     pub default_on: bool,
+    /// Sent to the house's alert channel (`[alerts] notify_channel`) unless
+    /// someone chose otherwise for this kind — for something a person must
+    /// hear about, such as a heater that won't turn off. Off by default:
+    /// most plugin news isn't worth a phone buzzing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notify_by_default: bool,
 }
+
+/// A kind's `notify` setting that means "don't send it", even where the
+/// kind would be sent by default. (No setting means the kind's default.)
+pub const NOTIFY_NONE: &str = "none";
 
 /// One alert a plugin says is true now, for one device (or for itself).
 ///

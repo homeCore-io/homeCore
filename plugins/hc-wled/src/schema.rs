@@ -558,6 +558,7 @@ pub fn alert_kinds() -> Vec<PluginAlertKind> {
             description: Some("A newer release for the controller's board is out. Shown on the System page either way; this makes it an alert too.".into()),
             severity: AlertSeverity::Info,
             default_on: false,
+            notify_by_default: false,
         },
         PluginAlertKind {
             topic: "firmware_updating".into(),
@@ -565,6 +566,7 @@ pub fn alert_kinds() -> Vec<PluginAlertKind> {
             description: Some("While a controller installs firmware — for automations to hold off.".into()),
             severity: AlertSeverity::Info,
             default_on: true,
+            notify_by_default: false,
         },
         PluginAlertKind {
             topic: "firmware_update_failed".into(),
@@ -572,6 +574,7 @@ pub fn alert_kinds() -> Vec<PluginAlertKind> {
             description: Some("The last install didn't take: the controller didn't come back, or came back on another version.".into()),
             severity: AlertSeverity::Error,
             default_on: true,
+            notify_by_default: false,
         },
         PluginAlertKind {
             topic: "restarted".into(),
@@ -579,6 +582,7 @@ pub fn alert_kinds() -> Vec<PluginAlertKind> {
             description: Some("Its uptime went back without anyone asking — a power blip, a crash. Clears after a day.".into()),
             severity: AlertSeverity::Warning,
             default_on: true,
+            notify_by_default: false,
         },
     ]
 }

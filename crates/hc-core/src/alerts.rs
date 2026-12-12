@@ -30,7 +30,7 @@ use hc_notify::NotificationService;
 use hc_state::StateStore;
 use hc_types::alert::{
     plugin_severity, Acknowledged, Alert, AlertIgnore, AlertKind, AlertOp, AlertRule,
-    AlertTopicSetting, PluginAlert, PluginAlertKind,
+    AlertTopicSetting, PluginAlert, PluginAlertKind, NOTIFY_NONE,
 };
 use hc_types::device::DeviceState;
 use hc_types::event::{AlertSeverity, Event};
@@ -68,6 +68,8 @@ pub struct AlertsHandle {
     commands: crate::command_confirm::CommandConfirm,
     /// The automations as written, for those a removed device turned off.
     automations: Arc<std::sync::OnceLock<Arc<crate::RuleSet>>>,
+    /// The house's `[alerts]` channel, once the engine has started.
+    notify_channel: Arc<std::sync::OnceLock<Option<String>>>,
 }
 
 impl Default for AlertsHandle {
@@ -84,6 +86,7 @@ impl Default for AlertsHandle {
             plugins,
             wake,
             automations: Default::default(),
+            notify_channel: Default::default(),
         }
     }
 }
@@ -462,6 +465,16 @@ impl AlertsHandle {
             .unwrap_or_default()
     }
 
+    /// The house's `[alerts]` channel, where the built-in kinds (and plugin
+    /// kinds declared `notify_by_default`) are sent; None if unset.
+    pub fn notify_channel(&self) -> Option<String> {
+        self.notify_channel
+            .get()
+            .cloned()
+            .flatten()
+            .filter(|c| !c.trim().is_empty())
+    }
+
     pub fn plugin_kinds(&self) -> BTreeMap<String, Vec<PluginAlertKind>> {
         self.plugins
             .read()
@@ -554,6 +567,8 @@ async fn run(
     notify: AlertNotify,
 ) {
     info!("Alert engine starting");
+    // Set once, here; a second engine on the same handle (tests) keeps the first.
+    let _ = handle.notify_channel.set(notify.channel.clone());
     let mut rx = pub_bus.subscribe();
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -633,7 +648,7 @@ async fn run(
 
         if primed {
             for alert in after.values().filter(|a| !before.contains_key(&a.id)) {
-                send(&notify, &rules, &topics, alert).await;
+                send(&notify, &rules, &topics, &plugins, alert).await;
             }
         }
         primed = true;
@@ -672,23 +687,32 @@ pub fn unignored(
     alerts.retain(|_, a| !ignores.iter().any(|i| i.covers(a, now)));
 }
 
-/// The channel a new alert goes to, if any.
+/// The channel a new alert goes to, if any. `plugin_default` is whether the
+/// plugin declared the alert's kind `notify_by_default`.
 pub fn channel_for<'a>(
     alert: &Alert,
     rules: &'a [AlertRule],
     topics: &'a [AlertTopicSetting],
     builtin: Option<&'a str>,
+    plugin_default: bool,
 ) -> Option<&'a str> {
     match alert.kind {
-        // Only where someone chose to send it: a plugin's news is not the
-        // house's `[alerts]` channel's business unless they said so.
-        AlertKind::Plugin => topics
+        // Where someone chose to send it (`none`: nowhere). Otherwise a
+        // plugin's news is not the house's `[alerts]` channel's business,
+        // unless the plugin says its kind must be heard.
+        AlertKind::Plugin => match topics
             .iter()
             .find(|t| {
                 Some(t.plugin_id.as_str()) == alert.plugin_id.as_deref()
                     && Some(t.topic.as_str()) == alert.topic.as_deref()
             })
-            .and_then(|t| t.notify.as_deref()),
+            .and_then(|t| t.notify.as_deref())
+        {
+            Some(NOTIFY_NONE) => None,
+            Some(chosen) => Some(chosen),
+            None if plugin_default => builtin,
+            None => None,
+        },
         AlertKind::Rule => rules
             .iter()
             .find(|r| Some(r.id.as_str()) == alert.rule_id.as_deref())
@@ -704,12 +728,23 @@ async fn send(
     notify: &AlertNotify,
     rules: &[AlertRule],
     topics: &[AlertTopicSetting],
+    plugins: &PluginAlerts,
     alert: &Alert,
 ) {
     let Some(svc) = notify.service.as_ref() else {
         return;
     };
-    let Some(channel) = channel_for(alert, rules, topics, notify.channel.as_deref()) else {
+    let plugin_default = match (alert.plugin_id.as_deref(), alert.topic.as_deref()) {
+        (Some(p), Some(t)) => plugins.kind(p, t).is_some_and(|k| k.notify_by_default),
+        _ => false,
+    };
+    let Some(channel) = channel_for(
+        alert,
+        rules,
+        topics,
+        notify.channel.as_deref(),
+        plugin_default,
+    ) else {
         return;
     };
     let title = match alert.severity {
@@ -1317,6 +1352,7 @@ mod tests {
                     description: None,
                     severity: AlertSeverity::Info,
                     default_on: false,
+                    notify_by_default: false,
                 },
                 PluginAlertKind {
                     topic: "restarted".into(),
@@ -1324,6 +1360,7 @@ mod tests {
                     description: None,
                     severity: AlertSeverity::Critical,
                     default_on: true,
+                    notify_by_default: false,
                 },
             ],
         );
@@ -1379,10 +1416,23 @@ mod tests {
         assert_eq!(out.len(), 1);
         // It goes where it was told to, and nowhere by default.
         assert_eq!(
-            channel_for(update, &[], &topics, Some("all")),
+            channel_for(update, &[], &topics, Some("all"), false),
             Some("phone")
         );
-        assert_eq!(channel_for(update, &[], &[], Some("all")), None);
+        assert_eq!(channel_for(update, &[], &[], Some("all"), false), None);
+        // A kind the plugin says must be heard goes to the house's channel
+        // with no setting, and nowhere once someone says `none`.
+        assert_eq!(
+            channel_for(update, &[], &[], Some("all"), true),
+            Some("all")
+        );
+        let off = [AlertTopicSetting {
+            plugin_id: update.plugin_id.clone().unwrap(),
+            topic: update.topic.clone().unwrap(),
+            enabled: None,
+            notify: Some(NOTIFY_NONE.into()),
+        }];
+        assert_eq!(channel_for(update, &[], &off, Some("all"), true), None);
     }
 
     #[test]
@@ -1792,7 +1842,7 @@ mod tests {
             at(23, 0),
             &mut Memory::default(),
         );
-        let ch = |id: &str, builtin| channel_for(&out[id], &rules, &[], builtin);
+        let ch = |id: &str, builtin| channel_for(&out[id], &rules, &[], builtin, false);
         assert_eq!(ch("rule:r1:garage_door", Some("all")), Some("telegram"));
         assert_eq!(ch("wet:leak", Some("all")), Some("all"));
         assert_eq!(ch("wet:leak", None), None);

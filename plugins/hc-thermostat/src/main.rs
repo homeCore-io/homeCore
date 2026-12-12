@@ -350,6 +350,13 @@ fn alert_kinds() -> Vec<plugin_sdk_rs::types::PluginAlertKind> {
         description: Some(desc.into()),
         severity,
         default_on,
+        notify_by_default: false,
+    };
+    // A heater that may be running when it shouldn't is worth a phone buzzing
+    // without anyone having set that up first.
+    let urgent = |k: PluginAlertKind| PluginAlertKind {
+        notify_by_default: true,
+        ..k
     };
     vec![
         kind(
@@ -370,16 +377,17 @@ fn alert_kinds() -> Vec<plugin_sdk_rs::types::PluginAlertKind> {
             AlertSeverity::Warning,
             true,
         ),
-        kind(
+        urgent(kind(
             "off_not_confirmed",
             "Thermostat's switch won't turn off",
             "It was told to turn its plug or switch off and the switch still says it is on, \
              30 s or more later (or it is offline and was last heard on). It keeps being \
              asked, less often each time, until it confirms. Worth sending to a phone: a \
-             heater may be running that should not be.",
+             heater may be running that should not be. Sent to the house's alert \
+             channel unless you choose otherwise.",
             AlertSeverity::Error,
             true,
-        ),
+        )),
         kind(
             "max_run_exceeded",
             "Thermostat ran too long",

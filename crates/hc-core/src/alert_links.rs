@@ -477,6 +477,7 @@ mod tests {
                 description: None,
                 severity: AlertSeverity::Info,
                 default_on: true,
+                notify_by_default: false,
             }],
         );
         k
