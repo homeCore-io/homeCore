@@ -4,7 +4,7 @@
 //! (`api.weather.gov`, by point); in Europe from MeteoAlarm (by country feed,
 //! then the region the location names). Each becomes a homeCore alert on the
 //! location's device, said again in full on every poll: one the service stops
-//! listing, or that has expired, clears by itself.
+//! listing, or whose end has passed, clears by itself.
 //!
 //! Three kinds, by what the service calls it: a **warning** (act now), a
 //! **watch** (be ready) and an **advisory** or statement (worth knowing).
@@ -91,15 +91,13 @@ pub fn alert_kinds() -> Vec<PluginAlertKind> {
     ]
 }
 
+/// Whether the hazard is over. `ends` is when the hazard ends; `expires` is
+/// only when the message does, and the NWS lets a long warning's message
+/// expire hours before the hazard ends, replacing it before then. Taking
+/// `expires` as the end dropped a winter storm warning mid-storm whenever the
+/// next update was late. So `ends` when there is one, `expires` only without.
 fn ended(p: &Value, now: DateTime<Utc>) -> bool {
-    // `ends` is when the hazard ends; `expires` when the message does.
-    // Either in the past means it is over.
-    ["ends", "expires"].iter().any(|k| {
-        p[*k]
-            .as_str()
-            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-            .is_some_and(|t| t < now)
-    })
+    time_of(p, &["ends", "expires"]).is_some_and(|t| t < now)
 }
 
 /// The level of an NWS event: by its name first, since that is what the
@@ -301,6 +299,31 @@ mod tests {
     fn an_expired_warning_has_cleared() {
         // Every fixture alert has expired by the 10th.
         assert!(parse_nws(&nws(), at("2026-11-10T00:00:00Z")).is_empty());
+    }
+
+    /// The NWS lets a long warning's message expire before the hazard ends,
+    /// and replaces it before then. A late update dropped the warning
+    /// mid-storm, and raised it again when the update came.
+    #[test]
+    fn a_warning_lasts_until_it_ends_not_until_its_message_expires() {
+        let now = at("2026-11-01T17:00:00Z");
+        let mut v = nws();
+        let p = &mut v["features"][0]["properties"];
+        p["expires"] = json!("2026-11-01T16:00:00Z");
+        p["ends"] = json!("2026-11-01T20:00:00Z");
+        let id = p["id"].as_str().unwrap().to_string();
+        let a = parse_nws(&v, now);
+        let w = a.iter().find(|w| w.id == id).expect("still on");
+        assert_eq!(w.until, Some(at("2026-11-01T20:00:00Z")));
+
+        // With no end given, the message's expiry is all there is.
+        v["features"][0]["properties"]["ends"] = Value::Null;
+        assert!(parse_nws(&v, now).iter().all(|w| w.id != id));
+        // And an end that has passed is over, however long the message runs.
+        let p = &mut v["features"][0]["properties"];
+        p["expires"] = json!("2026-11-02T00:00:00Z");
+        p["ends"] = json!("2026-11-01T16:30:00Z");
+        assert!(parse_nws(&v, now).iter().all(|w| w.id != id));
     }
 
     #[test]
