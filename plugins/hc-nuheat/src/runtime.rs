@@ -40,6 +40,7 @@ pub const NOTICE_UNREACHABLE: &str = "api_unreachable";
 pub const NOTICE_RATE_LIMITED: &str = "rate_limited";
 pub const NOTICE_NO_THERMOSTATS: &str = "no_thermostats";
 pub const NOTICE_SCALE: &str = "implausible_reading";
+pub const NOTICE_UNREADABLE: &str = "unreadable_thermostat";
 
 /// The thermostat reports a fault of its own: a floor sensor, most often.
 pub const ALERT_FAULT: &str = "thermostat_fault";
@@ -254,12 +255,23 @@ impl Runtime {
             }
         };
 
+        let crate::api::Listing {
+            thermostats,
+            unreadable,
+        } = thermostats;
         let wanted: Vec<&Thermostat> = thermostats
             .iter()
-            .filter(|t| !t.serial_number.is_empty() && self.wanted(&t.serial_number))
+            .filter(|t| self.wanted(&t.serial_number))
             .collect();
+        // Entries NuHeat sent that couldn't be read: said, and those already
+        // known marked offline rather than left showing their last readings.
+        let unreadable: Vec<&crate::api::Unreadable> = unreadable
+            .iter()
+            .filter(|u| u.serial.as_deref().is_none_or(|s| self.wanted(s)))
+            .collect();
+        self.unreadable(&unreadable).await;
 
-        if wanted.is_empty() {
+        if wanted.is_empty() && unreadable.is_empty() {
             self.notices.raise(
                 PluginNotice::warning(
                     NOTICE_NO_THERMOSTATS,
@@ -321,6 +333,17 @@ impl Runtime {
         // persisted set; that one is renamed on registration, never retired
         // as stale.
         live.extend(wanted.iter().map(|t| device::previous_id(&t.serial_number)));
+        // One that couldn't be read is still on the account.
+        for serial in unreadable.iter().filter_map(|u| u.serial.as_deref()) {
+            live.extend(self.device_id(serial));
+            live.insert(device::previous_id(serial));
+        }
+        if unreadable.iter().any(|u| u.serial.is_none()) {
+            // Which thermostat it was isn't known, so none can be said to be
+            // gone this time.
+            warn!("A thermostat NuHeat listed has no readable serial; nothing retired this poll");
+            return;
+        }
         match self.publisher.reconcile_devices(live).await {
             Ok(report) => {
                 for id in &report.stale_unregistered {
@@ -331,11 +354,63 @@ impl Runtime {
         }
         // Forget what is gone, so a thermostat that comes back is registered
         // again: `publish` registers only one it doesn't know.
-        let seen: HashSet<&str> = wanted.iter().map(|t| t.serial_number.as_str()).collect();
+        let seen: HashSet<&str> = wanted
+            .iter()
+            .map(|t| t.serial_number.as_str())
+            .chain(unreadable.iter().filter_map(|u| u.serial.as_deref()))
+            .collect();
         self.known
             .lock()
             .expect("known mutex")
             .retain(|serial, _| seen.contains(serial.as_str()));
+    }
+
+    /// Thermostats on the list that couldn't be read: a warning each, one
+    /// notice naming them, and those already published marked offline.
+    async fn unreadable(&self, entries: &[&crate::api::Unreadable]) {
+        if entries.is_empty() {
+            self.notices.clear(NOTICE_UNREADABLE);
+            return;
+        }
+        let mut names = Vec::new();
+        for u in entries {
+            warn!(serial = ?u.serial, reason = %u.reason, "NuHeat listed a thermostat this plugin can't read");
+            let Some(serial) = u.serial.as_deref() else {
+                names.push("one without a serial number".to_string());
+                continue;
+            };
+            let known = self
+                .known
+                .lock()
+                .expect("known mutex")
+                .get(serial)
+                .map(|k| k.name.clone());
+            names.push(match known.as_deref() {
+                Some(name) if !name.is_empty() => name.to_string(),
+                _ => serial.to_string(),
+            });
+            if known.is_some() {
+                if let Some(device_id) = self.device_id(serial) {
+                    if let Err(e) = self.publisher.set_available(&device_id, false).await {
+                        warn!(device_id, error = %e, "Could not mark an unreadable thermostat offline");
+                    }
+                }
+            }
+        }
+        self.notices.raise(
+            PluginNotice::warning(
+                NOTICE_UNREADABLE,
+                format!(
+                    "NuHeat sent something this plugin can't read for {}, so it is shown \
+                     offline. The other thermostats are unaffected.",
+                    names.join(", ")
+                ),
+            )
+            .with_remedy(
+                "Usually passing. If it stays, NuHeat changed what it sends; please report it \
+                 against hc-nuheat with the plugin's log.",
+            ),
+        );
     }
 
     /// Register (idempotently), publish state and availability for one
@@ -799,6 +874,54 @@ mod tests {
 
     fn raised(rt: &Runtime) -> Vec<String> {
         rt.notices.current().into_iter().map(|n| n.code).collect()
+    }
+
+    /// One thermostat NuHeat sends in a shape this plugin can't read failed
+    /// the whole list: every thermostat went without readings, silently
+    /// past a generic "API returned 200" notice. Now the others publish, the
+    /// odd one is named, and it isn't retired as gone.
+    #[tokio::test]
+    async fn one_odd_thermostat_does_not_fail_the_poll() {
+        let fake = crate::fake::serve(vec![(
+            200,
+            r#"[{"serialNumber":"111","name":"Bath","currentTemperature":2224,"online":true},
+                {"serialNumber":"222","name":"Kitchen","currentTemperature":"warm"}]"#,
+        )])
+        .await;
+        let rt = signed_in_at(&fake.base);
+        rt.known.lock().unwrap().insert(
+            "222".into(),
+            Known {
+                name: "Kitchen".into(),
+                ..Known::default()
+            },
+        );
+        rt.poll().await;
+        assert!(
+            rt.known.lock().unwrap().contains_key("222"),
+            "the odd one isn't forgotten"
+        );
+        assert!(!raised(&rt).contains(&NOTICE_NO_THERMOSTATS.to_string()));
+        let notices = rt.notices.current();
+        let n = notices
+            .iter()
+            .find(|n| n.code == NOTICE_UNREADABLE)
+            .expect("named");
+        assert!(n.message.contains("Kitchen"), "{}", n.message);
+        assert!(!raised(&rt).contains(&NOTICE_UNREACHABLE.to_string()));
+    }
+
+    #[test]
+    fn a_listing_sets_aside_what_it_cannot_read() {
+        let l = crate::api::Listing::from_entries(vec![
+            serde_json::json!({"serialNumber": "1"}),
+            serde_json::json!({"serialNumber": "2", "online": "yes"}),
+            serde_json::json!({"name": "no serial"}),
+            serde_json::json!(42),
+        ]);
+        assert_eq!(l.thermostats.len(), 1);
+        let serials: Vec<_> = l.unreadable.iter().map(|u| u.serial.clone()).collect();
+        assert_eq!(serials, vec![Some("2".to_string()), None, None]);
     }
 
     /// NuHeat turned the token down before its time (revoked, or the clock

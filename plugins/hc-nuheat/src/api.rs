@@ -78,6 +78,47 @@ pub struct Thermostat {
     pub error_state: Option<String>,
 }
 
+/// The account's thermostats: the ones that read, and the ones that didn't.
+#[derive(Debug, Default)]
+pub struct Listing {
+    pub thermostats: Vec<Thermostat>,
+    pub unreadable: Vec<Unreadable>,
+}
+
+/// An entry of the thermostat list that couldn't be read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unreadable {
+    /// Its serial, when even that much could be read.
+    pub serial: Option<String>,
+    pub reason: String,
+}
+
+impl Listing {
+    pub fn from_entries(raw: Vec<serde_json::Value>) -> Self {
+        let mut out = Listing::default();
+        for v in raw {
+            let serial = v
+                .get("serialNumber")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            match serde_json::from_value::<Thermostat>(v) {
+                Ok(t) if !t.serial_number.trim().is_empty() => out.thermostats.push(t),
+                Ok(_) => out.unreadable.push(Unreadable {
+                    serial: None,
+                    reason: "it has no serial number".into(),
+                }),
+                Err(e) => out.unreadable.push(Unreadable {
+                    serial,
+                    reason: e.to_string(),
+                }),
+            }
+        }
+        out
+    }
+}
+
 /// `GET /api/v2/Account`. Used to prove a freshly pasted token works before
 /// telling the operator they are linked.
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -159,16 +200,12 @@ impl NuHeatApi {
         ))
     }
 
-    pub async fn thermostats(&self, bearer: &str) -> Result<Vec<Thermostat>, ApiError> {
+    /// Every thermostat on the account. One entry that can't be read is set
+    /// aside in [`Listing::unreadable`]; it doesn't cost the others their
+    /// readings.
+    pub async fn thermostats(&self, bearer: &str) -> Result<Listing, ApiError> {
         let raw: Vec<serde_json::Value> = self.get("/api/v2/Thermostat", bearer).await?;
-        raw.into_iter()
-            .map(|v| {
-                serde_json::from_value(v).map_err(|e| ApiError::Api {
-                    status: 200,
-                    body: format!("could not parse /api/v2/Thermostat: {e}"),
-                })
-            })
-            .collect()
+        Ok(Listing::from_entries(raw))
     }
 
     pub async fn thermostat(&self, bearer: &str, serial: &str) -> Result<Thermostat, ApiError> {
