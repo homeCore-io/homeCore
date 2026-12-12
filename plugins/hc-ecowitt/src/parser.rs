@@ -10,6 +10,7 @@ use crate::battery::{self, BatteryKind};
 use crate::id_map::{common_id, rain_id, Dest, Quantity};
 use crate::units;
 use serde_json::{json, Map, Value};
+use tracing::warn;
 
 /// A parsed device update ready to be published to homeCore. `local_id` is
 /// the device's local id (`weather`, `temp_1`); the registry makes it the
@@ -356,7 +357,14 @@ fn parse_multi_channel(
     };
 
     for item in items {
-        let channel = item["channel"].as_str().unwrap_or("0");
+        // A string on most firmware, a number on some: either is the
+        // channel. Without one there is no telling sensors apart, so the
+        // item is skipped — it used to become channel "0", and every
+        // numbered sensor merged into one device.
+        let Some(channel) = channel_of(&item["channel"]) else {
+            warn!(key, item = %item, "A sensor with no channel number; skipped");
+            continue;
+        };
         let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let unit = unit_of(item);
         let mut state = Map::new();
@@ -455,6 +463,16 @@ fn parse_multi_channel(
     }
 }
 
+/// A channel number, sent as `"2"` or `2`; `None` when there is none.
+fn channel_of(v: &Value) -> Option<String> {
+    let n = match v {
+        Value::String(s) => s.trim().parse::<u32>().ok()?,
+        Value::Number(n) => u32::try_from(n.as_u64()?).ok()?,
+        _ => return None,
+    };
+    Some(n.to_string())
+}
+
 /// A leak detector's status as wet or dry; `None` for one this cannot read.
 fn leak_status(s: &str) -> Option<bool> {
     match s.trim().to_ascii_lowercase().as_str() {
@@ -499,6 +517,27 @@ fn multi_channel_battery_kind(slug: &str) -> Option<BatteryKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Numbered channels stay apart whether the firmware sends `"2"` or
+    /// `2`; one with no channel is skipped, not merged into channel 0.
+    #[test]
+    fn numeric_channels_do_not_merge() {
+        let u = parse_livedata(&json!({
+            "ch_aisle": [
+                { "channel": 1, "temp": "20.0", "unit": "C", "humidity": "40%" },
+                { "channel": "2", "temp": "21.0", "unit": "C", "humidity": "41%" },
+                { "channel": 3, "temp": "22.0", "unit": "C", "humidity": "42%" },
+                { "temp": "23.0", "unit": "C" }
+            ]
+        }));
+        let ids: Vec<&str> = u.iter().map(|d| d.local_id.as_str()).collect();
+        assert_eq!(ids, ["temp_1", "temp_2", "temp_3"]);
+        assert_eq!(find(&u, "temp_3")["temperature"], json!(22.0));
+        assert_eq!(u[0].name, "Temp/Humidity Ch 1");
+        assert_eq!(channel_of(&json!("01")), Some("1".into()));
+        assert_eq!(channel_of(&json!(-1)), None);
+        assert_eq!(channel_of(&json!("x")), None);
+    }
 
     fn find<'a>(u: &'a [DeviceUpdate], id: &str) -> &'a Map<String, Value> {
         u.iter()
