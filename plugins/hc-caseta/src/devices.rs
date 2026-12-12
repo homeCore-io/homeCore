@@ -386,70 +386,13 @@ pub struct SceneEntry {
     pub config: SceneConfig,
     /// The device id: `<instance>.scene_<bridge>_<button>` (`caseta.scene_1_3`).
     pub hc_id: String,
-    /// TRANSITION(plugin-identity): the id it had before ids carried their
-    /// instance (see [`previous_scene_ids`]), sent as `previous_id`.
-    pub previous_id: String,
 }
 
 impl SceneEntry {
     /// `hc_id` is the device id the SDK built from `config.local_id()`.
-    pub fn new(config: SceneConfig, hc_id: String, previous_id: String) -> Self {
-        Self {
-            config,
-            hc_id,
-            previous_id,
-        }
+    pub fn new(config: SceneConfig, hc_id: String) -> Self {
+        Self { config, hc_id }
     }
-}
-
-/// A scene's lasting key: the phantom button it is, not its name.
-pub fn scene_key(cfg: &SceneConfig) -> String {
-    format!("{}:{}", cfg.bridge_id, cfg.button_component)
-}
-
-/// TRANSITION(plugin-identity): each scene's id from before ids carried their
-/// instance, to send as `previous_id`, by exactly the old rule. Goes with the
-/// transition layer, and `Memory::scene_ids` with it.
-///
-/// The old id was `caseta_scene_{slug of the name}` of the name a phantom
-/// button had when the plugin first saw it, remembered (`known`,
-/// `bridge_id:button` → id) and kept through renames; a button seen for the
-/// first time got the slug of its name, and two buttons whose names slug
-/// alike got the button number added to the second.
-///
-/// Returns the ids, in `scenes` order, and the map to remember.
-pub fn previous_scene_ids(
-    scenes: &[SceneConfig],
-    known: &std::collections::BTreeMap<String, String>,
-) -> (Vec<String>, std::collections::BTreeMap<String, String>) {
-    let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut remembered = std::collections::BTreeMap::new();
-    // Remembered ones first, so a new scene can't take a renamed one's id.
-    for s in scenes {
-        if let Some(id) = known.get(&scene_key(s)) {
-            taken.insert(id.clone());
-        }
-    }
-    let ids = scenes
-        .iter()
-        .map(|s| {
-            let key = scene_key(s);
-            let id = match known.get(&key) {
-                Some(id) => id.clone(),
-                None => {
-                    let mut id = s.old_slug_id();
-                    if taken.contains(&id) {
-                        id = format!("{id}_{}", s.button_component);
-                    }
-                    taken.insert(id.clone());
-                    id
-                }
-            };
-            remembered.insert(key, id.clone());
-            id
-        })
-        .collect();
-    (ids, remembered)
 }
 
 #[cfg(test)]
@@ -585,43 +528,9 @@ mod tests {
         assert_eq!(other_bridge.local_id(), "scene_2_3");
         let d = pico(vec![], vec![]);
         assert_eq!(d.config.local_id(), "9");
-        assert_eq!(d.config.previous_id(), "caseta_9");
         for local in [s.local_id(), d.config.local_id()] {
             assert_eq!(plugin_sdk_rs::local_id(&[&local]).as_deref(), Some(&*local));
         }
-    }
-
-    /// TRANSITION(plugin-identity): the previous ids are exactly the old rule.
-    /// The house's four scenes get the ids their automations use, and a
-    /// rename in the Lutron app keeps the remembered one.
-    #[test]
-    fn previous_scene_ids_follow_the_old_rule() {
-        let house = [
-            scene("Solstice Lights Off", 2),
-            scene("Solstice Lights On", 1),
-            scene("Sonos Play", 3),
-            scene("Sonos Stop", 4),
-        ];
-        let (ids, known) = previous_scene_ids(&house, &Default::default());
-        assert_eq!(
-            ids,
-            [
-                "caseta_scene_solstice_lights_off",
-                "caseta_scene_solstice_lights_on",
-                "caseta_scene_sonos_play",
-                "caseta_scene_sonos_stop"
-            ]
-        );
-        let renamed = [scene("Speakers Play", 3), scene("Sonos Play", 9)];
-        let (ids, _) = previous_scene_ids(&renamed, &known);
-        assert_eq!(
-            ids[0], "caseta_scene_sonos_play",
-            "renamed, same button, same id"
-        );
-        assert_eq!(
-            ids[1], "caseta_scene_sonos_play_9",
-            "a new button never takes it"
-        );
     }
 
     #[test]
