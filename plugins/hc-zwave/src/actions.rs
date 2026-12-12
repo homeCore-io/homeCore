@@ -168,7 +168,10 @@ pub fn handle(s: &Arc<Shared>, cmd: &Value) -> Option<Value> {
                     let _turn = s.node_turn(n).await;
                     set_code_enabled(&s, n, slot, enabled).await
                 };
-                bridge::report(&s, &device_id, "set_code_enabled", r.clone()).await;
+                // Said on the device, but not as a `cmd/result`: no device
+                // command asked for it, and core would take it as the answer
+                // to one that did.
+                bridge::note_result(&s, &device_id, "set_code_enabled", &r).await;
                 match r {
                     Ok(()) => ok(json!({ "slot": slot, "enabled": enabled })),
                     Err(e) => err(e),
