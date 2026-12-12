@@ -266,9 +266,14 @@ impl StateBridge {
             match received {
                 // The other loop's.
                 Ok(Event::MqttMessage { topic, .. }) if is_plugin_control(&topic) => {}
-                Ok(Event::MqttMessage { topic, payload, .. }) => {
+                Ok(Event::MqttMessage {
+                    topic,
+                    payload,
+                    retain,
+                    ..
+                }) => {
                     let started = std::time::Instant::now();
-                    if let Err(e) = bridge.handle_mqtt(&topic, &payload).await {
+                    if let Err(e) = bridge.handle_message(&topic, &payload, retain).await {
                         warn!(topic, error = %e, "State bridge error");
                     }
                     // Messages are handled one at a time, and the bus holds
@@ -292,7 +297,14 @@ impl StateBridge {
         }
     }
 
+    /// One message, as if heard live (not one the broker had retained).
     async fn handle_mqtt(&self, topic: &str, payload: &[u8]) -> Result<()> {
+        self.handle_message(topic, payload, false).await
+    }
+
+    /// One message; `retain` when the broker kept it and handed it over as
+    /// core subscribed.
+    async fn handle_message(&self, topic: &str, payload: &[u8], retain: bool) -> Result<()> {
         if self.plugin_control(topic, payload) {
             return Ok(());
         }
@@ -443,13 +455,42 @@ impl StateBridge {
         // old flat shape (`homecore/devices/<id>/state`). Said once per topic,
         // not dropped quietly. (An empty payload clears a retained message:
         // nothing to say.)
+        //
+        // One the broker kept (retained, handed over as core subscribes) is
+        // left from before instances: a plugin's from before it moved, or
+        // core's own from before its devices became `core.<id>`. Nothing
+        // reads that shape now, so it is cleared, and said so: otherwise it
+        // is handed over again, and warned of again, at every start.
         if dev.is_none() && !payload.is_empty() && topic.starts_with("homecore/devices/") {
-            if self
+            let first = self
                 .not_device_topics
                 .lock()
                 .unwrap()
-                .insert(topic.to_string())
-            {
+                .insert(topic.to_string());
+            if retain {
+                match &self.publish {
+                    Some(ph) => match ph.publish_retained(topic, Vec::new()).await {
+                        Ok(()) => info!(
+                            topic,
+                            "Cleared an old retained message on a topic from before device \
+                             instances (homecore/devices/<instance>/<local id>/<kind>)"
+                        ),
+                        Err(e) => warn!(
+                            topic,
+                            error = %e,
+                            "Could not clear an old retained message on a topic from before \
+                             device instances; it is ignored"
+                        ),
+                    },
+                    None => warn!(
+                        topic,
+                        "Ignored: an old retained message on a topic from before device \
+                         instances; no broker connection to clear it"
+                    ),
+                }
+                return Ok(());
+            }
+            if first {
                 warn!(
                     topic,
                     "Ignored: not a device topic (homecore/devices/<instance>/<local id>/<kind>); \
@@ -1467,10 +1508,9 @@ impl StateBridge {
         let mut device = match stored {
             Some(d) => d,
             None if self.store.is_forgotten(device_id).await? => return Ok(()),
-            None => {
-                let plugin_id = device_id.split('_').next().unwrap_or("unknown");
-                DeviceState::new(device_id, device_id, plugin_id)
-            }
+            // Filed as a first report for an unknown device is: under its
+            // instance, until its registration says which plugin it is.
+            None => DeviceState::new(device_id, device_id, profile_plugin_id(device_id)),
         };
 
         let changed = device.available != available;
@@ -2491,6 +2531,103 @@ mod alert_tests {
             .contains("homecore/devices/hue_1/state"));
     }
 
+    /// A broker on `listener` that CONNACKs one client and returns every
+    /// PUBLISH it hears within `window`: (topic, payload, retain).
+    async fn broker_hearing(
+        listener: tokio::net::TcpListener,
+        window: std::time::Duration,
+    ) -> Vec<(String, Vec<u8>, bool)> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn packet(sock: &mut tokio::net::TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+            let first = sock.read_u8().await?;
+            let (mut len, mut shift) = (0usize, 0);
+            loop {
+                let b = sock.read_u8().await?;
+                len |= ((b & 0x7f) as usize) << shift;
+                if b & 0x80 == 0 {
+                    break;
+                }
+                shift += 7;
+            }
+            let mut body = vec![0; len];
+            sock.read_exact(&mut body).await?;
+            Ok((first, body))
+        }
+        let (mut sock, _) = listener.accept().await.unwrap();
+        assert_eq!(packet(&mut sock).await.unwrap().0 >> 4, 1, "CONNECT");
+        sock.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
+        let mut heard = Vec::new();
+        let _ = tokio::time::timeout(window, async {
+            while let Ok((first, body)) = packet(&mut sock).await {
+                match first >> 4 {
+                    3 => {
+                        let qos = (first >> 1) & 3;
+                        let len = u16::from_be_bytes([body[0], body[1]]) as usize;
+                        let topic = String::from_utf8(body[2..2 + len].to_vec()).unwrap();
+                        let mut at = 2 + len;
+                        if qos > 0 {
+                            // PUBACK it.
+                            let _ = sock.write_all(&[0x40, 0x02, body[at], body[at + 1]]).await;
+                            at += 2;
+                        }
+                        heard.push((topic, body[at..].to_vec(), first & 1 == 1));
+                    }
+                    // SUBSCRIBE: SUBACK it.
+                    8 => {
+                        let _ = sock.write_all(&[0x90, 0x03, body[0], body[1], 0]).await;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        heard
+    }
+
+    /// A retained message on a flat topic, handed over as core subscribes,
+    /// is left from before instances: it is cleared, not warned of again at
+    /// every start. One heard live is only ignored: it is a plugin that
+    /// needs an update, and clearing would not stop it.
+    #[tokio::test]
+    async fn an_old_retained_flat_message_is_cleared() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (client, _rx) = hc_mqtt_client::MqttClient::new(hc_mqtt_client::MqttClientConfig {
+            broker_port: port,
+            client_id: "test.bridge".into(),
+            ..Default::default()
+        });
+        let handle = client.publish_handle();
+        let broker = tokio::spawn(broker_hearing(
+            listener,
+            std::time::Duration::from_secs(2),
+        ));
+        let run = tokio::spawn(client.run());
+        handle.wait_connected().await.unwrap();
+
+        let (_dir, store, bridge) = identity_bridge().await;
+        let bridge = bridge.with_publish(handle);
+        bridge
+            .handle_message("homecore/devices/mode_night/state", br#"{"on":true}"#, true)
+            .await
+            .unwrap();
+        bridge
+            .handle_message("homecore/devices/hue_1/state", br#"{"on":true}"#, false)
+            .await
+            .unwrap();
+        let heard = broker.await.unwrap();
+        run.abort();
+        assert!(store.list_devices().await.unwrap().is_empty());
+        assert_eq!(
+            heard,
+            [(
+                "homecore/devices/mode_night/state".to_string(),
+                Vec::new(),
+                true
+            )]
+        );
+    }
+
     /// The security choice is a person's, like a name override: a plugin
     /// registering the device again, reporting state, or going offline and
     /// back never touches it.
@@ -2601,12 +2738,23 @@ mod alert_tests {
         .await
         .unwrap();
         let bridge = StateBridge::new(EventBus::new(16), EventBus::new(16), store.clone());
-        let topic = "homecore/devices/yolink/1/availability";
+        let topic = "homecore/devices/yolink/door_1/availability";
         bridge.handle_mqtt(topic, b"online").await.unwrap();
         assert_eq!(
             store.flush_seen().await.unwrap(),
             0,
             "a new device is written"
+        );
+        // Filed under its instance until it registers, as a first report
+        // is: not under the id cut at its first `_` (`yolink.door`).
+        assert_eq!(
+            store
+                .get_device("yolink.door_1")
+                .await
+                .unwrap()
+                .unwrap()
+                .plugin_id,
+            "yolink"
         );
 
         bridge.handle_mqtt(topic, b"online").await.unwrap();
@@ -2620,7 +2768,7 @@ mod alert_tests {
         );
         assert!(
             !store
-                .get_device("yolink.1")
+                .get_device("yolink.door_1")
                 .await
                 .unwrap()
                 .unwrap()
