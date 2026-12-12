@@ -42,7 +42,7 @@
 	$effect(() => {
 		if (!hc || !admin) return;
 		void hc.config.get().then((r) => {
-			if (!r.ok) return;
+			if (!r.ok) return void (msg = `Couldn't read the settings: ${r.error}`);
 			const e = r.data.ecowitt ?? {};
 			cfg = e;
 			form = {
@@ -54,7 +54,18 @@
 			};
 		});
 	});
+	// A whole number in [lo, hi], or null. An emptied number box binds as
+	// null or '' — saved as it was, `Number()` made NaN (written as null,
+	// which the plugin cannot load) or 0.
+	function whole(v, lo, hi) {
+		const n = typeof v === 'number' ? v : String(v ?? '').trim() === '' ? NaN : Number(v);
+		return Number.isInteger(n) && n >= lo && n <= hi ? n : null;
+	}
 	async function save() {
+		const port = whole(form.listen_port, 1, 65535);
+		const poll = whole(form.poll, 1, 86400);
+		if (port === null) return void (msg = 'The port must be a whole number from 1 to 65535.');
+		if (poll === null) return void (msg = 'Poll every must be a whole number of seconds, 1 or more.');
 		const ok = await hc.ui.confirm({
 			title: 'Save and restart the Ecowitt plugin?',
 			body: 'It reads its settings when it starts. Readings pause for a few seconds.',
@@ -63,11 +74,11 @@
 		if (!ok) return;
 		busy = true;
 		const w = await hc.config.patch('ecowitt', {
-			listen_port: Number(form.listen_port),
+			listen_port: port,
 			bind_addr: form.bind_addr.trim(),
 			allowed_source_ips: form.allowed.split(/[\s,]+/).filter(Boolean),
 			gateway_ip: form.gateway_ip.trim(),
-			poll_interval_secs: Number(form.poll)
+			poll_interval_secs: poll
 		});
 		const r = w.ok ? await hc.config.restartPlugin() : w;
 		busy = false;
@@ -228,7 +239,7 @@
 					<label class="hc-field"><span class="hc-label">Gateway address</span>
 						<input bind:value={form.gateway_ip} placeholder="192.168.1.21" /></label>
 					<label class="hc-field"><span class="hc-label">Also read it every (s, 0 for never)</span>
-						<input type="number" min="0" bind:value={form.poll} /></label>
+						<input type="number" min="1" bind:value={form.poll} /></label>
 				</div>
 				{#if form.bind_addr === '0.0.0.0' && !form.allowed.trim()}
 					<p class="warn">Anyone on the network could send readings. Name the gateway above.</p>
