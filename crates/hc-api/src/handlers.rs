@@ -671,7 +671,15 @@ pub async fn command_device(
 ) -> impl IntoResponse {
     // A command to a device homeCore doesn't know went out on MQTT anyway and
     // answered "accepted", so a mistyped id looked like it worked. The spec
-    // has always said 404.
+    // has always said 404. An id that can't be a device at all is 400.
+    if hc_types::device_id::split(&id).is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({ "error": format!("{id:?} is not a device id: device ids are <instance>.<local id>") }),
+            ),
+        );
+    }
     let device = match s.store.get_device(&id).await {
         Ok(Some(d)) => d,
         Ok(None) => {
@@ -770,7 +778,9 @@ pub(crate) async fn publish_device_command(
     body: Value,
     change: DeviceChange,
 ) -> anyhow::Result<()> {
-    let topic = hc_types::device_id::device_topic(device_id, "cmd");
+    let topic = hc_types::device_id::device_topic(device_id, "cmd").ok_or_else(|| {
+        anyhow::anyhow!("{device_id:?} is not a device id: device ids are <instance>.<local id>")
+    })?;
     // Before it is tracked: one that can't be sent fails now, and isn't
     // held against the plugin as a command it never answered.
     if let Some(ph) = &s.publish {
@@ -1037,9 +1047,10 @@ pub async fn list_removed_devices(State(s): State<AppState>, _: DevicesRead) -> 
     }
 }
 
-/// `GET /api/v1/devices/renamed` — TRANSITION(plugin-identity): devices that
-/// moved to a new id (`hue_abc` → `hue.abc`) when their plugin said so, for
-/// clients keeping ids of their own (pages, cards, scripts) to follow.
+/// `GET /api/v1/devices/renamed` — TRANSITION(core-ids): devices that
+/// moved to a new id (`mode_night` → `core.mode_night`, the one-time move of
+/// core's own devices), for clients keeping ids of their own (pages, cards,
+/// scripts) to follow.
 pub async fn list_renamed_devices(State(s): State<AppState>, _: DevicesRead) -> impl IntoResponse {
     match s.store.list_renamed_devices().await {
         Ok(list) => Json(json!(list)).into_response(),
@@ -10956,7 +10967,7 @@ mod command_device_tests {
         .await
         .unwrap();
         for (id, plugin) in [
-            ("lamp", "plugin.test"),
+            ("test.lamp", "plugin.test"),
             (MATTER_CONTROLLER_DEVICE_ID, "plugin.matter"),
         ] {
             let mut d = hc_types::device::DeviceState::new(id, "x", plugin);
@@ -10973,7 +10984,7 @@ mod command_device_tests {
         for source in ["room_lights", "alert"] {
             publish_device_command(
                 &s,
-                "lamp",
+                "test.lamp",
                 json!({"on": true}),
                 DeviceChange::homecore(source),
             )
@@ -10985,7 +10996,7 @@ mod command_device_tests {
         // answering: nothing would report it.
         publish_device_command(
             &s,
-            "lamp",
+            "test.lamp",
             json!({"on": false}),
             DeviceChange::homecore("api"),
         )
@@ -11024,7 +11035,7 @@ mod command_device_tests {
             pin_hash: None,
         };
         store.create_user(&u).await.unwrap();
-        let mut desk = hc_types::device::DeviceState::new("light_desk", "Desk", "plugin.test");
+        let mut desk = hc_types::device::DeviceState::new("test.light_desk", "Desk", "plugin.test");
         desk.attributes.insert("on".into(), json!(false));
         store.upsert_device(&desk).await.unwrap();
         const SECRET: &[u8] = b"unit-test-secret-32-bytes-minimum!";
@@ -11067,7 +11078,7 @@ mod command_device_tests {
             }
         };
 
-        let (st, body) = call("light_desk").await;
+        let (st, body) = call("test.light_desk").await;
         assert_eq!(st, StatusCode::ACCEPTED);
         assert_eq!(body["status"], json!("accepted"));
         let cid = body["correlation_id"].as_str().expect("a correlation id");
@@ -11086,7 +11097,7 @@ mod command_device_tests {
                 last: now,
             },
         )]));
-        let (st, body) = call("light_desk").await;
+        let (st, body) = call("test.light_desk").await;
         assert_eq!(st, StatusCode::ACCEPTED);
         let warning = body["warning"].as_str().expect("a warning");
         assert!(warning.starts_with("sent, but"), "{warning}");

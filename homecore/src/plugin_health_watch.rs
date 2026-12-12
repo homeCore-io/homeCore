@@ -213,13 +213,11 @@ pub fn spawn_silence(
     });
 }
 
-/// The device a command is for, in either topic shape. Not `cmd/result`,
-/// and not the flat copy of a command also sent in a branch.
+/// The device a command is for. Not `cmd/result`.
 fn commanded_device(topic: &str) -> Option<String> {
     hc_types::device_id::parse_device_topic(topic)
-        // TRANSITION(plugin-identity): copy filter goes with the doubled commands.
-        .filter(|t| t.kind == "cmd" && !t.is_transition_copy())
-        .map(|t| t.device_id)
+        .filter(|t| t.kind == "cmd")
+        .map(|t| t.device_id())
 }
 
 /// Every silent plugin, from `(device id, plugin id, last seen)` for each
@@ -301,12 +299,10 @@ mod tests {
 
     #[test]
     fn only_a_devices_own_command_topic_counts() {
-        assert_eq!(
-            commanded_device("homecore/devices/hue_1/cmd"),
-            Some("hue_1".into())
-        );
-        assert_eq!(commanded_device("homecore/devices/hue_1/cmd/result"), None);
-        assert_eq!(commanded_device("homecore/devices/hue_1/state"), None);
+        // The flat shape of before instances is no command topic.
+        assert_eq!(commanded_device("homecore/devices/hue_1/cmd"), None);
+        assert_eq!(commanded_device("homecore/devices/hue/x/cmd/result"), None);
+        assert_eq!(commanded_device("homecore/devices/hue/x/state"), None);
         assert_eq!(commanded_device("homecore/devices//cmd"), None);
         assert_eq!(
             commanded_device("homecore/devices/hue/x/cmd"),

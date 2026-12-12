@@ -1415,7 +1415,7 @@ mod people_tests {
         // A device to command: homeCore refuses a command to one it doesn't know.
         store
             .upsert_device(&hc_types::device::DeviceState::new(
-                "lamp",
+                "test.lamp",
                 "Lamp",
                 "plugin.test",
             ))
@@ -1475,16 +1475,23 @@ mod people_tests {
         let (st, _) = call(
             &h.app,
             "PATCH",
-            "/devices/lamp/state",
+            "/devices/test.lamp/state",
             &kid,
             json!({"on": true}),
         )
         .await;
         assert_eq!(st, StatusCode::ACCEPTED, "a member commands a device");
 
-        let (st, _) = call(&h.app, "PATCH", "/devices/lamp", &kid, json!({"name": "x"})).await;
+        let (st, _) = call(
+            &h.app,
+            "PATCH",
+            "/devices/test.lamp",
+            &kid,
+            json!({"name": "x"}),
+        )
+        .await;
         assert_eq!(st, StatusCode::FORBIDDEN, "but doesn't rename one");
-        let (st, _) = call(&h.app, "DELETE", "/devices/lamp", &kid, json!({})).await;
+        let (st, _) = call(&h.app, "DELETE", "/devices/test.lamp", &kid, json!({})).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "or delete one");
         let (st, _) = call(&h.app, "GET", "/auth/users", &kid, json!({})).await;
         assert_eq!(st, StatusCode::FORBIDDEN);

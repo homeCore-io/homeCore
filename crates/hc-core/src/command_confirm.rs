@@ -85,7 +85,7 @@ pub const NOT_CONFIRMED_KEPT: usize = 200;
 
 /// The Matter controller's commands (commissioning and the like) change no
 /// state of their own, so are never held.
-pub const MATTER_CONTROLLER_DEVICE_ID: &str = "matter_controller";
+pub const MATTER_CONTROLLER_DEVICE_ID: &str = "matter.controller";
 
 /// The words the `device_command_unconfirmed` event uses for an unconfirmed
 /// command. A command's window varies (see [`CommandConfirm::track`]); a rule

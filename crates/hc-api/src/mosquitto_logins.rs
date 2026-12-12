@@ -21,11 +21,6 @@
 //! - `hc.device-login`: devices that connect themselves (Tasmota, Shelly, …):
 //!   any topic outside `homecore/`.
 //!
-//! Flat device topics (`homecore/devices/<id>/…`, from before instances) are
-//! not allowed on Mosquitto: they can't be told apart by owner without a
-//! rule per device. A plugin on an SDK from before instances works with the
-//! embedded broker only.
-//!
 //! Clients homeCore made carry a `textname` starting `homeCore:`, so a start
 //! can tell them from the broker's own and remove the ones no longer wanted.
 //!
@@ -48,7 +43,7 @@
 
 use hc_core::EventBus;
 use hc_mqtt_client::PublishHandle;
-use hc_types::device_id::{instance_of, valid_instance};
+use hc_types::device_id::{instance_of, valid_instance, DEVICE_WRITES};
 use hc_types::event::Event;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
@@ -68,9 +63,6 @@ const RETRY_FIRST: Duration = Duration::from_secs(30);
 const RETRY_MAX: Duration = Duration::from_secs(600);
 
 const DEVICES_READ: &str = "hc.devices.read";
-// TRANSITION(plugin-identity): the per-device layout's roles, removed at the
-// first start of this version (`hc.owned.<id>` and `hc.devices.any`).
-const LEGACY_DEVICES_ANY: &str = "hc.devices.any";
 const DEVICE_LOGIN: &str = "hc.device-login";
 const MADE_BY_US: &str = "homeCore:";
 /// What Mosquitto's first start makes: a login that reads and writes every
@@ -78,16 +70,6 @@ const MADE_BY_US: &str = "homeCore:";
 /// still has Mosquitto's own description: one a person set up is theirs).
 const DEMO_CLIENT: &str = "democlient";
 const DEMO_TEXT: &str = "Demonstration client";
-
-/// The topics a plugin writes for a device (the SDKs' set).
-const DEVICE_WRITES: [&str; 6] = [
-    "state",
-    "state/partial",
-    "availability",
-    "schema",
-    "alerts",
-    "cmd/result",
-];
 
 /// Which kind of login, as marked in Mosquitto.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,11 +100,6 @@ fn topic_safe(name: &str) -> bool {
 
 fn plugin_role(id: &str) -> String {
     format!("hc.plugin.{id}")
-}
-
-// TRANSITION(plugin-identity): only to remove the per-device layout's roles.
-fn owned_role(id: &str) -> String {
-    format!("hc.owned.{id}")
 }
 
 /// A plugin's (or runtime's) own topics, and its devices' branch.
@@ -159,13 +136,10 @@ pub fn devices_read_acls() -> Vec<Value> {
         acls.push(acl("subscribePattern", topic.clone(), true));
         acls.push(acl("publishClientReceive", topic, true));
     }
-    // Delivery is allowed unless refused: refuse every command, in either
-    // shape (core also sends a flat copy during the transition).
-    for topic in ["homecore/devices/+/cmd", "homecore/devices/+/+/cmd"] {
-        let mut deny = acl("publishClientReceive", topic, false);
-        deny["priority"] = json!(1);
-        acls.push(deny);
-    }
+    // Delivery is allowed unless refused: refuse every command.
+    let mut deny = acl("publishClientReceive", "homecore/devices/+/+/cmd", false);
+    deny["priority"] = json!(1);
+    acls.push(deny);
     acls
 }
 
@@ -977,20 +951,6 @@ fn plan_reconcile(
         if text == Kind::Plugin.textname() || text == Kind::Runtime.textname() {
             commands.push(json!({ "command": "deleteRole", "rolename": plugin_role(name) }));
         }
-    }
-    // TRANSITION(plugin-identity): the per-device layout's roles. Deleting
-    // a role a login holds disconnects it once; this layout never changes
-    // per device, so that is the last time. Only while they are there.
-    let legacy = std::iter::once(LEGACY_DEVICES_ANY.to_string()).chain(
-        existing
-            .iter()
-            .filter(|(_, h)| {
-                h.text() == Kind::Plugin.textname() || h.text() == Kind::Runtime.textname()
-            })
-            .map(|(name, _)| owned_role(name)),
-    );
-    for role in legacy.filter(|r| roles.contains_key(r)) {
-        commands.push(json!({ "command": "deleteRole", "rolename": role }));
     }
     Plan {
         commands,

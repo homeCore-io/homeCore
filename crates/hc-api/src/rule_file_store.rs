@@ -94,50 +94,11 @@ impl RuleFileStore {
         names
     }
 
-    /// TRANSITION(plugin-identity): point rules at every rename the store
-    /// keeps whose old id is not a device. Rules follow a rename from its
-    /// event, which lives only in memory: core stopped before they followed
-    /// it, or this follower fell behind the bus, and they would name an id
-    /// nothing has any more, for good. Run at start and after missed events;
-    /// a rename already followed finds nothing to change.
-    pub async fn catch_up_renames(&self, store: &hc_state::StateStore) {
-        let renamed = match store.list_renamed_devices().await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!(error = %e, "rules could not catch up with renamed devices");
-                return;
-            }
-        };
-        let devices = store.list_devices().await.unwrap_or_default();
-        // An old id that is a device again (moved back) is itself.
-        let renames: Vec<(String, String)> = renamed
-            .into_iter()
-            .filter(|r| r.from != r.to && !devices.iter().any(|d| d.device_id == r.from))
-            .map(|r| (r.from, r.to))
-            .collect();
-        if renames.is_empty() {
-            return;
-        }
-        let dir = self.dir.clone();
-        match tokio::task::spawn_blocking(move || repoint_many(&dir, &renames, &devices)).await {
-            Ok(Ok(rules)) if !rules.is_empty() => {
-                tracing::info!(?rules, "Automations caught up with renamed devices")
-            }
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                tracing::warn!(error = %e, "rules could not catch up with renamed devices")
-            }
-            Err(e) => tracing::warn!(error = %e, "rule rename catch-up task failed"),
-        }
-    }
-
     /// Follow every device removal announced on `bus`, whatever removed it.
     pub fn follow_removals(&self, bus: &hc_core::EventBus, store: hc_state::StateStore) {
         let me = self.clone();
         let mut rx = bus.subscribe();
         tokio::spawn(async move {
-            // Subscribed first, so a rename now is caught by one or the other.
-            me.catch_up_renames(&store).await;
             loop {
                 match rx.recv().await {
                     Ok(hc_types::event::Event::DeviceRemoved {
@@ -156,38 +117,12 @@ impl RuleFileStore {
                             );
                         }
                     }
-                    // TRANSITION(plugin-identity): rules follow a device to
-                    // its new id.
-                    Ok(hc_types::event::Event::DeviceRenamed { from, to, .. }) => {
-                        let devices = store.list_devices().await.unwrap_or_default();
-                        let dir = me.dir.clone();
-                        let (f, t) = (from.clone(), to.clone());
-                        match tokio::task::spawn_blocking(move || {
-                            repoint_device_refs(&dir, &f, &t, &devices)
-                        })
-                        .await
-                        {
-                            Ok(Ok(rules)) if !rules.is_empty() => {
-                                tracing::info!(
-                                    from,
-                                    to,
-                                    ?rules,
-                                    "Automations follow a renamed device"
-                                )
-                            }
-                            Ok(Ok(_)) => {}
-                            Ok(Err(e)) => tracing::warn!(from, to, error = %e,
-                                "rules naming a renamed device were not updated"),
-                            Err(e) => tracing::warn!(error = %e, "rule rename task failed"),
-                        }
-                    }
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         tracing::warn!(
                             "rules: missed {n} events; a rule naming a device removed meanwhile \
                              is held off when it is next loaded, but keeps the device's id"
                         );
-                        me.catch_up_renames(&store).await;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
@@ -743,75 +678,6 @@ mod tests {
             panic!()
         };
         assert_eq!(device_id, "other_door");
-    }
-
-    /// TRANSITION(plugin-identity): rules follow a rename from its event,
-    /// which is in memory only. Core stopped before they followed it (or the
-    /// follower fell behind the bus): the store has the device under its new
-    /// id and the rules still name the old one, which is nothing any more.
-    /// They catch up from the store's renames, but not for an old id that is
-    /// a device again.
-    #[tokio::test]
-    async fn rules_catch_up_with_a_rename_whose_event_they_missed() {
-        use super::{parse_rule_file, Rule, RuleFileStore};
-        use hc_types::device::DeviceState;
-        use hc_types::rule::Trigger;
-
-        let rule = |name: &str, device: &str| -> Rule {
-            serde_json::from_value(serde_json::json!({
-                "id": uuid::Uuid::new_v4(), "name": name, "enabled": true, "priority": 0,
-                "trigger": { "DeviceStateChanged": { "device_id": device } },
-                "conditions": [], "actions": []
-            }))
-            .unwrap()
-        };
-        let dir = tempfile::TempDir::new().unwrap();
-        let state = hc_state::StateStore::open(
-            dir.path().join("state.redb").to_str().unwrap(),
-            dir.path().join("history.db").to_str().unwrap(),
-        )
-        .await
-        .unwrap();
-        for id in ["hue_a", "hue_b"] {
-            state
-                .upsert_device(&DeviceState::new(id, id, "plugin.hue"))
-                .await
-                .unwrap();
-        }
-        let (hall, den) = (rule("Hall", "hue_a"), rule("Den", "hue_b"));
-        let rules = RuleFileStore::new(dir.path().join("rules"));
-        rules.write_rule(&hall).unwrap();
-        rules.write_rule(&den).unwrap();
-        state
-            .rename_device("hue_a", "hue.a")
-            .await
-            .unwrap()
-            .unwrap();
-        // Renamed and renamed back: `hue_b` is a device, its rule is right.
-        state
-            .rename_device("hue_b", "hue.b")
-            .await
-            .unwrap()
-            .unwrap();
-        state
-            .rename_device("hue.b", "hue_b")
-            .await
-            .unwrap()
-            .unwrap();
-
-        rules.catch_up_renames(&state).await;
-
-        let named = |r: &Rule| {
-            let path = rules.find_file(r.id).unwrap().unwrap();
-            let text = std::fs::read_to_string(&path).unwrap();
-            let r = parse_rule_file(&path, &text).unwrap();
-            let Trigger::DeviceStateChanged { device_id, .. } = r.trigger else {
-                panic!()
-            };
-            device_id
-        };
-        assert_eq!(named(&hall), "hue.a");
-        assert_eq!(named(&den), "hue_b");
     }
 
     /// Deleting a device turns off a rule that names it only in a field the

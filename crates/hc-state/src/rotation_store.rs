@@ -84,7 +84,7 @@ impl RotationStore {
     }
 
     /// Save a rotation and leave where it is alone: for the same device under
-    /// a new id (TRANSITION(plugin-identity)), which [`put`](Self::put) would
+    /// a new id (TRANSITION(core-ids)), which [`put`](Self::put) would
     /// take for another device and start again.
     pub fn put_keeping_state(&self, rotation: &Rotation) -> Result<()> {
         let key = rotation.id.to_string();

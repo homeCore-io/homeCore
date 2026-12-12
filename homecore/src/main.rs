@@ -1005,7 +1005,6 @@ async fn main() -> Result<()> {
     if let Some(logins) = live_logins.get() {
         let _ = topic_gate.set(hc_api::topic_access::TopicGate::new(
             logins.clone(),
-            store.clone(),
             Some(pub_bus.clone()),
         ));
         // Keep the gate's lookups (files, runtimes, logins) off the broker's
@@ -1381,11 +1380,6 @@ async fn main() -> Result<()> {
     // Rules follow a device out however it goes: removed in the app, by its
     // plugin, or with its mode.
     rule_file_store.follow_removals(&pub_bus, store.clone());
-    // TRANSITION(plugin-identity): mode definitions follow a renamed device.
-    hc_api::mode_definition_store::ModeDefinitionStore::new(
-        hc_api::mode_definition_store::mode_definitions_path(&modes_path),
-    )
-    .follow_renames(&pub_bus, store.clone());
 
     let group_store = GroupStore::new(groups_path(&rules_dir));
     let groups = group_store.load().unwrap_or_else(|e| {
