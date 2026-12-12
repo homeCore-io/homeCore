@@ -64,7 +64,10 @@ pub const CODES: &[(&str, &str)] = &[
     ("000202", "the device can't do this"),
     ("000203", "the hub can't reach the device"),
     ("010000", "YoLink's service is unavailable; try again later"),
-    ("010001", "YoLink's internal connection is unavailable; try again later"),
+    (
+        "010001",
+        "YoLink's internal connection is unavailable; try again later",
+    ),
     ("010101", "the Client ID (CSID) is invalid"),
     ("010102", "the Secret Key is invalid"),
     ("010103", "the sign-in was not accepted"),

@@ -117,6 +117,28 @@ pub struct Shared {
     store: PathBuf,
 }
 
+/// The plugs learnt to meter, from the store beside the config. No file yet
+/// is nothing learnt; a file that can't be read is said, and relearnt.
+fn load_metering(store: &std::path::Path) -> BTreeSet<String> {
+    let text = match std::fs::read_to_string(store) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BTreeSet::new(),
+        Err(e) => {
+            warn!(path = %store.display(), error = %e, "Could not read what was learnt about the plugs; relearning");
+            return BTreeSet::new();
+        }
+    };
+    match serde_json::from_str::<Value>(&text)
+        .and_then(|v| serde_json::from_value::<BTreeSet<String>>(v["metering"].clone()))
+    {
+        Ok(m) => m,
+        Err(e) => {
+            warn!(path = %store.display(), error = %e, "What was learnt about the plugs is unreadable; relearning");
+            BTreeSet::new()
+        }
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -131,11 +153,7 @@ impl Shared {
         host: String,
         store: PathBuf,
     ) -> Arc<Self> {
-        let metering = std::fs::read_to_string(&store)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| serde_json::from_value::<BTreeSet<String>>(v["metering"].clone()).ok())
-            .unwrap_or_default();
+        let metering = load_metering(&store);
         Arc::new(Self {
             publisher,
             api,
@@ -477,14 +495,22 @@ impl Shared {
             };
             if gone {
                 info!(hc_id, "No longer in the hub's list twice running; removing");
-                if self
+                match self
                     .publisher
                     .unregister_device(self.publisher.plugin_id(), &hc_id)
                     .await
-                    .is_ok()
                 {
-                    self.registry().devices.remove(&id);
-                    self.registry().metering.remove(&id);
+                    Ok(_) => {
+                        self.registry().devices.remove(&id);
+                        let forgot = self.registry().metering.remove(&id);
+                        if forgot {
+                            self.save_store();
+                        }
+                    }
+                    // Kept, and tried again at the next inventory.
+                    Err(e) => {
+                        warn!(hc_id, error = %e, "Could not remove it; trying again next time")
+                    }
                 }
             } else {
                 warn!(
@@ -816,10 +842,15 @@ pub async fn report(s: &Shared, hc_id: &str, operation: &str, result: Result<(),
     let now = result.as_ref().err().cloned();
     let changed = error_changed(&mut lock(&s.last_errors), hc_id, &now);
     if changed {
-        let _ = s
+        if let Err(e) = s
             .publisher
             .publish_state_partial(hc_id, &json!({ "last_command_error": now }))
-            .await;
+            .await
+        {
+            warn!(hc_id, error = %e, "Could not publish last_command_error");
+            // Not held as said, so the next result says it again.
+            lock(&s.last_errors).remove(hc_id);
+        }
     }
     // `cmd/result` first: homeCore then ignores this plugin's older
     // `plugin_command_result` events, which any plugin could send.
@@ -828,7 +859,7 @@ pub async fn report(s: &Shared, hc_id: &str, operation: &str, result: Result<(),
         Err(e) => plugin_sdk_rs::CommandResult::failed(error_code(e), e.as_str()),
     };
     if let Err(e) = s.publisher.publish_command_result(hc_id, &said).await {
-        debug!(hc_id, error = %e, "Could not publish the command result");
+        warn!(hc_id, error = %e, "Could not publish the command result");
     }
     let mut payload = json!({
         "plugin_id": s.publisher.plugin_id(),
@@ -845,7 +876,7 @@ pub async fn report(s: &Shared, hc_id: &str, operation: &str, result: Result<(),
         .publish_event("plugin_command_result", &payload)
         .await
     {
-        debug!(hc_id, error = %e, "Could not publish the command result");
+        warn!(hc_id, error = %e, "Could not publish the command result");
     }
 }
 

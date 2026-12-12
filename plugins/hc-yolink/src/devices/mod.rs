@@ -487,7 +487,11 @@ fn socket_of(attr: &str) -> Option<usize> {
     if attr == "usb_on" {
         return Some(0);
     }
-    let n: usize = attr.strip_prefix("outlet_")?.strip_suffix("_on")?.parse().ok()?;
+    let n: usize = attr
+        .strip_prefix("outlet_")?
+        .strip_suffix("_on")?
+        .parse()
+        .ok()?;
     (1..=MULTI_OUTLET_SOCKETS).contains(&n).then_some(n)
 }
 
@@ -1115,8 +1119,12 @@ mod tests {
                 ("setState", json!({ "chs": 0x01, "state": "close" })),
             ]
         );
-        assert!(k.translate_command(&json!({ "outlet_5_on": true })).is_err());
-        assert!(k.translate_command(&json!({ "outlet_1_on": "yes" })).is_err());
+        assert!(k
+            .translate_command(&json!({ "outlet_5_on": true }))
+            .is_err());
+        assert!(k
+            .translate_command(&json!({ "outlet_1_on": "yes" }))
+            .is_err());
     }
 
     #[test]
