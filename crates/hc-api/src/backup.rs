@@ -707,11 +707,16 @@ fn upload_dir(paths: &BackupPaths) -> PathBuf {
 
 /// Stream `body` into a new file in `dir`, a piece at a time, refusing it with
 /// 413 once it passes `limit` bytes. Returns the file and its length.
-async fn receive_upload(body: Body, dir: &Path, limit: u64) -> Result<(UploadFile, u64), Response> {
+async fn receive_upload(
+    body: Body,
+    dir: &Path,
+    limit: u64,
+) -> Result<(UploadFile, u64), Box<Response>> {
     use tokio::io::AsyncWriteExt;
     use tokio_stream::StreamExt;
-    let fail =
-        |code: StatusCode, msg: String| (code, Json(json!({ "error": msg }))).into_response();
+    let fail = |code: StatusCode, msg: String| {
+        Box::new((code, Json(json!({ "error": msg }))).into_response())
+    };
     if let Err(e) = tokio::fs::create_dir_all(dir).await {
         warn!(path = %dir.display(), error = %e, "Could not make the folder for a restore upload");
         return Err(fail(
@@ -817,7 +822,7 @@ pub async fn restore_handler(
 
     let (file, len) = match receive_upload(body, &upload_dir(&paths), RESTORE_UPLOAD_LIMIT).await {
         Ok(f) => f,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     if len == 0 {
         return (

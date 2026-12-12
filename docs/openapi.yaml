@@ -10417,9 +10417,6 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
-        # Returned by axum's DefaultBodyLimit layer (500 MiB) before the handler runs.
-        "413":
-          description: Uploaded archive exceeds the 500 MiB body limit
         "500":
           description: Restore task panicked
           content:
