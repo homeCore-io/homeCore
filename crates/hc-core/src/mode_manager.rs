@@ -249,6 +249,18 @@ pub fn append_mode(path: &Path, mode: ModeConfig) -> Result<()> {
     write_modes(path, &modes)
 }
 
+/// Write `mode` over the entry of `modes.toml` with its id, keeping every
+/// other entry as written — one [`load_modes`] left out included, so a change
+/// to one mode never drops an entry waiting to be fixed in the file.
+pub fn replace_mode(path: &Path, mode: &ModeConfig) -> Result<()> {
+    let mut modes = read_modes_file(path)?;
+    let Some(entry) = modes.iter_mut().find(|m| m.id == mode.id) else {
+        anyhow::bail!("mode '{}' not found in modes.toml", mode.id);
+    };
+    *entry = mode.clone();
+    write_modes(path, &modes)
+}
+
 /// Remove a mode entry from `modes.toml`.
 pub fn remove_mode(path: &Path, id: &str) -> Result<()> {
     let mut modes = read_modes_file(path)?;
@@ -708,7 +720,8 @@ impl ModeManager {
                 "ModeManager: offset updated"
             );
             // Write back to modes.toml — watcher will reload and reschedule.
-            if let Err(e) = write_modes(&self.modes_path, modes) {
+            // Only this mode's entry: `modes` holds the valid ones alone.
+            if let Err(e) = replace_mode(&self.modes_path, &modes[mode_idx]) {
                 warn!(error = %e, "ModeManager: failed to write updated offsets to modes.toml");
             }
             // The reload that follows sees the config it already has (changed
@@ -919,5 +932,83 @@ mod tests {
             pre_on, post_on,
             "DST transition shouldn't change the answer for the same UTC probe time"
         );
+    }
+
+    fn guest_mode_with_a_bare_id() -> ModeConfig {
+        ModeConfig {
+            id: "mode_guest".into(),
+            name: "Guest".into(),
+            kind: ModeKind::Manual,
+            on_event: None,
+            off_event: None,
+            on_offset_minutes: 0,
+            off_offset_minutes: 0,
+        }
+    }
+
+    /// A mode left out for its id stays in `modes.toml` "to be fixed there":
+    /// changing another mode's offset rewrote the file from the valid modes
+    /// alone and dropped it.
+    #[tokio::test]
+    async fn an_offset_change_keeps_a_mode_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("modes.toml");
+        ensure_default_modes(&path).unwrap();
+        let mut all = read_modes_file(&path).unwrap();
+        all.push(guest_mode_with_a_bare_id());
+        write_modes(&path, &all).unwrap();
+
+        let state = StateStore::open(
+            dir.path().join("state.redb").to_str().unwrap(),
+            dir.path().join("history.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let manager = ModeManager::new(
+            EventBus::new(16),
+            EventBus::new(16),
+            state,
+            LocationConfig::default(),
+            path.clone(),
+            0,
+        );
+        let mut modes = load_modes(&path).unwrap();
+        assert!(!modes.iter().any(|m| m.id == "mode_guest"), "left out");
+        manager
+            .handle_mode_cmd(
+                MODE_NIGHT_ID,
+                &json!({ "on_offset_minutes": 15 }),
+                &mut modes,
+            )
+            .await;
+
+        let written = read_modes_file(&path).unwrap();
+        assert!(
+            written.iter().any(|m| m.id == "mode_guest"),
+            "the entry left out is still in the file: {written:?}"
+        );
+        let night = written.iter().find(|m| m.id == MODE_NIGHT_ID).unwrap();
+        assert_eq!(night.on_offset_minutes, 15, "the change is written");
+    }
+
+    #[test]
+    fn replacing_a_mode_keeps_the_others_as_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("modes.toml");
+        ensure_default_modes(&path).unwrap();
+        let mut all = read_modes_file(&path).unwrap();
+        all.push(guest_mode_with_a_bare_id());
+        write_modes(&path, &all).unwrap();
+        let mut day = default_mode_day();
+        day.name = "Daytime".into();
+        replace_mode(&path, &day).unwrap();
+        let written = read_modes_file(&path).unwrap();
+        assert_eq!(written.len(), 3, "{written:?}");
+        assert!(written
+            .iter()
+            .any(|m| m.id == MODE_DAY_ID && m.name == "Daytime"));
+        let mut ghost = default_mode_day();
+        ghost.id = "core.mode_ghost".into();
+        assert!(replace_mode(&path, &ghost).is_err(), "no such mode");
     }
 }
