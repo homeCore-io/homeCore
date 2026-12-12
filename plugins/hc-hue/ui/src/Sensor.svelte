@@ -70,7 +70,14 @@
 	const low = $derived(batteryLow(dev, alerts));
 	// Hue publishes °C, always; shown in the person's units.
 	const temp = $derived(num(a.temperature) === undefined ? undefined : temperature(num(a.temperature)));
-	const sens = ['Low', 'Medium', 'High'];
+	// The sensor's own steps: 0–2 on the first motion sensors, 0–4 on newer
+	// ones (the bridge reports the top as motion_sensitivity_max).
+	const sens = $derived.by(() => {
+		const max = num(a.motion_sensitivity_max) ?? 2;
+		if (max === 2) return ['Low', 'Medium', 'High'];
+		if (max === 4) return ['Lowest', 'Low', 'Medium', 'High', 'Highest'];
+		return Array.from({ length: Math.max(1, max + 1) }, (_, i) => String(i));
+	});
 </script>
 
 {#if dev}

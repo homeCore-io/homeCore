@@ -1390,6 +1390,13 @@ fn insert_motion_patch(attrs: &mut serde_json::Map<String, Value>, item: &Value)
     {
         attrs.insert("motion_sensitivity".to_string(), json!(v));
     }
+    if let Some(v) = item
+        .get("sensitivity")
+        .and_then(|s| s.get("sensitivity_max"))
+        .and_then(|v| v.as_u64())
+    {
+        attrs.insert("motion_sensitivity_max".to_string(), json!(v));
+    }
 }
 
 #[derive(Debug, Clone)]

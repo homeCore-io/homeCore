@@ -1123,18 +1123,25 @@ pub fn aux_state(aux: &HueAuxDevice) -> Value {
 }
 
 pub fn aux_capabilities(aux: &HueAuxDevice) -> Value {
+    // The sensor's own top sensitivity: 2 on the first motion sensors, 4 on
+    // newer ones. 2 where the bridge does not say.
+    let sensitivity_max = aux
+        .attributes
+        .get("motion_sensitivity_max")
+        .and_then(Value::as_u64)
+        .unwrap_or(2);
     let specific = match aux.resource_type.as_str() {
         "motion" => Some(json!({
             "motion": { "type": "boolean" },
             "motion_valid": { "type": "boolean" },
             "enabled": { "type": "boolean" },
-            "motion_sensitivity": { "type": "integer", "minimum": 0, "maximum": 2 }
+            "motion_sensitivity": { "type": "integer", "minimum": 0, "maximum": sensitivity_max }
         })),
         "grouped_motion" => Some(json!({
             "motion": { "type": "boolean" },
             "motion_valid": { "type": "boolean" },
             "enabled": { "type": "boolean" },
-            "motion_sensitivity": { "type": "integer", "minimum": 0, "maximum": 2 },
+            "motion_sensitivity": { "type": "integer", "minimum": 0, "maximum": sensitivity_max },
             "temperature": { "type": "number", "unit": "°C" },
             "temperature_valid": { "type": "boolean" },
             "illuminance": { "type": "number", "minimum": 0.0, "unit": "lux" },

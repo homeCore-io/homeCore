@@ -1099,6 +1099,7 @@ impl Bridge {
                 "set_accessory_state",
                 match Self::validate_accessory_command(&binding.resource_type, &c) {
                     Ok(()) => {
+                        let c = Self::fit_accessory_command(binding, c);
                         api.execute_accessory_command(
                             &binding.resource_type,
                             &binding.resource_rid,
@@ -1372,6 +1373,17 @@ impl Bridge {
         {
             warn!(device_id, error = %e, "Failed to publish command result");
         }
+    }
+
+    /// Fit a motion sensitivity into the sensor's own range: older sensors
+    /// go to 2, newer ones to 4, and the bridge says which
+    /// (`sensitivity_max`). One that has not said is sent what was asked, and
+    /// the bridge refuses it if it is too high.
+    fn fit_accessory_command(binding: &RegisteredAux, mut c: AccessoryCommand) -> AccessoryCommand {
+        if let (Some(s), Some(max)) = (c.motion_sensitivity, binding.motion_sensitivity_max) {
+            c.motion_sensitivity = Some(s.min(max));
+        }
+        c
     }
 
     fn validate_accessory_command(resource_type: &str, command: &AccessoryCommand) -> Result<()> {
@@ -2053,6 +2065,45 @@ mod tests {
 
         assert!(Bridge::validate_accessory_command("motion", &cmd).is_ok());
         assert!(Bridge::validate_accessory_command("temperature", &cmd).is_err());
+    }
+
+    #[test]
+    fn motion_sensitivity_fits_the_sensors_own_range() {
+        let binding = |max| RegisteredAux {
+            bridge_id: "b1".into(),
+            resource_type: "motion".into(),
+            resource_rid: "m1".into(),
+            publish_device_id: "hue.b1_m1".into(),
+            motion_sensitivity_max: max,
+        };
+        let asked = |s| AccessoryCommand {
+            enabled: None,
+            motion_sensitivity: Some(s),
+        };
+        let fit =
+            |max, s| Bridge::fit_accessory_command(&binding(max), asked(s)).motion_sensitivity;
+        // A newer sensor goes to 4; the old fixed 2 cut it short.
+        assert_eq!(fit(Some(4), 4), Some(4));
+        assert_eq!(fit(Some(4), 9), Some(4));
+        assert_eq!(fit(Some(2), 4), Some(2));
+        // Not said: the bridge decides, and refuses out loud.
+        assert_eq!(fit(None, 3), Some(3));
+
+        let mut aux = crate::hue::models::HueAuxDevice {
+            bridge_id: "b1".into(),
+            area: None,
+            owner_rid: "d1".into(),
+            resource_type: "motion".into(),
+            resource_id: "m1".into(),
+            device_id: "hue.b1_m1".into(),
+            name: "Hall".into(),
+            attributes: json!({ "motion_sensitivity_max": 4 }),
+        };
+        let caps = translator::aux_capabilities(&aux);
+        assert_eq!(caps["motion_sensitivity"]["maximum"], json!(4));
+        aux.attributes = json!({});
+        let caps = translator::aux_capabilities(&aux);
+        assert_eq!(caps["motion_sensitivity"]["maximum"], json!(2));
     }
 
     #[test]

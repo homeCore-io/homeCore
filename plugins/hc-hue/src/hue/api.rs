@@ -1362,6 +1362,13 @@ impl HueApiClient {
                 {
                     out.insert("motion_sensitivity".to_string(), json!(v));
                 }
+                if let Some(v) = item
+                    .get("sensitivity")
+                    .and_then(|s| s.get("sensitivity_max"))
+                    .and_then(|v| v.as_u64())
+                {
+                    out.insert("motion_sensitivity_max".to_string(), json!(v));
+                }
                 if resource_type == "grouped_motion" {
                     insert_temperature(&mut out, item);
                     insert_light_level(&mut out, item);

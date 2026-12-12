@@ -54,6 +54,8 @@ pub struct RegisteredAux {
     pub resource_type: String,
     pub resource_rid: String,
     pub publish_device_id: String,
+    /// A motion sensor's highest sensitivity, as the bridge reports it.
+    pub motion_sensitivity_max: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -382,6 +384,11 @@ impl HueRegistry {
                 resource_type: aux.resource_type.clone(),
                 resource_rid: aux.resource_id.clone(),
                 publish_device_id: publish_device_id.to_string(),
+                motion_sensitivity_max: aux
+                    .attributes
+                    .get("motion_sensitivity_max")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|m| m.min(u64::from(u8::MAX)) as u8),
             },
         );
         AuxUpsertResult {

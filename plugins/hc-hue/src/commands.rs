@@ -322,7 +322,9 @@ pub fn parse_homecore_command(payload: Value) -> PluginCommand {
     if let Some(sensitivity) = payload
         .get("motion_sensitivity")
         .and_then(Value::as_u64)
-        .map(|v| v.clamp(0, 2) as u8)
+        // The sensor's own top (2 or 4) is applied by the runtime, which
+        // knows which sensor this is.
+        .map(|v| v.min(u64::from(u8::MAX)) as u8)
     {
         accessory.motion_sensitivity = Some(sensitivity);
         found_accessory_field = true;
@@ -411,11 +413,11 @@ mod tests {
     }
 
     #[test]
-    fn clamps_motion_sensitivity_to_supported_range() {
+    fn motion_sensitivity_is_passed_on_for_the_runtime_to_fit() {
         let cmd = parse_homecore_command(json!({ "motion_sensitivity": 99 }));
         match cmd {
             PluginCommand::SetAccessoryState(accessory) => {
-                assert_eq!(accessory.motion_sensitivity, Some(2));
+                assert_eq!(accessory.motion_sensitivity, Some(99));
             }
             _ => panic!("expected SetAccessoryState"),
         }
