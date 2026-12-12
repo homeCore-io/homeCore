@@ -7,9 +7,9 @@
 //! backoff, and connects again.
 //!
 //! While there is no session nothing is queued for later: a command that
-//! arrives is refused at once with `last_command_error` "the Smart Bridge is
-//! offline", and one that waited longer than [`STALE_AFTER`] is not sent
-//! late. Every command ends in a `plugin_command_result` event.
+//! arrives — during the backoff, or while connecting and logging in — is
+//! refused at once with `last_command_error` "the Smart Bridge is offline",
+//! and one that waited longer than [`STALE_AFTER`] is not sent late. Every command ends in a `plugin_command_result` event.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -42,6 +42,9 @@ type HoldFired = (u32, u32, u64);
 /// A command older than this is not sent: whoever asked has moved on, and a
 /// light switching itself on half a minute later is worse than an error.
 pub const STALE_AFTER: Duration = Duration::from_secs(30);
+
+/// Why a command that arrives while the session is being set up is refused.
+const CONNECTING: &str = "the Smart Bridge is offline: still connecting, so this was not sent";
 
 /// Backoff between connection attempts, from `reconnect_delay_secs` up to
 /// this.
@@ -491,13 +494,23 @@ impl Bridge {
     ) -> anyhow::Result<End> {
         info!(host = %self.caseta_cfg.host, port = self.caseta_cfg.port, "Connecting to Caseta Pro bridge");
 
-        let (mut reader, writer) = connect(
-            &self.caseta_cfg.host,
-            self.caseta_cfg.port,
-            &self.caseta_cfg.username,
-            &self.caseta_cfg.password,
-        )
-        .await?;
+        // Connecting and logging in can take the better part of a minute
+        // against a bridge that is slow or gone. Commands are not left
+        // waiting through it to go out late: each is refused as it arrives.
+        let cfg = self.caseta_cfg.clone();
+        let connecting = connect(&cfg.host, cfg.port, &cfg.username, &cfg.password);
+        tokio::pin!(connecting);
+        let (mut reader, writer) = loop {
+            tokio::select! {
+                r = &mut connecting => break r?,
+                cmd = cmd_rx.recv() => match cmd {
+                    Some((hc_id, payload, _)) => {
+                        self.refuse(&hc_id, &payload, CONNECTING).await;
+                    }
+                    None => return Ok(End::Shutdown),
+                },
+            }
+        };
         let crate::lip::connection::LipWriter { tx, mut dead } = writer;
         *was_up = true;
 
@@ -1535,5 +1548,80 @@ mod pico_tests {
                     .any(|v| v["held"] == 2))
                 .await
         );
+    }
+}
+
+/// The bridge against a stand-in Smart Bridge on loopback.
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use crate::config::DeviceConfig;
+    use crate::test_support;
+    use tokio::net::TcpListener;
+
+    async fn bridge_at(plugin_id: &str, port: u16) -> (Bridge, test_support::Published, String) {
+        let (publisher, published) = test_support::publisher(plugin_id).await;
+        let cfg = DeviceConfig {
+            integration_id: 2,
+            name: "Hall".into(),
+            kind: Some(DeviceKind::Dimmer),
+            area: None,
+            fade_secs: None,
+            invert_position: false,
+            buttons: vec![],
+            button_names: vec![],
+        };
+        let id = publisher.device_id(&cfg.local_id()).unwrap();
+        let dev = DeviceEntry::new(cfg, id.clone()).unwrap();
+        let b = Bridge::new(
+            vec![dev],
+            vec![],
+            publisher,
+            CasetaConfig {
+                host: "127.0.0.1".into(),
+                port,
+                ..Default::default()
+            },
+            PluginNotices::test_instance(),
+            ui_actions::handle(Default::default()),
+            (
+                Memory::default(),
+                PathBuf::from("/nonexistent/.caseta-memory.json"),
+            ),
+        );
+        (b, published, id)
+    }
+
+    /// **A light that came on half a minute late.** While the plugin was
+    /// connecting and logging in — up to 40 s against a slow bridge — the
+    /// command channel was not read, so a command waited through it and went
+    /// out up to 30 s after it was asked for. It is refused at once now.
+    #[tokio::test]
+    async fn a_command_during_login_is_refused_at_once() {
+        // Accepts the connection and never offers a login prompt.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (_s, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let (mut b, published, id) = bridge_at("plugin.caseta-login", port).await;
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (_reconnect_tx, reconnect_rx) = mpsc::channel(1);
+        tokio::spawn(async move { b.run(cmd_rx, reconnect_rx).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cmd_tx
+            .send((id.clone(), json!({"on": true}), Instant::now()))
+            .await
+            .unwrap();
+        assert!(
+            published
+                .until(2, |p| !p.json_on(&id, "cmd/result").is_empty())
+                .await,
+            "no answer while connecting"
+        );
+        let r = published.json_on(&id, "cmd/result");
+        assert_eq!(r[0]["ok"], false, "{r:?}");
+        assert_eq!(r[0]["code"], "unreachable", "{r:?}");
     }
 }
