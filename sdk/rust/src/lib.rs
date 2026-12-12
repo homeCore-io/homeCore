@@ -501,9 +501,7 @@ impl DevicePublisher {
     /// from the device's permanent upstream identity. An error for a local
     /// id outside `a-z 0-9 _ -` or longer than 64.
     pub fn device_id(&self, local: &str) -> Result<String> {
-        hc_types::device_id::device_id_for(self.plugin_id(), local).with_context(|| {
-            format!("not a valid local device id: {local:?} (a-z 0-9 _ -, at most 64)")
-        })
+        device_id_of(self.plugin_id(), local)
     }
 
     async fn clear_retained_topic(&self, topic: &str) -> Result<()> {
@@ -1734,9 +1732,7 @@ impl PluginClient {
     /// from the device's permanent upstream identity. An error for a local
     /// id outside `a-z 0-9 _ -` or longer than 64.
     pub fn device_id(&self, local: &str) -> Result<String> {
-        hc_types::device_id::device_id_for(self.plugin_id(), local).with_context(|| {
-            format!("not a valid local device id: {local:?} (a-z 0-9 _ -, at most 64)")
-        })
+        device_id_of(self.plugin_id(), local)
     }
 
     /// Return a clone of the underlying MQTT client handle.
@@ -2830,6 +2826,22 @@ pub(crate) async fn unsubscribe_topics(client: &AsyncClient, topics: &[&str]) ->
     first.map_or(Ok(()), Err)
 }
 
+/// A plugin's device id for `local` (see [`DevicePublisher::device_id`]).
+/// The error says which part is wrong: a plugin id that names no valid
+/// instance (`plugin.core`, say), or the local id.
+fn device_id_of(plugin_id: &str, local: &str) -> Result<String> {
+    use hc_types::device_id::{instance_of, valid_instance, INSTANCE_MAX};
+    if !valid_instance(instance_of(plugin_id)) {
+        anyhow::bail!(
+            "plugin id {plugin_id:?} names no valid instance, so its devices can have no ids \
+             (plugin.<a-z 0-9 ->, at most {INSTANCE_MAX}, not plugin.core)"
+        );
+    }
+    hc_types::device_id::device_id_for(plugin_id, local).with_context(|| {
+        format!("not a valid local device id: {local:?} (a-z 0-9 _ -, at most 64)")
+    })
+}
+
 /// The topic for `kind` (`state`, `cmd`, …) of a device:
 /// `homecore/devices/<instance>/<local id>/<kind>`. Registration refuses an id
 /// that isn't `<instance>.<local id>` ([`check_registrable`]), so one reaching
@@ -3491,6 +3503,26 @@ mod registration_tests {
             .await
             .unwrap();
         assert!(p.known_devices().contains("hue.abc"));
+    }
+
+    /// `device_id` says whether the plugin id or the local id is wrong.
+    #[test]
+    fn device_id_says_which_part_is_wrong() {
+        let err = DevicePublisher::test_instance("plugin.core")
+            .device_id("abc")
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("plugin id \"plugin.core\" names no valid instance"),
+            "{err}"
+        );
+        let err = DevicePublisher::test_instance("plugin.hue")
+            .device_id("A b")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("not a valid local device id"),
+            "{err}"
+        );
     }
 
     /// Past registration, an id without topics is an error naming it, never
