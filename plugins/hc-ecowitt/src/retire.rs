@@ -134,16 +134,29 @@ pub fn step(
     due
 }
 
+/// When each unpaired device was first seen so. No file is nothing waiting;
+/// one that can't be read is said, and every wait starts again.
 pub fn load(path: &std::path::Path) -> BTreeMap<String, u64> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "Could not read when sensors were found unpaired; waiting again");
+            return BTreeMap::new();
+        }
+    };
+    serde_json::from_str(&text).unwrap_or_else(|e| {
+        tracing::warn!(path = %path.display(), error = %e, "When sensors were found unpaired is unreadable; waiting again");
+        BTreeMap::new()
+    })
 }
 
 pub fn save(path: &std::path::Path, since: &BTreeMap<String, u64>) {
-    if let Ok(text) = serde_json::to_vec_pretty(since) {
-        let _ = std::fs::write(path, text);
+    let written = serde_json::to_vec_pretty(since)
+        .map_err(std::io::Error::other)
+        .and_then(|text| std::fs::write(path, text));
+    if let Err(e) = written {
+        tracing::warn!(path = %path.display(), error = %e, "Could not keep when sensors were found unpaired");
     }
 }
 

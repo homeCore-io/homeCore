@@ -1697,10 +1697,11 @@ async fn http_post_form(url: &str, form: &[(&str, String)]) -> anyhow::Result<St
     let resp = client.post(url).form(form).send().await?;
     if !resp.status().is_success() {
         let status = resp.status();
+        // The status is the error; the body only adds to it, if it reads.
         let body = resp.text().await.unwrap_or_default();
         anyhow::bail!("status {status}: {body}");
     }
-    Ok(resp.text().await.unwrap_or_default())
+    Ok(resp.text().await?)
 }
 
 pub async fn http_get_json(url: &str) -> anyhow::Result<serde_json::Value> {
@@ -1738,8 +1739,12 @@ async fn retire_unpaired(
     for page in 1..=2 {
         match http_get_json(&format!("http://{ip}/get_sensors_info?page={page}")).await {
             Ok(v) if v.is_array() => pages.push(v),
-            Ok(_) | Err(_) => {
-                debug!(page, "sensor slots unreadable; retiring nothing this time");
+            Ok(v) => {
+                warn!(page, answer = %v, "The gateway's sensor list is not a list; retiring nothing this time");
+                return;
+            }
+            Err(e) => {
+                warn!(page, error = %e, "The gateway's sensor list is unreadable; retiring nothing this time");
                 return;
             }
         }
@@ -1800,7 +1805,7 @@ async fn http_get_text(url: &str) -> anyhow::Result<String> {
     if !resp.status().is_success() {
         anyhow::bail!("status {}", resp.status());
     }
-    Ok(resp.text().await.unwrap_or_default())
+    Ok(resp.text().await?)
 }
 
 async fn http_post_json(url: &str, body: &serde_json::Value) -> anyhow::Result<String> {
@@ -1810,10 +1815,11 @@ async fn http_post_json(url: &str, body: &serde_json::Value) -> anyhow::Result<S
     let resp = client.post(url).json(body).send().await?;
     if !resp.status().is_success() {
         let status = resp.status();
+        // The status is the error; the body only adds to it, if it reads.
         let body = resp.text().await.unwrap_or_default();
         anyhow::bail!("status {status}: {body}");
     }
-    Ok(resp.text().await.unwrap_or_default())
+    Ok(resp.text().await?)
 }
 
 /// Standard base64 encode (RFC 4648, no padding-stripping). Inline
@@ -2000,7 +2006,11 @@ async fn push_custom_server(
     creds_pwd: &str,
 ) -> anyhow::Result<(String, String)> {
     if !password.is_empty() {
-        let _ = gw_login(ip, password).await;
+        // Firmware without a login still takes the write; one that needs
+        // it refuses below, and that refusal is the error said.
+        if let Err(e) = gw_login(ip, password).await {
+            warn!(ip, error = %e, "Signing in to the gateway failed; writing anyway");
+        }
     }
     match dialect {
         GwDialect::Modern => {

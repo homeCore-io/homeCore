@@ -21,24 +21,40 @@ pub async fn run_poller(gateway_ip: String, interval_secs: u64, state: Arc<Share
     loop {
         interval.tick().await;
 
-        match client.get(&url).send().await {
-            Ok(resp) => match resp.json::<serde_json::Value>().await {
-                Ok(data) => {
-                    let updates = parse_livedata(&data);
-                    if !updates.is_empty() {
-                        let count = updates.len();
-                        // A poll that brings readings proves the gateway is
-                        // reachable, same as an upload, so the silence
-                        // watchdog counts it.
-                        state.note_report("poll", count).await;
-                        let mut reg = state.registry.lock().await;
-                        reg.process_updates(updates).await;
-                        debug!(devices = count, "Polled Ecowitt gateway");
-                    }
+        // A refusal (401 behind a login, 404 on firmware without the call)
+        // used to be read as JSON and logged as a parse failure.
+        let resp = match client
+            .get(&url)
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+        {
+            Ok(r) => r,
+            Err(e) => {
+                warn!(error = %e, url = %url, "Failed to poll gateway");
+                continue;
+            }
+        };
+        match resp.json::<serde_json::Value>().await {
+            Ok(data) => {
+                let updates = parse_livedata(&data);
+                if updates.is_empty() {
+                    // Answered, but with nothing this plugin reads: said,
+                    // and not counted as a report (the silence watch then
+                    // says so on the page too).
+                    warn!(url = %url, "The gateway answered the poll with no readings");
+                    continue;
                 }
-                Err(e) => warn!(error = %e, "Failed to parse gateway response"),
-            },
-            Err(e) => warn!(error = %e, url = %url, "Failed to poll gateway"),
+                let count = updates.len();
+                // A poll that brings readings proves the gateway is
+                // reachable, same as an upload, so the silence
+                // watchdog counts it.
+                state.note_report("poll", count).await;
+                let mut reg = state.registry.lock().await;
+                reg.process_updates(updates).await;
+                debug!(devices = count, "Polled Ecowitt gateway");
+            }
+            Err(e) => warn!(error = %e, "Failed to parse gateway response"),
         }
     }
 }
