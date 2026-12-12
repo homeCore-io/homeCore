@@ -315,7 +315,12 @@ pub const QUERY_TIME: &str = "?SYSTEM,1";
 pub fn error_words(code: &str) -> (&'static str, String) {
     let words = match code.trim() {
         "1" => "the repeater refused it: wrong number of parameters".into(),
-        "2" => return ("not_found", "the repeater doesn't know that integration ID".into()),
+        "2" => {
+            return (
+                "not_found",
+                "the repeater doesn't know that integration ID".into(),
+            )
+        }
         "3" => "the repeater refused it: that device can't do this".into(),
         "4" => "the repeater refused it: a value was out of range".into(),
         "5" => "the repeater refused it: a value was malformed".into(),

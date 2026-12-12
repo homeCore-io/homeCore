@@ -17,10 +17,9 @@ use crate::lip::connection::{connect, send_cmd, send_keepalive, LipReader};
 use crate::lip::liveness::{Liveness, KEEPALIVE_REPLY};
 use crate::lip::protocol::{
     button_for_led_component, cmd_device_action, cmd_timeclock_enable, cmd_timeclock_execute,
-    error_words, QUERY_TIME,
-    is_led_state, led_component_for_button, led_component_for_phantom_button, query_device_led,
-    query_output, DeviceAction, LipMessage, OccupancyState, OutputAction, LED_COMPONENT_OFFSET,
-    PHANTOM_LED_COMPONENT_OFFSET,
+    error_words, is_led_state, led_component_for_button, led_component_for_phantom_button,
+    query_device_led, query_output, DeviceAction, LipMessage, OccupancyState, OutputAction,
+    LED_COMPONENT_OFFSET, PHANTOM_LED_COMPONENT_OFFSET, QUERY_TIME,
 };
 use plugin_sdk_rs::types::PluginNotice;
 use plugin_sdk_rs::{DeviceHardware, DevicePublisher, PluginNotices, PluginStateWriter};
@@ -230,7 +229,10 @@ impl Bridge {
             // come now, and the next session starts with nothing in flight.
             for f in std::mem::take(&mut self.fences) {
                 if let Some(hc_id) = f.hc_id {
-                    warn!(hc_id, "Session ended before the repeater confirmed a command");
+                    warn!(
+                        hc_id,
+                        "Session ended before the repeater confirmed a command"
+                    );
                     self.answer(&hc_id, Err(("unreachable", DROPPED.into())))
                         .await;
                 }
@@ -430,7 +432,10 @@ impl Bridge {
                 continue;
             };
             let hc_id = dev.hc_id.clone();
-            warn!(hc_id, button, "A button was down when the session ended; shown released");
+            warn!(
+                hc_id,
+                button, "A button was down when the session ended; shown released"
+            );
             let patch = serde_json::json!({ format!("button_{button}"): "release" });
             if let Err(e) = self.publisher.publish_state_partial(&hc_id, &patch).await {
                 warn!(hc_id, error = %e, "Failed to publish a button's release");
@@ -583,7 +588,7 @@ impl Bridge {
     async fn handle_lip_message(
         &mut self,
         msg: LipMessage,
-        write_tx: &mpsc::Sender<String>,
+        _write_tx: &mpsc::Sender<String>,
         hold_tx: &mpsc::Sender<HoldFired>,
     ) {
         match msg {
@@ -663,9 +668,6 @@ impl Bridge {
 
             _ => {}
         }
-
-        // suppress unused variable warning for write_tx in non-shade arms
-        let _ = write_tx;
     }
 
     async fn handle_device_event(
@@ -752,7 +754,7 @@ impl Bridge {
             let closed = matches!(action, DeviceAction::Press);
             let attr = crate::schema::cci_attribute(component);
             let patch = serde_json::json!({ &attr: crate::schema::cci_open(closed) });
-            let _ = self.publisher.publish_state_partial(&hc_id, &patch).await;
+            self.publish_partial(&hc_id, &patch).await;
             debug!(hc_id, component, closed, "CCI state changed");
             return;
         }
@@ -782,7 +784,7 @@ impl Bridge {
                     "last_button": component,
                     "last_button_name": named,
                 });
-                let _ = self.publisher.publish_state_partial(&hc_id, &patch).await;
+                self.publish_partial(&hc_id, &patch).await;
                 self.clear_button_event(&hc_id, "pushed").await;
                 self.down.insert((integration_id, component));
 
@@ -797,6 +799,7 @@ impl Bridge {
                 tokio::spawn(async move {
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_millis(threshold)) => {
+                            // Harmless if it fails: the session that started it is over.
                             let _ = tx.send((integration_id, component, press)).await;
                         }
                         _ = cancel_rx => {}
@@ -808,11 +811,12 @@ impl Bridge {
                 self.down.remove(&(integration_id, component));
                 // Cancel hold timer (press was short)
                 if let Some((_, cancel)) = self.hold_timers.remove(&(integration_id, component)) {
+                    // Harmless if it fails: the timer has already run out.
                     let _ = cancel.send(());
                 }
                 let attr = format!("button_{component}");
                 let patch = serde_json::json!({ &attr: "release", "released": component });
-                let _ = self.publisher.publish_state_partial(&hc_id, &patch).await;
+                self.publish_partial(&hc_id, &patch).await;
                 self.clear_button_event(&hc_id, "released").await;
             }
 
@@ -820,12 +824,13 @@ impl Bridge {
                 self.down.remove(&(integration_id, component));
                 // Cancel any pending hold timer
                 if let Some((_, cancel)) = self.hold_timers.remove(&(integration_id, component)) {
+                    // Harmless if it fails: the timer has already run out.
                     let _ = cancel.send(());
                 }
                 let attr = format!("button_{component}");
                 let patch =
                     serde_json::json!({ &attr: "double_click", "double_tapped": component });
-                let _ = self.publisher.publish_state_partial(&hc_id, &patch).await;
+                self.publish_partial(&hc_id, &patch).await;
                 self.clear_button_event(&hc_id, "double_tapped").await;
             }
 
@@ -843,7 +848,7 @@ impl Bridge {
                     if let Some(button) = button_for_led_component(component) {
                         let attr = format!("led_{button}");
                         let patch = serde_json::json!({ &attr: state });
-                        let _ = self.publisher.publish_state_partial(&hc_id, &patch).await;
+                        self.publish_partial(&hc_id, &patch).await;
                     } else {
                         debug!(
                             hc_id,
@@ -873,8 +878,16 @@ impl Bridge {
             let hc_id = dev.hc_id.clone();
             let attr = format!("button_{button}");
             let patch = serde_json::json!({ &attr: "hold", "held": button });
-            let _ = self.publisher.publish_state_partial(&hc_id, &patch).await;
+            self.publish_partial(&hc_id, &patch).await;
             self.clear_button_event(&hc_id, "held").await;
+        }
+    }
+
+    /// A partial state publish, its failure logged: homeCore's view of the
+    /// device is behind the room until the next one gets through.
+    async fn publish_partial(&self, hc_id: &str, patch: &serde_json::Value) {
+        if let Err(e) = self.publisher.publish_state_partial(hc_id, patch).await {
+            warn!(hc_id, error = %e, "Failed to publish state");
         }
     }
 
@@ -883,7 +896,7 @@ impl Bridge {
     /// at once, so the same button twice is two changes and two events.
     async fn clear_button_event(&self, hc_id: &str, key: &str) {
         let patch = serde_json::json!({ key: null });
-        let _ = self.publisher.publish_state_partial(hc_id, &patch).await;
+        self.publish_partial(hc_id, &patch).await;
     }
 
     // -----------------------------------------------------------------------
@@ -2185,7 +2198,11 @@ mod session_tests {
             json!({"action": "set_led", "button": 9, "state": "1"}),
         ] {
             let out = b.handle_homecore_command(&ids[0], cmd.clone(), &tx).await;
-            assert_eq!(out.map(|_| ()).map_err(|e| e.0), Err("invalid_params"), "{cmd}");
+            assert_eq!(
+                out.map(|_| ()).map_err(|e| e.0),
+                Err("invalid_params"),
+                "{cmd}"
+            );
         }
         assert!(rx.try_recv().is_err(), "nothing went to the repeater");
         // Its own buttons still work.
