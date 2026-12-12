@@ -234,6 +234,10 @@ pub fn parse(xml: &str) -> Result<Discovered> {
     // and drop the rest. Keyed by repeater so two repeaters can share a label.
     let mut seen_scenes: HashSet<(u32, String)> = HashSet::new();
     let mut dup_scenes = 0usize;
+    // Counted, so the summary accounts for every phantom button: the
+    // unprogrammed slots, and any the file gives no number.
+    let mut unprogrammed = 0usize;
+    let mut unnumbered_phantoms = 0usize;
     for d in root.descendants().filter(|n| n.has_tag_name("Device")) {
         let Some(dt) = d.attribute("DeviceType") else {
             continue;
@@ -250,12 +254,19 @@ pub fn parse(xml: &str) -> Result<Discovered> {
         }
 
         if dt == "MAIN_REPEATER" {
+            // In button order, whatever order the file lists them in: the
+            // lowest-numbered button keeps a repeated engraving.
+            let mut phantoms: Vec<(u32, roxmltree::Node)> = vec![];
             for c in d.descendants().filter(|c| {
                 c.has_tag_name("Component") && c.attribute("ComponentType") == Some("BUTTON")
             }) {
-                let Some(number) = attr_u32(c, "ComponentNumber") else {
-                    continue;
-                };
+                match attr_u32(c, "ComponentNumber") {
+                    Some(number) => phantoms.push((number, c)),
+                    None => unnumbered_phantoms += 1,
+                }
+            }
+            phantoms.sort_by_key(|(n, _)| *n);
+            for (number, c) in phantoms {
                 let button = c.descendants().find(|b| b.has_tag_name("Button"));
                 // The user-facing label is the `Engraving`; `Name` stays the
                 // software default ("Button 3") even on a *programmed* phantom
@@ -269,6 +280,7 @@ pub fn parse(xml: &str) -> Result<Discovered> {
                     .or_else(|| button.and_then(|b| b.attribute("Name")).map(str::trim))
                     .unwrap_or("");
                 if label.is_empty() || is_placeholder_button(label) {
+                    unprogrammed += 1;
                     continue;
                 }
                 let repeater_id = attr_u32(d, "IntegrationID").unwrap_or(1);
@@ -412,6 +424,18 @@ pub fn parse(xml: &str) -> Result<Discovered> {
             plural(empty_groups)
         ));
     }
+    if unprogrammed > 0 {
+        out.skipped.push(format!(
+            "Ignored {unprogrammed} unprogrammed phantom button{} on the repeater.",
+            plural(unprogrammed)
+        ));
+    }
+    if unnumbered_phantoms > 0 {
+        out.skipped.push(format!(
+            "Skipped {unnumbered_phantoms} phantom button{} with no button number.",
+            plural(unnumbered_phantoms)
+        ));
+    }
     if dup_scenes > 0 {
         out.skipped.push(format!(
             "Merged {dup_scenes} phantom button{} that repeat an engraving already imported.",
@@ -489,8 +513,8 @@ mod tests {
           <Components>
             <Component ComponentNumber="1" ComponentType="BUTTON"><Button Name="Movie Night"/></Component>
             <Component ComponentNumber="2" ComponentType="BUTTON"><Button Name="Button 2"/></Component>
-            <Component ComponentNumber="3" ComponentType="BUTTON"><Button Name="Button 3" Engraving="Outside On"/></Component>
             <Component ComponentNumber="7" ComponentType="BUTTON"><Button Name="Button 7" Engraving="Outside On"/></Component>
+            <Component ComponentNumber="3" ComponentType="BUTTON"><Button Name="Button 3" Engraving="Outside On"/></Component>
           </Components>
         </Device>
       </Devices></DeviceGroup></DeviceGroups>
@@ -582,9 +606,17 @@ mod tests {
         // Labelled via `Engraving` while `Name` is still the software default
         // "Button 3" — the case that used to be silently dropped.
         assert_eq!(d.scenes[1]["name"], "Outside On");
-        // The first button with the engraving wins (3, not the later 7).
+        // The lowest button with the engraving wins (3, not 7), though the
+        // file lists 7 first.
         assert_eq!(d.scenes[1]["button_component"], 3);
         assert_eq!(d.scenes[1]["main_repeater_id"], 1);
+        // "Button 2" is an empty slot, and the summary says so.
+        assert!(
+            d.summary()
+                .contains("Ignored 1 unprogrammed phantom button on the repeater"),
+            "{}",
+            d.summary()
+        );
     }
 
     #[test]
