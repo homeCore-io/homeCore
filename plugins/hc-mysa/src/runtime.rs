@@ -121,6 +121,8 @@ struct Known {
     /// The capabilities its schema was last drawn from.
     schema_from: Option<Capabilities>,
     last_write: Option<std::time::Instant>,
+    /// Mysa's last batch read had an error for it, or left it out.
+    unreadable: bool,
 }
 
 impl Known {
@@ -373,11 +375,20 @@ impl Runtime {
         let mut undescribed = Vec::new();
         for d in &wanted {
             let state = states.get(&d.id);
-            if let Some(err) = state.and_then(|s| s.error.as_deref()) {
-                debug!(device = %d.id, error = err, "Mysa couldn't read this thermostat this time");
+            let unread = match state {
+                None => Some("Mysa's batch read left it out".to_string()),
+                Some(s) => s.error.clone(),
+            };
+            if let Some(why) = &unread {
+                self.unreadable(d, why).await;
+            } else if let Some(k) = self.known.lock().expect("known mutex").get_mut(&d.id) {
+                if k.unreadable {
+                    info!(device = %d.id, "Mysa reads this thermostat again");
+                }
+                k.unreadable = false;
             }
             match self
-                .publish(d, state.filter(|s| s.error.is_none()), None)
+                .publish(d, state.filter(|_| unread.is_none()), None)
                 .await
             {
                 Ok(described) => {
@@ -432,6 +443,32 @@ impl Runtime {
             .lock()
             .expect("known mutex")
             .retain(|id, _| seen.contains(id.as_str()));
+    }
+
+    /// Mysa couldn't read a thermostat this time: said at warn when it starts,
+    /// and the thermostat shown offline rather than online with its last
+    /// readings. The next good read publishes it, and its availability, again.
+    async fn unreadable(&self, d: &Device, why: &str) {
+        let (registered, first) = {
+            let mut guard = self.known.lock().expect("known mutex");
+            let k = guard.entry(d.id.clone()).or_default();
+            let first = !k.unreadable;
+            k.unreadable = true;
+            (k.registered, first)
+        };
+        if first {
+            warn!(device = %d.id, error = why, "Mysa couldn't read this thermostat; showing it offline");
+        } else {
+            debug!(device = %d.id, error = why, "Mysa still can't read this thermostat");
+        }
+        if !registered {
+            return;
+        }
+        if let Some(device_id) = self.device_id(&d.id) {
+            if let Err(e) = self.publisher.set_available(&device_id, false).await {
+                warn!(device_id, error = %e, "Could not mark an unreadable thermostat offline");
+            }
+        }
     }
 
     /// Register (once), then publish state and availability. Returns whether
@@ -790,7 +827,8 @@ impl Runtime {
                     "mysa_id": id,
                     "name": k.name,
                     "model": k.model,
-                    "connected": k.state.as_ref().map(|s| s.connected),
+                    "connected": k.state.as_ref().map(|s| s.connected && !k.unreadable),
+                    "unreadable": k.unreadable,
                     "described": k.caps.as_ref().map(|c| c.published),
                 })
             })
@@ -945,6 +983,39 @@ mod tests {
                 ..Known::default()
             },
         );
+    }
+
+    /// A batch entry with an error, or none at all, left the thermostat
+    /// online with its old readings and a debug line. It is now unreadable
+    /// (offline) until Mysa reads it again.
+    #[tokio::test]
+    async fn a_thermostat_mysa_cannot_read_is_not_left_online() {
+        let devices = r#"{"devices":[{"id":"bb-1","name":"Living Room","model":"BB-V2-0"}],"total":1}"#;
+        let fake = crate::fake::serve(vec![
+            (200, devices),
+            (200, r#"{"bb-1":{"error":"device_unreachable"}}"#),
+            (200, devices),
+            (200, r#"{}"#),
+            (200, devices),
+            (
+                200,
+                &format!(r#"{{"bb-1":{}}}"#, crate::api::fixtures::BASEBOARD_STATE),
+            ),
+        ])
+        .await;
+        let rt = signed_in_at(&fake.base);
+        with_baseboard(&rt);
+        rt.known.lock().unwrap().get_mut("bb-1").unwrap().caps_at = Some(chrono::Utc::now());
+        let unreadable = |rt: &Runtime| rt.known.lock().unwrap()["bb-1"].unreadable;
+
+        rt.poll().await;
+        assert!(unreadable(&rt), "an error in the batch");
+        assert_eq!(rt.status()["thermostats"][0]["connected"], false);
+        rt.poll().await;
+        assert!(unreadable(&rt), "left out of the batch");
+        rt.poll().await;
+        assert!(!unreadable(&rt), "read again");
+        assert_eq!(fake.seen().len(), 6, "{:?}", fake.seen());
     }
 
     /// Every command is answered on `cmd/result`: a refused one with why, so
