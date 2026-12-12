@@ -24,6 +24,11 @@ pub struct ForgottenDevice {
     /// What it was called, to recognise it in the list.
     pub name: String,
     pub removed_at: chrono::DateTime<chrono::Utc>,
+    /// Removed because its plugin was uninstalled, not one by one: kept out
+    /// so a plugin still running briefly after its Stop can't bring it back,
+    /// and brought back when the plugin is installed again.
+    #[serde(default)]
+    pub uninstalled: bool,
 }
 
 /// TRANSITION(core-ids): a device that moved to a new id, and when.
@@ -581,6 +586,7 @@ mod forgotten_tests {
             plugin_id: "plugin.hue".into(),
             name: "Lamp".into(),
             removed_at: chrono::Utc::now(),
+            uninstalled: false,
         };
         assert!(!store.is_forgotten("hue_lamp").unwrap());
         store.forget(&f).unwrap();

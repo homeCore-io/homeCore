@@ -6000,6 +6000,11 @@ paths:
         plugin's next report. Its recorded history is kept, so a device
         brought back has it. homeCore's own devices (helpers, modes) aren't
         remembered: nothing reports them. Newest first. Needs `devices:read`.
+
+        Uninstalling a plugin (`DELETE /plugins/{id}`) keeps its devices out
+        the same way, marked `uninstalled`, so a plugin still running for a
+        moment after it is stopped can't bring them back; installing the
+        plugin again brings those back (not ones removed one by one).
       tags: [devices]
       security:
         - bearerAuth: []
@@ -6024,6 +6029,11 @@ paths:
                     removed_at:
                       type: string
                       format: date-time
+                    uninstalled:
+                      type: boolean
+                      description: |
+                        Removed by its plugin's uninstall rather than one by
+                        one; installing the plugin again brings it back.
 
   /devices/removed/{id}:
     delete:

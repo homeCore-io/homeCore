@@ -1055,6 +1055,7 @@ async fn remember_removed(s: &AppState, before: &[DeviceState], id: &str) {
         plugin_id: d.plugin_id.clone(),
         name: d.effective_name().to_string(),
         removed_at: chrono::Utc::now(),
+        uninstalled: false,
     };
     if let Err(e) = s.store.forget_device(f).await {
         tracing::warn!(device_id = %id, error = %e, "could not remember a removed device");
@@ -5081,11 +5082,16 @@ fn is_plugins_device(d: &DeviceState, plugin_id: &str) -> bool {
         && hc_types::device_id::owning_instance(&d.device_id) == Some(instance)
 }
 
-/// Delete every device belonging to `plugin_id`, emitting a `device_deleted`
-/// event for each so live clients drop the tile without a manual refresh (the
-/// same event shape the plugin-unregister path in state_bridge emits), and
-/// nullifying any rule references. Shared by plugin uninstall and the
-/// `/plugins/:id/devices` wipe. Returns `(deleted, device_ids, affected_rules)`.
+/// Delete every device belonging to `plugin_id` as it is uninstalled,
+/// emitting a `device_deleted` event for each so live clients drop the tile
+/// without a manual refresh (the same event shape the plugin-unregister path
+/// in state_bridge emits), and nullifying any rule references. Each is
+/// remembered as removed ([`ForgottenDevice::uninstalled`]), so a plugin
+/// still running briefly after its Stop can't report it back; installing the
+/// plugin again brings them back ([`bring_back_uninstalled`]). Returns
+/// `(deleted, device_ids, affected_rules)`.
+///
+/// [`ForgottenDevice::uninstalled`]: hc_state::device_store::ForgottenDevice::uninstalled
 async fn remove_plugin_devices(s: &AppState, plugin_id: &str) -> (usize, Vec<String>, Vec<String>) {
     let devices_before = match s.store.list_devices().await {
         Ok(d) => d,
@@ -5122,6 +5128,21 @@ async fn remove_plugin_devices(s: &AppState, plugin_id: &str) -> (usize, Vec<Str
     let mut deleted = 0usize;
     let mut affected_rules: Vec<String> = Vec::new();
     for id in &target_ids {
+        // Before the delete, so there is no moment a late report recreates it.
+        if let Some(d) = devices_before.iter().find(|d| &d.device_id == id) {
+            let f = hc_state::device_store::ForgottenDevice {
+                device_id: id.clone(),
+                plugin_id: plugin_id.to_string(),
+                name: d.effective_name().to_string(),
+                removed_at: chrono::Utc::now(),
+                uninstalled: true,
+            };
+            if let Err(e) = s.store.forget_device(f).await {
+                tracing::warn!(device_id = %id, error = %e,
+                    "Could not remember an uninstalled plugin's device; a last report from \
+                     the plugin may bring it back");
+            }
+        }
         match s.store.delete_device(id).await {
             Ok(true) => {
                 deleted += 1;
@@ -5149,6 +5170,31 @@ async fn remove_plugin_devices(s: &AppState, plugin_id: &str) -> (usize, Vec<Str
         }
     }
     (deleted, target_ids, affected_rules)
+}
+
+/// Installing `plugin_id` again brings back the devices its uninstall kept
+/// out ([`remove_plugin_devices`]): they come back the next time it reports
+/// them. Ones a person removed one by one stay removed. A failure is logged
+/// and leaves them in `GET /devices/removed`, to bring back by hand.
+pub(crate) async fn bring_back_uninstalled(s: &AppState, plugin_id: &str) {
+    let forgotten = match s.store.list_forgotten().await {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::warn!(plugin_id, error = %e,
+                "Could not read the removed devices; the plugin's devices from before its \
+                 uninstall stay removed (bring them back under Removed devices)");
+            return;
+        }
+    };
+    for f in forgotten
+        .iter()
+        .filter(|f| f.uninstalled && f.plugin_id == plugin_id)
+    {
+        if let Err(e) = s.store.unforget_device(&f.device_id).await {
+            tracing::warn!(plugin_id, device_id = %f.device_id, error = %e,
+                "Could not bring back a device the plugin's uninstall removed");
+        }
+    }
 }
 
 /// `GET /api/v1/plugins/{id}/removal` — what uninstalling the plugin would
@@ -5852,6 +5898,7 @@ pub async fn install_plugin(
                     )
                         .into_response();
                 }
+                bring_back_uninstalled(&s, &instance).await;
 
                 if instance != id && mp.name_of(&instance).is_none() {
                     let package_name = index
@@ -5988,6 +6035,7 @@ pub async fn install_plugin(
         )
             .into_response();
     }
+    bring_back_uninstalled(&s, &record.id).await;
     // A copy is shown as "Z-Wave 2" until someone names it.
     if !record.package.is_empty() && mp.name_of(&record.id).is_none() {
         if let Err(e) = mp.set_name(&record.id, &record.name) {
@@ -11563,6 +11611,60 @@ mod bridge_edge_tests {
         })
         .await;
         heard
+    }
+
+    /// Uninstalling a plugin keeps its devices out, so a plugin still
+    /// running for a moment after its Stop can't report them back; installing
+    /// it again brings them back, but not one a person removed by hand.
+    #[tokio::test]
+    async fn uninstalled_devices_stay_out_until_the_plugin_is_installed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path()).await;
+        for id in ["hue.lamp", "hue.early", "hue.gone"] {
+            store
+                .upsert_device(&DeviceState::new(id, id, "plugin.hue"))
+                .await
+                .unwrap();
+        }
+        let s = AppState::new(crate::AppStateParams::new(
+            store.clone(),
+            hc_core::EventBus::new(64),
+            jwt(),
+        ));
+        // Removed by hand before the uninstall.
+        let r = delete_device(
+            State(s.clone()),
+            DevicesWrite(admin()),
+            DeviceIdPath("hue.gone".into()),
+        )
+        .await
+        .into_response();
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = deregister_plugin(
+            State(s.clone()),
+            PluginsWrite(admin()),
+            Path("plugin.hue".into()),
+            Query(UninstallQuery::default()),
+        )
+        .await
+        .into_response();
+        assert_eq!(r.status(), StatusCode::OK);
+        for id in ["hue.lamp", "hue.early", "hue.gone"] {
+            assert!(store.is_forgotten(id).await.unwrap(), "{id} not kept out");
+        }
+        let f = store.list_forgotten().await.unwrap();
+        assert!(f.iter().any(|f| f.device_id == "hue.lamp" && f.uninstalled));
+        assert!(f
+            .iter()
+            .any(|f| f.device_id == "hue.gone" && !f.uninstalled));
+
+        // Another plugin's install brings back nothing of this one's.
+        bring_back_uninstalled(&s, "plugin.wled").await;
+        assert!(store.is_forgotten("hue.lamp").await.unwrap());
+        bring_back_uninstalled(&s, "plugin.hue").await;
+        assert!(!store.is_forgotten("hue.lamp").await.unwrap());
+        assert!(!store.is_forgotten("hue.early").await.unwrap());
+        assert!(store.is_forgotten("hue.gone").await.unwrap());
     }
 
     /// Uninstalling a plugin removes its devices, those filed under its
