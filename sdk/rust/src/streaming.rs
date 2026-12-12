@@ -389,10 +389,15 @@ impl StreamContext {
 
     async fn publish(&self, ev: Value) -> Result<()> {
         let bytes = serde_json::to_vec(&ev)?;
+        // Logged here as well as returned: plugins often drop the result of
+        // a progress line, and a failure must still leave a trace.
         self.client
             .publish(&self.stream_topic, QoS::AtLeastOnce, true, bytes)
             .await
-            .map_err(|e| anyhow!("publish stream event failed: {e}"))
+            .map_err(|e| {
+                tracing::warn!(topic = %self.stream_topic, error = %e, "Couldn't publish a stream event");
+                anyhow!("publish stream event failed: {e}")
+            })
     }
 }
 

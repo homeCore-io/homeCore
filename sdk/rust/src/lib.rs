@@ -2807,7 +2807,9 @@ pub(crate) async fn unsubscribe_topics(client: &AsyncClient, topics: &[&str]) ->
     for topic in topics {
         if let Err(e) = client.unsubscribe(*topic).await {
             warn!(topic, error = %e, "Couldn't unsubscribe");
-            first.get_or_insert_with(|| anyhow::Error::new(e).context(format!("unsubscribe {topic} failed")));
+            first.get_or_insert_with(|| {
+                anyhow::Error::new(e).context(format!("unsubscribe {topic} failed"))
+            });
         }
     }
     first.map_or(Ok(()), Err)
