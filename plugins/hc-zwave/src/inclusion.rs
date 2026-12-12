@@ -973,10 +973,22 @@ mod tests {
         // Not known: S2.
         assert_eq!(strategy(&s), STRATEGY_S2);
         for (node, want) in [
-            (json!({ "nodeId": 5, "highestSecurityClass": 2 }), STRATEGY_S2),
-            (json!({ "nodeId": 5, "highestSecurityClass": 0 }), STRATEGY_S2),
-            (json!({ "nodeId": 5, "highestSecurityClass": -1 }), STRATEGY_S2),
-            (json!({ "nodeId": 5, "highestSecurityClass": 7 }), STRATEGY_S0),
+            (
+                json!({ "nodeId": 5, "highestSecurityClass": 2 }),
+                STRATEGY_S2,
+            ),
+            (
+                json!({ "nodeId": 5, "highestSecurityClass": 0 }),
+                STRATEGY_S2,
+            ),
+            (
+                json!({ "nodeId": 5, "highestSecurityClass": -1 }),
+                STRATEGY_S2,
+            ),
+            (
+                json!({ "nodeId": 5, "highestSecurityClass": 7 }),
+                STRATEGY_S0,
+            ),
             (
                 json!({ "nodeId": 5, "values": [
                     { "commandClass": 152, "endpoint": 0, "property": "x", "value": 1 }

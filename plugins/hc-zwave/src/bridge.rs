@@ -122,8 +122,11 @@ pub struct Shared {
     cleaned: Mutex<HashSet<u32>>,
     /// The last command error said on each device.
     last_errors: Mutex<HashMap<String, Option<String>>>,
-    /// A v1 lock alarm's type, waiting for its level.
-    alarm_types: Mutex<HashMap<u32, (u64, Instant)>>,
+    /// A v1 lock alarm's type or level, waiting for the other half.
+    alarm_types: Mutex<HashMap<u32, V1Halves>>,
+    /// When each lock last said what happened by a Notification event, so
+    /// the same report's v1 alarm does not say it again.
+    notified: Mutex<HashMap<u32, Instant>>,
     /// Alerts said on each device, so they are only said again when they
     /// change.
     alerts: Mutex<HashMap<String, Vec<String>>>,
@@ -163,6 +166,7 @@ impl Shared {
             cleaned: Mutex::new(HashSet::new()),
             last_errors: Mutex::new(HashMap::new()),
             alarm_types: Mutex::new(HashMap::new()),
+            notified: Mutex::new(HashMap::new()),
             alerts: Mutex::new(HashMap::new()),
             backup: Mutex::new(None),
             recent: Mutex::new(HashMap::new()),
@@ -974,6 +978,10 @@ pub async fn forget_node(s: &Shared, node_id: u32) -> Result<()> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&node_id);
+    s.notified
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&node_id);
     let plugin_id = s.publisher.plugin_id().to_string();
     s.publisher
         .unregister_device(&plugin_id, &device_id)
@@ -1010,6 +1018,10 @@ async fn on_node_event(s: &Arc<Shared>, ev: &RawEvent) -> Result<()> {
             }
             if let (Some(113), Some(args)) = (cc, &ev.args) {
                 if let Some(e) = lock::from_notification(args) {
+                    s.notified
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(node_id, Instant::now());
                     publish_lock_event(s, node_id, e).await?;
                 }
             }
@@ -1123,10 +1135,51 @@ async fn on_value(s: &Arc<Shared>, node_id: u32, args: &Value) -> Result<()> {
             metadata: args.get("metadata").cloned(),
         });
     }
-    // A v1 lock alarm: the type, then its level.
+    // A v1 lock alarm: its type and its level, in either order.
     if a.command_class == 113 && matches!(a.property.as_str(), "alarmType" | "alarmLevel") {
-        if let Some(e) = v1_alarm(s, node_id, &a) {
-            publish_lock_event(s, node_id, e).await?;
+        let Some(n) = a.new_value.as_u64() else {
+            return Ok(());
+        };
+        // The numbering decoded is locks'; a sensor's alarm type 9 is not a
+        // jam.
+        let is_lock = s
+            .net()
+            .nodes
+            .get(&node_id)
+            .is_some_and(|n| n.values.iter().any(|v| v.command_class == 98));
+        if !is_lock {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let pair = {
+            let mut held = s.alarm_types.lock().unwrap_or_else(|e| e.into_inner());
+            v1_pair(&mut held, node_id, a.property == "alarmType", n, now)
+        };
+        if let Some(e) = pair.and_then(|(kind, level)| lock::from_v1_alarm(kind, level)) {
+            // A lock with Notification v2 sends the same report as an event
+            // too, decoded by number rather than by guess; wait for it, and
+            // say this only if it does not come.
+            let s = s.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(V1_DEFER).await;
+                let notified = s
+                    .notified
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&node_id)
+                    .copied();
+                if said_by_notification(notified, now) {
+                    debug!(
+                        node_id,
+                        action = e.action,
+                        "A v1 alarm the lock's Notification event already said"
+                    );
+                    return;
+                }
+                if let Err(err) = publish_lock_event(&s, node_id, e).await {
+                    warn!(node_id, error = %err, "Could not publish a lock event");
+                }
+            });
         }
         return Ok(());
     }
@@ -1180,20 +1233,56 @@ async fn on_value(s: &Arc<Shared>, node_id: u32, args: &Value) -> Result<()> {
     Ok(())
 }
 
-/// A v1 alarm's type and level arrive as two value updates; decode once both
-/// are in.
-fn v1_alarm(s: &Shared, node_id: u32, a: &ValueUpdatedArgs) -> Option<LockEvent> {
-    let mut held = s.alarm_types.lock().unwrap_or_else(|e| e.into_inner());
-    let n = a.new_value.as_u64()?;
-    if a.property == "alarmType" {
-        held.insert(node_id, (n, Instant::now()));
-        return None;
+/// Half a v1 alarm, seen at a moment: its type, its level.
+#[derive(Debug, Default)]
+pub struct V1Halves {
+    kind: Option<(u64, Instant)>,
+    level: Option<(u64, Instant)>,
+}
+
+/// How far apart a v1 alarm's type and level may arrive and still be one
+/// report. They come in one frame, as two value updates.
+const V1_PAIR_WINDOW: Duration = Duration::from_secs(3);
+/// How long a v1 alarm waits for the same report's Notification event.
+const V1_DEFER: Duration = Duration::from_millis(1500);
+
+/// Take one half of a v1 alarm; the pair `(type, level)` once both are in.
+///
+/// Either half may come first, and a half left over from an earlier report
+/// (one whose other half never came) is dropped rather than paired with
+/// this report's. It used to be: only type-then-level paired, a level that
+/// came first was lost, and a type left over paired with the next level.
+fn v1_pair(
+    held: &mut HashMap<u32, V1Halves>,
+    node_id: u32,
+    is_type: bool,
+    n: u64,
+    now: Instant,
+) -> Option<(u64, u64)> {
+    let halves = held.entry(node_id).or_default();
+    let fresh = |h: Option<(u64, Instant)>| {
+        h.filter(|(_, at)| now.saturating_duration_since(*at) <= V1_PAIR_WINDOW)
+    };
+    halves.kind = fresh(halves.kind);
+    halves.level = fresh(halves.level);
+    if is_type {
+        halves.kind = Some((n, now));
+    } else {
+        halves.level = Some((n, now));
     }
-    let (kind, at) = held.remove(&node_id)?;
-    if at.elapsed() > Duration::from_secs(3) {
-        return None;
+    match (halves.kind, halves.level) {
+        (Some((kind, _)), Some((level, _))) => {
+            held.remove(&node_id);
+            Some((kind, level))
+        }
+        _ => None,
     }
-    lock::from_v1_alarm(kind, n)
+}
+
+/// Whether the lock said this v1 alarm (paired at `paired`) as a
+/// Notification event too: one that came just before it, or since.
+fn said_by_notification(notified: Option<Instant>, paired: Instant) -> bool {
+    notified.is_some_and(|at| at + V1_PAIR_WINDOW >= paired)
 }
 
 async fn publish_lock_event(s: &Shared, node_id: u32, e: LockEvent) -> Result<()> {
@@ -2158,6 +2247,50 @@ mod tests {
             (second["nodeId"].as_u64(), second["value"].as_bool()),
             (Some(5), Some(false))
         );
+    }
+
+    /// A v1 alarm's type and level pair in either order; a half left over
+    /// from an earlier report is never paired with this one's.
+    #[test]
+    fn v1_alarm_halves_pair_in_either_order_and_never_across_reports() {
+        let mut held = HashMap::new();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // Type, then level.
+        assert_eq!(v1_pair(&mut held, 4, true, 19, at(0)), None);
+        assert_eq!(v1_pair(&mut held, 4, false, 2, at(5)), Some((19, 2)));
+        // Level, then type: it used to be lost.
+        assert_eq!(v1_pair(&mut held, 4, false, 3, at(100)), None);
+        assert_eq!(v1_pair(&mut held, 4, true, 19, at(105)), Some((19, 3)));
+        // A type whose level never came is not this report's.
+        assert_eq!(v1_pair(&mut held, 4, true, 21, at(200)), None);
+        assert_eq!(v1_pair(&mut held, 4, false, 5, at(10_000)), None);
+        assert_eq!(v1_pair(&mut held, 4, true, 18, at(10_002)), Some((18, 5)));
+        // Nodes don't mix.
+        assert_eq!(v1_pair(&mut held, 4, true, 19, at(20_000)), None);
+        assert_eq!(v1_pair(&mut held, 7, false, 1, at(20_001)), None);
+        assert_eq!(v1_pair(&mut held, 4, false, 2, at(20_002)), Some((19, 2)));
+    }
+
+    /// A lock that sends a Notification event and a v1 alarm for the same
+    /// thing says it once.
+    #[test]
+    fn a_v1_alarm_the_notification_event_said_is_not_said_again() {
+        let paired = Instant::now() + Duration::from_secs(10);
+        assert!(!said_by_notification(None, paired));
+        assert!(said_by_notification(Some(paired), paired));
+        assert!(said_by_notification(
+            Some(paired - Duration::from_secs(1)),
+            paired
+        ));
+        assert!(said_by_notification(
+            Some(paired + Duration::from_secs(1)),
+            paired
+        ));
+        assert!(!said_by_notification(
+            Some(paired - Duration::from_secs(9)),
+            paired
+        ));
     }
 
     /// A command for a device that is not this network's is answered, not
