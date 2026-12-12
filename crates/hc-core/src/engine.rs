@@ -598,6 +598,13 @@ impl RuleEngine {
                     || still_matches_for_duration(&d.trigger, &self.device_cache, Some(dev))
             });
         }
+        // A device removed is gone from what rules read: kept, a check on a
+        // removed mode, or a script's `device_state`, read its last state
+        // (a mode left "on") until core restarted.
+        if let Event::DeviceRemoved { device_id, .. } = event {
+            self.device_cache.remove(device_id);
+            self.attr_changed_at.remove(device_id);
+        }
         if let Event::DeviceAvailabilityChanged {
             device_id,
             available,
@@ -4202,5 +4209,34 @@ mod tests {
                 disp[disp.len() / 2]
             );
         }
+    }
+
+    /// A removed device stayed in what rules read: a check on a mode
+    /// deleted while on went on passing, and a script's `device_state`
+    /// saw it, until core restarted.
+    #[tokio::test]
+    async fn a_removed_device_is_gone_from_what_rules_read() {
+        let (engine, _dir) = an_engine(&[]).await;
+        engine
+            .handle_event(&dsc_event(
+                "core.mode_guest",
+                "on",
+                json!(false),
+                json!(true),
+            ))
+            .await
+            .unwrap();
+        assert!(engine.device_cache.get("core.mode_guest").is_some());
+        engine
+            .handle_event(&Event::DeviceRemoved {
+                timestamp: Utc::now(),
+                device_id: "core.mode_guest".into(),
+                removed: None,
+            })
+            .await
+            .unwrap();
+        assert!(engine.device_cache.get("core.mode_guest").is_none());
+        assert!(!engine.snapshot_from_cache().contains_key("core.mode_guest"));
+        assert!(engine.attr_changed_at.get("core.mode_guest").is_none());
     }
 }
