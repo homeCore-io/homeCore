@@ -141,12 +141,20 @@ impl Shared {
         if changed.is_empty() {
             return;
         }
+        let keys: Vec<String> = changed.keys().cloned().collect();
         if let Err(e) = self
             .publisher
             .publish_state_partial(device_id, &Value::Object(changed))
             .await
         {
             warn!(device_id, error = %e, "publish failed");
+            // Not published, so not remembered as said: the next read sends
+            // these again instead of finding nothing changed.
+            if let Some(now) = self.state.lock().expect("state").get_mut(device_id) {
+                for k in &keys {
+                    now.remove(k);
+                }
+            }
         }
     }
 
@@ -268,18 +276,19 @@ async fn read(shared: &Shared, place: &Place, source: Source) -> Result<Map<Stri
                 }
             };
             let id = place.device_id.clone();
-            let changed = {
-                let mut said = shared.said.lock().expect("said");
-                let before = said.get(&id);
-                let changed = before != Some(&found);
-                said.insert(id.clone(), found.clone());
-                changed
-            };
+            let changed = shared.said.lock().expect("said").get(&id) != Some(&found);
             if changed {
+                // Remembered as said only once said: a failed publish is
+                // tried again on the next read, not taken as done.
                 shared
                     .publisher
                     .set_alerts(&id, &alerts::to_plugin_alerts(&found))
                     .await?;
+                shared
+                    .said
+                    .lock()
+                    .expect("said")
+                    .insert(id.clone(), found.clone());
                 if !found.is_empty() {
                     info!(device_id = %id, count = found.len(), "weather warnings changed");
                 }
@@ -314,26 +323,38 @@ impl Shared {
     /// service can't be asked whether they have.
     async fn drop_ended(&self, device_id: &str, now: DateTime<Utc>) {
         let left = {
-            let mut said = self.said.lock().expect("said");
-            let Some(found) = said.get_mut(device_id) else {
-                return;
-            };
-            let before = found.len();
-            found.retain(|a| a.until.is_none_or(|t| t > now));
-            if found.len() == before {
-                return;
+            let said = self.said.lock().expect("said");
+            match said.get(device_id).and_then(|found| still_on(found, now)) {
+                Some(left) => left,
+                None => return,
             }
-            found.clone()
         };
         if let Err(e) = self
             .publisher
             .set_alerts(device_id, &alerts::to_plugin_alerts(&left))
             .await
         {
+            // What was said stays as it was, so the next failed read tries
+            // clearing them again.
             warn!(device_id, error = %e, "couldn't clear ended warnings");
+            return;
         }
+        self.said
+            .lock()
+            .expect("said")
+            .insert(device_id.to_string(), left.clone());
         self.merge(device_id, alerts::summary(&left)).await;
     }
+}
+
+/// The warnings whose end hasn't passed, when some has; `None` when none has.
+fn still_on(found: &[alerts::WxAlert], now: DateTime<Utc>) -> Option<Vec<alerts::WxAlert>> {
+    let left: Vec<_> = found
+        .iter()
+        .filter(|a| a.until.is_none_or(|t| t > now))
+        .cloned()
+        .collect();
+    (left.len() != found.len()).then_some(left)
 }
 
 /// How long to wait after `failed` reads in a row: a minute, doubling each
@@ -363,8 +384,12 @@ async fn poll(shared: Arc<Shared>, place: Place, source: Source, every: Duration
                 if source == Source::Now {
                     misses = 0;
                     if !online {
-                        let _ = shared.publisher.publish_availability(&id, true).await;
-                        online = true;
+                        // Taken as said only once it is: a failed publish
+                        // is tried again on the next read.
+                        match shared.publisher.publish_availability(&id, true).await {
+                            Ok(()) => online = true,
+                            Err(e) => warn!(device_id = %id, error = %e, "couldn't say the place is online"),
+                        }
                     }
                 }
             }
@@ -382,8 +407,10 @@ async fn poll(shared: Arc<Shared>, place: Place, source: Source, every: Duration
                 if source == Source::Now {
                     misses += 1;
                     if misses >= 2 && online {
-                        let _ = shared.publisher.publish_availability(&id, false).await;
-                        online = false;
+                        match shared.publisher.publish_availability(&id, false).await {
+                            Ok(()) => online = false,
+                            Err(e) => warn!(device_id = %id, error = %e, "couldn't say the place is offline"),
+                        }
                     }
                 }
             }
@@ -477,6 +504,7 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
         if let Err(e) = client.run_managed(|_, _| {}, mgmt).await {
             error!(error = %e, "SDK event loop exited");
         }
+        // Harmless if it fails: nobody waiting means run() has already ended.
         let _ = done_tx.send(());
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -589,7 +617,11 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
     }
 
     // Until the event loop stops; then exit, and homeCore restarts us.
-    let _ = done_rx.await;
+    // An error here is the event loop's task gone without a word (a panic):
+    // just as much the end, and said.
+    if done_rx.await.is_err() {
+        error!("SDK event loop stopped without saying why");
+    }
     Ok(())
 }
 
@@ -962,25 +994,53 @@ mod place_tests {
     /// While the service can't be reached, one whose end has passed is
     /// unsaid anyway: a tornado warning shouldn't stand for a day because
     /// api.weather.gov was down when it ended.
-    #[tokio::test]
-    async fn a_warning_that_has_ended_clears_while_the_service_is_down() {
-        let s = shared();
+    #[test]
+    fn a_warning_that_has_ended_clears_while_the_service_is_down() {
         let now = Utc::now();
-        s.said.lock().unwrap().insert(
-            "weather.home".into(),
-            vec![
-                warning("gone", now - chrono::Duration::minutes(5)),
-                warning("on", now + chrono::Duration::hours(2)),
-            ],
-        );
-        s.drop_ended("weather.home", now).await;
-        let said = s.said.lock().unwrap()["weather.home"].clone();
+        let said = vec![
+            warning("gone", now - chrono::Duration::minutes(5)),
+            warning("on", now + chrono::Duration::hours(2)),
+        ];
+        let left = super::still_on(&said, now).expect("one ended");
         assert_eq!(
-            said.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            left.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
             vec!["on"]
         );
-        let state = s.state.lock().unwrap()["weather.home"].clone();
-        assert_eq!(state["alert_count"], json!(1));
+        assert_eq!(super::still_on(&left, now), None, "nothing more to clear");
+    }
+
+    /// What couldn't be published was still remembered as said, so it was
+    /// never sent again: an ended warning stayed raised, a reading stayed
+    /// unpublished until it changed. (The test publisher can't deliver.)
+    #[tokio::test]
+    async fn what_could_not_be_published_is_tried_again() {
+        let s = shared();
+        let now = Utc::now();
+        let said = vec![
+            warning("gone", now - chrono::Duration::minutes(5)),
+            warning("on", now + chrono::Duration::hours(2)),
+        ];
+        s.said
+            .lock()
+            .unwrap()
+            .insert("weather.home".into(), said.clone());
+        s.drop_ended("weather.home", now).await;
+        assert_eq!(
+            s.said.lock().unwrap()["weather.home"],
+            said,
+            "kept, to clear on the next try"
+        );
+
+        let mut patch = Map::new();
+        patch.insert("temperature".into(), json!(3.5));
+        s.merge("weather.home", patch).await;
+        let state = s.state.lock().unwrap();
+        assert!(
+            state
+                .get("weather.home")
+                .is_none_or(|m| !m.contains_key("temperature")),
+            "not remembered as published"
+        );
     }
 }
 
