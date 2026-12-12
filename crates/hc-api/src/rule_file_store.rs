@@ -108,7 +108,7 @@ impl RuleFileStore {
                             Ok(d) => d,
                             Err(e) => {
                                 // Rules naming it by name may then be missed.
-                                warn!(
+                                tracing::warn!(
                                     device = %device_id, error = %e,
                                     "Rules following a removed device: couldn't read the devices"
                                 );
