@@ -1,10 +1,10 @@
 //! Dynamic device registry — auto-registers devices with homeCore on first sight.
 
-use anyhow::Result;
+
 use plugin_sdk_rs::{DeviceHardware, DevicePublisher};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tracing::{info, warn};
 
 use crate::parser::DeviceUpdate;
@@ -29,7 +29,6 @@ pub struct DeviceRegistry {
     /// TRANSITION(plugin-identity): the configured `device_prefix`, which
     /// names each device's id from before ids carried the instance.
     old_prefix: String,
-    cache_path: PathBuf,
 }
 
 impl DeviceRegistry {
@@ -39,11 +38,7 @@ impl DeviceRegistry {
         old_prefix: String,
         config_path: &str,
     ) -> Self {
-        let cache_path = Path::new(config_path)
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join(".published-device-ids.json");
-
+        remove_dead_snapshot(config_path);
         Self {
             registered: HashSet::new(),
             published_attrs: std::collections::HashMap::new(),
@@ -51,7 +46,6 @@ impl DeviceRegistry {
             publisher,
             plugin_id,
             old_prefix,
-            cache_path,
         }
     }
 
@@ -101,10 +95,13 @@ impl DeviceRegistry {
                 self.register_device(&device_id, &update).await;
             }
             self.publish_schema_if_changed(&device_id, &update).await;
-            let _ = self
+            if let Err(e) = self
                 .publisher
                 .publish_state(&device_id, &update.state)
-                .await;
+                .await
+            {
+                warn!(device_id, error = %e, "Failed to publish state");
+            }
         }
     }
 
@@ -162,23 +159,33 @@ impl DeviceRegistry {
             warn!(device_id = %device_id, error = %e, "Failed to subscribe commands");
         }
 
-        let _ = self.publisher.publish_availability(device_id, true).await;
+        if let Err(e) = self.publisher.publish_availability(device_id, true).await {
+            warn!(device_id, error = %e, "Failed to publish availability");
+        }
 
         info!(device_id = %device_id, device_type = update.device_type, name = %update.name, "Auto-registered new device");
         self.registered.insert(device_id.to_string());
-        let _ = self.save_cache();
     }
 
     /// The devices the gateway has reported since the plugin started.
     pub fn reported(&self) -> &HashSet<String> {
         &self.registered
     }
+}
 
-    fn save_cache(&self) -> Result<()> {
-        let ids: Vec<&String> = self.registered.iter().collect();
-        let payload = serde_json::to_vec_pretty(&ids)?;
-        std::fs::write(&self.cache_path, payload)?;
-        Ok(())
+/// `.published-device-ids.json` beside the config: written by this registry
+/// on every new device and read by nothing (the SDK keeps its own snapshot,
+/// `.published-device-ids.<plugin_id>.json`), and shared by every copy of
+/// the plugin. No longer written; an old one is removed.
+fn remove_dead_snapshot(config_path: &str) {
+    let dead = Path::new(config_path)
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join(".published-device-ids.json");
+    match std::fs::remove_file(&dead) {
+        Ok(()) => info!(path = %dead.display(), "Removed an unused device-id file"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => warn!(path = %dead.display(), error = %e, "Could not remove an unused device-id file"),
     }
 }
 
@@ -252,6 +259,24 @@ mod tests {
             described["temperature"], 20.5,
             "described from its last value"
         );
+    }
+
+    /// The dead snapshot goes; the SDK's own (scoped) one stays.
+    #[test]
+    fn only_the_dead_snapshot_is_removed() {
+        let dir = std::env::temp_dir().join(format!("hc-ecowitt-reg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dead = dir.join(".published-device-ids.json");
+        let sdk = dir.join(".published-device-ids.plugin.ecowitt.json");
+        std::fs::write(&dead, "[]").unwrap();
+        std::fs::write(&sdk, "[]").unwrap();
+        let config = dir.join("plugin.ecowitt.toml");
+        remove_dead_snapshot(config.to_str().unwrap());
+        assert!(!dead.exists());
+        assert!(sdk.exists());
+        // Nothing there is fine too.
+        remove_dead_snapshot(config.to_str().unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The old id uses the prefix the operator configured, not the default.
