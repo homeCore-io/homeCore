@@ -122,7 +122,10 @@ pub async fn refresh_bridge_state(
             bridge_device.and_then(|d| resources.update_state(d)),
         );
         registry.set_rooms(&target.bridge_id, api.rooms(&resources));
-        registry.set_button_labels(crate::hue::api::button_labels(&resources));
+        registry.set_button_labels(
+            &target.bridge_id,
+            crate::hue::api::button_labels(&resources),
+        );
     }
     debug!(device_id, "Hue bridge state refreshed");
 

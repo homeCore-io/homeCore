@@ -448,6 +448,8 @@ impl Bridge {
         self.reachability.remove(bridge_id);
         self.last_good_refresh.remove(bridge_id);
         self.stream_down_since.remove(bridge_id);
+        self.refresh_owed.remove(bridge_id);
+        self.metrics.last_fallback_by_bridge.remove(bridge_id);
         self.notices
             .clear(&Self::unreachable_notice_code(bridge_id));
         self.notices.clear(&Self::stream_notice_code(bridge_id));

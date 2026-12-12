@@ -75,8 +75,10 @@ pub struct HueRegistry {
     aux_schema_attrs: HashMap<String, Vec<String>>,
     /// bridge id → its rooms and zones, for the plugin page.
     rooms: HashMap<String, Vec<serde_json::Value>>,
-    /// button rid → what the button is called ("Brighter").
-    button_labels: HashMap<String, String>,
+    /// bridge id → button rid → what the button is called ("Brighter").
+    /// Per bridge, so a read replaces what that bridge said: a remote
+    /// removed in the Hue app takes its labels with it.
+    button_labels: HashMap<String, HashMap<String, String>>,
     /// device id → the alerts last said for it, as JSON, so an unchanged list
     /// is not said again every resync.
     alerts_said: HashMap<String, String>,
@@ -178,12 +180,30 @@ impl HueRegistry {
         out
     }
 
-    pub fn set_button_labels(&mut self, labels: HashMap<String, String>) {
-        self.button_labels.extend(labels);
+    pub fn set_button_labels(&mut self, bridge_id: &str, labels: HashMap<String, String>) {
+        self.button_labels.insert(bridge_id.to_string(), labels);
     }
 
     pub fn button_label(&self, rid: &str) -> Option<&str> {
-        self.button_labels.get(rid).map(String::as_str)
+        self.button_labels
+            .values()
+            .find_map(|labels| labels.get(rid))
+            .map(String::as_str)
+    }
+
+    /// Forget everything said about a device that is gone: its schema's
+    /// attribute set, its alerts, the name it was registered with. Kept, a
+    /// device removed and later added again (the same lamp re-paired, a
+    /// sensor back in the house) had its schema and alerts taken as already
+    /// said, and core, which dropped them on the unregister, never heard
+    /// them again. Forgetting is always safe: the worst it costs is saying
+    /// something once more.
+    pub fn forget_said(&mut self, device_id: &str) {
+        self.aux_schema_attrs.remove(device_id);
+        self.alerts_said.remove(device_id);
+        self.registered_as.remove(device_id);
+        self.retired_cleared.remove(device_id);
+        self.bridge_updates.remove(device_id);
     }
 
     /// Say a device's alerts when they differ from what was last said.
@@ -506,6 +526,7 @@ impl HueRegistry {
             .collect::<Vec<_>>();
         for device_id in &stale {
             self.groups_by_device_id.remove(device_id);
+            self.forget_said(device_id);
         }
         stale
     }
@@ -530,6 +551,7 @@ impl HueRegistry {
             .collect::<Vec<_>>();
         for device_id in &stale {
             self.lights_by_device_id.remove(device_id);
+            self.forget_said(device_id);
         }
         stale
     }
@@ -554,6 +576,7 @@ impl HueRegistry {
             .collect::<Vec<_>>();
         for device_id in &stale {
             self.scenes_by_device_id.remove(device_id);
+            self.forget_said(device_id);
         }
         stale
     }
@@ -578,6 +601,14 @@ impl HueRegistry {
         for device_id in stale_keys {
             if let Some(binding) = self.aux_by_device_id.remove(&device_id) {
                 removed.push(binding);
+            }
+            self.forget_said(&device_id);
+        }
+        // A sensor's published device goes with the last facet that named it.
+        for binding in &removed {
+            let id = &binding.publish_device_id;
+            if !self.is_primary_device_id(id) && !self.is_aux_publish_device_id_referenced(id) {
+                self.forget_said(id);
             }
         }
         removed
@@ -666,6 +697,12 @@ impl HueRegistry {
                 removed.insert(binding.publish_device_id);
             }
         }
+
+        for id in &removed {
+            self.forget_said(id);
+        }
+        self.rooms.retain(|b, _| !matches(b));
+        self.button_labels.retain(|b, _| !matches(b));
 
         removed.into_iter().collect()
     }
@@ -775,6 +812,49 @@ mod tests {
             },
             publish_device_id.to_string(),
         )
+    }
+
+    #[test]
+    fn a_sensor_removed_and_added_again_has_its_schema_said_again() {
+        let mut registry = HueRegistry::default();
+        let (a, publish) = aux("aux-1", "hue.bridge-1_motion");
+        registry.upsert_aux(&a, &publish);
+        let names = vec!["motion".to_string()];
+        assert!(registry.aux_schema_changed(&publish, &names));
+        assert!(!registry.aux_schema_changed(&publish, &names));
+        assert!(!registry.renamed(&publish, "Hall", None));
+
+        // Removed in the Hue app: core is told to unregister it.
+        let removed = registry.prune_aux_not_in("bridge-1", &HashSet::new());
+        assert_eq!(removed.len(), 1);
+
+        // Back again: core dropped its schema with the unregister, so the
+        // schema has to be said again rather than taken as already said.
+        registry.upsert_aux(&a, &publish);
+        assert!(registry.aux_schema_changed(&publish, &names));
+    }
+
+    #[test]
+    fn a_bridges_button_labels_are_replaced_by_its_next_read() {
+        let mut registry = HueRegistry::default();
+        registry.set_button_labels(
+            "b1",
+            HashMap::from([("btn-old".to_string(), "Brighter".to_string())]),
+        );
+        registry.set_button_labels(
+            "b2",
+            HashMap::from([("btn-2".to_string(), "Off".to_string())]),
+        );
+        assert_eq!(registry.button_label("btn-old"), Some("Brighter"));
+        // The remote was removed from b1.
+        registry.set_button_labels("b1", HashMap::new());
+        assert_eq!(registry.button_label("btn-old"), None);
+        assert_eq!(registry.button_label("btn-2"), Some("Off"));
+        // Unpairing b2 takes its labels and rooms.
+        registry.set_rooms("b2", vec![json!({ "name": "Hall" })]);
+        registry.remove_all_for_bridge("B2", "hue.b2");
+        assert_eq!(registry.button_label("btn-2"), None);
+        assert!(registry.rooms().is_empty());
     }
 
     #[test]
