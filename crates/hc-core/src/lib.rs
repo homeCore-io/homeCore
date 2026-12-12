@@ -15,6 +15,7 @@ pub mod alerts;
 pub mod battery_watcher;
 pub mod calendar_store;
 pub mod command_confirm;
+pub mod core_ids;
 pub mod device_naming;
 pub mod engine;
 pub mod executor;

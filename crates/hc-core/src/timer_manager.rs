@@ -2,16 +2,16 @@
 //!
 //! Timers appear as first-class devices in the state store (`plugin_id = "core.glue"`,
 //! `device_type = "timer"`).
-//! They accept commands on the standard `homecore/devices/{id}/cmd` MQTT topic,
+//! They accept commands on the standard `homecore/devices/core/<local>/cmd` MQTT topic,
 //! and emit `DeviceStateChanged` events on the internal bus so the rule engine
 //! can trigger on timer state transitions.
 //!
 //! # Creating a timer
 //!
-//! `POST /api/v1/glue` with `{"type": "timer", "id": "garage_close", "name": "Garage close delay"}`.
-//! This creates a device with `device_id = "timer_garage_close"`.
+//! `POST /api/v1/glue` with `{"type": "timer", "id": "core.timer_garage_close", "name": "Garage close delay"}`
+//! creates the device `core.timer_garage_close`.
 //!
-//! # Commands  (PATCH /api/v1/devices/timer_garage_close/state)
+//! # Commands  (PATCH /api/v1/devices/core.timer_garage_close/state)
 //!
 //! ```json
 //! { "command": "start",   "duration_secs": 600, "label": "optional", "repeat": false }
@@ -43,12 +43,12 @@
 //! ```toml
 //! [[triggers]]
 //! type      = "DeviceStateChanged"
-//! device_id = "timer_garage_close"
+//! device_id = "core.timer_garage_close"
 //! attribute = "state"
 //!
 //! [[conditions]]
 //! type      = "DeviceState"
-//! device_id = "timer_garage_close"
+//! device_id = "core.timer_garage_close"
 //! attribute = "state"
 //! op        = "eq"
 //! value     = "finished"
@@ -177,7 +177,8 @@ impl TimerManager {
         };
 
         for dev in devices {
-            let is_timer = dev.plugin_id == "core.glue" && dev.device_id.starts_with("timer_");
+            let is_timer = dev.plugin_id == "core.glue"
+                && crate::core_ids::is_core_kind(&dev.device_id, TIMER_ID_PREFIX);
             if !is_timer {
                 continue;
             }
@@ -756,7 +757,7 @@ mod tests {
         )
         .await
         .expect("store opens");
-        let mut dev = DeviceState::new("timer_tea", "Tea", "core.glue");
+        let mut dev = DeviceState::new("core.timer_tea", "Tea", "core.glue");
         dev.device_type = Some("timer".into());
         for (k, v) in [
             ("state", serde_json::json!("idle")),
@@ -772,27 +773,31 @@ mod tests {
     }
 
     async fn attrs(m: &TimerManager) -> HashMap<String, serde_json::Value> {
-        let d = m.state.get_device("timer_tea").await.unwrap().unwrap();
+        let d = m.state.get_device("core.timer_tea").await.unwrap().unwrap();
         d.attributes.into_iter().collect()
     }
 
     #[tokio::test]
     async fn a_start_keeps_the_timers_own_length_and_repeat() {
         let m = manager().await;
-        m.handle_cmd("timer_tea", br#"{"command":"start"}"#).await;
+        m.handle_cmd("core.timer_tea", br#"{"command":"start"}"#)
+            .await;
         let a = attrs(&m).await;
         assert_eq!(a["state"], "running");
         assert_eq!(a["duration_secs"], 240, "its own length");
         assert_eq!(a["repeat"], true, "a start doesn't turn repeating off");
 
         // A rule's longer start is this run only.
-        m.handle_cmd("timer_tea", br#"{"command":"start","duration_secs":600}"#)
-            .await;
+        m.handle_cmd(
+            "core.timer_tea",
+            br#"{"command":"start","duration_secs":600}"#,
+        )
+        .await;
         let a = attrs(&m).await;
         assert_eq!(a["duration_secs"], 600);
         assert_eq!(a["default_secs"], 240, "its own length is kept");
         assert_eq!(a["repeat"], true);
-        m.cancel_task("timer_tea").await;
+        m.cancel_task("core.timer_tea").await;
     }
 
     /// A timer cancelled (or started again) just as it ran out: its task
@@ -803,23 +808,23 @@ mod tests {
     async fn a_replaced_timer_task_neither_fires_nor_takes_the_new_handle() {
         let m = manager().await;
         for _ in 0..20 {
-            m.spawn_timer_task("timer_tea", 0, 240, false).await;
-            m.cancel_task("timer_tea").await;
+            m.spawn_timer_task("core.timer_tea", 0, 240, false).await;
+            m.cancel_task("core.timer_tea").await;
             m.set_state(
-                "timer_tea",
+                "core.timer_tea",
                 "cancelled",
                 None,
                 DeviceChange::homecore("test"),
             )
             .await;
-            m.spawn_timer_task("timer_tea", 100, 100, false).await;
+            m.spawn_timer_task("core.timer_tea", 100, 100, false).await;
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             assert_eq!(attrs(&m).await["state"], "cancelled");
             assert!(
-                m.handles.read().await.contains_key("timer_tea"),
+                m.handles.read().await.contains_key("core.timer_tea"),
                 "the new task's handle is gone"
             );
-            m.cancel_task("timer_tea").await;
+            m.cancel_task("core.timer_tea").await;
         }
     }
 
@@ -828,12 +833,18 @@ mod tests {
     #[tokio::test]
     async fn a_restart_after_an_extend_records_the_usual_length() {
         let m = manager().await;
-        m.handle_cmd("timer_tea", br#"{"command":"start"}"#).await;
-        m.handle_cmd("timer_tea", br#"{"command":"extend","duration_secs":300}"#)
+        m.handle_cmd("core.timer_tea", br#"{"command":"start"}"#)
             .await;
+        m.handle_cmd(
+            "core.timer_tea",
+            br#"{"command":"extend","duration_secs":300}"#,
+        )
+        .await;
         assert_eq!(attrs(&m).await["duration_secs"], 540);
-        m.handle_cmd("timer_tea", br#"{"command":"restart"}"#).await;
-        m.handle_cmd("timer_tea", br#"{"command":"pause"}"#).await;
+        m.handle_cmd("core.timer_tea", br#"{"command":"restart"}"#)
+            .await;
+        m.handle_cmd("core.timer_tea", br#"{"command":"pause"}"#)
+            .await;
         let a = attrs(&m).await;
         assert_eq!(a["duration_secs"], 240);
         assert!(a["remaining_secs"].as_u64().unwrap() <= 240, "{a:?}");

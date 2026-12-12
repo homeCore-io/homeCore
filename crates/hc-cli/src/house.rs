@@ -500,12 +500,12 @@ pub enum ModeCommand {
     List,
     /// Print `on` or `off` for one mode.
     Get {
-        /// Mode id (`mode_night`) or name.
+        /// Mode id (`core.mode_night`) or name.
         mode: String,
     },
     /// Switch a mode on or off.
     Set {
-        /// Mode id (`mode_night`) or name.
+        /// Mode id (`core.mode_night`) or name.
         mode: String,
         /// `on` or `off`.
         #[arg(value_parser = ["on", "off"])]

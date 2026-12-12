@@ -38,6 +38,8 @@ pub mod broker_handlers;
 pub mod change_audit;
 mod config_secrets;
 pub mod config_writer;
+// TRANSITION(core-ids): the one-time move of core's device ids.
+pub mod core_ids;
 pub mod diagnostics;
 pub mod display_handlers;
 pub mod event_access;

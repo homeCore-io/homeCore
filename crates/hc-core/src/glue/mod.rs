@@ -5,8 +5,8 @@
 //!
 //! Each glue device:
 //! - Registers as `plugin_id = "core.glue"` with `device_type` set to the subtype
-//! - Publishes state to `homecore/devices/{id}/state`
-//! - Listens for commands on `homecore/devices/{id}/cmd`
+//! - Has the id `core.<type>_<name>` (`core.switch_porch`)
+//! - Listens for commands on `homecore/devices/core/<type>_<name>/cmd`
 //! - Persists state in redb (survives restarts)
 //! - Emits `DeviceStateChanged` events (triggers rules like any other device)
 
@@ -126,9 +126,15 @@ pub(crate) fn action_as_command(payload: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     std::borrow::Cow::Owned(serde_json::to_vec(&map).unwrap_or_else(|_| payload.to_vec()))
 }
 
-/// Parse a command topic: `homecore/devices/{id}/cmd` → Some(device_id).
+/// Parse a command topic: `homecore/devices/core/<prefix>…/cmd` → `core.<prefix>…`.
 fn parse_glue_cmd_topic(topic: &str, prefix: &str) -> Option<String> {
     hc_types::device_id::cmd_for_prefix(topic, prefix)
+}
+
+/// Where core's devices of a kind start in the store: `core.group_` for
+/// `group_`.
+fn core_prefix(kind_prefix: &str) -> String {
+    format!("{}.{kind_prefix}", crate::core_ids::CORE)
 }
 
 // ── GlueManager ──────────────────────────────────────────────────────────────
@@ -243,8 +249,8 @@ impl GlueManager {
                             // check if it's a member of a group or source of a threshold.
                             // Skip if the changed device is itself a group/threshold
                             // (avoid infinite loops).
-                            if !device_id.starts_with(group::GROUP_ID_PREFIX)
-                                && !device_id.starts_with(threshold::THRESHOLD_ID_PREFIX)
+                            if !crate::core_ids::is_core_kind(&device_id, group::GROUP_ID_PREFIX)
+                                && !crate::core_ids::is_core_kind(&device_id, threshold::THRESHOLD_ID_PREFIX)
                             {
                                 self.recalculate_dependents(&device_id).await;
                             }
@@ -278,10 +284,12 @@ impl GlueManager {
     async fn recalculate_dependents(&self, changed_device_id: &str) {
         // Scan the group and threshold devices only (a key range in the
         // store's memory), not every device: this runs on every change.
-        let mut devices = self.state.list_devices_with_prefix(group::GROUP_ID_PREFIX);
+        let mut devices = self
+            .state
+            .list_devices_with_prefix(&core_prefix(group::GROUP_ID_PREFIX));
         devices.extend(
             self.state
-                .list_devices_with_prefix(threshold::THRESHOLD_ID_PREFIX),
+                .list_devices_with_prefix(&core_prefix(threshold::THRESHOLD_ID_PREFIX)),
         );
 
         if devices.is_empty() {
@@ -298,7 +306,7 @@ impl GlueManager {
             .and_then(|d| d.canonical_name);
 
         for dev in &devices {
-            if dev.device_id.starts_with(group::GROUP_ID_PREFIX) {
+            if crate::core_ids::is_core_kind(&dev.device_id, group::GROUP_ID_PREFIX) {
                 let is_member = dev
                     .attributes
                     .get("member_ids")
@@ -314,7 +322,8 @@ impl GlueManager {
                 if is_member {
                     group::recalculate(&self.state, &self.pub_bus, &dev.device_id).await;
                 }
-            } else if dev.device_id.starts_with(threshold::THRESHOLD_ID_PREFIX) {
+            } else if crate::core_ids::is_core_kind(&dev.device_id, threshold::THRESHOLD_ID_PREFIX)
+            {
                 let is_source = dev
                     .attributes
                     .get("source_device_id")
@@ -331,7 +340,7 @@ impl GlueManager {
     async fn tick_schedules(&self) {
         for dev in self
             .state
-            .list_devices_with_prefix(schedule::SCHEDULE_ID_PREFIX)
+            .list_devices_with_prefix(&core_prefix(schedule::SCHEDULE_ID_PREFIX))
         {
             schedule::recalculate(&self.state, &self.pub_bus, &dev.device_id).await;
         }
@@ -487,11 +496,11 @@ mod tests {
     #[tokio::test]
     async fn a_group_follows_its_members_changes() {
         let state = store().await;
-        let mut lamp = DeviceState::new("hue_lamp_1", "Lamp", "plugin.hue");
+        let mut lamp = DeviceState::new("hue.lamp_1", "Lamp", "plugin.hue");
         lamp.canonical_name = Some("kitchen.lamp".into());
         lamp.attributes.insert("on".into(), json!(true));
         state.upsert_device(&lamp).await.unwrap();
-        let mut group = glue("group_kitchen", "group");
+        let mut group = glue("core.group_kitchen", "group");
         group
             .attributes
             .insert("member_ids".into(), json!(["kitchen.lamp"]));
@@ -508,7 +517,7 @@ mod tests {
         public
             .publish(Event::DeviceStateChanged {
                 timestamp: chrono::Utc::now(),
-                device_id: "hue_lamp_1".into(),
+                device_id: "hue.lamp_1".into(),
                 device_name: None,
                 previous: [("on".to_string(), json!(false))].into(),
                 current: [("on".to_string(), json!(true))].into(),
@@ -520,7 +529,11 @@ mod tests {
         let mut on = None;
         for _ in 0..100 {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            let g = state.get_device("group_kitchen").await.unwrap().unwrap();
+            let g = state
+                .get_device("core.group_kitchen")
+                .await
+                .unwrap()
+                .unwrap();
             on = g.attributes.get("on").cloned();
             if on == Some(json!(true)) {
                 break;
@@ -537,10 +550,14 @@ mod tests {
     #[tokio::test]
     async fn a_helper_made_now_has_its_rule_name_at_once() {
         let store = store().await;
-        upsert_device_with_schema(&store, &glue("counter_cups", "counter"))
+        upsert_device_with_schema(&store, &glue("core.counter_cups", "counter"))
             .await
             .unwrap();
-        let d = store.get_device("counter_cups").await.unwrap().unwrap();
+        let d = store
+            .get_device("core.counter_cups")
+            .await
+            .unwrap()
+            .unwrap();
         assert!(
             d.canonical_name.is_some(),
             "named when made, not at the next start"
@@ -554,12 +571,12 @@ mod tests {
         // race with the GlueManager.
         publish_core_device_schemas(&store).await;
 
-        upsert_device_with_schema(&store, &glue("timer_kettle", "timer"))
+        upsert_device_with_schema(&store, &glue("core.timer_kettle", "timer"))
             .await
             .expect("timer is written");
 
         let schema = store
-            .get_device_schema("timer_kettle")
+            .get_device_schema("core.timer_kettle")
             .await
             .expect("schema reads")
             .expect("a timer created later still has a schema");
@@ -572,12 +589,12 @@ mod tests {
     #[tokio::test]
     async fn a_mode_is_core_owned_too() {
         let store = store().await;
-        let dev = DeviceState::new("mode_night", "Night", "core.mode");
+        let dev = DeviceState::new("core.mode_night", "Night", "core.mode");
         upsert_device_with_schema(&store, &dev)
             .await
             .expect("mode is written");
         assert!(store
-            .get_device_schema("mode_night")
+            .get_device_schema("core.mode_night")
             .await
             .expect("schema reads")
             .is_some());
@@ -586,13 +603,13 @@ mod tests {
     #[tokio::test]
     async fn a_plugin_device_is_left_to_publish_its_own() {
         let store = store().await;
-        let dev = DeviceState::new("lutron_9", "Sconce", "plugin.lutron");
+        let dev = DeviceState::new("lutron.9", "Sconce", "plugin.lutron");
         upsert_device_with_schema(&store, &dev)
             .await
             .expect("device is written");
         assert!(
             store
-                .get_device_schema("lutron_9")
+                .get_device_schema("lutron.9")
                 .await
                 .expect("schema reads")
                 .is_none(),
@@ -603,21 +620,21 @@ mod tests {
     #[tokio::test]
     async fn a_published_schema_is_not_overwritten() {
         let store = store().await;
-        let dev = glue("switch_porch", "switch");
+        let dev = glue("core.switch_porch", "switch");
         store.upsert_device(&dev).await.expect("device is written");
 
         let mut mine = hc_types::DeviceSchema::default();
         mine.attributes
             .insert("on".into(), hc_types::AttributeSchema::default());
         store
-            .upsert_device_schema("switch_porch", &mine)
+            .upsert_device_schema("core.switch_porch", &mine)
             .await
             .expect("schema is written");
 
         ensure_device_schema(&store, &dev).await;
 
         let after = store
-            .get_device_schema("switch_porch")
+            .get_device_schema("core.switch_porch")
             .await
             .expect("schema reads")
             .expect("schema survives");

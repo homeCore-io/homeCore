@@ -729,7 +729,8 @@ impl StateStore {
     /// everything the store holds that names it: its record (name, room and
     /// the rest kept), other devices' `parent_device_id` and glue
     /// `member_ids`/`source_device_id`, its schema, history, scenes,
-    /// rotations (keeping where they are), saved room lights, alert rules and
+    /// rotations (keeping where they are; a mode is named in their choices),
+    /// saved room lights, alert rules and
     /// ignores. `None` when there is no device `from`.
     ///
     /// Not a removal and an addition: a removal would turn off every rule
@@ -792,11 +793,20 @@ impl StateStore {
             }
         }
         for mut r in self.list_rotations().await? {
-            if r.device_id == from {
+            // The device it plays on, or a mode (a device too) one of its
+            // choices waits for.
+            let mut changed = swap(&mut r.device_id);
+            for c in &mut r.choices {
+                if let Some(when) = c.only_when.as_mut() {
+                    for m in &mut when.modes {
+                        changed |= swap(m);
+                    }
+                }
+            }
+            if changed {
                 // Saving a rotation for another device starts it again;
                 // this is the same device, so it keeps its place — in the
                 // same commit, so a crash can't lose it in between.
-                r.device_id = to.to_string();
                 let store = Arc::clone(&self.rotations);
                 let saved = r.clone();
                 tokio::task::spawn_blocking(move || store.put_keeping_state(&saved)).await??;

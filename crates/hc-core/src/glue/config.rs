@@ -6,40 +6,40 @@
 //! ```toml
 //! [[glue]]
 //! type = "switch"
-//! id   = "switch_vacation_mode"
+//! id   = "core.switch_vacation_mode"
 //! name = "Vacation Mode"
 //!
 //! [[glue]]
 //! type = "timer"
-//! id   = "timer_bathroom"
+//! id   = "core.timer_bathroom"
 //! name = "Bathroom Timer"
 //!
 //! [[glue]]
 //! type = "counter"
-//! id   = "counter_deck_door_opens"
+//! id   = "core.counter_deck_door_opens"
 //! name = "Deck Door Open Count"
 //! step = 1
 //! min  = 0
 //!
 //! [[glue]]
 //! type    = "select"
-//! id      = "select_house_mode"
+//! id      = "core.select_house_mode"
 //! name    = "House Mode"
 //! options = ["Home", "Away", "Vacation", "Guest"]
 //!
 //! [[glue]]
 //! type      = "group"
-//! id        = "group_deck_doors"
+//! id        = "core.group_deck_doors"
 //! name      = "All Deck Doors"
-//! members   = ["yolink_aaa", "yolink_bbb"]
+//! members   = ["yolink.aaa", "yolink.bbb"]
 //! attribute = "open"
 //! mode      = "any"
 //!
 //! [[glue]]
 //! type             = "threshold"
-//! id               = "threshold_office_humid"
+//! id               = "core.threshold_office_humid"
 //! name             = "Office Humidity High"
-//! source_device_id = "yolink_sensor"
+//! source_device_id = "yolink.sensor"
 //! source_attribute = "humidity_pct"
 //! threshold        = 35.0
 //! hysteresis       = 2.0
@@ -136,6 +136,25 @@ struct GlueEntry {
     blocks: Option<Vec<toml::Value>>,
 }
 
+/// What the local id of a glue device of `glue_type` starts with:
+/// `timer_` for a timer (`core.timer_bathroom`). `None` for no such type.
+pub fn id_prefix(glue_type: &str) -> Option<&'static str> {
+    Some(match glue_type {
+        "switch" => "switch_",
+        "timer" => "timer_",
+        "counter" => "counter_",
+        "number" => "number_",
+        "select" => "select_",
+        "text" => "text_",
+        "button" => "button_",
+        "datetime" => "datetime_",
+        "group" => "group_",
+        "threshold" => "threshold_",
+        "schedule" => "schedule_",
+        _ => return None,
+    })
+}
+
 /// Load glue.toml and seed any devices not yet in the state store.
 pub async fn load_glue_config(path: &Path, store: &StateStore) -> Result<()> {
     if !path.exists() {
@@ -153,30 +172,26 @@ pub async fn load_glue_config(path: &Path, store: &StateStore) -> Result<()> {
     let mut skipped = 0u32;
 
     for entry in &config.glue {
-        // Ensure ID has the correct prefix.
-        let prefix = match entry.glue_type.as_str() {
-            "switch" => "switch_",
-            "timer" => "timer_",
-            "counter" => "counter_",
-            "number" => "number_",
-            "select" => "select_",
-            "text" => "text_",
-            "button" => "button_",
-            "datetime" => "datetime_",
-            "group" => "group_",
-            "threshold" => "threshold_",
-            "schedule" => "schedule_",
-            _ => {
+        // The local id starts with the type: `core.switch_…`.
+        let prefix = match id_prefix(&entry.glue_type) {
+            Some(p) => p,
+            None => {
                 warn!(id = %entry.id, r#type = %entry.glue_type, "glue.toml: unknown type, skipping");
                 continue;
             }
         };
 
-        let device_id = if entry.id.starts_with(prefix) {
-            entry.id.clone()
-        } else {
-            format!("{prefix}{}", entry.id)
-        };
+        // The id is the device's, in full: `core.<type>_<name>`.
+        if !crate::core_ids::is_core_kind(&entry.id, prefix) {
+            warn!(
+                id = %entry.id,
+                r#type = %entry.glue_type,
+                expected = %crate::core_ids::expected(prefix),
+                "glue.toml: id is not a device id of its type, skipping"
+            );
+            continue;
+        }
+        let device_id = entry.id.clone();
 
         // If device exists and override is not requested, skip.
         let existing = store.get_device(&device_id).await.ok().flatten();

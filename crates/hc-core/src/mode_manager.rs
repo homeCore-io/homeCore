@@ -2,7 +2,8 @@
 //!
 //! # Concept
 //!
-//! A *mode* is a named boolean device (`plugin_id = "core.mode"`) whose on/off
+//! A *mode* is a named boolean device (`plugin_id = "core.mode"`, id
+//! `core.mode_<name>`, which is also its mode id) whose on/off
 //! state is driven by a *kind*:
 //!
 //! - `solar`  — turned on/off automatically by sunrise/sunset (+ configurable offsets)
@@ -10,7 +11,7 @@
 //!
 //! # Built-in solar modes
 //!
-//! `mode_night` and `mode_day` are always present — written to `modes.toml` on
+//! `core.mode_night` and `core.mode_day` are always present — written to `modes.toml` on
 //! first startup if missing, and rejected by the DELETE API.
 //!
 //! # Hot-reload
@@ -49,8 +50,10 @@ use hc_state::StateStore;
 // ── Constants ──────────────────────────────────────────────────────────────
 
 pub const MODE_PLUGIN_ID: &str = "core.mode";
-pub const MODE_DAY_ID: &str = "mode_day";
-pub const MODE_NIGHT_ID: &str = "mode_night";
+/// The local ids of modes start with this: `core.mode_night`.
+pub const MODE_PREFIX: &str = "mode_";
+pub const MODE_DAY_ID: &str = "core.mode_day";
+pub const MODE_NIGHT_ID: &str = "core.mode_night";
 
 // ── Config types ───────────────────────────────────────────────────────────
 
@@ -157,8 +160,9 @@ fn default_mode_day() -> ModeConfig {
     }
 }
 
-/// Parse `modes.toml`.  Returns an empty vec when the file does not yet exist.
-pub fn load_modes(path: &Path) -> Result<Vec<ModeConfig>> {
+/// Every entry of `modes.toml` as written, valid or not: for changing the
+/// file without losing what is in it. Empty when the file does not yet exist.
+fn read_modes_file(path: &Path) -> Result<Vec<ModeConfig>> {
     if !path.exists() {
         return Ok(vec![]);
     }
@@ -167,6 +171,26 @@ pub fn load_modes(path: &Path) -> Result<Vec<ModeConfig>> {
     let file: ModesFile =
         toml::from_str(&content).with_context(|| format!("parsing {}", path.display()))?;
     Ok(file.modes)
+}
+
+/// The modes in `modes.toml`. A mode whose id is not `core.mode_<name>` is
+/// left out and said so (it stays in the file, to be fixed there). Empty when
+/// the file does not yet exist.
+pub fn load_modes(path: &Path) -> Result<Vec<ModeConfig>> {
+    let mut modes = read_modes_file(path)?;
+    modes.retain(|m| {
+        let ok = crate::core_ids::is_core_kind(&m.id, MODE_PREFIX);
+        if !ok {
+            warn!(
+                mode_id = %m.id,
+                path = %path.display(),
+                expected = %crate::core_ids::expected(MODE_PREFIX),
+                "Mode left out: its id is not a mode id"
+            );
+        }
+        ok
+    });
+    Ok(modes)
 }
 
 /// Write the complete modes list (with header comment) to `modes.toml`.
@@ -190,7 +214,7 @@ pub fn ensure_default_modes(path: &Path) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating config dir {}", parent.display()))?;
     }
-    let mut modes = load_modes(path).unwrap_or_default();
+    let mut modes = read_modes_file(path)?;
     let mut changed = false;
     if !modes.iter().any(|m| m.id == MODE_DAY_ID) {
         modes.insert(0, default_mode_day());
@@ -210,7 +234,14 @@ pub fn ensure_default_modes(path: &Path) -> Result<()> {
 /// Append a new mode entry to `modes.toml`.
 /// Returns an error if a mode with the same id already exists.
 pub fn append_mode(path: &Path, mode: ModeConfig) -> Result<()> {
-    let mut modes = load_modes(path).unwrap_or_default();
+    if !crate::core_ids::is_core_kind(&mode.id, MODE_PREFIX) {
+        anyhow::bail!(
+            "mode id {:?} is not {}",
+            mode.id,
+            crate::core_ids::expected(MODE_PREFIX)
+        );
+    }
+    let mut modes = read_modes_file(path)?;
     if modes.iter().any(|m| m.id == mode.id) {
         anyhow::bail!("mode '{}' already exists in modes.toml", mode.id);
     }
@@ -220,7 +251,7 @@ pub fn append_mode(path: &Path, mode: ModeConfig) -> Result<()> {
 
 /// Remove a mode entry from `modes.toml`.
 pub fn remove_mode(path: &Path, id: &str) -> Result<()> {
-    let mut modes = load_modes(path).unwrap_or_default();
+    let mut modes = read_modes_file(path)?;
     let before = modes.len();
     modes.retain(|m| m.id != id);
     if modes.len() == before {
@@ -758,7 +789,7 @@ impl ModeManager {
 // ── Topic parsing ──────────────────────────────────────────────────────────
 
 fn parse_mode_cmd_topic(topic: &str) -> Option<String> {
-    hc_types::device_id::cmd_for_prefix(topic, "mode_")
+    hc_types::device_id::cmd_for_prefix(topic, MODE_PREFIX)
 }
 
 // ── Formatting ─────────────────────────────────────────────────────────────

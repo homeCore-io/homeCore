@@ -1499,7 +1499,7 @@ pub struct CreateGlueBody {
     /// "datetime", "group", "threshold", "schedule".
     #[serde(rename = "type")]
     pub glue_type: String,
-    /// Device ID slug (prefix auto-added if missing).
+    /// The device id, in full: `core.<type>_<name>` (`core.timer_garage_close`).
     pub id: String,
     /// Display name.
     pub name: String,
@@ -1526,11 +1526,19 @@ pub async fn create_glue(
     };
     let (_, prefix, device_type) = type_info;
 
-    let device_id = if body.id.starts_with(prefix) {
-        body.id.clone()
-    } else {
-        format!("{prefix}{}", body.id)
-    };
+    if !hc_core::core_ids::is_core_kind(&body.id, prefix) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!(
+                "a {} id is {}, not {:?}",
+                body.glue_type,
+                hc_core::core_ids::expected(prefix),
+                body.id
+            ) })),
+        )
+            .into_response();
+    }
+    let device_id = body.id.clone();
 
     if let Ok(Some(_)) = s.store.get_device(&device_id).await {
         return (
@@ -2265,10 +2273,14 @@ pub async fn create_mode(
                 .into_response();
         }
     };
-    if !body.id.starts_with("mode_") {
+    if !hc_core::core_ids::is_core_kind(&body.id, hc_core::mode_manager::MODE_PREFIX) {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "id must start with 'mode_'" })),
+            Json(json!({ "error": format!(
+                "a mode id is {}, not {:?}",
+                hc_core::core_ids::expected(hc_core::mode_manager::MODE_PREFIX),
+                body.id
+            ) })),
         )
             .into_response();
     }
@@ -3557,6 +3569,32 @@ pub async fn delete_automation(
 
 // ---------- Scenes ----------
 
+/// The ids in `ids` that are not device ids (`<instance>.<local id>`), as a
+/// 400 naming them; `None` when every one is.
+pub(crate) fn not_device_ids<'a>(
+    ids: impl IntoIterator<Item = &'a String>,
+) -> Option<(StatusCode, Json<Value>)> {
+    let mut bad: Vec<&str> = ids
+        .into_iter()
+        .map(String::as_str)
+        .filter(|id| hc_types::device_id::split(id).is_none())
+        .collect();
+    if bad.is_empty() {
+        return None;
+    }
+    bad.sort_unstable();
+    Some((
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": format!(
+                "not device ids (device ids are <instance>.<local id>): {}",
+                bad.join(", ")
+            ),
+            "invalid_device_ids": bad,
+        })),
+    ))
+}
+
 #[derive(Deserialize)]
 pub struct SceneUpsertBody {
     pub name: String,
@@ -3578,6 +3616,9 @@ pub async fn create_scene(
     _: ScenesWrite,
     Json(body): Json<SceneUpsertBody>,
 ) -> impl IntoResponse {
+    if let Some(bad) = not_device_ids(body.states.keys()) {
+        return bad;
+    }
     let scene = Scene {
         id: Uuid::new_v4(),
         name: body.name,
@@ -3618,6 +3659,9 @@ pub async fn update_scene(
     Path(id): Path<Uuid>,
     Json(body): Json<SceneUpsertBody>,
 ) -> impl IntoResponse {
+    if let Some(bad) = not_device_ids(body.states.keys()) {
+        return bad.into_response();
+    }
     let scene = Scene {
         id,
         name: body.name,
@@ -8578,6 +8622,9 @@ pub async fn list_events(
     DevicesRead(claims): DevicesRead,
     axum::extract::Query(query): axum::extract::Query<crate::event_log::EventLogQuery>,
 ) -> impl IntoResponse {
+    if let Some(bad) = not_device_ids(query.device_id.iter()) {
+        return bad;
+    }
     // Only what this caller may read through each event's own resource:
     // devices:read lets them in, not see every rule and webhook call.
     let entries = s.event_log.query(&query, &claims);
@@ -11103,9 +11150,17 @@ mod command_device_tests {
         assert!(warning.starts_with("sent, but"), "{warning}");
         assert!(warning.contains("can't act on it"), "{warning}");
 
-        let (st, body) = call("light_dsek").await;
+        let (st, body) = call("test.light_dsek").await;
         assert_eq!(st, StatusCode::NOT_FOUND);
-        assert!(body["error"].as_str().unwrap().contains("light_dsek"));
+        assert!(body["error"].as_str().unwrap().contains("test.light_dsek"));
+
+        // Not a device id at all: 400, saying what one is.
+        let (st, body) = call("light_desk").await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .contains("<instance>.<local id>"));
     }
 }
 

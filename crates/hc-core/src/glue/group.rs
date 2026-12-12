@@ -5,7 +5,7 @@
 //! ```json
 //! {
 //!   "on": true,
-//!   "member_ids": ["switch_a", "switch_b", "switch_c"],
+//!   "member_ids": ["core.switch_a", "core.switch_b", "core.switch_c"],
 //!   "attribute": "on",
 //!   "mode": "any",
 //!   "member_count": 3,

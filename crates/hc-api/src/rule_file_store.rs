@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 /// Recognised rule file extensions (RON preferred, TOML legacy).
-fn is_rule_file(path: &Path) -> bool {
+pub(crate) fn is_rule_file(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|e| e.to_str()),
         Some("ron") | Some("toml")
@@ -315,7 +315,7 @@ pub fn rule_path(dir: &Path, name: &str) -> PathBuf {
 }
 
 /// Parse a rule file based on its extension.
-fn parse_rule_file(path: &Path, content: &str) -> Option<Rule> {
+pub(crate) fn parse_rule_file(path: &Path, content: &str) -> Option<Rule> {
     match path.extension().and_then(|e| e.to_str()) {
         Some("ron") => ron::from_str(content).ok(),
         Some("toml") => toml::from_str(content).ok(),
