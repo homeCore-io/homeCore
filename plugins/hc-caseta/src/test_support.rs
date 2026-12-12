@@ -12,7 +12,10 @@ use tokio::net::{TcpListener, TcpStream};
 
 /// Every publish the broker was sent: topic and payload, in order.
 #[derive(Clone, Default)]
-pub struct Published(Arc<Mutex<Vec<(String, Vec<u8>)>>>);
+pub struct Published(Arc<Mutex<Vec<Publish>>>);
+
+/// One publish: its topic and payload.
+type Publish = (String, Vec<u8>);
 
 impl Published {
     /// Payloads sent to topics ending in `suffix` for `device_id`.
