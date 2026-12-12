@@ -28,7 +28,7 @@ use crate::lip::protocol::{
 };
 use crate::memory::{Learned, Memory};
 use crate::pico::{Buttons, Effect};
-use crate::session::{next_backoff, InFlight, Liveness, Sent};
+use crate::session::{next_backoff, Answered, InFlight, Liveness, Sent};
 use crate::ui_actions::{self, Heard, LinkState, Press, StatusHandle};
 use plugin_sdk_rs::types::PluginNotice;
 use plugin_sdk_rs::{DeviceHardware, DevicePublisher, PluginNotices};
@@ -558,7 +558,7 @@ impl Bridge {
                         live.sent_keepalive(now);
                     }
                     for sent in self.in_flight.expire(now) {
-                        self.settle(sent, &tx).await;
+                        self.settle(sent, &tx, false).await;
                     }
                 }
             }
@@ -654,16 +654,23 @@ impl Bridge {
             LipMessage::Error { code, raw } => {
                 let words = error_words(code);
                 if self.in_flight.error(&words).is_none() {
-                    warn!(line = %raw, "The bridge sent an error with nothing waiting for an answer");
+                    // Not guessed at: blaming the wrong line is how a zone
+                    // that exists was once marked offline.
+                    warn!(
+                        line = %raw,
+                        error = %words,
+                        unsure = self.in_flight.is_unsure(),
+                        "The bridge sent an error that can't be matched to anything sent"
+                    );
                 } else {
                     debug!(line = %raw, "The bridge refused a line");
                 }
             }
-            LipMessage::Prompt => {
-                if let Some(sent) = self.in_flight.prompt() {
-                    self.settle(sent, tx).await;
-                }
-            }
+            LipMessage::Prompt => match self.in_flight.prompt() {
+                Some(Answered::Done(sent)) => self.settle(sent, tx, false).await,
+                Some(Answered::Late(sent)) => self.settle(sent, tx, true).await,
+                None => {}
+            },
             LipMessage::LoginPrompt => {
                 anyhow::bail!("the bridge asked for the login again");
             }
@@ -674,6 +681,20 @@ impl Bridge {
 
     /// `~OUTPUT,id,1,level`.
     async fn handle_level(&mut self, integration_id: u32, value: f64) {
+        self.in_flight.heard_level(integration_id);
+        // A zone once taken for missing has spoken: it is there after all.
+        let was_missing = ui_actions::with_ret(&self.status, |s| {
+            s.not_on_bridge.remove(&integration_id).is_some()
+        });
+        if was_missing {
+            if let Some(dev) = self.devices.get(&integration_id) {
+                info!(hc_id = %dev.hc_id, "A zone taken for missing reported a level; back online");
+                if let Err(e) = self.publisher.publish_availability(&dev.hc_id, true).await {
+                    warn!(hc_id = %dev.hc_id, error = %e, "Failed to publish availability");
+                }
+            }
+            self.refresh_unknown_notice();
+        }
         let Some(dev) = self.devices.get_mut(&integration_id) else {
             self.heard(
                 integration_id.to_string(),
@@ -1085,41 +1106,73 @@ impl Bridge {
     }
 
     /// A command (or query) the bridge has answered, or that answer timed
-    /// out silently — which, for the bridge, is success.
-    async fn settle(&mut self, sent: Sent, tx: &mpsc::Sender<String>) {
+    /// out silently — which, for the bridge, is success. `late`: it was
+    /// already reported done by silence, and the bridge has refused it since.
+    async fn settle(&mut self, sent: Sent, tx: &mpsc::Sender<String>, late: bool) {
         if let (Some(id), Some(err)) = (sent.query, sent.error.as_ref()) {
+            if sent.answered {
+                // The zone's own level came back while the query waited, so
+                // the zone is there: this error is someone else's.
+                warn!(integration_id = id, error = %err, "An error matched to a query the bridge answered; not believed");
+                return;
+            }
+            if !err.contains("doesn't know") {
+                warn!(integration_id = id, error = %err, "The bridge refused a state query");
+                return;
+            }
             warn!(integration_id = id, error = %err, "The bridge has no zone with this ID");
             if let Some(dev) = self.devices.get(&id) {
                 let (hc_id, name) = (dev.hc_id.clone(), dev.config.name.clone());
                 ui_actions::with(&self.status, |s| {
                     s.not_on_bridge.insert(id, name);
                 });
-                let _ = self.publisher.publish_availability(&hc_id, false).await;
+                if let Err(e) = self.publisher.publish_availability(&hc_id, false).await {
+                    warn!(hc_id, error = %e, "Failed to publish availability");
+                }
                 self.refresh_unknown_notice();
             }
             return;
         }
         let Some(hc_id) = sent.hc_id.clone() else {
+            if let Some(err) = &sent.error {
+                warn!(operation = %sent.operation, error = %err, "The bridge refused one of the plugin's own lines");
+            }
             return;
         };
         match sent.error {
             None => self.report(&hc_id, &sent.operation, Ok(())).await,
             Some(err) => {
                 // Refused: the echo published for it is put back, and the
-                // zone asked what it really is.
+                // zone asked what it really is. Not put back when the
+                // refusal came late: newer state may have been heard since,
+                // and the query settles it either way.
                 if let Some(&id) = self.hc_to_id.get(&hc_id) {
                     if let Some(dev) = self.devices.get(&id) {
                         if let Some(restore) = sent
                             .restore
-                            .filter(|r| r.as_object().is_some_and(|o| !o.is_empty()))
+                            .filter(|r| !late && r.as_object().is_some_and(|o| !o.is_empty()))
                         {
-                            let _ = self.publisher.publish_state_partial(&hc_id, &restore).await;
+                            if let Err(e) =
+                                self.publisher.publish_state_partial(&hc_id, &restore).await
+                            {
+                                warn!(hc_id, error = %e, "Failed to put back a refused command's state");
+                            }
                         }
-                        if dev.is_output() && send_cmd(tx, &query_output(id)).await.is_ok() {
-                            self.in_flight.push(Sent::query(id), 1, Instant::now());
+                        if dev.is_output() {
+                            match send_cmd(tx, &query_output(id)).await {
+                                Ok(()) => self.in_flight.push(Sent::query(id), 1, Instant::now()),
+                                Err(e) => {
+                                    warn!(hc_id, error = %e, "Could not ask a refused zone its level");
+                                }
+                            }
                         }
                     }
                 }
+                let err = if late {
+                    format!("{err} (the bridge said so after it had been taken as done)")
+                } else {
+                    err
+                };
                 self.report(&hc_id, &sent.operation, Err(err)).await;
             }
         }
@@ -1133,6 +1186,8 @@ impl Bridge {
                 .collect::<Vec<_>>()
         });
         if missing.is_empty() {
+            // Every zone once missing has been heard from: nothing to say.
+            self.notices.clear("not_on_bridge");
             return;
         }
         self.notices.raise(
@@ -1590,6 +1645,52 @@ mod session_tests {
             ),
         );
         (b, published, id)
+    }
+
+    /// A zone marked missing on a query's error is back the moment it
+    /// reports a level — and a query its level answered is not blamed for an
+    /// error at all.
+    #[tokio::test]
+    async fn a_zone_that_speaks_is_not_missing() {
+        let (mut b, published, id) = bridge_at("plugin.caseta-missing", 1).await;
+        let (tx, _rx) = mpsc::channel(8);
+        let (hold_tx, _hold_rx) = mpsc::channel(8);
+        let err = || LipMessage::Error {
+            code: Some(2),
+            raw: "~ERROR,2".into(),
+        };
+        let level = || LipMessage::parse("~OUTPUT,2,1,50.00");
+
+        // Answered by its level, then an error matched to it: not believed.
+        b.in_flight.push(Sent::query(2), 1, Instant::now());
+        b.handle_lip_message(level(), &tx, &hold_tx).await.unwrap();
+        b.handle_lip_message(err(), &tx, &hold_tx).await.unwrap();
+        b.handle_lip_message(LipMessage::Prompt, &tx, &hold_tx)
+            .await
+            .unwrap();
+        assert!(ui_actions::with_ret(&b.status, |s| s.not_on_bridge.is_empty()));
+
+        // Unanswered and refused: missing, and offline.
+        b.in_flight.push(Sent::query(2), 1, Instant::now());
+        b.handle_lip_message(err(), &tx, &hold_tx).await.unwrap();
+        b.handle_lip_message(LipMessage::Prompt, &tx, &hold_tx)
+            .await
+            .unwrap();
+        assert!(ui_actions::with_ret(&b.status, |s| s.not_on_bridge.contains_key(&2)));
+        assert!(
+            published
+                .until(2, |p| p.text_on_last(&id, "availability").as_deref() == Some("offline"))
+                .await
+        );
+
+        // Then it reports a level: back.
+        b.handle_lip_message(level(), &tx, &hold_tx).await.unwrap();
+        assert!(ui_actions::with_ret(&b.status, |s| s.not_on_bridge.is_empty()));
+        assert!(
+            published
+                .until(2, |p| p.text_on_last(&id, "availability").as_deref() == Some("online"))
+                .await
+        );
     }
 
     /// **A light that came on half a minute late.** While the plugin was

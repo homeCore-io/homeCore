@@ -36,6 +36,13 @@ impl Published {
             .collect()
     }
 
+    /// The last text payload on that topic.
+    pub fn text_on_last(&self, device_id: &str, suffix: &str) -> Option<String> {
+        self.on(device_id, suffix)
+            .last()
+            .map(|p| String::from_utf8_lossy(p).to_string())
+    }
+
     /// Wait until `f` holds, for up to `secs`.
     pub async fn until(&self, secs: u64, f: impl Fn(&Self) -> bool) -> bool {
         let end = tokio::time::Instant::now() + Duration::from_secs(secs);
