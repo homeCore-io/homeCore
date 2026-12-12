@@ -90,13 +90,6 @@ pub fn check_instance(publisher: &DevicePublisher) -> Result<()> {
     publisher.device_id(&node_local_id(1)).map(|_| ())
 }
 
-// TRANSITION(plugin-identity): the id a node had before ids carried their
-// instance (`zwave_46`), sent as its previous id so core renames it. Goes
-// with the transition layer.
-pub fn previous_device_id(node_id: u32) -> String {
-    format!("zwave_{node_id}")
-}
-
 // ---------------------------------------------------------------------------
 // What every part of the plugin shares
 // ---------------------------------------------------------------------------
@@ -459,9 +452,7 @@ fn display_name(node: &NodeState) -> String {
 /// Register a node, describe it and publish its state and availability.
 pub async fn publish_node(s: &Shared, node: &NodeState) -> Result<()> {
     let device_id = s.device_id(node.node_id);
-    // TRANSITION(plugin-identity): say the old id so core renames it.
-    let mut hardware =
-        plugin_sdk_rs::DeviceHardware::new().previously(previous_device_id(node.node_id));
+    let mut hardware = plugin_sdk_rs::DeviceHardware::new();
     if let Some(v) = node.manufacturer_name() {
         hardware = hardware.manufacturer(v);
     }
@@ -2077,17 +2068,12 @@ mod tests {
         let p = DevicePublisher::test_instance("plugin.zwave");
         // House nodes: the controller (ZST39 LR), the living-room lock and the
         // test motion sensor.
-        for (node, new, old) in [
-            (1, "zwave.1", "zwave_1"),
-            (23, "zwave.23", "zwave_23"),
-            (46, "zwave.46", "zwave_46"),
-        ] {
+        for (node, new) in [(1, "zwave.1"), (23, "zwave.23"), (46, "zwave.46")] {
             assert_eq!(node_local_id(node), node.to_string());
             assert_eq!(node_device_id(&p, node), new);
             assert_eq!(node_of_device(&p, new), Some(node));
-            assert_eq!(previous_device_id(node), old);
         }
-        // Old ids, another instance's, and numbers written another way are
+        // Ids without an instance, another instance's, and numbers written another way are
         // not this instance's nodes.
         for other in [
             "zwave_5",

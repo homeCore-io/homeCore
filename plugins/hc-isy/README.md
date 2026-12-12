@@ -22,9 +22,6 @@ Bridges Universal Devices ISY/IoX controllers (ISY994i, eISY, Polisy) into homeC
 
 Each node is the device `<instance>.<address>`, the ISY address lower-cased
 with spaces and colons made `_`: Insteon `13 A6 99 1` is `isy.13_a6_99_1`.
-Its id used to be `isy_<address>`; the first time the plugin registers it
-after the update, homeCore moves it to the new id with its rules and
-history.
 
 ## What devices report
 

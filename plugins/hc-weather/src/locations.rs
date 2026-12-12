@@ -43,13 +43,6 @@ pub fn device_id(publisher: &plugin_sdk_rs::DevicePublisher, id: &str) -> Result
         })
 }
 
-/// TRANSITION(plugin-identity): the id a place's device had before ids
-/// carried the instance (`weather_home`), sent as `previous_id` so core
-/// renames it with its rules and history. Goes with the per-device rename.
-pub fn previous_id(id: &str) -> String {
-    format!("weather_{id}")
-}
-
 /// Which service's warnings, if any.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Alerts {
@@ -390,12 +383,11 @@ mod tests {
         assert_eq!(fake.seen().len(), 2);
     }
 
-    /// The house's place (`sandbox/replica/house/devices.json`: `weather_home`).
+    /// The house's place (`sandbox/replica/house/devices.json`: `weather.home`).
     #[test]
-    fn new_and_previous_ids_for_the_house() {
+    fn device_ids_for_the_house() {
         let publisher = plugin_sdk_rs::DevicePublisher::test_instance("plugin.weather");
         assert_eq!(device_id(&publisher, "home").as_deref(), Ok("weather.home"));
-        assert_eq!(previous_id("home"), "weather_home");
         assert_eq!(
             device_id(&publisher, "lake-house_2").as_deref(),
             Ok("weather.lake-house_2")
