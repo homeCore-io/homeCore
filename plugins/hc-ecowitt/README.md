@@ -58,11 +58,8 @@ is left out, never published as 0.
 
 Device ids are `<instance>.<sensor>`: `ecowitt` is the plugin's instance
 (a second console gets an instance of its own), and the sensor part is the kind
-and, for a multi-channel sensor, its channel. Ids used to be
-`<device_prefix>_<sensor>` (`ecowitt_temp_1`); on its first report each device
-is moved to its new id, rules and history included, using the configured
-`device_prefix`, which is no longer part of any id and goes away in a later
-release.
+and, for a multi-channel sensor, its channel. The old `device_prefix` setting
+is no longer read; a config that still has it loads, with a warning naming it.
 
 Plus the battery attributes below. Nothing is writable: Ecowitt gateways are
 receivers.

@@ -74,10 +74,8 @@ mod tests {
             registry: Mutex::new(DeviceRegistry::new(
                 plugin_sdk_rs::DevicePublisher::test_instance("plugin.ecowitt"),
                 "plugin.ecowitt".into(),
-                "ecowitt".into(),
                 "/nonexistent/config.toml",
             )),
-            old_device_prefix: "ecowitt".into(),
             allowed_source_ips: Default::default(),
             last_report: Mutex::new(None),
         });

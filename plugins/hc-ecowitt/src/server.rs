@@ -31,10 +31,6 @@ const REPORT_BODY_LIMIT_BYTES: usize = 8 * 1024;
 /// Shared state for the HTTP server and poller.
 pub struct SharedState {
     pub registry: Mutex<DeviceRegistry>,
-    /// TRANSITION(plugin-identity): the configured `device_prefix`, which
-    /// names devices' ids from before ids carried the instance (retire.rs
-    /// still recognises a device under its old id).
-    pub old_device_prefix: String,
     /// Source-IP allowlist. Empty = accept any (today's behavior); when
     /// populated, only requests whose peer IP is in the set are
     /// processed. Construction uses HashSet so per-request lookup is

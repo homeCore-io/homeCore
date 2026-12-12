@@ -126,21 +126,6 @@ pub fn config_descriptor() -> serde_json::Value {
         .section(
             Section::new("devices", "Devices")
                 .field(
-                    // TRANSITION(plugin-identity): only names the devices' old ids;
-                    // goes with the per-device rename.
-                    Field::text("ecowitt.device_prefix")
-                        .label("Former device ID prefix")
-                        .default("ecowitt")
-                        .help(
-                            "No longer part of any device id: devices are now \
-                             `<instance>.<sensor>` (`ecowitt.weather`, `ecowitt.temp_1`). \
-                             This names the ids they had before \
-                             (`ecowitt_weather`), so homeCore can carry each device's \
-                             rules and history over to its new id. Leave it as it was; \
-                             it goes away in a later release.",
-                        ),
-                )
-                .field(
                     Field::table("devices")
                         .label("Sensors")
                         .render("list")
@@ -263,7 +248,6 @@ impl Default for EcowittConfig {
             gateway_ip: None,
             manual_hosts: Vec::new(),
             poll_interval_secs: default_poll_interval(),
-            device_prefix: default_device_prefix(),
             gateway_password: String::new(),
         }
     }
@@ -273,8 +257,35 @@ impl Config {
     pub fn load(path: &str) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("Cannot read config {path}: {e}"))?;
-        toml::from_str(&text).map_err(|e| anyhow::anyhow!("Config parse error in {path}: {e}"))
+        let cfg = toml::from_str(&text)
+            .map_err(|e| anyhow::anyhow!("Config parse error in {path}: {e}"))?;
+        for key in obsolete_keys(&text) {
+            tracing::warn!(
+                path,
+                key,
+                "Ignoring an obsolete setting: no longer used; remove it from the config"
+            );
+        }
+        Ok(cfg)
     }
+}
+
+/// Settings an older version read that this one ignores: `ecowitt.device_prefix`
+/// named the ids devices had before they carried their instance (before 0.3).
+/// A config that still has one loads; each is named in a warning.
+pub fn obsolete_keys(text: &str) -> Vec<&'static str> {
+    let Ok(doc) = text.parse::<toml::Table>() else {
+        return Vec::new();
+    };
+    let mut keys = Vec::new();
+    if doc
+        .get("ecowitt")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|t| t.contains_key("device_prefix"))
+    {
+        keys.push("ecowitt.device_prefix");
+    }
+    keys
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -353,13 +364,6 @@ pub struct EcowittConfig {
     /// Polling interval in seconds (only used when gateway_ip is set).
     #[serde(default = "default_poll_interval")]
     pub poll_interval_secs: u64,
-    /// TRANSITION(plugin-identity): the prefix device ids had before they
-    /// carried the instance (`ecowitt_weather`, now `ecowitt.weather`).
-    /// No longer part of any id; read only to send each device's old id as
-    /// its `previous_id`, so core renames it. Goes with the per-device rename.
-    /// Default: "ecowitt".
-    #[serde(default = "default_device_prefix")]
-    pub device_prefix: String,
     /// Password for the gateway's local web UI. Leave blank if the
     /// gateway has no password set. Required for `set_*` cgi-bin
     /// endpoints on firmware revisions that gate writes behind the
@@ -382,9 +386,6 @@ fn default_bind_addr() -> String {
 }
 fn default_poll_interval() -> u64 {
     60
-}
-fn default_device_prefix() -> String {
-    "ecowitt".into()
 }
 
 /// This plugin's own id as published. A copy of it runs as another id
@@ -436,6 +437,17 @@ mod tests {
             toml::from_str("[ecowitt]\ngateway_username = \"admin\"\ngateway_password = \"x\"\n")
                 .expect("a removed field must not stop the plugin");
         assert_eq!(cfg.ecowitt.gateway_password, "x");
+    }
+
+    /// `device_prefix` only named the ids from before 0.3 and is gone; a
+    /// config that still has it loads, and the key is named as obsolete.
+    #[test]
+    fn an_old_config_with_device_prefix_loads_and_names_it() {
+        let text = "[ecowitt]\ndevice_prefix = \"wx\"\nlisten_port = 8899\n";
+        let cfg: Config = toml::from_str(text).expect("a removed field must not stop the plugin");
+        assert_eq!(cfg.ecowitt.listen_port, 8899);
+        assert_eq!(obsolete_keys(text), ["ecowitt.device_prefix"]);
+        assert!(obsolete_keys("[ecowitt]\nlisten_port = 8899\n").is_empty());
     }
 
     /// ...and an explicit section still wins, which is how this kind of fix

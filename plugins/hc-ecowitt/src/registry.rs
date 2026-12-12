@@ -1,6 +1,6 @@
 //! Dynamic device registry — auto-registers devices with homeCore on first sight.
 
-use plugin_sdk_rs::{DeviceHardware, DevicePublisher};
+use plugin_sdk_rs::DevicePublisher;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::path::Path;
@@ -25,18 +25,10 @@ pub struct DeviceRegistry {
     publisher: DevicePublisher,
     #[allow(dead_code)]
     plugin_id: String,
-    /// TRANSITION(plugin-identity): the configured `device_prefix`, which
-    /// names each device's id from before ids carried the instance.
-    old_prefix: String,
 }
 
 impl DeviceRegistry {
-    pub fn new(
-        publisher: DevicePublisher,
-        plugin_id: String,
-        old_prefix: String,
-        config_path: &str,
-    ) -> Self {
+    pub fn new(publisher: DevicePublisher, plugin_id: String, config_path: &str) -> Self {
         remove_dead_snapshot(config_path);
         Self {
             registered: HashSet::new(),
@@ -44,7 +36,6 @@ impl DeviceRegistry {
             force_republish: None,
             publisher,
             plugin_id,
-            old_prefix,
         }
     }
 
@@ -134,19 +125,14 @@ impl DeviceRegistry {
     }
 
     async fn register_device(&mut self, device_id: &str, update: &DeviceUpdate) {
-        // TRANSITION(plugin-identity): the id this device had before ids
-        // carried the instance; core moves it, rules and history included.
-        let hardware =
-            DeviceHardware::new().previously(previous_id(&self.old_prefix, &update.local_id));
         if let Err(e) = self
             .publisher
-            .register_device_detailed(
+            .register_device_full(
                 device_id,
                 &update.name,
                 Some(update.device_type),
                 None, // area — not known from sensor data
                 None,
-                Some(&hardware),
             )
             .await
         {
@@ -190,39 +176,29 @@ fn remove_dead_snapshot(config_path: &str) {
     }
 }
 
-/// TRANSITION(plugin-identity): the id a device had before ids carried the
-/// instance — the configured `device_prefix` and the local id
-/// (`ecowitt_temp_1` for `ecowitt.temp_1`). Sent as `previous_id` so core
-/// renames the device, its rules and its history. Goes with the per-device
-/// rename.
-pub fn previous_id(device_prefix: &str, local_id: &str) -> String {
-    format!("{device_prefix}_{local_id}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The house's ecowitt devices, old id → new local id
+    /// The house's ecowitt devices' local ids
     /// (`sandbox/replica/house/devices.json`).
-    const HOUSE: [(&str, &str); 6] = [
-        ("ecowitt_weather", "weather"),
-        ("ecowitt_indoor", "indoor"),
-        ("ecowitt_piezo_rain", "piezo_rain"),
-        ("ecowitt_lightning", "lightning"),
-        ("ecowitt_temp_1", "temp_1"),
-        ("ecowitt_gw_7c87cebe93c4", "gw_7c87cebe93c4"),
+    const HOUSE: [&str; 6] = [
+        "weather",
+        "indoor",
+        "piezo_rain",
+        "lightning",
+        "temp_1",
+        "gw_7c87cebe93c4",
     ];
 
     #[test]
-    fn new_and_previous_ids_for_the_house() {
+    fn ids_for_the_house() {
         let publisher = DevicePublisher::test_instance("plugin.ecowitt");
-        for (old, local) in HOUSE {
+        for local in HOUSE {
             assert_eq!(
                 publisher.device_id(local).unwrap(),
                 format!("ecowitt.{local}")
             );
-            assert_eq!(previous_id("ecowitt", local), old);
         }
     }
 
@@ -236,7 +212,6 @@ mod tests {
         let mut reg = DeviceRegistry::new(
             DevicePublisher::test_instance("plugin.ecowitt"),
             "plugin.ecowitt".into(),
-            "ecowitt".into(),
             "/nonexistent/config.toml",
         );
         let id = "ecowitt.temp_1";
@@ -278,11 +253,5 @@ mod tests {
         // Nothing there is fine too.
         remove_dead_snapshot(config.to_str().unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// The old id uses the prefix the operator configured, not the default.
-    #[test]
-    fn previous_id_follows_the_configured_prefix() {
-        assert_eq!(previous_id("wx", "temp_3"), "wx_temp_3");
     }
 }
