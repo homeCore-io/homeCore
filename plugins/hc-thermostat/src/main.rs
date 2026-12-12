@@ -342,16 +342,27 @@ fn alert_kinds() -> Vec<plugin_sdk_rs::types::PluginAlertKind> {
             "actuator_not_responding",
             "Thermostat's switch isn't answering",
             "The plug or switch didn't confirm an on or off within 30 s, or is offline. It is \
-             asked again, less often each time; the alert clears when it confirms.",
+             asked again, less often each time; the alert clears when it confirms. (An OFF \
+             it says it hasn't obeyed is the separate “won't turn off” alert.)",
             AlertSeverity::Warning,
+            true,
+        ),
+        kind(
+            "off_not_confirmed",
+            "Thermostat's switch won't turn off",
+            "It was told to turn its plug or switch off and the switch still says it is on, \
+             30 s or more later (or it is offline and was last heard on). It keeps being \
+             asked, less often each time, until it confirms. Worth sending to a phone: a \
+             heater may be running that should not be.",
+            AlertSeverity::Error,
             true,
         ),
         kind(
             "max_run_exceeded",
             "Thermostat ran too long",
             "It ran its longest run without a break (4 h for a heater unless changed) and was \
-             turned off. It starts again once the room reaches its target, or when someone \
-             starts it again.",
+             turned off — a hand-flip override included. It starts again once the room \
+             reaches its target, or when someone starts it again.",
             AlertSeverity::Warning,
             true,
         ),

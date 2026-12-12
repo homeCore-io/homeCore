@@ -34,7 +34,9 @@ use crate::control::{aggregate, compute_call_for, lockout_remaining};
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use plugin_sdk_rs::types::temperature::{is_temperature_name, TemperatureScale};
 use plugin_sdk_rs::types::DeviceSchema;
-use plugin_sdk_rs::types::{AlertAction, AlertActionTarget, PluginAlert, PluginNotice};
+use plugin_sdk_rs::types::{
+    AlertAction, AlertActionTarget, AlertSeverity, PluginAlert, PluginNotice,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tracing::{info, warn};
@@ -1315,9 +1317,6 @@ impl Controller {
             t.retry_at = Some(now + Duration::seconds(backoff_secs(t.attempts)));
             t.force = false;
             t.bypass_guard = false;
-            if t.entering_off && t.attempts >= 3 {
-                t.entering_off = false;
-            }
             // Turning on a switch not known to be on starts a run now; an
             // `on_since` kept from the last run is not this one.
             if w && (t.on_since.is_none() || now_on != Some(true)) {
@@ -1550,6 +1549,10 @@ impl Controller {
             "resync" | "recalculate" => {
                 let t = self.therm(id)?;
                 t.force = t.active() && !t.cfg.actuator_device_id.is_empty();
+                // An unconfirmed command (an Off's OFF included) goes again now.
+                if t.commanded.is_some() && !t.confirmed {
+                    t.retry_at = Some(now);
+                }
                 Ok(Outcome::Done { changed: false })
             }
             "start_now" => {
@@ -2004,7 +2007,10 @@ fn state_payload(
     } else {
         "idle"
     };
-    let reason = if !active {
+    let reason = if !active && t.not_responding {
+        // Set to Off, and its switch hasn't confirmed the OFF.
+        "actuator_not_responding"
+    } else if !active {
         "off"
     } else if t.cfg.actuator_device_id.is_empty() {
         "no_switch"
@@ -2077,7 +2083,36 @@ fn alerts_of(t: &Thermo, sw: &Seen) -> Vec<PluginAlert> {
             },
         ));
     }
-    if t.not_responding {
+    let again = || AlertAction {
+        label: "Send it again".into(),
+        id: "resync".into(),
+        target: AlertActionTarget::Device,
+        params: Value::Null,
+        confirm: false,
+    };
+    // Told to turn off and it still says it is on: the one that matters
+    // most, so its own kind — at error, and a person can send it to their
+    // phone without the routine "not answering" coming too.
+    let stuck_on = t.not_responding && t.commanded == Some(false) && sw.on == Some(true);
+    if stuck_on {
+        let reason = if sw.online == Some(false) {
+            "Its switch was last heard on and is offline, so it can't be told to turn off; \
+             it is asked again the moment it is back"
+                .to_string()
+        } else {
+            format!(
+                "Its switch still says it is on after being told to turn off (asked {} time{}); \
+                 it keeps being asked",
+                t.attempts,
+                if t.attempts == 1 { "" } else { "s" }
+            )
+        };
+        a.push(
+            PluginAlert::new("off_not_confirmed", reason)
+                .severity(AlertSeverity::Error)
+                .action(again()),
+        );
+    } else if t.not_responding {
         let reason = if sw.online == Some(false) {
             "Its switch is offline and can't be told anything".to_string()
         } else {
@@ -2092,15 +2127,7 @@ fn alerts_of(t: &Thermo, sw: &Seen) -> Vec<PluginAlert> {
                 if t.attempts == 1 { "" } else { "s" }
             )
         };
-        a.push(
-            PluginAlert::new("actuator_not_responding", reason).action(AlertAction {
-                label: "Send it again".into(),
-                id: "resync".into(),
-                target: AlertActionTarget::Device,
-                params: Value::Null,
-                confirm: false,
-            }),
-        );
+        a.push(PluginAlert::new("actuator_not_responding", reason).action(again()));
     }
     if t.max_run_tripped || t.override_cut.is_some() {
         let secs = t.cfg.max_run_secs();
@@ -2611,6 +2638,58 @@ actuator_device_id = "den_ac"
             Value::Null,
             "Off: a hand flip is no override"
         );
+    }
+
+    /// Off's OFF that the switch never obeys is asked again, with backoff,
+    /// for as long as the switch says it is on — never given up — and the
+    /// "won't turn off" alert (error) stays up until it confirms.
+    #[test]
+    fn an_off_the_switch_ignores_is_asked_for_until_it_obeys() {
+        let mut c = started(25.0);
+        switch(&mut c, "mbr_ac", true, 1);
+        c.take_effects();
+        c.on_command("thermostat.mbr", &json!({"hvac_mode": "off"}), at(10));
+        assert_eq!(sent(&c.take_effects(), "mbr_ac"), [false]);
+        let mut asked = 1;
+        let mut last = None;
+        for s in (20..=4 * 3600).step_by(10) {
+            c.tick(at(s));
+            let fx = c.take_effects();
+            asked += sent(&fx, "mbr_ac").len();
+            if let Some(a) = fx.iter().rev().find_map(|e| match e {
+                Effect::Alerts { device_id, alerts } if device_id == "thermostat.mbr" => {
+                    Some(alerts.clone())
+                }
+                _ => None,
+            }) {
+                last = Some(a);
+            }
+        }
+        // 30, 60, 120 … then every 10 min: well past three tries.
+        assert!(asked > 20, "asked {asked} times");
+        let alerts = last.unwrap();
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!(alerts[0].topic, "off_not_confirmed");
+        assert_eq!(alerts[0].severity, Some(AlertSeverity::Error));
+        let s = c.t("mbr").published.clone().unwrap();
+        assert_eq!(s["reason"], json!("actuator_not_responding"));
+        assert_eq!(s["hvac_action"], json!("off"));
+
+        // "Send it again" sends now.
+        c.on_command("thermostat.mbr", &json!({"action": "resync"}), at(4 * 3600 + 1));
+        assert_eq!(sent(&c.take_effects(), "mbr_ac"), [false]);
+
+        // It obeys: the alert clears, and it is the household's again.
+        switch(&mut c, "mbr_ac", false, 4 * 3600 + 5);
+        let fx = c.take_effects();
+        assert_eq!(
+            alert_topics(&fx, "thermostat.mbr").unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(last_state(&fx, "thermostat.mbr").unwrap()["reason"], json!("off"));
+        switch(&mut c, "mbr_ac", true, 4 * 3600 + 100);
+        c.tick(at(5 * 3600));
+        assert!(sent(&c.take_effects(), "mbr_ac").is_empty());
     }
 
     /// M2 + guards: a lockout delays; a forced re-sync is not lost behind it.
