@@ -205,19 +205,19 @@ impl Bridge {
             // Names this device no longer publishes (`brightness`,
             // `occupancy`), removed from the retained state.
             if let Some(gone) = crate::schema::retired_state(&dev.config) {
-                let _ = self.publisher.publish_state_partial(&hc_id, &gone).await;
+                self.publish_partial(&hc_id, &gone).await;
             }
             let is_pico = dev.kind == DeviceKind::Pico;
             self.publish_schema(id).await;
             if is_pico {
                 self.publish_pico_layout(id).await;
                 let rest = crate::schema::pico_at_rest(&self.devices[&id]);
-                let _ = self.publisher.publish_state_partial(&hc_id, &rest).await;
+                self.publish_partial(&hc_id, &rest).await;
             }
             // Offline until the bridge is: nothing is said to work before the
             // plugin has a session that could make it work. Last, because
             // homeCore takes any state published as the device being there.
-            let _ = self.publisher.publish_availability(&hc_id, false).await;
+            self.publish_up(&hc_id, false).await;
             live.insert(hc_id);
         }
 
@@ -253,14 +253,9 @@ impl Bridge {
             self.schemas.insert(scene.hc_id.clone(), schema);
             // Activation used to leave an unconfirmed `on: true` that nothing
             // ever reset; a scene here reports nothing, so it is removed.
-            let _ = self
-                .publisher
-                .publish_state_partial(&scene.hc_id, &json!({ "on": null }))
+            self.publish_partial(&scene.hc_id, &json!({ "on": null }))
                 .await;
-            let _ = self
-                .publisher
-                .publish_availability(&scene.hc_id, false)
-                .await;
+            self.publish_up(&scene.hc_id, false).await;
             live.insert(scene.hc_id.clone());
         }
 
@@ -300,7 +295,7 @@ impl Bridge {
             return;
         };
         if let Some(cat) = crate::schema::button_catalogue(dev) {
-            let _ = self.publisher.publish_state_partial(&dev.hc_id, &cat).await;
+            self.publish_partial(&dev.hc_id, &cat).await;
         }
         let learned = self
             .memory
@@ -454,6 +449,7 @@ impl Bridge {
             s.error = Some(why);
         });
         for (_, (_, cancel)) in self.hold_timers.drain() {
+            // Harmless if it fails: the timer has already run out.
             let _ = cancel.send(());
         }
         for b in self.picos.values_mut() {
@@ -470,7 +466,22 @@ impl Bridge {
             }
         }
         for id in self.all_ids() {
-            let _ = self.publisher.publish_availability(&id, false).await;
+            self.publish_up(&id, false).await;
+        }
+    }
+
+    /// A partial state publish, its failure logged: homeCore's view of the
+    /// device is behind the room until the next one gets through.
+    async fn publish_partial(&self, hc_id: &str, patch: &Value) {
+        if let Err(e) = self.publisher.publish_state_partial(hc_id, patch).await {
+            warn!(hc_id, error = %e, "Failed to publish state");
+        }
+    }
+
+    /// An availability publish, its failure logged.
+    async fn publish_up(&self, hc_id: &str, online: bool) {
+        if let Err(e) = self.publisher.publish_availability(hc_id, online).await {
+            warn!(hc_id, online, error = %e, "Failed to publish availability");
         }
     }
 
@@ -577,7 +588,7 @@ impl Bridge {
             s.last_heard = Some(ui_actions::now());
         });
         for id in self.all_ids() {
-            let _ = self.publisher.publish_availability(&id, true).await;
+            self.publish_up(&id, true).await;
         }
         // Nothing is down after a reconnect: a release lost with the old
         // session must not leave a button "pressed" for good.
@@ -588,10 +599,7 @@ impl Bridge {
             }
             if let Some(dev) = self.devices.get(&id) {
                 let rest = crate::schema::pico_at_rest(dev);
-                let _ = self
-                    .publisher
-                    .publish_state_partial(&dev.hc_id, &rest)
-                    .await;
+                self.publish_partial(&dev.hc_id, &rest).await;
             }
         }
     }
@@ -643,10 +651,7 @@ impl Bridge {
                     if dev.is_group() {
                         let occupied = state == OccupancyState::Occupied;
                         let patch = dev.translate_occupancy_state(occupied);
-                        let _ = self
-                            .publisher
-                            .publish_state_partial(&dev.hc_id, &patch)
-                            .await;
+                        self.publish_partial(&dev.hc_id, &patch).await;
                     }
                 }
             }
@@ -713,15 +718,12 @@ impl Bridge {
             c.extend(s.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
         dev.confirmed = Some(confirmed);
+        let (hc_id, kind) = (dev.hc_id.clone(), dev.kind.clone());
         // Partial: a full publish would wipe `last_command_error`.
-        let _ = self
-            .publisher
-            .publish_state_partial(&dev.hc_id, &state)
-            .await;
+        self.publish_partial(&hc_id, &state).await;
 
         // Set up as a switch, but it reports a level between: it dims.
-        if dev.kind == DeviceKind::Switch && value > 0.0 && value < 100.0 {
-            let hc_id = dev.hc_id.clone();
+        if kind == DeviceKind::Switch && value > 0.0 && value < 100.0 {
             let new = ui_actions::with_ret(&self.status, |s| {
                 s.dims.insert(hc_id.clone(), value).is_none()
             });
@@ -801,7 +803,7 @@ impl Bridge {
                 Some(&i) => {
                     let scene = &self.scenes[i];
                     info!(scene = %scene.hc_id, "The bridge says a scene ran");
-                    let _ = self
+                    if let Err(e) = self
                         .publisher
                         .publish_event(
                             "caseta_scene_activated",
@@ -813,7 +815,10 @@ impl Bridge {
                                 "button": component,
                             }),
                         )
-                        .await;
+                        .await
+                    {
+                        warn!(error = %e, "Failed to publish a scene activation");
+                    }
                 }
                 None => self.heard(
                     format!("{integration_id}:{component}"),
@@ -847,13 +852,8 @@ impl Bridge {
                 .filter(|b| !next.contains(b))
                 .map(|b| (format!("button_{b}"), Value::Null))
                 .collect();
-            if !gone.is_empty() {
-                let _ = self
-                    .publisher
-                    .publish_state_partial(&dev.hc_id, &Value::Object(gone))
-                    .await;
-            }
             dev.buttons = next.clone();
+            let hc_id = dev.hc_id.clone();
             self.memory.learned_buttons.insert(
                 dev.config.local_id(),
                 Learned {
@@ -861,16 +861,16 @@ impl Bridge {
                     over: dev.config.buttons.clone(),
                 },
             );
+            if !gone.is_empty() {
+                self.publish_partial(&hc_id, &Value::Object(gone)).await;
+            }
             self.memory.save(&self.memory_path);
             self.publish_schema(integration_id).await;
             self.publish_pico_layout(integration_id).await;
             if let Some(dev) = self.devices.get(&integration_id) {
                 let rest = crate::schema::pico_at_rest(dev);
                 // Every button at rest, but not the one going down now.
-                let _ = self
-                    .publisher
-                    .publish_state_partial(&dev.hc_id, &rest)
-                    .await;
+                self.publish_partial(&dev.hc_id, &rest).await;
             }
         }
 
@@ -945,10 +945,11 @@ impl Bridge {
         for e in effects {
             match e {
                 Effect::Publish(patch) => {
-                    let _ = self.publisher.publish_state_partial(hc_id, &patch).await;
+                    self.publish_partial(hc_id, &patch).await;
                 }
                 Effect::CancelHold(n) => {
                     if let Some((_, cancel)) = self.hold_timers.remove(&(pico, n)) {
+                        // Harmless if it fails: the timer has already run out.
                         let _ = cancel.send(());
                     }
                 }
@@ -957,6 +958,7 @@ impl Bridge {
                     self.presses += 1;
                     let press = self.presses;
                     if let Some((_, old)) = self.hold_timers.insert((pico, n), (press, cancel_tx)) {
+                        // Harmless if it fails: the timer has already run out.
                         let _ = old.send(());
                     }
                     let tx = hold_tx.clone();
@@ -964,6 +966,7 @@ impl Bridge {
                     tokio::spawn(async move {
                         tokio::select! {
                             _ = tokio::time::sleep(threshold) => {
+                                // Harmless if it fails: the session that started it is over.
                                 let _ = tx.send((pico, n, press)).await;
                             }
                             _ = cancel_rx => {}
@@ -1073,7 +1076,7 @@ impl Bridge {
             Instant::now(),
         );
         if let Some(state) = echo {
-            let _ = self
+            if let Err(e) = self
                 .publisher
                 .publish_state_partial_for_command(
                     &dev_hc,
@@ -1081,7 +1084,10 @@ impl Bridge {
                     payload,
                     self.publisher.plugin_id(),
                 )
-                .await;
+                .await
+            {
+                warn!(hc_id = %dev_hc, error = %e, "Failed to publish a command's echo");
+            }
         }
     }
 
@@ -1214,15 +1220,13 @@ impl Bridge {
         let now = result.as_ref().err().cloned();
         let before = self.last_errors.insert(hc_id.to_string(), now.clone());
         if before.flatten() != now {
-            let _ = self
-                .publisher
-                .publish_state_partial(hc_id, &json!({ "last_command_error": now }))
+            self.publish_partial(hc_id, &json!({ "last_command_error": now }))
                 .await;
             // homeCore takes any state published as the device being there;
             // while there is no session, it is not.
             let up = ui_actions::with_ret(&self.status, |s| s.state == LinkState::Connected);
             if !up {
-                let _ = self.publisher.publish_availability(hc_id, false).await;
+                self.publish_up(hc_id, false).await;
             }
         }
         // `cmd/result` first: homeCore then ignores this plugin's older
@@ -1668,7 +1672,9 @@ mod session_tests {
         b.handle_lip_message(LipMessage::Prompt, &tx, &hold_tx)
             .await
             .unwrap();
-        assert!(ui_actions::with_ret(&b.status, |s| s.not_on_bridge.is_empty()));
+        assert!(ui_actions::with_ret(&b.status, |s| s
+            .not_on_bridge
+            .is_empty()));
 
         // Unanswered and refused: missing, and offline.
         b.in_flight.push(Sent::query(2), 1, Instant::now());
@@ -1676,19 +1682,25 @@ mod session_tests {
         b.handle_lip_message(LipMessage::Prompt, &tx, &hold_tx)
             .await
             .unwrap();
-        assert!(ui_actions::with_ret(&b.status, |s| s.not_on_bridge.contains_key(&2)));
+        assert!(ui_actions::with_ret(&b.status, |s| s
+            .not_on_bridge
+            .contains_key(&2)));
         assert!(
             published
-                .until(2, |p| p.text_on_last(&id, "availability").as_deref() == Some("offline"))
+                .until(2, |p| p.text_on_last(&id, "availability").as_deref()
+                    == Some("offline"))
                 .await
         );
 
         // Then it reports a level: back.
         b.handle_lip_message(level(), &tx, &hold_tx).await.unwrap();
-        assert!(ui_actions::with_ret(&b.status, |s| s.not_on_bridge.is_empty()));
+        assert!(ui_actions::with_ret(&b.status, |s| s
+            .not_on_bridge
+            .is_empty()));
         assert!(
             published
-                .until(2, |p| p.text_on_last(&id, "availability").as_deref() == Some("online"))
+                .until(2, |p| p.text_on_last(&id, "availability").as_deref()
+                    == Some("online"))
                 .await
         );
     }

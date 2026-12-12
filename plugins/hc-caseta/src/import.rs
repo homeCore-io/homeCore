@@ -366,7 +366,9 @@ mod tests {
         assert_eq!(out.scenes.len(), 2);
         let summary = out.summary();
         assert_eq!(
-            summary.matches("Ignored 1 unprogrammed phantom button on").count(),
+            summary
+                .matches("Ignored 1 unprogrammed phantom button on")
+                .count(),
             2,
             "{summary}"
         );

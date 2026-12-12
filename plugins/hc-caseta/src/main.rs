@@ -85,6 +85,9 @@ fn init_logging(
         #[serde(default)]
         logging: plugin_sdk_rs::logging::LoggingConfig,
     }
+    // Only the log settings, before there is a log to complain to: a file
+    // that cannot be read or parsed here fails the real config load just
+    // after, which reports it.
     let bootstrap: Bootstrap = std::fs::read_to_string(config_path)
         .ok()
         .and_then(|s| toml::from_str(&s).ok())

@@ -50,7 +50,12 @@ impl Memory {
                 warn!(path = %path.display(), error = %e, "Ignoring an unreadable memory file");
                 Self::default()
             }),
-            Err(_) => Self::default(),
+            // No file yet: nothing learned, nothing to say.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => {
+                warn!(path = %path.display(), error = %e, "Could not read the memory file; starting with nothing remembered");
+                Self::default()
+            }
         }
     }
 

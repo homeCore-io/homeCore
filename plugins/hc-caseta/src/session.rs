@@ -407,7 +407,8 @@ mod tests {
         assert!(f.expire(t0 + Duration::from_secs(5)).is_empty(), "once");
         f.push(Sent::query(2), 1, t0 + Duration::from_secs(5));
 
-        f.error("the bridge doesn't know that integration ID").unwrap();
+        f.error("the bridge doesn't know that integration ID")
+            .unwrap();
         let Some(Answered::Late(late)) = f.prompt() else {
             panic!("the refusal is told late, against its own command")
         };
