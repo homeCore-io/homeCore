@@ -1490,7 +1490,7 @@ async fn main() -> Result<()> {
     let backup_paths = hc_api::backup::BackupPaths {
         state_db_path: std::path::PathBuf::from(&config.storage.state_db_path),
         history_db_path: std::path::PathBuf::from(&config.storage.history_db_path),
-            with_history: true,
+        with_history: true,
         config_path: config_path.clone(),
         rules_dir: rules_dir.clone(),
         plugin_configs,

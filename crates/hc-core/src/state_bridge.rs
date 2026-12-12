@@ -2598,10 +2598,7 @@ mod alert_tests {
             ..Default::default()
         });
         let handle = client.publish_handle();
-        let broker = tokio::spawn(broker_hearing(
-            listener,
-            std::time::Duration::from_secs(2),
-        ));
+        let broker = tokio::spawn(broker_hearing(listener, std::time::Duration::from_secs(2)));
         let run = tokio::spawn(client.run());
         handle.wait_connected().await.unwrap();
 
