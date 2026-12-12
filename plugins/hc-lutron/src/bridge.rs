@@ -117,6 +117,13 @@ pub struct Bridge {
     down: std::collections::HashSet<(u32, u32)>,
     /// Fences sent and not yet answered, oldest first.
     fences: std::collections::VecDeque<Fence>,
+    /// The repeater has answered a time query this session.
+    time_answered: bool,
+    /// This repeater doesn't answer time queries: commands are answered
+    /// when sent (no fences) and the keepalive asks a zone's level instead.
+    /// Per session: a session that died just after login looks the same for
+    /// a moment, and must not cost the next one its error reporting.
+    no_fences: bool,
     publisher: DevicePublisher,
     lutron_cfg: LutronConfig,
     global_fade: f64,
@@ -182,6 +189,8 @@ impl Bridge {
             presses: 0,
             down: std::collections::HashSet::new(),
             fences: std::collections::VecDeque::new(),
+            time_answered: false,
+            no_fences: false,
             publisher,
             lutron_cfg,
             global_fade,
@@ -354,6 +363,13 @@ impl Bridge {
         hc_id: Option<String>,
         revert: Option<Revert>,
     ) {
+        if self.no_fences {
+            // Nothing will say how it went: sent is as far as can be known.
+            if let Some(hc_id) = hc_id {
+                self.answer(&hc_id, Ok(())).await;
+            }
+            return;
+        }
         if let Err(e) = send_cmd(write_tx, QUERY_TIME).await {
             warn!(error = %e, "Could not follow a command with its fence");
             if let Some(hc_id) = hc_id {
@@ -368,6 +384,43 @@ impl Bridge {
             error: None,
             revert,
         });
+    }
+
+    /// The repeater has gone quiet with fences waiting and has never answered
+    /// a time query this session: take it for one that doesn't, rather than
+    /// end every session over it. Each waiting command gets what is known
+    /// (an error the repeater sent, else ok), and from now on commands are
+    /// answered when sent, as before fences existed.
+    async fn stop_fencing(&mut self) {
+        warn!(
+            "The repeater doesn't answer time queries (?SYSTEM,1): commands are now \
+             reported done when sent, and a refusal can't be tied to its command"
+        );
+        self.no_fences = true;
+        for f in std::mem::take(&mut self.fences) {
+            if let Some(hc_id) = f.hc_id {
+                match f.error {
+                    None => self.answer(&hc_id, Ok(())).await,
+                    Some(failure) => {
+                        if let Some(r) = f.revert {
+                            self.revert(r).await;
+                        }
+                        self.answer(&hc_id, Err(failure)).await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// A line the repeater always answers, for the keepalive once it is
+    /// known not to answer time queries: a zone's level.
+    fn level_query(&self) -> Option<String> {
+        self.devices
+            .values()
+            .filter(|d| d.is_output())
+            .map(|d| d.config.integration_id)
+            .min()
+            .map(query_output)
     }
 
     /// The repeater answered the oldest fence: everything before it is done.
@@ -494,6 +547,8 @@ impl Bridge {
         // Query initial state for all controllable devices, fenced so that
         // an error against a query is not taken for the first command's.
         self.query_all_states(&write_tx).await;
+        self.time_answered = false;
+        self.no_fences = false;
         self.fence(&write_tx, None, None).await;
 
         // Channel for hold timer fire events: (keypad_id, button_component)
@@ -560,20 +615,34 @@ impl Bridge {
                         if now.duration_since(f.sent) > KEEPALIVE_REPLY
                             && alive.quiet_for(now) > KEEPALIVE_REPLY
                         {
-                            anyhow::bail!(
-                                "the repeater didn't answer within {} s",
-                                KEEPALIVE_REPLY.as_secs()
-                            );
+                            if !self.time_answered {
+                                // Never once answered: a repeater that
+                                // doesn't, not a dead session.
+                                self.stop_fencing().await;
+                                alive.heard(now);
+                            } else {
+                                anyhow::bail!(
+                                    "the repeater didn't answer within {} s",
+                                    KEEPALIVE_REPLY.as_secs()
+                                );
+                            }
                         }
                     }
                     if alive.keepalive_due(now) {
-                        send_keepalive(&write_tx).await?;
-                        self.fences.push_back(Fence {
-                            hc_id: None,
-                            sent: now,
-                            error: None,
-                            revert: None,
-                        });
+                        if self.no_fences {
+                            match self.level_query() {
+                                Some(q) => send_cmd(&write_tx, &q).await?,
+                                None => send_keepalive(&write_tx).await?,
+                            }
+                        } else {
+                            send_keepalive(&write_tx).await?;
+                            self.fences.push_back(Fence {
+                                hc_id: None,
+                                sent: now,
+                                error: None,
+                                revert: None,
+                            });
+                        }
                         alive.sent_keepalive(now);
                     }
                 }
@@ -643,6 +712,7 @@ impl Bridge {
             LipMessage::System { action, value } => {
                 debug!(action, value, "Repeater answered a system query");
                 if action == 1 {
+                    self.time_answered = true;
                     self.settle_fence().await;
                 }
             }
@@ -1668,6 +1738,12 @@ mod session_tests {
     }
 
     async fn repeater(refuse: usize) -> Repeater {
+        repeater_answering_time(refuse, true).await
+    }
+
+    /// The same, but one that never answers `?SYSTEM,1`, as some firmware
+    /// might not.
+    async fn repeater_answering_time(refuse: usize, answers_time: bool) -> Repeater {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (line_tx, lines) = mpsc::unbounded_channel();
@@ -1696,7 +1772,7 @@ mod session_tests {
                             l = r.next_line() => match l {
                                 Ok(Some(l)) => {
                                     let answer: &[u8] = if l == "?SYSTEM,1" {
-                                        b"~SYSTEM,1,12:00:00\r\n"
+                                        if answers_time { b"~SYSTEM,1,12:00:00\r\n" } else { b"" }
                                     } else if l.starts_with("#OUTPUT,99,")
                                         || l.starts_with("#DEVICE,99,")
                                     {
@@ -1767,6 +1843,62 @@ mod session_tests {
             got.push(l);
         }
         got
+    }
+
+    /// A repeater that never answers the time query must not cost the
+    /// house its lights: after one quiet spell the plugin stops fencing,
+    /// answers what was waiting, and goes on answering commands when sent
+    /// (as before fences), on the same session.
+    #[tokio::test]
+    async fn a_repeater_that_never_answers_the_time_is_still_used() {
+        let mut r = repeater_answering_time(0, false).await;
+        let (b, published, ids) = bridge(
+            "plugin.lutron-no-time",
+            r.port,
+            vec![device(12, "Hall", DeviceKind::Dimmer)],
+        )
+        .await;
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (_learned_tx, learned_rx) = mpsc::unbounded_channel();
+        tokio::spawn(b.run(cmd_rx, learned_rx));
+        let _session = tokio::time::timeout(Duration::from_secs(5), r.logins.recv())
+            .await
+            .expect("it connects")
+            .unwrap();
+        assert!(
+            published
+                .until(3, |p| p.text_on(&ids[0], "availability") == ["online"])
+                .await
+        );
+        cmd_tx
+            .send((ids[0].clone(), json!({"brightness_pct": 50})))
+            .await
+            .unwrap();
+        // The fence waits out KEEPALIVE_REPLY (10 s), then gives up on fences.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while published.json_on(&ids[0], "cmd/result").is_empty()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let said = published.json_on(&ids[0], "cmd/result");
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0]["ok"], true, "{said:?}");
+        // The next is answered at once, with no time query after it, and
+        // the session that never answered the time was not dropped.
+        let _ = lines_for(&mut r, 100).await;
+        cmd_tx
+            .send((ids[0].clone(), json!({"brightness_pct": 20})))
+            .await
+            .unwrap();
+        let sent = lines_for(&mut r, 800).await;
+        assert!(
+            sent.iter().any(|l| l.starts_with("#OUTPUT,12,1,20")),
+            "{sent:?}"
+        );
+        assert!(!sent.iter().any(|l| l == "?SYSTEM,1"), "{sent:?}");
+        assert_eq!(published.json_on(&ids[0], "cmd/result").len(), 2);
+        assert!(r.logins.try_recv().is_err(), "it reconnected");
     }
 
     /// **A garage door that opened by itself.** The command channel was not
