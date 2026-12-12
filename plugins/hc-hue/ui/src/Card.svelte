@@ -45,6 +45,7 @@
 	const stateLine = $derived.by(() => {
 		if (!dev) return '';
 		if (!dev.available) return 'Offline';
+		if (failed) return `Not switched: ${failed}`;
 		if (kind === 'motion_sensor') return a.motion ? 'Motion now' : 'No motion';
 		if (kind === 'group')
 			return onCount === 0 ? 'All off' : `${onCount} of ${members.length} on${running ? ` · ${hc.devices.label(running)}` : ''}`;
@@ -53,7 +54,12 @@
 	});
 
 	const open = () => dev && hc.ui.openDevice(dev.device_id);
-	const toggle = () => hc.command(deviceId, { on: !a.on });
+	// A switch that did not switch says so on the card, until the next try.
+	let failed = $state('');
+	async function toggle() {
+		const r = await hc.command(deviceId, { on: !a.on });
+		failed = r.ok ? '' : r.error || 'did not switch';
+	}
 </script>
 
 {#snippet icon()}

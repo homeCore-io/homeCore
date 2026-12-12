@@ -12,7 +12,7 @@
 use crate::bridge::{self, Shared};
 use crate::lock;
 use crate::translator::Write;
-use crate::zwclient::{set_value_outcome, REQUEST_TIMEOUT};
+use crate::zwclient::REQUEST_TIMEOUT;
 use plugin_sdk_rs::types::{Action, Capabilities, Concurrency, ItemOp, RequiresRole};
 use serde_json::{json, Value};
 use std::future::Future;
@@ -57,6 +57,12 @@ fn u64_of(v: Option<&Value>) -> Option<u64> {
     let v = v?;
     v.as_u64()
         .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+/// A code slot's number. One too big for a slot is none — never cut down to
+/// another slot's.
+pub(crate) fn slot_of(v: Option<&Value>) -> Option<u32> {
+    u64_of(v).and_then(|n| u32::try_from(n).ok())
 }
 
 /// The SDK's custom handler: every action that is not a streaming one.
@@ -115,12 +121,18 @@ pub fn handle(s: &Arc<Shared>, cmd: &Value) -> Option<Value> {
         "set_config_param" => match device_node(&s, cmd) {
             Ok(n) => {
                 let cmd = cmd.clone();
-                run(async move { set_config_param(&s, n, &cmd).await })
+                run(async move {
+                    let _turn = s.node_turn(n).await;
+                    set_config_param(&s, n, &cmd).await
+                })
             }
             Err(e) => e,
         },
         "reset_config_params" => match device_node(&s, cmd) {
-            Ok(n) => run(async move { reset_config_params(&s, n).await }),
+            Ok(n) => run(async move {
+                let _turn = s.node_turn(n).await;
+                reset_config_params(&s, n).await
+            }),
             Err(e) => e,
         },
         "list_user_codes" => match device_node(&s, cmd) {
@@ -130,24 +142,36 @@ pub fn handle(s: &Arc<Shared>, cmd: &Value) -> Option<Value> {
         "set_user_code" => match device_node(&s, cmd) {
             Ok(n) => {
                 let cmd = cmd.clone();
-                run(async move { set_user_code(&s, n, &cmd).await })
+                run(async move {
+                    let _turn = s.node_turn(n).await;
+                    set_user_code(&s, n, &cmd).await
+                })
             }
             Err(e) => e,
         },
-        "clear_user_code" => match (device_node(&s, cmd), u64_of(cmd.get("slot"))) {
-            (Ok(n), Some(slot)) => run(async move { clear_user_code(&s, n, slot as u32).await }),
+        "clear_user_code" => match (device_node(&s, cmd), slot_of(cmd.get("slot"))) {
+            (Ok(n), Some(slot)) => run(async move {
+                let _turn = s.node_turn(n).await;
+                clear_user_code(&s, n, slot).await
+            }),
             (Err(e), _) => e,
             (_, None) => err("clear_user_code needs 'slot'"),
         },
         "set_code_enabled" => match (
             device_node(&s, cmd),
-            u64_of(cmd.get("slot")),
+            slot_of(cmd.get("slot")),
             cmd.get("enabled").and_then(Value::as_bool),
         ) {
             (Ok(n), Some(slot), Some(enabled)) => run(async move {
                 let device_id = s.device_id(n);
-                let r = set_code_enabled(&s, n, slot as u32, enabled).await;
-                bridge::report(&s, &device_id, "set_code_enabled", r.clone()).await;
+                let r = {
+                    let _turn = s.node_turn(n).await;
+                    set_code_enabled(&s, n, slot, enabled).await
+                };
+                // Said on the device, but not as a `cmd/result`: no device
+                // command asked for it, and core would take it as the answer
+                // to one that did.
+                bridge::note_result(&s, &device_id, "set_code_enabled", &r).await;
                 match r {
                     Ok(()) => ok(json!({ "slot": slot, "enabled": enabled })),
                     Err(e) => err(e),
@@ -291,6 +315,11 @@ async fn get_config_params(s: &Shared, node_id: u32, refresh: bool) -> Value {
         {
             return err(e);
         }
+        // The values it read arrive as events ahead of the answer, but are
+        // handled after it: wait for them, or the answer is the old values.
+        if let Err(e) = s.client.caught_up(REQUEST_TIMEOUT).await {
+            return err(format!("The settings were read, but not taken in: {e}"));
+        }
     }
     match s.node(node_id) {
         Some(n) => ok(json!({ "device_id": s.device_id(node_id), "params": config_params(&n) })),
@@ -345,14 +374,9 @@ async fn set_config_param(s: &Shared, node_id: u32, cmd: &Value) -> Value {
         options: None,
         attribute: format!("param {param}"),
     };
-    // Configuration's property is a number on the wire.
-    let mut msg = bridge::set_value_msg(node_id, &w);
-    msg["valueId"]["property"] = json!(param);
-    match s.client.request(msg, bridge::SET_VALUE_TIMEOUT).await {
-        Ok(answer) => match set_value_outcome(&answer) {
-            Ok(()) => ok(json!({ "param": param, "value": value })),
-            Err(e) => err(e),
-        },
+    // Taken by the device, not only sent: see `crate::confirm`.
+    match bridge::set_value(s, node_id, &w).await {
+        Ok(()) => ok(json!({ "param": param, "value": value })),
         Err(e) => err(e),
     }
 }
@@ -482,14 +506,21 @@ fn code_error(e: &str) -> String {
 }
 
 async fn set_user_code(s: &Shared, node_id: u32, cmd: &Value) -> Value {
-    let Some(slot) = u64_of(cmd.get("slot")).map(|v| v as u32) else {
+    let Some(slot) = slot_of(cmd.get("slot")) else {
         return err("set_user_code needs 'slot'");
     };
     let person = cmd.get("person").and_then(Value::as_str);
     let Some(state) = slot_state(s, node_id, slot) else {
         return err(format!("This lock has no code {slot}"));
     };
-    match cmd.get("code").and_then(Value::as_str) {
+    // A code is text: as a number it has lost any leading zeros, and taken
+    // as "no code" it would answer ok having sent nothing.
+    let code = match cmd.get("code") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(code)) => Some(code.as_str()),
+        Some(_) => return err("A code is 4 to 10 digits, sent as text"),
+    };
+    match code {
         Some(code) => {
             if !lock::valid_code(code) {
                 return err("A code is 4 to 10 digits");
@@ -519,8 +550,13 @@ async fn set_user_code(s: &Shared, node_id: u32, cmd: &Value) -> Value {
         None => {}
     }
     if person.is_some() || cmd.get("code").is_some() {
-        s.names.set(node_id, slot, person);
+        let kept = s.names.set(node_id, slot, person).await;
         bridge::republish_schema(s, node_id).await;
+        if let Err(e) = kept {
+            return err(format!(
+                "Code {slot} is as asked on the lock, but who it is for: {e}"
+            ));
+        }
     }
     ok(json!({ "slot": slot, "name": person }))
 }
@@ -541,9 +577,12 @@ async fn clear_user_code(s: &Shared, node_id: u32, slot: u32) -> Value {
     match bridge::set_value(s, node_id, &w).await {
         Ok(()) => {
             note_slot(s, node_id, slot, 0);
-            s.names.set(node_id, slot, None);
+            let kept = s.names.set(node_id, slot, None).await;
             bridge::republish_schema(s, node_id).await;
-            ok(json!({ "slot": slot }))
+            match kept {
+                Ok(()) => ok(json!({ "slot": slot })),
+                Err(e) => err(format!("Code {slot} is cleared on the lock, but {e}")),
+            }
         }
         Err(e) => err(code_error(&e)),
     }
@@ -581,6 +620,12 @@ pub async fn set_code_enabled(
 // Backup, firmware
 // ---------------------------------------------------------------------------
 
+/// How many bytes a base64 text decodes to.
+fn decoded_size(data: &str) -> usize {
+    let padding = data.chars().rev().take_while(|c| *c == '=').count();
+    (data.len() / 4 * 3).saturating_sub(padding)
+}
+
 async fn backup_nvm(s: &Shared) -> Value {
     let answer = match s
         .client
@@ -597,7 +642,7 @@ async fn backup_nvm(s: &Shared) -> Value {
         return err("Z-Wave JS sent no backup");
     };
     let id = uuid::Uuid::new_v4().to_string();
-    let size = data.len() / 4 * 3 - data.chars().rev().take_while(|c| *c == '=').count();
+    let size = decoded_size(data);
     let chunks = data.len().div_ceil(BACKUP_CHUNK);
     let home = s
         .net()
@@ -996,6 +1041,7 @@ pub fn alert_kinds() -> Vec<plugin_sdk_rs::types::PluginAlertKind> {
         ),
         severity: AlertSeverity::Warning,
         default_on: true,
+        notify_by_default: false,
     }]
 }
 
@@ -1196,6 +1242,56 @@ mod tests {
             .block_on(set_user_code(&s, 46, &json!({ "slot": 4, "code": "12ab" })));
         assert_eq!(r["error"], "A code is 4 to 10 digits");
         assert!(!r.to_string().contains("12ab"));
+    }
+
+    /// A code sent as a JSON number (an automation, hc-mcp) was taken for no
+    /// code at all: on a slot in use, nothing went to the lock and the
+    /// answer was `ok`. A number is not a code — it loses its leading zeros
+    /// — so it is refused, and nothing changes.
+    #[test]
+    fn a_code_sent_as_a_number_is_refused_not_ignored() {
+        let s = shared();
+        s.net.lock().unwrap().nodes.insert(46, lock_node());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(s.names.set(46, 1, Some("Family"))).unwrap();
+        let r = rt.block_on(set_user_code(
+            &s,
+            46,
+            &json!({ "slot": 1, "code": 16180339, "person": "Cleaner" }),
+        ));
+        assert_eq!(r["status"], "error", "{r}");
+        assert!(!r.to_string().contains("16180339"));
+        assert_eq!(s.names.of(46).get(&1).map(String::as_str), Some("Family"));
+    }
+
+    /// A slot number past what fits in 32 bits was cut down to one that
+    /// does: slot 4294967297 acted on slot 1.
+    #[test]
+    fn a_slot_number_too_big_is_no_slot() {
+        let s = shared();
+        s.net.lock().unwrap().nodes.insert(46, lock_node());
+        let r = handle(
+            &s,
+            &json!({ "action": "clear_user_code", "device_id": "zwave.46", "slot": 4294967297u64 }),
+        )
+        .unwrap();
+        assert_eq!(r["status"], "error", "{r}");
+        assert!(r["error"].as_str().unwrap().contains("slot"), "{r}");
+    }
+
+    /// The backup's size in bytes, from its base64 — without overflowing on
+    /// a short or malformed one Z-Wave JS sent (which panicked the action).
+    #[test]
+    fn a_backup_s_size_is_its_decoded_bytes() {
+        assert_eq!(decoded_size("AAAA"), 3);
+        assert_eq!(decoded_size("AAA="), 2);
+        assert_eq!(decoded_size("AA=="), 1);
+        assert_eq!(decoded_size(""), 0);
+        assert_eq!(decoded_size("=="), 0);
+        assert_eq!(decoded_size("A==="), 0);
     }
 
     /// A piece past the end of the backup, however far, is no such piece —

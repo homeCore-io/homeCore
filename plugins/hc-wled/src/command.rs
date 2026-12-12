@@ -132,7 +132,15 @@ enum Kind {
 
 fn take(kind: Kind, v: &Value) -> Option<Value> {
     match kind {
-        Kind::Bool => v.as_bool().map(Value::Bool),
+        // WLED's effect defaults say an option as 0 or 1.
+        Kind::Bool => v
+            .as_bool()
+            .or_else(|| match v.as_u64() {
+                Some(0) => Some(false),
+                Some(1) => Some(true),
+                _ => None,
+            })
+            .map(Value::Bool),
         Kind::Byte => number(v).map(|n| json!(n.clamp(0.0, 255.0).round() as u64)),
         Kind::Pct => number(v).map(|p| json!(byte_of_pct(p))),
         Kind::Kelvin => number(v).map(|k| json!(cct_of_kelvin(k))),
@@ -173,6 +181,22 @@ pub fn colour(v: &Value) -> Option<Value> {
     }
 }
 
+/// One of `segments` as it is published (`state::segment`), in the words a
+/// command takes: there its power and level are `on` and `brightness_pct`,
+/// which at the top level are the controller's.
+fn published_segment(o: &Map<String, Value>) -> Map<String, Value> {
+    let mut o = o.clone();
+    for (published, word) in [
+        ("on", "segment_on"),
+        ("brightness_pct", "segment_brightness_pct"),
+    ] {
+        if let Some(v) = o.remove(published) {
+            o.entry(word).or_insert(v);
+        }
+    }
+    o
+}
+
 /// The look words in `src` as a WLED segment object (without its `id`).
 fn segment_look(src: &Map<String, Value>) -> Map<String, Value> {
     let mut seg = Map::new();
@@ -206,6 +230,101 @@ fn segment_look(src: &Map<String, Value>) -> Map<String, Value> {
     seg
 }
 
+/// The words that take a number (or a number as text), and those that take
+/// `true` or `false`, wherever a command may carry them.
+const NUMBERS: &[&str] = &[
+    "brightness_pct",
+    "transition_ms",
+    "transition",
+    "preset_id",
+    "playlist_id",
+    "main_segment",
+    "live_override",
+    "save_preset",
+    "delete_preset",
+];
+const BOOLS: &[&str] = &[
+    "sync_send",
+    "sync_receive",
+    "stop_live",
+    "next_in_playlist",
+    "audio",
+    "audio_reactive",
+    "include_brightness",
+    "include_segments",
+    "selected_only",
+];
+
+/// Why `cmd` can't be sent as asked — a word given a value it doesn't take
+/// (`{"brightness_pct": "bright"}`, `{"on": "yes"}`) — or `None`. Such a
+/// value used to be passed over in silence, and the rest of the command
+/// sent without it.
+pub fn refused(cmd: &Value) -> Option<String> {
+    let src = cmd.as_object()?;
+    let wrong = |k: &str, v: &Value, what: &str| Some(format!("`{k}` takes {what}, not {v}"));
+    match src.get("on") {
+        None | Some(Value::Bool(_)) => {}
+        Some(Value::String(s)) if s == "toggle" => {}
+        Some(v) => return wrong("on", v, "true, false or \"toggle\""),
+    }
+    for k in NUMBERS {
+        if let Some(v) = src.get(*k) {
+            if number(v).is_none() {
+                return wrong(k, v, "a number");
+            }
+        }
+    }
+    for k in BOOLS {
+        if let Some(v) = src.get(*k) {
+            if !v.is_boolean() {
+                return wrong(k, v, "true or false");
+            }
+        }
+    }
+    match src.get("segment") {
+        None => {}
+        Some(Value::String(s)) if s == "all" || s == "selected" => {}
+        Some(v) if number(v).is_some_and(|n| n >= 0.0) => {}
+        Some(v) => return wrong("segment", v, "a segment's id, \"all\" or \"selected\""),
+    }
+    let mut looks = vec![src.clone()];
+    if let Some(list) = src.get("segments").and_then(Value::as_array) {
+        looks.extend(
+            list.iter()
+                .filter_map(Value::as_object)
+                .map(published_segment),
+        );
+    }
+    if let Some(add) = src.get("add_segment").and_then(Value::as_object) {
+        looks.push(add.clone());
+    }
+    for look in &looks {
+        for (ours, _, kind) in SEGMENT_KEYS {
+            // Null, as a segment is published with what it doesn't have,
+            // leaves it as it is.
+            if let Some(v) = look.get(*ours).filter(|v| !v.is_null()) {
+                if take(*kind, v).is_none() {
+                    let what = match kind {
+                        Kind::Bool => "true or false",
+                        Kind::Text => "text",
+                        Kind::Uint => "a number from 0",
+                        _ => "a number",
+                    };
+                    return wrong(ours, v, what);
+                }
+            }
+        }
+        for k in ["color_rgb", "color", "color2", "color3"] {
+            if let Some(v) = look.get(k).filter(|v| !v.is_null()) {
+                if colour(v).is_none() {
+                    return wrong(k, v, "a colour ({r, g, b}, [r, g, b] or \"#rrggbb\")");
+                }
+            }
+        }
+    }
+    None
+}
+
 fn number(v: &Value) -> Option<f64> {
     v.as_f64()
         .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
@@ -213,6 +332,44 @@ fn number(v: &Value) -> Option<f64> {
 
 /// The body to `POST /json/state` for `cmd`, or `None` when it says nothing
 /// WLED would act on. `strip` answers the words that depend on the strip.
+/// What puts a controller back as `before` (its `/json/state`) after an
+/// identify's flash: on and brightness, each segment's look, and a running
+/// playlist, which the flash stopped, started again.
+pub fn restore_after_identify(before: &Value) -> Value {
+    const LOOK: [&str; 14] = [
+        "id", "on", "bri", "col", "fx", "pal", "sx", "ix", "c1", "c2", "c3", "o1", "o2", "o3",
+    ];
+    let segs: Vec<Value> = before
+        .get("seg")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_object)
+                .map(|s| {
+                    let mut out = Map::new();
+                    for k in LOOK {
+                        if let Some(v) = s.get(k) {
+                            out.insert(k.into(), v.clone());
+                        }
+                    }
+                    Value::Object(out)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut back = Map::new();
+    for k in ["on", "bri"] {
+        if let Some(v) = before.get(k) {
+            back.insert(k.into(), v.clone());
+        }
+    }
+    back.insert("seg".into(), Value::Array(segs));
+    if let Some(pl) = before.get("pl").and_then(Value::as_i64).filter(|p| *p > 0) {
+        back.insert("ps".into(), json!(pl));
+    }
+    Value::Object(back)
+}
+
 pub fn build(cmd: &Value, strip: &Strip) -> Option<Value> {
     let src = cmd.as_object()?;
     let mut body = Map::new();
@@ -290,15 +447,23 @@ pub fn build(cmd: &Value, strip: &Strip) -> Option<Value> {
     // as "receive groups isn't empty" (json.cpp) — so following others is
     // switched with the receive mask: off is none, on is the groups given,
     // else group 1.
+    // `sync` is how it is published (`{send, receive, send_groups,
+    // receive_groups}`); written whole, it says the same as the flat words.
+    let sync = src.get("sync").and_then(Value::as_object);
+    let sync_word = |flat: &str, inner: &str| {
+        src.get(flat)
+            .or_else(|| sync.and_then(|s| s.get(inner)))
+            .filter(|v| !v.is_null())
+    };
     let mut udpn = Map::new();
-    if let Some(b) = src.get("sync_send").and_then(Value::as_bool) {
+    if let Some(b) = sync_word("sync_send", "send").and_then(Value::as_bool) {
         udpn.insert("send".into(), json!(b));
     }
-    if let Some(n) = src.get("sync_send_groups").and_then(Value::as_u64) {
+    if let Some(n) = sync_word("sync_send_groups", "send_groups").and_then(Value::as_u64) {
         udpn.insert("sgrp".into(), json!(n.min(255)));
     }
-    let rgrp = src.get("sync_receive_groups").and_then(Value::as_u64);
-    match src.get("sync_receive").and_then(Value::as_bool) {
+    let rgrp = sync_word("sync_receive_groups", "receive_groups").and_then(Value::as_u64);
+    match sync_word("sync_receive", "receive").and_then(Value::as_bool) {
         Some(false) => {
             udpn.insert("rgrp".into(), json!(0));
         }
@@ -325,7 +490,12 @@ pub fn build(cmd: &Value, strip: &Strip) -> Option<Value> {
     {
         body.insert("np".into(), json!(true));
     }
-    if let Some(a) = src.get("audio").and_then(Value::as_bool) {
+    // `audio_reactive` is how it is published.
+    if let Some(a) = src
+        .get("audio")
+        .or_else(|| src.get("audio_reactive"))
+        .and_then(Value::as_bool)
+    {
         body.insert("AudioReactive".into(), json!({ "on": a }));
     }
 
@@ -374,7 +544,7 @@ pub fn build(cmd: &Value, strip: &Strip) -> Option<Value> {
             let Some(id) = o.get("id").and_then(Value::as_u64) else {
                 continue;
             };
-            let mut s = segment_look(o);
+            let mut s = segment_look(&published_segment(o));
             s.insert("id".into(), json!(id));
             segs.push(Value::Object(s));
         }
@@ -501,6 +671,20 @@ mod tests {
         assert_eq!(b["seg"], json!([{"id": 1, "stop": 0}]));
     }
 
+    /// Choosing an effect sends its defaults from the catalogue
+    /// (`catalog::effect`), where WLED's `o1=1` and `rev=0` are numbers: they
+    /// are its options, on or off, not values to pass over.
+    #[test]
+    fn an_effect_s_defaults_set_its_options() {
+        let cmd = json!({"segment": 0, "effect_id": 5, "effect_speed": 128, "option1": 1, "option2": 0, "reverse": 0});
+        assert!(refused(&cmd).is_none(), "{:?}", refused(&cmd));
+        assert_eq!(
+            one(cmd)["seg"],
+            json!([{"id": 0, "fx": 5, "sx": 128, "o1": true, "o2": false, "rev": false}])
+        );
+        assert!(refused(&json!({"option1": 2})).is_some());
+    }
+
     #[test]
     fn several_segments_at_once() {
         let b = one(json!({"segments": [
@@ -606,5 +790,34 @@ mod tests {
         let b = one(json!({"raw": {"lor": 2, "v": true}}));
         assert_eq!(b, json!({"lor": 2, "v": true}));
         assert!(build(&json!({"nothing": 1}), &Strip::default()).is_none());
+    }
+
+    #[test]
+    fn after_identify_its_whole_look_and_playlist_come_back() {
+        let before = json!({
+            "on": true, "bri": 77, "pl": 12, "ps": 3,
+            "seg": [
+                { "id": 0, "start": 0, "stop": 30, "on": true, "bri": 200, "col": [[1, 2, 3]], "fx": 9, "pal": 4, "sx": 10, "ix": 20, "c1": 5, "o1": true, "n": "Left" },
+                { "id": 1, "col": [[9, 9, 9]], "fx": 0 }
+            ]
+        });
+        let back = restore_after_identify(&before);
+        assert_eq!(back["on"], true);
+        assert_eq!(back["bri"], 77);
+        // The playlist the flash stopped starts again.
+        assert_eq!(back["ps"], 12);
+        let s0 = &back["seg"][0];
+        for k in [
+            "id", "on", "bri", "col", "fx", "pal", "sx", "ix", "c1", "o1",
+        ] {
+            assert_eq!(s0[k], before["seg"][0][k], "{k}");
+        }
+        // Not its bounds or name.
+        assert!(s0.get("start").is_none() && s0.get("n").is_none());
+        assert_eq!(back["seg"][1]["col"], json!([[9, 9, 9]]));
+        // No playlist running: none started.
+        assert!(restore_after_identify(&json!({ "pl": -1, "seg": [] }))
+            .get("ps")
+            .is_none());
     }
 }

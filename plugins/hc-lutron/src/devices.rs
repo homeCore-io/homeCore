@@ -172,8 +172,10 @@ impl DeviceEntry {
             // table. It prints Medium High as 56-75, leaving 51-55 undefined —
             // almost certainly a typo, so 51 is treated as medium-high here,
             // matching hc-caseta.
+            // Rounded up, so a level between 0 and 1 — a fan that is running
+            // — is `low`, never `off` beside `on: true`.
             DeviceKind::FanControl => {
-                let speed = match level as u32 {
+                let speed = match level.clamp(0.0, 100.0).ceil() as u32 {
                     0 => "off",
                     1..=25 => "low",
                     26..=50 => "medium",
@@ -290,8 +292,11 @@ impl DeviceEntry {
                 // LED component = button + 80 (Lutron Integration Guide, universal offset)
                 if let Some(set_led) = cmd.get("set_led") {
                     let button = set_led["button"].as_u64().unwrap_or(0) as u32;
-                    let state = set_led["state"].as_u64().unwrap_or(0).min(3) as u8;
-                    if button > 0 {
+                    let state = set_led["state"].as_u64().unwrap_or(0);
+                    // Only the guide's four states; anything else is refused,
+                    // not turned into a rapid flash.
+                    if button > 0 && state <= 3 {
+                        let state = state as u8;
                         return vec![cmd_device_led(id, led_component_for_button(button), state)];
                     }
                 }
@@ -306,8 +311,11 @@ impl DeviceEntry {
                 // CCIs are read-only inputs — no outbound commands.
                 if let Some(set_led) = cmd.get("set_led") {
                     let button = set_led["button"].as_u64().unwrap_or(0) as u32;
-                    let state = set_led["state"].as_u64().unwrap_or(0).min(3) as u8;
-                    if button > 0 {
+                    let state = set_led["state"].as_u64().unwrap_or(0);
+                    // Only the guide's four states; anything else is refused,
+                    // not turned into a rapid flash.
+                    if button > 0 && state <= 3 {
+                        let state = state as u8;
                         return vec![cmd_device_led(id, led_component_for_button(button), state)];
                     }
                 }
@@ -344,6 +352,9 @@ pub struct SceneEntry {
     /// What the last published schema claimed, so a schema is republished when
     /// the answer changes it and not on every LED event.
     pub declared_status: bool,
+    /// The last `active` published, said again on a reconnect rather than
+    /// reset to false. False until something says otherwise.
+    pub active: bool,
 }
 
 impl SceneEntry {
@@ -354,6 +365,7 @@ impl SceneEntry {
             hc_id,
             reports_state: None,
             declared_status: true,
+            active: false,
         }
     }
 
@@ -373,12 +385,19 @@ pub struct TimeclockEntry {
     pub config: TimeclockConfig,
     /// The device id: `<instance>.tc_<timeclock>_<event>`.
     pub hc_id: String,
+    /// What this plugin last told the repeater: RA2 cannot be asked, so it
+    /// is said again on every connection. Enabled until told otherwise.
+    pub enabled: bool,
 }
 
 impl TimeclockEntry {
     /// `hc_id` is the device id the SDK built from `config.local_id()`.
     pub fn new(config: TimeclockConfig, hc_id: String) -> Self {
-        Self { config, hc_id }
+        Self {
+            config,
+            hc_id,
+            enabled: true,
+        }
     }
 }
 
@@ -439,6 +458,12 @@ mod tests {
         assert_eq!(speed(50.0), "medium");
         assert_eq!(speed(75.0), "medium-high");
         assert_eq!(speed(100.0), "high");
+        // A fan that is running is never "off", and a level just past a
+        // band's top is in the next band, not truncated back into it.
+        let on = |lvl: f64| f.translate_output_state(lvl).unwrap()["on"].clone();
+        assert_eq!(on(0.5), true);
+        assert_eq!(speed(0.5), "low");
+        assert_eq!(speed(25.5), "medium");
     }
 
     #[test]

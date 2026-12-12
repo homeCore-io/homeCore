@@ -23,7 +23,7 @@ use plugin_sdk_rs::types::schema::{
 use plugin_sdk_rs::DevicePublisher;
 use std::collections::HashMap;
 
-use crate::device::{sensor_reading, DeviceKind, NodeContext};
+use crate::device::{sensor_reading, DeviceKind, NodeContext, SETPOINT_RANGE};
 
 fn ro(kind: AttributeKind, label: &str) -> AttributeSchema {
     AttributeSchema::read_only(kind).labelled(label)
@@ -69,6 +69,15 @@ pub fn schema_for(kind: &DeviceKind, ctx: &NodeContext) -> DeviceSchema {
     let celsius = |mut a: AttributeSchema| {
         a.unit = Some("°C".into());
         a
+    };
+    // What `thermostat_problem` takes.
+    let setpoint = |a: AttributeSchema| {
+        ranged(
+            a,
+            *SETPOINT_RANGE.start(),
+            *SETPOINT_RANGE.end(),
+            Some("°C"),
+        )
     };
 
     match kind {
@@ -202,11 +211,11 @@ pub fn schema_for(kind: &DeviceKind, ctx: &NodeContext) -> DeviceSchema {
             );
             a.insert(
                 "heat_setpoint".into(),
-                celsius(rw(AttributeKind::Float, "Heat setpoint")),
+                setpoint(rw(AttributeKind::Float, "Heat setpoint")),
             );
             a.insert(
                 "cool_setpoint".into(),
-                celsius(rw(AttributeKind::Float, "Cool setpoint")),
+                setpoint(rw(AttributeKind::Float, "Cool setpoint")),
             );
             a.insert(
                 "fan_mode".into(),

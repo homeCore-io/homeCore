@@ -511,6 +511,7 @@ impl Now<'_> {
 fn number(v: &Value) -> Option<f64> {
     v.as_f64()
         .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        .filter(|f: &f64| f.is_finite())
 }
 
 fn int(v: &Value) -> Option<i64> {
@@ -548,21 +549,15 @@ pub fn interpret(payload: &Value, caps: &Capabilities, now: Now) -> Result<Vec<W
         }
         None => None,
     };
+    // A bare `setpoint` is for the mode it ends in: the one asked for, if any.
+    let ends_in = asked_mode.or(now.mode());
     let heat = payload
         .get("heat_setpoint")
-        .or_else(|| {
-            payload
-                .get("setpoint")
-                .filter(|_| now.mode() != Some("cool"))
-        })
+        .or_else(|| payload.get("setpoint").filter(|_| ends_in != Some("cool")))
         .and_then(number);
     let cool = payload
         .get("cool_setpoint")
-        .or_else(|| {
-            payload
-                .get("setpoint")
-                .filter(|_| now.mode() == Some("cool"))
-        })
+        .or_else(|| payload.get("setpoint").filter(|_| ends_in == Some("cool")))
         .and_then(number);
 
     let in_auto = asked_mode
@@ -576,14 +571,6 @@ pub fn interpret(payload: &Value, caps: &Capabilities, now: Now) -> Result<Vec<W
             .ok_or_else(|| Rejection::Unsupported("auto".into()))?;
         writes.push(Write::Auto(auto_target(auto, heat, cool, now)?));
     } else {
-        if let Some(m) = asked_mode {
-            // A setpoint write also switches mode; send the mode on its own
-            // only when no setpoint says it already.
-            let implied = (m == "heat" && heat.is_some()) || (m == "cool" && cool.is_some());
-            if !implied {
-                writes.push(Write::Mode(m));
-            }
-        }
         if let Some(c) = heat {
             if t.heat.is_empty() {
                 return Err(Rejection::Unsupported("heat".into()));
@@ -601,6 +588,15 @@ pub fn interpret(payload: &Value, caps: &Capabilities, now: Now) -> Result<Vec<W
             writes.push(Write::Cool(
                 units::toward(c, current, &t.cool).expect("list is not empty"),
             ));
+        }
+        if let Some(m) = asked_mode {
+            // A setpoint write also switches mode; send the mode on its own
+            // only when no setpoint says it already, and after them, so the
+            // thermostat ends in the mode asked for.
+            let implied = (m == "heat" && heat.is_some()) || (m == "cool" && cool.is_some());
+            if !implied {
+                writes.push(Write::Mode(m));
+            }
         }
     }
 
@@ -950,6 +946,59 @@ mod tests {
                 cool: 25.0
             })]
         );
+    }
+
+    /// The mode asked for is the mode it ends in: a setpoint for another
+    /// mode switches the thermostat (Mysa: a heat setpoint switches to heat),
+    /// so it goes first and the mode last, and a bare `setpoint` is read in
+    /// the mode asked for, not the one it is leaving.
+    #[test]
+    fn the_mode_asked_for_is_the_mode_it_ends_in() {
+        let caps = ac();
+        let mut heating = ac_state();
+        heating.mode = Some("heat".into());
+        assert_eq!(
+            interpret(
+                &json!({ "hvac_mode": "cool", "setpoint": 22 }),
+                &caps,
+                Now {
+                    state: Some(&heating)
+                }
+            )
+            .unwrap(),
+            vec![Write::Cool(22.0)]
+        );
+        assert_eq!(
+            interpret(
+                &json!({ "hvac_mode": "heat", "cool_setpoint": 22 }),
+                &caps,
+                Now::default()
+            )
+            .unwrap(),
+            vec![Write::Cool(22.0), Write::Mode("heat")]
+        );
+        assert_eq!(
+            interpret(
+                &json!({ "hvac_mode": "off", "heat_setpoint": 20 }),
+                &bb(),
+                Now::default()
+            )
+            .unwrap(),
+            vec![Write::Heat(20.0), Write::Mode("off")]
+        );
+    }
+
+    /// "NaN" and "inf" parse as numbers, and would land on an end of the
+    /// list (5 °C, 30 °C). They are no temperature.
+    #[test]
+    fn a_number_that_is_no_number_is_refused() {
+        for v in ["NaN", "inf", "-inf"] {
+            assert_eq!(
+                interpret(&json!({ "heat_setpoint": v }), &bb(), Now::default()),
+                Err(Rejection::Unrecognised),
+                "{v}"
+            );
+        }
     }
 
     #[test]

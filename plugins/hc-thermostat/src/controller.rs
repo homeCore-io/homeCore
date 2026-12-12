@@ -34,7 +34,9 @@ use crate::control::{aggregate, compute_call_for, lockout_remaining};
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use plugin_sdk_rs::types::temperature::{is_temperature_name, TemperatureScale};
 use plugin_sdk_rs::types::DeviceSchema;
-use plugin_sdk_rs::types::{AlertAction, AlertActionTarget, PluginAlert, PluginNotice};
+use plugin_sdk_rs::types::{
+    AlertAction, AlertActionTarget, AlertSeverity, PluginAlert, PluginNotice,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tracing::{info, warn};
@@ -268,7 +270,14 @@ fn parse_time(v: Option<&Value>) -> Option<DateTime<Utc>> {
 
 // ── State ────────────────────────────────────────────────────────────────────
 
-/// The last reading of one sensor.
+/// A sensor's device id and the attribute read from it.
+type SensorKey = (String, String);
+
+fn rkey(sensor: &str, attribute: &str) -> SensorKey {
+    (sensor.to_string(), attribute.to_string())
+}
+
+/// The last reading of one sensor's attribute.
 #[derive(Debug, Clone, Default)]
 struct Reading {
     value: Option<f64>,
@@ -338,6 +347,11 @@ struct Thermo {
     hold: Option<Hold>,
     max_run_tripped: bool,
     tripped_at: Option<DateTime<Utc>>,
+    /// The longest run ended a hand-flip override at this time. Keeps the
+    /// `max_run_exceeded` alert up — even once the room no longer wants the
+    /// switch on — until a person changes it or the thermostat runs the
+    /// switch again itself.
+    override_cut: Option<DateTime<Utc>>,
     /// Just added, or given new sensors: their first readings are on their
     /// way, so having none yet is not "quiet".
     grace_until: Option<DateTime<Utc>>,
@@ -379,6 +393,7 @@ impl Thermo {
             hold: None,
             max_run_tripped: false,
             tripped_at: None,
+            override_cut: None,
             grace_until: None,
             day_start: None,
             run_secs_today: 0,
@@ -446,6 +461,7 @@ impl Thermo {
         self.override_at = None;
         self.max_run_tripped = false;
         self.tripped_at = None;
+        self.override_cut = None;
     }
 
     fn reset_switch(&mut self) {
@@ -483,10 +499,12 @@ pub struct Controller {
     file_entries: HashMap<String, ThermostatEntry>,
     skipped: Vec<SkippedEntry>,
     capped: Vec<(String, Vec<String>)>,
-    readings: HashMap<String, Reading>,
+    /// Each sensor's reading, by sensor and attribute: two thermostats may
+    /// read one sensor's different attributes (`temperature`, `probe_temp`).
+    readings: HashMap<SensorKey, Reading>,
     seen: HashMap<String, Seen>,
     /// Readings as our own retained state had them, for their age at a restart.
-    restored: HashMap<String, (f64, DateTime<Utc>)>,
+    restored: HashMap<SensorKey, (f64, DateTime<Utc>)>,
     /// Thermostats whose own retained state was heard before start — fresher
     /// than what learned state kept, so that is not applied to them.
     own_restored: HashSet<String>,
@@ -728,15 +746,17 @@ impl Controller {
                 t.longest_run_secs_today = n("longest_run_secs_today");
             }
         }
+        let attr = t.cfg.sensor_attribute.clone();
         if let Some(readings) = p.get("sensor_readings").and_then(Value::as_object) {
             for (sid, r) in readings {
                 if let (Some(v), Some(at)) = (
                     r.get("temperature").and_then(Value::as_f64),
                     parse_time(r.get("at")),
                 ) {
-                    self.restored.insert(sid.clone(), (v, at));
+                    let k = rkey(sid, &attr);
+                    self.restored.insert(k.clone(), (v, at));
                     // A reading already heard with the same value is that old.
-                    if let Some(cur) = self.readings.get_mut(sid) {
+                    if let Some(cur) = self.readings.get_mut(&k) {
                         if cur.value.is_some_and(|c| (c - v).abs() < 1e-6) {
                             cur.at = Some(at);
                             cur.shown_at = Some(at);
@@ -792,7 +812,7 @@ impl Controller {
             self.fx.push(Effect::Subscribe(id));
         }
         for id in gone {
-            self.readings.remove(&id);
+            self.readings.retain(|(s, _), _| *s != id);
             self.seen.remove(&id);
             self.fx.push(Effect::Unsubscribe(id));
         }
@@ -817,6 +837,19 @@ impl Controller {
         retained: bool,
         now: DateTime<Utc>,
     ) {
+        self.on_state_as(device_id, payload, retained, false, now);
+    }
+
+    /// A state message. `celsius`: its temperatures are °C whatever the
+    /// sensor's schema says — what homeCore holds, converted at ingest.
+    fn on_state_as(
+        &mut self,
+        device_id: &str,
+        payload: &Value,
+        retained: bool,
+        celsius: bool,
+        now: DateTime<Utc>,
+    ) {
         if let Some(id) = self.own_id(device_id) {
             if !self.started {
                 self.heard(device_id);
@@ -838,7 +871,7 @@ impl Controller {
         if self.candidates.contains_key(device_id) {
             self.settle_candidate(device_id, now);
         }
-        self.on_sensor_state(device_id, payload, retained, now);
+        self.on_sensor_state(device_id, payload, retained, celsius, now);
         if let Some(on) = interpret_actuator_on(payload) {
             self.on_switch_state(device_id, on, now);
         }
@@ -856,7 +889,11 @@ impl Controller {
             .filter(|id| {
                 let sensor = self.is_sensor(id);
                 let switch = self.is_actuator(id);
-                (sensor && self.readings.get(id).and_then(|r| r.at).is_none())
+                (sensor
+                    && self
+                        .attributes_of(id)
+                        .iter()
+                        .any(|a| self.readings.get(&rkey(id, a)).and_then(|r| r.at).is_none()))
                     || (switch && self.seen.get(id).and_then(|s| s.on).is_none())
             })
             .collect();
@@ -878,18 +915,36 @@ impl Controller {
         if !self.unheard().iter().any(|id| id == device_id) {
             return;
         }
-        let has_reading = self
-            .therms
-            .values()
-            .filter(|t| t.cfg.sensor_device_ids.iter().any(|s| s == device_id))
-            .any(|t| payload.get(&t.cfg.sensor_attribute).is_some());
-        if has_reading {
-            if let Some(at) = last_seen.filter(|at| *at <= now) {
-                self.readings.entry(device_id.to_string()).or_default().at = Some(at);
+        // Readings MQTT has already given are newer than homeCore's: left out.
+        let mut payload = payload.clone();
+        for a in self.attributes_of(device_id) {
+            let k = rkey(device_id, &a);
+            if self.readings.get(&k).and_then(|r| r.at).is_some() {
+                if let Some(o) = payload.as_object_mut() {
+                    o.remove(&a);
+                }
+            } else if payload.get(&a).is_some() {
+                if let Some(at) = last_seen.filter(|at| *at <= now) {
+                    self.readings.entry(k).or_default().at = Some(at);
+                }
             }
         }
-        // As a retained copy: its age is the one just set, not now.
-        self.on_state_retained(device_id, payload, true, now);
+        // As a retained copy: its age is the one just set, not now. In °C:
+        // homeCore converted it when it came in.
+        self.on_state_as(device_id, &payload, true, true, now);
+    }
+
+    /// The attributes the thermostats using sensor `id` read from it.
+    fn attributes_of(&self, id: &str) -> Vec<String> {
+        let mut a: Vec<String> = self
+            .therms
+            .values()
+            .filter(|t| t.cfg.sensor_device_ids.iter().any(|s| s == id))
+            .map(|t| t.cfg.sensor_attribute.clone())
+            .collect();
+        a.sort();
+        a.dedup();
+        a
     }
 
     fn is_sensor(&self, id: &str) -> bool {
@@ -907,70 +962,85 @@ impl Controller {
         device_id: &str,
         payload: &Value,
         retained: bool,
+        celsius: bool,
         now: DateTime<Utc>,
     ) {
-        let attrs: HashSet<String> = self
-            .therms
-            .values()
-            .filter(|t| t.cfg.sensor_device_ids.iter().any(|s| s == device_id))
-            .map(|t| t.cfg.sensor_attribute.clone())
-            .collect();
-        let Some((attr, raw)) = attrs
-            .iter()
-            .find_map(|a| payload.get(a).map(|v| (a.as_str(), v)))
-        else {
-            return; // a partial without the reading
-        };
-        // Readings are °C; a sensor whose schema says otherwise is converted.
-        // Core stores °C, but this is the plugin's own publish, as it sent it.
-        let scale = self
-            .source_units
-            .get(device_id)
-            .and_then(|u| u.get(attr))
-            .copied();
-        let r = self.readings.entry(device_id.to_string()).or_default();
-        // A retained copy of a sensor already heard says nothing about when
-        // it last spoke: it keeps the age it had. (Heard first as retained —
-        // at start — it is taken as new, or as old as our own retained state
-        // says; a sensor silent since goes stale `sensor_timeout_secs` on.)
-        let known_at = r.at.filter(|_| retained);
-        match raw.as_f64().map(|v| scale.map_or(v, |s| s.to_celsius(v))) {
-            // "No reading" is something heard: the sensor is there and has none.
-            None if raw.is_null() => {
-                r.value = None;
-                r.at = Some(known_at.unwrap_or(now));
-                r.shown_at = r.at;
-            }
-            None => return,
-            Some(v) if !READING_RANGE.contains(&v) => {
-                warn!(
-                    sensor = device_id,
-                    value = v,
-                    "Reading outside −40…60 °C ignored"
-                );
-                return;
-            }
-            Some(v) => {
-                let mut at = known_at.unwrap_or(now);
-                if known_at.is_none() && !self.started {
-                    if let Some((rv, rat)) = self.restored.get(device_id) {
-                        if (rv - v).abs() < 1e-6 {
-                            at = *rat;
+        // Each attribute any thermostat reads from this sensor, on its own:
+        // two thermostats may read different ones.
+        let mut any = false;
+        for attr in self.attributes_of(device_id) {
+            let Some(raw) = payload.get(&attr) else {
+                continue; // a partial without this reading
+            };
+            // Readings are °C; a sensor whose schema says otherwise is
+            // converted. Core stores °C, but this is the plugin's own
+            // publish, as it sent it.
+            let scale = self
+                .source_units
+                .get(device_id)
+                .and_then(|u| u.get(&attr))
+                .copied()
+                .filter(|_| !celsius);
+            let key = rkey(device_id, &attr);
+            let restored = self.restored.get(&key).copied();
+            let started = self.started;
+            let r = self.readings.entry(key).or_default();
+            // A retained copy of a sensor already heard says nothing about
+            // when it last spoke: it keeps the age it had. (Heard first as
+            // retained — at start — it is taken as new, or as old as our own
+            // retained state says; a sensor silent since goes stale
+            // `sensor_timeout_secs` on.)
+            let known_at = r.at.filter(|_| retained);
+            match raw.as_f64().map(|v| scale.map_or(v, |s| s.to_celsius(v))) {
+                // "No reading" is something heard: the sensor is there and has none.
+                None if raw.is_null() => {
+                    r.value = None;
+                    r.at = Some(known_at.unwrap_or(now));
+                    r.shown_at = r.at;
+                }
+                None => {
+                    warn!(
+                        sensor = device_id,
+                        attribute = %attr,
+                        value = %raw,
+                        "Reading isn't a number; ignored"
+                    );
+                    continue;
+                }
+                Some(v) if !READING_RANGE.contains(&v) => {
+                    warn!(
+                        sensor = device_id,
+                        attribute = %attr,
+                        value = v,
+                        "Reading outside −40…60 °C ignored"
+                    );
+                    continue;
+                }
+                Some(v) => {
+                    let mut at = known_at.unwrap_or(now);
+                    if known_at.is_none() && !started {
+                        if let Some((rv, rat)) = restored {
+                            if (rv - v).abs() < 1e-6 {
+                                at = rat;
+                            }
                         }
                     }
-                }
-                let changed = r.value != Some(v);
-                r.value = Some(v);
-                r.at = Some(at);
-                if changed
-                    || r.shown_at
-                        .is_none_or(|s| (at - s).num_seconds() >= SHOWN_AT_EVERY_SECS)
-                {
-                    r.shown_at = Some(at);
+                    let changed = r.value != Some(v);
+                    r.value = Some(v);
+                    r.at = Some(at);
+                    if changed
+                        || r.shown_at
+                            .is_none_or(|s| (at - s).num_seconds() >= SHOWN_AT_EVERY_SECS)
+                    {
+                        r.shown_at = Some(at);
+                    }
                 }
             }
+            any = true;
         }
-        self.evaluate_using(device_id, now);
+        if any {
+            self.evaluate_using(device_id, now);
+        }
     }
 
     fn on_switch_state(&mut self, device_id: &str, on: bool, now: DateTime<Utc>) {
@@ -1029,10 +1099,20 @@ impl Controller {
     /// offline can't be told anything, and back online it is asked again.
     /// A sensor's schema: note the temperatures it declares in °F or K, so
     /// their readings are converted to °C. One that doesn't parse changes
-    /// nothing.
+    /// nothing, and is said: a sensor in °F would then be read as °C.
+    /// (An empty payload is a schema cleared, not one that failed.)
     pub fn on_schema(&mut self, device_id: &str, schema: &Value) {
-        let Ok(schema) = serde_json::from_value::<DeviceSchema>(schema.clone()) else {
-            return;
+        let schema = match serde_json::from_value::<DeviceSchema>(schema.clone()) {
+            Ok(s) => s,
+            Err(_) if schema.is_null() => return,
+            Err(e) => {
+                warn!(
+                    sensor = device_id,
+                    error = %e,
+                    "Couldn't read its schema, so its units are unknown; readings are taken as °C"
+                );
+                return;
+            }
         };
         let units: HashMap<String, TemperatureScale> = schema
             .attributes
@@ -1135,7 +1215,7 @@ impl Controller {
             .sensor_device_ids
             .iter()
             .filter(|s| seen.get(*s).and_then(|x| x.online) != Some(false))
-            .filter_map(|s| readings.get(s))
+            .filter_map(|s| readings.get(&rkey(s, &t.cfg.sensor_attribute)))
             .filter(|r| r.at.is_some_and(|at| (now - at).num_seconds() <= timeout))
             .filter_map(|r| r.value)
             .collect();
@@ -1148,7 +1228,9 @@ impl Controller {
         // Nothing at all heard from any of its sensors yet — not even an old
         // reading or "offline" — while its grace runs: not quiet, unknown.
         let heard_any = t.cfg.sensor_device_ids.iter().any(|s| {
-            readings.get(s).is_some_and(|r| r.at.is_some())
+            readings
+                .get(&rkey(s, &t.cfg.sensor_attribute))
+                .is_some_and(|r| r.at.is_some())
                 || seen.get(s).and_then(|x| x.online) == Some(false)
         });
         let waiting_for_first = t.grace_until.is_some() && fresh.is_empty() && !heard_any;
@@ -1168,6 +1250,14 @@ impl Controller {
                 }
             }
         }
+        // A hand flip doesn't outlast the longest run: a heater is never left
+        // running. The override ends here, and the alert says why.
+        if t.max_run_tripped && t.override_until.is_some() {
+            warn!(thermostat = %id, "Longest run reached during a hand-flip override; ending the override");
+            t.override_until = None;
+            t.override_at = None;
+            t.override_cut = Some(now);
+        }
 
         // What the switch should be: None is "leave it alone".
         let mut safety = false;
@@ -1177,7 +1267,8 @@ impl Controller {
         } else if t.entering_off {
             safety = true;
             Some(false)
-        } else if !active || t.override_until.is_some() || waiting_for_first {
+        } else if !active || t.override_until.is_some() || (waiting_for_first && !t.max_run_tripped)
+        {
             None
         } else if t.stale {
             t.calling = false;
@@ -1218,7 +1309,12 @@ impl Controller {
                     send = Some(w);
                 }
             }
-            Some(w) if now_on == Some(w) && !t.force => {
+            // As it should be, unless the opposite is still on its way: that
+            // is taken back (below), or a late echo of it would read as a
+            // hand flip and be left alone.
+            Some(w)
+                if now_on == Some(w) && !t.force && !(t.commanded == Some(!w) && !t.confirmed) =>
+            {
                 if observed == Some(w) {
                     t.commanded = Some(w);
                     t.confirmed = true;
@@ -1276,11 +1372,14 @@ impl Controller {
             t.retry_at = Some(now + Duration::seconds(backoff_secs(t.attempts)));
             t.force = false;
             t.bypass_guard = false;
-            if t.entering_off && t.attempts >= 3 {
-                t.entering_off = false;
-            }
-            if w && t.on_since.is_none() {
+            // Turning on a switch not known to be on starts a run now; an
+            // `on_since` kept from the last run is not this one.
+            if w && (t.on_since.is_none() || now_on != Some(true)) {
                 t.on_since = Some(now);
+            }
+            if w {
+                // Running it again itself: the cut override is history.
+                t.override_cut = None;
             }
             if !w && observed.is_none() {
                 t.on_since = None;
@@ -1354,21 +1453,45 @@ impl Controller {
         }
     }
 
+    /// Publishing a thermostat's state (`state`) or its alerts didn't reach
+    /// the broker: forget what was sent, so the next pass (the tick, 10 s at
+    /// most) sends it again instead of thinking it is there.
+    pub fn unsent(&mut self, device_id: &str, state: bool) {
+        if let Some(t) = self.therms.values_mut().find(|t| t.device_id == device_id) {
+            if state {
+                t.published = None;
+            } else {
+                t.alerts_sent = None;
+            }
+        }
+    }
+
     fn used_ids_with(&self, extra: &str) -> HashSet<String> {
         let mut s = self.used_ids();
         s.insert(extra.to_string());
         s
     }
 
-    /// Stopping: every heater this plugin may have left running is turned off.
+    /// Stopping: every heater this plugin may have left running is turned
+    /// off, and every OFF still unconfirmed (any kind — an Off thermostat's
+    /// included) is sent once more: nothing retries it after this.
     pub fn shutdown(&mut self) {
+        let mut done = HashSet::new();
         for t in self.therms.values() {
-            if t.kind() != Kind::Heater || !t.active() || t.cfg.actuator_device_id.is_empty() {
+            if t.cfg.actuator_device_id.is_empty() {
                 continue;
             }
             let observed = self.seen.get(&t.cfg.actuator_device_id).and_then(|s| s.on);
-            if observed == Some(true) || t.commanded == Some(true) {
-                info!(thermostat = %t.cfg.id, "Stopping, turning the heater off");
+            let heater_on = t.kind() == Kind::Heater
+                && t.active()
+                && (observed == Some(true) || t.commanded == Some(true));
+            let off_owed = t.commanded == Some(false) && !t.confirmed;
+            if (heater_on || off_owed) && done.insert(t.cfg.actuator_device_id.clone()) {
+                if off_owed {
+                    warn!(thermostat = %t.cfg.id, "Stopping with an OFF unconfirmed; sending it again");
+                } else {
+                    info!(thermostat = %t.cfg.id, "Stopping, turning the heater off");
+                }
                 self.fx.push(Effect::Command {
                     actuator: t.cfg.actuator_device_id.clone(),
                     payload: t
@@ -1406,6 +1529,12 @@ impl Controller {
                 device_id,
                 "Command for a thermostat this plugin doesn't have"
             );
+            // Answered all the same: the sender would otherwise wait.
+            self.fx.push(Effect::CommandResult {
+                device_id: device_id.to_string(),
+                operation: operation_of(payload),
+                error: Some(format!("no thermostat {device_id} here")),
+            });
             return;
         };
         let op = operation_of(payload);
@@ -1455,6 +1584,10 @@ impl Controller {
                 if sp.is_none() && mode.is_none() {
                     return Err("nothing to do: send setpoint, hvac_mode or an action".to_string());
                 }
+                // Both or neither: the target is checked before the mode is set.
+                if let Some(problem) = sp.and_then(setpoint_problem) {
+                    return Err(problem.message);
+                }
                 let mut changed = false;
                 if let Some(m) = mode {
                     changed |= self.set_mode(id, &m)?.changed();
@@ -1501,6 +1634,10 @@ impl Controller {
             "resync" | "recalculate" => {
                 let t = self.therm(id)?;
                 t.force = t.active() && !t.cfg.actuator_device_id.is_empty();
+                // An unconfirmed command (an Off's OFF included) goes again now.
+                if t.commanded.is_some() && !t.confirmed {
+                    t.retry_at = Some(now);
+                }
                 Ok(Outcome::Done { changed: false })
             }
             "start_now" => {
@@ -1571,6 +1708,9 @@ impl Controller {
                 if ids.is_none() && attr.is_none() {
                     return Err("set_sensors needs sensor_ids".into());
                 }
+                if attr.as_deref().is_some_and(|a| a.trim().is_empty()) {
+                    return Err("the attribute to read can't be empty".into());
+                }
                 if let Some(ids) = ids {
                     if ids != t.cfg.sensor_device_ids {
                         t.grace_until = Some(now + Duration::seconds(FIRST_READING_SECS));
@@ -1578,6 +1718,13 @@ impl Controller {
                     t.cfg.sensor_device_ids = ids;
                 }
                 if let Some(a) = attr {
+                    if a != t.cfg.sensor_attribute {
+                        // A sensor already followed says it again only on its
+                        // next report; homeCore is asked for it within a
+                        // minute (`current.rs`).
+                        let g = now + Duration::seconds(STARTUP_GRACE_SECS);
+                        t.grace_until = Some(t.grace_until.map_or(g, |x| x.max(g)));
+                    }
                     t.cfg.sensor_attribute = a;
                 }
                 Ok(Outcome::Done { changed: true })
@@ -1617,6 +1764,9 @@ impl Controller {
         }
         let changed = t.cfg.mode != m;
         if changed {
+            // An entry from before kinds is what its mode said; it stays that
+            // when the mode changes (a heater set to Off is still a heater).
+            t.cfg.kind.get_or_insert_with(|| kind.as_str().to_string());
             t.cfg.mode = m.to_string();
             t.calling = false;
             if m == "off" {
@@ -1916,7 +2066,7 @@ impl Outcome {
 /// What a thermostat publishes. `schema.rs` declares exactly these.
 fn state_payload(
     t: &Thermo,
-    readings: &HashMap<String, Reading>,
+    readings: &HashMap<SensorKey, Reading>,
     seen: &HashMap<String, Seen>,
     now: DateTime<Utc>,
 ) -> Value {
@@ -1929,7 +2079,10 @@ fn state_payload(
         .sensor_device_ids
         .iter()
         .map(|s| {
-            let r = readings.get(s).cloned().unwrap_or_default();
+            let r = readings
+                .get(&rkey(s, &t.cfg.sensor_attribute))
+                .cloned()
+                .unwrap_or_default();
             let online = seen.get(s).and_then(|x| x.online) != Some(false);
             let current = online
                 && r.value.is_some()
@@ -1952,7 +2105,10 @@ fn state_payload(
     } else {
         "idle"
     };
-    let reason = if !active {
+    let reason = if !active && t.not_responding {
+        // Set to Off, and its switch hasn't confirmed the OFF.
+        "actuator_not_responding"
+    } else if !active {
         "off"
     } else if t.cfg.actuator_device_id.is_empty() {
         "no_switch"
@@ -1960,7 +2116,7 @@ fn state_payload(
         "sensors_stale"
     } else if t.override_until.is_some() {
         "override"
-    } else if t.max_run_tripped {
+    } else if t.max_run_tripped || t.override_cut.is_some() {
         "max_run_exceeded"
     } else if t.not_responding {
         "actuator_not_responding"
@@ -2025,7 +2181,36 @@ fn alerts_of(t: &Thermo, sw: &Seen) -> Vec<PluginAlert> {
             },
         ));
     }
-    if t.not_responding {
+    let again = || AlertAction {
+        label: "Send it again".into(),
+        id: "resync".into(),
+        target: AlertActionTarget::Device,
+        params: Value::Null,
+        confirm: false,
+    };
+    // Told to turn off and it still says it is on: the one that matters
+    // most, so its own kind — at error, and a person can send it to their
+    // phone without the routine "not answering" coming too.
+    let stuck_on = t.not_responding && t.commanded == Some(false) && sw.on == Some(true);
+    if stuck_on {
+        let reason = if sw.online == Some(false) {
+            "Its switch was last heard on and is offline, so it can't be told to turn off; \
+             it is asked again the moment it is back"
+                .to_string()
+        } else {
+            format!(
+                "Its switch still says it is on after being told to turn off (asked {} time{}); \
+                 it keeps being asked",
+                t.attempts,
+                if t.attempts == 1 { "" } else { "s" }
+            )
+        };
+        a.push(
+            PluginAlert::new("off_not_confirmed", reason)
+                .severity(AlertSeverity::Error)
+                .action(again()),
+        );
+    } else if t.not_responding {
         let reason = if sw.online == Some(false) {
             "Its switch is offline and can't be told anything".to_string()
         } else {
@@ -2040,30 +2225,27 @@ fn alerts_of(t: &Thermo, sw: &Seen) -> Vec<PluginAlert> {
                 if t.attempts == 1 { "" } else { "s" }
             )
         };
-        a.push(
-            PluginAlert::new("actuator_not_responding", reason).action(AlertAction {
-                label: "Send it again".into(),
-                id: "resync".into(),
-                target: AlertActionTarget::Device,
-                params: Value::Null,
-                confirm: false,
-            }),
-        );
+        a.push(PluginAlert::new("actuator_not_responding", reason).action(again()));
     }
-    if t.max_run_tripped {
+    if t.max_run_tripped || t.override_cut.is_some() {
         let secs = t.cfg.max_run_secs();
+        let reason = match t.override_cut {
+            Some(cut) => format!(
+                "Switched on by hand and ran {} without a break, so the override was ended \
+                 and it was turned off at {}",
+                words_secs(secs),
+                clock(cut)
+            ),
+            None => format!(
+                "Ran {} without a break, so it was turned off{}",
+                words_secs(secs),
+                t.tripped_at
+                    .map(|x| format!(" at {}", clock(x)))
+                    .unwrap_or_default()
+            ),
+        };
         a.push(
-            PluginAlert::new(
-                "max_run_exceeded",
-                format!(
-                    "Ran {} without a break, so it was turned off{}",
-                    words_secs(secs),
-                    t.tripped_at
-                        .map(|x| format!(" at {}", clock(x)))
-                        .unwrap_or_default()
-                ),
-            )
-            .action(AlertAction {
+            PluginAlert::new("max_run_exceeded", reason).action(AlertAction {
                 label: "Start it again".into(),
                 id: "resume".into(),
                 target: AlertActionTarget::Device,
@@ -2555,6 +2737,100 @@ actuator_device_id = "den_ac"
         );
     }
 
+    /// A command for a thermostat that isn't here (removed, say) is answered
+    /// with an error, not left unanswered.
+    #[test]
+    fn a_command_for_a_missing_thermostat_is_answered() {
+        let mut c = started(25.0);
+        c.take_effects();
+        c.on_command("thermostat.gone", &json!({"setpoint": 21.0}), at(5));
+        let r = results(&c.take_effects());
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].0, "setpoint");
+        assert!(r[0].1.as_ref().unwrap().contains("no thermostat"));
+    }
+
+    /// State or alerts that didn't reach the broker go again on the next pass.
+    #[test]
+    fn what_failed_to_publish_is_sent_again() {
+        let mut c = started(25.0);
+        switch(&mut c, "mbr_ac", false, 1);
+        c.on_availability("mbr_ac", false, at(2));
+        c.take_effects();
+        c.tick(at(5));
+        let fx = c.take_effects();
+        assert!(last_state(&fx, "thermostat.mbr").is_none(), "nothing new");
+        assert!(alert_topics(&fx, "thermostat.mbr").is_none());
+        c.unsent("thermostat.mbr", true);
+        c.unsent("thermostat.mbr", false);
+        c.tick(at(15));
+        let fx = c.take_effects();
+        assert!(last_state(&fx, "thermostat.mbr").is_some());
+        assert_eq!(
+            alert_topics(&fx, "thermostat.mbr").unwrap(),
+            ["actuator_not_responding"]
+        );
+    }
+
+    /// Off's OFF that the switch never obeys is asked again, with backoff,
+    /// for as long as the switch says it is on — never given up — and the
+    /// "won't turn off" alert (error) stays up until it confirms.
+    #[test]
+    fn an_off_the_switch_ignores_is_asked_for_until_it_obeys() {
+        let mut c = started(25.0);
+        switch(&mut c, "mbr_ac", true, 1);
+        c.take_effects();
+        c.on_command("thermostat.mbr", &json!({"hvac_mode": "off"}), at(10));
+        assert_eq!(sent(&c.take_effects(), "mbr_ac"), [false]);
+        let mut asked = 1;
+        let mut last = None;
+        for s in (20..=4 * 3600).step_by(10) {
+            c.tick(at(s));
+            let fx = c.take_effects();
+            asked += sent(&fx, "mbr_ac").len();
+            if let Some(a) = fx.iter().rev().find_map(|e| match e {
+                Effect::Alerts { device_id, alerts } if device_id == "thermostat.mbr" => {
+                    Some(alerts.clone())
+                }
+                _ => None,
+            }) {
+                last = Some(a);
+            }
+        }
+        // 30, 60, 120 … then every 10 min: well past three tries.
+        assert!(asked > 20, "asked {asked} times");
+        let alerts = last.unwrap();
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!(alerts[0].topic, "off_not_confirmed");
+        assert_eq!(alerts[0].severity, Some(AlertSeverity::Error));
+        let s = c.t("mbr").published.clone().unwrap();
+        assert_eq!(s["reason"], json!("actuator_not_responding"));
+        assert_eq!(s["hvac_action"], json!("off"));
+
+        // "Send it again" sends now.
+        c.on_command(
+            "thermostat.mbr",
+            &json!({"action": "resync"}),
+            at(4 * 3600 + 1),
+        );
+        assert_eq!(sent(&c.take_effects(), "mbr_ac"), [false]);
+
+        // It obeys: the alert clears, and it is the household's again.
+        switch(&mut c, "mbr_ac", false, 4 * 3600 + 5);
+        let fx = c.take_effects();
+        assert_eq!(
+            alert_topics(&fx, "thermostat.mbr").unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            last_state(&fx, "thermostat.mbr").unwrap()["reason"],
+            json!("off")
+        );
+        switch(&mut c, "mbr_ac", true, 4 * 3600 + 100);
+        c.tick(at(5 * 3600));
+        assert!(sent(&c.take_effects(), "mbr_ac").is_empty());
+    }
+
     /// M2 + guards: a lockout delays; a forced re-sync is not lost behind it.
     #[test]
     fn the_short_cycle_guard_waits_and_a_resync_survives_it() {
@@ -2723,6 +2999,8 @@ actuator_device_id = "den_ac"
         switch(&mut c, "mbr_ac", true, 2);
         c.take_effects();
         temp(&mut c, "garage_temp", 3.0, 4 * 3600);
+        // The MBR AC keeps cooling as asked.
+        temp(&mut c, "mbr_temp", 25.0, 4 * 3600);
         c.tick(at(4 * 3600 + 5));
         let fx = c.take_effects();
         assert!(cmds(&fx).contains(&("heater".to_string(), false)));
@@ -2747,6 +3025,156 @@ actuator_device_id = "den_ac"
         c.shutdown();
         // The heater only: an AC left running is not a fire risk.
         assert_eq!(cmds(&c.take_effects()), vec![("heater".to_string(), false)]);
+    }
+
+    /// Stopping resends an OFF not yet confirmed — an Off thermostat's, an
+    /// AC's — once; nothing would retry it afterwards.
+    #[test]
+    fn stopping_resends_an_unconfirmed_off() {
+        let mut c = started(25.0);
+        switch(&mut c, "mbr_ac", true, 1);
+        switch(&mut c, "office_ac", true, 1);
+        switch(&mut c, "heater", true, 1);
+        c.take_effects();
+        // The office set to Off; its switch never says so.
+        c.on_command("thermostat.office", &json!({"hvac_mode": "off"}), at(10));
+        // The garage heater set to Off; its switch never says so either.
+        c.on_command("thermostat.garage", &json!({"hvac_mode": "off"}), at(10));
+        c.take_effects();
+        c.shutdown();
+        let mut sent = cmds(&c.take_effects());
+        sent.sort();
+        assert_eq!(
+            sent,
+            vec![
+                ("heater".to_string(), false),
+                ("office_ac".to_string(), false)
+            ],
+            "the MBR AC runs as asked and is left"
+        );
+    }
+
+    /// Two thermostats reading different attributes of one sensor each get
+    /// their own reading — before, both got whichever was found first.
+    #[test]
+    fn two_thermostats_on_one_sensor_read_their_own_attribute() {
+        let mut c = Controller::new(
+            Config::parse(
+                r#"
+[[thermostat]]
+id = "room"
+name = "Room AC"
+sensor_device_ids = ["multi"]
+setpoint = 20.0
+mode = "cool"
+actuator_device_id = "ac"
+
+[[thermostat]]
+id = "tank"
+name = "Tank Heater"
+kind = "heater"
+sensor_device_ids = ["multi"]
+sensor_attribute = "probe_temperature"
+setpoint = 7.0
+mode = "heat"
+actuator_device_id = "heater"
+"#,
+            )
+            .unwrap(),
+        );
+        c.on_state(
+            "multi",
+            &json!({"temperature": 25.0, "probe_temperature": 3.0}),
+            at(0),
+        );
+        switch(&mut c, "ac", false, 0);
+        switch(&mut c, "heater", false, 0);
+        c.start(at(0));
+        let fx = c.take_effects();
+        assert_eq!(sent(&fx, "ac"), [true]);
+        assert_eq!(sent(&fx, "heater"), [true]);
+        let room = last_state(&fx, "thermostat.room").unwrap();
+        let tank = last_state(&fx, "thermostat.tank").unwrap();
+        assert_eq!(room["temperature"], json!(25.0));
+        assert_eq!(tank["temperature"], json!(3.0));
+        assert_eq!(tank["sensor_readings"]["multi"]["temperature"], json!(3.0));
+        // A partial with one of them leaves the other as it was.
+        c.on_state("multi", &json!({"probe_temperature": 4.0}), at(60));
+        assert_eq!(c.t("room").temperature, Some(25.0));
+        assert_eq!(c.t("tank").temperature, Some(4.0));
+    }
+
+    /// A heater left alone for 24 h after a hand flip, warm at 0 and off.
+    fn long_override_heater() -> Controller {
+        let mut c = Controller::new(
+            Config::parse(
+                r#"
+[[thermostat]]
+id = "shed"
+name = "Shed Heater"
+kind = "heater"
+sensor_device_ids = ["shed_temp"]
+setpoint = 7.0
+mode = "heat"
+actuator_device_id = "shed_heater"
+override_secs = 86400
+"#,
+            )
+            .unwrap(),
+        );
+        temp(&mut c, "shed_temp", 15.0, 0);
+        switch(&mut c, "shed_heater", false, 0);
+        c.start(at(0));
+        c.take_effects();
+        c
+    }
+
+    /// The longest run holds during a hand-flip override too: the heater
+    /// goes off, the override ends, and the max-run alert says so — and
+    /// stays until a person changes something.
+    #[test]
+    fn a_hand_flip_override_does_not_outlast_the_longest_run() {
+        let mut c = long_override_heater();
+        switch(&mut c, "shed_heater", true, 100);
+        let fx = c.take_effects();
+        assert!(sent(&fx, "shed_heater").is_empty());
+        assert_eq!(
+            last_state(&fx, "thermostat.shed").unwrap()["reason"],
+            json!("override")
+        );
+        for h in 1..=4 {
+            temp(&mut c, "shed_temp", 15.0, h * 3600);
+        }
+        c.tick(at(100 + 4 * 3600 - 10));
+        assert!(sent(&c.take_effects(), "shed_heater").is_empty());
+        c.tick(at(100 + 4 * 3600 + 1));
+        let fx = c.take_effects();
+        assert_eq!(sent(&fx, "shed_heater"), [false], "{fx:?}");
+        let s = last_state(&fx, "thermostat.shed").unwrap();
+        assert_eq!(s["override_until"], Value::Null);
+        assert_eq!(s["reason"], json!("max_run_exceeded"));
+        assert_eq!(
+            alert_topics(&fx, "thermostat.shed").unwrap(),
+            ["max_run_exceeded"]
+        );
+        // Off now, and the room doesn't want heat: the alert stays all the same.
+        switch(&mut c, "shed_heater", false, 100 + 4 * 3600 + 2);
+        c.tick(at(100 + 4 * 3600 + 600));
+        c.take_effects();
+        assert!(c.t("shed").override_cut.is_some());
+        assert!(alerts_of(c.t("shed"), &Seen::default())[0]
+            .reason
+            .contains("by hand"));
+        // A person changing the target ends it.
+        c.on_command(
+            "thermostat.shed",
+            &json!({"setpoint": 8.0}),
+            at(100 + 4 * 3600 + 700),
+        );
+        assert_eq!(
+            alert_topics(&c.take_effects(), "thermostat.shed").unwrap(),
+            Vec::<String>::new()
+        );
     }
 
     /// The garage heater running on a 3 °C reading heard at 0.
@@ -2857,7 +3285,10 @@ actuator_device_id = "den_ac"
             Some(at(-600)),
             at(1),
         );
-        assert_eq!(c.readings["garage_temp"].value, Some(9.0));
+        assert_eq!(
+            c.readings[&rkey("garage_temp", "temperature")].value,
+            Some(9.0)
+        );
         assert!(!c.unheard().contains(&"garage_temp".to_string()));
     }
 
@@ -3235,5 +3666,125 @@ actuator_device_id = "den_ac"
         let mut h = f.clone();
         h.setpoint = 22.0;
         assert!(learned_entry(&h, &runtime_change(&f, &g).unwrap()).is_none());
+    }
+
+    /// What homeCore holds is °C already — core converted it at ingest — so a
+    /// sensor whose schema says °F is not converted a second time when it is
+    /// read from homeCore: 10 °C is not 10 °F (−12 °C) and runs no heater.
+    #[test]
+    fn what_homecore_holds_is_not_converted_again() {
+        let mut c = house();
+        c.on_schema(
+            "garage_temp",
+            &json!({"attributes": {"temperature": {"kind": "float", "unit": "°F"}}}),
+        );
+        c.on_current(
+            "garage_temp",
+            &json!({"temperature": 10.0}),
+            Some(at(-60)),
+            at(0),
+        );
+        switch(&mut c, "heater", false, 0);
+        c.start(at(0));
+        let fx = c.take_effects();
+        assert_eq!(
+            c.readings[&rkey("garage_temp", "temperature")].value,
+            Some(10.0)
+        );
+        // The settling pass: off, as 10 °C is over its 7 °C.
+        assert_eq!(sent(&fx, "heater"), [false]);
+        // Over MQTT the plugin's own °F is still converted.
+        temp(&mut c, "garage_temp", 50.0, 10);
+        assert_eq!(
+            c.readings[&rkey("garage_temp", "temperature")].value,
+            Some(10.0)
+        );
+    }
+
+    /// An entry from before kinds is a heater because it heats. Set to Off it
+    /// is still a heater: it can be set back to Heat and keeps a heater's
+    /// longest run.
+    #[test]
+    fn a_heater_without_a_kind_stays_a_heater_when_set_off() {
+        let mut c = Controller::new(
+            Config::parse(
+                "[[thermostat]]\nid=\"g\"\nname=\"G\"\nsensor_device_ids=[\"s\"]\nsetpoint=7.0\nmode=\"heat\"\nactuator_device_id=\"h\"\n",
+            )
+            .unwrap(),
+        );
+        temp(&mut c, "s", 10.0, 0);
+        switch(&mut c, "h", false, 0);
+        c.start(at(0));
+        assert_eq!(c.t("g").kind(), Kind::Heater);
+        c.on_command("thermostat.g", &json!({"hvac_mode": "off"}), at(10));
+        assert_eq!(c.t("g").kind(), Kind::Heater);
+        c.take_effects();
+        c.on_command("thermostat.g", &json!({"hvac_mode": "heat"}), at(20));
+        let fx = c.take_effects();
+        assert_eq!(results(&fx), vec![("hvac_mode".to_string(), None)]);
+        assert_eq!(c.t("g").cfg.mode, "heat");
+        assert_eq!(c.t("g").cfg.max_run_secs(), 4 * 3600);
+    }
+
+    /// Asked to go on, the heater hasn't said so yet when the room is warm
+    /// enough again: the ON on its way is taken back with an OFF, so a switch
+    /// that carries it out late is not left running (its late "on" would
+    /// otherwise read as a hand flip and be left alone for the override).
+    #[test]
+    fn an_on_still_on_its_way_is_taken_back() {
+        let mut c = started(25.0);
+        let fx = c.take_effects();
+        assert_eq!(sent(&fx, "heater"), [true], "3 °C under 7 °C: heat");
+        temp(&mut c, "garage_temp", 8.0, 5);
+        assert_eq!(sent(&c.take_effects(), "heater"), [false]);
+    }
+
+    /// A write of mode and target together is taken whole or refused whole:
+    /// a target that can't be used leaves the mode as it was, rather than
+    /// changing it behind a refusal (and not keeping the change).
+    #[test]
+    fn a_refused_target_leaves_the_mode_written_with_it() {
+        let mut c = started(25.0);
+        switch(&mut c, "mbr_ac", true, 1);
+        c.take_effects();
+        c.on_command(
+            "thermostat.mbr",
+            &json!({"hvac_mode": "off", "setpoint": 77.0}),
+            at(10),
+        );
+        let fx = c.take_effects();
+        let r = results(&fx);
+        assert_eq!(r.len(), 1);
+        assert!(
+            r[0].1.as_deref().unwrap().contains("looks like °F"),
+            "{r:?}"
+        );
+        assert_eq!(c.t("mbr").cfg.mode, "cool");
+        assert!(sent(&fx, "mbr_ac").is_empty());
+    }
+
+    /// A run remembered from the last run (homeCore restarted while the
+    /// heater ran) is not this run: turning on a switch that hasn't said
+    /// it is on starts the clock now, so the longest run isn't tripped at once.
+    #[test]
+    fn a_remembered_run_does_not_trip_the_longest_run_after_a_restart() {
+        let mut c = house();
+        c.apply_learned(
+            &json!({"runtime": {"garage": {
+                "on_since": "2026-10-21T09:00:00Z", "reason": "heating"}}}),
+            at(0),
+        );
+        temp(&mut c, "garage_temp", 3.0, 0);
+        c.start(at(0));
+        assert_eq!(sent(&c.take_effects(), "heater"), [true]);
+        switch(&mut c, "heater", true, 2);
+        c.tick(at(12));
+        let fx = c.take_effects();
+        assert!(sent(&fx, "heater").is_empty(), "{:?}", cmds(&fx));
+        assert!(!c.t("garage").max_run_tripped);
+        // …and it still trips 4 h on.
+        temp(&mut c, "garage_temp", 3.0, 4 * 3600);
+        c.tick(at(4 * 3600 + 5));
+        assert_eq!(sent(&c.take_effects(), "heater"), [false]);
     }
 }

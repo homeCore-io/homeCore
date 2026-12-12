@@ -54,3 +54,23 @@ export async function saveConfig(
   }
   return { ok: true, data: null };
 }
+
+/**
+ * One of this plugin's read-only actions. homeCore passes on a query the
+ * plugin refused (`status: "error"`) as a success, so it is turned into a
+ * failure here rather than read as an empty answer.
+ */
+export async function query(
+  action: string,
+  params: Record<string, unknown> = {},
+): Promise<Answer<Record<string, unknown>>> {
+  const r = await host().query(action, params);
+  if (!r.ok) return { ok: false, error: r.error };
+  if (r.data.status === "error")
+    return {
+      ok: false,
+      error:
+        typeof r.data.error === "string" ? r.data.error : "The plugin said no.",
+    };
+  return { ok: true, data: r.data };
+}

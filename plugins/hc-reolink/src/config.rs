@@ -196,6 +196,9 @@ pub fn config_descriptor() -> serde_json::Value {
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Config {
+    /// Optional: every value in it has a default, and a config missing the
+    /// section header must not stop the plugin before it can say why.
+    #[serde(default)]
     pub homecore: HomeCoreSection,
     #[serde(default)]
     pub logging: LoggingSection,
@@ -229,9 +232,25 @@ pub struct HomeCoreSection {
     pub broker_host: String,
     #[serde(default = "default_broker_port")]
     pub broker_port: u16,
+    #[serde(default = "default_plugin_id")]
     pub plugin_id: String,
     #[serde(default)]
     pub password: String,
+}
+
+fn default_plugin_id() -> String {
+    PACKAGE.into()
+}
+
+impl Default for HomeCoreSection {
+    fn default() -> Self {
+        Self {
+            broker_host: default_broker_host(),
+            broker_port: default_broker_port(),
+            plugin_id: default_plugin_id(),
+            password: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -378,16 +397,34 @@ impl Config {
 
     /// A row without an id gets one from its name, else its address, so a
     /// row added in the form can never stop the plugin.
+    /// Each id is the row's own: a configured one is kept (the first, if two
+    /// rows give the same), and one made, or given twice, takes `_2`, `_3`, …
+    /// where its first choice is taken.
     pub fn fill_ids(&mut self) {
-        for h in &mut self.reolink.hosts {
-            if h.id.trim().is_empty() {
-                let from = if h.name.trim().is_empty() {
-                    &h.address
-                } else {
-                    &h.name
-                };
-                h.id = crate::camera::slug(from);
+        let mut taken = std::collections::HashSet::new();
+        let mut to_make = Vec::new();
+        for (i, h) in self.reolink.hosts.iter().enumerate() {
+            if h.id.trim().is_empty() || !taken.insert(h.id.clone()) {
+                to_make.push(i);
             }
+        }
+        for i in to_make {
+            let h = &mut self.reolink.hosts[i];
+            let base = if !h.id.trim().is_empty() {
+                h.id.clone()
+            } else if h.name.trim().is_empty() {
+                crate::camera::slug(&h.address)
+            } else {
+                crate::camera::slug(&h.name)
+            };
+            let mut id = base.clone();
+            let mut n = 2;
+            while taken.contains(&id) {
+                id = format!("{base}_{n}");
+                n += 1;
+            }
+            taken.insert(id.clone());
+            h.id = id;
         }
     }
 }
@@ -415,6 +452,23 @@ mod tests {
         );
     }
 
+    /// Every value in `[homecore]` has a working default, so a config
+    /// without the section (an editor that wrote only the fields its form
+    /// covers) must still load — hc-zwave spent an hour in a restart loop
+    /// over exactly this.
+    #[test]
+    fn a_config_without_the_homecore_section_still_loads() {
+        let cfg: Config = toml::from_str("").expect("[homecore] must be optional");
+        assert_eq!(cfg.homecore.plugin_id, PACKAGE);
+        assert_eq!(cfg.homecore.broker_host, "127.0.0.1");
+        assert_eq!(cfg.homecore.broker_port, 1883);
+        let cfg: Config = toml::from_str("[homecore]\nbroker_port = 1884\n").unwrap();
+        assert_eq!(
+            (cfg.homecore.plugin_id.as_str(), cfg.homecore.broker_port),
+            (PACKAGE, 1884)
+        );
+    }
+
     #[test]
     fn a_row_without_an_id_gets_one() {
         let mut cfg: Config = toml::from_str(
@@ -424,6 +478,24 @@ mod tests {
         cfg.fill_ids();
         assert_eq!(cfg.reolink.hosts[0].id, "front_deck");
         assert_eq!(cfg.reolink.hosts[1].id, "10_0_0_6");
+    }
+
+    /// Each address is told apart by its id: its alerts, its status, and
+    /// whether every address has answered (only then is anything retired).
+    /// Two rows made the same id ("Front Deck" and "front-deck") shared all
+    /// of it, and nothing was ever retired.
+    #[test]
+    fn every_row_gets_an_id_of_its_own() {
+        let mut cfg: Config = toml::from_str(
+            "[[reolink.hosts]]\nname = \"Front Deck\"\naddress = \"10.0.0.5\"\n\n\
+             [[reolink.hosts]]\nname = \"front-deck\"\naddress = \"10.0.0.6\"\n\n\
+             [[reolink.hosts]]\nid = \"front_deck\"\naddress = \"10.0.0.7\"\n",
+        )
+        .unwrap();
+        cfg.fill_ids();
+        let ids: Vec<&str> = cfg.reolink.hosts.iter().map(|h| h.id.as_str()).collect();
+        // A configured id is kept; the made ones make way.
+        assert_eq!(ids, ["front_deck_2", "front_deck_3", "front_deck"]);
     }
 
     #[test]

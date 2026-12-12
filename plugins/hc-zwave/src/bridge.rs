@@ -7,8 +7,10 @@
 //! 3. Handle events as they come: values, notifications, statistics, a node
 //!    waking, sleeping, dying or coming back, a node ready after its
 //!    interview, nodes added and removed.
-//! 4. Device commands go out as `node.set_value`, each waiting for its own
-//!    answer; a failure is said on the device (`last_command_error`) and as a
+//! 4. Device commands go out as `node.set_value`, one node's one at a time
+//!    in order, each waiting for its own answer and, if the device did not
+//!    confirm it itself, checked against the device ([`crate::confirm`]);
+//!    a failure is said on the device (`last_command_error`) and as a
 //!    `plugin_command_result` event.
 //! 5. When the connection goes, every device is marked offline; on the next
 //!    connection everything is published again, online.
@@ -122,8 +124,11 @@ pub struct Shared {
     cleaned: Mutex<HashSet<u32>>,
     /// The last command error said on each device.
     last_errors: Mutex<HashMap<String, Option<String>>>,
-    /// A v1 lock alarm's type, waiting for its level.
-    alarm_types: Mutex<HashMap<u32, (u64, Instant)>>,
+    /// A v1 lock alarm's type or level, waiting for the other half.
+    alarm_types: Mutex<HashMap<u32, V1Halves>>,
+    /// When each lock last said what happened by a Notification event, so
+    /// the same report's v1 alarm does not say it again.
+    notified: Mutex<HashMap<u32, Instant>>,
     /// Alerts said on each device, so they are only said again when they
     /// change.
     alerts: Mutex<HashMap<String, Vec<String>>>,
@@ -131,6 +136,9 @@ pub struct Shared {
     /// The last command sent to each node, with the attributes it wrote and
     /// when — so the change it causes is credited to whoever asked.
     recent: Mutex<HashMap<u32, Sent>>,
+    /// Each node's turn: whoever writes to a node holds it, so writes to one
+    /// node never overlap.
+    turns: Mutex<HashMap<u32, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// A command sent to a node: its payload, the attributes it wrote, and when.
@@ -148,6 +156,14 @@ impl Shared {
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(256);
         let names = CodeNames::load(CodeNames::path_for(config_path, publisher.plugin_id()));
+        if let Some(why) = names.problem() {
+            notices.raise(
+                PluginNotice::warning("code_names_unreadable", why.to_string()).with_remedy(
+                    "Who each lock code is for has to be named again on the Codes tab. The \
+                     codes themselves are on the locks and unaffected.",
+                ),
+            );
+        }
         Arc::new(Self {
             cfg,
             client: ZwClient::new(),
@@ -160,10 +176,25 @@ impl Shared {
             cleaned: Mutex::new(HashSet::new()),
             last_errors: Mutex::new(HashMap::new()),
             alarm_types: Mutex::new(HashMap::new()),
+            notified: Mutex::new(HashMap::new()),
             alerts: Mutex::new(HashMap::new()),
             backup: Mutex::new(None),
             recent: Mutex::new(HashMap::new()),
+            turns: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Wait for a node's turn: device commands and actions that write to the
+    /// node take turns, first come first served.
+    pub async fn node_turn(&self, node_id: u32) -> tokio::sync::OwnedMutexGuard<()> {
+        let turn = self
+            .turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(node_id)
+            .or_default()
+            .clone();
+        turn.lock_owned().await
     }
 
     /// A node's device id (`zwave.46`).
@@ -367,6 +398,8 @@ const RETIRED_NAMES: &[&str] = &[
     "bolt_status",
     "latch_status",
     "door_status",
+    // A CO alarm's reading, now the vocabulary's `co_detected`.
+    "co",
 ];
 
 /// The partial of `null`s that clears from homeCore's stored state every
@@ -505,7 +538,7 @@ pub async fn republish_schema(s: &Shared, node_id: u32) {
     };
     let state = build_state(&node, &s.translator);
     if let Err(e) = publish_schema(s, &node, &state).await {
-        debug!(node_id, error = %e, "Could not republish the schema");
+        warn!(node_id, error = %e, "Could not republish the schema");
     }
 }
 
@@ -557,7 +590,7 @@ async fn say_alerts(s: &Shared, device_id: &str, patch: &Value, force: bool) {
         })
         .collect();
     if let Err(e) = s.publisher.set_alerts(device_id, &alerts).await {
-        debug!(device_id, error = %e, "Could not say the alerts");
+        warn!(device_id, error = %e, "Could not say the alerts");
     }
 }
 
@@ -654,6 +687,11 @@ async fn session(s: &Arc<Shared>, polled: &mut bool) -> Result<String> {
         match session.incoming.recv().await {
             Some(Incoming::Event(ev)) => on_event(s, ev).await,
             Some(Incoming::Closed(why)) => return Ok(why),
+            // Whoever asked has gone if this fails (it gave up waiting):
+            // nothing to tell.
+            Some(Incoming::Barrier(done)) => {
+                let _ = done.send(());
+            }
             None => return Ok("the connection ended".into()),
         }
     }
@@ -670,10 +708,10 @@ async fn went_offline(s: &Shared, why: &str) {
         net.nodes.keys().copied().collect()
     };
     for id in ids {
-        let _ = s
-            .publisher
-            .publish_availability(&s.device_id(id), false)
-            .await;
+        let device_id = s.device_id(id);
+        if let Err(e) = s.publisher.publish_availability(&device_id, false).await {
+            warn!(device_id, error = %e, "Could not say the device is unavailable");
+        }
     }
     s.notices.raise(
         PluginNotice::error(
@@ -704,8 +742,12 @@ fn apply_state(s: &Shared, answer: &Value) -> Result<Vec<NodeState>> {
     };
     let mut nodes = Vec::with_capacity(raw_nodes.len());
     for raw in raw_nodes {
-        if let Some(n) = NodeState::from_value(raw) {
-            nodes.push(n);
+        match NodeState::from_value(raw) {
+            Some(n) => nodes.push(n),
+            None => warn!(
+                node_id = ?raw.get("nodeId"),
+                "A node in the list did not parse; what was known of it is kept"
+            ),
         }
     }
     let mut net = s.net();
@@ -716,7 +758,17 @@ fn apply_state(s: &Shared, answer: &Value) -> Result<Vec<NodeState>> {
             .or_else(|| c.get("isHealNetworkActive"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        // What the snapshot says it is doing, until an event says otherwise.
+        net.inclusion = None;
     }
+    // A node the network no longer has (removed while the connection was
+    // down) is no longer known. Its homeCore device stays until someone
+    // removes it; only what the plugin knows of the network changes.
+    let listed: HashSet<u64> = raw_nodes
+        .iter()
+        .filter_map(|n| n.get("nodeId").and_then(Value::as_u64))
+        .collect();
+    net.nodes.retain(|id, _| listed.contains(&u64::from(*id)));
     // Nodes that did not parse keep what was known of them.
     for n in &nodes {
         net.nodes.insert(n.node_id, n.clone());
@@ -808,6 +860,7 @@ fn should_poll(node: &NodeState) -> bool {
 /// Poll each mains node's primary state, in the background, one at a time.
 async fn refresh_primary_state(s: Arc<Shared>, nodes: Vec<NodeState>) {
     let mut polled = 0usize;
+    let mut failed = 0usize;
     for node in nodes.iter().filter(|n| should_poll(n)) {
         for (cc, ep, prop) in primary_state_values_to_poll(node) {
             let r = s
@@ -822,14 +875,23 @@ async fn refresh_primary_state(s: Arc<Shared>, nodes: Vec<NodeState>) {
                 )
                 .await;
             if let Err(e) = r {
-                debug!(node_id = node.node_id, cc, error = %e, "A startup poll failed");
+                warn!(node_id = node.node_id, cc, error = %e, "A startup poll failed; its reading may be old");
                 if e.code == "not_connected" || e.code == "disconnected" {
+                    warn!(polled, "The startup poll stopped: the connection went");
                     return;
                 }
+                failed += 1;
             }
             polled += 1;
             tokio::time::sleep(POLL_DELAY).await;
         }
+    }
+    if failed > 0 {
+        warn!(
+            polled,
+            failed, "Refreshed primary-state values, some failed"
+        );
+        return;
     }
     info!(polled, "Refreshed primary-state values");
 }
@@ -840,6 +902,7 @@ async fn refresh_primary_state(s: Arc<Shared>, nodes: Vec<NodeState>) {
 
 async fn on_event(s: &Arc<Shared>, ev: RawEvent) {
     if let Some(ce) = decode_controller_event(&ev) {
+        // Fails only when no stream is listening: nobody to tell.
         let _ = s.events.send(ce);
     }
     let r = match (ev.source.as_str(), ev.event.as_str()) {
@@ -847,7 +910,7 @@ async fn on_event(s: &Arc<Shared>, ev: RawEvent) {
         _ => on_node_event(s, &ev).await,
     };
     if let Err(e) = r {
-        debug!(event = %ev.event, error = %e, "An event could not be handled");
+        warn!(event = %ev.event, error = %e, "An event could not be handled");
     }
 }
 
@@ -867,7 +930,7 @@ async fn on_controller_event(s: &Arc<Shared>, ev: &RawEvent) -> Result<()> {
                 .and_then(Value::as_u64)
                 .map(|n| n as u32)
             else {
-                return Ok(());
+                bail!("a node removed event without a node id");
             };
             // RemoveNodeReason 3/4: replaced. The new device takes the same
             // node id, so the homeCore device — its room, its automations —
@@ -922,8 +985,32 @@ pub async fn forget_node(s: &Shared, node_id: u32) -> Result<()> {
     let device_id = s.device_id(node_id);
     s.net().nodes.remove(&node_id);
     s.translator.forget_node(node_id);
-    s.names.forget_node(node_id);
+    if let Err(e) = s.names.forget_node(node_id).await {
+        warn!(node_id, error = %e, "The node's code names were not forgotten on disk");
+    }
     s.cleaned
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&node_id);
+    // What was said and sent on it goes too: a new device given this node
+    // number starts with none of it.
+    s.alerts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&device_id);
+    s.last_errors
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&device_id);
+    s.recent
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&node_id);
+    s.alarm_types
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&node_id);
+    s.notified
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&node_id);
@@ -963,6 +1050,10 @@ async fn on_node_event(s: &Arc<Shared>, ev: &RawEvent) -> Result<()> {
             }
             if let (Some(113), Some(args)) = (cc, &ev.args) {
                 if let Some(e) = lock::from_notification(args) {
+                    s.notified
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(node_id, Instant::now());
                     publish_lock_event(s, node_id, e).await?;
                 }
             }
@@ -1056,8 +1147,9 @@ async fn on_node_event(s: &Arc<Shared>, ev: &RawEvent) -> Result<()> {
 }
 
 async fn on_value(s: &Arc<Shared>, node_id: u32, args: &Value) -> Result<()> {
+    // Said without the frame: it may carry a code.
     let Ok(a) = serde_json::from_value::<ValueUpdatedArgs>(args.clone()) else {
-        return Ok(());
+        bail!("node {node_id}: a value event that does not parse");
     };
     // A lock's code: not held, not logged, not published.
     if crate::types::is_code_value(a.command_class, &a.property) {
@@ -1076,10 +1168,51 @@ async fn on_value(s: &Arc<Shared>, node_id: u32, args: &Value) -> Result<()> {
             metadata: args.get("metadata").cloned(),
         });
     }
-    // A v1 lock alarm: the type, then its level.
+    // A v1 lock alarm: its type and its level, in either order.
     if a.command_class == 113 && matches!(a.property.as_str(), "alarmType" | "alarmLevel") {
-        if let Some(e) = v1_alarm(s, node_id, &a) {
-            publish_lock_event(s, node_id, e).await?;
+        let Some(n) = a.new_value.as_u64() else {
+            return Ok(());
+        };
+        // The numbering decoded is locks'; a sensor's alarm type 9 is not a
+        // jam.
+        let is_lock = s
+            .net()
+            .nodes
+            .get(&node_id)
+            .is_some_and(|n| n.values.iter().any(|v| v.command_class == 98));
+        if !is_lock {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let pair = {
+            let mut held = s.alarm_types.lock().unwrap_or_else(|e| e.into_inner());
+            v1_pair(&mut held, node_id, a.property == "alarmType", n, now)
+        };
+        if let Some(e) = pair.and_then(|(kind, level)| lock::from_v1_alarm(kind, level)) {
+            // A lock with Notification v2 sends the same report as an event
+            // too, decoded by number rather than by guess; wait for it, and
+            // say this only if it does not come.
+            let s = s.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(V1_DEFER).await;
+                let notified = s
+                    .notified
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&node_id)
+                    .copied();
+                if said_by_notification(notified, now) {
+                    debug!(
+                        node_id,
+                        action = e.action,
+                        "A v1 alarm the lock's Notification event already said"
+                    );
+                    return;
+                }
+                if let Err(err) = publish_lock_event(&s, node_id, e).await {
+                    warn!(node_id, error = %err, "Could not publish a lock event");
+                }
+            });
         }
         return Ok(());
     }
@@ -1090,7 +1223,9 @@ async fn on_value(s: &Arc<Shared>, node_id: u32, args: &Value) -> Result<()> {
             a.new_value.as_u64(),
         ) {
             if s.names.of(node_id).contains_key(&slot) {
-                s.names.set(node_id, slot, None);
+                if let Err(e) = s.names.set(node_id, slot, None).await {
+                    warn!(node_id, slot, error = %e, "A cleared code's name was not forgotten on disk");
+                }
                 republish_schema(s, node_id).await;
             }
         }
@@ -1133,20 +1268,56 @@ async fn on_value(s: &Arc<Shared>, node_id: u32, args: &Value) -> Result<()> {
     Ok(())
 }
 
-/// A v1 alarm's type and level arrive as two value updates; decode once both
-/// are in.
-fn v1_alarm(s: &Shared, node_id: u32, a: &ValueUpdatedArgs) -> Option<LockEvent> {
-    let mut held = s.alarm_types.lock().unwrap_or_else(|e| e.into_inner());
-    let n = a.new_value.as_u64()?;
-    if a.property == "alarmType" {
-        held.insert(node_id, (n, Instant::now()));
-        return None;
+/// Half a v1 alarm, seen at a moment: its type, its level.
+#[derive(Debug, Default)]
+pub struct V1Halves {
+    kind: Option<(u64, Instant)>,
+    level: Option<(u64, Instant)>,
+}
+
+/// How far apart a v1 alarm's type and level may arrive and still be one
+/// report. They come in one frame, as two value updates.
+const V1_PAIR_WINDOW: Duration = Duration::from_secs(3);
+/// How long a v1 alarm waits for the same report's Notification event.
+const V1_DEFER: Duration = Duration::from_millis(1500);
+
+/// Take one half of a v1 alarm; the pair `(type, level)` once both are in.
+///
+/// Either half may come first, and a half left over from an earlier report
+/// (one whose other half never came) is dropped rather than paired with
+/// this report's. It used to be: only type-then-level paired, a level that
+/// came first was lost, and a type left over paired with the next level.
+fn v1_pair(
+    held: &mut HashMap<u32, V1Halves>,
+    node_id: u32,
+    is_type: bool,
+    n: u64,
+    now: Instant,
+) -> Option<(u64, u64)> {
+    let halves = held.entry(node_id).or_default();
+    let fresh = |h: Option<(u64, Instant)>| {
+        h.filter(|(_, at)| now.saturating_duration_since(*at) <= V1_PAIR_WINDOW)
+    };
+    halves.kind = fresh(halves.kind);
+    halves.level = fresh(halves.level);
+    if is_type {
+        halves.kind = Some((n, now));
+    } else {
+        halves.level = Some((n, now));
     }
-    let (kind, at) = held.remove(&node_id)?;
-    if at.elapsed() > Duration::from_secs(3) {
-        return None;
+    match (halves.kind, halves.level) {
+        (Some((kind, _)), Some((level, _))) => {
+            held.remove(&node_id);
+            Some((kind, level))
+        }
+        _ => None,
     }
-    lock::from_v1_alarm(kind, n)
+}
+
+/// Whether the lock said this v1 alarm (paired at `paired`) as a
+/// Notification event too: one that came just before it, or since.
+fn said_by_notification(notified: Option<Instant>, paired: Instant) -> bool {
+    notified.is_some_and(|at| at + V1_PAIR_WINDOW >= paired)
 }
 
 async fn publish_lock_event(s: &Shared, node_id: u32, e: LockEvent) -> Result<()> {
@@ -1169,8 +1340,9 @@ async fn publish_lock_event(s: &Shared, node_id: u32, e: LockEvent) -> Result<()
 }
 
 async fn on_value_removed(s: &Shared, node_id: u32, args: &Value) -> Result<()> {
+    // Said without the frame: it may carry a code.
     let Ok(a) = serde_json::from_value::<ValueUpdatedArgs>(args.clone()) else {
-        return Ok(());
+        bail!("node {node_id}: a value event that does not parse");
     };
     let key = crate::types::value_key(
         a.command_class,
@@ -1244,29 +1416,77 @@ fn on_metadata(s: &Shared, node_id: u32, args: &Value) {
 // Device commands
 // ---------------------------------------------------------------------------
 
-/// Take device commands as they come, each on its own task so a slow lock
+/// How many commands may wait for one node before more are refused.
+pub const NODE_QUEUE: usize = 32;
+
+/// Take device commands as they come and hand each to its node's worker.
+///
+/// **One worker per node**, so a node's commands reach Z-Wave JS one at a
+/// time in the order they came: "off" then "on" can't arrive as "on" then
+/// "off". Each used to run on a task of its own, and two to the same node
+/// raced each other. Different nodes still run side by side — a slow lock
 /// does not hold up a switch.
 async fn command_intake(s: Arc<Shared>, mut cmd_rx: mpsc::Receiver<(String, Value)>) {
+    let mut workers: HashMap<u32, mpsc::Sender<(String, Value)>> = HashMap::new();
     while let Some((device_id, cmd)) = cmd_rx.recv().await {
-        let s = s.clone();
-        tokio::spawn(async move { execute_command(&s, &device_id, &cmd).await });
+        let Some(node_id) = s.node_of(&device_id) else {
+            warn!(
+                device_id,
+                "A command for a device that is not one of this network's"
+            );
+            report(
+                &s,
+                &device_id,
+                "set",
+                Err("this is not one of this Z-Wave network's devices".into()),
+            )
+            .await;
+            continue;
+        };
+        let tx = workers.entry(node_id).or_insert_with(|| {
+            let (tx, rx) = mpsc::channel(NODE_QUEUE);
+            tokio::spawn(node_worker(s.clone(), node_id, rx));
+            tx
+        });
+        if let Err(e) = tx.try_send((device_id, cmd)) {
+            let (device_id, why) = match e {
+                mpsc::error::TrySendError::Full((id, _)) => (
+                    id,
+                    "too many commands are waiting for this device; this one was not sent",
+                ),
+                // The worker never ends while its sender is held; said all
+                // the same rather than dropped.
+                mpsc::error::TrySendError::Closed((id, _)) => {
+                    workers.remove(&node_id);
+                    (
+                        id,
+                        "the device's command worker stopped; this one was not sent",
+                    )
+                }
+            };
+            s.publisher.dropped_commands().record(&device_id, why);
+            report(&s, &device_id, "set", Err(why.into())).await;
+        }
+    }
+    warn!("The command channel closed; no more device commands will be taken");
+}
+
+/// One node's commands, one after another. Each holds the node's turn
+/// ([`Shared::node_turn`]) so an action writing to the same node — a code, a
+/// setting — waits for it too.
+async fn node_worker(s: Arc<Shared>, node_id: u32, mut rx: mpsc::Receiver<(String, Value)>) {
+    while let Some((device_id, cmd)) = rx.recv().await {
+        let _turn = s.node_turn(node_id).await;
+        execute_command(&s, &device_id, &cmd).await;
     }
 }
 
 /// The `node.set_value` for one write.
 pub fn set_value_msg(node_id: u32, w: &translator::Write) -> Value {
-    let mut value_id = json!({
-        "commandClass": w.command_class,
-        "endpoint": w.endpoint,
-        "property": w.property,
-    });
-    if let Some(pk) = &w.property_key {
-        value_id["propertyKey"] = pk.clone();
-    }
     let mut msg = json!({
         "command": "node.set_value",
         "nodeId": node_id,
-        "valueId": value_id,
+        "valueId": value_id(w.command_class, w.endpoint, &w.property, w.property_key.as_ref()),
         "value": w.value,
     });
     if let Some(options) = &w.options {
@@ -1275,8 +1495,30 @@ pub fn set_value_msg(node_id: u32, w: &translator::Write) -> Value {
     msg
 }
 
-/// Send one `node.set_value` and say how it went. A code's value is never in
-/// the answer's error.
+/// A zwave-js value id. A Configuration parameter's property is a number on
+/// the wire.
+pub fn value_id(cc: u32, endpoint: u32, property: &str, property_key: Option<&Value>) -> Value {
+    let property = match (cc, property.parse::<u64>()) {
+        (112, Ok(n)) => json!(n),
+        _ => json!(property),
+    };
+    let mut id = json!({
+        "commandClass": cc,
+        "endpoint": endpoint,
+        "property": property,
+    });
+    if let Some(pk) = property_key {
+        id["propertyKey"] = pk.clone();
+    }
+    id
+}
+
+/// Send one `node.set_value` and say how it went: taken by the device, or
+/// not. A code's value is never in the answer's error.
+///
+/// "Sent" is not "taken". A device that confirms with Supervision is
+/// believed; one that doesn't (zwave-js answers "success, unsupervised") is
+/// checked against what it then reports, or asked — see [`crate::confirm`].
 pub async fn set_value(s: &Shared, node_id: u32, w: &translator::Write) -> Result<(), String> {
     info!(
         node_id,
@@ -1288,21 +1530,35 @@ pub async fn set_value(s: &Shared, node_id: u32, w: &translator::Write) -> Resul
     if w.command_class != 99 {
         debug!(node_id, value = %w.value, "node.set_value value");
     }
-    match s
+    let answer = s
         .client
         .request(set_value_msg(node_id, w), SET_VALUE_TIMEOUT)
         .await
-    {
-        Ok(answer) => zwclient::set_value_outcome(&answer),
-        Err(e) => Err(e.message),
+        .map_err(|e| e.message)?;
+    zwclient::set_value_outcome(&answer)?;
+    if zwclient::set_value_supervised(&answer) {
+        return Ok(());
     }
+    crate::confirm::confirm(s, node_id, w).await
 }
 
 async fn execute_command(s: &Shared, device_id: &str, cmd: &Value) {
     let Some(node_id) = s.node_of(device_id) else {
+        report(
+            s,
+            device_id,
+            "set",
+            Err("this is not one of this Z-Wave network's devices".into()),
+        )
+        .await;
         return;
     };
+    // Every command is answered: core settles a device's commands oldest
+    // first by their results, so one left unanswered would be settled by
+    // the next one's.
+    const NOTHING: &str = "the command needs an attribute to set or an action";
     let Some(obj) = cmd.as_object() else {
+        report(s, device_id, "set", Err(NOTHING.into())).await;
         return;
     };
     if let Some(action) = obj.get("action").and_then(Value::as_str) {
@@ -1312,19 +1568,13 @@ async fn execute_command(s: &Shared, device_id: &str, cmd: &Value) {
     }
     let (writes, unrecognised) = s.translator.commands(node_id, obj);
     if writes.is_empty() {
-        if !unrecognised.is_empty() {
+        let why = if unrecognised.is_empty() {
+            NOTHING.to_string()
+        } else {
             warn!(node_id, attributes = ?unrecognised, "Nothing in the command can be written to this device");
-            report(
-                s,
-                device_id,
-                "set",
-                Err(format!(
-                    "this device can't be set to {}",
-                    unrecognised.join(", ")
-                )),
-            )
-            .await;
-        }
+            format!("this device can't be set to {}", unrecognised.join(", "))
+        };
+        report(s, device_id, "set", Err(why)).await;
         return;
     }
     let operation = writes
@@ -1380,10 +1630,8 @@ async fn device_action(
 ) -> Result<(), String> {
     match action {
         "set_code_enabled" => {
-            let slot = obj
-                .get("slot")
-                .and_then(num_u64)
-                .ok_or("set_code_enabled needs 'slot'")?;
+            let slot =
+                crate::actions::slot_of(obj.get("slot")).ok_or("set_code_enabled needs 'slot'")?;
             let enabled = obj
                 .get("enabled")
                 .and_then(Value::as_bool)
@@ -1391,15 +1639,10 @@ async fn device_action(
             if !s.client.wait_ready(COMMAND_TTL).await {
                 return Err("Z-Wave JS is not connected, so it was not sent".into());
             }
-            crate::actions::set_code_enabled(s, node_id, slot as u32, enabled).await
+            crate::actions::set_code_enabled(s, node_id, slot, enabled).await
         }
         other => Err(format!("unknown action \"{other}\"")),
     }
-}
-
-fn num_u64(v: &Value) -> Option<u64> {
-    v.as_u64()
-        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
 }
 
 /// A failure's kind, for `plugin_command_result`.
@@ -1407,6 +1650,10 @@ pub fn error_code(e: &str) -> &'static str {
     let l = e.to_ascii_lowercase();
     if l.contains("not connected") {
         "not_connected"
+    } else if l.contains("too many commands") {
+        "busy"
+    } else if l.contains("not one of this z-wave network") {
+        "unknown_device"
     } else if l.contains("did not answer") || l.contains("closed before") {
         "no_answer"
     } else if l.contains("unknown action") {
@@ -1421,7 +1668,36 @@ pub fn error_code(e: &str) -> &'static str {
 /// Say how a command went: on the device (`last_command_error`, null once
 /// one succeeds), as `cmd/result`, and as a `plugin_command_result` event.
 pub async fn report(s: &Shared, device_id: &str, operation: &str, result: Result<(), String>) {
-    if let Err(e) = &result {
+    note_on_device(s, device_id, operation, &result).await;
+    // `cmd/result` first: homeCore then ignores this plugin's older
+    // `plugin_command_result` events, which any plugin could send.
+    let said = match &result {
+        Ok(()) => plugin_sdk_rs::CommandResult::ok(),
+        Err(e) => plugin_sdk_rs::CommandResult::failed(error_code(e), e.as_str()),
+    };
+    if let Err(e) = s.publisher.publish_command_result(device_id, &said).await {
+        warn!(device_id, error = %e, "Could not publish the command result");
+    }
+    result_event(s, device_id, operation, &result).await;
+}
+
+/// Say how something done to a device went that was not a device command
+/// (an action from the plugin's page): on the device and as an event, but
+/// not as a `cmd/result`, which core would take as the answer to whatever
+/// device command was waiting.
+pub async fn note_result(
+    s: &Shared,
+    device_id: &str,
+    operation: &str,
+    result: &Result<(), String>,
+) {
+    note_on_device(s, device_id, operation, result).await;
+    result_event(s, device_id, operation, result).await;
+}
+
+/// `last_command_error` on the device, when it changes.
+async fn note_on_device(s: &Shared, device_id: &str, operation: &str, result: &Result<(), String>) {
+    if let Err(e) = result {
         warn!(device_id, operation, error = %e, "Command failed");
     }
     let now = result.as_ref().err().cloned();
@@ -1431,32 +1707,32 @@ pub async fn report(s: &Shared, device_id: &str, operation: &str, result: Result
         before.flatten() != now
     };
     if changed {
-        let _ = s
+        if let Err(e) = s
             .publisher
             .publish_state_partial(device_id, &json!({ "last_command_error": now }))
-            .await;
+            .await
+        {
+            warn!(device_id, error = %e, "Could not say the command's error on the device");
+        }
         // homeCore takes any state as a sign of life; while Z-Wave JS is
         // away, say again that the device is not reachable.
         if !s.client.is_ready() {
-            let _ = s.publisher.publish_availability(device_id, false).await;
+            if let Err(e) = s.publisher.publish_availability(device_id, false).await {
+                warn!(device_id, error = %e, "Could not say the device is unavailable");
+            }
         }
     }
-    // `cmd/result` first: homeCore then ignores this plugin's older
-    // `plugin_command_result` events, which any plugin could send.
-    let said = match &result {
-        Ok(()) => plugin_sdk_rs::CommandResult::ok(),
-        Err(e) => plugin_sdk_rs::CommandResult::failed(error_code(e), e.as_str()),
-    };
-    if let Err(e) = s.publisher.publish_command_result(device_id, &said).await {
-        debug!(device_id, error = %e, "Could not publish the command result");
-    }
+}
+
+/// The `plugin_command_result` event.
+async fn result_event(s: &Shared, device_id: &str, operation: &str, result: &Result<(), String>) {
     let mut payload = json!({
         "plugin_id": s.publisher.plugin_id(),
         "device_id": device_id,
         "operation": operation,
         "success": result.is_ok(),
     });
-    if let Err(e) = &result {
+    if let Err(e) = result {
         payload["error"] = json!(e);
         payload["error_code"] = json!(error_code(e));
     }
@@ -1465,7 +1741,7 @@ pub async fn report(s: &Shared, device_id: &str, operation: &str, result: Result
         .publish_event("plugin_command_result", &payload)
         .await
     {
-        debug!(device_id, error = %e, "Could not publish the command result");
+        warn!(device_id, error = %e, "Could not publish the command result event");
     }
 }
 
@@ -1656,6 +1932,7 @@ mod tests {
                 "cc38_currentvalue",
                 "cc68_mode",
                 "cc99_useridstatus_pk1",
+                "co",
                 "co2_ppm",
                 "contact_open",
                 "door_status",
@@ -1746,6 +2023,14 @@ mod tests {
         assert!(msg.get("options").is_none());
         assert_eq!(msg["valueId"]["propertyKey"], 1);
         assert_eq!(msg["valueId"]["endpoint"], 2);
+        // A setting's property is a number on the wire.
+        let p = translator::Write {
+            command_class: 112,
+            property: "3".into(),
+            property_key: None,
+            ..w
+        };
+        assert_eq!(set_value_msg(4, &p)["valueId"]["property"], 3);
     }
 
     /// M9: only mains-powered nodes are polled at startup — a lock is not.
@@ -1836,5 +2121,340 @@ mod tests {
         );
         assert_eq!(error_code("unknown action \"x\""), "unknown_action");
         assert_eq!(error_code("on: the device did not do it"), "rejected");
+    }
+
+    /// Whether a command was answered (`report` was called for it).
+    fn answered(s: &Shared, device_id: &str) -> Option<Option<String>> {
+        s.last_errors.lock().unwrap().get(device_id).cloned()
+    }
+
+    /// Core settles a device's commands oldest first by their results, so a
+    /// command that gets none leaves the next one's result to settle it. A
+    /// command with nothing to write — only a fade, only a correlation id,
+    /// not even an object — got no result at all.
+    #[test]
+    fn a_command_with_nothing_to_do_is_still_answered() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for (device_id, cmd) in [
+            ("zwave.5", json!({ "transition_ms": 500 })),
+            ("zwave.6", json!({ "correlation_id": "abc" })),
+            ("zwave.7", json!("on")),
+        ] {
+            let s = shared();
+            rt.block_on(execute_command(&s, device_id, &cmd));
+            let said = answered(&s, device_id);
+            assert!(
+                matches!(&said, Some(Some(e)) if error_code(e) == "invalid_params"),
+                "{cmd}: {said:?}"
+            );
+        }
+    }
+
+    /// A node that leaves takes what the plugin remembered of it with it. Its
+    /// alerts stayed: a new device given the same node number had the old
+    /// one's "Overloaded" said on it at its first publish, and nothing it
+    /// reported would ever clear it if it had no Power Management.
+    #[test]
+    fn a_node_that_leaves_takes_its_alerts_with_it() {
+        let s = shared();
+        s.net().nodes.insert(5, node(json!({ "nodeId": 5 })));
+        s.alerts
+            .lock()
+            .unwrap()
+            .insert("zwave.5".into(), vec!["overload".into()]);
+        s.last_errors.lock().unwrap().insert(
+            "zwave.5".into(),
+            Some("on: the device did not do it".into()),
+        );
+        s.recent.lock().unwrap().insert(
+            5,
+            (json!({ "on": true }), vec!["on".into()], Instant::now()),
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _ = rt.block_on(forget_node(&s, 5));
+        assert!(s.net().nodes.is_empty());
+        assert!(s.alerts.lock().unwrap().get("zwave.5").is_none());
+        assert!(s.last_errors.lock().unwrap().get("zwave.5").is_none());
+        assert!(s.recent.lock().unwrap().get(&5).is_none());
+    }
+
+    /// The connection went while the controller was adding a device, so
+    /// "inclusion stopped" never came. The next `start_listening` says what
+    /// the controller is doing now; the status kept saying "including" over
+    /// it for as long as the plugin ran.
+    #[test]
+    fn a_fresh_controller_snapshot_says_what_it_is_doing() {
+        let s = shared();
+        s.net().inclusion = Some("including".into());
+        let answer = json!({ "state": {
+            "controller": { "homeId": 1, "inclusionState": 0 },
+            "nodes": []
+        }});
+        apply_state(&s, &answer).unwrap();
+        let status = s.net().status("ws://x", &s.publisher);
+        assert_eq!(status["controller"]["inclusion"], "idle");
+    }
+
+    fn shared() -> Arc<Shared> {
+        let dir = std::env::temp_dir().join(format!("hc-zwave-bridge-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("plugin.zwave.toml");
+        Shared::new(
+            toml::from_str("").unwrap(),
+            config_path.to_str().unwrap(),
+            DevicePublisher::test_instance("plugin.zwave"),
+            PluginNotices::test_instance(),
+        )
+    }
+
+    /// A node excluded while the plugin was reconnecting (from Z-Wave JS UI,
+    /// say) is absent from the next `start_listening`. It must not stay in
+    /// what the plugin knows of the network: `status` kept listing it, the
+    /// page never offered to remove its device, and `forget_device` refused
+    /// for ever — "it is still in the Z-Wave network".
+    #[test]
+    fn a_node_missing_from_a_new_start_listening_is_no_longer_known() {
+        let s = shared();
+        for id in [5, 7, 9] {
+            s.net().nodes.insert(id, node(json!({ "nodeId": id })));
+        }
+        let answer = json!({ "state": {
+            "controller": { "homeId": 1 },
+            "nodes": [
+                { "nodeId": 5 },
+                // Present, but its header does not parse: kept as it was.
+                { "nodeId": 9, "name": 42 }
+            ]
+        }});
+        let nodes = apply_state(&s, &answer).unwrap();
+        assert_eq!(nodes.len(), 1);
+        let known: Vec<u32> = s.net().nodes.keys().copied().collect();
+        assert_eq!(known, vec![5, 9]);
+    }
+
+    /// A switch node (mains), known to the translator and the network.
+    fn switch_node(s: &Shared, node_id: u32) {
+        let n = node(json!({
+            "nodeId": node_id, "isListening": true,
+            "values": [
+                { "commandClass": 37, "endpoint": 0, "property": "currentValue", "value": false },
+                { "commandClass": 37, "endpoint": 0, "property": "targetValue", "value": false }
+            ]
+        }));
+        s.translator.learn_node(&n);
+        s.net().nodes.insert(node_id, n);
+    }
+
+    /// The next frame sent on a test connection, parsed.
+    async fn next_sent(
+        sent: &mut mpsc::UnboundedReceiver<tokio_tungstenite::tungstenite::Message>,
+    ) -> Value {
+        match tokio::time::timeout(Duration::from_secs(5), sent.recv()).await {
+            Ok(Some(tokio_tungstenite::tungstenite::Message::Text(t))) => {
+                serde_json::from_str(&t).unwrap()
+            }
+            other => panic!("nothing sent: {other:?}"),
+        }
+    }
+
+    /// Commands to one node used to run each on a task of its own, so "on"
+    /// then "off" could reach Z-Wave JS as "off" then "on". Now a node's
+    /// commands go one at a time, in order — and another node's are not held
+    /// up by them.
+    #[tokio::test]
+    async fn a_nodes_commands_go_one_at_a_time_in_the_order_they_came() {
+        let s = shared();
+        switch_node(&s, 5);
+        switch_node(&s, 6);
+        let mut sent = s.client.test_connect();
+        let (tx, rx) = mpsc::channel(8);
+        tokio::spawn(command_intake(s.clone(), rx));
+        for on in [true, false] {
+            tx.send(("zwave.5".into(), json!({ "on": on })))
+                .await
+                .unwrap();
+        }
+        let first = next_sent(&mut sent).await;
+        assert_eq!(
+            (first["nodeId"].as_u64(), first["value"].as_bool()),
+            (Some(5), Some(true))
+        );
+        // The second waits for the first's answer…
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), sent.recv())
+                .await
+                .is_err(),
+            "the second command went before the first was answered"
+        );
+        // …while another node's goes at once.
+        tx.send(("zwave.6".into(), json!({ "on": true })))
+            .await
+            .unwrap();
+        let other = next_sent(&mut sent).await;
+        assert_eq!(other["nodeId"], 6);
+        s.client.test_answer(
+            first["messageId"].as_str().unwrap(),
+            Ok(json!({ "result": { "status": 255 } })),
+        );
+        let second = next_sent(&mut sent).await;
+        assert_eq!(
+            (second["nodeId"].as_u64(), second["value"].as_bool()),
+            (Some(5), Some(false))
+        );
+    }
+
+    /// A v1 alarm's type and level pair in either order; a half left over
+    /// from an earlier report is never paired with this one's.
+    #[test]
+    fn v1_alarm_halves_pair_in_either_order_and_never_across_reports() {
+        let mut held = HashMap::new();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // Type, then level.
+        assert_eq!(v1_pair(&mut held, 4, true, 19, at(0)), None);
+        assert_eq!(v1_pair(&mut held, 4, false, 2, at(5)), Some((19, 2)));
+        // Level, then type: it used to be lost.
+        assert_eq!(v1_pair(&mut held, 4, false, 3, at(100)), None);
+        assert_eq!(v1_pair(&mut held, 4, true, 19, at(105)), Some((19, 3)));
+        // A type whose level never came is not this report's.
+        assert_eq!(v1_pair(&mut held, 4, true, 21, at(200)), None);
+        assert_eq!(v1_pair(&mut held, 4, false, 5, at(10_000)), None);
+        assert_eq!(v1_pair(&mut held, 4, true, 18, at(10_002)), Some((18, 5)));
+        // Nodes don't mix.
+        assert_eq!(v1_pair(&mut held, 4, true, 19, at(20_000)), None);
+        assert_eq!(v1_pair(&mut held, 7, false, 1, at(20_001)), None);
+        assert_eq!(v1_pair(&mut held, 4, false, 2, at(20_002)), Some((19, 2)));
+    }
+
+    /// A lock that sends a Notification event and a v1 alarm for the same
+    /// thing says it once.
+    #[test]
+    fn a_v1_alarm_the_notification_event_said_is_not_said_again() {
+        let paired = Instant::now() + Duration::from_secs(10);
+        assert!(!said_by_notification(None, paired));
+        assert!(said_by_notification(Some(paired), paired));
+        assert!(said_by_notification(
+            Some(paired - Duration::from_secs(1)),
+            paired
+        ));
+        assert!(said_by_notification(
+            Some(paired + Duration::from_secs(1)),
+            paired
+        ));
+        assert!(!said_by_notification(
+            Some(paired - Duration::from_secs(9)),
+            paired
+        ));
+    }
+
+    /// An unsupervised write ("success" from the controller only) is
+    /// checked against the device. A switch already reporting what was asked
+    /// for is taken without asking; a thermostat that says another mode when
+    /// asked fails the command, with what it says.
+    #[tokio::test]
+    async fn an_unsupervised_write_is_checked_against_the_device() {
+        let s = shared();
+        switch_node(&s, 5);
+        s.net().nodes.get_mut(&5).unwrap().upsert_value(NodeValue {
+            command_class: 37,
+            endpoint: 0,
+            property: "currentValue".into(),
+            property_key: None,
+            value: Some(json!(true)),
+            metadata: None,
+        });
+        let mut sent = s.client.test_connect();
+        let on = translator::Write {
+            command_class: 37,
+            endpoint: 0,
+            property: "targetValue".into(),
+            property_key: None,
+            value: json!(true),
+            options: None,
+            attribute: "on".into(),
+        };
+        let s2 = s.clone();
+        let task = tokio::spawn(async move { set_value(&s2, 5, &on).await });
+        let msg = next_sent(&mut sent).await;
+        s.client.test_answer(
+            msg["messageId"].as_str().unwrap(),
+            Ok(json!({ "result": { "status": 254 } })),
+        );
+        assert_eq!(task.await.unwrap(), Ok(()));
+        assert!(sent.try_recv().is_err(), "nothing more was asked");
+
+        // A mode: zwave-js shows the new one either way, so the device is
+        // asked — and says it is still heating.
+        let mode = translator::Write {
+            command_class: 64,
+            endpoint: 0,
+            property: "mode".into(),
+            property_key: None,
+            value: json!(2),
+            options: None,
+            attribute: "hvac_mode".into(),
+        };
+        let s2 = s.clone();
+        let task = tokio::spawn(async move { set_value(&s2, 5, &mode).await });
+        let msg = next_sent(&mut sent).await;
+        s.client.test_answer(
+            msg["messageId"].as_str().unwrap(),
+            Ok(json!({ "result": { "status": 254 } })),
+        );
+        let poll = next_sent(&mut sent).await;
+        assert_eq!(poll["command"], "node.poll_value");
+        assert_eq!(poll["valueId"]["property"], "mode");
+        s.client.test_answer(
+            poll["messageId"].as_str().unwrap(),
+            Ok(json!({ "value": 1 })),
+        );
+        let e = task.await.unwrap().unwrap_err();
+        assert!(e.contains("did not take it") && e.contains('1'), "{e}");
+
+        // Supervised: the device said so itself, nothing is asked.
+        let mode = translator::Write {
+            command_class: 64,
+            endpoint: 0,
+            property: "mode".into(),
+            property_key: None,
+            value: json!(2),
+            options: None,
+            attribute: "hvac_mode".into(),
+        };
+        let s2 = s.clone();
+        let task = tokio::spawn(async move { set_value(&s2, 5, &mode).await });
+        let msg = next_sent(&mut sent).await;
+        s.client.test_answer(
+            msg["messageId"].as_str().unwrap(),
+            Ok(json!({ "result": { "status": 255 } })),
+        );
+        assert_eq!(task.await.unwrap(), Ok(()));
+        assert!(sent.try_recv().is_err(), "nothing more was asked");
+    }
+
+    /// A command for a device that is not this network's is answered, not
+    /// dropped.
+    #[tokio::test]
+    async fn a_command_for_a_device_not_ours_is_answered() {
+        let s = shared();
+        let (tx, rx) = mpsc::channel(8);
+        tokio::spawn(command_intake(s.clone(), rx));
+        tx.send(("zwave.046".into(), json!({ "on": true })))
+            .await
+            .unwrap();
+        for _ in 0..50 {
+            if answered(&s, "zwave.046").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let said = answered(&s, "zwave.046").flatten().unwrap();
+        assert_eq!(error_code(&said), "unknown_device");
     }
 }

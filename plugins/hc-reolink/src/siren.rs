@@ -56,19 +56,22 @@ pub enum Want {
 pub fn want(payload: &Value, default_times: u32) -> Result<Option<Want>> {
     match payload.get("action").and_then(Value::as_str) {
         Some("sound") => {
-            let n = payload["times"]
-                .as_u64()
-                .map_or(default_times, |n| n.min(u32::MAX as u64) as u32);
+            let n = match payload.get("times").filter(|t| !t.is_null()) {
+                None => default_times,
+                Some(t) => match t.as_u64() {
+                    Some(n) => n.min(u32::MAX as u64) as u32,
+                    None => bail!("`times` takes a number, not {t}"),
+                },
+            };
             Ok(Some(Want::Times(n.clamp(TIMES.0, TIMES.1))))
         }
         Some(other) => bail!("unknown action: {other}"),
-        None => Ok(payload.get("on").and_then(Value::as_bool).map(|on| {
-            if on {
-                Want::On
-            } else {
-                Want::Off
-            }
-        })),
+        None => match payload.get("on") {
+            Some(Value::Bool(true)) => Ok(Some(Want::On)),
+            Some(Value::Bool(false)) => Ok(Some(Want::Off)),
+            Some(v) => bail!("`on` takes true or false, not {v}"),
+            None => bail!("a siren takes `on` or the `sound` action"),
+        },
     }
 }
 
@@ -234,7 +237,11 @@ impl Sirens {
             .and_then(|r| r.ends)
             .is_some_and(|e| Instant::now() < e);
         if playing_times {
-            let _ = host.api.one(api::siren_manual(channel, true)).await;
+            // A timed run stops only from manual; if this fails, the stop
+            // below may leave it sounding, which the log should say.
+            if let Err(e) = host.api.one(api::siren_manual(channel, true)).await {
+                warn!(device, error = %e, "couldn't switch a timed siren to manual before stopping it");
+            }
         }
         host.api.one(api::siren_manual(channel, false)).await?;
         self.runs.lock().expect("sirens").remove(device);
@@ -361,8 +368,27 @@ mod tests {
             want(&json!({ "action": "sound", "times": 500 }), 3).unwrap(),
             Some(Want::Times(10))
         );
-        assert_eq!(want(&json!({ "brightness_pct": 5 }), 3).unwrap(), None);
         assert!(want(&json!({ "action": "dance" }), 3).is_err());
+    }
+
+    /// A command a siren can't take fails, saying why, rather than passing
+    /// as done with nothing sounded or stopped.
+    #[test]
+    fn what_a_siren_cant_take_is_refused() {
+        for bad in [
+            json!({ "brightness_pct": 5 }),
+            json!({ "on": "yes" }),
+            json!({ "on": 1 }),
+            json!({ "action": "sound", "times": "lots" }),
+            json!({}),
+        ] {
+            assert!(want(&bad, 3).is_err(), "{bad}");
+        }
+        // homeCore's own key is not a word.
+        assert_eq!(
+            want(&json!({ "on": true, "_hc": {} }), 3).unwrap(),
+            Some(Want::On)
+        );
     }
 
     #[test]

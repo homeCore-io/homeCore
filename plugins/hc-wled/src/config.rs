@@ -443,7 +443,13 @@ pub mod devices {
     use toml_edit::{value, ArrayOfTables, DocumentMut, Item, Table};
 
     fn load(path: &str) -> Result<DocumentMut> {
-        let text = std::fs::read_to_string(path).unwrap_or_default();
+        // No file yet is an empty one. One that can't be read is an error:
+        // read as empty, saving would replace it with only the change.
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e).with_context(|| format!("reading {path}")),
+        };
         text.parse::<DocumentMut>()
             .with_context(|| format!("parsing {path}"))
     }
@@ -572,6 +578,23 @@ pub mod devices {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_config_that_cant_be_read_is_never_replaced() {
+            let dir = tempfile::tempdir().unwrap();
+            // A folder where the file should be: it exists but can't be read.
+            let path = dir.path().join("config.toml");
+            std::fs::create_dir(&path).unwrap();
+            let path = path.to_str().unwrap();
+            assert!(add(path, "wled_x", "192.168.1.80", "X", None).is_err());
+            assert!(std::path::Path::new(path).is_dir());
+            // No file yet: the first controller makes one.
+            let fresh = dir.path().join("new.toml");
+            add(fresh.to_str().unwrap(), "wled_x", "192.168.1.80", "X", None).unwrap();
+            assert!(std::fs::read_to_string(&fresh)
+                .unwrap()
+                .contains("192.168.1.80"));
+        }
 
         #[test]
         fn a_controller_is_added_moved_and_removed_and_the_rest_is_kept() {

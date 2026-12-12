@@ -32,6 +32,16 @@ pub struct SyncConfig {
     pub publish_entertainment_configurations: bool,
 }
 
+/// A device's schema could not be sent (too big for the broker, broker
+/// away): said, not dropped. Not a reason to stop reading the bridge — the
+/// device's state still goes out — so it is not passed on. *Refresh devices*
+/// says every schema again.
+fn said_schema(device_id: &str, said: anyhow::Result<()>) {
+    if let Err(e) = said {
+        warn!(device_id, error = %format!("{e:#}"), "Could not send a Hue device's schema to homeCore; Refresh devices sends it again");
+    }
+}
+
 pub async fn refresh_bridge_state(
     publisher: &DevicePublisher,
     registry: &mut HueRegistry,
@@ -122,7 +132,10 @@ pub async fn refresh_bridge_state(
             bridge_device.and_then(|d| resources.update_state(d)),
         );
         registry.set_rooms(&target.bridge_id, api.rooms(&resources));
-        registry.set_button_labels(crate::hue::api::button_labels(&resources));
+        registry.set_button_labels(
+            &target.bridge_id,
+            crate::hue::api::button_labels(&resources),
+        );
     }
     debug!(device_id, "Hue bridge state refreshed");
 
@@ -168,10 +181,12 @@ pub async fn refresh_bridge_state(
                     &light_schema,
                     translator::light_actions(light),
                 );
-                publisher
-                    .register_device_schema_json(&light.device_id, &with)
-                    .await
-                    .ok();
+                said_schema(
+                    &light.device_id,
+                    publisher
+                        .register_device_schema_json(&light.device_id, &with)
+                        .await,
+                );
                 debug!(device_id = %light.device_id, name = %light.name, "Registered Hue light device");
             }
 
@@ -218,7 +233,7 @@ pub async fn refresh_bridge_state(
                 }
                 published_group_ids.insert(group.device_id.clone());
 
-                if registry.ensure_group(&group) {
+                if group_registration_due(registry, &group) {
                     publisher
                         .register_device_detailed(
                             &group.device_id,
@@ -233,13 +248,13 @@ pub async fn refresh_bridge_state(
                         )
                         .await?;
                     publisher.subscribe_commands(&group.device_id).await?;
-                    publisher
+                    let said = publisher
                         .register_device_schema_json(
                             &group.device_id,
                             &translator::group_schema(&group),
                         )
-                        .await
-                        .ok();
+                        .await;
+                    said_schema(&group.device_id, said);
                     debug!(device_id = %group.device_id, name = %group.name, "Registered Hue grouped-light device");
                 }
 
@@ -284,22 +299,22 @@ pub async fn refresh_bridge_state(
                     )
                     .await?;
                 publisher.subscribe_commands(&scene.device_id).await?;
-                publisher
+                let said = publisher
                     .register_device_schema_json(
                         &scene.device_id,
                         &translator::scene_schema_for(&scene),
                     )
-                    .await
-                    .ok();
+                    .await;
+                said_schema(&scene.device_id, said);
                 debug!(device_id = %scene.device_id, name = %scene.name, "Registered Hue scene device");
             } else if registry.scene_status_support_changed(&scene) {
-                publisher
+                let said = publisher
                     .register_device_schema_json(
                         &scene.device_id,
                         &translator::scene_schema_for(&scene),
                     )
-                    .await
-                    .ok();
+                    .await;
+                said_schema(&scene.device_id, said);
             }
 
             publisher
@@ -363,11 +378,19 @@ pub async fn refresh_bridge_state(
                 stale_publish_ids.insert(previous_publish_device_id);
             }
 
-            if (upsert.newly_seen || binding_changed)
+            let registration = aux_registration_specs.get(&publish_device_id);
+            let renamed = aux_renamed(
+                registry,
+                &publish_device_id,
+                registration
+                    .map(|spec| spec.name.as_str())
+                    .unwrap_or(aux.name.as_str()),
+                aux.area.as_deref(),
+            );
+            if (upsert.newly_seen || binding_changed || renamed)
                 && registered_publish_ids.insert(publish_device_id.clone())
                 && !registry.is_primary_device_id(&publish_device_id)
             {
-                let registration = aux_registration_specs.get(&publish_device_id);
                 publisher
                     .register_device_detailed(
                         &publish_device_id,
@@ -390,6 +413,9 @@ pub async fn refresh_bridge_state(
                             .as_ref(),
                     )
                     .await?;
+                // A registration can put core's catalog schema for the type
+                // in place of this one's: say it again below.
+                registry.forget_aux_schema(&publish_device_id);
                 debug!(device_id = %publish_device_id, name = %aux.name, kind = %aux.resource_type, "Registered Hue auxiliary device");
             }
 
@@ -532,6 +558,26 @@ fn previously(previous_id: String) -> DeviceHardware {
     DeviceHardware::new().previously(previous_id)
 }
 
+/// Whether a room's or zone's grouped light is to be registered: first seen,
+/// or renamed or moved since it was.
+fn group_registration_due(registry: &mut HueRegistry, group: &HueGroupedLight) -> bool {
+    let renamed = registry.renamed(&group.device_id, &group.name, group.area.as_deref());
+    registry.ensure_group(group) || renamed
+}
+
+/// Whether a sensor or switch was renamed, or moved to another room, since
+/// it was registered. A light, room or scene it is compacted onto answers
+/// for itself.
+fn aux_renamed(
+    registry: &mut HueRegistry,
+    publish_device_id: &str,
+    name: &str,
+    area: Option<&str>,
+) -> bool {
+    !registry.is_primary_device_id(publish_device_id)
+        && registry.renamed(publish_device_id, name, area)
+}
+
 /// A light's full state with the scene it shows, if any.
 fn with_showing(registry: &mut HueRegistry, light: &crate::hue::models::HueLight) -> Value {
     let mut state = translator::light_state(light);
@@ -643,15 +689,134 @@ pub async fn apply_eventstream_update(
         });
     }
 
-    if applied_any {
-        Ok(EventApplyOutcome::Applied)
-    } else if let Some(reason) = refresh_reason {
+    // A refresh asked for by any event of the batch is still owed when
+    // another's patch was applied.
+    if let Some(reason) = refresh_reason {
         Ok(EventApplyOutcome::NeedsRefresh { reason })
+    } else if applied_any {
+        Ok(EventApplyOutcome::Applied)
     } else {
         Ok(EventApplyOutcome::Ignored {
             reason: ignored_reason.unwrap_or_else(|| "empty_event_payload".to_string()),
         })
     }
+}
+
+/// The state patch a light's event says: only what it carries, in
+/// homeCore's names and units.
+fn light_event_patch(item: &Value) -> serde_json::Map<String, Value> {
+    let mut patch = serde_json::Map::new();
+    if let Some(on) = item
+        .get("on")
+        .and_then(|o| o.get("on"))
+        .and_then(|v| v.as_bool())
+    {
+        patch.insert("on".to_string(), json!(on));
+    }
+    if let Some(brightness) = item
+        .get("dimming")
+        .and_then(|d| d.get("brightness"))
+        .and_then(|v| v.as_f64())
+    {
+        patch.insert(
+            "brightness_pct".to_string(),
+            json!(translator::published_brightness(brightness)),
+        );
+    }
+    // What is showing now: a temperature set says so with a
+    // valid mirek; a colour set invalidates it.
+    let mirek_valid = item
+        .get("color_temperature")
+        .and_then(|ct| ct.get("mirek_valid"))
+        .and_then(|v| v.as_bool());
+    // `color_temp` in kelvin; mirek stops at this edge. A
+    // mirek the bridge marks invalid (it sends one while a
+    // colour shows) or one outside any light's range is
+    // ignored rather than published as a temperature.
+    if let Some(kelvin) = item
+        .get("color_temperature")
+        .filter(|_| mirek_valid != Some(false))
+        .and_then(|ct| ct.get("mirek"))
+        .and_then(|v| v.as_u64())
+        .and_then(translator::kelvin_from_event_mirek)
+    {
+        patch.insert("color_temp".to_string(), json!(kelvin));
+    }
+    match mirek_valid {
+        Some(true) => {
+            patch.insert("color_mode".to_string(), json!("color_temp"));
+        }
+        Some(false) => {
+            // No white is showing any more. Left alone, the
+            // last one stayed in the state beside the new
+            // colour, and anything reading `color_temp` saw a
+            // temperature the lamp no longer has; a full
+            // read already leaves it out.
+            patch.insert("color_temp".to_string(), Value::Null);
+            if item.get("color").is_some() {
+                patch.insert("color_mode".to_string(), json!("color"));
+            }
+        }
+        None => {}
+    }
+    if item
+        .get("gradient")
+        .and_then(|g| g.get("points"))
+        .and_then(|p| p.as_array())
+        .is_some_and(|p| p.len() > 1)
+    {
+        patch.insert("color_mode".to_string(), json!("gradient"));
+    }
+    if let Some((x, y)) = item.get("color").and_then(|c| c.get("xy")).and_then(|xy| {
+        let x = xy.get("x")?.as_f64()?;
+        let y = xy.get("y")?.as_f64()?;
+        Some((x, y))
+    }) {
+        patch.insert("color_xy".to_string(), json!({ "x": x, "y": y }));
+    }
+    if let Some(effect) = item
+        .get("effects_v2")
+        .and_then(|e| e.get("status"))
+        .and_then(|s| s.get("effect"))
+        .or_else(|| item.get("effects").and_then(|e| e.get("status")))
+        .or_else(|| item.get("effects").and_then(|e| e.get("effect")))
+        .and_then(|v| v.as_str())
+    {
+        patch.insert("effect".to_string(), json!(effect));
+    }
+    if let Some(speed) = item
+        .get("dynamics")
+        .and_then(|d| d.get("speed"))
+        .and_then(|v| v.as_f64())
+    {
+        patch.insert("dynamic_speed".to_string(), json!(speed));
+    }
+    if let Some(status) = item
+        .get("dynamics")
+        .and_then(|d| d.get("status"))
+        .and_then(|v| v.as_str())
+    {
+        patch.insert("dynamic_status".to_string(), json!(status));
+    }
+    if let Some(points) = item
+        .get("gradient")
+        .and_then(|g| g.get("points"))
+        .and_then(|v| v.as_array())
+    {
+        let gradient_points = points
+            .iter()
+            .filter_map(|point| {
+                let xy = point.get("color")?.get("xy")?;
+                let x = xy.get("x")?.as_f64()?;
+                let y = xy.get("y")?.as_f64()?;
+                Some(json!({ "x": x, "y": y }))
+            })
+            .collect::<Vec<_>>();
+        if !gradient_points.is_empty() {
+            patch.insert("gradient_points".to_string(), Value::Array(gradient_points));
+        }
+    }
+    patch
 }
 
 async fn apply_event_item(
@@ -706,115 +871,7 @@ async fn apply_event_item(
                 saw_known_type = true;
                 if let Some(device_id) = registry.find_light_device_id(bridge_id, rid) {
                     applied = true;
-                    let mut patch = serde_json::Map::new();
-                    if let Some(on) = item
-                        .get("on")
-                        .and_then(|o| o.get("on"))
-                        .and_then(|v| v.as_bool())
-                    {
-                        patch.insert("on".to_string(), json!(on));
-                    }
-                    if let Some(brightness) = item
-                        .get("dimming")
-                        .and_then(|d| d.get("brightness"))
-                        .and_then(|v| v.as_f64())
-                    {
-                        patch.insert(
-                            "brightness_pct".to_string(),
-                            json!(translator::published_brightness(brightness)),
-                        );
-                    }
-                    // What is showing now: a temperature set says so with a
-                    // valid mirek; a colour set invalidates it.
-                    let mirek_valid = item
-                        .get("color_temperature")
-                        .and_then(|ct| ct.get("mirek_valid"))
-                        .and_then(|v| v.as_bool());
-                    // `color_temp` in kelvin; mirek stops at this edge. A
-                    // mirek the bridge marks invalid (it sends one while a
-                    // colour shows) or one outside any light's range is
-                    // ignored rather than published as a temperature.
-                    if let Some(kelvin) = item
-                        .get("color_temperature")
-                        .filter(|_| mirek_valid != Some(false))
-                        .and_then(|ct| ct.get("mirek"))
-                        .and_then(|v| v.as_u64())
-                        .and_then(translator::kelvin_from_event_mirek)
-                    {
-                        patch.insert("color_temp".to_string(), json!(kelvin));
-                    }
-                    match mirek_valid {
-                        Some(true) => {
-                            patch.insert("color_mode".to_string(), json!("color_temp"));
-                        }
-                        Some(false) if item.get("color").is_some() => {
-                            patch.insert("color_mode".to_string(), json!("color"));
-                        }
-                        _ => {}
-                    }
-                    if item
-                        .get("gradient")
-                        .and_then(|g| g.get("points"))
-                        .and_then(|p| p.as_array())
-                        .is_some_and(|p| p.len() > 1)
-                    {
-                        patch.insert("color_mode".to_string(), json!("gradient"));
-                    }
-                    if let Some((x, y)) =
-                        item.get("color").and_then(|c| c.get("xy")).and_then(|xy| {
-                            let x = xy.get("x")?.as_f64()?;
-                            let y = xy.get("y")?.as_f64()?;
-                            Some((x, y))
-                        })
-                    {
-                        patch.insert("color_xy".to_string(), json!({ "x": x, "y": y }));
-                    }
-                    if let Some(effect) = item
-                        .get("effects_v2")
-                        .and_then(|e| e.get("status"))
-                        .and_then(|s| s.get("effect"))
-                        .or_else(|| item.get("effects").and_then(|e| e.get("status")))
-                        .or_else(|| item.get("effects").and_then(|e| e.get("effect")))
-                        .and_then(|v| v.as_str())
-                    {
-                        patch.insert("effect".to_string(), json!(effect));
-                    }
-                    if let Some(speed) = item
-                        .get("dynamics")
-                        .and_then(|d| d.get("speed"))
-                        .and_then(|v| v.as_f64())
-                    {
-                        patch.insert("dynamic_speed".to_string(), json!(speed));
-                    }
-                    if let Some(status) = item
-                        .get("dynamics")
-                        .and_then(|d| d.get("status"))
-                        .and_then(|v| v.as_str())
-                    {
-                        patch.insert("dynamic_status".to_string(), json!(status));
-                    }
-                    if let Some(points) = item
-                        .get("gradient")
-                        .and_then(|g| g.get("points"))
-                        .and_then(|v| v.as_array())
-                    {
-                        let gradient_points = points
-                            .iter()
-                            .filter_map(|point| {
-                                let xy = point.get("color")?.get("xy")?;
-                                let x = xy.get("x")?.as_f64()?;
-                                let y = xy.get("y")?.as_f64()?;
-                                Some(json!({ "x": x, "y": y }))
-                            })
-                            .collect::<Vec<_>>();
-                        if !gradient_points.is_empty() {
-                            patch.insert(
-                                "gradient_points".to_string(),
-                                Value::Array(gradient_points),
-                            );
-                        }
-                    }
-
+                    let patch = light_event_patch(item);
                     if !patch.is_empty() {
                         publisher
                             .publish_state_partial(&device_id, &Value::Object(patch))
@@ -890,11 +947,12 @@ async fn apply_event_item(
                     // in the Hue app sends the scene's new actions too.
                     let changes = registry
                         .scene_matcher_mut(bridge_id)
-                        .map(|m| m.on_scene_event(rid, item))
+                        .map(|m| m.on_scene_event(bridge_id, rid, item))
+                        // No matcher yet: this bridge's scenes have not been
+                        // read, and that first read says what this would.
                         .unwrap_or_default();
                     if let Some(actions) = &changes.actions {
-                        let lights: Vec<Value> =
-                            actions.iter().map(translator::scene_light_entry).collect();
+                        let lights = translator::scene_light_entries(actions);
                         publisher
                             .publish_state_partial(&device_id, &json!({ "lights": lights }))
                             .await?;
@@ -1347,6 +1405,13 @@ fn insert_motion_patch(attrs: &mut serde_json::Map<String, Value>, item: &Value)
         .and_then(|v| v.as_u64())
     {
         attrs.insert("motion_sensitivity".to_string(), json!(v));
+    }
+    if let Some(v) = item
+        .get("sensitivity")
+        .and_then(|s| s.get("sensitivity_max"))
+        .and_then(|v| v.as_u64())
+    {
+        attrs.insert("motion_sensitivity_max".to_string(), json!(v));
     }
 }
 
@@ -2056,6 +2121,30 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn a_colour_set_clears_the_white_it_replaced() {
+        let to_colour = light_event_patch(&json!({
+            "type": "light", "id": "l1",
+            "color": { "xy": { "x": 0.6, "y": 0.3 } },
+            "color_temperature": { "mirek": 366, "mirek_valid": false }
+        }));
+        assert_eq!(to_colour.get("color_temp"), Some(&Value::Null));
+        assert_eq!(to_colour["color_mode"], json!("color"));
+
+        let to_white = light_event_patch(&json!({
+            "type": "light", "id": "l1",
+            "color_temperature": { "mirek": 366, "mirek_valid": true }
+        }));
+        assert_eq!(to_white["color_temp"], json!(2732));
+        assert_eq!(to_white["color_mode"], json!("color_temp"));
+
+        // An event that says nothing about colour leaves it alone.
+        let dim = light_event_patch(&json!({
+            "type": "light", "id": "l1", "dimming": { "brightness": 40.0 }
+        }));
+        assert!(!dim.contains_key("color_temp"));
+    }
+
     #[tokio::test]
     async fn ignores_known_event_type_without_registered_device() {
         let publisher = dummy_publisher();
@@ -2111,6 +2200,99 @@ mod tests {
             outcome,
             EventApplyOutcome::Ignored {
                 reason: "recognized_no_patch_or_device".to_string()
+            }
+        );
+    }
+
+    /// A room renamed in the Hue app is registered again under its new name
+    /// and area, as a light or a scene is. It kept the old one until the
+    /// plugin restarted.
+    #[test]
+    fn a_renamed_room_is_registered_again() {
+        let mut registry = HueRegistry::default();
+        let mut group = crate::hue::models::HueGroupedLight::sample();
+        assert!(group_registration_due(&mut registry, &group), "first seen");
+        assert!(!group_registration_due(&mut registry, &group), "unchanged");
+        group.name = "Lounge".into();
+        group.area = Some("lounge".into());
+        assert!(group_registration_due(&mut registry, &group), "renamed");
+        assert!(!group_registration_due(&mut registry, &group), "said once");
+    }
+
+    /// A sensor renamed or moved to another room in the Hue app is registered
+    /// again. A facet compacted onto a light never speaks for the light.
+    #[test]
+    fn a_renamed_sensor_is_registered_again_but_never_renames_a_light() {
+        let mut registry = HueRegistry::default();
+        let sensor = "hue.b1_m1";
+        assert!(!aux_renamed(
+            &mut registry,
+            sensor,
+            "Hall sensor",
+            Some("hall")
+        ));
+        assert!(!aux_renamed(
+            &mut registry,
+            sensor,
+            "Hall sensor",
+            Some("hall")
+        ));
+        assert!(aux_renamed(
+            &mut registry,
+            sensor,
+            "Hall sensor",
+            Some("landing")
+        ));
+        assert!(aux_renamed(
+            &mut registry,
+            sensor,
+            "Landing sensor",
+            Some("landing")
+        ));
+        assert!(!aux_renamed(
+            &mut registry,
+            sensor,
+            "Landing sensor",
+            Some("landing")
+        ));
+
+        let light = crate::hue::models::HueLight::sample();
+        registry.ensure_light(&light);
+        registry.renamed(&light.device_id, &light.name, light.area.as_deref());
+        assert!(!aux_renamed(
+            &mut registry,
+            &light.device_id,
+            "Battery",
+            None
+        ));
+        assert!(
+            !registry.renamed(&light.device_id, &light.name, light.area.as_deref()),
+            "the light's own name is left as it was"
+        );
+    }
+
+    /// The bridge sends several events in one message. A lamp deleted (or a
+    /// scene added, or a room renamed) next to a light's update still needs
+    /// the bridge read: the light's patch being applied used to swallow the
+    /// refresh, and the change waited for the next resync.
+    #[tokio::test]
+    async fn a_refresh_asked_for_in_a_batch_is_not_lost_to_an_applied_event() {
+        let publisher = dummy_publisher();
+        let mut registry = HueRegistry::default();
+        registry.ensure_light(&crate::hue::models::HueLight::sample());
+        let payload = json!([
+            { "type": "update", "data": [ { "type": "light", "id": "l1" } ] },
+            { "type": "delete", "data": [ { "type": "light", "id": "l2" } ] }
+        ]);
+
+        let outcome = apply_eventstream_update(&publisher, &mut registry, "b1", &payload)
+            .await
+            .expect("eventstream update");
+
+        assert_eq!(
+            outcome,
+            EventApplyOutcome::NeedsRefresh {
+                reason: "resource_delete".to_string()
             }
         );
     }

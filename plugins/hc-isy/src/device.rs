@@ -956,6 +956,53 @@ fn level_cmd(level: u32) -> IsyCmd {
     }
 }
 
+/// The setpoints taken, °C. A number above it is almost certainly °F — 68
+/// would be written as 154 °F and run the heat without end — so it is
+/// refused rather than obeyed.
+pub const SETPOINT_RANGE: std::ops::RangeInclusive<f64> = -40.0..=45.0;
+
+/// Why a thermostat command can't be used, if it can't: a mode it hasn't
+/// got, a setpoint outside [`SETPOINT_RANGE`], or heat above cool.
+pub fn thermostat_problem(payload: &Value) -> Option<String> {
+    for (name, takes) in [
+        (
+            "hvac_mode",
+            &["off", "heat", "cool", "auto", "fan_only"][..],
+        ),
+        ("fan_mode", &["auto", "on"][..]),
+    ] {
+        if let Some(v) = payload.get(name) {
+            if !v.as_str().is_some_and(|s| takes.contains(&s)) {
+                return Some(format!("{name} {v} isn't one of {}", takes.join(", ")));
+            }
+        }
+    }
+    let num = |names: &[&str]| names.iter().find_map(|n| payload.get(*n)?.as_f64());
+    let heat = num(&["heat_setpoint", "target_temp_heat"]);
+    let cool = num(&["cool_setpoint", "target_temp_cool"]);
+    for (name, v) in [("heat_setpoint", heat), ("cool_setpoint", cool)] {
+        let Some(v) = v.filter(|v| !SETPOINT_RANGE.contains(v)) else {
+            continue;
+        };
+        let f = if (46.0..=110.0).contains(&v) {
+            format!(" ({v} °F is {} °C; setpoints are °C)", f_to_c(v))
+        } else {
+            String::new()
+        };
+        return Some(format!(
+            "{name} {v} is outside {} to {} °C{f}",
+            SETPOINT_RANGE.start(),
+            SETPOINT_RANGE.end()
+        ));
+    }
+    match (heat, cool) {
+        (Some(h), Some(c)) if h > c => Some(format!(
+            "heat_setpoint {h} °C is above cool_setpoint {c} °C"
+        )),
+        _ => None,
+    }
+}
+
 /// Translate a homeCore command JSON payload into one or more ISY commands.
 ///
 /// Most device types produce a single command. Thermostats can produce

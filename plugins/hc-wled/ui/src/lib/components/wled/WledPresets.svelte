@@ -113,14 +113,17 @@
 		const r = await runAction(wledId(), 'backup', { device_id: id });
 		if (!r.ok) return void (message = r.error);
 		if (r.data.kind !== 'reply') return;
-		const doc = (r.data.reply as { backup?: unknown }).backup;
+		const reply = r.data.reply as { backup?: unknown; not_kept?: string };
+		const doc = reply.backup;
 		const blob = new Blob([JSON.stringify(doc, null, 2)], { type: 'application/json' });
 		const a = document.createElement('a');
 		a.href = URL.createObjectURL(blob);
 		a.download = `${id}-presets-${new Date().toISOString().slice(0, 10)}.json`;
 		a.click();
 		URL.revokeObjectURL(a.href);
-		message = 'Backed up — and kept with the plugin too.';
+		message = reply.not_kept
+			? `Backed up to this download, but the plugin couldn't keep a copy: ${reply.not_kept}`
+			: 'Backed up — and kept with the plugin too.';
 	}
 	async function restore(file: File) {
 		let doc: unknown;

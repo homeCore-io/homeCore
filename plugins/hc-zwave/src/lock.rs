@@ -24,7 +24,7 @@
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// What happened at the lock.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,37 +186,76 @@ pub fn valid_code(code: &str) -> bool {
 // Who each code is for
 // ---------------------------------------------------------------------------
 
+type Names = BTreeMap<u32, BTreeMap<u32, String>>;
+
 /// Names by node and slot, kept on disk. Never codes.
+///
+/// Read once at startup (off the runtime: see `main`) and written on a
+/// blocking thread each time a name changes, never on the runtime's own.
+/// A file that can't be read is set aside, not overwritten, and said
+/// ([`CodeNames::problem`]); a write that fails is said to whoever changed
+/// the name.
 pub struct CodeNames {
     path: Option<PathBuf>,
-    names: Mutex<BTreeMap<u32, BTreeMap<u32, String>>>,
+    names: Arc<Mutex<Names>>,
+    /// One write at a time, each of the names as they are when it runs.
+    writing: Arc<Mutex<()>>,
+    /// Why the file could not be read at startup, if it could not.
+    problem: Option<String>,
 }
 
 impl CodeNames {
-    /// Load from `path` (missing is empty).
+    /// Load from `path` (missing is empty). Blocking: call it off the
+    /// runtime.
     pub fn load(path: PathBuf) -> Self {
-        let names = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| {
-                serde_json::from_str::<BTreeMap<String, BTreeMap<String, String>>>(&s).ok()
-            })
-            .map(|m| {
-                m.into_iter()
-                    .filter_map(|(node, slots)| {
-                        let node: u32 = node.parse().ok()?;
-                        let slots = slots
-                            .into_iter()
-                            .filter_map(|(slot, name)| Some((slot.parse().ok()?, name)))
-                            .collect();
-                        Some((node, slots))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let (names, problem) = match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                match serde_json::from_str::<BTreeMap<String, BTreeMap<String, String>>>(&text) {
+                    Ok(m) => (parse_names(m), None),
+                    Err(e) => {
+                        // Set aside, so the next save does not overwrite the
+                        // names it still holds.
+                        let aside = path.with_extension("json.unreadable");
+                        let moved = std::fs::rename(&path, &aside);
+                        let why = match moved {
+                            Ok(()) => format!(
+                            "{} could not be read ({e}); it was moved to {} and the code names \
+                             start empty",
+                            path.display(),
+                            aside.display()
+                        ),
+                            Err(m) => format!(
+                            "{} could not be read ({e}), nor moved aside ({m}); the code names \
+                             start empty",
+                            path.display()
+                        ),
+                        };
+                        tracing::error!(problem = %why, "Code names");
+                        (Names::new(), Some(why))
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Names::new(), None),
+            Err(e) => {
+                let why = format!(
+                    "{} could not be read ({e}); the code names start empty",
+                    path.display()
+                );
+                tracing::error!(problem = %why, "Code names");
+                (Names::new(), Some(why))
+            }
+        };
         Self {
             path: Some(path),
-            names: Mutex::new(names),
+            names: Arc::new(Mutex::new(names)),
+            writing: Arc::new(Mutex::new(())),
+            problem,
         }
+    }
+
+    /// Why the names could not be read at startup, if they could not.
+    pub fn problem(&self) -> Option<&str> {
+        self.problem.as_deref()
     }
 
     /// Where the file for a config at `config_path` lives: one per copy of
@@ -238,7 +277,9 @@ impl CodeNames {
             .unwrap_or_default()
     }
 
-    pub fn set(&self, node: u32, slot: u32, name: Option<&str>) {
+    /// Name a slot (or clear its name), and keep it. `Err` with why if it
+    /// could not be kept; the name holds until the plugin restarts.
+    pub async fn set(&self, node: u32, slot: u32, name: Option<&str>) -> Result<(), String> {
         {
             let mut all = self.names.lock().unwrap_or_else(|e| e.into_inner());
             let slots = all.entry(node).or_default();
@@ -254,10 +295,11 @@ impl CodeNames {
                 all.remove(&node);
             }
         }
-        self.save();
+        self.save().await
     }
 
-    pub fn forget_node(&self, node: u32) {
+    /// Forget a node's names, and keep that.
+    pub async fn forget_node(&self, node: u32) -> Result<(), String> {
         let removed = self
             .names
             .lock()
@@ -265,36 +307,62 @@ impl CodeNames {
             .remove(&node)
             .is_some();
         if removed {
-            self.save();
+            self.save().await
+        } else {
+            Ok(())
         }
     }
 
-    fn save(&self) {
-        let Some(path) = &self.path else {
-            return;
+    /// Write the names as they are now, on a blocking thread.
+    async fn save(&self) -> Result<(), String> {
+        let Some(path) = self.path.clone() else {
+            return Ok(());
         };
-        let doc: BTreeMap<String, BTreeMap<String, String>> = self
-            .names
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|(n, slots)| {
-                (
-                    n.to_string(),
-                    slots
-                        .iter()
-                        .map(|(s, name)| (s.to_string(), name.clone()))
-                        .collect(),
-                )
-            })
-            .collect();
-        if let Ok(text) = serde_json::to_string_pretty(&doc) {
+        let (names, writing) = (self.names.clone(), self.writing.clone());
+        let r = tokio::task::spawn_blocking(move || {
+            let _one_at_a_time = writing.lock().unwrap_or_else(|e| e.into_inner());
+            // The names as they are when this write runs: of two quick
+            // changes, the last write has both.
+            let doc: BTreeMap<String, BTreeMap<String, String>> = names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|(n, slots)| {
+                    (
+                        n.to_string(),
+                        slots
+                            .iter()
+                            .map(|(s, name)| (s.to_string(), name.clone()))
+                            .collect(),
+                    )
+                })
+                .collect();
+            let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
             let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, text).is_ok() {
-                let _ = std::fs::rename(&tmp, path);
-            }
+            std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+            std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
+        if let Err(e) = &r {
+            tracing::warn!(error = %e, "Could not keep the code names");
         }
+        r.map_err(|e| format!("the code names could not be kept ({e})"))
     }
+}
+
+fn parse_names(m: BTreeMap<String, BTreeMap<String, String>>) -> Names {
+    m.into_iter()
+        .filter_map(|(node, slots)| {
+            let node: u32 = node.parse().ok()?;
+            let slots = slots
+                .into_iter()
+                .filter_map(|(slot, name)| Some((slot.parse().ok()?, name)))
+                .collect();
+            Some((node, slots))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -383,22 +451,66 @@ mod tests {
         assert!(!valid_code(""));
     }
 
-    #[test]
-    fn names_are_kept_by_slot_and_never_a_code() {
-        let dir = std::env::temp_dir().join(format!("hc-zwave-names-{}", uuid::Uuid::new_v4()));
+    fn temp_dir(what: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hc-zwave-{what}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn names_are_kept_by_slot_and_never_a_code() {
+        let dir = temp_dir("names");
         let path = dir.join(".zwave-code-names.json");
         let n = CodeNames::load(path.clone());
-        n.set(5, 2, Some("Cleaner"));
-        n.set(5, 1, Some("Family"));
-        n.set(5, 3, Some("  "));
+        assert!(n.problem().is_none(), "a missing file is no problem");
+        n.set(5, 2, Some("Cleaner")).await.unwrap();
+        n.set(5, 1, Some("Family")).await.unwrap();
+        n.set(5, 3, Some("  ")).await.unwrap();
         assert_eq!(n.of(5).len(), 2);
         let again = CodeNames::load(path.clone());
         assert_eq!(again.of(5).get(&2).map(String::as_str), Some("Cleaner"));
-        again.set(5, 2, None);
+        again.set(5, 2, None).await.unwrap();
         assert_eq!(CodeNames::load(path.clone()).of(5).len(), 1);
-        again.forget_node(5);
+        again.forget_node(5).await.unwrap();
         assert!(CodeNames::load(path).of(5).is_empty());
+        // Cleanup of the test's own directory; a leftover is harmless.
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A names file that doesn't parse was read as empty and then
+    /// overwritten by the next save — every name gone, with no word. It is
+    /// set aside and said.
+    #[tokio::test]
+    async fn an_unreadable_names_file_is_set_aside_and_said() {
+        let dir = temp_dir("names-bad");
+        let path = dir.join(".zwave-code-names.json");
+        std::fs::write(&path, "{ not json").unwrap();
+        let n = CodeNames::load(path.clone());
+        assert!(n.problem().is_some_and(|p| p.contains("moved")));
+        assert_eq!(
+            std::fs::read_to_string(path.with_extension("json.unreadable")).unwrap(),
+            "{ not json"
+        );
+        n.set(5, 1, Some("Family")).await.unwrap();
+        assert_eq!(CodeNames::load(path).of(5).len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A name that can't be written says so, instead of looking kept.
+    #[tokio::test]
+    async fn a_name_that_cannot_be_kept_says_so() {
+        let dir = temp_dir("names-ro");
+        // The file's place is a directory: the rename into it fails.
+        let path = dir.join(".zwave-code-names.json");
+        std::fs::create_dir_all(path.join("x")).unwrap();
+        let n = CodeNames {
+            path: Some(path),
+            names: Arc::default(),
+            writing: Arc::default(),
+            problem: None,
+        };
+        let e = n.set(5, 1, Some("Family")).await.unwrap_err();
+        assert!(e.contains("could not be kept"), "{e}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

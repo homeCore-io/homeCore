@@ -164,6 +164,13 @@ async fn try_start(
     // cgi-bin endpoints on firmware revisions that gate writes
     // behind the local web-UI login (e.g., GW1100 with a password).
     let gateway_password = cfg.ecowitt.gateway_password.clone();
+    // The console as a device: its MAC says which console is this plugin's.
+    let gateway_state = gateway_device::new_state();
+    // The address the gateway last answered at, with its own MAC. What the
+    // hourly retirement asks for the paired sensors — never a console that
+    // merely answers at a cached address.
+    let verified_gateway: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
 
     // Enable management protocol + capability manifest.
     let mgmt = client
@@ -175,49 +182,15 @@ async fn try_start(
         )
         .await?
         .with_capabilities(capabilities_manifest(cfg.ecowitt.listen_port))
-        .with_custom_handler(move |cmd| {
-            let action = cmd["action"].as_str()?.to_string();
-            if action == "republish_devices" {
-                force_for_mgmt.store(true, std::sync::atomic::Ordering::Relaxed);
-                return Some(serde_json::json!({
-                    "status": "ok",
-                    "note": "Every device is described again on the gateway's next report.",
-                }));
-            }
-            let cmd_owned = cmd.clone();
-            let gateway = std::sync::Arc::clone(&gateway_for_mgmt);
-            let manual = manual_hosts.clone();
-            let cache_path = cache_path_for_handler.clone();
-            let password = gateway_password.clone();
-            let action_for_err = action.clone();
-            // Bridge the SDK's sync custom_handler signature to async
-            // work via a one-shot tokio runtime (same pattern as
-            // hc-hue + hc-wled).
-            let result = std::thread::spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .ok()?;
-                rt.block_on(async move {
-                    run_action(
-                        &action,
-                        &cmd_owned,
-                        gateway,
-                        &manual,
-                        &cache_path,
-                        &password,
-                    )
-                    .await
-                })
-            })
-            .join()
-            .ok()
-            .flatten();
-            result.or(Some(serde_json::json!({
-                "status": "error",
-                "error": format!("action '{action_for_err}' failed or is unknown"),
-            })))
-        });
+        .with_async_handler(action_handler(ActionContext {
+            force_republish: force_for_mgmt,
+            gateway: gateway_for_mgmt,
+            manual_hosts,
+            cache_path: cache_path_for_handler,
+            gateway_password,
+            configured: cfg.ecowitt.gateway_ip.clone(),
+            device_state: Arc::clone(&gateway_state),
+        }));
 
     // Streaming action: set_custom_server. Auto-detect + POST +
     // possible GET fallback can stack up past the 5s management
@@ -406,12 +379,16 @@ async fn try_start(
         let cache_path = cache_path.clone();
         let gateway_cache = std::sync::Arc::clone(&gateway_ip);
         let password = cfg.ecowitt.gateway_password.clone();
-        let device_state = gateway_device::new_state();
+        let device_state = Arc::clone(&gateway_state);
+        let verified = Arc::clone(&verified_gateway);
+        let notices = notices.clone();
         tokio::spawn(async move {
             // Brief grace period so the SDK loop is ready to accept
             // publish() calls before the first refresh fires.
             tokio::time::sleep(Duration::from_secs(3)).await;
             let mut interval = tokio::time::interval(Duration::from_secs(300));
+            // When the lost gateway was last looked for by broadcast.
+            let mut last_search: Option<std::time::Instant> = None;
             loop {
                 interval.tick().await;
                 let ip = match resolve_gateway_for_poller(
@@ -428,7 +405,7 @@ async fn try_start(
                         continue;
                     }
                 };
-                if let Err(e) = gateway_device::refresh(
+                let e = match gateway_device::refresh(
                     &publisher,
                     &old_prefix,
                     &plugin_id,
@@ -438,7 +415,58 @@ async fn try_start(
                 )
                 .await
                 {
-                    warn!(error = %e, "gateway-device refresh failed");
+                    Ok(()) => {
+                        if let Ok(mut v) = verified.lock() {
+                            *v = Some(ip);
+                        }
+                        notices.clear("gateway_moved");
+                        continue;
+                    }
+                    Err(e) => e,
+                };
+                warn!(ip = %ip, error = %e, "gateway-device refresh failed");
+                if let Ok(mut v) = verified.lock() {
+                    *v = None;
+                }
+                gateway_device::mark_offline(&publisher, &device_state).await;
+                let other = e.downcast_ref::<gateway_device::OtherGateway>().is_some();
+                if other {
+                    notices.raise(
+                        PluginNotice::warning("gateway_moved", e.to_string()).with_remedy(
+                            if configured_ip.is_some() {
+                                "Set [ecowitt].gateway_ip to this gateway's address (give it \
+                                 a static DHCP lease), or clear it so the plugin finds the \
+                                 gateway itself."
+                            } else {
+                                "The plugin looks for its gateway by MAC. Give it a static \
+                                 DHCP lease, or set [ecowitt].gateway_ip."
+                            },
+                        ),
+                    );
+                }
+                // A cached address is looked for again, by the gateway's
+                // MAC: at once when another console answers there, else at
+                // most hourly. A configured one is the operator's to change.
+                if configured_ip.is_some() {
+                    continue;
+                }
+                let Some(mac) = gateway_device::known_mac(&device_state).await else {
+                    continue;
+                };
+                let due =
+                    other || last_search.is_none_or(|t| t.elapsed() >= Duration::from_secs(3600));
+                if !due {
+                    continue;
+                }
+                last_search = Some(std::time::Instant::now());
+                match find_gateway_by_mac(&mac, &manual_hosts).await {
+                    Some(found) if found != ip => {
+                        info!(mac = %mac, from = %ip, to = %found, "The gateway moved; following it");
+                        update_cache(&gateway_cache, &cache_path, &found);
+                        interval.reset_immediately();
+                    }
+                    Some(_) => {}
+                    None => warn!(mac = %mac, "The gateway was not found on the network"),
                 }
             }
         });
@@ -452,24 +480,17 @@ async fn try_start(
     {
         let publisher = retire_publisher;
         let shared = Arc::clone(&shared);
-        let manual_hosts = cfg.ecowitt.manual_hosts.clone();
-        let configured_ip = cfg.ecowitt.gateway_ip.clone();
-        let cache_path = cache_path.clone();
-        let gateway_cache = std::sync::Arc::clone(&gateway_ip);
+        let verified = Arc::clone(&verified_gateway);
         let since_path = unpaired_since_path(config_path, &cfg.homecore.plugin_id);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(15 * 60)).await;
             let mut interval = tokio::time::interval(Duration::from_secs(60 * 60));
             loop {
                 interval.tick().await;
-                let Some(ip) = resolve_gateway_for_poller(
-                    &gateway_cache,
-                    configured_ip.as_deref(),
-                    &manual_hosts,
-                    &cache_path,
-                )
-                .await
-                else {
+                // Only the gateway as last confirmed by its MAC: another
+                // console's sensor list would retire this one's sensors.
+                let Some(ip) = verified.lock().ok().and_then(|v| v.clone()) else {
+                    warn!("Not checking for unpaired sensors: the gateway hasn't answered lately");
                     continue;
                 };
                 retire_unpaired(&publisher, &shared, &ip, &since_path).await;
@@ -845,6 +866,99 @@ fn capabilities_manifest(listen_port: u16) -> plugin_sdk_rs::types::Capabilities
     }
 }
 
+/// What the plugin's own actions need, captured once at startup.
+#[derive(Clone)]
+struct ActionContext {
+    /// Set by `republish_devices`, read once by the registry.
+    force_republish: Arc<std::sync::atomic::AtomicBool>,
+    gateway: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    manual_hosts: Vec<String>,
+    cache_path: std::path::PathBuf,
+    gateway_password: String,
+    /// `[ecowitt].gateway_ip`: when set, the gateway, whatever discovery finds.
+    configured: Option<String>,
+    /// The gateway device, whose MAC says which console is this plugin's.
+    device_state: gateway_device::GatewayDeviceState,
+}
+
+/// Which discovered console is this plugin's gateway: the configured
+/// address always; else the one with the gateway's known MAC; else the
+/// cached one, while it answered or while the gateway is known (another
+/// console is not it); else the first found. Discovery used to take the
+/// first console that answered, replacing the gateway every task here
+/// polls — and the one whose sensor list retires devices.
+fn pick_gateway(
+    found: &[serde_json::Value],
+    configured: Option<&str>,
+    known_mac: Option<&str>,
+    cached: Option<&str>,
+) -> Option<String> {
+    if let Some(c) = configured {
+        return Some(c.to_string());
+    }
+    let ip_of = |v: &serde_json::Value| {
+        v.get("ip")
+            .or_else(|| v.get("host"))
+            .and_then(|s| s.as_str())
+            .map(str::to_string)
+    };
+    let mac_of = |v: &serde_json::Value| {
+        v.get("mac")
+            .or_else(|| v.pointer("/info/sta_mac"))
+            .or_else(|| v.pointer("/info/mac"))
+            .and_then(|s| s.as_str())
+            .map(str::to_string)
+    };
+    if let Some(known) = known_mac {
+        if let Some(ip) = found
+            .iter()
+            .find(|v| mac_of(v).is_some_and(|m| gateway_device::same_mac(&m, known)))
+            .and_then(ip_of)
+        {
+            return Some(ip);
+        }
+    }
+    if let Some(c) = cached {
+        if known_mac.is_some() || found.iter().any(|v| ip_of(v).as_deref() == Some(c)) {
+            return Some(c.to_string());
+        }
+    }
+    found.first().and_then(ip_of).or(cached.map(str::to_string))
+}
+
+/// The management handler for the plugin's own actions.
+fn action_handler(
+    ctx: ActionContext,
+) -> impl Fn(&serde_json::Value) -> Option<plugin_sdk_rs::AsyncActionFuture> + Send + Sync + 'static
+{
+    move |cmd| {
+        let action = cmd["action"].as_str()?.to_string();
+        if action == "republish_devices" {
+            ctx.force_republish
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return Some(Box::pin(async {
+                serde_json::json!({
+                    "status": "ok",
+                    "note": "Every device is described again on the gateway's next report.",
+                })
+            }));
+        }
+        // Answered on the SDK's task for this request, waiting on the
+        // runtime: it used to block a runtime thread (a thread and a runtime
+        // of its own, joined) for as long as the gateway took.
+        let cmd = cmd.clone();
+        let ctx = ctx.clone();
+        Some(Box::pin(async move {
+            run_action(&action, &cmd, &ctx).await.unwrap_or_else(|| {
+                serde_json::json!({
+                    "status": "error",
+                    "error": format!("action '{action}' failed or is unknown"),
+                })
+            })
+        }))
+    }
+}
+
 /// Manifest action dispatcher. Reads the optional `host` param off
 /// `cmd`, falls back to the cached gateway IP, then to manual_hosts
 /// HTTP probes, then UDP discovery. Returns `None` for unknown
@@ -852,20 +966,28 @@ fn capabilities_manifest(listen_port: u16) -> plugin_sdk_rs::types::Capabilities
 async fn run_action(
     action: &str,
     cmd: &serde_json::Value,
-    gateway_cache: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-    manual_hosts: &[String],
-    cache_path: &std::path::Path,
-    gateway_password: &str,
+    ctx: &ActionContext,
 ) -> Option<serde_json::Value> {
     use serde_json::json;
     use std::time::Duration;
+    let gateway_cache = Arc::clone(&ctx.gateway);
+    let manual_hosts: &[String] = &ctx.manual_hosts;
+    let cache_path: &std::path::Path = &ctx.cache_path;
+    let gateway_password: &str = &ctx.gateway_password;
+    let configured = ctx.configured.as_deref();
+    let device_state = &ctx.device_state;
 
     if action == "discover_gateways" {
         // UDP broadcast first — picks up everything on the same
         // broadcast domain.
-        let mut found = udp_discovery::discover_gateways(Duration::from_secs(3))
-            .await
-            .unwrap_or_default();
+        let (mut found, udp_error) =
+            match udp_discovery::discover_gateways(Duration::from_secs(3)).await {
+                Ok(f) => (f, None),
+                Err(e) => {
+                    warn!(error = %e, "UDP gateway discovery could not run");
+                    (Vec::new(), Some(e.to_string()))
+                }
+            };
 
         // Then HTTP-probe each manual_host. These are typically
         // consoles on VLANs the broadcast can't reach. Add their
@@ -902,16 +1024,13 @@ async fn run_action(
         .await;
         found.extend(probed.into_iter().flatten());
 
-        let selected = found
-            .first()
-            .and_then(|v| v.get("ip").and_then(|s| s.as_str()).map(str::to_string))
-            .or_else(|| {
-                found
-                    .first()
-                    .and_then(|v| v.get("host").and_then(|s| s.as_str()).map(str::to_string))
-            });
+        let cached = gateway_cache.lock().ok().and_then(|g| g.clone());
+        let known = gateway_device::known_mac(device_state).await;
+        let selected = pick_gateway(&found, configured, known.as_deref(), cached.as_deref());
         if let Some(ref ip) = selected {
-            update_cache(&gateway_cache, cache_path, ip);
+            if configured.is_none() && cached.as_deref() != Some(ip.as_str()) {
+                update_cache(&gateway_cache, cache_path, ip);
+            }
         }
 
         // Say what happened in a sentence. Returning an empty array and
@@ -925,7 +1044,16 @@ async fn run_action(
         // succeed no matter how many gateways are on the LAN. That is the same
         // limitation homeCore-io/docker documents for the mDNS/SSDP plugins,
         // and it is invisible from in here: the send succeeds, nothing answers.
-        let message = if found.is_empty() {
+        let mut message = if let (true, Some(e)) = (found.is_empty(), &udp_error) {
+            format!(
+                "The UDP broadcast could not be sent ({e}), and {}.",
+                if manual_hosts.is_empty() {
+                    "no manual_hosts are configured".to_string()
+                } else {
+                    format!("none of the {} manual_hosts answered", manual_hosts.len())
+                }
+            )
+        } else if found.is_empty() {
             if manual_hosts.is_empty() {
                 "No gateways answered the UDP broadcast, and no manual_hosts \
                  are configured. If homeCore runs in a container on a bridge \
@@ -948,6 +1076,11 @@ async fn run_action(
                 if found.len() == 1 { "" } else { "s" }
             )
         };
+        if let (Some(c), Some(s)) = (&cached, &selected) {
+            if c == s && found.len() > 1 {
+                message.push_str(&format!(" Kept this plugin's gateway at {c}."));
+            }
+        }
 
         return Some(json!({
             "status": "ok",
@@ -1080,7 +1213,9 @@ async fn resolve_gateway_ip(
     if let Some(host) = cmd.get("host").and_then(|v| v.as_str()) {
         let host = host.trim();
         if !host.is_empty() {
-            update_cache(cache, cache_path, host);
+            // For this action only. It used to become the cached gateway,
+            // so asking one other console a question made it the gateway
+            // every background task polled (and retired sensors against).
             return Ok(host.to_string());
         }
     }
@@ -1145,18 +1280,21 @@ async fn resolve_gateway_ip(
     ))
 }
 
-/// Resolver for the gateway-device poller.
-///
-/// Same precedence as `resolve_gateway_ip` (cached → configured →
-/// manual_hosts) but **does not** fall back to UDP discovery — that's
-/// noisy to fire every 5 minutes from a background task. If nothing
-/// responds, returns None and the poller skips this cycle silently.
+/// Resolver for the gateway-device poller: the configured `gateway_ip`
+/// (always, as the config says it wins), else the cached IP, else the first
+/// `manual_hosts` entry that answers. No UDP discovery — that's noisy to
+/// fire every 5 minutes from a background task; the poller looks for its
+/// gateway by MAC when it is lost ([`find_gateway_by_mac`]). `None` when
+/// nothing answers.
 async fn resolve_gateway_for_poller(
     cache: &std::sync::Arc<std::sync::Mutex<Option<String>>>,
     configured: Option<&str>,
     manual_hosts: &[String],
     cache_path: &std::path::Path,
 ) -> Option<String> {
+    if let Some(ip) = configured.filter(|s| !s.is_empty()) {
+        return Some(ip.to_string());
+    }
     if let Some(ip) = cache
         .lock()
         .ok()
@@ -1164,10 +1302,6 @@ async fn resolve_gateway_for_poller(
         .filter(|s| !s.is_empty())
     {
         return Some(ip);
-    }
-    if let Some(ip) = configured.filter(|s| !s.is_empty()) {
-        update_cache(cache, cache_path, ip);
-        return Some(ip.to_string());
     }
     for host in manual_hosts {
         let url = format!("http://{host}/get_device_info?");
@@ -1177,6 +1311,35 @@ async fn resolve_gateway_for_poller(
         }
     }
     None
+}
+
+/// Where the gateway with `mac` is now: the `manual_hosts` first, then a
+/// UDP broadcast. For when it stopped answering at its cached address, or a
+/// different console answers there.
+async fn find_gateway_by_mac(mac: &str, manual_hosts: &[String]) -> Option<String> {
+    for host in manual_hosts {
+        if gateway_device::mac_at(host)
+            .await
+            .is_ok_and(|m| gateway_device::same_mac(&m, mac))
+        {
+            return Some(host.clone());
+        }
+    }
+    match udp_discovery::discover_gateways(std::time::Duration::from_secs(3)).await {
+        Ok(found) => found
+            .iter()
+            .find(|v| {
+                v.get("mac")
+                    .and_then(|s| s.as_str())
+                    .is_some_and(|m| gateway_device::same_mac(m, mac))
+            })
+            .and_then(|v| v.get("ip").and_then(|s| s.as_str()))
+            .map(str::to_string),
+        Err(e) => {
+            warn!(error = %e, "UDP discovery for the gateway could not run");
+            None
+        }
+    }
 }
 
 /// Update the in-memory + on-disk cache of the resolved gateway IP.
@@ -1190,6 +1353,7 @@ fn update_cache(
     if let Ok(mut g) = cache.lock() {
         *g = Some(ip.to_string());
     }
+    // The config folder; a failure here shows as the write's failure below.
     if let Some(parent) = cache_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -1245,6 +1409,63 @@ struct StreamHandle {
     gateway_password: String,
 }
 
+/// What `set_custom_server` writes to the gateway, from its params.
+#[derive(Debug, PartialEq)]
+struct UploadSettings<'a> {
+    port: u64,
+    path: &'a str,
+    interval: u64,
+    protocol: &'a str,
+    enable: bool,
+}
+
+/// `set_custom_server`'s params, defaults filled in. A value given but
+/// outside what the manifest declares is refused in words: the gateway
+/// would take it, and the uploads would go nowhere.
+fn upload_settings(
+    params: &serde_json::Value,
+    listen_port: u16,
+) -> Result<UploadSettings<'_>, String> {
+    let given = |k: &str| params.get(k).filter(|v| !v.is_null());
+    let port = match given("port") {
+        None => 0,
+        Some(v) => v
+            .as_u64()
+            .filter(|p| *p <= 65535)
+            .ok_or_else(|| format!("port must be a number from 1 to 65535, not {v}"))?,
+    };
+    let interval = match given("interval_secs") {
+        None => 60,
+        Some(v) => v
+            .as_u64()
+            .filter(|s| (16..=3600).contains(s))
+            .ok_or_else(|| format!("interval_secs must be 16 to 3600 seconds, not {v}"))?,
+    };
+    let protocol = match given("protocol") {
+        None => "ecowitt",
+        Some(v) => v
+            .as_str()
+            .filter(|p| matches!(*p, "ecowitt" | "wunderground"))
+            .ok_or_else(|| format!("protocol must be \"ecowitt\" or \"wunderground\", not {v}"))?,
+    };
+    let enable = match given("enable") {
+        None => true,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| format!("enable must be true or false, not {v}"))?,
+    };
+    Ok(UploadSettings {
+        port: if port == 0 { listen_port as u64 } else { port },
+        path: params
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("/data/report/"),
+        interval,
+        protocol,
+        enable,
+    })
+}
+
 /// Streaming `set_custom_server`. Same protocol as the old sync
 /// version (POST /set_customserver with both modern + legacy
 /// aliases populated; GET-with-query-string fallback if POST is
@@ -1258,6 +1479,10 @@ async fn set_custom_server_streaming(
 ) -> anyhow::Result<()> {
     use serde_json::json;
 
+    let settings = match upload_settings(&params, handle.listen_port) {
+        Ok(s) => s,
+        Err(msg) => return ctx.error(msg).await,
+    };
     ctx.progress(Some(0), Some("starting"), Some("Resolving gateway IP"))
         .await?;
     let ip = match resolve_gateway_ip(
@@ -1323,27 +1548,13 @@ async fn set_custom_server_streaming(
         }
     };
 
-    let port = params
-        .get("port")
-        .and_then(|v| v.as_u64())
-        .filter(|p| *p > 0)
-        .unwrap_or(handle.listen_port as u64);
-    let path = params
-        .get("path")
-        .and_then(|v| v.as_str())
-        .unwrap_or("/data/report/");
-    let interval = params
-        .get("interval_secs")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(60);
-    let protocol = params
-        .get("protocol")
-        .and_then(|v| v.as_str())
-        .unwrap_or("ecowitt");
-    let enable = params
-        .get("enable")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+    let UploadSettings {
+        port,
+        path,
+        interval,
+        protocol,
+        enable,
+    } = settings;
     // Per-protocol creds (e.g., Wunderground station ID + key). NOT
     // the gateway's web-UI password — that lives on `handle`.
     let creds_user = params
@@ -1486,10 +1697,11 @@ async fn http_post_form(url: &str, form: &[(&str, String)]) -> anyhow::Result<St
     let resp = client.post(url).form(form).send().await?;
     if !resp.status().is_success() {
         let status = resp.status();
+        // The status is the error; the body only adds to it, if it reads.
         let body = resp.text().await.unwrap_or_default();
         anyhow::bail!("status {status}: {body}");
     }
-    Ok(resp.text().await.unwrap_or_default())
+    Ok(resp.text().await?)
 }
 
 pub async fn http_get_json(url: &str) -> anyhow::Result<serde_json::Value> {
@@ -1527,8 +1739,12 @@ async fn retire_unpaired(
     for page in 1..=2 {
         match http_get_json(&format!("http://{ip}/get_sensors_info?page={page}")).await {
             Ok(v) if v.is_array() => pages.push(v),
-            Ok(_) | Err(_) => {
-                debug!(page, "sensor slots unreadable; retiring nothing this time");
+            Ok(v) => {
+                warn!(page, answer = %v, "The gateway's sensor list is not a list; retiring nothing this time");
+                return;
+            }
+            Err(e) => {
+                warn!(page, error = %e, "The gateway's sensor list is unreadable; retiring nothing this time");
                 return;
             }
         }
@@ -1589,7 +1805,7 @@ async fn http_get_text(url: &str) -> anyhow::Result<String> {
     if !resp.status().is_success() {
         anyhow::bail!("status {}", resp.status());
     }
-    Ok(resp.text().await.unwrap_or_default())
+    Ok(resp.text().await?)
 }
 
 async fn http_post_json(url: &str, body: &serde_json::Value) -> anyhow::Result<String> {
@@ -1599,10 +1815,11 @@ async fn http_post_json(url: &str, body: &serde_json::Value) -> anyhow::Result<S
     let resp = client.post(url).json(body).send().await?;
     if !resp.status().is_success() {
         let status = resp.status();
+        // The status is the error; the body only adds to it, if it reads.
         let body = resp.text().await.unwrap_or_default();
         anyhow::bail!("status {status}: {body}");
     }
-    Ok(resp.text().await.unwrap_or_default())
+    Ok(resp.text().await?)
 }
 
 /// Standard base64 encode (RFC 4648, no padding-stripping). Inline
@@ -1789,7 +2006,11 @@ async fn push_custom_server(
     creds_pwd: &str,
 ) -> anyhow::Result<(String, String)> {
     if !password.is_empty() {
-        let _ = gw_login(ip, password).await;
+        // Firmware without a login still takes the write; one that needs
+        // it refuses below, and that refusal is the error said.
+        if let Err(e) = gw_login(ip, password).await {
+            warn!(ip, error = %e, "Signing in to the gateway failed; writing anyway");
+        }
     }
     match dialect {
         GwDialect::Modern => {
@@ -1870,6 +2091,62 @@ async fn push_custom_server(
 }
 
 #[cfg(test)]
+mod gateway_pick_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn found() -> Vec<serde_json::Value> {
+        vec![
+            json!({ "ip": "10.0.0.7", "mac": "AA:AA:AA:AA:AA:AA" }),
+            json!({ "ip": "10.0.0.9", "mac": "7C:87:CE:BE:93:C4" }),
+            json!({ "host": "10.1.0.5", "ip": "10.1.0.5", "source": "manual_hosts",
+                    "info": { "sta_mac": "bb:bb:bb:bb:bb:bb" } }),
+        ]
+    }
+
+    /// The gateway is followed by MAC, wherever it now is.
+    #[test]
+    fn the_known_gateway_is_found_by_its_mac() {
+        let f = found();
+        assert_eq!(
+            pick_gateway(&f, None, Some("7c87cebe93c4"), Some("10.0.0.3")).as_deref(),
+            Some("10.0.0.9")
+        );
+        assert_eq!(
+            pick_gateway(&f, None, Some("bbbbbbbbbbbb"), None).as_deref(),
+            Some("10.1.0.5")
+        );
+    }
+
+    /// Another console answering first does not replace the gateway.
+    #[test]
+    fn another_console_does_not_replace_the_gateway() {
+        let f = found();
+        // Known but not found: the cached address is kept.
+        assert_eq!(
+            pick_gateway(&f, None, Some("cccccccccccc"), Some("10.0.0.3")).as_deref(),
+            Some("10.0.0.3")
+        );
+        // Not known yet, cached one answered: kept.
+        assert_eq!(
+            pick_gateway(&f, None, None, Some("10.0.0.9")).as_deref(),
+            Some("10.0.0.9")
+        );
+        // The configured address always.
+        assert_eq!(
+            pick_gateway(&f, Some("10.0.0.50"), Some("7c87cebe93c4"), None).as_deref(),
+            Some("10.0.0.50")
+        );
+        // Nothing known or cached: the first found.
+        assert_eq!(
+            pick_gateway(&f, None, None, None).as_deref(),
+            Some("10.0.0.7")
+        );
+        assert_eq!(pick_gateway(&[], None, None, None), None);
+    }
+}
+
+#[cfg(test)]
 mod manifest_tests {
     use super::*;
 
@@ -1902,5 +2179,86 @@ mod manifest_tests {
                 HTTP_CLIENT_MS
             );
         }
+    }
+
+    /// `set_custom_server` writes what it is given to the gateway, so a value
+    /// its manifest rules out is refused with words, before anything is
+    /// sent: port 70000 would reach the gateway as some other port, and the
+    /// uploads would go nowhere with no error at either end.
+    #[test]
+    fn set_custom_server_refuses_values_outside_its_manifest() {
+        use serde_json::json;
+        let empty = json!({});
+        let ok = upload_settings(&empty, 8888).unwrap();
+        assert_eq!(ok.port, 8888);
+        assert_eq!(ok.interval, 60);
+        assert_eq!(ok.protocol, "ecowitt");
+        for bad in [
+            json!({ "port": 70000 }),
+            json!({ "interval_secs": 5 }),
+            json!({ "interval_secs": 7200 }),
+            json!({ "protocol": "mqtt" }),
+            json!({ "port": "eighty" }),
+            json!({ "enable": "yes" }),
+        ] {
+            let e = upload_settings(&bad, 8888).expect_err(&bad.to_string());
+            assert!(!e.is_empty());
+        }
+        let given = json!({ "protocol": "wunderground", "interval_secs": 16, "port": 80 });
+        let wu = upload_settings(&given, 8888).unwrap();
+        assert_eq!(
+            (wu.port, wu.interval, wu.protocol),
+            (80, 16, "wunderground")
+        );
+    }
+
+    /// A stand-in gateway on loopback: answers every request with `{"ok":1}`.
+    async fn fake_gateway() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"ok":1}"#;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        addr.to_string()
+    }
+
+    /// An action that talks to the gateway waits on the runtime, not on a
+    /// thread of it: answered on a single-threaded runtime, the stand-in
+    /// gateway on that same runtime still gets to answer. A handler that
+    /// blocked its thread until the gateway replied left nothing to run the
+    /// reply (or anything else on that worker) for up to the 8 s timeout.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_gateway_action_does_not_block_the_runtime() {
+        let host = fake_gateway().await;
+        let dir = std::env::temp_dir().join(format!("hc-ecowitt-test-{}", std::process::id()));
+        let handler = action_handler(ActionContext {
+            force_republish: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            gateway: Arc::new(std::sync::Mutex::new(None)),
+            manual_hosts: Vec::new(),
+            cache_path: dir.join(".cached-gateway-ip"),
+            gateway_password: String::new(),
+            configured: None,
+            device_state: gateway_device::new_state(),
+        });
+        let cmd = serde_json::json!({ "action": "get_gateway_info", "host": host });
+        let reply = tokio::time::timeout(Duration::from_secs(4), handler(&cmd).unwrap())
+            .await
+            .expect("answered");
+        assert_eq!(reply["status"], "ok", "{reply}");
+        assert_eq!(reply["info"]["ok"], 1);
+        // A `host` is for that action only: it doesn't become the gateway.
+        assert!(!dir.join(".cached-gateway-ip").exists());
     }
 }

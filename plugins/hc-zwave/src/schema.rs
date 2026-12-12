@@ -110,7 +110,7 @@ fn states_for(name: &str) -> BoolStates {
         ),
         "water_detected" => pair(("wet", "detects water"), ("dry", "dries out")),
         "smoke" => pair(("detecting smoke", "detects smoke"), ("clear", "clears")),
-        "co" | "co2_alarm" => pair(("alarming", "alarms"), ("clear", "clears")),
+        "co_detected" | "co2_alarm" => pair(("alarming", "alarms"), ("clear", "clears")),
         "heat_alarm" => pair(("alarming", "alarms"), ("clear", "clears")),
         "freeze" => pair(("freezing", "starts freezing"), ("clear", "clears")),
         "glass_break" => pair(("triggered", "triggers"), ("clear", "clears")),
@@ -179,7 +179,10 @@ pub fn describe(
     value: &Value,
     translator: &Translator,
 ) -> AttributeSchema {
-    let declared = declared_kind(name);
+    // A channel's attribute (`ep2_power_w`) is the shared name after its
+    // prefix, in that name's unit and range.
+    let base = crate::translator::strip_ep_prefix(name).map_or(name, |(_, b)| b);
+    let declared = declared_kind(base);
     let kind = match (&declared, value) {
         (Some((kind, _)), _) => *kind,
         (_, Value::Bool(_)) => AttributeKind::Bool,
@@ -199,7 +202,7 @@ pub fn describe(
         AttributeSchema::read_only(kind)
     };
     a = a.labelled(humanise(name));
-    a.unit = unit_for(name).map(|u| u.to_string());
+    a.unit = unit_for(base).map(|u| u.to_string());
     if let Some((_, Some((min, max)))) = declared {
         a.min = Some(min);
         a.max = Some(max);
@@ -218,28 +221,27 @@ pub fn describe(
             AttributeOption::new("1").labelled("Stays as it is"),
             AttributeOption::new("2").labelled("Locks again by itself"),
         ]);
-        a.category = Some(AttributeCategory::Config);
     }
     // A node reports its battery and its name alongside whether it is locked.
     // Saying which of those is the point of the device is the difference
     // between a client leading with the lock and leading with the battery.
-    a.category = AttributeCategory::for_name(name).or_else(|| {
+    a.category = AttributeCategory::for_name(base).or_else(|| {
         // A `cc{n}_{property}` name is what the translator emits for a value
         // the alias table does **not** map — so it is raw by definition:
         // `cc114_manufacturerid` is identity and `cc112_3` is a configuration
         // parameter nobody named. Surfacing them is right; ranking them beside
         // the reading a node exists for is not. A live switch ranked
         // `[on, cc112_19, cc112_3, cc114_manufacturerid]`.
-        is_synthetic_cc_name(name).then_some(AttributeCategory::Diagnostic)
+        is_synthetic_cc_name(base).then_some(AttributeCategory::Diagnostic)
     });
     if matches!(
         name,
-        "lock_timeout_secs" | "lock_auto_relock_secs" | "child_lock"
+        "lock_operation_type" | "lock_timeout_secs" | "lock_auto_relock_secs" | "child_lock"
     ) {
         a.category = Some(AttributeCategory::Config);
     }
     if matches!(value, Value::Bool(_)) {
-        a.states = Some(states_for(name));
+        a.states = Some(states_for(base));
     }
     a
 }
@@ -598,6 +600,60 @@ mod tests {
             .map(|k| k.as_str())
             .collect();
         assert_eq!(declared, expected);
+    }
+
+    /// How a lock locks again is a setting, like its timeout — it used to be
+    /// marked so and then unmarked a few lines later, leaving it ranked
+    /// beside `locked` as though it were the lock's reading.
+    #[test]
+    fn a_lock_s_operation_type_is_a_setting() {
+        let s =
+            schema(json!({ "locked": true, "lock_operation_type": 1, "lock_timeout_secs": 30 }));
+        assert_eq!(s.attributes["locked"].category, None);
+        assert_eq!(
+            s.attributes["lock_operation_type"].category,
+            Some(AttributeCategory::Config)
+        );
+        assert_eq!(
+            s.attributes["lock_timeout_secs"].category,
+            Some(AttributeCategory::Config)
+        );
+    }
+
+    /// A two-channel device publishes each channel's readings with an
+    /// `ep{n}_` prefix. They are the same shared names, so they carry the
+    /// same units: `ep2_temperature` is °C and `ep1_power_w` is watts. They
+    /// were declared with no unit at all.
+    #[test]
+    fn a_channel_s_readings_carry_their_units() {
+        let t = Translator::new();
+        let node = NodeState::from_value(&json!({
+            "nodeId": 12,
+            "values": [
+                { "commandClass": 38, "endpoint": 1, "property": "currentValue", "value": 50 },
+                { "commandClass": 37, "endpoint": 2, "property": "currentValue", "value": true },
+                { "commandClass": 50, "endpoint": 1, "property": "value", "propertyKey": 66049, "value": 12.5 },
+                { "commandClass": 49, "endpoint": 2, "property": "Air temperature", "value": 68,
+                  "metadata": { "unit": "°F" } },
+            ]
+        }))
+        .unwrap();
+        t.learn_node(&node);
+        let state = crate::bridge::tests_support::state_of(&node, &t);
+        assert_eq!(state["ep2_temperature"].as_f64(), Some(20.0));
+        let schema = node_schema(&node, &state, &t, &Default::default()).unwrap();
+        let schema: DeviceSchema = serde_json::from_value(schema).unwrap();
+        let a = |n: &str| &schema.attributes[n];
+        assert_eq!(a("ep2_temperature").unit.as_deref(), Some("°C"));
+        assert_eq!(a("ep1_power_w").unit.as_deref(), Some("W"));
+        assert_eq!(a("ep1_brightness_pct").unit.as_deref(), Some("%"));
+        assert_eq!(
+            (a("ep1_brightness_pct").min, a("ep1_brightness_pct").max),
+            (Some(0.0), Some(100.0))
+        );
+        assert!(a("ep1_brightness_pct").writable);
+        assert_eq!(a("ep2_on").states.as_ref().unwrap().get(true).label, "on");
+        plugin_sdk_rs::conformance::check_temperatures(&schema).assert_ok();
     }
 
     /// A node mid-interview reports nothing; publishing an empty schema would

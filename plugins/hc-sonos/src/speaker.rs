@@ -559,7 +559,12 @@ pub fn plays_from_queue(uri: &str, metadata: &str) -> bool {
 
 /// Start `uri` on a speaker: a stream or a track at once; a container through
 /// its queue, from the top.
-async fn play_content(speaker: &Speaker, own_uuid: &str, uri: &str, metadata: &str) -> Result<()> {
+pub async fn play_content(
+    speaker: &Speaker,
+    own_uuid: &str,
+    uri: &str,
+    metadata: &str,
+) -> Result<()> {
     if plays_from_queue(uri, metadata) {
         speaker.clear_queue().await?;
         speaker.queue_end(uri, metadata).await?;
@@ -1067,7 +1072,14 @@ pub async fn execute_command(speaker: &Speaker, own_uuid: &str, cmd: &Value) -> 
                 .filter(|u| !u.trim().is_empty())
                 .ok_or_else(|| anyhow::anyhow!("play_uri needs a 'uri'"))?;
             let metadata = cmd["metadata"].as_str().unwrap_or("");
-            play_content(speaker, own_uuid, uri, metadata).await?;
+            // Text in the SOAP body: sonor sends it as given.
+            play_content(
+                speaker,
+                own_uuid,
+                &content::xml_escape(uri),
+                &content::xml_escape(metadata),
+            )
+            .await?;
         }
 
         "play_favorite" => {
@@ -1101,7 +1113,13 @@ pub async fn execute_command(speaker: &Speaker, own_uuid: &str, cmd: &Value) -> 
                         .as_str()
                         .ok_or_else(|| anyhow::anyhow!("play_media uri needs a 'uri'"))?;
                     let metadata = cmd["metadata"].as_str().unwrap_or("");
-                    play_content(speaker, own_uuid, uri, metadata).await?;
+                    play_content(
+                        speaker,
+                        own_uuid,
+                        &content::xml_escape(uri),
+                        &content::xml_escape(metadata),
+                    )
+                    .await?;
                 }
                 other => {
                     bail!("play_media takes media_type favorite, playlist or uri (not \"{other}\")")
@@ -1765,5 +1783,49 @@ mod round_two_tests {
         let m = as_member_of(&SpeakerState::default(), Some(&c));
         assert!(m.crossfade);
         assert_eq!(m.sleep_timer_secs, Some(600));
+    }
+}
+
+#[cfg(test)]
+mod play_uri_tests {
+    use super::*;
+    use crate::fake;
+
+    fn text_of(body: &str, tag: &str) -> Option<String> {
+        let doc = roxmltree::Document::parse(body)
+            .unwrap_or_else(|e| panic!("the SOAP body is not XML ({e}): {body}"));
+        let n = doc.descendants().find(|n| n.has_tag_name(tag))?;
+        Some(n.text().unwrap_or_default().to_string())
+    }
+
+    /// A stream URI carries `&`s, and metadata is DIDL — both are text in
+    /// the SOAP body, so both go escaped, and the speaker reads them back
+    /// as they were given.
+    #[tokio::test]
+    async fn a_uri_and_its_metadata_go_escaped() {
+        let (sp, log) = fake::speaker("RINCON_A01400", |_, _| Some(String::new())).await;
+        let uri = "x-sonosapi-hls:stream?sid=254&flags=8232&sn=0";
+        let didl = r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"><item id="1"/></DIDL-Lite>"#;
+        execute_command(
+            &sp,
+            "RINCON_A01400",
+            &serde_json::json!({ "action": "play_uri", "uri": uri, "metadata": didl }),
+        )
+        .await
+        .unwrap();
+        let body = fake::body_of(&log, "SetAVTransportURI").expect("sent");
+        assert_eq!(text_of(&body, "CurrentURI").as_deref(), Some(uri));
+        assert_eq!(text_of(&body, "CurrentURIMetaData").as_deref(), Some(didl));
+
+        let (sp, log) = fake::speaker("RINCON_A01400", |_, _| Some(String::new())).await;
+        execute_command(
+            &sp,
+            "RINCON_A01400",
+            &serde_json::json!({ "action": "play_media", "media_type": "uri", "uri": uri }),
+        )
+        .await
+        .unwrap();
+        let body = fake::body_of(&log, "SetAVTransportURI").expect("sent");
+        assert_eq!(text_of(&body, "CurrentURI").as_deref(), Some(uri));
     }
 }

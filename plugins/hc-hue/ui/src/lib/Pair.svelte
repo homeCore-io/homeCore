@@ -27,6 +27,7 @@
 	async function poll() {
 		const r = await hc.query('pair_status');
 		if (r.ok) status = r.data;
+		else error = `Could not ask how pairing is going: ${r.error}`;
 		if (['looking', 'waiting'].includes(status.state)) timer = setTimeout(poll, 1000);
 	}
 	$effect(() => () => clearTimeout(timer));
@@ -44,6 +45,7 @@
 		clearTimeout(timer);
 		const r = await hc.action('pair_cancel');
 		if (r.ok) status = r.data;
+		else error = `Could not stop pairing: ${r.error}`;
 	}
 
 	const step = $derived(

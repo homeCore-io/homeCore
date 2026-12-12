@@ -28,6 +28,11 @@ pub enum LipMessage {
         integration_id: u32,
         state: OccupancyState,
     },
+    /// `~SYSTEM,{action},{value}` — the answer to a `?SYSTEM` query, such as
+    /// `~SYSTEM,1,12:30:15` for the time. The keepalive asks for the time,
+    /// and every command is followed by the same question, so this line is
+    /// how the plugin knows the repeater has worked through what it was sent.
+    System { action: u32, value: String },
     /// `GNET> ` ready prompt
     Prompt,
     /// `~ERROR,...`
@@ -95,6 +100,13 @@ impl LipMessage {
             "OUTPUT" => Self::parse_output(&parts),
             "DEVICE" => Self::parse_device(&parts),
             "GROUP" => Self::parse_group(&parts),
+            "SYSTEM" => match parts[1].parse::<u32>() {
+                Ok(action) => Self::System {
+                    action,
+                    value: parts[2..].join(","),
+                },
+                Err(_) => Self::Unknown(line.to_string()),
+            },
             _ => Self::Unknown(line.to_string()),
         }
     }
@@ -292,6 +304,33 @@ pub fn cmd_timeclock_execute(timeclock_id: u32, event_index: u32) -> String {
     format!("#TIMECLOCK,{timeclock_id},5,{event_index}")
 }
 
+/// `?SYSTEM,1` — ask the repeater the time. Always answered, with
+/// `~SYSTEM,1,HH:MM:SS`, whatever the session's monitoring settings: unlike
+/// the `GNET>` prompt, which `#MONITORING,12,2` turns off, so a bare CR/LF
+/// keepalive may draw no reply at all.
+pub const QUERY_TIME: &str = "?SYSTEM,1";
+
+/// A `~ERROR,N` line in words, from the Integration Guide's table, and the
+/// `cmd/result` code that goes with it.
+pub fn error_words(code: &str) -> (&'static str, String) {
+    let words = match code.trim() {
+        "1" => "the repeater refused it: wrong number of parameters".into(),
+        "2" => {
+            return (
+                "not_found",
+                "the repeater doesn't know that integration ID".into(),
+            )
+        }
+        "3" => "the repeater refused it: that device can't do this".into(),
+        "4" => "the repeater refused it: a value was out of range".into(),
+        "5" => "the repeater refused it: a value was malformed".into(),
+        "6" => "the repeater doesn't support that command".into(),
+        "" => "the repeater refused it".into(),
+        n => format!("the repeater refused it (error {n})"),
+    };
+    ("rejected", words)
+}
+
 /// `?OUTPUT,{id},1`
 pub fn query_output(integration_id: u32) -> String {
     format!("?OUTPUT,{integration_id},1")
@@ -370,6 +409,28 @@ mod tests {
             LipMessage::parse("~OUTPUT,7,2"),
             LipMessage::Output { .. }
         ));
+    }
+
+    /// The keepalive's answer is a line of its own, not an unknown one.
+    #[test]
+    fn the_time_answer_is_recognised() {
+        let LipMessage::System { action, value } = LipMessage::parse("~SYSTEM,1,12:30:15") else {
+            panic!("expected a System line");
+        };
+        assert_eq!(action, 1);
+        assert_eq!(value, "12:30:15");
+        assert!(matches!(
+            LipMessage::parse("~SYSTEM,x,1"),
+            LipMessage::Unknown(_)
+        ));
+    }
+
+    #[test]
+    fn errors_have_words_and_a_kind() {
+        assert_eq!(error_words("2").0, "not_found");
+        assert_eq!(error_words("4").0, "rejected");
+        assert!(error_words("4").1.contains("out of range"));
+        assert!(error_words("77").1.contains("error 77"));
     }
 
     #[test]

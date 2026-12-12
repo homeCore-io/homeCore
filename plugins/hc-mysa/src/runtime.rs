@@ -24,7 +24,7 @@
 //! fetch says nothing about which thermostats exist.
 
 use plugin_sdk_rs::types::PluginNotice;
-use plugin_sdk_rs::{DevicePublisher, PluginNotices};
+use plugin_sdk_rs::{CommandResult, DevicePublisher, PluginNotices};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -107,6 +107,9 @@ impl WriteBudget {
 /// When Mysa sends no `Retry-After`.
 const DEFAULT_WAIT: Duration = Duration::from_secs(60);
 
+/// The longest wait taken from a `Retry-After`.
+const MAX_WAIT: Duration = Duration::from_secs(24 * 3600);
+
 #[derive(Debug, Clone, Default)]
 struct Known {
     name: String,
@@ -115,7 +118,28 @@ struct Known {
     caps_at: Option<chrono::DateTime<chrono::Utc>>,
     state: Option<State>,
     registered: bool,
+    /// The capabilities its schema was last drawn from.
+    schema_from: Option<Capabilities>,
     last_write: Option<std::time::Instant>,
+    /// Mysa's last batch read had an error for it, or left it out.
+    unreadable: bool,
+}
+
+impl Known {
+    /// What has to be sent for what Mysa describes now: `(register, schema)`.
+    /// The schema again whenever the capabilities it was drawn from change,
+    /// as they do when Mysa first describes a thermostat it didn't.
+    fn due(&mut self) -> (bool, bool) {
+        let first = !self.registered && self.caps.is_some();
+        if first {
+            self.registered = true;
+        }
+        let schema = self.caps.is_some() && self.schema_from != self.caps;
+        if schema {
+            self.schema_from = self.caps.clone();
+        }
+        (first, schema)
+    }
 }
 
 pub struct Runtime {
@@ -184,8 +208,10 @@ impl Runtime {
     }
 
     fn wait_for(&self, d: Option<Duration>) {
-        *self.wait_until.lock().expect("wait mutex") =
-            Some(std::time::Instant::now() + d.unwrap_or(DEFAULT_WAIT));
+        // Capped: a day away is as good as never, and an instant past what
+        // the clock can hold would panic the poll loop.
+        let d = d.unwrap_or(DEFAULT_WAIT).min(MAX_WAIT);
+        *self.wait_until.lock().expect("wait mutex") = Some(std::time::Instant::now() + d);
     }
 
     /// One call to Mysa with a fresh token; on a `401`, renew once and try
@@ -349,11 +375,20 @@ impl Runtime {
         let mut undescribed = Vec::new();
         for d in &wanted {
             let state = states.get(&d.id);
-            if let Some(err) = state.and_then(|s| s.error.as_deref()) {
-                debug!(device = %d.id, error = err, "Mysa couldn't read this thermostat this time");
+            let unread = match state {
+                None => Some("Mysa's batch read left it out".to_string()),
+                Some(s) => s.error.clone(),
+            };
+            if let Some(why) = &unread {
+                self.unreadable(d, why).await;
+            } else if let Some(k) = self.known.lock().expect("known mutex").get_mut(&d.id) {
+                if k.unreadable {
+                    info!(device = %d.id, "Mysa reads this thermostat again");
+                }
+                k.unreadable = false;
             }
             match self
-                .publish(d, state.filter(|s| s.error.is_none()), None)
+                .publish(d, state.filter(|_| unread.is_none()), None)
                 .await
             {
                 Ok(described) => {
@@ -410,6 +445,32 @@ impl Runtime {
             .retain(|id, _| seen.contains(id.as_str()));
     }
 
+    /// Mysa couldn't read a thermostat this time: said at warn when it starts,
+    /// and the thermostat shown offline rather than online with its last
+    /// readings. The next good read publishes it, and its availability, again.
+    async fn unreadable(&self, d: &Device, why: &str) {
+        let (registered, first) = {
+            let mut guard = self.known.lock().expect("known mutex");
+            let k = guard.entry(d.id.clone()).or_default();
+            let first = !k.unreadable;
+            k.unreadable = true;
+            (k.registered, first)
+        };
+        if first {
+            warn!(device = %d.id, error = why, "Mysa couldn't read this thermostat; showing it offline");
+        } else {
+            debug!(device = %d.id, error = why, "Mysa still can't read this thermostat");
+        }
+        if !registered {
+            return;
+        }
+        if let Some(device_id) = self.device_id(&d.id) {
+            if let Err(e) = self.publisher.set_available(&device_id, false).await {
+                warn!(device_id, error = %e, "Could not mark an unreadable thermostat offline");
+            }
+        }
+    }
+
     /// Register (once), then publish state and availability. Returns whether
     /// Mysa describes the thermostat's controls.
     async fn publish(
@@ -434,12 +495,10 @@ impl Runtime {
             if let Some(s) = state {
                 k.state = Some(s.clone());
             }
-            let first = !k.registered && k.caps.is_some();
-            if first {
-                k.registered = true;
-            }
-            (k.caps.clone(), first)
+            let due = k.due();
+            (k.caps.clone(), due)
         };
+        let (first_time, schema_due) = first_time;
         let Some(caps) = caps else {
             // Not drawn until it's known what it can do.
             return Ok(true);
@@ -461,10 +520,12 @@ impl Runtime {
                 )
                 .await?;
             self.publisher.subscribe_commands(&device_id).await?;
+            info!(device_id = %device_id, name = %name, "Registered a Mysa thermostat");
+        }
+        if schema_due {
             self.publisher
                 .register_device_schema(&device_id, &device::device_schema(&caps))
                 .await?;
-            info!(device_id = %device_id, name = %name, "Registered a Mysa thermostat");
         }
 
         if let Some(s) = state {
@@ -489,14 +550,72 @@ impl Runtime {
         Ok(caps.published)
     }
 
-    /// Apply one command to one thermostat.
-    pub async fn apply(&self, device_id: &str, payload: &Value) {
+    /// Apply one command to one thermostat, and say how it went on
+    /// `cmd/result`: refused with why, or done. Returns what it said.
+    #[cfg(test)]
+    pub async fn apply(&self, device_id: &str, payload: &Value) -> CommandResult {
+        self.apply_merged(device_id, payload, 1).await
+    }
+
+    /// [`Self::apply`] for `commands` commands merged into one: each is
+    /// answered with how the merged one went, since core holds each for its
+    /// own result.
+    pub async fn apply_merged(
+        &self,
+        device_id: &str,
+        payload: &Value,
+        commands: usize,
+    ) -> CommandResult {
+        let commands = commands.max(1);
+        let said = match self.carry_out(device_id, payload).await {
+            Ok(read_back) => {
+                // Said before the read-back's state, which carries the
+                // command's correlation id: each settles this command, and a
+                // result after it would settle the next one instead.
+                for _ in 0..commands {
+                    self.say(device_id, CommandResult::ok()).await;
+                }
+                if let Some((d, s)) = read_back {
+                    if let Err(e) = self.publish(&d, Some(&s), Some(payload)).await {
+                        warn!(device_id, error = %e, "Could not publish after a command");
+                    }
+                }
+                return CommandResult::ok();
+            }
+            Err(said) => said,
+        };
+        for _ in 0..commands {
+            self.say(device_id, said.clone()).await;
+        }
+        said
+    }
+
+    async fn say(&self, device_id: &str, said: CommandResult) {
+        if let Err(e) = self
+            .publisher
+            .publish_command_result(device_id, &said)
+            .await
+        {
+            warn!(device_id, error = %e, "Could not publish the command result");
+        }
+    }
+
+    /// The writes a command means, sent; then the thermostat read back, when
+    /// it answers.
+    async fn carry_out(
+        &self,
+        device_id: &str,
+        payload: &Value,
+    ) -> Result<Option<(Device, State)>, CommandResult> {
         let Some(id) = self.mysa_id_for(device_id) else {
             warn!(
                 device_id,
                 "Command for a thermostat this plugin does not own"
             );
-            return;
+            return Err(CommandResult::failed(
+                "unknown_device",
+                "This thermostat isn't on the linked Mysa account any more, so nothing was sent.",
+            ));
         };
         let (caps, state, model, name, last_write) = {
             let guard = self.known.lock().expect("known mutex");
@@ -508,7 +627,11 @@ impl Runtime {
                 device_id,
                 "Command before this thermostat's controls are known"
             );
-            return;
+            return Err(CommandResult::failed(
+                "not_ready",
+                "Mysa hasn't said yet what this thermostat can do, so nothing was sent. \
+                 Try again in a minute.",
+            ));
         };
         let writes = match device::interpret(
             payload,
@@ -520,7 +643,10 @@ impl Runtime {
             Ok(w) => w,
             Err(rejection) => {
                 warn!(device_id, %rejection, "Rejected a command");
-                return;
+                return Err(CommandResult::failed(
+                    "rejected",
+                    format!("Not sent: {rejection}."),
+                ));
             }
         };
 
@@ -548,7 +674,18 @@ impl Runtime {
                 error!(device_id, error = %e, "Mysa refused a command");
                 self.raise_for(&e);
                 // No state publish: the thermostat still does the old thing.
-                return;
+                let code = match &e {
+                    CallError::Waiting(_) | CallError::Api(ApiError::RateLimited { .. }) => {
+                        "rate_limited"
+                    }
+                    CallError::Token(_) => "not_signed_in",
+                    CallError::Api(ApiError::Transport(_)) => "unreachable",
+                    CallError::Api(_) => "refused",
+                };
+                return Err(CommandResult::failed(
+                    code,
+                    format!("Mysa didn't take it: {e}."),
+                ));
             }
         }
         self.clear_transport_notices();
@@ -563,18 +700,21 @@ impl Runtime {
             })
             .await
         {
-            Ok(s) => {
-                let d = Device {
+            Ok(s) => Ok(Some((
+                Device {
                     id: id.clone(),
                     name,
                     model,
                     ..Default::default()
-                };
-                if let Err(e) = self.publish(&d, Some(&s), Some(payload)).await {
-                    warn!(device_id, error = %e, "Could not publish after a command");
-                }
+                },
+                s,
+            ))),
+            // The write was taken; only the read-back failed. The next poll
+            // publishes the truth.
+            Err(e) => {
+                warn!(device_id, error = %e, "Could not read back after a command");
+                Ok(None)
             }
-            Err(e) => debug!(device_id, error = %e, "Could not read back after a command"),
         }
     }
 
@@ -689,7 +829,8 @@ impl Runtime {
                     "mysa_id": id,
                     "name": k.name,
                     "model": k.model,
-                    "connected": k.state.as_ref().map(|s| s.connected),
+                    "connected": k.state.as_ref().map(|s| s.connected && !k.unreadable),
+                    "unreadable": k.unreadable,
                     "described": k.caps.as_ref().map(|c| c.published),
                 })
             })
@@ -752,6 +893,180 @@ mod tests {
         }));
         let left = rt.waiting().unwrap();
         assert!(left > Duration::from_secs(25) && left <= Duration::from_secs(30));
+    }
+
+    /// A `Retry-After` no clock can add (a broken proxy, a misread date) must
+    /// not panic the poll loop, which would stop every reading for good.
+    #[test]
+    fn an_absurd_retry_after_waits_but_does_not_panic() {
+        let (api, http) = MysaApi::new(Some("http://127.0.0.1:9")).unwrap();
+        let rt = Runtime {
+            api,
+            auth: Arc::new(Auth::new(
+                &Default::default(),
+                http,
+                plugin_sdk_rs::PluginStateWriter::test_instance("plugin.mysa"),
+            )),
+            publisher: DevicePublisher::test_instance("plugin.mysa"),
+            notices: PluginNotices::test_instance(),
+            area: None,
+            only_devices: vec![],
+            known: Mutex::new(HashMap::new()),
+            wait_until: Mutex::new(None),
+            writes: WriteBudget::default(),
+        };
+        rt.raise_for(&CallError::Api(ApiError::RateLimited {
+            retry_after: Some(Duration::from_secs(u64::MAX)),
+        }));
+        assert!(rt.waiting().is_some());
+    }
+
+    /// A thermostat Mysa didn't describe yet is registered read-only. When
+    /// Mysa describes it (the capabilities read every six hours), its schema
+    /// has to be sent again, or it stays read-only until a restart while the
+    /// "undescribed" notice says it is fine.
+    #[test]
+    fn a_schema_follows_what_mysa_describes() {
+        let mut k = Known {
+            caps: Some(Capabilities::default()),
+            ..Known::default()
+        };
+        assert_eq!(k.due(), (true, true), "first: register and describe");
+        assert_eq!(k.due(), (false, false), "nothing new");
+        k.caps =
+            Some(serde_json::from_str(&crate::api::fixtures::baseboard_capabilities()).unwrap());
+        assert_eq!(k.due(), (false, true), "described now: the schema again");
+        assert_eq!(k.due(), (false, false));
+        let mut unknown = Known::default();
+        assert_eq!(unknown.due(), (false, false), "nothing to say yet");
+    }
+
+    /// A runtime signed in, talking to `base` for both sign-in and the API.
+    fn signed_in_at(base: &str) -> Runtime {
+        let (api, http) = MysaApi::new(Some(base)).unwrap();
+        let auth = Arc::new(Auth::new(
+            &crate::auth::AuthSettings {
+                client_id: Some("c".into()),
+                identity_base: Some(base.into()),
+                ..Default::default()
+            },
+            http,
+            plugin_sdk_rs::PluginStateWriter::test_instance("plugin.mysa"),
+        ));
+        auth.set_tokens(crate::auth::Tokens {
+            access_token: Some("a".into()),
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            refresh_token: Some("r".into()),
+            ..Default::default()
+        });
+        Runtime {
+            api,
+            auth,
+            publisher: DevicePublisher::test_instance("plugin.mysa"),
+            notices: PluginNotices::test_instance(),
+            area: None,
+            only_devices: vec![],
+            known: Mutex::new(HashMap::new()),
+            wait_until: Mutex::new(None),
+            writes: WriteBudget::default(),
+        }
+    }
+
+    fn with_baseboard(rt: &Runtime) {
+        rt.known.lock().unwrap().insert(
+            "bb-1".into(),
+            Known {
+                name: "Living Room".into(),
+                caps: Some(
+                    serde_json::from_str(&crate::api::fixtures::baseboard_capabilities()).unwrap(),
+                ),
+                state: Some(serde_json::from_str(crate::api::fixtures::BASEBOARD_STATE).unwrap()),
+                registered: true,
+                ..Known::default()
+            },
+        );
+    }
+
+    /// A batch entry with an error, or none at all, left the thermostat
+    /// online with its old readings and a debug line. It is now unreadable
+    /// (offline) until Mysa reads it again.
+    #[tokio::test]
+    async fn a_thermostat_mysa_cannot_read_is_not_left_online() {
+        let devices =
+            r#"{"devices":[{"id":"bb-1","name":"Living Room","model":"BB-V2-0"}],"total":1}"#;
+        let fake = crate::fake::serve(vec![
+            (200, devices),
+            (200, r#"{"bb-1":{"error":"device_unreachable"}}"#),
+            (200, devices),
+            (200, r#"{}"#),
+            (200, devices),
+            (
+                200,
+                &format!(r#"{{"bb-1":{}}}"#, crate::api::fixtures::BASEBOARD_STATE),
+            ),
+        ])
+        .await;
+        let rt = signed_in_at(&fake.base);
+        with_baseboard(&rt);
+        rt.known.lock().unwrap().get_mut("bb-1").unwrap().caps_at = Some(chrono::Utc::now());
+        let unreadable = |rt: &Runtime| rt.known.lock().unwrap()["bb-1"].unreadable;
+
+        rt.poll().await;
+        assert!(unreadable(&rt), "an error in the batch");
+        assert_eq!(rt.status()["thermostats"][0]["connected"], false);
+        rt.poll().await;
+        assert!(unreadable(&rt), "left out of the batch");
+        rt.poll().await;
+        assert!(!unreadable(&rt), "read again");
+        assert_eq!(fake.seen().len(), 6, "{:?}", fake.seen());
+    }
+
+    /// Every command is answered on `cmd/result`: a refused one with why, so
+    /// the rule or person that sent it isn't left with "unconfirmed".
+    #[tokio::test]
+    async fn a_command_that_cant_be_carried_out_says_why() {
+        let rt = signed_in_at("http://127.0.0.1:9");
+        let said = rt
+            .apply("mysa.nobody", &serde_json::json!({ "heat_setpoint": 21 }))
+            .await;
+        assert!(!said.ok);
+        assert_eq!(said.code.as_deref(), Some("unknown_device"));
+
+        with_baseboard(&rt);
+        let said = rt
+            .apply("mysa.bb-1", &serde_json::json!({ "hvac_mode": "cool" }))
+            .await;
+        assert!(!said.ok);
+        assert_eq!(said.code.as_deref(), Some("rejected"));
+        assert!(
+            said.message.as_deref().unwrap().contains("mode \"cool\""),
+            "{said:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_command_mysa_refuses_says_so_and_one_it_takes_is_ok() {
+        let fake = crate::fake::serve(vec![(400, r#"{"error":"invalid_request"}"#)]).await;
+        let rt = signed_in_at(&fake.base);
+        with_baseboard(&rt);
+        let said = rt
+            .apply("mysa.bb-1", &serde_json::json!({ "heat_setpoint": 22 }))
+            .await;
+        assert!(!said.ok);
+        assert_eq!(said.code.as_deref(), Some("refused"));
+        assert_eq!(fake.seen(), vec!["PUT /v1/state/bb-1/setpoints/heat"]);
+
+        let fake = crate::fake::serve(vec![
+            (204, ""),
+            (200, crate::api::fixtures::BASEBOARD_STATE),
+        ])
+        .await;
+        let rt = signed_in_at(&fake.base);
+        with_baseboard(&rt);
+        let said = rt
+            .apply("mysa.bb-1", &serde_json::json!({ "action": "hold" }))
+            .await;
+        assert!(said.ok, "{said:?}");
     }
 
     #[test]

@@ -45,24 +45,100 @@ pub async fn run(rt: Runtime, mut cmd_rx: mpsc::Receiver<(String, Value)>) {
     while let Some((hc_id, cmd)) = cmd_rx.recv().await {
         let Some(dev) = rt.device(&hc_id).cloned() else {
             warn!(hc_id, "Command for unknown device");
+            let said = plugin_sdk_rs::CommandResult::failed(
+                "not_found",
+                "This WLED isn't one the plugin looks after any more.",
+            );
+            if let Err(e) = rt.publisher.publish_command_result(&hc_id, &said).await {
+                warn!(hc_id, error = %e, "couldn't answer the command");
+            }
             continue;
         };
         let rt = rt.clone();
         tokio::spawn(async move {
             debug!(hc_id = %dev.device_id, cmd = ?cmd, "Executing command");
-            if let Err(e) = handle_command(&rt, &dev, &cmd).await {
-                warn!(hc_id = %dev.device_id, error = %e, "Command failed");
+            // Said, so the rule run or person that sent it learns now. A
+            // command that worked is confirmed by the state published for it
+            // (`publish_now`) where there is one; once this plugin has sent a
+            // `cmd/result`, core waits for one of the two for every command.
+            let said = match handle_command(&rt, &dev, &cmd).await {
+                Ok(Done::Echoed) => None,
+                Ok(Done::Unsaid) => Some(plugin_sdk_rs::CommandResult::ok()),
+                Err(e) => {
+                    warn!(hc_id = %dev.device_id, error = %e, "Command failed");
+                    Some(plugin_sdk_rs::CommandResult::failed(
+                        error_code(&e),
+                        format!("{e:#}"),
+                    ))
+                }
+            };
+            if let Some(said) = said {
+                if let Err(e) = rt
+                    .publisher
+                    .publish_command_result(&dev.device_id, &said)
+                    .await
+                {
+                    debug!(hc_id = %dev.device_id, error = %e, "Could not publish the command result");
+                }
             }
         });
     }
 }
 
+/// How a command that worked is confirmed to core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Done {
+    /// By state published for it, carrying its correlation.
+    Echoed,
+    /// By nothing yet: a `cmd/result` says it worked.
+    Unsaid,
+}
+
+impl Done {
+    fn from_echo(echoed: bool) -> Self {
+        if echoed {
+            Done::Echoed
+        } else {
+            Done::Unsaid
+        }
+    }
+}
+
+/// A command that can't be sent as asked: a word WLED doesn't take, or a
+/// value it can't.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The `cmd/result` code for why a command failed.
+pub fn error_code(e: &anyhow::Error) -> &'static str {
+    if e.downcast_ref::<Refused>().is_some() {
+        return "invalid_params";
+    }
+    let unreachable = e.chain().any(|c| {
+        c.downcast_ref::<reqwest::Error>()
+            .is_some_and(|r| r.is_connect() || r.is_timeout() || r.is_request())
+    });
+    if unreachable {
+        "unreachable"
+    } else {
+        "rejected"
+    }
+}
+
 /// Publish the controller's state, as it is now, with where the change came
-/// from when a command caused it.
-async fn publish_now(rt: &Runtime, dev: &DeviceConfig, cause: Option<&Value>) {
+/// from when a command caused it. Whether it was published.
+async fn publish_now(rt: &Runtime, dev: &DeviceConfig, cause: Option<&Value>) -> bool {
     let client = WledClient::new(&dev.host);
     let Ok((st, info)) = client.get_state_info().await else {
-        return;
+        return false;
     };
     let attrs = state::attributes(&st, info.as_ref());
     let r = match cause {
@@ -82,13 +158,14 @@ async fn publish_now(rt: &Runtime, dev: &DeviceConfig, cause: Option<&Value>) {
                 .await
         }
     };
-    if let Err(e) = r {
+    if let Err(e) = &r {
         warn!(hc_id = %dev.device_id, error = %e, "Failed to publish state");
     }
+    r.is_ok()
 }
 
 /// One command, of any kind.
-async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result<()> {
+async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result<Done> {
     let client = WledClient::new(&dev.host);
     let action = cmd.get("action").and_then(Value::as_str);
     let slot = |k: &str| cmd.get(k).and_then(Value::as_u64);
@@ -103,7 +180,7 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
             let rt = rt.clone();
             let dev = dev.clone();
             tokio::spawn(async move { install(&rt, &dev, version).await });
-            return Ok(());
+            return Ok(Done::Unsaid);
         }
         // Both rewrite presets.json rather than "save" through the state:
         // WLED applies a request's `seg` before it saves the preset, so a
@@ -112,10 +189,19 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
         // own file editor writes. When the controller's settings are locked
         // with a PIN it can't be written, and the save is used instead.
         Some("save_playlist") => {
-            let mut file = client.get_presets().await.unwrap_or(json!({}));
-            let at = slot("slot")
-                .or_else(|| presets::free_slot(&file))
-                .context("every preset slot is taken")?;
+            // The whole file is written back: one that couldn't be read
+            // would be written back as only this playlist.
+            let mut file = client
+                .get_presets()
+                .await
+                .context("the controller's presets couldn't be read, so nothing was saved")?;
+            let at = match cmd.get("slot").filter(|v| !v.is_null()) {
+                Some(v) => v
+                    .as_u64()
+                    .filter(|s| (1..=250).contains(s))
+                    .with_context(|| format!("{v} isn't a preset slot (1–250)"))?,
+                None => presets::free_slot(&file).context("every preset slot is taken")?,
+            };
             let name = cmd
                 .get("name")
                 .and_then(Value::as_str)
@@ -130,9 +216,9 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
                     if start {
                         client.post_state(&json!({ "ps": at })).await?;
                     }
-                    publish_now(rt, dev, Some(cmd)).await;
+                    let echoed = publish_now(rt, dev, Some(cmd)).await;
                     rt.wake(&dev.device_id);
-                    return Ok(());
+                    return Ok(Done::from_echo(echoed));
                 }
                 Err(e) => {
                     warn!(hc_id = %dev.device_id, error = %e, "presets.json can't be written; saving through the state, which starts it");
@@ -169,7 +255,7 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
             match rewrite_presets(dev, &file).await {
                 Ok(()) => {
                     rt.wake(&dev.device_id);
-                    return Ok(());
+                    return Ok(Done::Unsaid);
                 }
                 Err(e) => {
                     warn!(hc_id = %dev.device_id, error = %e, "presets.json can't be written; renaming through the state, which applies it");
@@ -186,19 +272,81 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
             }
             controller::apply_settings(&dev.host, &json!({ "def": def })).await?;
             rt.wake(&dev.device_id);
-            return Ok(());
+            return Ok(Done::Unsaid);
         }
         Some("restart") => {
             rt.expect_restart(&dev.device_id);
             json!({ "rb": true })
         }
         _ => {
+            // Nothing of a command is sent when any of it can't be.
+            if let Some(why) = command::refused(cmd) {
+                return Err(Refused(why).into());
+            }
+            // The power-on settings, written by the names they are published
+            // under: the controller's settings, not its state.
+            let mut def = serde_json::Map::new();
+            match cmd.get("power_on_preset_id") {
+                None => {}
+                Some(v) => match v.as_u64().or_else(|| v.is_null().then_some(0)) {
+                    Some(ps) => {
+                        def.insert("ps".into(), json!(ps.min(250)));
+                    }
+                    None => {
+                        return Err(Refused(format!(
+                            "`power_on_preset_id` takes a preset's number, not {v}"
+                        ))
+                        .into())
+                    }
+                },
+            }
+            match cmd.get("power_on") {
+                None => {}
+                Some(Value::Bool(on)) => {
+                    def.insert("on".into(), json!(on));
+                }
+                Some(v) => {
+                    return Err(Refused(format!("`power_on` takes true or false, not {v}")).into())
+                }
+            }
+            if !def.is_empty() {
+                controller::apply_settings(&dev.host, &json!({ "def": def })).await?;
+                let mut said = json!({});
+                if let Some(ps) = def.get("ps").and_then(Value::as_u64) {
+                    said["power_on_preset_id"] = if ps > 0 { json!(ps) } else { Value::Null };
+                }
+                if let Some(on) = def.get("on") {
+                    said["power_on"] = on.clone();
+                }
+                let echoed = rt
+                    .publisher
+                    .publish_state_partial_for_command(
+                        &dev.device_id,
+                        &said,
+                        cmd,
+                        rt.publisher.plugin_id(),
+                    )
+                    .await
+                    .is_ok();
+                rt.wake(&dev.device_id);
+                let says_more = cmd.as_object().is_some_and(|o| {
+                    o.keys().any(|k| {
+                        !k.starts_with('_') && k != "power_on_preset_id" && k != "power_on"
+                    })
+                });
+                if !says_more {
+                    return Ok(Done::from_echo(echoed));
+                }
+            }
+            // Unread, the strip would look like it had no segments: "all"
+            // would reach none, and a new segment would take id 0 and
+            // replace the first one. So a failed read fails the command.
             let strip = if command::needs_state(cmd) || is_identify(cmd) {
                 client
                     .get_state()
                     .await
                     .map(|s| Strip::from_state(&s))
-                    .unwrap_or_default()
+                    .context("couldn't read its segments, which this command needs")?
             } else {
                 Strip::default()
             };
@@ -208,8 +356,21 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
             match command::build(cmd, &strip) {
                 Some(b) => b,
                 None => {
-                    warn!(cmd = ?cmd, "No recognized fields in WLED command");
-                    return Ok(());
+                    // `_hc` is homeCore's, not a word.
+                    let words: Vec<&str> = cmd
+                        .as_object()
+                        .map(|o| {
+                            o.keys()
+                                .map(String::as_str)
+                                .filter(|k| !k.starts_with('_'))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    return Err(Refused(format!(
+                        "nothing here is something a WLED takes: {}",
+                        words.join(", ")
+                    ))
+                    .into());
                 }
             }
         }
@@ -218,15 +379,15 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
     let presets_changed = body.get("psave").is_some() || body.get("pdel").is_some();
     client.post_state(&body).await?;
     if body.get("rb").is_some() {
-        return Ok(());
+        return Ok(Done::Unsaid);
     }
-    publish_now(rt, dev, Some(cmd)).await;
+    let echoed = publish_now(rt, dev, Some(cmd)).await;
     if presets_changed {
         // WLED writes the file after answering; give it a moment.
         tokio::time::sleep(Duration::from_millis(800)).await;
         rt.wake(&dev.device_id);
     }
-    Ok(())
+    Ok(Done::from_echo(echoed))
 }
 
 /// Replace the controller's presets file.
@@ -240,32 +401,43 @@ fn is_identify(cmd: &Value) -> bool {
 }
 
 /// Flash it white for three seconds, then put back what it was showing.
+/// Identified again during the flash, it puts back what it showed before the
+/// first, not the white.
 async fn identify(
     rt: &Runtime,
     dev: &DeviceConfig,
     client: &WledClient,
     strip: &Strip,
     cmd: &Value,
-) -> Result<()> {
-    let before = client.get_state().await.ok();
+) -> Result<Done> {
+    // Without what it shows now it couldn't be put back: no flash.
+    let now = client
+        .get_state()
+        .await
+        .context("couldn't read what it shows, to put it back after the flash")?;
     let flash = command::build(&json!({ "identify": true }), strip).context("identify")?;
-    client.post_state(&flash).await?;
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    if let Some(b) = before {
-        let segs: Vec<Value> = b
-            .get("seg")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .map(|s| json!({ "id": s["id"], "col": s["col"], "fx": s["fx"] }))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let back = json!({ "on": b["on"], "bri": b["bri"], "seg": segs });
-        client.post_state(&back).await?;
+    let turn = rt.identify_begin(&dev.device_id, now);
+    if let Err(e) = client.post_state(&flash).await {
+        // Not flashed, as far as is known. An earlier identify may still be
+        // flashing and now leaves the putting back to this one: do it now.
+        if let Some(before) = rt.identify_end(&dev.device_id, turn) {
+            if let Err(e) = client
+                .post_state(&command::restore_after_identify(&before))
+                .await
+            {
+                warn!(hc_id = %dev.device_id, error = %e, "couldn't put back what it showed before identifying");
+            }
+        }
+        return Err(e);
     }
-    publish_now(rt, dev, Some(cmd)).await;
-    Ok(())
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    if let Some(before) = rt.identify_end(&dev.device_id, turn) {
+        client
+            .post_state(&command::restore_after_identify(&before))
+            .await
+            .context("flashed, but couldn't put back what it showed")?;
+    }
+    Ok(Done::from_echo(publish_now(rt, dev, Some(cmd)).await))
 }
 
 /// Install firmware `version` (the newest on offer when left out): back up,
@@ -310,6 +482,7 @@ async fn install(rt: &Runtime, dev: &DeviceConfig, version: Option<String>) {
         }
         set(&|s| {
             s.installing = Some(offer.version.clone());
+            s.installing_since = Some(std::time::Instant::now());
             s.state = Some("installing".into());
             s.failure = None;
         });
@@ -483,6 +656,8 @@ impl Live {
 /// Drive state updates via WLED's WebSocket (`ws://{host}/ws`). Falls back to
 /// polling while it can't connect, and reconnects.
 async fn run_websocket(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
+    // 0 would reconnect as fast as it can.
+    let poll_secs = poll_secs.max(1);
     let client = WledClient::new(&dev.host);
     let url = client.ws_url();
     loop {
@@ -491,10 +666,13 @@ async fn run_websocket(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
             Ok(mut ws) => {
                 info!(hc_id = %dev.device_id, "WebSocket connected");
                 rt.mark(&dev, true).await;
-                let _ = rt
+                if let Err(e) = rt
                     .publisher
                     .publish_state_partial(&dev.device_id, &json!({ "connection": "push" }))
-                    .await;
+                    .await
+                {
+                    warn!(hc_id = %dev.device_id, error = %e, "couldn't publish the connection");
+                }
                 let mut live = Live::new(WS_PING_EVERY, WS_SILENT_AFTER);
                 let why = loop {
                     let text = match live.next_text(&mut ws).await {
@@ -520,19 +698,25 @@ async fn run_websocket(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
             }
             Err(e) => {
                 debug!(hc_id = %dev.device_id, error = %e, "WebSocket connect failed; polling");
-                let _ = rt
+                if let Err(e) = rt
                     .publisher
                     .publish_state_partial(&dev.device_id, &json!({ "connection": "poll" }))
-                    .await;
+                    .await
+                {
+                    warn!(hc_id = %dev.device_id, error = %e, "couldn't publish the connection");
+                }
                 match client.get_state_info().await {
                     Ok((st, info)) => {
-                        let _ = rt
+                        if let Err(e) = rt
                             .publisher
                             .publish_state_partial(
                                 &dev.device_id,
                                 &state::attributes(&st, info.as_ref()),
                             )
-                            .await;
+                            .await
+                        {
+                            warn!(hc_id = %dev.device_id, error = %e, "Failed to publish polled state");
+                        }
                         rt.mark(&dev, true).await;
                     }
                     Err(_) => {
@@ -548,7 +732,8 @@ async fn run_websocket(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
 /// Drive state updates via periodic HTTP polling.
 async fn run_poller(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
     let client = WledClient::new(&dev.host);
-    let mut ticker = interval(Duration::from_secs(poll_secs));
+    // An interval of 0 panics.
+    let mut ticker = interval(Duration::from_secs(poll_secs.max(1)));
     // Not assumed: a device startup couldn't reach is marked unavailable, and
     // the first good poll is what puts it back.
     let mut online = false;
@@ -608,6 +793,230 @@ mod tests {
 
     const PING: Duration = Duration::from_millis(50);
     const SILENT: Duration = Duration::from_millis(200);
+
+    /// A runtime with one controller, at `host`.
+    fn one_controller(host: &str) -> (Runtime, DeviceConfig) {
+        let mut cfg: crate::config::WledConfig = toml::from_str(&format!(
+            "[[devices]]\nhost = \"{host}\"\nhc_id = \"20500d54366c\"\nname = \"Porch\"\n"
+        ))
+        .unwrap();
+        cfg.devices[0].device_id = "wled.20500d54366c".into();
+        let rt = Runtime::new(
+            cfg.clone(),
+            "",
+            plugin_sdk_rs::DevicePublisher::test_instance("plugin.wled"),
+            plugin_sdk_rs::PluginNotices::test_instance(),
+        );
+        (rt, cfg.devices[0].clone())
+    }
+
+    /// Saving a playlist rewrites the whole presets file. When the file
+    /// can't be read, it must not be rewritten from nothing: every other
+    /// preset on the controller would be gone.
+    #[tokio::test]
+    async fn a_playlist_is_not_saved_over_presets_that_could_not_be_read() {
+        let wled = crate::fake::FakeWled::start().await;
+        wled.answer("GET", "/presets.json", 500, "{\"error\":\"busy\"}");
+        wled.answer("POST", "/upload", 200, "");
+        wled.answer("POST", "/json/state", 200, "{\"success\":true}");
+        let (rt, dev) = one_controller(&wled.host);
+        let cmd = json!({
+            "action": "save_playlist", "name": "Evening",
+            "playlist": {"steps": [{"preset_id": 1, "duration_s": 10}]}
+        });
+        assert!(handle_command(&rt, &dev, &cmd).await.is_err());
+        assert!(
+            wled.got_at("POST", "/upload").is_empty(),
+            "presets.json was rewritten: {:?}",
+            wled.got_at("POST", "/upload")
+        );
+        assert!(wled.got_at("POST", "/json/state").is_empty());
+    }
+
+    /// WLED's slots are 1–250; 0 is its scratch slot. A playlist asked for
+    /// anywhere else is refused, not written where WLED never lists it.
+    #[tokio::test]
+    async fn a_playlist_goes_only_in_a_preset_slot() {
+        let wled = crate::fake::FakeWled::start().await;
+        wled.answer(
+            "GET",
+            "/presets.json",
+            200,
+            "{\"0\":{},\"1\":{\"n\":\"One\"}}",
+        );
+        wled.answer("POST", "/upload", 200, "");
+        let (rt, dev) = one_controller(&wled.host);
+        for slot in [0, 251] {
+            let cmd = json!({
+                "action": "save_playlist", "slot": slot, "name": "Evening",
+                "playlist": {"steps": [{"preset_id": 1}]}
+            });
+            let e = handle_command(&rt, &dev, &cmd).await.unwrap_err();
+            assert!(e.to_string().contains("1–250"), "{e}");
+        }
+        assert!(wled.got_at("POST", "/upload").is_empty());
+        // A slot that is one is written, the rest of the file kept.
+        let cmd = json!({
+            "action": "save_playlist", "slot": 7, "name": "Evening",
+            "playlist": {"steps": [{"preset_id": 1}]}
+        });
+        handle_command(&rt, &dev, &cmd).await.unwrap();
+        let up = wled.got_at("POST", "/upload");
+        assert_eq!(up.len(), 1);
+        assert!(up[0].text().contains("\"One\"") && up[0].text().contains("Evening"));
+    }
+
+    /// A command WLED can't be sent as asked fails, saying why, and nothing
+    /// of it is sent: the rule run that sent it learns now, not after
+    /// waiting for a confirmation that never comes.
+    #[tokio::test]
+    async fn a_command_with_a_value_it_cant_take_is_refused_and_says_why() {
+        let wled = crate::fake::FakeWled::start().await;
+        wled.answer("POST", "/json/state", 200, "{\"success\":true}");
+        let (rt, dev) = one_controller(&wled.host);
+        for (cmd, word) in [
+            (json!({"brightness_pct": "bright"}), "brightness_pct"),
+            (
+                json!({"on": true, "brightness_pct": "bright"}),
+                "brightness_pct",
+            ),
+            (json!({"on": "yes"}), "on"),
+            (json!({"color_rgb": "red"}), "color_rgb"),
+            (json!({"segment": "front", "effect_id": 2}), "segment"),
+            (json!({"effect_id": -3}), "effect_id"),
+            (json!({"nothing": 1}), "nothing"),
+        ] {
+            let e = handle_command(&rt, &dev, &cmd).await.unwrap_err();
+            assert!(e.to_string().contains(word), "{cmd}: {e}");
+            assert_eq!(error_code(&e), "invalid_params", "{cmd}");
+        }
+        assert!(wled.got_at("POST", "/json/state").is_empty());
+        // What it does take still goes.
+        for cmd in [
+            json!({"on": "toggle"}),
+            json!({"brightness_pct": "50"}),
+            json!({"segment": "1", "effect_id": 2}),
+        ] {
+            handle_command(&rt, &dev, &cmd).await.unwrap();
+        }
+        assert_eq!(wled.got_at("POST", "/json/state").len(), 3);
+    }
+
+    /// `power_on_preset_id` and `power_on` are published as writable: a write
+    /// of either changes the controller's power-on settings, only what was
+    /// written.
+    #[tokio::test]
+    async fn the_power_on_settings_are_written_by_their_names() {
+        let wled = crate::fake::FakeWled::start().await;
+        wled.answer("POST", "/json/cfg", 200, "{\"success\":true}");
+        wled.answer("POST", "/json/state", 200, "{\"success\":true}");
+        let (rt, dev) = one_controller(&wled.host);
+        let hc = json!({"_hc": {"change": {"source": "rule"}}});
+        let mut cmd = hc.clone();
+        cmd["power_on_preset_id"] = json!(14);
+        handle_command(&rt, &dev, &cmd).await.unwrap();
+        let mut cmd = hc.clone();
+        cmd["power_on"] = json!(false);
+        cmd["brightness_pct"] = json!(50);
+        handle_command(&rt, &dev, &cmd).await.unwrap();
+        let sent: Vec<Value> = wled
+            .got_at("POST", "/json/cfg")
+            .iter()
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert_eq!(
+            sent,
+            [json!({"def": {"ps": 14}}), json!({"def": {"on": false}})]
+        );
+        // The rest of a command is still sent.
+        let state = wled.got_at("POST", "/json/state");
+        assert_eq!(state.len(), 1);
+        assert!(
+            state[0].text().contains("\"bri\":128"),
+            "{}",
+            state[0].text()
+        );
+        let e = handle_command(&rt, &dev, &json!({"power_on_preset_id": "x"}))
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&e), "invalid_params");
+    }
+
+    /// A poll interval of 0 (the per-controller override takes any number,
+    /// and `update_device` writes what it is given) neither panics nor spins.
+    #[tokio::test]
+    async fn a_poll_interval_of_zero_is_taken_as_one_second() {
+        let wled = crate::fake::FakeWled::start().await;
+        wled.answer("GET", "/json/si", 500, "{}");
+        let (rt, dev) = one_controller(&wled.host);
+        let poller = tokio::spawn(run_poller(rt.clone(), dev.clone(), 0));
+        let ws = tokio::spawn(run_websocket(rt, dev, 0));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !poller.is_finished(),
+            "the poller stopped: {:?}",
+            poller.await
+        );
+        assert!(!ws.is_finished(), "the WebSocket loop stopped");
+        ws.abort();
+        poller.abort();
+        // Once a second at most, not as fast as it can.
+        let asked = wled.got_at("GET", "/json/si").len();
+        assert!(asked <= 2, "asked {asked} times in 300 ms");
+    }
+
+    /// A command that worked with no state published for it (a restart, a
+    /// setting, an install begun, a rename) is said to have worked: once
+    /// this plugin has sent any `cmd/result`, core waits for one or the
+    /// other for every command, and would call these timed out.
+    #[tokio::test]
+    async fn a_command_that_worked_unseen_is_said_to_have() {
+        let wled = crate::fake::FakeWled::start().await;
+        wled.answer("POST", "/json/state", 200, "{\"success\":true}");
+        wled.answer("POST", "/json/cfg", 200, "{\"success\":true}");
+        wled.answer(
+            "GET",
+            "/presets.json",
+            200,
+            "{\"0\":{},\"3\":{\"n\":\"Three\"}}",
+        );
+        wled.answer("POST", "/upload", 200, "");
+        let (rt, dev) = one_controller(&wled.host);
+        for cmd in [
+            json!({"action": "restart"}),
+            json!({"action": "set_power_on_preset", "preset_id": 3}),
+            json!({"action": "rename_preset", "preset_id": 3, "name": "Drei"}),
+            // Its state can't be read back (the fake has no /json/si).
+            json!({"on": true}),
+        ] {
+            assert_eq!(
+                handle_command(&rt, &dev, &cmd).await.unwrap(),
+                Done::Unsaid,
+                "{cmd}"
+            );
+        }
+    }
+
+    /// A controller that turns a command down fails it, as one not there.
+    #[tokio::test]
+    async fn a_command_the_controller_turns_down_fails() {
+        let wled = crate::fake::FakeWled::start().await;
+        wled.answer("POST", "/json/state", 400, "{\"error\":9}");
+        let (rt, dev) = one_controller(&wled.host);
+        let e = handle_command(&rt, &dev, &json!({"on": true}))
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&e), "rejected", "{e}");
+        let gone = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().to_string()
+        };
+        let (rt, dev) = one_controller(&gone);
+        let e = handle_command(&rt, &dev, &json!({"on": true}))
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&e), "unreachable", "{e}");
+    }
 
     #[tokio::test]
     async fn a_controller_that_never_answers_the_upgrade_is_given_up_on() {

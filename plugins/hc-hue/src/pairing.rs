@@ -80,10 +80,12 @@ impl PairingHandle {
     }
 
     pub(crate) fn learned(&self) -> Value {
+        // A poisoned lock still holds the learned state: reading `{}` here
+        // would make every paired bridge look unpaired.
         self.learned_state
             .lock()
-            .ok()
-            .and_then(|l| l.clone())
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
             .unwrap_or_else(|| json!({}))
     }
 
@@ -190,12 +192,30 @@ async fn unpair_bridge(ctx: StreamContext, params: Value, handle: UnpairHandle) 
         .await
         .is_ok()
     {
-        if let Ok(outcome) = resp_rx.await {
-            devices_removed = outcome.devices_removed;
-            was_running = outcome.matched;
+        match resp_rx.await {
+            Ok(outcome) => {
+                devices_removed = outcome.devices_removed;
+                was_running = outcome.matched;
+            }
+            Err(_) => {
+                // The runtime dropped the request without an answer: it is
+                // going away. Its devices may still be registered, so this is
+                // not "removed".
+                warn!(bridge_id = %bridge_id, "unpair: the bridge runtime stopped before answering");
+                return ctx
+                    .error(
+                        "The Hue runtime stopped before it could remove the bridge's devices; \
+                         try again once the plugin is running."
+                            .to_string(),
+                    )
+                    .await;
+            }
         }
     } else {
         warn!("unpair: runtime channel closed; clearing learned state only");
+        // Said in the run too: its devices are not removed, only the key.
+        ctx.warning("The Hue runtime is not running: the stored key is cleared, but the bridge's devices are left for the next start to clean up.", None)
+            .await?;
     }
 
     // 2. Clear the bridge from durable learned state (drops the stored app_key),
@@ -472,6 +492,11 @@ pub(crate) async fn resolve_target(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        // Without an app key the summary is Ok whatever answered — nothing
+        // at all included. A bridge says its id.
+        if bridge_id.is_empty() {
+            anyhow::bail!("no Hue bridge answered at {host}");
+        }
         let detected_name = summary
             .get("bridge_config")
             .and_then(|c| c.get("name"))
@@ -687,4 +712,34 @@ pub(crate) async fn persist_app_key(
         .persist(&delta)
         .await
         .context("persisting app_key to core learned state")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn handle() -> PairingHandle {
+        PairingHandle::new(
+            HuePluginConfig::default(),
+            mpsc::channel(1).0,
+            Arc::new(std::sync::Mutex::new(None)),
+            PluginStateWriter::test_instance("plugin.hue"),
+        )
+    }
+
+    /// Pairing by an address where no bridge answers (a closed local port)
+    /// is refused at once, as "no bridge there". It used to go on with a
+    /// bridge of no id, wait for a button that does not exist and fail with a
+    /// request error; a key it did get would have been kept under no id.
+    #[tokio::test]
+    async fn an_address_where_no_bridge_answers_is_not_a_bridge() {
+        let resolved = resolve_target(&handle(), Some("127.0.0.1:1".into()), None).await;
+        match resolved {
+            Err(e) => assert!(format!("{e:#}").contains("127.0.0.1:1"), "{e:#}"),
+            Ok(TargetResolution::Found(t)) => {
+                panic!("found a bridge of id {:?} where none answers", t.bridge_id)
+            }
+            Ok(_) => panic!("expected an error"),
+        }
+    }
 }

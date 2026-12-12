@@ -46,13 +46,80 @@ pub struct Budp {
 /// part — it is what separates "try again in a second" from "give up" from
 /// "this device is dead".
 #[derive(Debug, thiserror::Error)]
-#[error("YoLink API error {code} — {desc}")]
+#[error("YoLink API error {code} — {}", self.words())]
 pub struct ApiError {
     pub code: String,
     pub desc: String,
 }
 
+/// YoLink's error codes, from its docs (protocol/Code), in plain words.
+pub const CODES: &[(&str, &str)] = &[
+    ("000101", "can't connect to the hub"),
+    ("000102", "the hub can't do this"),
+    ("000103", "the access token is invalid"),
+    ("000104", "the hub token is invalid"),
+    ("000105", "redirect_uri can't be empty"),
+    ("000106", "the Client ID is invalid"),
+    ("000201", "the hub can't reach the device"),
+    ("000202", "the device can't do this"),
+    ("000203", "the hub can't reach the device"),
+    ("010000", "YoLink's service is unavailable; try again later"),
+    (
+        "010001",
+        "YoLink's internal connection is unavailable; try again later",
+    ),
+    ("010101", "the Client ID (CSID) is invalid"),
+    ("010102", "the Secret Key is invalid"),
+    ("010103", "the sign-in was not accepted"),
+    ("010104", "the access token has expired"),
+    ("010200", "the command's values are not valid"),
+    ("010201", "the request had no time"),
+    ("010202", "the request had no method"),
+    ("010203", "this device doesn't support that command"),
+    ("010204", "the request was not valid"),
+    ("010300", "this call is restricted for the account"),
+    ("010301", "too many requests to YoLink; try again later"),
+    ("020100", "the device is bound to another YoLink account"),
+    ("020101", "the device doesn't exist"),
+    ("020102", "device mask error"),
+    ("020103", "the device is not supported"),
+    ("020104", "the device is busy; try again shortly"),
+    ("020105", "the device can't be read"),
+    ("020201", "no devices were found"),
+    ("030101", "no data found"),
+    ("999999", "an unknown YoLink error"),
+];
+
 impl ApiError {
+    /// The code in YoLink's docs, in plain words.
+    pub fn meaning(code: &str) -> Option<&'static str> {
+        CODES.iter().find(|(c, _)| *c == code).map(|(_, w)| *w)
+    }
+
+    /// What went wrong: the docs' words for the code, else what YoLink said.
+    pub fn words(&self) -> String {
+        match (Self::meaning(&self.code), self.desc.trim()) {
+            (Some(m), _) => m.to_string(),
+            (None, "") => "no description".to_string(),
+            (None, d) => d.to_string(),
+        }
+    }
+
+    /// The kind of failure, for a command's result (`cmd/result`'s `code`).
+    pub fn kind_of(code: &str) -> &'static str {
+        match code {
+            "000101" | "000201" | "000203" => "unreachable",
+            "020104" | "010301" => "rate_limited",
+            "000103" | "000104" | "000105" | "000106" | "010101" | "010102" | "010103"
+            | "010104" | "401" => "auth_failed",
+            "000102" | "000202" | "010203" | "020103" | "010300" => "unsupported",
+            "010200" | "010201" | "010202" | "010204" | "020102" => "invalid_params",
+            "010000" | "010001" => "unavailable",
+            "020100" | "020101" | "020105" | "020201" | "030101" => "not_found",
+            _ => "rejected",
+        }
+    }
+
     /// "Cannot connect to the device."
     ///
     /// The hub answered us perfectly well; it could not reach the device over
@@ -202,11 +269,30 @@ mod tests {
         };
         let err = budp.into_data().unwrap_err();
         assert!(is_device_unreachable(&err));
-        // The message the operator sees is unchanged.
+        // The message the operator sees: the code and the docs' words.
         assert_eq!(
             err.to_string(),
-            "YoLink API error 000201 — Cannot connect to the device"
+            "YoLink API error 000201 — the hub can't reach the device"
         );
+    }
+
+    #[test]
+    fn every_documented_code_has_words_and_a_kind() {
+        for (code, words) in CODES {
+            assert_eq!(ApiError::meaning(code), Some(*words));
+        }
+        assert_eq!(ApiError::kind_of("010104"), "auth_failed");
+        assert_eq!(ApiError::kind_of("010203"), "unsupported");
+        assert_eq!(ApiError::kind_of("010200"), "invalid_params");
+        assert_eq!(ApiError::kind_of("010000"), "unavailable");
+        assert_eq!(ApiError::kind_of("020101"), "not_found");
+        assert_eq!(ApiError::kind_of("123456"), "rejected");
+        // An unknown code keeps YoLink's own words.
+        let e = ApiError {
+            code: "123456".into(),
+            desc: "Something new".into(),
+        };
+        assert_eq!(e.to_string(), "YoLink API error 123456 — Something new");
     }
 
     #[test]

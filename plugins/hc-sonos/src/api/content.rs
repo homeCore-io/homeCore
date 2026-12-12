@@ -71,7 +71,7 @@ fn parse_didl(xml: &str) -> Result<Vec<Value>> {
             let metadata = res_md.unwrap_or_else(|| {
                 let item_xml = node_to_xml(item);
                 format!(
-                    r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">{item_xml}</DIDL-Lite>"#
+                    r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns:r="urn:schemas-rinconnetworks-com:metadata-1-0/">{item_xml}</DIDL-Lite>"#
                 )
             });
 
@@ -83,17 +83,32 @@ fn parse_didl(xml: &str) -> Result<Vec<Value>> {
     Ok(items)
 }
 
-/// Serialize a roxmltree Node back to an XML string (best-effort, no namespace re-declaration).
+/// Serialize a roxmltree Node back to an XML string (best-effort, no namespace
+/// re-declaration: the wrapper declares DIDL's). Each element keeps its
+/// prefix, and text and attribute values go back escaped — roxmltree gives
+/// them unescaped, and a title with an `&` made metadata that wasn't XML.
 fn node_to_xml(node: roxmltree::Node) -> String {
-    let tag = node.tag_name().name();
+    let name = node.tag_name().name();
+    let tag = match node
+        .tag_name()
+        .namespace()
+        .and_then(|ns| node.lookup_prefix(ns))
+    {
+        Some(prefix) => format!("{prefix}:{name}"),
+        None => name.to_string(),
+    };
     let mut s = format!("<{tag}");
     for attr in node.attributes() {
-        s.push_str(&format!(" {}=\"{}\"", attr.name(), attr.value()));
+        s.push_str(&format!(
+            " {}=\"{}\"",
+            attr.name(),
+            xml_escape(attr.value()).replace('"', "&quot;")
+        ));
     }
     s.push('>');
     for child in node.children() {
         if child.is_text() {
-            s.push_str(child.text().unwrap_or(""));
+            s.push_str(&xml_escape(child.text().unwrap_or("")));
         } else if child.is_element() {
             s.push_str(&node_to_xml(child));
         }
@@ -118,7 +133,7 @@ pub async fn list_playlists(speaker: &Speaker) -> Result<Vec<Value>> {
 
 /// XML-escape a string for embedding as element text content in a SOAP body.
 /// sonor's `args!` macro does not escape, so callers must pre-escape.
-fn xml_escape(s: &str) -> String {
+pub fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -193,4 +208,45 @@ pub async fn get_playlist_by_name(
             let metadata = xml_escape(item["metadata"].as_str().unwrap_or(""));
             (uri, metadata)
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A saved playlist has no `r:resMD`, so its metadata is rebuilt from
+    /// the item — and a title with an `&` in it must come out as XML, with
+    /// each element in the namespace it came from.
+    #[test]
+    fn rebuilt_metadata_is_well_formed_xml() {
+        let xml = concat!(
+            r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" "#,
+            r#"xmlns:dc="http://purl.org/dc/elements/1.1/" "#,
+            r#"xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">"#,
+            r#"<container id="SQ:3" parentID="SQ:" restricted="true">"#,
+            r#"<dc:title>Rock &amp; Roll &lt;3</dc:title>"#,
+            r#"<res protocolInfo="file:*:audio/mpegurl:*">file:///jffs/settings/savedqueues.rsq#3</res>"#,
+            r#"<upnp:class>object.container.playlistContainer</upnp:class>"#,
+            "</container></DIDL-Lite>",
+        );
+        let items = parse_didl(xml).unwrap();
+        assert_eq!(items[0]["title"], "Rock & Roll <3");
+        let metadata = items[0]["metadata"].as_str().unwrap();
+        let doc = roxmltree::Document::parse(metadata)
+            .unwrap_or_else(|e| panic!("not XML ({e}): {metadata}"));
+        let title = doc
+            .descendants()
+            .find(|n| n.has_tag_name("title"))
+            .expect("a title");
+        assert_eq!(title.text(), Some("Rock & Roll <3"));
+        assert_eq!(
+            title.tag_name().namespace(),
+            Some("http://purl.org/dc/elements/1.1/")
+        );
+        let class = doc.descendants().find(|n| n.has_tag_name("class")).unwrap();
+        assert_eq!(
+            class.tag_name().namespace(),
+            Some("urn:schemas-upnp-org:metadata-1-0/upnp/")
+        );
+    }
 }

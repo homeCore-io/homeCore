@@ -558,6 +558,7 @@ pub fn alert_kinds() -> Vec<PluginAlertKind> {
             description: Some("A newer release for the controller's board is out. Shown on the System page either way; this makes it an alert too.".into()),
             severity: AlertSeverity::Info,
             default_on: false,
+            notify_by_default: false,
         },
         PluginAlertKind {
             topic: "firmware_updating".into(),
@@ -565,6 +566,7 @@ pub fn alert_kinds() -> Vec<PluginAlertKind> {
             description: Some("While a controller installs firmware — for automations to hold off.".into()),
             severity: AlertSeverity::Info,
             default_on: true,
+            notify_by_default: false,
         },
         PluginAlertKind {
             topic: "firmware_update_failed".into(),
@@ -572,6 +574,7 @@ pub fn alert_kinds() -> Vec<PluginAlertKind> {
             description: Some("The last install didn't take: the controller didn't come back, or came back on another version.".into()),
             severity: AlertSeverity::Error,
             default_on: true,
+            notify_by_default: false,
         },
         PluginAlertKind {
             topic: "restarted".into(),
@@ -579,6 +582,7 @@ pub fn alert_kinds() -> Vec<PluginAlertKind> {
             description: Some("Its uptime went back without anyone asking — a power blip, a crash. Clears after a day.".into()),
             severity: AlertSeverity::Warning,
             default_on: true,
+            notify_by_default: false,
         },
     ]
 }
@@ -732,6 +736,55 @@ mod tests {
                 "{id} sends {cmd} and the command takes none of it"
             );
         }
+    }
+
+    /// **Read and write the same names.** Every writable attribute, written
+    /// as it is published, is something the command takes — or the bridge,
+    /// for the two that are the controller's settings.
+    #[test]
+    fn every_writable_attribute_is_taken_under_the_name_it_is_published() {
+        let strip = crate::command::Strip {
+            segment_ids: vec![0],
+            selected: vec![0],
+        };
+        let handled_by_bridge = ["power_on_preset_id", "power_on"];
+        for (name, a) in device_schema().attributes {
+            if !a.writable || handled_by_bridge.contains(&name.as_str()) {
+                continue;
+            }
+            let v = match (name.as_str(), &a.kind) {
+                ("segments", _) => {
+                    json!([{"id": 0, "on": false, "brightness_pct": 50.2, "name": null}])
+                }
+                ("nightlight", _) => json!({"on": true, "duration_min": 5, "mode": "fade"}),
+                ("sync", _) => json!({"send": true, "receive": false}),
+                (_, AttributeKind::Bool) => json!(true),
+                (_, AttributeKind::ColorTemp) => json!(2700),
+                (_, AttributeKind::ColorRgb) => json!({"r": 1, "g": 2, "b": 3}),
+                _ => json!(1),
+            };
+            let cmd = json!({ name.clone(): v });
+            assert!(
+                crate::command::refused(&cmd).is_none(),
+                "{cmd} is refused: {:?}",
+                crate::command::refused(&cmd)
+            );
+            assert!(
+                crate::command::build(&cmd, &strip).is_some(),
+                "{name} is writable, and {cmd} sends nothing"
+            );
+        }
+        let b = crate::command::build(
+            &json!({"segments": [{"id": 0, "on": false, "brightness_pct": 50.2}]}),
+            &strip,
+        )
+        .unwrap();
+        assert_eq!(b["seg"], json!([{"id": 0, "on": false, "bri": 128}]));
+        let b = crate::command::build(&json!({"sync": {"send": true, "receive": false}}), &strip)
+            .unwrap();
+        assert_eq!(b["udpn"], json!({"send": true, "rgrp": 0}));
+        let b = crate::command::build(&json!({"audio_reactive": false}), &strip).unwrap();
+        assert_eq!(b["AudioReactive"], json!({"on": false}));
     }
 
     #[test]

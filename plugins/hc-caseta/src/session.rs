@@ -106,6 +106,9 @@ pub struct Sent {
     pub restore: Option<Value>,
     /// What the bridge said against it.
     pub error: Option<String>,
+    /// For a query: the zone's level arrived while it waited, so the zone
+    /// is there — an error matched to the query is not believed.
+    pub answered: bool,
     lines: usize,
 }
 
@@ -135,6 +138,30 @@ impl Sent {
     }
 }
 
+/// A line the bridge has not answered for this long never will be: it is
+/// dropped from the order, and errors are not matched to anything until the
+/// lines waiting have all been answered.
+pub const GIVE_UP_AFTER: Duration = Duration::from_secs(30);
+
+/// One thing sent, and whether it has been reported already.
+#[derive(Debug)]
+struct Entry {
+    sent: Sent,
+    /// Taken as done by silence ([`ANSWER_WITHIN`]): reported, but its lines
+    /// still hold their place in the order.
+    settled: bool,
+}
+
+/// What the bridge's prompt finished.
+#[derive(Debug)]
+pub enum Answered {
+    /// Something waiting for its answer: settle it now.
+    Done(Sent),
+    /// Something already taken as done by silence that the bridge has since
+    /// refused: the refusal is told late.
+    Late(Sent),
+}
+
 /// Lines sent and not yet answered, oldest first.
 ///
 /// The bridge answers every line it is sent in order — `GNET>` when done,
@@ -143,11 +170,23 @@ impl Sent {
 /// `~ERROR` marks that line's command failed, and the prompt after it
 /// finishes the line. A command of several lines (a scene's press and
 /// release) is done when its last line is.
+///
+/// **The order is what makes this right, so it is never given up lightly.**
+/// A line not answered within [`ANSWER_WITHIN`] used to be dropped from the
+/// queue as done; when its prompt or `~ERROR` came after all, it was taken
+/// as the *next* line's — an error blamed on the wrong command, or on a
+/// startup query, which marked a zone that exists offline. Now such a line
+/// is reported done but keeps its place, so a late answer lands on it. Only
+/// a line unanswered for [`GIVE_UP_AFTER`] leaves the order, and then
+/// nothing is blamed for an error until every line waiting has been
+/// answered and the order is known again.
 #[derive(Debug, Default)]
 pub struct InFlight {
     lines: VecDeque<(u64, Instant)>,
-    sent: HashMap<u64, Sent>,
+    sent: HashMap<u64, Entry>,
     next: u64,
+    /// Lines were given up on: an answer may belong to one of them.
+    unsure: bool,
 }
 
 impl InFlight {
@@ -159,43 +198,97 @@ impl InFlight {
         for _ in 0..what.lines {
             self.lines.push_back((id, now));
         }
-        self.sent.insert(id, what);
+        self.sent.insert(
+            id,
+            Entry {
+                sent: what,
+                settled: false,
+            },
+        );
     }
 
-    /// `~ERROR` — against the oldest line waiting. `None` when nothing was.
+    /// `~ERROR` — against the oldest line waiting. `None` when it cannot be
+    /// matched: nothing was waiting, or the order is not known.
     pub fn error(&mut self, words: &str) -> Option<()> {
+        if self.unsure {
+            return None;
+        }
         let (id, _) = self.lines.front()?;
-        let s = self.sent.get_mut(id)?;
-        s.error.get_or_insert_with(|| words.to_string());
+        let e = self.sent.get_mut(id)?;
+        e.sent.error.get_or_insert_with(|| words.to_string());
         Some(())
+    }
+
+    /// `~OUTPUT,id,…` arrived: a query for that zone waiting has its answer,
+    /// so the zone exists whatever error may later be matched to the query.
+    pub fn heard_level(&mut self, integration_id: u32) {
+        for e in self.sent.values_mut() {
+            if e.sent.query == Some(integration_id) {
+                e.sent.answered = true;
+            }
+        }
     }
 
     /// `GNET>` — the oldest line is answered. Its command, once all of its
     /// lines are.
-    pub fn prompt(&mut self) -> Option<Sent> {
+    pub fn prompt(&mut self) -> Option<Answered> {
         let (id, _) = self.lines.pop_front()?;
-        self.finish_line(id)
+        let done = self.finish_line(id);
+        if self.lines.is_empty() {
+            self.unsure = false;
+        }
+        let e = done?;
+        if !e.settled {
+            Some(Answered::Done(e.sent))
+        } else if e.sent.error.is_some() {
+            Some(Answered::Late(e.sent))
+        } else {
+            None
+        }
     }
 
-    /// Lines past [`ANSWER_WITHIN`]: answered by silence.
+    /// Lines past [`ANSWER_WITHIN`]: their commands are answered by silence
+    /// (returned, once each), though the lines keep their place. Lines past
+    /// [`GIVE_UP_AFTER`] are dropped.
     pub fn expire(&mut self, now: Instant) -> Vec<Sent> {
         let mut done = vec![];
-        while let Some(&(id, at)) = self.lines.front() {
+        for &(id, at) in &self.lines {
             if now.duration_since(at) <= ANSWER_WITHIN {
                 break;
             }
+            if let Some(e) = self.sent.get_mut(&id) {
+                if !e.settled {
+                    e.settled = true;
+                    done.push(e.sent.clone());
+                }
+            }
+        }
+        while let Some(&(id, at)) = self.lines.front() {
+            if now.duration_since(at) <= GIVE_UP_AFTER {
+                break;
+            }
             self.lines.pop_front();
-            done.extend(self.finish_line(id));
+            self.finish_line(id);
+            self.unsure = true;
+        }
+        if self.lines.is_empty() {
+            self.unsure = false;
         }
         done
     }
 
-    /// Everything still waiting, when the session ends.
+    /// Whether errors cannot be matched just now.
+    pub fn is_unsure(&self) -> bool {
+        self.unsure
+    }
+
+    /// Everything still waiting and not yet reported, when the session ends.
     pub fn drain(&mut self) -> Vec<Sent> {
         self.lines.clear();
-        let mut out: Vec<(u64, Sent)> = self.sent.drain().collect();
+        self.unsure = false;
+        let mut out: Vec<(u64, Entry)> = self.sent.drain().filter(|(_, e)| !e.settled).collect();
         out.sort_by_key(|(id, _)| *id);
-        out.into_iter().map(|(_, s)| s).collect()
+        out.into_iter().map(|(_, e)| e.sent).collect()
     }
 
     #[cfg(test)]
@@ -203,10 +296,10 @@ impl InFlight {
         self.lines.is_empty()
     }
 
-    fn finish_line(&mut self, id: u64) -> Option<Sent> {
-        let s = self.sent.get_mut(&id)?;
-        s.lines -= 1;
-        if s.lines == 0 {
+    fn finish_line(&mut self, id: u64) -> Option<Entry> {
+        let e = self.sent.get_mut(&id)?;
+        e.sent.lines -= 1;
+        if e.sent.lines == 0 {
             self.sent.remove(&id)
         } else {
             None
@@ -287,13 +380,89 @@ mod tests {
         f.push(Sent::command("caseta.99", "on", None), 1, now);
         f.push(Sent::command("caseta.2", "on", None), 1, now);
         f.error("the bridge doesn't know that integration ID");
-        let first = f.prompt().expect("answered");
+        let Some(Answered::Done(first)) = f.prompt() else {
+            panic!("answered")
+        };
         assert_eq!(first.hc_id.as_deref(), Some("caseta.99"));
         assert!(first.error.is_some());
-        let second = f.prompt().expect("answered");
+        let Some(Answered::Done(second)) = f.prompt() else {
+            panic!("answered")
+        };
         assert!(second.error.is_none());
         assert!(f.prompt().is_none());
         assert!(f.error("x").is_none(), "an error with nothing waiting");
+    }
+
+    /// **The late error that blamed the next command.** A line taken as
+    /// done by silence used to leave the queue; its `~ERROR`, arriving after
+    /// all, landed on whatever was sent next — a startup query, say, and a
+    /// zone that exists was marked offline. The line keeps its place now.
+    #[test]
+    fn a_late_error_lands_on_its_own_command_not_the_next() {
+        let t0 = Instant::now();
+        let mut f = InFlight::default();
+        f.push(Sent::command("caseta.99", "on", None), 1, t0);
+        let gone = f.expire(t0 + Duration::from_secs(4));
+        assert_eq!(gone.len(), 1, "reported done by silence");
+        assert!(f.expire(t0 + Duration::from_secs(5)).is_empty(), "once");
+        f.push(Sent::query(2), 1, t0 + Duration::from_secs(5));
+
+        f.error("the bridge doesn't know that integration ID")
+            .unwrap();
+        let Some(Answered::Late(late)) = f.prompt() else {
+            panic!("the refusal is told late, against its own command")
+        };
+        assert_eq!(late.hc_id.as_deref(), Some("caseta.99"));
+        let Some(Answered::Done(q)) = f.prompt() else {
+            panic!("the query is answered")
+        };
+        assert_eq!(q.query, Some(2));
+        assert!(q.error.is_none(), "the query is not blamed");
+    }
+
+    /// A line taken as done whose prompt comes late, with no error, says
+    /// nothing more.
+    #[test]
+    fn a_late_prompt_without_an_error_says_nothing() {
+        let t0 = Instant::now();
+        let mut f = InFlight::default();
+        f.push(Sent::keepalive(), 1, t0);
+        f.expire(t0 + Duration::from_secs(4));
+        assert!(f.prompt().is_none());
+        assert!(f.is_empty());
+    }
+
+    /// Lines never answered are given up on; until everything waiting has
+    /// been answered, no error is matched to anything.
+    #[test]
+    fn after_giving_up_on_a_line_no_error_is_guessed_at() {
+        let t0 = Instant::now();
+        let mut f = InFlight::default();
+        f.push(Sent::command("caseta.2", "on", None), 1, t0);
+        let t1 = t0 + GIVE_UP_AFTER + Duration::from_secs(1);
+        f.push(Sent::command("caseta.3", "on", None), 1, t1);
+        f.expire(t1);
+        assert!(f.is_unsure());
+        assert!(f.error("refused").is_none(), "not matched");
+        let Some(Answered::Done(s)) = f.prompt() else {
+            panic!("answered")
+        };
+        assert!(s.error.is_none());
+        assert!(!f.is_unsure(), "known again once nothing waits");
+    }
+
+    /// The zone's own level arriving answers its query by integration ID.
+    #[test]
+    fn a_query_answered_by_its_level_is_marked() {
+        let t0 = Instant::now();
+        let mut f = InFlight::default();
+        f.push(Sent::query(7), 1, t0);
+        f.heard_level(7);
+        f.error("the bridge doesn't know that integration ID");
+        let Some(Answered::Done(q)) = f.prompt() else {
+            panic!("answered")
+        };
+        assert!(q.answered && q.error.is_some());
     }
 
     /// A scene is two lines; it is done, and failed, as a whole.
@@ -304,7 +473,9 @@ mod tests {
         f.push(Sent::command("caseta.scene_1_9", "activate", None), 2, now);
         f.error("refused");
         assert!(f.prompt().is_none(), "one line still to go");
-        let s = f.prompt().expect("done");
+        let Some(Answered::Done(s)) = f.prompt() else {
+            panic!("done")
+        };
         assert_eq!(s.error.as_deref(), Some("refused"));
     }
 

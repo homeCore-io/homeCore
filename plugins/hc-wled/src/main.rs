@@ -6,6 +6,8 @@ mod command;
 mod config;
 mod controller;
 mod discovery;
+#[cfg(test)]
+mod fake;
 mod firmware;
 mod firmware_check;
 mod identity;

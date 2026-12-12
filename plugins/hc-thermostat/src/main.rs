@@ -303,9 +303,32 @@ async fn run(
     );
     let _ = tx.send(Event::Start);
 
-    // Until the SDK stops the plugin (see the stop handler above).
-    let _ = run_handle.await;
-    actor.abort();
+    // Until the SDK stops the plugin (see the stop handler above). The events
+    // sent to the actor above and in the handlers (`let _ = tx.send(…)`) can
+    // only fail once it has ended, which is watched here.
+    let mut run_handle = run_handle;
+    let mut actor = actor;
+    tokio::select! {
+        r = &mut run_handle => {
+            if let Err(e) = r {
+                error!(error = %e, "The plugin's event loop ended abnormally");
+            }
+            actor.abort();
+        }
+        r = &mut actor => {
+            // It ends by itself only after Shutdown (the stop handler is then
+            // finishing) — or by a panic, after which nothing would switch,
+            // nothing would be turned off and the plugin would look alive.
+            // Exit instead, so homeCore restarts it and it settles again.
+            if let Err(e) = r {
+                error!(error = %e, "The thermostat controller stopped unexpectedly; exiting so homeCore restarts the plugin");
+                std::process::exit(1);
+            }
+            if let Err(e) = run_handle.await {
+                error!(error = %e, "The plugin's event loop ended abnormally");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -327,6 +350,13 @@ fn alert_kinds() -> Vec<plugin_sdk_rs::types::PluginAlertKind> {
         description: Some(desc.into()),
         severity,
         default_on,
+        notify_by_default: false,
+    };
+    // A heater that may be running when it shouldn't is worth a phone buzzing
+    // without anyone having set that up first.
+    let urgent = |k: PluginAlertKind| PluginAlertKind {
+        notify_by_default: true,
+        ..k
     };
     vec![
         kind(
@@ -342,16 +372,28 @@ fn alert_kinds() -> Vec<plugin_sdk_rs::types::PluginAlertKind> {
             "actuator_not_responding",
             "Thermostat's switch isn't answering",
             "The plug or switch didn't confirm an on or off within 30 s, or is offline. It is \
-             asked again, less often each time; the alert clears when it confirms.",
+             asked again, less often each time; the alert clears when it confirms. (An OFF \
+             it says it hasn't obeyed is the separate “won't turn off” alert.)",
             AlertSeverity::Warning,
             true,
         ),
+        urgent(kind(
+            "off_not_confirmed",
+            "Thermostat's switch won't turn off",
+            "It was told to turn its plug or switch off and the switch still says it is on, \
+             30 s or more later (or it is offline and was last heard on). It keeps being \
+             asked, less often each time, until it confirms. Worth sending to a phone: a \
+             heater may be running that should not be. Sent to the house's alert \
+             channel unless you choose otherwise.",
+            AlertSeverity::Error,
+            true,
+        )),
         kind(
             "max_run_exceeded",
             "Thermostat ran too long",
             "It ran its longest run without a break (4 h for a heater unless changed) and was \
-             turned off. It starts again once the room reaches its target, or when someone \
-             starts it again.",
+             turned off — a hand-flip override included. It starts again once the room \
+             reaches its target, or when someone starts it again.",
             AlertSeverity::Warning,
             true,
         ),

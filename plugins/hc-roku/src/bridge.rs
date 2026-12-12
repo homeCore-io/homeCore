@@ -430,14 +430,17 @@ impl Bridge {
         reply: Option<oneshot::Sender<Result<Value, String>>>,
     ) {
         let tx = self.devices.read().await.get(hc_id).map(|d| d.tx.clone());
+        let op = operation_of(&cmd);
         let Some(tx) = tx else {
-            warn!(hc_id, "Command for unknown device");
+            // Answered on cmd/result too, so the sender is not left waiting.
+            let why = format!("unknown device '{hc_id}'");
             if let Some(r) = reply {
-                let _ = r.send(Err(format!("unknown device '{hc_id}'")));
+                // The asker may have stopped waiting; nothing to tell then.
+                let _ = r.send(Err(why.clone()));
             }
+            self.report(hc_id, &op, Err(why)).await;
             return;
         };
-        let op = operation_of(&cmd);
         let job = Job::Command {
             cmd,
             at: Instant::now(),
@@ -844,6 +847,12 @@ impl Bridge {
             return;
         }
         let Some(c) = self.context_for(hc_id).await else {
+            // Forgotten while the command waited: answered, not dropped.
+            let why = format!("unknown device '{hc_id}'");
+            if let Some(r) = reply {
+                let _ = r.send(Err(why.clone()));
+            }
+            self.report(hc_id, &op, Err(why)).await;
             return;
         };
         let ctx = CommandContext {
@@ -973,7 +982,7 @@ impl Bridge {
             Err(e) => plugin_sdk_rs::CommandResult::failed(error_code(e), e.as_str()),
         };
         if let Err(e) = self.publisher.publish_command_result(hc_id, &said).await {
-            debug!(hc_id, error = %e, "Could not publish the command result");
+            warn!(hc_id, error = %e, "Could not publish the command result");
         }
         let mut payload = json!({
             "plugin_id": self.publisher.plugin_id(),
@@ -1162,6 +1171,16 @@ impl Bridge {
             d.last_seen = Some(Utc::now());
             let caps_changed = d.caps != caps;
             d.caps = caps;
+            // "Control by mobile apps" changed on the Roku: a refusal under
+            // the old setting says nothing about the new one.
+            let mode = |i: Option<&DeviceInfo>| {
+                i.and_then(|i| i.get("ecp-setting-mode"))
+                    .map(str::to_string)
+            };
+            let mode_before = mode(d.snapshot.device_info.as_ref());
+            if mode_before.is_some() && mode_before != mode(Some(&info)) {
+                d.control_refused = false;
+            }
             d.snapshot = snap;
             d.playback_state = playback;
             if let Some(err) = &fetched {
@@ -1197,7 +1216,9 @@ impl Bridge {
 
         if was != Some(true) {
             info!(hc_id, model = ?info.get("model-name"), "Roku answering");
-            let _ = self.publisher.publish_availability(hc_id, true).await;
+            if let Err(e) = self.publisher.publish_availability(hc_id, true).await {
+                warn!(hc_id, error = %e, "Could not publish availability");
+            }
             if !info.ecp_control_enabled() {
                 warn!(
                     hc_id,
@@ -1428,7 +1449,9 @@ impl Bridge {
         }
         // A state publish is homeCore's sign that a device is there.
         if !online {
-            let _ = self.publisher.publish_availability(hc_id, false).await;
+            if let Err(e) = self.publisher.publish_availability(hc_id, false).await {
+                warn!(hc_id, error = %e, "Could not publish availability");
+            }
         }
     }
 
@@ -1452,10 +1475,17 @@ impl Bridge {
                     Ok(true) => got += 1,
                     Ok(false) => {}
                     Err(e) => {
-                        let refused = e
-                            .downcast_ref::<EcpError>()
-                            .is_some_and(|x| matches!(x, EcpError::Forbidden));
-                        debug!(hc_id, app = %app.id, error = %e, "Icon not fetched");
+                        let ecp = e.downcast_ref::<EcpError>();
+                        let refused = ecp.is_some_and(|x| matches!(x, EcpError::Forbidden));
+                        if ecp.is_some() {
+                            // The Roku's own answer (off, refusing, no icon):
+                            // the tile shows its colour and the next poll asks
+                            // again; a refusal is the control alert's to say.
+                            debug!(hc_id, app = %app.id, error = %e, "Icon not fetched");
+                        } else {
+                            // Kept icons on disk failed: say so.
+                            warn!(hc_id, app = %app.id, error = %e, "Icon not kept");
+                        }
                         if refused {
                             break;
                         }
@@ -1515,7 +1545,10 @@ impl Bridge {
                 json!({ "devices": &*known })
             };
             if let Err(e) = self.state_writer.persist(&doc).await {
-                warn!(error = %e, "Failed to keep what was learnt about the Rokus");
+                warn!(error = %e, "Failed to keep what was learnt about the Rokus; trying again in 30 s");
+                // Tried again until it is kept, not left for the next change.
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                self.persist_now.notify_one();
             }
         }
     }
@@ -1918,7 +1951,9 @@ impl Bridge {
             self.known.write().await.retain(|_, k| k.hc_id != hc_id);
         }
         self.persist_now.notify_one();
-        let _ = self.publisher.set_alerts(hc_id, &[]).await;
+        if let Err(e) = self.publisher.set_alerts(hc_id, &[]).await {
+            warn!(hc_id, error = %e, "Could not clear a forgotten Roku's alerts");
+        }
         if let Err(e) = self
             .publisher
             .unregister_device(self.publisher.plugin_id(), hc_id)
@@ -2496,6 +2531,53 @@ mod worker_tests {
         until("the alert cleared", alerts(&[])).await;
         let devs = b.devices.read().await;
         assert_eq!(devs["roku.yn00ab123456"].last_error, None);
+    }
+
+    /// The setting put right on the Roku clears the alert at the next poll:
+    /// no command has to go through first. It stayed up — and the channel
+    /// icons stayed unfetched — until somebody happened to send one.
+    #[tokio::test]
+    async fn the_alert_clears_when_the_setting_is_put_right() {
+        let (r, host, port, _log) = roku("YN00AB123457", "PowerOn").await;
+        let b = bridge(&[("roku.yn00ab123457", &host, port)]);
+        start(&b).await;
+        until("first poll", || online(&b, "roku.yn00ab123457")).await;
+        r.refuse_keys.store(true, Ordering::SeqCst);
+        let tx = b.devices.read().await["roku.yn00ab123457"].tx.clone();
+        tx.send(Job::PollNow).await.unwrap();
+        until("the setting seen as disabled", || async {
+            b.devices.read().await["roku.yn00ab123457"]
+                .snapshot
+                .device_info
+                .as_ref()
+                .is_some_and(|i| !i.ecp_control_enabled())
+        })
+        .await;
+        let (reply, rx) = oneshot::channel();
+        b.enqueue(
+            "roku.yn00ab123457",
+            json!({ "action": "home" }),
+            Some(reply),
+        )
+        .await;
+        rx.await.unwrap().unwrap_err();
+        let sent = |b: Arc<Bridge>| async move {
+            b.devices.read().await["roku.yn00ab123457"]
+                .alerts_sent
+                .clone()
+                .unwrap_or_default()
+        };
+        until("the alert", || async {
+            sent(b.clone()).await == ["ecp_control_disabled"]
+        })
+        .await;
+        r.refuse_keys.store(false, Ordering::SeqCst);
+        tx.send(Job::PollNow).await.unwrap();
+        until("the alert cleared", || async {
+            sent(b.clone()).await.is_empty()
+        })
+        .await;
+        assert!(!b.devices.read().await["roku.yn00ab123457"].control_refused);
     }
 
     /// M1: one that stops answering is offline with what it was doing

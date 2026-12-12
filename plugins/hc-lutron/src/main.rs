@@ -5,6 +5,8 @@ mod devices;
 mod labels;
 mod lip;
 mod schema;
+#[cfg(test)]
+mod test_support;
 mod ui_actions;
 
 use anyhow::Result;
@@ -81,6 +83,9 @@ fn init_logging(
         #[serde(default)]
         logging: plugin_sdk_rs::logging::LoggingConfig,
     }
+    // Only the log settings, before there is a log to complain to: a file
+    // that cannot be read or parsed here fails the real config load just
+    // after, which reports it.
     let bootstrap: Bootstrap = std::fs::read_to_string(config_path)
         .ok()
         .and_then(|s| toml::from_str(&s).ok())
@@ -175,6 +180,8 @@ async fn try_start(
                     .to_string();
 
                 let xml = if pasted.is_empty() {
+                    // Harmless if lost: only a progress line on the page;
+                    // the fetch's own result is still sent.
                     let _ = ctx
                         .progress(
                             Some(10),

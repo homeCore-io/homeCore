@@ -36,6 +36,14 @@ when the network says so** (`node removed`, not when replaced) or on
 tolerant value by value (`src/types.rs`); a result without a node list is
 refused.
 
+A node's commands run one at a time, in the order they came (one worker per
+node; actions that write to it take the same turn). A write counts as done
+when the device says so: Supervision's "success" or "working" is believed; an
+unsupervised one is checked against the reading the device then reports, or
+by asking it (`node.poll_value`), and fails with what it reports if that is
+not what was asked (`src/confirm.rs`). Codes are never read back, nor
+anything on a sleeping device.
+
 A device command's result is reported on the device (`last_command_error`,
 null once one succeeds) and as a `plugin_command_result` event. Changes caused
 by a command (and a lock's RF event right after one) are published with the
@@ -94,7 +102,9 @@ bool}` on a lock (declared in its schema, admin).
 returned; errors about them are the plugin's own fixed sentences. Slot names
 are kept in `.zwave-code-names.json` beside the config — never codes.
 
-**Inclusion** uses zwave-js's Default strategy. On `grant security classes`
+**Inclusion** uses zwave-js's Default strategy; replacing a failed device uses
+S2 (S0 when the device it replaces had only S0), since `replace_failed_node`
+takes no Default and was otherwise not secured. On `grant security classes`
 the screen answers once — `strongest` / `basic` / `none` and the PIN — and the
 PIN is sent when zwave-js asks for it (the DSK only exists after the grant). The
 name and room step writes `node.set_name` / `node.set_location`.
@@ -103,7 +113,8 @@ name and room step writes `node.set_name` / `node.set_location`.
 
 Alert `overload` (current state, per device). A jammed lock is homeCore's own
 "Jammed" alert, from the shared `jammed` attribute, not one of this plugin's.
-Notices `not_configured`, `server_unreachable`.
+Notices `not_configured`, `server_unreachable`, `code_names_unreadable` (the
+code-names file could not be read; it is set aside, never overwritten).
 
 ## Signal
 

@@ -177,6 +177,8 @@ pub struct Bridge {
     /// The heartbeat's `diagnostics`: per-bridge reachability, last good
     /// refresh and event-stream state.
     diagnostics: plugin_sdk_rs::PluginDiagnostics,
+    /// Bridge id → the task following its event stream.
+    streams: HashMap<String, tokio::task::JoinHandle<()>>,
 }
 
 impl Bridge {
@@ -217,6 +219,92 @@ impl Bridge {
             last_good_refresh: HashMap::new(),
             stream_down_since: HashMap::new(),
             diagnostics,
+            streams: HashMap::new(),
+        }
+    }
+
+    /// Follow a bridge's event stream, on a task of its own.
+    fn start_eventstream(&mut self, api: &HueApiClient, tx: &mpsc::Sender<EventstreamSignal>) {
+        let bridge_id = api.target().bridge_id.clone();
+        // Down until it says it is up.
+        self.stream_down_since
+            .insert(bridge_id.clone(), Instant::now());
+        let api = api.clone();
+        let tx = tx.clone();
+        let reconnect_secs = self.cfg.hue.eventstream_reconnect_secs;
+        let task = tokio::spawn(async move {
+            // It retries every failure itself; an error out of it means it
+            // could not start at all (no app key, no HTTP client). Said loud:
+            // this bridge now reports changes only at the resync, and its
+            // stream-down notice will follow.
+            if let Err(e) = api.run_eventstream(tx, reconnect_secs).await {
+                tracing::error!(
+                    bridge = %api.target().bridge_id,
+                    error = %format!("{e:#}"),
+                    "The Hue event stream stopped for good; changes arrive only at the resync"
+                );
+            }
+        });
+        // One stream per bridge: two would say every event twice.
+        if let Some(older) = self.streams.insert(bridge_id, task) {
+            older.abort();
+        }
+    }
+
+    /// Stop following a bridge's event stream.
+    fn stop_eventstream(&mut self, bridge_id: &str) {
+        self.streams.retain(|id, task| {
+            let keep = !id.eq_ignore_ascii_case(bridge_id);
+            if !keep {
+                task.abort();
+            }
+            keep
+        });
+        self.live
+            .retain(|id, _| !id.eq_ignore_ascii_case(bridge_id));
+    }
+
+    /// Drop a bridge from the runtime and forget its devices.
+    async fn unpair(&mut self, requested: &str) -> UnpairOutcome {
+        // Find the runtime bridge (by id or host, case-insensitive) and drop
+        // it so it stops syncing.
+        let idx = self.apis.iter().position(|a| {
+            let t = a.target();
+            crate::config::same_bridge(&t.bridge_id, &t.host, requested, "")
+        });
+        let target = match idx {
+            Some(i) => self.apis.remove(i).target().clone(),
+            // Not running (config-only, or already gone). Build a target from
+            // the requested id so we can still compute its device id and
+            // clear any lingering registry rows.
+            None => crate::hue::models::BridgeTarget {
+                name: String::new(),
+                bridge_id: requested.to_string(),
+                host: String::new(),
+                app_key: None,
+                verify_tls: true,
+                allow_self_signed: true,
+            },
+        };
+        let bridge_device_id = target.device_id();
+        let removed = self
+            .registry
+            .remove_all_for_bridge(&target.bridge_id, &bridge_device_id);
+        let devices_removed = removed.len();
+        self.stop_eventstream(&target.bridge_id);
+        self.forget_bridge(&target.bridge_id);
+        info!(
+            bridge_id = %target.bridge_id,
+            matched = idx.is_some(),
+            devices_removed,
+            "Unpair: dropped bridge and removed its devices"
+        );
+        // Reconcile so the SDK unregisters the now-absent devices from
+        // homeCore and persists the smaller published set.
+        self.reconcile_published_ids(&[]).await;
+        UnpairOutcome {
+            matched: idx.is_some(),
+            devices_removed,
         }
     }
 
@@ -307,6 +395,18 @@ impl Bridge {
         }
     }
 
+    /// The bridge device's `live`: whether its event stream is up, which the
+    /// plugin page shows as "Live" or "Checked every … s".
+    async fn publish_live(&self, device_id: &str, live: bool) {
+        if let Err(e) = self
+            .publisher
+            .publish_state_partial(device_id, &json!({ "live": live }))
+            .await
+        {
+            warn!(device_id, live, error = %e, "Could not publish whether the Hue event stream is up");
+        }
+    }
+
     /// The event stream of `bridge_id` went up or down.
     fn note_stream(&mut self, bridge_id: &str, live: bool, now: Instant) {
         if live {
@@ -360,6 +460,8 @@ impl Bridge {
         self.reachability.remove(bridge_id);
         self.last_good_refresh.remove(bridge_id);
         self.stream_down_since.remove(bridge_id);
+        self.refresh_owed.remove(bridge_id);
+        self.metrics.last_fallback_by_bridge.remove(bridge_id);
         self.notices
             .clear(&Self::unreachable_notice_code(bridge_id));
         self.notices.clear(&Self::stream_notice_code(bridge_id));
@@ -434,10 +536,7 @@ impl Bridge {
                 // The refresh says the bridge's whole state; whether its event
                 // stream is up is the runtime's to add.
                 let live = self.live.get(&target.bridge_id).copied().unwrap_or(false);
-                let _ = self
-                    .publisher
-                    .publish_state_partial(&target.device_id(), &json!({ "live": live }))
-                    .await;
+                self.publish_live(&target.device_id(), live).await;
                 self.reachability.insert(target.bridge_id.clone(), None);
                 self.last_good_refresh
                     .insert(target.bridge_id.clone(), chrono::Utc::now());
@@ -481,19 +580,10 @@ impl Bridge {
         let (event_tx, mut event_rx) = mpsc::channel::<EventstreamSignal>(128);
 
         if self.cfg.hue.eventstream_enabled {
-            for api in &self.apis {
-                if !api.has_app_key() {
-                    continue;
+            for api in self.apis.clone() {
+                if api.has_app_key() {
+                    self.start_eventstream(&api, &event_tx);
                 }
-                // Down until it says it is up.
-                self.stream_down_since
-                    .insert(api.target().bridge_id.clone(), Instant::now());
-                let api = api.clone();
-                let tx = event_tx.clone();
-                let reconnect_secs = self.cfg.hue.eventstream_reconnect_secs;
-                tokio::spawn(async move {
-                    let _ = api.run_eventstream(tx, reconnect_secs).await;
-                });
             }
         }
 
@@ -558,6 +648,10 @@ impl Bridge {
                             let mut failed_count = 0usize;
                             let mut unanswered = Vec::new();
                             let total = self.apis.len();
+                            // The progress sends below can only fail when the
+                            // action that asked has ended (cancelled, the page
+                            // closed); the refresh itself goes on and reports
+                            // failures through `refresh`. Harmless to drop.
                             if let Some(p) = &progress {
                                 let _ = p
                                     .send(RefreshEvent::AllStart {
@@ -659,17 +753,7 @@ impl Bridge {
                                 // resync tick.
                                 if !was_authorized && api.has_app_key() {
                                     if self.cfg.hue.eventstream_enabled {
-                                        let api_for_es = api.clone();
-                                        self.stream_down_since
-                                            .insert(api.target().bridge_id.clone(), Instant::now());
-                                        let tx = event_tx.clone();
-                                        let reconnect_secs =
-                                            self.cfg.hue.eventstream_reconnect_secs;
-                                        tokio::spawn(async move {
-                                            let _ = api_for_es
-                                                .run_eventstream(tx, reconnect_secs)
-                                                .await;
-                                        });
+                                        self.start_eventstream(&api, &event_tx);
                                     }
                                     if let Err(e) = self.refresh(&api).await {
                                         warn!(
@@ -689,14 +773,7 @@ impl Bridge {
                                 crate::register_bridge_device(&self.publisher, api.target()).await;
                                 // Spawn eventstream task for the new bridge if enabled.
                                 if self.cfg.hue.eventstream_enabled && api.has_app_key() {
-                                    let api_for_es = api.clone();
-                                    self.stream_down_since
-                                        .insert(api.target().bridge_id.clone(), Instant::now());
-                                    let tx = event_tx.clone();
-                                    let reconnect_secs = self.cfg.hue.eventstream_reconnect_secs;
-                                    tokio::spawn(async move {
-                                        let _ = api_for_es.run_eventstream(tx, reconnect_secs).await;
-                                    });
+                                    self.start_eventstream(&api, &event_tx);
                                 }
                                 if let Err(e) = self.refresh(&api).await {
                                     warn!(error = %e, "Initial refresh of newly-paired bridge failed");
@@ -710,48 +787,10 @@ impl Bridge {
                 }
                 req = unpair_rx.recv() => {
                     if let Some(req) = req {
-                        let requested = req.bridge_id;
-                        // Find the runtime bridge (by id or host, case-insensitive)
-                        // and drop it so it stops syncing + eventstreaming. Its
-                        // spawned eventstream task keeps its own api clone until the
-                        // config-PUT restart that follows an unpair tears it down.
-                        let idx = self.apis.iter().position(|a| {
-                            let t = a.target();
-                            crate::config::same_bridge(&t.bridge_id, &t.host, &requested, "")
-                        });
-                        let target = match idx {
-                            Some(i) => self.apis.remove(i).target().clone(),
-                            // Not running (config-only, or already gone). Build a
-                            // target from the requested id so we can still compute
-                            // its device id and clear any lingering registry rows.
-                            None => crate::hue::models::BridgeTarget {
-                                name: String::new(),
-                                bridge_id: requested.clone(),
-                                host: String::new(),
-                                app_key: None,
-                                verify_tls: true,
-                                allow_self_signed: true,
-                            },
-                        };
-                        let bridge_device_id = target.device_id();
-                        let removed = self
-                            .registry
-                            .remove_all_for_bridge(&target.bridge_id, &bridge_device_id);
-                        let devices_removed = removed.len();
-                        self.forget_bridge(&target.bridge_id);
-                        info!(
-                            bridge_id = %target.bridge_id,
-                            matched = idx.is_some(),
-                            devices_removed,
-                            "Unpair: dropped bridge and removed its devices"
-                        );
-                        // Reconcile so the SDK unregisters the now-absent devices
-                        // from homeCore and persists the smaller published set.
-                        self.reconcile_published_ids(&[]).await;
-                        let _ = req.resp.send(UnpairOutcome {
-                            matched: idx.is_some(),
-                            devices_removed,
-                        });
+                        let outcome = self.unpair(&req.bridge_id).await;
+                        // Fails only when the action that asked has gone; the
+                        // unpair is done either way and logged in `unpair`.
+                        let _ = req.resp.send(outcome);
                     }
                     // Sender dropped → this arm just won't fire again.
                 }
@@ -886,10 +925,7 @@ impl Bridge {
                     .cloned()
                 {
                     let device_id = api.target().device_id();
-                    let _ = self
-                        .publisher
-                        .publish_state_partial(&device_id, &json!({ "live": live }))
-                        .await;
+                    self.publish_live(&device_id, live).await;
                     // Back after a gap: whatever changed meanwhile
                     // was said to nobody, so read it.
                     if live && !was {
@@ -967,6 +1003,10 @@ impl Bridge {
                 let r = api.execute_raw_command(raw).await;
                 return self.finish(device_id, "raw", r, None).await;
             }
+            PluginCommand::Invalid(why) => {
+                let r = Err(anyhow::anyhow!("{why}"));
+                return self.finish(device_id, "command", r, None).await;
+            }
             PluginCommand::SetAvailability(online) => {
                 let r = self
                     .publisher
@@ -990,7 +1030,7 @@ impl Bridge {
             (Target::Light(binding), PluginCommand::SetLightState(c)) => (
                 "set_light_state",
                 match Self::validate_light_command(binding, &c) {
-                    Ok(()) => api.execute_light_command(&binding.light_rid, &c).await,
+                    Ok(c) => api.execute_light_command(&binding.light_rid, &c).await,
                     Err(e) => Err(e),
                 },
             ),
@@ -1061,9 +1101,7 @@ impl Bridge {
                                     .map(|p| p.command(transition_ms))
                                     .map_err(anyhow::Error::msg)
                             });
-                        match part
-                            .and_then(|c| Self::validate_light_command(binding, &c).map(|()| c))
-                        {
+                        match part.and_then(|c| Self::validate_light_command(binding, &c)) {
                             Ok(c) => api.execute_light_command(&binding.light_rid, &c).await,
                             Err(e) => Err(e),
                         }
@@ -1075,6 +1113,7 @@ impl Bridge {
                 "set_accessory_state",
                 match Self::validate_accessory_command(&binding.resource_type, &c) {
                     Ok(()) => {
+                        let c = Self::fit_accessory_command(binding, c);
                         api.execute_accessory_command(
                             &binding.resource_type,
                             &binding.resource_rid,
@@ -1249,12 +1288,15 @@ impl Bridge {
                         break;
                     }
                     Err(e) if Self::is_link_button_not_pressed_error(&e.to_string()) => {
-                        let _ = publisher
+                        if let Err(e) = publisher
                             .publish_state_partial(
                                 &device_id,
                                 &json!({ "pairing_last_phase": "waiting_link_button" }),
                             )
-                            .await;
+                            .await
+                        {
+                            warn!(device_id, error = %e, "Could not publish the pairing phase");
+                        }
                         tokio::time::sleep(Duration::from_secs(2)).await;
                     }
                     Err(e) => {
@@ -1266,7 +1308,9 @@ impl Bridge {
             let patch = match outcome {
                 Ok(app_key) => {
                     let delta = {
-                        let mut cell = learned.lock().unwrap();
+                        // A poisoned lock still holds the learned state; a
+                        // pairing must not be lost to an earlier panic.
+                        let mut cell = learned.lock().unwrap_or_else(|p| p.into_inner());
                         let current = cell.clone().unwrap_or_else(|| json!({}));
                         let delta = crate::config::build_bridge_state_delta(
                             &current,
@@ -1281,7 +1325,11 @@ impl Bridge {
                     }
                     let mut paired = api.target().clone();
                     paired.app_key = Some(app_key);
-                    let _ = new_bridge_tx.send(paired).await;
+                    if new_bridge_tx.send(paired).await.is_err() {
+                        // The key is kept; the runtime is going away and the
+                        // next start uses it.
+                        warn!(device_id, "Paired, but the Hue runtime has stopped; the bridge is used after the plugin restarts");
+                    }
                     json!({ "pairing_in_progress": false, "pairing_status": "paired",
                             "pairing_last_phase": "paired", "pairing_last_result": "success",
                             "pairing_last_error": null })
@@ -1293,7 +1341,9 @@ impl Bridge {
                             "pairing_last_error": e })
                 }
             };
-            let _ = publisher.publish_state_partial(&device_id, &patch).await;
+            if let Err(e) = publisher.publish_state_partial(&device_id, &patch).await {
+                warn!(device_id, error = %e, "Could not publish how pairing ended");
+            }
         });
     }
 
@@ -1350,6 +1400,17 @@ impl Bridge {
         }
     }
 
+    /// Fit a motion sensitivity into the sensor's own range: older sensors
+    /// go to 2, newer ones to 4, and the bridge says which
+    /// (`sensitivity_max`). One that has not said is sent what was asked, and
+    /// the bridge refuses it if it is too high.
+    fn fit_accessory_command(binding: &RegisteredAux, mut c: AccessoryCommand) -> AccessoryCommand {
+        if let (Some(s), Some(max)) = (c.motion_sensitivity, binding.motion_sensitivity_max) {
+            c.motion_sensitivity = Some(s.min(max));
+        }
+        c
+    }
+
     fn validate_accessory_command(resource_type: &str, command: &AccessoryCommand) -> Result<()> {
         if command.enabled.is_none() && command.motion_sensitivity.is_none() {
             anyhow::bail!("empty accessory command");
@@ -1388,7 +1449,13 @@ impl Bridge {
             && c.signal.is_none()
     }
 
-    fn validate_light_command(binding: &RegisteredLight, command: &LightCommand) -> Result<()> {
+    /// Check a command against what this light can do, and fit a colour
+    /// temperature into the light's own range: Hue's 153–500 mirek is the
+    /// widest any lamp has, and a lamp that stops at, say, 454 refuses 500.
+    fn validate_light_command(
+        binding: &RegisteredLight,
+        command: &LightCommand,
+    ) -> Result<LightCommand> {
         if Self::is_empty_light_command(command) {
             anyhow::bail!("empty light command");
         }
@@ -1413,7 +1480,14 @@ impl Bridge {
             }
         }
 
-        Ok(())
+        let mut fitted = command.clone();
+        if let Some(mirek) = command.color_temp_mirek {
+            let Some((min, max)) = binding.mirek_range else {
+                anyhow::bail!("color_temp not supported for this light");
+            };
+            fitted.color_temp_mirek = Some(mirek.clamp(min, max));
+        }
+        Ok(fitted)
     }
 
     /// A room or zone takes what all its lights share — power, brightness,
@@ -1587,8 +1661,14 @@ impl Bridge {
         if err.contains("missing scene_id") {
             return Some("missing_required_field");
         }
-        if err.contains("missing entertainment config_id") {
+        if err.contains("missing entertainment config_id") || err.contains(" needs a ") {
             return Some("missing_required_field");
+        }
+        if err.contains("unknown action") {
+            return Some("unknown_action");
+        }
+        if err.contains("nothing a hue device takes") {
+            return Some("invalid_command");
         }
         if err.contains("empty accessory command") {
             return Some("empty_command");
@@ -1868,6 +1948,33 @@ mod tests {
         assert!(ended.is_ok());
     }
 
+    /// Removing a bridge stops following its event stream. The task used to
+    /// run on until the plugin restarted — the plugin page does not restart
+    /// it — reconnecting to a bridge nobody uses, and once the bridge was
+    /// added again a second stream ran beside the new one, so every event (a
+    /// button press too) arrived twice.
+    #[tokio::test]
+    async fn removing_a_bridge_stops_its_event_stream() {
+        let mut target = unreachable_target("b1");
+        target.app_key = Some("key".into());
+        let (mut bridge, _) = bridge_with(vec![target]);
+        let (tx, mut rx) = mpsc::channel(4);
+        let api = bridge.apis[0].clone();
+        bridge.start_eventstream(&api, &tx);
+        drop(tx);
+
+        let outcome = bridge.unpair("b1").await;
+        assert!(outcome.matched);
+
+        // Once its task has stopped nothing holds a sender, and the channel
+        // closes; a task still running keeps it open.
+        let closed = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+        assert!(
+            matches!(closed, Ok(None)),
+            "the removed bridge's event stream is still running"
+        );
+    }
+
     #[tokio::test]
     async fn a_failed_refresh_from_the_event_stream_is_absorbed() {
         let (mut bridge, notices) = bridge_with(vec![unreachable_target("b1")]);
@@ -1986,6 +2093,45 @@ mod tests {
     }
 
     #[test]
+    fn motion_sensitivity_fits_the_sensors_own_range() {
+        let binding = |max| RegisteredAux {
+            bridge_id: "b1".into(),
+            resource_type: "motion".into(),
+            resource_rid: "m1".into(),
+            publish_device_id: "hue.b1_m1".into(),
+            motion_sensitivity_max: max,
+        };
+        let asked = |s| AccessoryCommand {
+            enabled: None,
+            motion_sensitivity: Some(s),
+        };
+        let fit =
+            |max, s| Bridge::fit_accessory_command(&binding(max), asked(s)).motion_sensitivity;
+        // A newer sensor goes to 4; the old fixed 2 cut it short.
+        assert_eq!(fit(Some(4), 4), Some(4));
+        assert_eq!(fit(Some(4), 9), Some(4));
+        assert_eq!(fit(Some(2), 4), Some(2));
+        // Not said: the bridge decides, and refuses out loud.
+        assert_eq!(fit(None, 3), Some(3));
+
+        let mut aux = crate::hue::models::HueAuxDevice {
+            bridge_id: "b1".into(),
+            area: None,
+            owner_rid: "d1".into(),
+            resource_type: "motion".into(),
+            resource_id: "m1".into(),
+            device_id: "hue.b1_m1".into(),
+            name: "Hall".into(),
+            attributes: json!({ "motion_sensitivity_max": 4 }),
+        };
+        let caps = translator::aux_capabilities(&aux);
+        assert_eq!(caps["motion_sensitivity"]["maximum"], json!(4));
+        aux.attributes = json!({});
+        let caps = translator::aux_capabilities(&aux);
+        assert_eq!(caps["motion_sensitivity"]["maximum"], json!(2));
+    }
+
+    #[test]
     fn validates_enabled_resource_support() {
         let cmd = AccessoryCommand {
             enabled: Some(true),
@@ -2055,6 +2201,21 @@ mod tests {
             Some("missing_required_field")
         );
         assert_eq!(Bridge::classify_command_error(None), None);
+        // What the parser refuses, each with its own code.
+        for (payload, code) in [
+            (json!({ "action": "rename" }), "missing_required_field"),
+            (json!({ "action": "frobnicate" }), "unknown_action"),
+            (json!({ "brightness_pct": "50" }), "invalid_command"),
+        ] {
+            let PluginCommand::Invalid(why) = parse_homecore_command(payload.clone()) else {
+                panic!("{payload} is refused");
+            };
+            assert_eq!(
+                Bridge::classify_command_error(Some(&why)),
+                Some(code),
+                "{payload}"
+            );
+        }
     }
 
     #[test]
@@ -2108,6 +2269,7 @@ mod tests {
             supports_gradient: true,
             supports_identify: true,
             effect_values: vec!["candle".to_string()],
+            mirek_range: Some((153, 500)),
         };
 
         let empty = LightCommand::default();
@@ -2134,6 +2296,7 @@ mod tests {
             supports_gradient: false,
             supports_identify: false,
             effect_values: vec!["prism".to_string()],
+            mirek_range: None,
         };
 
         let gradient = LightCommand {
@@ -2159,6 +2322,47 @@ mod tests {
             ..Default::default()
         };
         assert!(Bridge::validate_light_command(&binding, &invalid_identify).is_err());
+
+        // No colour temperature on this lamp: said, not sent.
+        let warm = LightCommand {
+            color_temp_mirek: Some(300),
+            ..Default::default()
+        };
+        assert!(Bridge::validate_light_command(&binding, &warm).is_err());
+    }
+
+    #[test]
+    fn colour_temperature_fits_the_lamps_own_range() {
+        // A lamp that goes from 6535 K down to 2200 K only.
+        let binding = RegisteredLight {
+            bridge_id: "b1".to_string(),
+            light_rid: "l1".to_string(),
+            supports_gradient: false,
+            supports_identify: false,
+            effect_values: vec![],
+            mirek_range: Some((153, 454)),
+        };
+        let fit = |m: u16| {
+            let c = LightCommand {
+                color_temp_mirek: Some(m),
+                ..Default::default()
+            };
+            Bridge::validate_light_command(&binding, &c)
+                .unwrap()
+                .color_temp_mirek
+        };
+        assert_eq!(fit(500), Some(454));
+        assert_eq!(fit(300), Some(300));
+        assert_eq!(fit(153), Some(153));
+
+        let mut light = crate::hue::models::HueLight::sample();
+        light.mirek_min = Some(153);
+        light.mirek_max = Some(454);
+        assert_eq!(RegisteredLight::mirek_range_of(&light), Some((153, 454)));
+        light.mirek_max = None;
+        assert_eq!(RegisteredLight::mirek_range_of(&light), Some((153, 500)));
+        light.supports_color_temp = false;
+        assert_eq!(RegisteredLight::mirek_range_of(&light), None);
     }
 
     #[test]

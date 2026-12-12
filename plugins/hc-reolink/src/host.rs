@@ -275,7 +275,9 @@ async fn went_offline(ctx: &Ctx, host: &Host, e: &anyhow::Error) {
     ctx.set_status(&host.entry.id, json!({ "ok": false, "why": reason }));
     for c in host.cams.lock().await.iter() {
         for id in c.device_ids() {
-            let _ = ctx.publisher.set_available(&id, false).await;
+            if let Err(e) = ctx.publisher.set_available(&id, false).await {
+                warn!(device = %id, error = %e, "couldn't publish it offline");
+            }
         }
     }
 }
@@ -321,7 +323,12 @@ async fn connect(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
             json!({ "User": { "userName": e.username } }),
         ))
         .await
-        .unwrap_or(Value::Null);
+        .unwrap_or_else(|err| {
+            // Its cameras are still added, but without what this would have
+            // shown: spotlight, siren, PTZ. Until the next connect.
+            warn!(host = %e.id, error = %crate::redact::redact(&err.to_string()), "couldn't read what its cameras can do; spotlight, siren and PTZ are left out");
+            Value::Null
+        });
 
     // What each channel was this run, for a camera whose uid the NVR leaves
     // out now (it does, for one that is off).
@@ -348,7 +355,10 @@ async fn connect(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
         // TRANSITION(plugin-identity): the id it had, from the host's id.
         let previous = camera::old_camera_id(&e.id, dev.hub.then_some(ch.channel));
         let mut f = api::parse_abilities(&api::ability_for(&ability, ch.channel));
-        let (seen, sees) = read_events(host, ch.channel).await.unwrap_or_default();
+        let (seen, sees) = read_events(host, ch.channel).await.unwrap_or_else(|err| {
+            warn!(host = %e.id, channel = ch.channel + 1, error = %crate::redact::redact(&err.to_string()), "couldn't read what it detects; added with motion only");
+            Default::default()
+        });
         f.person = sees.person;
         f.vehicle = sees.vehicle;
         f.animal = sees.animal;
@@ -359,7 +369,10 @@ async fn connect(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
                 .one(api::cmd("GetPtzPreset", json!({ "channel": ch.channel })))
                 .await
                 .map(|v| api::parse_presets(&v))
-                .unwrap_or_default()
+                .unwrap_or_else(|err| {
+                    warn!(host = %e.id, channel = ch.channel + 1, error = %crate::redact::redact(&err.to_string()), "couldn't read its PTZ presets");
+                    Vec::new()
+                })
         } else {
             Vec::new()
         };
@@ -376,7 +389,10 @@ async fn connect(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
                 .one(api::cmd("GetChnTypeInfo", json!({ "channel": ch.channel })))
                 .await
                 .map(|v| api::parse_type_info(&v))
-                .unwrap_or_default()
+                .unwrap_or_else(|err| {
+                    warn!(host = %e.id, channel = ch.channel + 1, error = %crate::redact::redact(&err.to_string()), "couldn't read its model");
+                    String::new()
+                })
         } else {
             dev.model.clone()
         };
@@ -506,11 +522,8 @@ async fn register(ctx: &Ctx, host: &Arc<Host>, c: &Cam) -> Result<()> {
         };
         state["stream"] = json!(sub);
         state["stream_hd"] = json!(hd);
-        if let (true, Some(sub), Some(hd)) = (ctx.cfg.go2rtc.add_streams, &sub, &hd) {
-            let e = &host.entry;
-            let (s_sub, s_main) =
-                camera::rtsp_sources(&e.address, e.rtsp_port, &e.username, &e.password, c.channel);
-            let ok = g.put(sub, &s_sub).await.and(g.put(hd, &s_main).await);
+        if ctx.cfg.go2rtc.add_streams {
+            let ok = put_streams(g, host, c).await;
             ctx.alert(
                 "go2rtc_unreachable",
                 "",
@@ -615,16 +628,92 @@ async fn register(ctx: &Ctx, host: &Arc<Host>, c: &Cam) -> Result<()> {
     Ok(())
 }
 
+/// Add a camera's two streams (`camera::stream_names`) to go2rtc.
+async fn put_streams(g: &Go2rtc, host: &Host, c: &Cam) -> Result<()> {
+    let (sub, hd) = camera::stream_names(&c.local);
+    let e = &host.entry;
+    let (s_sub, s_main) =
+        camera::rtsp_sources(&e.address, e.rtsp_port, &e.username, &e.password, c.channel);
+    g.put(&sub, &s_sub).await?;
+    g.put(&hd, &s_main).await
+}
+
+/// How often go2rtc is asked whether it is there.
+pub const GO2RTC_CHECK_EVERY: Duration = Duration::from_secs(60);
+
+/// Whether go2rtc answers, said as its alert. Back after it didn't, the
+/// cameras' streams are added again (they may never have been, if it was
+/// down when the cameras were), and the alert clears.
+pub async fn check_go2rtc(ctx: &Ctx, hosts: &[Arc<Host>]) {
+    let Some(g) = &ctx.go2rtc else {
+        return;
+    };
+    let was_down = ctx
+        .alerts
+        .lock()
+        .expect("alerts")
+        .keys()
+        .any(|(topic, _)| topic == "go2rtc_unreachable");
+    if !g.alive().await {
+        ctx.alert(
+            "go2rtc_unreachable",
+            "",
+            Some("go2rtc isn't answering, so there's no live video.".to_string()),
+        )
+        .await;
+        return;
+    }
+    if !was_down {
+        return;
+    }
+    let mut failed = None;
+    if ctx.cfg.go2rtc.add_streams {
+        for h in hosts {
+            for c in h.cams.lock().await.iter() {
+                if let Err(e) = put_streams(g, h, c).await {
+                    failed = Some(e);
+                }
+            }
+        }
+    }
+    ctx.alert(
+        "go2rtc_unreachable",
+        "",
+        failed.map(|e| format!("go2rtc didn't take the cameras' streams: {e}")),
+    )
+    .await;
+}
+
 /// While push is up, asking is only a backstop.
 const ASK_WHILE_PUSHING: Duration = Duration::from_secs(30);
 
+/// How often an NVR or Hub is asked which cameras it has: one added, taken
+/// away, or given its uid since is then registered or retired.
+const LOOK_FOR_CAMERAS: Duration = Duration::from_secs(300);
+
+/// Whether an NVR's cameras differ from those registered: a camera in a slot
+/// not registered (once the NVR gives its uid, which its id is made from), or
+/// a registered one whose slot is now empty or gone.
+fn cameras_changed(known: &[u32], now: &[api::ChannelInfo]) -> bool {
+    let now: Vec<&api::ChannelInfo> = now.iter().filter(|c| !c.empty()).collect();
+    let added = now
+        .iter()
+        .any(|c| !known.contains(&c.channel) && !c.uid.trim().is_empty());
+    let gone = known.iter().any(|k| !now.iter().any(|c| c.channel == *k));
+    added || gone
+}
+
 /// Ask what each camera sees, every `poll_secs` (rarely while push is up),
 /// until the address stops answering.
-async fn watch(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
+async fn watch(ctx: &Arc<Ctx>, host: &Arc<Host>) -> Result<()> {
     let every = Duration::from_secs(ctx.cfg.poll_secs.max(1));
     let mut ticks: u64 = 0;
     let mut use_events = true;
+    let mut events_refused = 0;
     let mut since = Duration::ZERO;
+    let mut looked = Instant::now();
+    // Channels whose GetEvents is failing, said once each.
+    let mut failing: std::collections::HashSet<u32> = std::collections::HashSet::new();
     loop {
         tokio::time::sleep(every).await;
         since += every;
@@ -634,23 +723,37 @@ async fn watch(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
         since = Duration::ZERO;
         ticks += 1;
         // An NVR's cameras come and go: look again now and then.
-        if *host.hub.lock().expect("hub") && ticks.is_multiple_of(30) {
+        let hub = *host.hub.lock().expect("hub");
+        if hub && (ticks.is_multiple_of(30) || looked.elapsed() >= LOOK_FOR_CAMERAS) {
+            looked = Instant::now();
             let chans = api::parse_channels(
                 &host
                     .api
                     .one(api::cmd("GetChannelstatus", json!({})))
                     .await?,
             );
-            let mut cams = host.cams.lock().await;
-            for c in cams.iter_mut() {
-                if let Some(ch) = chans.iter().find(|x| x.channel == c.channel) {
-                    if ch.online != c.online {
-                        c.online = ch.online;
-                        for id in c.device_ids() {
-                            let _ = ctx.publisher.set_available(&id, ch.online).await;
+            let changed = {
+                let mut cams = host.cams.lock().await;
+                for c in cams.iter_mut() {
+                    if let Some(ch) = chans.iter().find(|x| x.channel == c.channel) {
+                        if ch.online != c.online {
+                            c.online = ch.online;
+                            for id in c.device_ids() {
+                                if let Err(e) = ctx.publisher.set_available(&id, ch.online).await {
+                                    warn!(device = %id, error = %e, "couldn't publish availability");
+                                }
+                            }
                         }
                     }
                 }
+                let known: Vec<u32> = cams.iter().map(|c| c.channel).collect();
+                cameras_changed(&known, &chans)
+            };
+            if changed {
+                // Registered afresh, as on reconnecting: new cameras added,
+                // removed ones retired.
+                info!(host = %host.entry.id, "its cameras changed; adding them again");
+                connect(ctx, host).await?;
             }
         }
         let channels: Vec<u32> = host
@@ -670,16 +773,29 @@ async fn watch(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
                 .map(|ch| api::cmd("GetEvents", json!({ "channel": ch })))
                 .collect();
             let r = host.api.call(&cmds).await?;
-            if r.iter().all(|x| x.is_err()) {
+            if events_unsupported(&r, &mut events_refused) {
                 // Older firmware: the pair from now on.
                 use_events = false;
                 continue;
             }
-            channels
-                .iter()
-                .zip(r)
-                .filter_map(|(ch, x)| x.ok().map(|v| (*ch, api::parse_events(&v).0)))
-                .collect()
+            let mut out = Vec::new();
+            for (ch, x) in channels.iter().zip(r) {
+                match x {
+                    Ok(v) => {
+                        if failing.remove(ch) {
+                            info!(host = %host.entry.id, channel = ch + 1, "answering what it sees again");
+                        }
+                        out.push((*ch, api::parse_events(&v).0));
+                    }
+                    // Said once, not every poll, until it answers again.
+                    Err(e) => {
+                        if failing.insert(*ch) {
+                            warn!(host = %host.entry.id, channel = ch + 1, error = %e, "couldn't read what it sees");
+                        }
+                    }
+                }
+            }
+            out
         } else {
             let mut out = Vec::new();
             for ch in &channels {
@@ -696,6 +812,28 @@ async fn watch(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
             json!({ "ok": true, "watching": channels.len() }),
         );
     }
+}
+
+/// Rounds of `GetEvents` all refused, for no reason that says it isn't
+/// there, before it is given up all the same.
+const EVENTS_REFUSED_ROUNDS: u32 = 3;
+
+/// Whether the answers to `GetEvents` say the firmware hasn't it: every one
+/// refused as not supported, or every one refused `EVENTS_REFUSED_ROUNDS`
+/// rounds in a row (`refused` counts them). A moment's refusal is not
+/// enough: the older pair has no doorbell.
+fn events_unsupported(r: &[std::result::Result<Value, api::ApiError>], refused: &mut u32) -> bool {
+    if r.is_empty() || r.iter().any(|x| x.is_ok()) {
+        *refused = 0;
+        return false;
+    }
+    let not_there = r.iter().all(|x| {
+        x.as_ref()
+            .err()
+            .is_some_and(|e| e.rsp_code == -9 || e.detail.contains("not support"))
+    });
+    *refused += 1;
+    not_there || *refused >= EVENTS_REFUSED_ROUNDS
 }
 
 /// Events by push, for as long as the plugin runs: connect, sign in,
@@ -823,7 +961,9 @@ async fn light_now(
         news.then(|| light_state(on, bright))
     };
     if let Some(state) = publish {
-        let _ = ctx.publisher.publish_state_partial(&id, &state).await;
+        if let Err(e) = ctx.publisher.publish_state_partial(&id, &state).await {
+            warn!(device = %id, error = %e, "couldn't publish the spotlight");
+        }
     }
 }
 
@@ -869,7 +1009,7 @@ async fn heard_sirens(ctx: &Ctx, host: &Arc<Host>, list: &[(u32, bool)]) {
 }
 
 /// Publish what changed for one camera; a new detection gets a snapshot.
-async fn seen(ctx: &Ctx, host: &Arc<Host>, channel: u32, d: Detections) {
+async fn seen(ctx: &Arc<Ctx>, host: &Arc<Host>, channel: u32, d: Detections) {
     let (cam, before, snap) = {
         let mut cams = host.cams.lock().await;
         let Some(c) = cams.iter_mut().find(|c| c.channel == channel) else {
@@ -887,22 +1027,30 @@ async fn seen(ctx: &Ctx, host: &Arc<Host>, channel: u32, d: Detections) {
         (c.clone(), before, snap)
     };
     let p = &ctx.publisher;
-    let _ = p
+    if let Err(e) = p
         .publish_state_partial(&cam.id, &camera::detections_state(&d, &cam.features))
-        .await;
+        .await
+    {
+        warn!(device = %cam.id, error = %e, "couldn't publish what it sees");
+    }
     // A press is a moment: set, then cleared, so the same button twice is two.
     if cam.features.doorbell && d.visitor && !before.visitor {
-        let _ = p
-            .publish_state_partial(&cam.id, &json!({ "pushed": 1 }))
-            .await;
-        let _ = p
-            .publish_state_partial(&cam.id, &json!({ "pushed": null }))
-            .await;
-    }
-    if snap {
-        if let Err(e) = snapshot(ctx, host, &cam).await {
-            warn!(camera = %cam.id, error = %crate::redact::redact(&e.to_string()), "no snapshot");
+        for pushed in [json!({ "pushed": 1 }), json!({ "pushed": null })] {
+            if let Err(e) = p.publish_state_partial(&cam.id, &pushed).await {
+                warn!(device = %cam.id, error = %e, "couldn't publish the doorbell press");
+            }
         }
+    }
+    // Beside the events, not in their way: a camera can take 15 s to send
+    // a still, and the next event (this one clearing, the doorbell) waits
+    // for nothing.
+    if snap {
+        let (ctx, host) = (ctx.clone(), host.clone());
+        tokio::spawn(async move {
+            if let Err(e) = snapshot(&ctx, &host, &cam).await {
+                warn!(camera = %cam.id, error = %crate::redact::redact(&e.to_string()), "no snapshot");
+            }
+        });
     }
 }
 
@@ -959,7 +1107,9 @@ async fn rename_snapshots(dir: &std::path::Path, old: &str, local: &str) {
         return;
     }
     for (ms, path) in snapshots_of(dir, old).await {
-        let _ = tokio::fs::rename(&path, dir.join(format!("{local}-{ms}.jpg"))).await;
+        if let Err(e) = tokio::fs::rename(&path, dir.join(format!("{local}-{ms}.jpg"))).await {
+            warn!(file = %path.display(), error = %e, "couldn't move a still to the camera's new name");
+        }
     }
 }
 
@@ -968,7 +1118,12 @@ async fn prune(dir: &std::path::Path, camera: &str, keep: usize) {
     let mine = snapshots_of(dir, camera).await;
     let extra = mine.len().saturating_sub(keep);
     for (_, path) in mine.into_iter().take(extra) {
-        let _ = tokio::fs::remove_file(path).await;
+        // Gone already is fine; anything else leaves stills piling up.
+        if let Err(e) = tokio::fs::remove_file(&path).await {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                warn!(file = %path.display(), error = %e, "couldn't remove an old still");
+            }
+        }
     }
 }
 
@@ -981,8 +1136,19 @@ fn list(items: &[&str]) -> String {
     }
 }
 
+/// How a command that worked is confirmed to core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Done {
+    /// By state published for it, carrying its correlation.
+    Echoed,
+    /// By nothing it changed: a `cmd/result` says it worked (a snapshot, a
+    /// turn). Once this plugin has sent any `cmd/result`, core waits for one
+    /// or the other for every command.
+    Unsaid,
+}
+
 /// Carry out a command for one of this plugin's devices.
-pub async fn command(ctx: &Ctx, device_id: &str, payload: &Value) -> Result<()> {
+pub async fn command(ctx: &Ctx, device_id: &str, payload: &Value) -> Result<Done> {
     let t = ctx
         .targets
         .lock()
@@ -995,16 +1161,7 @@ pub async fn command(ctx: &Ctx, device_id: &str, payload: &Value) -> Result<()> 
     let action = payload.get("action").and_then(Value::as_str);
     match t.kind {
         Kind::Spotlight => {
-            let pct = payload.get("brightness_pct").and_then(Value::as_f64);
-            let on = payload.get("on").and_then(Value::as_bool);
-            let (want_on, level) = match (on, pct) {
-                (_, Some(p)) => match camera::spotlight_level(p) {
-                    Some(l) => (true, Some(l)),
-                    None => (false, None),
-                },
-                (Some(o), None) => (o, None),
-                (None, None) => return Ok(()),
-            };
+            let (want_on, level) = spotlight_want(payload)?;
             h.api
                 .one(api::set_spotlight(t.channel, want_on, level))
                 .await?;
@@ -1033,14 +1190,18 @@ pub async fn command(ctx: &Ctx, device_id: &str, payload: &Value) -> Result<()> 
                     l.bright = bright;
                 }
             }
+            Ok(Done::Echoed)
         }
+        // Its `on`, published with the command (`Sirens::report`).
         Kind::Siren => {
             ctx.sirens.command(h, t.channel, device_id, payload).await?;
+            Ok(Done::Echoed)
         }
         Kind::Camera => match action {
             Some("take_snapshot") => {
                 let cam = cam_of(h, &t.camera).await?;
                 snapshot(ctx, h, &cam).await?;
+                Ok(Done::Unsaid)
             }
             Some("ptz_move") => {
                 let dir = payload["direction"].as_str().unwrap_or_default();
@@ -1052,6 +1213,7 @@ pub async fn command(ctx: &Ctx, device_id: &str, payload: &Value) -> Result<()> 
                 h.api.one(api::ptz(t.channel, op, 32, None)).await?;
                 tokio::time::sleep(Duration::from_millis(ms)).await;
                 h.api.one(api::ptz(t.channel, "Stop", 32, None)).await?;
+                Ok(Done::Unsaid)
             }
             Some("goto_preset") => {
                 let id = payload["preset"]
@@ -1061,23 +1223,97 @@ pub async fn command(ctx: &Ctx, device_id: &str, payload: &Value) -> Result<()> 
                 h.api
                     .one(api::ptz(t.channel, "ToPos", 32, Some(id as u32)))
                     .await?;
+                Ok(Done::Unsaid)
             }
             Some(other) => anyhow::bail!("unknown action: {other}"),
             None => {
-                if let Some(mode) = payload.get("ir_mode").and_then(Value::as_str) {
-                    h.api.one(api::set_ir(t.channel, mode != "off")).await?;
-                    p.publish_state_for_command(
-                        device_id,
-                        &json!({ "ir_mode": if mode == "off" { "off" } else { "auto" } }),
-                        payload,
-                        p.plugin_id(),
-                    )
-                    .await?;
-                }
+                let Some(mode) = payload.get("ir_mode") else {
+                    anyhow::bail!("a camera takes `ir_mode` or one of its actions");
+                };
+                let auto = ir_auto(mode)?;
+                h.api.one(api::set_ir(t.channel, auto)).await?;
+                // Partial: a full state of `ir_mode` alone would replace the
+                // camera's whole state, its stream and readings with it.
+                p.publish_state_partial_for_command(
+                    device_id,
+                    &json!({ "ir_mode": if auto { "auto" } else { "off" } }),
+                    payload,
+                    p.plugin_id(),
+                )
+                .await?;
+                Ok(Done::Echoed)
             }
         },
     }
-    Ok(())
+}
+
+/// What a spotlight command asks: on or off, and the level to light at.
+/// `on: false` is off, whatever level comes with it; a level of 0 is off.
+fn spotlight_want(payload: &Value) -> Result<(bool, Option<u8>)> {
+    let on = match payload.get("on") {
+        None => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(v) => anyhow::bail!("`on` takes true or false, not {v}"),
+    };
+    let pct = match payload.get("brightness_pct") {
+        None => None,
+        Some(v) => match v.as_f64() {
+            Some(p) => Some(p),
+            None => anyhow::bail!("`brightness_pct` takes a number, not {v}"),
+        },
+    };
+    Ok(match (on, pct) {
+        (Some(false), _) => (false, None),
+        (_, Some(p)) => match camera::spotlight_level(p) {
+            Some(l) => (true, Some(l)),
+            None => (false, None),
+        },
+        (Some(o), None) => (o, None),
+        (None, None) => anyhow::bail!("a spotlight takes `on` or `brightness_pct`"),
+    })
+}
+
+/// `ir_mode` as infrared on when dark (`auto`) or not at all (`off`).
+fn ir_auto(mode: &Value) -> Result<bool> {
+    match mode.as_str() {
+        Some("auto") => Ok(true),
+        Some("off") => Ok(false),
+        _ => anyhow::bail!("`ir_mode` is \"auto\" or \"off\", not {mode}"),
+    }
+}
+
+/// Say how a command went when it failed, on `cmd/result`, so the rule run
+/// or person that sent it learns now rather than after core's wait. One that
+/// worked is confirmed by the state published for it.
+pub async fn report_failure(ctx: &Ctx, device_id: &str, e: &anyhow::Error) {
+    let why = crate::redact::redact(&format!("{e:#}"));
+    warn!(device_id = %device_id, error = %why, "command failed");
+    let said = plugin_sdk_rs::CommandResult::failed(error_code(&why), why);
+    if let Err(e) = ctx.publisher.publish_command_result(device_id, &said).await {
+        tracing::debug!(device_id = %device_id, error = %crate::redact::redact(&e.to_string()), "command result not published");
+    }
+}
+
+/// The `cmd/result` code for why a command failed.
+pub fn error_code(why: &str) -> &'static str {
+    let l = why.to_ascii_lowercase();
+    if l.contains("not one of this plugin's devices") || l.contains("no such camera") {
+        "not_found"
+    } else if l.contains(" takes ")
+        || l.contains("unknown action")
+        || l.contains("no such direction")
+        || l.contains("which preset")
+        || l.contains(" is \"auto\" or \"off\"")
+    {
+        "invalid_params"
+    } else if l.contains("didn't answer")
+        || l.contains("refused the connection")
+        || l.contains("broke off")
+    {
+        "unreachable"
+    } else {
+        "rejected"
+    }
 }
 
 /// A camera's device id and its spotlight's and siren's, from its local id.
@@ -1100,6 +1336,314 @@ async fn cam_of(h: &Host, id: &str) -> Result<Cam> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A spotlight told off stays off, whatever level comes with it (a
+    /// scene keeps both), and a level that isn't a number, or nothing it
+    /// takes, is refused rather than passing as done.
+    #[test]
+    fn a_spotlight_command_says_what_it_asks_or_is_refused() {
+        assert_eq!(
+            spotlight_want(&json!({ "on": true })).unwrap(),
+            (true, None)
+        );
+        assert_eq!(
+            spotlight_want(&json!({ "brightness_pct": 40 })).unwrap(),
+            (true, Some(40))
+        );
+        assert_eq!(
+            spotlight_want(&json!({ "brightness_pct": 0 })).unwrap(),
+            (false, None)
+        );
+        assert_eq!(
+            spotlight_want(&json!({ "on": false, "brightness_pct": 50 })).unwrap(),
+            (false, None)
+        );
+        assert_eq!(
+            spotlight_want(&json!({ "on": true, "brightness_pct": 50 })).unwrap(),
+            (true, Some(50))
+        );
+        for bad in [
+            json!({ "brightness_pct": "bright" }),
+            json!({ "on": "yes" }),
+            json!({ "_hc": {} }),
+        ] {
+            assert!(spotlight_want(&bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A command that fails is said to have failed, with why — not left for
+    /// core to call a timeout.
+    #[tokio::test]
+    async fn a_failed_command_is_said_with_a_code() {
+        let ctx = Ctx {
+            sirens: crate::siren::Sirens::new(60, 3).0,
+            publisher: DevicePublisher::test_instance("plugin.reolink"),
+            cfg: ReolinkSection::default(),
+            files_dir: PathBuf::new(),
+            go2rtc: None,
+            targets: Mutex::new(HashMap::new()),
+            alerts: Mutex::new(HashMap::new()),
+            status: Mutex::new(HashMap::new()),
+            hosts: 0,
+            live: Mutex::new(HashMap::new()),
+        };
+        let e = command(&ctx, "reolink.gone", &json!({ "on": true }))
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&format!("{e:#}")), "not_found");
+        for (why, code) in [
+            (
+                spotlight_want(&json!({ "on": "yes" })).unwrap_err(),
+                "invalid_params",
+            ),
+            (ir_auto(&json!("on")).unwrap_err(), "invalid_params"),
+            (
+                crate::siren::want(&json!({ "on": 1 }), 3).unwrap_err(),
+                "invalid_params",
+            ),
+            (
+                anyhow!("https://10.0.0.5 didn't answer in 15 s. Is the address right?"),
+                "unreachable",
+            ),
+            (anyhow!("ability error (-26)"), "rejected"),
+        ] {
+            assert_eq!(error_code(&format!("{why:#}")), code, "{why}");
+        }
+    }
+
+    fn bare_ctx(go2rtc: Option<Go2rtc>) -> Ctx {
+        Ctx {
+            sirens: crate::siren::Sirens::new(60, 3).0,
+            publisher: DevicePublisher::test_instance("plugin.reolink"),
+            cfg: ReolinkSection::default(),
+            files_dir: PathBuf::new(),
+            go2rtc,
+            targets: Mutex::new(HashMap::new()),
+            alerts: Mutex::new(HashMap::new()),
+            status: Mutex::new(HashMap::new()),
+            hosts: 1,
+            live: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// A go2rtc on a local port: answers everything, and keeps each
+    /// request's first line.
+    async fn fake_go2rtc() -> (String, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let g = got.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                g.lock()
+                    .unwrap()
+                    .push(head.lines().next().unwrap_or_default().to_string());
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+                    )
+                    .await;
+            }
+        });
+        (url, got)
+    }
+
+    /// go2rtc down when the cameras were added: its alert clears, and the
+    /// cameras' streams are added, once it answers — not only when a camera
+    /// next reconnects. And one that stops answering is said.
+    #[tokio::test]
+    async fn go2rtc_coming_back_clears_its_alert_and_gets_the_streams() {
+        let (url, got) = fake_go2rtc().await;
+        let ctx = bare_ctx(Some(Go2rtc::new(&url).unwrap()));
+        ctx.alert(
+            "go2rtc_unreachable",
+            "",
+            Some("go2rtc isn't answering".into()),
+        )
+        .await;
+        let entry = serde_json::from_value(json!({
+            "id": "drive", "address": "10.0.0.5", "password": "pw", "https": false
+        }))
+        .unwrap();
+        let host = Host::new(entry).unwrap();
+        host.cams.lock().await.push(Cam {
+            id: "reolink.c1234".into(),
+            local: "c1234".into(),
+            spotlight: "reolink.c1234_spotlight".into(),
+            siren: "reolink.c1234_siren".into(),
+            previous: "reolink_drive".into(),
+            channel: 0,
+            name: "Drive".into(),
+            model: "RLC".into(),
+            online: true,
+            features: Features::default(),
+            presets: vec![],
+            seen: Detections::default(),
+            last_snap: None,
+        });
+        check_go2rtc(&ctx, std::slice::from_ref(&host)).await;
+        assert!(ctx.alerts.lock().unwrap().is_empty(), "the alert stayed");
+        let puts: Vec<String> = got
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.starts_with("PUT"))
+            .cloned()
+            .collect();
+        assert_eq!(puts.len(), 2, "{puts:?}");
+        assert!(puts[0].contains("name=reolink_c1234&"), "{puts:?}");
+        // Answering and nothing to do: nothing is put again.
+        check_go2rtc(&ctx, std::slice::from_ref(&host)).await;
+        assert_eq!(
+            got.lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.starts_with("PUT"))
+                .count(),
+            2
+        );
+
+        let gone = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let ctx = bare_ctx(Some(Go2rtc::new(&gone).unwrap()));
+        check_go2rtc(&ctx, &[host]).await;
+        assert_eq!(ctx.alerts.lock().unwrap().len(), 1);
+    }
+
+    /// A detection's snapshot is taken beside it, not in its way: a camera
+    /// slow to send a still (up to 15 s) mustn't hold up the next event —
+    /// the detection clearing, the doorbell — behind it, by push or asking.
+    #[tokio::test]
+    async fn a_slow_snapshot_holds_up_no_event() {
+        // Takes the connection and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = listener.accept().await {
+                held.push(s);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = bare_ctx(None);
+        ctx.files_dir = dir.path().to_path_buf();
+        let ctx = Arc::new(ctx);
+        let entry = serde_json::from_value(json!({
+            "id": "drive", "address": addr, "password": "pw", "https": false
+        }))
+        .unwrap();
+        let host = Host::new(entry).unwrap();
+        host.cams.lock().await.push(Cam {
+            id: "reolink.c1234".into(),
+            local: "c1234".into(),
+            spotlight: "reolink.c1234_spotlight".into(),
+            siren: "reolink.c1234_siren".into(),
+            previous: "reolink_drive".into(),
+            channel: 0,
+            name: "Drive".into(),
+            model: "RLC".into(),
+            online: true,
+            features: Features::default(),
+            presets: vec![],
+            seen: Detections::default(),
+            last_snap: None,
+        });
+        let motion = Detections {
+            motion: true,
+            ..Default::default()
+        };
+        let took = tokio::time::timeout(Duration::from_secs(2), seen(&ctx, &host, 0, motion)).await;
+        assert!(took.is_ok(), "the event waited on its snapshot");
+        assert_eq!(host.cams.lock().await[0].seen, motion);
+    }
+
+    /// Only firmware without `GetEvents` moves to the older pair, which has
+    /// no doorbell: a moment's refusal (a busy NVR, a session to renew)
+    /// mustn't leave a doorbell's presses unseen until it reconnects.
+    #[test]
+    fn only_firmware_without_get_events_gives_it_up() {
+        let refused = |code: i64, detail: &str| {
+            Err(api::ApiError {
+                rsp_code: code,
+                detail: detail.into(),
+            })
+        };
+        let mut n = 0;
+        assert!(events_unsupported(&[refused(-9, "not support")], &mut n));
+        let mut n = 0;
+        assert!(events_unsupported(
+            &[refused(-9, "not support"), refused(-9, "not support")],
+            &mut n
+        ));
+        let mut n = 0;
+        assert!(!events_unsupported(&[refused(-17, "rcv failed")], &mut n));
+        assert!(!events_unsupported(
+            &[refused(-6, "please login first")],
+            &mut n
+        ));
+        // An answer in between starts the count again.
+        assert!(!events_unsupported(&[Ok(json!({}))], &mut n));
+        assert!(!events_unsupported(&[refused(-17, "rcv failed")], &mut n));
+        assert!(!events_unsupported(
+            &[refused(-9, "not support"), Ok(json!({}))],
+            &mut n
+        ));
+        assert!(!events_unsupported(&[], &mut n));
+        // Refused, whatever the reason, round after round: given up.
+        let mut n = 0;
+        for _ in 1..EVENTS_REFUSED_ROUNDS {
+            assert!(!events_unsupported(&[refused(-1, "x")], &mut n));
+        }
+        assert!(events_unsupported(&[refused(-1, "x")], &mut n));
+    }
+
+    /// A command that worked and changed nothing the camera reports (a turn,
+    /// a preset) is said to have worked: once the plugin has sent any
+    /// `cmd/result`, core would otherwise call it timed out.
+    #[tokio::test]
+    async fn a_command_that_worked_unseen_is_said_to_have() {
+        let fake = crate::fake::FakeReolink::start().await;
+        let ctx = bare_ctx(None);
+        let entry = serde_json::from_value(json!({
+            "id": "drive", "address": fake.addr, "password": "pw", "https": false
+        }))
+        .unwrap();
+        let host = Host::new(entry).unwrap();
+        ctx.targets.lock().unwrap().insert(
+            "reolink.c1234".into(),
+            Target {
+                host: host.clone(),
+                channel: 0,
+                camera: "reolink.c1234".into(),
+                kind: Kind::Camera,
+            },
+        );
+        for cmd in [
+            json!({ "action": "goto_preset", "preset": 2 }),
+            json!({ "action": "ptz_move", "direction": "left", "duration_ms": 100 }),
+        ] {
+            assert_eq!(
+                command(&ctx, "reolink.c1234", &cmd).await.unwrap(),
+                Done::Unsaid,
+                "{cmd}"
+            );
+        }
+        assert_eq!(fake.sent()[0]["op"], "ToPos");
+    }
+
+    #[test]
+    fn infrared_is_auto_or_off_and_nothing_else() {
+        assert!(ir_auto(&json!("auto")).unwrap());
+        assert!(!ir_auto(&json!("off")).unwrap());
+        assert!(ir_auto(&json!("on")).is_err());
+        assert!(ir_auto(&json!(true)).is_err());
+    }
 
     #[tokio::test]
     async fn finds_the_newest_still_of_a_camera_and_no_other() {
@@ -1142,6 +1686,38 @@ mod tests {
     /// the serial is made up, the house's isn't in the replica), and a
     /// camera behind an NVR — TRANSITION(plugin-identity): with the ids they
     /// had, from the configured host id.
+    #[test]
+    fn an_nvrs_new_and_removed_cameras_are_noticed() {
+        let ch = |channel: u32, uid: &str, online: bool| api::ChannelInfo {
+            channel,
+            name: if uid.is_empty() && !online {
+                String::new()
+            } else {
+                format!("Cam {channel}")
+            },
+            online,
+            model: String::new(),
+            uid: uid.into(),
+        };
+        let empty = |channel| ch(channel, "", false);
+        // As registered: nothing to do, even with empty slots listed.
+        assert!(!cameras_changed(
+            &[0, 1],
+            &[ch(0, "a", true), ch(1, "b", false), empty(2)]
+        ));
+        // A camera put in slot 3.
+        assert!(cameras_changed(
+            &[0, 1],
+            &[ch(0, "a", true), ch(1, "b", true), ch(2, "c", true)]
+        ));
+        // One in a slot that has no uid yet: waited for, not added over and over.
+        assert!(!cameras_changed(&[0], &[ch(0, "a", true), ch(1, "", true)]));
+        // A camera taken away: its slot is empty now.
+        assert!(cameras_changed(&[0, 1], &[ch(0, "a", true), empty(1)]));
+        // Or no longer listed at all.
+        assert!(cameras_changed(&[0, 1], &[ch(0, "a", true)]));
+    }
+
     #[test]
     fn a_cameras_ids_new_and_previous() {
         let p = DevicePublisher::test_instance("plugin.reolink");

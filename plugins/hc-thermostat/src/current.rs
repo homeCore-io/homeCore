@@ -19,7 +19,7 @@ use plugin_sdk_rs::ApiAccess;
 use serde_json::Value;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 /// The scope reading a device takes.
 pub const SCOPE: &str = "devices:read";
@@ -55,10 +55,7 @@ pub fn may_read(access: &ApiAccess) -> bool {
 
 /// Start the reading task.
 pub fn spawn(mut access: watch::Receiver<Option<ApiAccess>>, events: mpsc::UnboundedSender<Event>) {
-    let http = reqwest::Client::builder()
-        .timeout(crate::switch::REQUEST_TIMEOUT)
-        .build()
-        .unwrap_or_default();
+    let http = crate::switch::http_client();
     tokio::spawn(async move {
         loop {
             let usable = access.borrow_and_update().clone().filter(may_read);
@@ -99,7 +96,11 @@ async fn read_unheard(
                 }
             }
             Ok(None) => debug!(device = %id, "homeCore has no state for it yet"),
-            Err(e) => debug!(device = %id, error = %e, "Could not read it from homeCore"),
+            // Its thermostat says what that leaves it without (a reading
+            // missing, a switch unknown); asked again in a minute.
+            Err(e) => {
+                warn!(device = %id, error = %e, "Could not read it from homeCore; trying again in a minute")
+            }
         }
     }
     true

@@ -201,6 +201,7 @@ async fn a_plugin_alert_is_raised_and_cleared_from_what_the_plugin_says() -> Res
             description: None,
             severity: AlertSeverity::Info,
             default_on: false,
+            notify_by_default: false,
         }],
     })?;
     let say = |alerts: Vec<PluginAlert>| Event::PluginAlerts {

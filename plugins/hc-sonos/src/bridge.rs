@@ -203,6 +203,24 @@ pub fn steady_deadline(
     Some(target.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
 
+/// Where speakers send their events: the callback host, else the address the
+/// API listens on, else (listening on every address, with nothing said)
+/// loopback — which only a speaker on this machine reaches, and a notice
+/// says so. `None` with the API off.
+pub fn callback_base(api: &crate::config::ApiConfig) -> Option<String> {
+    api.enabled.then(|| {
+        let host = api.callback_host.clone().unwrap_or_else(|| {
+            match api.host.trim() {
+                "" | "0.0.0.0" | "::" | "[::]" => "127.0.0.1",
+                h if h.contains(':') && !h.starts_with('[') => return format!("[{h}]"),
+                h => h,
+            }
+            .to_string()
+        });
+        format!("http://{}:{}", host, api.port)
+    })
+}
+
 /// A speaker's UUID from its description (`uuid:RINCON_…`), with no request.
 fn uuid_from_udn(speaker: &Speaker) -> Option<String> {
     let udn = speaker.device().udn();
@@ -252,6 +270,9 @@ pub struct Bridge {
     notices: PluginNotices,
     roster: Roster,
     roster_path: PathBuf,
+    /// The roster has changes not yet on disk (a save failed, or the start's
+    /// migration): saved again on the next heartbeat.
+    roster_unsaved: bool,
     /// The last topology read, and the speakers it says are part of others.
     topology: Option<Topology>,
     hidden: HashSet<String>,
@@ -287,14 +308,7 @@ impl Bridge {
             .iter()
             .map(|d| (d.uuid.clone(), d.clone()))
             .collect();
-        let callback_base = cfg.api.enabled.then(|| {
-            let host = cfg
-                .api
-                .callback_host
-                .clone()
-                .unwrap_or_else(|| "127.0.0.1".to_string());
-            format!("http://{}:{}", host, cfg.api.port)
-        });
+        let callback_base = callback_base(&cfg.api);
         // Without a reachable callback, speakers cannot say what changed and
         // the page is only as fresh as the 60-second heartbeat.
         if !cfg.api.enabled {
@@ -321,9 +335,10 @@ impl Bridge {
         let mut roster = Roster::load(&roster_path);
         // TRANSITION(plugin-identity): ids from the speaker's name become ids
         // from its UUID; the old one is kept to send as `previous_id`.
-        if roster.migrate(|uuid| new_id(&publisher, uuid)) {
+        // Saved when the bridge starts running.
+        let roster_unsaved = roster.migrate(|uuid| new_id(&publisher, uuid));
+        if roster_unsaved {
             info!("Speaker roster moved to ids from each speaker's UUID");
-            roster.save(&roster_path);
         }
         let not_answering = plugin_sdk_rs::NotAnswering::new(notices.clone(), "Sonos speaker")
             .with_remedy(
@@ -342,6 +357,7 @@ impl Bridge {
             notices,
             roster,
             roster_path,
+            roster_unsaved,
             topology: None,
             hidden: HashSet::new(),
             catalog: None,
@@ -392,6 +408,9 @@ impl Bridge {
         heartbeat.tick().await;
         zone_timer.tick().await;
         content_timer.tick().await;
+        if self.roster_unsaved {
+            self.save_roster().await;
+        }
         self.update_status().await;
 
         info!(
@@ -635,8 +654,20 @@ impl Bridge {
         self.declared_at.insert(uuid.to_string(), Instant::now());
     }
 
-    fn save_roster(&self) {
-        self.roster.save(&self.roster_path);
+    /// Write the roster; a failure is said and tried again each heartbeat
+    /// until it is kept.
+    async fn save_roster(&mut self) {
+        match self.roster.save(&self.roster_path).await {
+            Ok(()) => self.roster_unsaved = false,
+            Err(e) => {
+                warn!(
+                    path = %self.roster_path.display(),
+                    error = format!("{e:#}"),
+                    "Could not save the speaker roster; trying again in a minute"
+                );
+                self.roster_unsaved = true;
+            }
+        }
     }
 
     /// TRANSITION(plugin-identity): the id a speaker had before ids came from
@@ -697,19 +728,32 @@ impl Bridge {
             st.speakers.get_mut(&uuid).map(|entry| {
                 entry.speaker = speaker.clone();
                 entry.last_discovered_at = Instant::now();
-                let moved = entry
+                let subs_moved = entry
                     .subs
                     .as_ref()
                     .is_some_and(|s| s.host_port != host_port);
-                (moved, entry.hc_id.clone(), entry.room_name.clone())
+                (subs_moved, entry.hc_id.clone(), entry.room_name.clone())
             })
         };
-        if let Some((moved, hc_id, name)) = known {
+        if let Some((subs_moved, hc_id, name)) = known {
+            // The address it was last kept at, whether or not it has
+            // subscriptions: with the HTTP API off (or its port taken) there
+            // are none to compare, and a move must still reach the roster, or
+            // the next start probes the old address.
+            let hint_moved = self
+                .roster
+                .speakers
+                .get(&uuid)
+                .and_then(|k| k.host.as_deref())
+                != Some(host_port.as_str());
+            let moved = subs_moved || hint_moved;
             if moved {
                 // DHCP gave it a new address: same speaker (same UUID), same
                 // device id. Its subscriptions point at the old address.
                 info!(hc_id, host_port, "Speaker moved to a new address");
-                self.resubscribe(&uuid).await;
+                if subs_moved {
+                    self.resubscribe(&uuid).await;
+                }
                 self.roster.remember(
                     &uuid,
                     Known {
@@ -719,7 +763,7 @@ impl Bridge {
                         previous_id: None,
                     },
                 );
-                self.save_roster();
+                self.save_roster().await;
             }
             // **Say the declaration again when asked.** `rediscover_speakers`
             // is the button somebody presses when a speaker looks wrong in
@@ -824,7 +868,7 @@ impl Bridge {
                 previous_id: None,
             },
         );
-        self.save_roster();
+        self.save_roster().await;
         self.declare(&uuid).await;
 
         // Initial state poll so homeCore has state before the first GENA event.
@@ -856,6 +900,7 @@ impl Bridge {
             return;
         };
         let mut st = self.state.write().await;
+        let sids = st.sids.clone();
         let Some(entry) = st.speakers.get_mut(uuid) else {
             return;
         };
@@ -866,6 +911,7 @@ impl Bridge {
             speaker_host_port(&entry.speaker),
             uuid.to_string(),
             base,
+            &sids,
         ));
     }
 
@@ -950,6 +996,9 @@ impl Bridge {
     /// Ask every speaker for its whole state, all at once. Two misses in a row
     /// make a speaker offline; an answer brings it back.
     async fn heartbeat(&mut self) {
+        if self.roster_unsaved {
+            self.save_roster().await;
+        }
         // Discovery is continuous, so "none yet" is only worth reporting once
         // the plugin has been up long enough for a sweep to have happened —
         // the heartbeat is that cadence.
@@ -993,6 +1042,10 @@ impl Bridge {
         let mut topology_moved = false;
         for (uuid, answer) in answers {
             match answer {
+                // Bonded into another speaker since it was registered: it
+                // answers, but is not a speaker of its own. Online here, it
+                // went offline again at the topology read — every minute.
+                Ok(_) if self.hidden.contains(&uuid) => {}
                 Ok(state) => {
                     self.keep_polled(&uuid, state).await;
                     let was_offline = {
@@ -1284,7 +1337,7 @@ impl Bridge {
                 );
                 self.declare(uuid).await;
             }
-            self.save_roster();
+            self.save_roster().await;
             self.republish_schemas().await;
         }
         for leader in leaders {
@@ -1563,7 +1616,7 @@ impl Bridge {
         self.hc_to_uuid.remove(device_id);
         self.declared_at.remove(&uuid);
         self.roster.speakers.remove(&uuid);
-        self.save_roster();
+        self.save_roster().await;
         info!(device_id, "Speaker forgotten on request");
         if let Err(e) = self
             .publisher
@@ -1607,11 +1660,15 @@ impl Bridge {
     // ── homeCore command handling ─────────────────────────────────────────────
 
     async fn handle_command(&mut self, hc_id: String, cmd: Value) {
+        let action = cmd["action"].as_str().unwrap_or("").to_string();
         let Some(uuid) = self.hc_to_uuid.get(&hc_id).cloned() else {
-            warn!(hc_id, "Received command for unknown device");
+            // Known from before and not found since starting, or not ours:
+            // said, so the command doesn't wait on a result that never comes.
+            let why = self.unreachable(&hc_id);
+            let label = if action.is_empty() { "write" } else { &action };
+            self.report(&hc_id, label, Err(why)).await;
             return;
         };
-        let action = cmd["action"].as_str().unwrap_or("").to_string();
 
         // The group, made exactly the list — even with members that are
         // asleep, who are asked anyway and answer "no answer". Reported when
@@ -1634,6 +1691,18 @@ impl Bridge {
         };
         self.report(&hc_id, label, result.map_err(|e| format!("{e:#}")))
             .await;
+    }
+
+    /// Why a command to a speaker not found this run can't be carried out.
+    fn unreachable(&self, hc_id: &str) -> String {
+        match self
+            .roster
+            .uuid_of(hc_id)
+            .and_then(|u| self.roster.speakers.get(u))
+        {
+            Some(k) => format!("{} is not answering", k.name),
+            None => format!("unknown speaker {hc_id}"),
+        }
     }
 
     /// Carry a command out; what went wrong, in words, if it did.
@@ -1914,7 +1983,7 @@ pub fn members_of(cmd: &Value) -> Vec<String> {
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 /// Extract `"host:1400"` from a Speaker's device URL.
-fn speaker_host_port(speaker: &Speaker) -> String {
+pub(crate) fn speaker_host_port(speaker: &Speaker) -> String {
     let url = speaker.device().url();
     let host = url.host().unwrap_or("127.0.0.1");
     let port = url.port_u16().unwrap_or(1400);
@@ -2098,7 +2167,7 @@ mod not_answering_tests {
                 previous_id: None,
             },
         );
-        roster.save(&roster_path);
+        roster.save(&roster_path).await.unwrap();
 
         let notices = PluginNotices::test_instance();
         let mut b = Bridge::new(
@@ -2156,7 +2225,7 @@ mod not_answering_tests {
                 },
             );
         }
-        roster.save(&roster_path);
+        std::fs::write(&roster_path, serde_json::to_vec(&roster).unwrap()).unwrap();
         let b = Bridge::new(
             cfg,
             DevicePublisher::test_instance("plugin.sonos"),
@@ -2189,7 +2258,7 @@ mod not_answering_tests {
     /// the roster file on disk says so after one start.
     #[tokio::test]
     async fn ids_come_from_the_uuid_and_the_old_one_is_previous() {
-        let (b, dir) = bridge_with(
+        let (mut b, dir) = bridge_with(
             "ids",
             &SonosConfig::default(),
             &[
@@ -2219,7 +2288,11 @@ mod not_answering_tests {
             "sonos.rincon_347e5c3d12e401400"
         );
         assert_eq!(b.current_id("sonos_nowhere"), "sonos_nowhere");
-        // The migration was saved.
+        // The migration is saved as the bridge starts running (off the
+        // runtime threads), and again each heartbeat until it is.
+        assert!(b.roster_unsaved);
+        b.save_roster().await;
+        assert!(!b.roster_unsaved);
         let on_disk = Roster::load(&b.roster_path);
         assert_eq!(
             on_disk.speakers["RINCON_B8E9372A0C9A01400"]
@@ -2261,6 +2334,121 @@ mod not_answering_tests {
             "sonos.rincon_347e5c3d12e401400"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn entry(speaker: Speaker, uuid: &str, hc_id: &str, available: bool) -> SpeakerEntry {
+        SpeakerEntry {
+            speaker,
+            uuid: uuid.into(),
+            hc_id: hc_id.into(),
+            room_name: "Living Room".into(),
+            available,
+            missed: 0,
+            last_discovered_at: Instant::now(),
+            caps: Caps::default(),
+            last_error: None,
+            anchor: None,
+            schema: None,
+            last_state: None,
+            coordinator_uuid: None,
+            last_published: None,
+            subs: None,
+        }
+    }
+
+    /// A speaker bonded into a stereo pair (or made a surround) after it was
+    /// registered still answers a poll. It is part of another speaker now:
+    /// answering must not bring it back online, only for the topology to
+    /// take it offline again — every minute, for as long as it is bonded.
+    #[tokio::test]
+    async fn a_bonded_speaker_that_answers_stays_offline() {
+        let mut cfg = SonosConfig::default();
+        cfg.api.enabled = false;
+        let (mut b, dir) = bridge_with("bonded", &cfg, &[]);
+        // The topology can't be read this minute; the poll can.
+        let (speaker, _log) =
+            crate::fake::speaker("RINCON_SAT01400", |action, _| crate::fake::quiet(action)).await;
+        b.state.write().await.speakers.insert(
+            "RINCON_SAT01400".into(),
+            entry(speaker, "RINCON_SAT01400", "sonos.rincon_sat01400", false),
+        );
+        b.hidden.insert("RINCON_SAT01400".into());
+        b.heartbeat().await;
+        assert!(
+            !b.state.read().await.speakers["RINCON_SAT01400"].available,
+            "a bonded speaker came back online"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A speaker found at a new address with the HTTP API off (so with no
+    /// subscriptions to compare against) still has its new address kept, on
+    /// disk: the next start looks for it there, not at the old one.
+    #[tokio::test]
+    async fn a_move_is_kept_without_subscriptions() {
+        let mut cfg = SonosConfig::default();
+        cfg.api.enabled = false;
+        let uuid = "RINCON_MOVED01400";
+        let (mut b, dir) = bridge_with("moved", &cfg, &[(uuid, "sonos.rincon_moved01400", "Den")]);
+        b.roster.speakers.get_mut(uuid).unwrap().host = Some("10.9.9.9:1400".into());
+        let (speaker, _log) =
+            crate::fake::speaker(uuid, |action, _| crate::fake::quiet(action)).await;
+        let now_at = speaker_host_port(&speaker);
+        b.state.write().await.speakers.insert(
+            uuid.into(),
+            entry(speaker.clone(), uuid, "sonos.rincon_moved01400", true),
+        );
+        b.handle_discovered(speaker).await;
+        assert_eq!(
+            b.roster.speakers[uuid].host.as_deref(),
+            Some(now_at.as_str())
+        );
+        assert_eq!(Bridge::last_known_hosts(&b.roster_path), vec![now_at]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A command to a speaker known from before that has not been found
+    /// since starting is answered — "not answering" — rather than dropped,
+    /// which left core waiting for a result that never came.
+    #[tokio::test]
+    async fn a_command_to_a_speaker_not_found_is_answered() {
+        let (b, dir) = bridge_with(
+            "absent-cmd",
+            &SonosConfig::default(),
+            &[("RINCON_TEST01400", "sonos_kitchen", "Kitchen")],
+        );
+        let why = b.unreachable("sonos.rincon_test01400");
+        assert_eq!(why, "Kitchen is not answering");
+        assert_eq!(error_code(&why), "no_answer");
+        let why = b.unreachable("sonos.rincon_nobody");
+        assert_eq!(error_code(&why), "not_found");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The API bound to one address and no callback host: the speakers call
+    /// back to that address. 127.0.0.1 there reached nothing at all — the
+    /// API isn't listening on loopback — and no notice said so.
+    #[test]
+    fn the_callback_goes_to_the_address_the_api_listens_on() {
+        let mut api = crate::config::ApiConfig {
+            host: "192.168.1.10".into(),
+            port: 5005,
+            ..Default::default()
+        };
+        assert_eq!(
+            callback_base(&api).as_deref(),
+            Some("http://192.168.1.10:5005")
+        );
+        api.callback_host = Some("10.0.0.2".into());
+        assert_eq!(callback_base(&api).as_deref(), Some("http://10.0.0.2:5005"));
+        api.callback_host = None;
+        api.host = "0.0.0.0".into();
+        assert_eq!(
+            callback_base(&api).as_deref(),
+            Some("http://127.0.0.1:5005")
+        );
+        api.enabled = false;
+        assert_eq!(callback_base(&api), None);
     }
 }
 

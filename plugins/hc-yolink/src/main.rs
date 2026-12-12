@@ -5,6 +5,8 @@ mod config;
 mod devices;
 mod schema;
 mod state;
+#[cfg(test)]
+mod testing;
 mod yolink;
 
 use anyhow::Result;
@@ -56,6 +58,8 @@ fn init_logging(
         #[serde(default)]
         logging: plugin_sdk_rs::logging::LoggingConfig,
     }
+    // Only the log settings, before logging exists: a config that can't be
+    // read here is reported by `Config::load` right after, with logging up.
     let bootstrap: Bootstrap = std::fs::read_to_string(config_path)
         .ok()
         .and_then(|s| toml::from_str(&s).ok())
@@ -195,8 +199,12 @@ async fn run(
                  (a UAID and Secret Key).",
             ),
         );
-        let _ = sdk_task.await;
-        return Ok(());
+        // The SDK loop only ends on a failure; say it and exit, so homeCore
+        // restarts the plugin.
+        if let Err(e) = sdk_task.await {
+            error!(error = %e, "SDK task ended abnormally");
+        }
+        anyhow::bail!("the connection to homeCore ended");
     };
 
     if ep.client_id.trim().is_empty() || ep.client_secret.trim().is_empty() {

@@ -430,10 +430,13 @@ async fn run_action(
             let raw =
                 string_param(cmd, &["key", "name"]).ok_or_else(|| anyhow!("key requires 'key'"))?;
             let key = resolve_key(&raw, ctx)?;
-            if let Some(ms) = cmd.get("hold_ms").and_then(Value::as_u64) {
-                let ms = bounded_hold(ms);
+            if let Some(ms) = hold_ms(cmd)? {
+                refuse_tracked_hold(&key, "hold")?;
                 client.key_hold(&key, Duration::from_millis(ms)).await?;
                 return Ok(json!({ "held": key, "hold_ms": ms }));
+            }
+            if is_tracked_key(&key) {
+                return press_tracked(client, &key, cmd, ctx).await;
             }
             press_repeated(client, &key, cmd).await
         }
@@ -441,12 +444,10 @@ async fn run_action(
             let raw = string_param(cmd, &["key", "name"])
                 .ok_or_else(|| anyhow!("key_hold requires 'key'"))?;
             let key = resolve_key(&raw, ctx)?;
-            let hold = cmd
-                .get("hold_ms")
-                .and_then(Value::as_u64)
-                .map(bounded_hold)
+            let hold = hold_ms(cmd)?
                 .map(Duration::from_millis)
                 .unwrap_or(ctx.default_hold);
+            refuse_tracked_hold(&key, "hold")?;
             client.key_hold(&key, hold).await?;
             Ok(json!({ "held": key, "hold_ms": hold.as_millis() as u64 }))
         }
@@ -454,6 +455,7 @@ async fn run_action(
             let raw = string_param(cmd, &["key", "name"])
                 .ok_or_else(|| anyhow!("key_down requires 'key'"))?;
             let key = resolve_key(&raw, ctx)?;
+            refuse_tracked_hold(&key, "key_down")?;
             client.keydown(&key).await?;
             Ok(json!({ "keydown": key }))
         }
@@ -461,6 +463,7 @@ async fn run_action(
             let raw = string_param(cmd, &["key", "name"])
                 .ok_or_else(|| anyhow!("key_up requires 'key'"))?;
             let key = resolve_key(&raw, ctx)?;
+            refuse_tracked_hold(&key, "key_up")?;
             client.keyup(&key).await?;
             Ok(json!({ "keyup": key }))
         }
@@ -521,6 +524,100 @@ fn resolve_key(raw: &str, ctx: &CommandContext<'_>) -> Result<String> {
 
 fn bounded_hold(ms: u64) -> u64 {
     ms.clamp(50, MAX_HOLD_MS)
+}
+
+/// The most presses one command sends.
+pub const MAX_COUNT: u64 = 100;
+
+/// A number from a command: a JSON number, or a string holding one (a rule
+/// built from text). `None` when absent; an error for anything else, so a
+/// value the caller sent is never silently replaced by the default.
+fn number_param(cmd: &Value, names: &[&'static str]) -> Result<Option<(&'static str, f64)>> {
+    let Some((name, v)) = names
+        .iter()
+        .find_map(|n| cmd.get(*n).filter(|v| !v.is_null()).map(|v| (*n, v)))
+    else {
+        return Ok(None);
+    };
+    let n = match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    match n {
+        Some(n) if n.is_finite() => Ok(Some((name, n))),
+        _ => bail!("'{name}' must be a number, not {v}"),
+    }
+}
+
+/// How many times to press: a whole number from 1 to [`MAX_COUNT`] (`2.0`
+/// is 2). A fraction, zero or a negative is refused rather than read as 1.
+fn press_count(cmd: &Value) -> Result<u64> {
+    let Some((name, n)) = number_param(cmd, &["count", "repeat"])? else {
+        return Ok(1);
+    };
+    if n.fract() != 0.0 || !(1.0..=MAX_COUNT as f64).contains(&n) {
+        bail!("'{name}' must be a whole number from 1 to {MAX_COUNT}, not {n}");
+    }
+    Ok(n as u64)
+}
+
+/// How long to hold, in ms, when the command says: any number not below 0,
+/// rounded to the ms and kept within 50 ms – [`MAX_HOLD_MS`] (the result
+/// says what was used). A negative is refused.
+fn hold_ms(cmd: &Value) -> Result<Option<u64>> {
+    let Some((name, n)) = number_param(cmd, &["hold_ms"])? else {
+        return Ok(None);
+    };
+    if n < 0.0 {
+        bail!("'{name}' must not be negative, not {n}");
+    }
+    Ok(Some(bounded_hold(n.round().min(u64::MAX as f64) as u64)))
+}
+
+/// Keys whose press changes what the plugin keeps track of — mute, which
+/// ECP cannot read back, and power — so a raw press must go through the
+/// same accounting as the named action.
+fn is_tracked_key(key: &str) -> bool {
+    matches!(key, "VolumeMute" | "PowerOff" | "PowerOn" | "Power")
+}
+
+/// A raw press of a tracked key, kept in step with the tracked state: a
+/// VolumeMute or Power press flips it once per press, PowerOff is off, and
+/// PowerOn is the full power-on (waking it, and waiting for it).
+async fn press_tracked(
+    client: &EcpClient,
+    key: &str,
+    cmd: &Value,
+    ctx: &CommandContext<'_>,
+) -> Result<Value> {
+    if key == "PowerOn" {
+        press_count(cmd)?;
+        return power_on(client, ctx).await;
+    }
+    let mut out = press_repeated(client, key, cmd).await?;
+    let odd = out["count"].as_u64().unwrap_or(1) % 2 == 1;
+    match key {
+        "VolumeMute" => out["muted"] = json!(ctx.muted != odd),
+        "PowerOff" => ctx.powered.store(false, Relaxed),
+        "Power" if odd => ctx.powered.store(!ctx.powered.load(Relaxed), Relaxed),
+        _ => {}
+    }
+    Ok(out)
+}
+
+/// Holding or half-pressing a tracked key would leave the tracked state
+/// guessing: refused, naming what to use instead.
+fn refuse_tracked_hold(key: &str, how: &str) -> Result<()> {
+    if is_tracked_key(key) {
+        let instead = if key == "VolumeMute" {
+            "mute or set_mute"
+        } else {
+            "power_on, power_off or power_toggle"
+        };
+        bail!("{key} cannot be sent as a {how}: use {instead}, or press it");
+    }
+    Ok(())
 }
 
 /// Wait for the Roku to say it is on, then a moment more for its home screen.
@@ -592,12 +689,7 @@ async fn power_on(client: &EcpClient, ctx: &CommandContext<'_>) -> Result<Value>
 /// redraws, so a burst of ten `Down`s sent back-to-back typically moves
 /// the cursor five or six rows.
 async fn press_repeated(client: &EcpClient, key: &str, cmd: &Value) -> Result<Value> {
-    let count = cmd
-        .get("count")
-        .or_else(|| cmd.get("repeat"))
-        .and_then(Value::as_u64)
-        .unwrap_or(1)
-        .clamp(1, 100);
+    let count = press_count(cmd)?;
     for i in 0..count {
         client.keypress(key).await?;
         if i + 1 < count {
@@ -1324,6 +1416,88 @@ mod http_tests {
         .unwrap();
         assert_eq!(paths(&log).len(), 3);
         assert!(paths(&log).iter().all(|p| p == "/keypress/VolumeUp"));
+    }
+
+    /// A raw VolumeMute is counted like `mute`: one press flips the tracked
+    /// mute, two leave it; PowerOff as a key is off; holding or half-pressing
+    /// them is refused before anything is sent.
+    #[tokio::test]
+    async fn raw_mute_and_power_keys_keep_the_tracked_state() {
+        let apps = apps_fixture();
+        let (client, log) = stub(3, 200, "").await;
+        let r = execute(&client, &json!({"key": "VolumeMute"}), &ctx(&apps, "idle"))
+            .await
+            .unwrap();
+        assert_eq!(r["muted"], json!(true));
+        let r = execute(
+            &client,
+            &json!({"action": "key", "key": "mute", "count": 2}),
+            &ctx(&apps, "idle"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r["muted"], json!(false));
+        assert_eq!(paths(&log).len(), 3);
+
+        let (client, log) = stub(1, 200, "").await;
+        let c = ctx(&apps, "idle");
+        execute(&client, &json!({"action": "key", "key": "PowerOff"}), &c)
+            .await
+            .unwrap();
+        assert!(!c.powered.load(Relaxed));
+        assert_eq!(paths(&log), vec!["/keypress/PowerOff"]);
+
+        let (client, log) = stub(0, 200, "").await;
+        for cmd in [
+            json!({"action": "key_hold", "key": "VolumeMute"}),
+            json!({"action": "key", "key": "PowerOff", "hold_ms": 500}),
+            json!({"action": "key_down", "key": "Power"}),
+        ] {
+            let e = execute(&client, &cmd, &ctx(&apps, "idle"))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("cannot be sent"), "{e}");
+        }
+        assert!(paths(&log).is_empty());
+    }
+
+    /// A count or hold the caller sent is used or refused, never quietly
+    /// replaced: `2.0` is 2 and a string "3" is 3, a fractional or zero
+    /// count is an error, a fractional hold is rounded.
+    #[tokio::test]
+    async fn counts_and_holds_are_read_or_refused() {
+        assert_eq!(press_count(&json!({"count": 2.0})).unwrap(), 2);
+        assert_eq!(press_count(&json!({"repeat": "3"})).unwrap(), 3);
+        assert_eq!(press_count(&json!({})).unwrap(), 1);
+        for bad in [
+            json!(1.5),
+            json!(0),
+            json!(-2),
+            json!(101),
+            json!("x"),
+            json!(true),
+        ] {
+            assert!(press_count(&json!({ "count": bad })).is_err(), "{bad}");
+        }
+        assert_eq!(hold_ms(&json!({"hold_ms": 300.7})).unwrap(), Some(301));
+        assert_eq!(
+            hold_ms(&json!({"hold_ms": 1e12})).unwrap(),
+            Some(MAX_HOLD_MS)
+        );
+        assert!(hold_ms(&json!({"hold_ms": -1})).is_err());
+        assert!(hold_ms(&json!({"hold_ms": "long"})).is_err());
+
+        let (client, log) = stub(0, 200, "").await;
+        let apps = apps_fixture();
+        assert!(execute(
+            &client,
+            &json!({"action": "volume_up", "count": 2.5}),
+            &ctx(&apps, "idle")
+        )
+        .await
+        .is_err());
+        assert!(paths(&log).is_empty());
     }
 
     /// An unknown action must fail loudly. Silently succeeding would let

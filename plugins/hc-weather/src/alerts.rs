@@ -4,7 +4,7 @@
 //! (`api.weather.gov`, by point); in Europe from MeteoAlarm (by country feed,
 //! then the region the location names). Each becomes a homeCore alert on the
 //! location's device, said again in full on every poll: one the service stops
-//! listing, or that has expired, clears by itself.
+//! listing, or whose end has passed, clears by itself.
 //!
 //! Three kinds, by what the service calls it: a **warning** (act now), a
 //! **watch** (be ready) and an **advisory** or statement (worth knowing).
@@ -69,6 +69,7 @@ pub fn alert_kinds() -> Vec<PluginAlertKind> {
             ),
             severity: AlertSeverity::Error,
             default_on: true,
+            notify_by_default: false,
         },
         PluginAlertKind {
             topic: WATCH.into(),
@@ -76,6 +77,7 @@ pub fn alert_kinds() -> Vec<PluginAlertKind> {
             description: Some("Conditions are right for something dangerous; be ready.".into()),
             severity: AlertSeverity::Warning,
             default_on: true,
+            notify_by_default: false,
         },
         PluginAlertKind {
             topic: ADVISORY.into(),
@@ -87,19 +89,18 @@ pub fn alert_kinds() -> Vec<PluginAlertKind> {
             ),
             severity: AlertSeverity::Info,
             default_on: false,
+            notify_by_default: false,
         },
     ]
 }
 
+/// Whether the hazard is over. `ends` is when the hazard ends; `expires` is
+/// only when the message does, and the NWS lets a long warning's message
+/// expire hours before the hazard ends, replacing it before then. Taking
+/// `expires` as the end dropped a winter storm warning mid-storm whenever the
+/// next update was late. So `ends` when there is one, `expires` only without.
 fn ended(p: &Value, now: DateTime<Utc>) -> bool {
-    // `ends` is when the hazard ends; `expires` when the message does.
-    // Either in the past means it is over.
-    ["ends", "expires"].iter().any(|k| {
-        p[*k]
-            .as_str()
-            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-            .is_some_and(|t| t < now)
-    })
+    time_of(p, &["ends", "expires"]).is_some_and(|t| t < now)
 }
 
 /// The level of an NWS event: by its name first, since that is what the
@@ -185,22 +186,52 @@ fn meteoalarm_level(info: &Value) -> u8 {
     }
 }
 
+/// The identifiers a CAP message's `references` names: the messages it
+/// updates or cancels. CAP writes them as `sender,identifier,sent` triples
+/// separated by spaces; a list of such strings is read the same way.
+fn cap_references(a: &Value) -> Vec<&str> {
+    let texts: Vec<&str> = match &a["references"] {
+        Value::String(s) => vec![s.as_str()],
+        Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    };
+    texts
+        .into_iter()
+        .flat_map(str::split_whitespace)
+        .filter_map(|triple| triple.split(',').nth(1))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .collect()
+}
+
 /// One country's MeteoAlarm feed, as warnings for one region: `area` is the
 /// region's code (EMMA_ID such as "DE804", or the service's own cell id) or
 /// part of its name ("Nordfriesland"). The feed has no shapes to place a
 /// point in, so a region has to be named.
+///
+/// An update or a cancellation names the message it replaces in
+/// `references`. The feed can list both for a while, so a message some other
+/// one names is left out: otherwise a cancelled warning stayed raised beside
+/// its cancellation, and an updated one was raised twice.
 pub fn parse_meteoalarm(v: &Value, area: &str, now: DateTime<Utc>) -> Vec<WxAlert> {
     let want = area.trim().to_lowercase();
     if want.is_empty() {
         return Vec::new();
     }
-    let mut out: Vec<WxAlert> = v["warnings"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let warnings = v["warnings"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let replaced: std::collections::HashSet<&str> = warnings
+        .iter()
+        .flat_map(|w| cap_references(&w["alert"]))
+        .collect();
+    let mut out: Vec<WxAlert> = warnings
+        .iter()
         .filter_map(|w| {
             let a = &w["alert"];
-            if a["msgType"].as_str() == Some("Cancel") {
+            if a["msgType"].as_str() == Some("Cancel")
+                || a["identifier"]
+                    .as_str()
+                    .is_some_and(|id| replaced.contains(id))
+            {
                 return None;
             }
             let infos = a["info"].as_array()?;
@@ -303,6 +334,31 @@ mod tests {
         assert!(parse_nws(&nws(), at("2026-11-10T00:00:00Z")).is_empty());
     }
 
+    /// The NWS lets a long warning's message expire before the hazard ends,
+    /// and replaces it before then. A late update dropped the warning
+    /// mid-storm, and raised it again when the update came.
+    #[test]
+    fn a_warning_lasts_until_it_ends_not_until_its_message_expires() {
+        let now = at("2026-11-01T17:00:00Z");
+        let mut v = nws();
+        let p = &mut v["features"][0]["properties"];
+        p["expires"] = json!("2026-11-01T16:00:00Z");
+        p["ends"] = json!("2026-11-01T20:00:00Z");
+        let id = p["id"].as_str().unwrap().to_string();
+        let a = parse_nws(&v, now);
+        let w = a.iter().find(|w| w.id == id).expect("still on");
+        assert_eq!(w.until, Some(at("2026-11-01T20:00:00Z")));
+
+        // With no end given, the message's expiry is all there is.
+        v["features"][0]["properties"]["ends"] = Value::Null;
+        assert!(parse_nws(&v, now).iter().all(|w| w.id != id));
+        // And an end that has passed is over, however long the message runs.
+        let p = &mut v["features"][0]["properties"];
+        p["expires"] = json!("2026-11-02T00:00:00Z");
+        p["ends"] = json!("2026-11-01T16:30:00Z");
+        assert!(parse_nws(&v, now).iter().all(|w| w.id != id));
+    }
+
     #[test]
     fn none_is_none() {
         let v: Value = serde_json::from_str(include_str!("fixtures/nws_none.json")).unwrap();
@@ -380,6 +436,49 @@ mod tests {
         assert_eq!(by_name, by_code);
         assert!(parse_meteoalarm(&meteoalarm(), "", now).is_empty());
         assert!(parse_meteoalarm(&meteoalarm(), "Nowhere", now).is_empty());
+    }
+
+    /// A cancellation or update names the message it replaces; the feed
+    /// listing both raised the old one still (or twice).
+    #[test]
+    fn meteoalarm_a_message_another_replaces_is_gone() {
+        let now = at("2026-10-27T12:00:00Z");
+        let mut v = meteoalarm();
+        let before = parse_meteoalarm(&v, "DE106", now);
+        assert_eq!(before.len(), 1);
+        let old = before[0].id.clone();
+        let warnings = v["warnings"].as_array_mut().unwrap();
+        let mut cancel = warnings
+            .iter()
+            .find(|w| w["alert"]["identifier"] == json!(old))
+            .unwrap()
+            .clone();
+        cancel["alert"]["identifier"] = json!("2.49.0.0.276.0.DWD.cancel-1");
+        cancel["alert"]["msgType"] = json!("Cancel");
+        cancel["alert"]["references"] =
+            json!(format!("opendata@dwd.de,{old},2026-10-27T17:26:00+01:00"));
+        warnings.push(cancel);
+        assert!(parse_meteoalarm(&v, "DE106", now).is_empty(), "cancelled");
+
+        // An update replaces it: one warning, the update's.
+        let warnings = v["warnings"].as_array_mut().unwrap();
+        let last = warnings.last_mut().unwrap();
+        last["alert"]["msgType"] = json!("Update");
+        last["alert"]["identifier"] = json!("2.49.0.0.276.0.DWD.update-1");
+        let after = parse_meteoalarm(&v, "DE106", now);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].id, "2.49.0.0.276.0.DWD.update-1");
+    }
+
+    #[test]
+    fn cap_references_name_identifiers() {
+        let a = json!({"references": "s1,id-1,2026-01-01T00:00:00Z s2,id-2,2026-01-01T00:00:00Z"});
+        assert_eq!(cap_references(&a), vec!["id-1", "id-2"]);
+        assert!(cap_references(&json!({})).is_empty());
+        assert_eq!(
+            cap_references(&json!({"references": ["s,id-3,t"]})),
+            vec!["id-3"]
+        );
     }
 
     #[test]

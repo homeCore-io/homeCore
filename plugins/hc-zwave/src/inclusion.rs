@@ -11,7 +11,8 @@
 //! which go to zwave-js (`node.set_name` / `node.set_location`) and so to
 //! homeCore's registration. With `replace_device_id`, the same flow replaces a
 //! failed node: the new device takes its node id, so its homeCore device —
-//! room, history, automations — carries on.
+//! room, history, automations — carries on. A replacement is secured with S2
+//! (S0 if the device it replaces had only S0): see [`replace_strategy`].
 //!
 //! The DSK zwave-js shows is only known *after* the keys are granted (it comes
 //! from the key exchange), so the PIN is asked for before it — exactly what
@@ -42,7 +43,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio::time::Instant;
-use tracing::{debug, info};
+use tracing::{info, warn};
 
 /// How long the controller listens for a device to add.
 pub const INCLUSION_WINDOW: Duration = Duration::from_secs(240);
@@ -279,39 +280,126 @@ pub fn valid_pin(pin: &str) -> bool {
 /// Wait for a `respond`, or a cancel. `None` on cancel.
 async fn answer_or_cancel(ctx: &StreamContext) -> Option<Value> {
     tokio::select! {
-        r = ctx.await_respond() => r.ok(),
+        r = ctx.await_respond() => match r {
+            Ok(v) => Some(v),
+            Err(e) => {
+                warn!(error = %e, "The answer to a step could not be read; stopping");
+                None
+            }
+        },
         _ = ctx.wait_canceled() => None,
     }
 }
 
-async fn stop_inclusion(s: &Shared) {
-    let _ = s
+/// Tell the controller to stop listening (`controller.stop_inclusion`, …).
+/// A refusal is logged and said on the stream as a warning, so a controller
+/// left listening is not a secret.
+async fn stop(ctx: &StreamContext, s: &Shared, command: &str, doing: &str) {
+    if let Err(e) = s
         .client
-        .request(
-            json!({ "command": "controller.stop_inclusion" }),
-            Duration::from_secs(10),
-        )
-        .await;
+        .request(json!({ "command": command }), Duration::from_secs(10))
+        .await
+    {
+        warn!(command, error = %e, "The controller was not told to stop");
+        if let Err(e2) = ctx
+            .warning(
+                format!("The controller may still be {doing}: it was not told to stop ({e})"),
+                None,
+            )
+            .await
+        {
+            warn!(error = %e2, "Could not say so on the stream");
+        }
+    }
+}
+
+async fn stop_inclusion(ctx: &StreamContext, s: &Shared) {
+    stop(
+        ctx,
+        s,
+        "controller.stop_inclusion",
+        "listening for a device",
+    )
+    .await;
+}
+
+/// The connection to Z-Wave JS went while a stream waited on its events,
+/// which then stop coming with no word. Said at once, instead of waiting
+/// out the action's whole time.
+const LOST: &str = "The connection to Z-Wave JS was lost, so this can't be followed any \
+                    further. The plugin page shows the network as it is once the \
+                    connection is back.";
+
+/// zwave-js `InclusionStrategy` numbers.
+const STRATEGY_DEFAULT: u8 = 0;
+const STRATEGY_S0: u8 = 3;
+const STRATEGY_S2: u8 = 4;
+
+/// The strategy for replacing a failed node.
+///
+/// `controller.replace_failed_node` takes only Insecure, Security_S0 or
+/// Security_S2 (zwave-js `ReplaceNodeOptions`); Default (0) is an inclusion
+/// strategy only, and a replacement started with it was bootstrapped with no
+/// security at all — a lock replaced that way could not be locked. So:
+///
+/// - **S2** (4) by default. A replacement with S2 asks for its keys (and the
+///   PIN) as an inclusion does, and the screen already answers that; a
+///   device that has no S2 is added without it, as Default would.
+/// - **S0** (3) when the node it replaces had S0 and no S2 — an old lock
+///   whose replacement is the same model. S2 would add it with no security,
+///   since only Default falls back from S2 to S0.
+fn replace_strategy(old: Option<&NodeState>) -> u8 {
+    let Some(old) = old else {
+        return STRATEGY_S2;
+    };
+    let has_cc = |cc: u32| old.values.iter().any(|v| v.command_class == cc);
+    let s0_only = match old.highest_security_class {
+        Some(7) => true,
+        Some(0..=2) => false,
+        // Unknown: by the security command classes it had values for.
+        _ => has_cc(152) && !has_cc(159),
+    };
+    if s0_only {
+        STRATEGY_S0
+    } else {
+        STRATEGY_S2
+    }
+}
+
+/// The command that starts it: inclusion, or the replacement of the failed
+/// device `replace_device_id` names — which must be one of this network's,
+/// or nothing starts (an ordinary inclusion in its place would add a device
+/// and leave the failed one as it was).
+fn inclusion_start(s: &Shared, params: &Value) -> Result<Value, String> {
+    let replace = params
+        .get("replace_device_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty());
+    Ok(match replace {
+        Some(id) => {
+            let node_id = s
+                .node_of(id)
+                .ok_or_else(|| format!("{id} is not one of this Z-Wave network's devices"))?;
+            json!({
+                "command": "controller.replace_failed_node",
+                "nodeId": node_id,
+                "options": { "strategy": replace_strategy(s.node(node_id).as_ref()) },
+            })
+        }
+        None => json!({
+            "command": "controller.begin_inclusion",
+            "options": { "strategy": STRATEGY_DEFAULT },
+        }),
+    })
 }
 
 /// Streaming handler: add a device (or replace a failed one).
 async fn include_node(ctx: StreamContext, params: Value, s: Arc<Shared>) -> Result<()> {
-    let replace = params
-        .get("replace_device_id")
-        .and_then(Value::as_str)
-        .and_then(|id| s.node_of(id));
-    let mut events = s.events.subscribe();
-    let start = match replace {
-        Some(node_id) => json!({
-            "command": "controller.replace_failed_node",
-            "nodeId": node_id,
-            "options": { "strategy": 0 },
-        }),
-        None => json!({
-            "command": "controller.begin_inclusion",
-            "options": { "strategy": 0 },
-        }),
+    let start = match inclusion_start(&s, &params) {
+        Ok(start) => start,
+        Err(e) => return ctx.error(e).await,
     };
+    let mut events = s.events.subscribe();
     match s.client.request(start, Duration::from_secs(30)).await {
         Ok(r) if r.get("success").and_then(Value::as_bool) == Some(false) => {
             return ctx
@@ -341,17 +429,26 @@ async fn include_node(ctx: StreamContext, params: Value, s: Arc<Shared>) -> Resu
         tokio::select! {
             biased;
             _ = ctx.wait_canceled() => {
-                stop_inclusion(&s).await;
+                stop_inclusion(&ctx, &s).await;
                 return ctx.canceled().await;
             }
             _ = tokio::time::sleep_until(deadline), if added.is_none() => {
-                stop_inclusion(&s).await;
+                stop_inclusion(&ctx, &s).await;
                 return ctx.error("No device was found in 4 minutes. Put it in pairing mode near the controller and try again.").await;
+            }
+            _ = s.client.lost() => {
+                return ctx.error(match added {
+                    Some(n) => format!("{LOST} Node {n} was added; it is published once its interview is done."),
+                    None => LOST.to_string(),
+                }).await;
             }
             ev = events.recv() => {
                 let ev = match ev {
                     Ok(ev) => ev,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                        warn!(missed, "Adding a device: some of the controller's news was missed");
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Closed) => {
                         return ctx.error("The plugin stopped listening to the controller").await;
                     }
@@ -389,7 +486,7 @@ async fn include_node(ctx: StreamContext, params: Value, s: Arc<Shared>) -> Resu
                         )
                         .await?;
                         let Some(resp) = answer_or_cancel(&ctx).await else {
-                            stop_inclusion(&s).await;
+                            stop_inclusion(&ctx, &s).await;
                             return ctx.canceled().await;
                         };
                         let answer = resp.get("grant").and_then(Value::as_str).unwrap_or("strongest");
@@ -398,7 +495,7 @@ async fn include_node(ctx: StreamContext, params: Value, s: Arc<Shared>) -> Resu
                             match resp.get("pin").and_then(Value::as_str).map(str::trim) {
                                 Some(p) if valid_pin(p) => pin = Some(p.to_string()),
                                 _ => {
-                                    stop_inclusion(&s).await;
+                                    stop_inclusion(&ctx, &s).await;
                                     return ctx.error("The PIN is the five digits printed first on the device's label").await;
                                 }
                             }
@@ -435,7 +532,7 @@ async fn include_node(ctx: StreamContext, params: Value, s: Arc<Shared>) -> Resu
                                 )
                                 .await?;
                                 let Some(resp) = answer_or_cancel(&ctx).await else {
-                                    stop_inclusion(&s).await;
+                                    stop_inclusion(&ctx, &s).await;
                                     return ctx.canceled().await;
                                 };
                                 resp.get("pin").and_then(Value::as_str).unwrap_or_default().trim().to_string()
@@ -480,7 +577,8 @@ async fn include_node(ctx: StreamContext, params: Value, s: Arc<Shared>) -> Resu
                         ctx.progress(Some(35), Some("interview"), Some(&interview_line(node_id, model.as_deref(), security.as_deref(), "starting"))).await?;
                     }
                     ControllerEvent::InterviewStage { node_id, stage } if Some(node_id) == added => {
-                        // What it is becomes known as the interview goes.
+                        // What it is becomes known as the interview goes. Only
+                        // words on the screen: a failed read leaves them out.
                         if model.is_none() {
                             if let Ok(r) = s
                                 .client
@@ -608,7 +706,12 @@ async fn name_step(
         }
     }
     if let Err(e) = bridge::refresh_node(s, node_id).await {
-        debug!(node_id, error = %e, "Could not read the new node back");
+        warn!(node_id, error = %e, "Could not read the new node back");
+        ctx.warning(
+            format!("Its name and room may not show in homeCore until it next reports: {e}"),
+            None,
+        )
+        .await?;
     }
     ctx.complete(json!({
         "nodes_added": [node_id],
@@ -638,14 +741,13 @@ async fn exclude_node(ctx: StreamContext, _params: Value, s: Arc<Shared>) -> Res
         Ok(_) => {}
         Err(e) => return ctx.error(e.message).await,
     }
-    let stop = |s: Arc<Shared>| async move {
-        let _ = s
-            .client
-            .request(
-                json!({ "command": "controller.stop_exclusion" }),
-                Duration::from_secs(10),
-            )
-            .await;
+    let stop_exclusion = || {
+        stop(
+            &ctx,
+            &s,
+            "controller.stop_exclusion",
+            "listening for a device to remove",
+        )
     };
     ctx.progress(
         Some(5),
@@ -658,17 +760,21 @@ async fn exclude_node(ctx: StreamContext, _params: Value, s: Arc<Shared>) -> Res
         tokio::select! {
             biased;
             _ = ctx.wait_canceled() => {
-                stop(s.clone()).await;
+                stop_exclusion().await;
                 return ctx.canceled().await;
             }
             _ = tokio::time::sleep_until(deadline) => {
-                stop(s.clone()).await;
+                stop_exclusion().await;
                 return ctx.error("Nothing was removed in a minute. Press the device's pairing button while this is waiting.").await;
             }
+            _ = s.client.lost() => return ctx.error(LOST).await,
             ev = events.recv() => {
                 let ev = match ev {
                     Ok(ev) => ev,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                        warn!(missed, "Removing a device: some of the controller's news was missed");
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Closed) => return ctx.error("The plugin stopped listening to the controller").await,
                 };
                 match ev {
@@ -720,14 +826,47 @@ async fn rebuild_routes(ctx: StreamContext, _params: Value, s: Arc<Shared>) -> R
         tokio::select! {
             biased;
             _ = ctx.wait_canceled() => {
-                let _ = s.client.request(json!({ "command": "controller.stop_rebuilding_routes" }), Duration::from_secs(10)).await;
-                s.net().rebuilding = false;
+                match s.client.request(json!({ "command": "controller.stop_rebuilding_routes" }), Duration::from_secs(10)).await {
+                    Ok(_) => s.net().rebuilding = false,
+                    // Still rebuilding, as far as anyone knows: the page
+                    // keeps saying so.
+                    Err(e) => {
+                        warn!(error = %e, "The controller was not told to stop rebuilding routes");
+                        ctx.warning(format!("The controller may still be rebuilding routes: it was not told to stop ({e})"), None).await?;
+                    }
+                }
                 return ctx.canceled().await;
+            }
+            // It used to wait out the action's 30 minutes for events that
+            // stopped with the connection.
+            _ = s.client.lost() => {
+                return ctx.error(format!("{LOST} The controller may still be rebuilding routes.")).await;
             }
             ev = events.recv() => {
                 let ev = match ev {
                     Ok(ev) => ev,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                        warn!(missed, "Rebuilding routes: some progress was missed");
+                        // The end may have been among what was missed; the
+                        // network's own record of it is not.
+                        let (rebuilding, progress) = {
+                            let net = s.net();
+                            (net.rebuilding, net.rebuild_progress.clone())
+                        };
+                        if !rebuilding {
+                            let result = json!(progress);
+                            let counts = |state: &str| progress.values().filter(|v| *v == state).count();
+                            return ctx
+                                .complete(json!({
+                                    "done": counts("done"),
+                                    "failed": counts("failed"),
+                                    "skipped": counts("skipped"),
+                                    "result": result,
+                                }))
+                                .await;
+                        }
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Closed) => return ctx.error("The plugin stopped listening to the controller").await,
                 };
                 match ev {
@@ -862,6 +1001,105 @@ mod tests {
             }
             other => panic!("expected InterviewFailed, got {other:?}"),
         }
+    }
+
+    fn shared() -> Arc<Shared> {
+        let dir = std::env::temp_dir().join(format!("hc-zwave-incl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("plugin.zwave.toml");
+        Shared::new(
+            toml::from_str("").unwrap(),
+            config_path.to_str().unwrap(),
+            plugin_sdk_rs::DevicePublisher::test_instance("plugin.zwave"),
+            plugin_sdk_rs::PluginNotices::test_instance(),
+        )
+    }
+
+    /// "Replace that failed device" with an id that is not one of this
+    /// copy's devices (another copy's `zwave-2.5`, a typo) used to start an
+    /// ordinary inclusion: a new device added, and the failed one left where
+    /// it was. It is refused, and nothing is started.
+    #[test]
+    fn replacing_a_device_that_is_not_this_networks_is_refused() {
+        let s = shared();
+        assert_eq!(
+            inclusion_start(&s, &json!({}))
+                .unwrap()
+                .get("command")
+                .unwrap(),
+            "controller.begin_inclusion"
+        );
+        let r = inclusion_start(&s, &json!({ "replace_device_id": "zwave.5" })).unwrap();
+        assert_eq!(r["command"], "controller.replace_failed_node");
+        assert_eq!(r["nodeId"], 5);
+        for other in ["zwave-2.5", "hue.5", "zwave.x"] {
+            assert!(
+                inclusion_start(&s, &json!({ "replace_device_id": other })).is_err(),
+                "{other}"
+            );
+        }
+        // An empty one is no replacement asked for.
+        assert_eq!(
+            inclusion_start(&s, &json!({ "replace_device_id": "" })).unwrap()["command"],
+            "controller.begin_inclusion"
+        );
+    }
+
+    /// Replacing used strategy 0 (Default), which `replace_failed_node` does
+    /// not take: the replacement — a lock, say — got no security. It is S2,
+    /// or S0 where the device it replaces had only S0.
+    #[test]
+    fn a_replacement_is_included_securely() {
+        let s = shared();
+        let strategy = |s: &Shared| {
+            inclusion_start(s, &json!({ "replace_device_id": "zwave.5" })).unwrap()["options"]
+                ["strategy"]
+                .clone()
+        };
+        // Not known: S2.
+        assert_eq!(strategy(&s), STRATEGY_S2);
+        for (node, want) in [
+            (
+                json!({ "nodeId": 5, "highestSecurityClass": 2 }),
+                STRATEGY_S2,
+            ),
+            (
+                json!({ "nodeId": 5, "highestSecurityClass": 0 }),
+                STRATEGY_S2,
+            ),
+            (
+                json!({ "nodeId": 5, "highestSecurityClass": -1 }),
+                STRATEGY_S2,
+            ),
+            (
+                json!({ "nodeId": 5, "highestSecurityClass": 7 }),
+                STRATEGY_S0,
+            ),
+            (
+                json!({ "nodeId": 5, "values": [
+                    { "commandClass": 152, "endpoint": 0, "property": "x", "value": 1 }
+                ] }),
+                STRATEGY_S0,
+            ),
+            (
+                json!({ "nodeId": 5, "values": [
+                    { "commandClass": 152, "endpoint": 0, "property": "x", "value": 1 },
+                    { "commandClass": 159, "endpoint": 0, "property": "y", "value": 1 }
+                ] }),
+                STRATEGY_S2,
+            ),
+        ] {
+            s.net()
+                .nodes
+                .insert(5, NodeState::from_value(&node).unwrap());
+            assert_eq!(strategy(&s), want, "{node}");
+        }
+        // An ordinary inclusion stays Default: S2 where the device has it,
+        // S0 or none where it does not.
+        assert_eq!(
+            inclusion_start(&s, &json!({})).unwrap()["options"]["strategy"],
+            STRATEGY_DEFAULT
+        );
     }
 
     #[test]

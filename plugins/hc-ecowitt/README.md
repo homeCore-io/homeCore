@@ -95,9 +95,12 @@ Taxonomy (per Ecowitt's family-by-family spec, cross-checked against
 | **level** (0..=5)      | 0 to 5    | `<= 1`       | WH57 lightning, PM2.5 ch 1–4, leak detectors           |
 | **level** (0..=6)      | 0 to 6    | `<= 1`       | WH45 / CO2 5-in-1                                      |
 
-The poll (`get_livedata_info`) doesn't always tag the sensor model in its
-outdoor / rain blocks — those publish `battery_raw` and omit `battery_low`
-and `battery_kind` rather than guess.
+The poll (`get_livedata_info`) doesn't tag the sensor model in its outdoor
+and rain blocks, so the value says which it is, as the upload's key would
+have: `0` or `1` a WH65's flag, under 2 V an AA cell, else a supercap. Where
+an item carries its own `voltage` (the piezo gauge, soil and leaf sensors),
+that is the voltage published. Either way a device publishes the same
+battery names polled or pushed.
 
 ## Setup
 
@@ -134,6 +137,13 @@ and `battery_kind` rather than guess.
    Or skip it: run `set_custom_server` from the plugin's Actions and it pushes
    its own listen URL into the gateway's settings for you.
 
+4. To let `set_custom_server` write to a console with a web-UI password, set
+   `gateway_password`. The console's login has no username.
+
+   **Upgrading:** `gateway_username` was never sent to the console and has
+   been removed. Delete it from the config; one that still has it loads and
+   the line is ignored.
+
 ### In a container
 
 A Docker **bridge** network defeats two of the three paths. Gateway discovery
@@ -155,3 +165,4 @@ what it was at startup.
 | `receiver_unreachable` | Bound to loopback with no poller configured, so nothing can reach it — the silent failure above. |
 | `no_reports_received` | No data has arrived since startup: no upload, and no poll that returned readings. |
 | `gateway_silent` | Data was arriving (by upload or poll) and then stopped. |
+| `gateway_moved` | A different console (another MAC) answers at the gateway's address. The gateway device shows offline and is looked for by MAC; one that is found is followed. |

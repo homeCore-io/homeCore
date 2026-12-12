@@ -64,13 +64,19 @@ shows them in place of its generic ones.
   homeCore restarts, and a sensor's plugin needs a moment to say it again.
 - **Someone flips the switch** while it heats or cools: a manual override. It
   is left alone for `override_secs` (1 h), or until the target or mode changes,
-  or `resume`.
-- **Off means off, then hands off.** Setting Off sends one OFF; after that the
-  switch is the household's. An Off thermostat is never switched at start.
+  or `resume` — but never past `max_run_secs`: a switch turned on by hand that
+  reaches its longest run is turned off, the override ends, and the
+  `max_run_exceeded` alert says so.
+- **Off means off, then hands off.** Setting Off sends one OFF; once the switch
+  confirms it, the switch is the household's. While the switch still says it
+  is on, the OFF is sent again (30 s, 60 s, … then every 10 min) for as long as
+  it takes, and the `off_not_confirmed` alert stays up. An Off thermostat is
+  never switched at start.
 - **Heaters, always.** Turned off after `max_run_secs` without a break (4 h
   unless set; an alert says so, and it starts again when the room reaches its
   target or someone starts it); turned off when the plugin stops (SIGTERM or
   Ctrl-C — homeCore asks before it kills a plugin) or the thermostat is removed.
+  Stopping also sends again any OFF a switch hasn't confirmed, whatever it runs.
   A plug with its own auto-off is safer still.
 - **Removing** a thermostat, or giving it another switch, turns the switch it
   was running off first.
@@ -168,7 +174,8 @@ takes effect without a reload action (`reload_config` is gone).
 |---|---|---|
 | `sensors_stale` | on | no current reading; the switch was turned off (or left, with `on_stale = "hold"`) |
 | `actuator_not_responding` | on | the switch didn't confirm, or is offline — with **Send it again** |
-| `max_run_exceeded` | on | ran its longest run and was turned off — with **Start it again** |
+| `off_not_confirmed` | on, error | told to turn off and the switch still says it is on; asked again until it obeys — with **Send it again**. Give it a channel under the alert settings to have it sent to a phone |
+| `max_run_exceeded` | on | ran its longest run and was turned off (a hand-flip override included) — with **Start it again** |
 | `manual_override` | off | switched by hand, left alone until … — with **Take over now** |
 | `config_entry_skipped` | on | (about the plugin) an entry in Settings can't run |
 

@@ -21,7 +21,7 @@
 //! is the `all_sources_succeeded` shape the template describes.
 
 use plugin_sdk_rs::types::{AlertSeverity, PluginAlert, PluginAlertKind, PluginNotice};
-use plugin_sdk_rs::{DevicePublisher, PluginNotices};
+use plugin_sdk_rs::{CommandResult, DevicePublisher, PluginNotices};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -40,6 +40,7 @@ pub const NOTICE_UNREACHABLE: &str = "api_unreachable";
 pub const NOTICE_RATE_LIMITED: &str = "rate_limited";
 pub const NOTICE_NO_THERMOSTATS: &str = "no_thermostats";
 pub const NOTICE_SCALE: &str = "implausible_reading";
+pub const NOTICE_UNREADABLE: &str = "unreadable_thermostat";
 
 /// The thermostat reports a fault of its own: a floor sensor, most often.
 pub const ALERT_FAULT: &str = "thermostat_fault";
@@ -55,6 +56,7 @@ pub fn alert_kinds() -> Vec<PluginAlertKind> {
         ),
         severity: AlertSeverity::Error,
         default_on: true,
+        notify_by_default: false,
     }]
 }
 
@@ -81,7 +83,15 @@ pub struct Runtime {
     /// serial → last known setpoint in °C, for commands that name no
     /// temperature of their own, plus the device-id mapping in both directions.
     known: Mutex<HashMap<String, Known>>,
+    /// Nothing goes to NuHeat before this: it asked to wait.
+    wait_until: Mutex<Option<std::time::Instant>>,
 }
+
+/// When NuHeat asks to wait without saying how long.
+const DEFAULT_WAIT: Duration = Duration::from_secs(60);
+
+/// The longest wait taken from a `Retry-After`.
+const MAX_WAIT: Duration = Duration::from_secs(24 * 3600);
 
 #[derive(Debug, Clone, Default)]
 struct Known {
@@ -144,7 +154,19 @@ impl Runtime {
             default_hold_hours: cfg.default_hold_hours,
             limits: cfg.setpoint_limits(),
             known: Mutex::new(HashMap::new()),
+            wait_until: Mutex::new(None),
         }
+    }
+
+    /// Whether NuHeat asked this plugin to wait, and for how long still.
+    fn waiting(&self) -> Option<Duration> {
+        let guard = self.wait_until.lock().expect("wait mutex");
+        guard.and_then(|t| t.checked_duration_since(std::time::Instant::now()))
+    }
+
+    fn wait_for(&self, d: Option<Duration>) {
+        let d = d.unwrap_or(DEFAULT_WAIT).min(MAX_WAIT);
+        *self.wait_until.lock().expect("wait mutex") = Some(std::time::Instant::now() + d);
     }
 
     /// Whether config says to publish this thermostat at all.
@@ -167,6 +189,28 @@ impl Runtime {
             .cloned()
     }
 
+    /// One call to NuHeat with a fresh token; on a `401` or `403`, renew once
+    /// and try again, as NuHeat's docs say. A rejected token is not yet a
+    /// sign-in that ended.
+    async fn call<T, F, Fut>(&self, f: F) -> Result<T, CallError>
+    where
+        F: Fn(String) -> Fut,
+        Fut: std::future::Future<Output = Result<T, ApiError>>,
+    {
+        if let Some(left) = self.waiting() {
+            return Err(CallError::Waiting(left));
+        }
+        let bearer = self.auth.bearer().await.map_err(CallError::Token)?;
+        match f(bearer).await {
+            Err(ApiError::Unauthorized) => {
+                self.auth.renew_next();
+                let bearer = self.auth.bearer().await.map_err(CallError::Token)?;
+                f(bearer).await.map_err(CallError::Api)
+            }
+            other => other.map_err(CallError::Api),
+        }
+    }
+
     /// One poll: fetch every thermostat, publish it, reconcile if the fetch
     /// was trustworthy.
     pub async fn poll(&self) {
@@ -174,9 +218,27 @@ impl Runtime {
             self.not_linked("Not signed in to NuHeat, so no thermostats are published.");
             return;
         }
-        let bearer = match self.auth.bearer().await {
-            Ok(b) => b,
-            Err(e) => {
+        let thermostats = match self
+            .call(|b| async move { self.api.thermostats(&b).await })
+            .await
+        {
+            Ok(list) => {
+                self.notices.clear(NOTICE_NOT_LINKED);
+                self.clear_transport_notices();
+                list
+            }
+            Err(CallError::Api(e)) => {
+                self.notices.clear(NOTICE_NOT_LINKED);
+                self.raise_for(&e);
+                // Nothing is published and nothing is reconciled. A failed
+                // fetch says nothing about which thermostats exist.
+                return;
+            }
+            Err(CallError::Waiting(left)) => {
+                debug!(seconds = left.as_secs(), "Waiting, as NuHeat asked");
+                return;
+            }
+            Err(CallError::Token(e)) => {
                 debug!(error = %e, "No usable NuHeat token this cycle");
                 if self.auth.is_linked() {
                     // Linked, but NuHeat's identity server couldn't be reached.
@@ -193,27 +255,24 @@ impl Runtime {
                 return;
             }
         };
-        self.notices.clear(NOTICE_NOT_LINKED);
 
-        let thermostats = match self.api.thermostats(&bearer).await {
-            Ok(list) => {
-                self.clear_transport_notices();
-                list
-            }
-            Err(e) => {
-                self.raise_for(&e);
-                // Nothing is published and nothing is reconciled. A failed
-                // fetch says nothing about which thermostats exist.
-                return;
-            }
-        };
-
+        let crate::api::Listing {
+            thermostats,
+            unreadable,
+        } = thermostats;
         let wanted: Vec<&Thermostat> = thermostats
             .iter()
-            .filter(|t| !t.serial_number.is_empty() && self.wanted(&t.serial_number))
+            .filter(|t| self.wanted(&t.serial_number))
             .collect();
+        // Entries NuHeat sent that couldn't be read: said, and those already
+        // known marked offline rather than left showing their last readings.
+        let unreadable: Vec<&crate::api::Unreadable> = unreadable
+            .iter()
+            .filter(|u| u.serial.as_deref().is_none_or(|s| self.wanted(s)))
+            .collect();
+        self.unreadable(&unreadable).await;
 
-        if wanted.is_empty() {
+        if wanted.is_empty() && unreadable.is_empty() {
             self.notices.raise(
                 PluginNotice::warning(
                     NOTICE_NO_THERMOSTATS,
@@ -275,6 +334,17 @@ impl Runtime {
         // persisted set; that one is renamed on registration, never retired
         // as stale.
         live.extend(wanted.iter().map(|t| device::previous_id(&t.serial_number)));
+        // One that couldn't be read is still on the account.
+        for serial in unreadable.iter().filter_map(|u| u.serial.as_deref()) {
+            live.extend(self.device_id(serial));
+            live.insert(device::previous_id(serial));
+        }
+        if unreadable.iter().any(|u| u.serial.is_none()) {
+            // Which thermostat it was isn't known, so none can be said to be
+            // gone this time.
+            warn!("A thermostat NuHeat listed has no readable serial; nothing retired this poll");
+            return;
+        }
         match self.publisher.reconcile_devices(live).await {
             Ok(report) => {
                 for id in &report.stale_unregistered {
@@ -283,6 +353,65 @@ impl Runtime {
             }
             Err(e) => warn!(error = %e, "Reconcile failed; stale devices may linger"),
         }
+        // Forget what is gone, so a thermostat that comes back is registered
+        // again: `publish` registers only one it doesn't know.
+        let seen: HashSet<&str> = wanted
+            .iter()
+            .map(|t| t.serial_number.as_str())
+            .chain(unreadable.iter().filter_map(|u| u.serial.as_deref()))
+            .collect();
+        self.known
+            .lock()
+            .expect("known mutex")
+            .retain(|serial, _| seen.contains(serial.as_str()));
+    }
+
+    /// Thermostats on the list that couldn't be read: a warning each, one
+    /// notice naming them, and those already published marked offline.
+    async fn unreadable(&self, entries: &[&crate::api::Unreadable]) {
+        if entries.is_empty() {
+            self.notices.clear(NOTICE_UNREADABLE);
+            return;
+        }
+        let mut names = Vec::new();
+        for u in entries {
+            warn!(serial = ?u.serial, reason = %u.reason, "NuHeat listed a thermostat this plugin can't read");
+            let Some(serial) = u.serial.as_deref() else {
+                names.push("one without a serial number".to_string());
+                continue;
+            };
+            let known = self
+                .known
+                .lock()
+                .expect("known mutex")
+                .get(serial)
+                .map(|k| k.name.clone());
+            names.push(match known.as_deref() {
+                Some(name) if !name.is_empty() => name.to_string(),
+                _ => serial.to_string(),
+            });
+            if known.is_some() {
+                if let Some(device_id) = self.device_id(serial) {
+                    if let Err(e) = self.publisher.set_available(&device_id, false).await {
+                        warn!(device_id, error = %e, "Could not mark an unreadable thermostat offline");
+                    }
+                }
+            }
+        }
+        self.notices.raise(
+            PluginNotice::warning(
+                NOTICE_UNREADABLE,
+                format!(
+                    "NuHeat sent something this plugin can't read for {}, so it is shown \
+                     offline. The other thermostats are unaffected.",
+                    names.join(", ")
+                ),
+            )
+            .with_remedy(
+                "Usually passing. If it stays, NuHeat changed what it sends; please report it \
+                 against hc-nuheat with the plugin's log.",
+            ),
+        );
     }
 
     /// Register (idempotently), publish state and availability for one
@@ -394,14 +523,54 @@ impl Runtime {
         Ok(scale_check)
     }
 
-    /// Apply one command to one device.
-    pub async fn apply(&self, device_id: &str, payload: &Value) {
+    /// Apply one command to one device, and say how it went on `cmd/result`:
+    /// refused with why, or done. Returns what it said.
+    pub async fn apply(&self, device_id: &str, payload: &Value) -> CommandResult {
+        let said = match self.carry_out(device_id, payload).await {
+            Ok(read_back) => {
+                // Said before the read-back's state, which carries the
+                // command's correlation id: each settles this command, and a
+                // result after it would settle the next one instead.
+                self.say(device_id, CommandResult::ok()).await;
+                if let Some(t) = read_back {
+                    if let Err(e) = self.publish(&t, Some(payload)).await {
+                        warn!(device_id, error = %e, "Could not publish after a command");
+                    }
+                }
+                return CommandResult::ok();
+            }
+            Err(said) => said,
+        };
+        self.say(device_id, said.clone()).await;
+        said
+    }
+
+    async fn say(&self, device_id: &str, said: CommandResult) {
+        if let Err(e) = self
+            .publisher
+            .publish_command_result(device_id, &said)
+            .await
+        {
+            warn!(device_id, error = %e, "Could not publish the command result");
+        }
+    }
+
+    /// The call a command means, made; then the thermostat read back, when it
+    /// answers.
+    async fn carry_out(
+        &self,
+        device_id: &str,
+        payload: &Value,
+    ) -> Result<Option<Thermostat>, CommandResult> {
         let Some(serial) = self.serial_for(device_id) else {
             warn!(
                 device_id,
                 "Command for a thermostat this plugin does not own"
             );
-            return;
+            return Err(CommandResult::failed(
+                "unknown_device",
+                "This thermostat isn't on the linked NuHeat account any more, so nothing was sent.",
+            ));
         };
 
         let known = self
@@ -424,15 +593,10 @@ impl Runtime {
                 // Refused, not failed. The state is left exactly as it was, so
                 // the UI snaps back to what the thermostat is really doing.
                 warn!(device_id, %rejection, "Rejected a command");
-                return;
-            }
-        };
-
-        let bearer = match self.auth.bearer().await {
-            Ok(b) => b,
-            Err(e) => {
-                warn!(device_id, error = %e, "Cannot apply a command without a token");
-                return;
+                return Err(CommandResult::failed(
+                    "rejected",
+                    format!("Not sent: {rejection}."),
+                ));
             }
         };
 
@@ -448,38 +612,59 @@ impl Runtime {
             }
         }
 
-        let result = match &intent {
-            Intent::Auto => self.api.set_auto(&bearer, &serial).await,
-            Intent::Hold {
-                celsius,
-                hold_until,
-            } => {
-                self.api
-                    .set_hold(
-                        &bearer,
-                        &serial,
-                        units::encode_celsius_within(*celsius, self.limits),
-                        hold_until.as_deref(),
-                    )
-                    .await
-            }
-            Intent::PermanentHold { celsius } => {
-                self.api
-                    .set_permanent_hold(
-                        &bearer,
-                        &serial,
-                        units::encode_celsius_within(*celsius, self.limits),
-                    )
-                    .await
-            }
-        };
+        let result = self
+            .call(|bearer| {
+                let (intent, serial) = (&intent, &serial);
+                async move {
+                    match intent {
+                        Intent::Auto => self.api.set_auto(&bearer, serial).await,
+                        Intent::Hold {
+                            celsius,
+                            hold_until,
+                        } => {
+                            self.api
+                                .set_hold(
+                                    &bearer,
+                                    serial,
+                                    units::encode_celsius_within(*celsius, self.limits),
+                                    hold_until.as_deref(),
+                                )
+                                .await
+                        }
+                        Intent::PermanentHold { celsius } => {
+                            self.api
+                                .set_permanent_hold(
+                                    &bearer,
+                                    serial,
+                                    units::encode_celsius_within(*celsius, self.limits),
+                                )
+                                .await
+                        }
+                    }
+                }
+            })
+            .await;
 
         if let Err(e) = result {
             error!(device_id, error = %e, "NuHeat refused a command");
-            self.raise_for(&e);
+            let code = match &e {
+                CallError::Api(e) => {
+                    self.raise_for(e);
+                    match e {
+                        ApiError::RateLimited { .. } => "rate_limited",
+                        ApiError::Transport(_) => "unreachable",
+                        ApiError::Unauthorized | ApiError::Api { .. } => "refused",
+                    }
+                }
+                CallError::Waiting(_) => "rate_limited",
+                CallError::Token(_) => "not_signed_in",
+            };
             // Deliberately no state publish. homeCore shows what the device is
             // actually doing, and it is still doing the old thing.
-            return;
+            return Err(CommandResult::failed(
+                code,
+                format!("NuHeat didn't take it: {e}."),
+            ));
         }
         self.clear_transport_notices();
 
@@ -504,15 +689,20 @@ impl Runtime {
         // Read back what the thermostat now reports, rather than echoing the
         // command. This is the whole state contract in one call.
         tokio::time::sleep(WRITE_SETTLE).await;
-        match self.api.thermostat(&bearer, &serial).await {
-            Ok(t) => {
-                if let Err(e) = self.publish(&t, Some(payload)).await {
-                    warn!(device_id, error = %e, "Could not publish after a command");
-                }
-            }
+        match self
+            .call(|bearer| {
+                let serial = &serial;
+                async move { self.api.thermostat(&bearer, serial).await }
+            })
+            .await
+        {
+            Ok(t) => Ok(Some(t)),
             // The write succeeded; only the read-back did not. The next poll
             // publishes the truth, so this is a log line and not a notice.
-            Err(e) => debug!(device_id, error = %e, "Could not read back after a command"),
+            Err(e) => {
+                warn!(device_id, error = %e, "Could not read back after a command");
+                Ok(None)
+            }
         }
     }
 
@@ -529,6 +719,8 @@ impl Runtime {
                 );
             }
             ApiError::RateLimited { retry_after } => {
+                // Nothing goes to NuHeat until then, polls included.
+                self.wait_for(*retry_after);
                 let detail = retry_after
                     .map(|d| format!(" Retrying in about {} s.", d.as_secs()))
                     .unwrap_or_default();
@@ -600,6 +792,17 @@ impl Runtime {
     }
 }
 
+/// Why a call to NuHeat didn't happen or didn't work.
+#[derive(Debug, thiserror::Error)]
+pub enum CallError {
+    #[error("waiting {0:?} as NuHeat asked")]
+    Waiting(Duration),
+    #[error("no usable token: {0}")]
+    Token(anyhow::Error),
+    #[error(transparent)]
+    Api(ApiError),
+}
+
 /// Modes are published as names; this keeps the mapping honest at compile time
 /// by using the same enum the API module parses with.
 #[allow(dead_code)]
@@ -626,6 +829,215 @@ mod tests {
             PluginNotices::test_instance(),
             &cfg,
         )
+    }
+
+    /// A runtime signed in, talking to `base` for both sign-in and the API.
+    fn signed_in_at(base: &str) -> Runtime {
+        let (api, http) = NuHeatApi::new(Some(base)).expect("client builds");
+        let auth = Arc::new(Auth::new(
+            &crate::auth::AuthSettings {
+                identity_base: Some(base.into()),
+                ..Default::default()
+            },
+            http,
+            plugin_sdk_rs::PluginStateWriter::test_instance("plugin.nuheat"),
+        ));
+        auth.set_tokens(crate::auth::Tokens {
+            access_token: Some("a".into()),
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            refresh_token: Some("r".into()),
+            ..Default::default()
+        });
+        Runtime::new(
+            api,
+            auth,
+            DevicePublisher::test_instance("plugin.nuheat"),
+            PluginNotices::test_instance(),
+            &NuHeatSection::default(),
+        )
+    }
+
+    /// A thermostat taken off the account is forgotten, so it is registered
+    /// again if it comes back, and the page stops listing it.
+    #[tokio::test]
+    async fn a_thermostat_gone_from_the_account_is_forgotten() {
+        let fake = crate::fake::serve(vec![(200, "[]")]).await;
+        let rt = signed_in_at(&fake.base);
+        rt.known
+            .lock()
+            .unwrap()
+            .insert("1499664".into(), Known::default());
+        rt.poll().await;
+        assert_eq!(fake.seen(), vec!["GET /api/v2/Thermostat"]);
+        assert!(rt.known.lock().unwrap().is_empty());
+        assert_eq!(rt.status()["thermostats"], serde_json::json!([]));
+    }
+
+    fn raised(rt: &Runtime) -> Vec<String> {
+        rt.notices.current().into_iter().map(|n| n.code).collect()
+    }
+
+    /// One thermostat NuHeat sends in a shape this plugin can't read failed
+    /// the whole list: every thermostat went without readings, silently
+    /// past a generic "API returned 200" notice. Now the others publish, the
+    /// odd one is named, and it isn't retired as gone.
+    #[tokio::test]
+    async fn one_odd_thermostat_does_not_fail_the_poll() {
+        let fake = crate::fake::serve(vec![(
+            200,
+            r#"[{"serialNumber":"111","name":"Bath","currentTemperature":2224,"online":true},
+                {"serialNumber":"222","name":"Kitchen","currentTemperature":"warm"}]"#,
+        )])
+        .await;
+        let rt = signed_in_at(&fake.base);
+        rt.known.lock().unwrap().insert(
+            "222".into(),
+            Known {
+                name: "Kitchen".into(),
+                ..Known::default()
+            },
+        );
+        rt.poll().await;
+        assert!(
+            rt.known.lock().unwrap().contains_key("222"),
+            "the odd one isn't forgotten"
+        );
+        assert!(!raised(&rt).contains(&NOTICE_NO_THERMOSTATS.to_string()));
+        let notices = rt.notices.current();
+        let n = notices
+            .iter()
+            .find(|n| n.code == NOTICE_UNREADABLE)
+            .expect("named");
+        assert!(n.message.contains("Kitchen"), "{}", n.message);
+        assert!(!raised(&rt).contains(&NOTICE_UNREACHABLE.to_string()));
+    }
+
+    #[test]
+    fn a_listing_sets_aside_what_it_cannot_read() {
+        let l = crate::api::Listing::from_entries(vec![
+            serde_json::json!({"serialNumber": "1"}),
+            serde_json::json!({"serialNumber": "2", "online": "yes"}),
+            serde_json::json!({"name": "no serial"}),
+            serde_json::json!(42),
+        ]);
+        assert_eq!(l.thermostats.len(), 1);
+        let serials: Vec<_> = l.unreadable.iter().map(|u| u.serial.clone()).collect();
+        assert_eq!(serials, vec![Some("2".to_string()), None, None]);
+    }
+
+    /// NuHeat turned the token down before its time (revoked, or the clock
+    /// is off): renew it and ask again, as NuHeat's docs say, rather than
+    /// telling the person to sign in again and waiting out the hour.
+    #[tokio::test]
+    async fn a_rejected_token_is_renewed_and_the_call_made_again() {
+        let fake = crate::fake::serve(vec![
+            (401, ""),
+            (
+                200,
+                r#"{"access_token":"b","expires_in":3600,"refresh_token":"r2"}"#,
+            ),
+            (200, "[]"),
+        ])
+        .await;
+        let rt = signed_in_at(&fake.base);
+        rt.poll().await;
+        assert_eq!(
+            fake.seen(),
+            vec![
+                "GET /api/v2/Thermostat",
+                "POST /connect/token",
+                "GET /api/v2/Thermostat"
+            ]
+        );
+        assert!(!raised(&rt).contains(&NOTICE_AUTH_REJECTED.to_string()));
+    }
+
+    /// Told to wait, it waits: no call to NuHeat, polls and commands
+    /// included, until `Retry-After` has passed.
+    #[tokio::test]
+    async fn a_rate_limit_stops_calls_until_retry_after() {
+        let fake = crate::fake::serve(vec![(200, "[]")]).await;
+        let rt = signed_in_at(&fake.base);
+        rt.raise_for(&ApiError::RateLimited {
+            retry_after: Some(Duration::from_secs(30)),
+        });
+        rt.poll().await;
+        assert!(fake.seen().is_empty(), "{:?}", fake.seen());
+        assert!(raised(&rt).contains(&NOTICE_RATE_LIMITED.to_string()));
+        rt.known
+            .lock()
+            .unwrap()
+            .insert("1499664".into(), Known::default());
+        let said = rt
+            .apply("nuheat.1499664", &serde_json::json!({ "setpoint": 21 }))
+            .await;
+        assert_eq!(said.code.as_deref(), Some("rate_limited"));
+        assert!(fake.seen().is_empty());
+        // A Retry-After no clock can add doesn't panic.
+        rt.raise_for(&ApiError::RateLimited {
+            retry_after: Some(Duration::from_secs(u64::MAX)),
+        });
+    }
+
+    /// Every command is answered on `cmd/result`, a refused one with why.
+    #[tokio::test]
+    async fn a_command_that_cant_be_carried_out_says_why() {
+        let fake = crate::fake::serve(vec![(400, "bad hold")]).await;
+        let rt = signed_in_at(&fake.base);
+        let said = rt
+            .apply("nuheat.nobody", &serde_json::json!({ "setpoint": 21 }))
+            .await;
+        assert!(!said.ok);
+        assert_eq!(said.code.as_deref(), Some("unknown_device"));
+
+        rt.known
+            .lock()
+            .unwrap()
+            .insert("1499664".into(), Known::default());
+        let said = rt
+            .apply(
+                "nuheat.1499664",
+                &serde_json::json!({ "schedule_mode": "sideways" }),
+            )
+            .await;
+        assert!(!said.ok);
+        assert_eq!(said.code.as_deref(), Some("rejected"));
+        assert!(said.message.as_deref().unwrap().contains("sideways"));
+
+        let said = rt
+            .apply("nuheat.1499664", &serde_json::json!({ "setpoint": 21 }))
+            .await;
+        assert!(!said.ok);
+        assert_eq!(said.code.as_deref(), Some("refused"));
+        assert_eq!(fake.seen(), vec!["PUT /api/v2/Mode/Hold"]);
+    }
+
+    #[tokio::test]
+    async fn a_command_nuheat_takes_is_ok() {
+        let fake = crate::fake::serve(vec![
+            (200, ""),
+            (
+                200,
+                r#"{"serialNumber":"1499664","currentTemperature":2100,"setPointTemperature":2100,"online":true,"mode":1}"#,
+            ),
+        ])
+        .await;
+        let rt = signed_in_at(&fake.base);
+        rt.known
+            .lock()
+            .unwrap()
+            .insert("1499664".into(), Known::default());
+        let said = rt
+            .apply(
+                "nuheat.1499664",
+                &serde_json::json!({ "action": "resume_schedule" }),
+            )
+            .await;
+        assert!(said.ok, "{said:?}");
+        assert_eq!(
+            fake.seen(),
+            vec!["PUT /api/v2/Mode/Auto", "GET /api/v2/Thermostat/1499664"]
+        );
     }
 
     #[test]

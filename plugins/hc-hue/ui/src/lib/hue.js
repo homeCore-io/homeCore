@@ -168,3 +168,49 @@ export function fadeWords(ms) {
 }
 
 export const FADES = [0, 400, 2000, 10000, 60000, 600000, 1800000];
+
+/**
+ * Run one of the plugin's streaming actions (refresh_devices,
+ * unpair_bridge) to its end and say how it went: `{ ok, data, error,
+ * items }`. `host.action` returns as soon as the run is accepted, so the
+ * error a streaming action ends with never reached the page; this follows
+ * the run with `host.stream` and turns its ending into a result. `items`
+ * are the run's `item` events by their data (a refresh's bridges, each with
+ * its `status` and `error`). Apps without `host.stream` (before 0.1.73) get
+ * `host.action`, as before.
+ */
+export async function runStreaming(host, action, params = {}) {
+	if (typeof host?.stream !== 'function') {
+		const r = await host.action(action, params);
+		return r.ok ? { ok: true, data: r.data, items: [] } : { ok: false, error: r.error, items: [] };
+	}
+	const items = new Map();
+	const run = host.stream(action, params, (e) => {
+		if (e.stage !== 'item' || !e.data || typeof e.data !== 'object') return;
+		const key = e.data.bridge_id ?? e.data.id ?? items.size;
+		items.set(key, { ...(items.get(key) ?? {}), ...e.data });
+	});
+	const end = await run.done;
+	const list = [...items.values()];
+	switch (end.stage) {
+		case 'complete':
+			return { ok: true, data: end.data ?? {}, items: list };
+		case 'busy':
+			return { ok: false, error: 'Already running — try again when it has finished.', items: list };
+		case 'timeout':
+			return { ok: false, error: 'The plugin did not finish in time.', items: list };
+		case 'canceled':
+			return { ok: false, error: 'Stopped before it finished.', items: list };
+		default:
+			return { ok: false, error: String(end.message ?? 'It failed.'), items: list };
+	}
+}
+
+/** What a finished refresh has to say: the bridges that did not answer. */
+export function refreshProblem(result) {
+	if (!result.ok) return result.error;
+	const failed = result.items.filter((i) => i.status === 'error');
+	if (failed.length) return failed.map((i) => `${i.name || i.bridge_id}: ${i.error ?? 'did not answer'}`).join('; ');
+	const n = Number(result.data?.failed ?? 0);
+	return n > 0 ? `${n} bridge${n === 1 ? '' : 's'} did not answer.` : '';
+}

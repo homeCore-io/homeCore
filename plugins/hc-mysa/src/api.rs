@@ -582,7 +582,11 @@ impl MysaApi {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(Duration::from_secs);
-        let text = response.text().await.unwrap_or_default();
+        // An answer cut off part way is a failed call, not an empty body.
+        let text = response
+            .text()
+            .await
+            .map_err(|e| ApiError::Transport(e.without_url().to_string()))?;
         if (200..300).contains(&status) {
             return Ok(text);
         }

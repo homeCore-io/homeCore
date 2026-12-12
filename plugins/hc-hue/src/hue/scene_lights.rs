@@ -460,9 +460,22 @@ impl SceneMatcher {
 
     /// A scene reported a change: whether it is active, and sometimes its
     /// actions after an edit in the Hue app.
-    pub fn on_scene_event(&mut self, scene_rid: &str, item: &Value) -> SceneEventChanges {
+    pub fn on_scene_event(
+        &mut self,
+        bridge_id: &str,
+        scene_rid: &str,
+        item: &Value,
+    ) -> SceneEventChanges {
         let mut changes = SceneEventChanges::default();
         let ids = &self.light_ids;
+        // A light the matcher has not met (added to the scene in the Hue app
+        // since the last read) still has a device id: the bridge's own way of
+        // making one. It used to be "", published in the scene's lights.
+        let device_id_of = |rid: &str| {
+            ids.get(rid)
+                .cloned()
+                .unwrap_or_else(|| super::ids::device_id(bridge_id, Some(rid)))
+        };
         let Some(scene) = self.scenes.iter_mut().find(|s| s.rid == scene_rid) else {
             return changes;
         };
@@ -475,7 +488,7 @@ impl SceneMatcher {
             scene.active = status != "inactive";
         }
         if item.get("actions").is_some() {
-            let actions = parse_actions(item, |rid| ids.get(rid).cloned().unwrap_or_default());
+            let actions = parse_actions(item, device_id_of);
             scene.lights = actions
                 .iter()
                 .map(|l| (l.light_rid.clone(), l.clone()))
@@ -836,7 +849,7 @@ mod tests {
         assert_eq!(m.light_showing("l1").unwrap().name, "Beta");
         assert_eq!(m.group_showing("r1").unwrap().name, "Beta");
         // Beta goes inactive: Alpha, first by name, now.
-        let changes = m.on_scene_event("s2", &json!({ "status": { "active": "inactive" } }));
+        let changes = m.on_scene_event("b1", "s2", &json!({ "status": { "active": "inactive" } }));
         assert_eq!(
             changes.lights,
             vec![(
@@ -862,7 +875,7 @@ mod tests {
         let mut m = SceneMatcher::new(&scenes, &[lamp("l1", true, 10.0, 447)]);
         assert_eq!(m.group_showing("r1").unwrap().name, "Relax");
         assert_eq!(m.group_showing("r2"), None);
-        let changes = m.on_scene_event("s1", &json!({ "status": { "active": "static" } }));
+        let changes = m.on_scene_event("b1", "s1", &json!({ "status": { "active": "static" } }));
         // Both active for a moment: the first by name.
         assert_eq!(
             changes.groups,
@@ -871,8 +884,31 @@ mod tests {
                 json!({ "scene": "hue.b1_s1", "scene_name": "Read" })
             )]
         );
-        m.on_scene_event("s2", &json!({ "status": { "active": "inactive" } }));
+        m.on_scene_event("b1", "s2", &json!({ "status": { "active": "inactive" } }));
         assert_eq!(m.group_showing("r1").unwrap().name, "Read");
+    }
+
+    #[test]
+    fn a_light_added_to_a_scene_since_the_last_read_has_a_device_id() {
+        let scenes = [scene("s1", "Relax", false, json!([white("l1", 56.0, 447)]))];
+        let mut m = SceneMatcher::new(&scenes, &[lamp("l1", true, 56.0, 447)]);
+        // l9 was added to the scene in the Hue app; the matcher has not met it.
+        let changes = m.on_scene_event(
+            "b1",
+            "s1",
+            &json!({ "actions": [white("l1", 56.0, 447), white("l9", 30.0, 300)] }),
+        );
+        let actions = changes.actions.unwrap();
+        assert_eq!(actions.len(), 2);
+        assert!(
+            actions.iter().all(|a| !a.device_id.is_empty()),
+            "{actions:?}"
+        );
+        assert!(
+            actions[1].device_id.ends_with("b1_l9"),
+            "{}",
+            actions[1].device_id
+        );
     }
 
     #[test]
@@ -880,7 +916,7 @@ mod tests {
         let scenes = [scene("s1", "Relax", false, json!([white("l1", 56.0, 447)]))];
         let mut m = SceneMatcher::new(&scenes, &[lamp("l1", true, 80.0, 300)]);
         assert_eq!(m.light_showing("l1"), None);
-        let changes = m.on_scene_event("s1", &json!({ "actions": [white("l1", 80.0, 300)] }));
+        let changes = m.on_scene_event("b1", "s1", &json!({ "actions": [white("l1", 80.0, 300)] }));
         assert_eq!(
             changes.lights,
             vec![(

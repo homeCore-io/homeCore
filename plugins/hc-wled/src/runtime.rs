@@ -36,6 +36,11 @@ pub struct Runtime {
     pub schemas: Arc<Mutex<HashMap<String, Value>>>,
     /// One warning naming every configured controller that is not answering.
     pub not_answering: plugin_sdk_rs::NotAnswering,
+    /// A controller being identified: what it showed before the flash, and
+    /// which identify flashed it last. A second identify during the flash
+    /// keeps the first's "before" (not the white), and only the last puts it
+    /// back.
+    pub identifying: Arc<Mutex<HashMap<String, (Value, u64)>>>,
 }
 
 impl Runtime {
@@ -60,13 +65,35 @@ impl Runtime {
             refresh: Arc::new(refresh),
             schemas: Arc::default(),
             not_answering: plugin_sdk_rs::NotAnswering::new(notices, "WLED controller"),
+            identifying: Arc::default(),
         }
+    }
+
+    /// An identify starting: the state to put back afterwards (an earlier
+    /// identify's, if one is still flashing, else `now`), and its turn.
+    pub fn identify_begin(&self, hc_id: &str, now: Value) -> u64 {
+        let mut all = self.identifying.lock().unwrap();
+        let e = all.entry(hc_id.to_string()).or_insert((now, 0));
+        e.1 += 1;
+        e.1
+    }
+
+    /// An identify ending: the state to put back, if it was the last one
+    /// started (an identify started since puts it back itself).
+    pub fn identify_end(&self, hc_id: &str, turn: u64) -> Option<Value> {
+        let mut all = self.identifying.lock().unwrap();
+        if all.get(hc_id).map(|e| e.1) != Some(turn) {
+            return None;
+        }
+        all.remove(hc_id).map(|e| e.0)
     }
 
     /// Say whether `dev` answered: its availability, and the plugin-page
     /// warning listing the controllers that do not.
     pub async fn mark(&self, dev: &DeviceConfig, online: bool) {
-        let _ = self.publisher.set_available(&dev.device_id, online).await;
+        if let Err(e) = self.publisher.set_available(&dev.device_id, online).await {
+            warn!(hc_id = %dev.device_id, online, error = %e, "couldn't publish availability");
+        }
         if online {
             self.not_answering.answered(&dev.device_id);
         } else {
@@ -167,7 +194,9 @@ impl Runtime {
             .get(hc_id)
             .map(|s| s.attributes());
         if let Some(a) = attrs {
-            let _ = self.publisher.publish_state_partial(hc_id, &a).await;
+            if let Err(e) = self.publisher.publish_state_partial(hc_id, &a).await {
+                warn!(hc_id, error = %e, "couldn't publish the firmware status");
+            }
         }
         self.publish_alerts(hc_id).await;
     }
@@ -202,5 +231,39 @@ mod not_answering_tests {
         );
         rt.mark(dev, true).await;
         assert!(notices.current().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod identify_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn rt() -> Runtime {
+        let cfg: WledConfig = toml::from_str(
+            "[[devices]]\nhost = \"192.0.2.10\"\nhc_id = \"wled_porch\"\nname = \"Porch\"\n",
+        )
+        .unwrap();
+        Runtime::new(
+            cfg,
+            "",
+            DevicePublisher::test_instance("plugin.wled"),
+            plugin_sdk_rs::PluginNotices::test_instance(),
+        )
+    }
+
+    #[test]
+    fn identified_twice_it_goes_back_to_what_it_showed_before_the_first() {
+        let rt = rt();
+        let first = rt.identify_begin("d", json!({ "bri": 40 }));
+        // The second reads the white of the first's flash.
+        let second = rt.identify_begin("d", json!({ "bri": 255 }));
+        // The first's end leaves it to the second.
+        assert_eq!(rt.identify_end("d", first), None);
+        assert_eq!(rt.identify_end("d", second), Some(json!({ "bri": 40 })));
+        // And then it is done.
+        assert_eq!(rt.identify_end("d", second), None);
+        let again = rt.identify_begin("d", json!({ "bri": 90 }));
+        assert_eq!(rt.identify_end("d", again), Some(json!({ "bri": 90 })));
     }
 }

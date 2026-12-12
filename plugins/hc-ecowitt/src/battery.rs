@@ -207,6 +207,24 @@ pub fn classify(state: &mut Map<String, Value>, raw: f64, kind: Option<BatteryKi
     emit(state, raw, kind);
 }
 
+/// The kind of a battery value whose sensor is not known (the poll's
+/// outdoor and rain blocks), judged by the value as the upload's key would
+/// have named it: `0`/`1` a WH65's flag, under 2 V an AA cell (WH40, WH68),
+/// else a supercap (WS80/85/90).
+pub fn guess_kind(raw: f64) -> BatteryKind {
+    if raw == 0.0 || raw == 1.0 {
+        BatteryKind::Binary
+    } else if raw < 2.0 {
+        BatteryKind::Voltage {
+            low_threshold: AA_LOW_V,
+        }
+    } else {
+        BatteryKind::Voltage {
+            low_threshold: SUPERCAP_LOW_V,
+        }
+    }
+}
+
 /// Match `prefix<digits>` where digits parse to a u8 in `[min, max]`.
 fn strip_prefix_int(field: &str, prefix: &str, min: u8, max: u8) -> Option<u8> {
     let suffix = field.strip_prefix(prefix)?;

@@ -81,6 +81,10 @@ pub struct Dev {
     pub battery_level: Option<u8>,
     pub version: Option<String>,
     pub alerts: Vec<PluginAlert>,
+    /// Whether `alerts` has been said since the plugin started. The broker
+    /// keeps the list from before a restart, so the first one is always said,
+    /// empty or not.
+    pub alerts_said: bool,
     /// The last alert the lock reported, to tell a new one from `getState`
     /// repeating it.
     pub last_alert: Option<LockAlert>,
@@ -143,6 +147,7 @@ impl Dev {
             battery_level: None,
             version: None,
             alerts: Vec::new(),
+            alerts_said: false,
             last_alert: None,
             lock_failure: None,
             left_open: None,
@@ -401,9 +406,10 @@ impl Dev {
             x.since = self.last_report;
             now.push(x);
         }
-        if now == self.alerts {
+        if self.alerts_said && now == self.alerts {
             return None;
         }
+        self.alerts_said = true;
         self.alerts = now.clone();
         Some(now)
     }
@@ -558,7 +564,7 @@ mod tests {
         assert_eq!(fx.patch["last_alert"], json!("UnLockFailed"));
         assert!(fx.patch.get("last_alert_at").is_none());
         assert!(fx.patch.get("last_lock_event").is_none());
-        assert_eq!(fx.alerts, None, "no alert from a repeated one");
+        assert_eq!(fx.alerts, Some(vec![]), "no alert from a repeated one");
         // Unlocked by fingerprint.
         let at = t("2026-10-21T08:05:00Z");
         let ev = json!({ "alert": { "source": "Fingerprint", "type": "UnLock" }, "battery": 4, "state": { "door": "closed", "lock": "unlocked" } });
@@ -619,6 +625,28 @@ mod tests {
             after(),
         );
         assert_eq!(fx.patch["last_lock_method"], json!("button"));
+    }
+
+    /// An alert set before a restart is retained by the broker and kept by
+    /// core. The first reading after a restart says the device's alerts —
+    /// none — so a fault that cleared meanwhile does not stay raised forever.
+    #[test]
+    fn the_first_reading_after_a_restart_says_the_alerts_even_when_none() {
+        let mut d = dev(DeviceKind::LeakSensor, None);
+        let at = t("2026-10-21T08:00:00Z");
+        let ev = Source::Event {
+            name: "LeakSensor.Report",
+            at,
+        };
+        let fx = d.apply(
+            ev,
+            reading(&d, json!({ "state": "normal", "alarmState": { "detectorError": false, "freezeError": false } })),
+            at,
+            after(),
+        );
+        assert_eq!(fx.alerts, Some(vec![]), "the empty list is said once");
+        let fx = d.apply(ev, reading(&d, json!({ "state": "normal" })), at, after());
+        assert_eq!(fx.alerts, None, "and not again while nothing changes");
     }
 
     #[test]

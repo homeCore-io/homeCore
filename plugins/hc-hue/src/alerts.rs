@@ -22,6 +22,7 @@ pub fn kinds() -> Vec<PluginAlertKind> {
             ),
             severity: AlertSeverity::Error,
             default_on: true,
+            notify_by_default: false,
         },
         PluginAlertKind {
             topic: "light_unreachable".into(),
@@ -31,6 +32,7 @@ pub fn kinds() -> Vec<PluginAlertKind> {
             ),
             severity: AlertSeverity::Warning,
             default_on: true,
+            notify_by_default: false,
         },
         PluginAlertKind {
             topic: "update_ready".into(),
@@ -40,6 +42,7 @@ pub fn kinds() -> Vec<PluginAlertKind> {
             ),
             severity: AlertSeverity::Info,
             default_on: false,
+            notify_by_default: false,
         },
     ]
 }

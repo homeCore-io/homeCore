@@ -18,8 +18,20 @@ use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
-/// Renew a token this long before it runs out.
+/// Renew a token this long before it runs out, at most.
 const RENEW_EARLY: Duration = Duration::from_secs(300);
+
+/// The shortest a token is used for before renewing, however short its lease:
+/// a lease that runs out sooner is caught by `call`'s sign-in-again.
+const RENEW_FLOOR: Duration = Duration::from_secs(10);
+
+/// How long after signing in to sign in again. A lease of `RENEW_EARLY` or
+/// less would otherwise be renewed on every call: such a lease is renewed
+/// halfway through instead.
+pub fn renew_after(lease: Duration) -> Duration {
+    let early = RENEW_EARLY.min(lease / 2);
+    lease.saturating_sub(early).max(RENEW_FLOOR)
+}
 
 /// What went wrong with one command.
 #[derive(Debug, Clone, PartialEq)]
@@ -475,23 +487,18 @@ impl Reolink {
         }
     }
 
-    /// The token, signing in first if there's none or it's about to run out.
+    /// The token, signing in first if there's none or it's due for renewal.
     /// The lock keeps sign-ins one at a time.
     async fn token(&self) -> Result<String> {
         let mut s = self.session.lock().await;
-        if let Some((t, until)) = s.as_ref() {
-            if Instant::now() + RENEW_EARLY < *until {
+        if let Some((t, renew_at)) = s.as_ref() {
+            if Instant::now() < *renew_at {
                 return Ok(t.clone());
             }
         }
         // An old token is given back first, so it doesn't hold a session.
         if let Some((old, _)) = s.take() {
-            let _ = self
-                .http
-                .post(self.url("Logout", Some(&old)))
-                .json(&json!([cmd("Logout", json!({}))]))
-                .send()
-                .await;
+            self.give_back(&old).await;
         }
         let body = json!([{
             "cmd": "Login",
@@ -509,19 +516,31 @@ impl Reolink {
             .await
             .map_err(|e| crate::redact::http_error(e).context("not a Reolink answer"))?;
         let (token, lease) = parse_login(&answer).map_err(|e| anyhow!(LoginRefused(e)))?;
-        *s = Some((token.clone(), Instant::now() + Duration::from_secs(lease)));
+        let renew_at = Instant::now() + renew_after(Duration::from_secs(lease));
+        *s = Some((token.clone(), renew_at));
         Ok(token)
+    }
+
+    /// Give a token back. A failure is only logged: the token runs out by
+    /// itself at the end of its lease, but a camera with few sessions may
+    /// refuse sign-ins until it does, so it is worth seeing.
+    async fn give_back(&self, token: &str) {
+        let sent = self
+            .http
+            .post(self.url("Logout", Some(token)))
+            .json(&json!([cmd("Logout", json!({}))]))
+            .send()
+            .await;
+        if let Err(e) = sent {
+            tracing::warn!("couldn't sign out an old session: {}", self.unreachable(&e));
+        }
     }
 
     /// Give the session back (on stopping).
     pub async fn logout(&self) {
-        if let Some((t, _)) = self.session.lock().await.take() {
-            let _ = self
-                .http
-                .post(self.url("Logout", Some(&t)))
-                .json(&json!([cmd("Logout", json!({}))]))
-                .send()
-                .await;
+        let old = self.session.lock().await.take();
+        if let Some((t, _)) = old {
+            self.give_back(&t).await;
         }
     }
 
@@ -563,28 +582,41 @@ impl Reolink {
     }
 
     /// A still from a channel, as JPEG bytes.
+    /// Signs in again once if the token was refused, as [`Self::call`] does.
     pub async fn snap(&self, channel: u32) -> Result<Vec<u8>> {
-        let token = self.token().await?;
-        let rs: u32 = rand_suffix();
-        let res = self
-            .http
-            .get(format!(
-                "{}/cgi-bin/api.cgi?cmd=Snap&channel={channel}&rs={rs}&token={token}",
-                self.base
-            ))
-            .send()
-            .await
-            .map_err(|e| self.unreachable(&e))?;
-        let bytes = res
-            .bytes()
-            .await
-            .map_err(crate::redact::http_error)?
-            .to_vec();
-        if bytes.starts_with(&[0xff, 0xd8]) {
-            Ok(bytes)
-        } else {
-            bail!("the camera sent no picture")
+        for attempt in 0..2 {
+            let token = self.token().await?;
+            let rs: u32 = rand_suffix();
+            let res = self
+                .http
+                .get(format!(
+                    "{}/cgi-bin/api.cgi?cmd=Snap&channel={channel}&rs={rs}&token={token}",
+                    self.base
+                ))
+                .send()
+                .await
+                .map_err(|e| self.unreachable(&e))?;
+            let bytes = res
+                .bytes()
+                .await
+                .map_err(crate::redact::http_error)?
+                .to_vec();
+            if bytes.starts_with(&[0xff, 0xd8]) {
+                return Ok(bytes);
+            }
+            // Not a picture: Reolink's answer saying why, when it is one.
+            let why = serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|v| results(&v).into_iter().find_map(|r| r.err()));
+            match why {
+                Some(e) if attempt == 0 && e.needs_login() => {
+                    *self.session.lock().await = None;
+                }
+                Some(e) => bail!("the camera sent no picture: {e}"),
+                None => bail!("the camera sent no picture"),
+            }
         }
+        bail!("the camera sent no picture")
     }
 }
 
@@ -636,6 +668,20 @@ mod tests {
         let e = parse_login(&refused).unwrap_err();
         assert_eq!(e.rsp_code, -7);
         assert!(e.needs_login());
+    }
+
+    #[test]
+    fn a_short_lease_is_kept_for_a_while_not_renewed_on_every_call() {
+        let s = Duration::from_secs;
+        // A long lease: renewed five minutes before it runs out.
+        assert_eq!(renew_after(s(3600)), s(3300));
+        // A lease of five minutes or less: renewed halfway, never at once.
+        assert_eq!(renew_after(s(300)), s(150));
+        assert_eq!(renew_after(s(120)), s(60));
+        // Even a lease of nothing is used for a few seconds; a refused token
+        // signs in again in `call`.
+        assert_eq!(renew_after(s(0)), RENEW_FLOOR);
+        assert!(renew_after(s(1)) > Duration::ZERO);
     }
 
     #[test]
@@ -798,6 +844,21 @@ mod tests {
         assert_eq!(set_ir(0, false)["param"]["IrLights"]["state"], "Off");
         assert_eq!(ptz_op("zoom_in"), Some("ZoomInc"));
         assert_eq!(ptz_op("spin"), None);
+    }
+
+    /// A camera that restarted has forgotten the session. A still asked for
+    /// with the old token gets "please login first", not a picture: it signs
+    /// in again and asks once more, as every other call does — not "the
+    /// camera sent no picture" until something else happens to sign in.
+    #[tokio::test]
+    async fn a_still_signs_in_again_when_the_session_is_gone() {
+        let fake = crate::fake::FakeReolink::start().await;
+        let api = Reolink::new(&fake.addr, false, "admin", "pw").unwrap();
+        assert!(api.snap(0).await.unwrap().starts_with(&[0xff, 0xd8]));
+        fake.forget_sessions();
+        let again = api.snap(0).await;
+        assert!(again.is_ok(), "{again:?}");
+        assert_eq!(fake.logins(), 2);
     }
 
     #[test]

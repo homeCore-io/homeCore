@@ -47,6 +47,9 @@ use crate::yolink::types::{is_device_unreachable, ApiError, DeviceInfo, YolinkRe
 /// [`SWEEP_EVERY`].
 const SWEEP_SETTLE: Duration = Duration::from_secs(20);
 const SWEEP_EVERY: Duration = Duration::from_secs(600);
+/// A report from a device not in the list reads the list again, at most
+/// this often.
+const STRANGER_EVERY: Duration = Duration::from_secs(120);
 /// How often the silence watcher looks.
 const WATCH_EVERY: Duration = Duration::from_secs(60);
 
@@ -76,6 +79,12 @@ pub struct Registry {
     pub metering: BTreeSet<String>,
     /// The hub, when the list includes it.
     pub hub: Option<DeviceInfo>,
+    /// Listed, but not bridged (the hub, kinds not supported): a report
+    /// from one is not a sign of a new device.
+    pub not_bridged: HashSet<String>,
+    /// Reported but not listed, and the list already read again for them;
+    /// forgotten at each hourly inventory.
+    pub strangers: HashSet<String>,
     pub inventoried: bool,
 }
 
@@ -103,7 +112,31 @@ pub struct Shared {
     pub poll_now: Notify,
     pub rescan: Notify,
     sweep: Notify,
+    /// A report from a device the list did not have: one just paired.
+    stranger: Notify,
     store: PathBuf,
+}
+
+/// The plugs learnt to meter, from the store beside the config. No file yet
+/// is nothing learnt; a file that can't be read is said, and relearnt.
+fn load_metering(store: &std::path::Path) -> BTreeSet<String> {
+    let text = match std::fs::read_to_string(store) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BTreeSet::new(),
+        Err(e) => {
+            warn!(path = %store.display(), error = %e, "Could not read what was learnt about the plugs; relearning");
+            return BTreeSet::new();
+        }
+    };
+    match serde_json::from_str::<Value>(&text)
+        .and_then(|v| serde_json::from_value::<BTreeSet<String>>(v["metering"].clone()))
+    {
+        Ok(m) => m,
+        Err(e) => {
+            warn!(path = %store.display(), error = %e, "What was learnt about the plugs is unreadable; relearning");
+            BTreeSet::new()
+        }
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -120,11 +153,7 @@ impl Shared {
         host: String,
         store: PathBuf,
     ) -> Arc<Self> {
-        let metering = std::fs::read_to_string(&store)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| serde_json::from_value::<BTreeSet<String>>(v["metering"].clone()).ok())
-            .unwrap_or_default();
+        let metering = load_metering(&store);
         Arc::new(Self {
             publisher,
             api,
@@ -143,6 +172,7 @@ impl Shared {
             poll_now: Notify::new(),
             rescan: Notify::new(),
             sweep: Notify::new(),
+            stranger: Notify::new(),
             store,
         })
     }
@@ -207,7 +237,18 @@ impl Shared {
         let (hc_id, fx, learnt) = {
             let mut reg = self.registry();
             let Some(dev) = reg.devices.get_mut(yl_id) else {
-                debug!(device_id = %yl_id, "Report for a device not in the hub's list, ignoring");
+                if reg.not_bridged.contains(yl_id) {
+                    trace!(device_id = %yl_id, "Report from a device this plugin does not bridge");
+                } else if !reg.strangers.insert(yl_id.to_string()) {
+                    // Already asked for; the list did not have it. Asked
+                    // again after the next hourly inventory.
+                    debug!(device_id = %yl_id, "Report from a device the hub does not list, ignoring");
+                } else {
+                    // Most likely one just paired: read the list now rather
+                    // than at the next hourly inventory.
+                    info!(device_id = %yl_id, "Report from a device not in the hub's list; reading the list again");
+                    self.stranger.notify_one();
+                }
                 return;
             };
             let Some(r) = read(&dev.kind, &dev.caps, data) else {
@@ -309,22 +350,47 @@ impl Shared {
     pub async fn sync_inventory(&self, republish: bool) -> Result<usize> {
         let list = self.api.get_device_list().await?;
         if list.is_empty() {
-            anyhow::bail!("the hub listed no devices");
+            // An account or hub with nothing paired yet is not a failure:
+            // it used to fail startup three times and exit, and homeCore
+            // restarted it, forever. Said on the page instead, and looked at
+            // again at the next inventory. Nothing known is removed on an
+            // empty list (one could be a hub's glitch), and the leftovers
+            // from an earlier run wait for a list that has something in it.
+            let known = self.registry().devices.len();
+            warn!(
+                known,
+                "The YoLink hub listed no devices; nothing to bridge until one is paired"
+            );
+            self.notices.raise(
+                PluginNotice::warning(
+                    "no_devices",
+                    "YoLink lists no devices for this hub or account.",
+                )
+                .with_remedy(
+                    "Pair a device in the YoLink app (on this hub, for a local hub). \
+                     The plugin looks again at the next inventory, or press Rescan devices.",
+                ),
+            );
+            return Ok(known);
         }
+        self.notices.clear("no_devices");
         let first = !self.registry().inventoried;
         let mut seen = HashSet::new();
         let mut fresh = Vec::new();
         let mut renamed = Vec::new();
         {
             let mut reg = self.registry();
+            reg.not_bridged.clear();
             for info in list {
                 let kind = DeviceKind::from_yolink_type(&info.device_type);
                 if kind == DeviceKind::Hub {
+                    reg.not_bridged.insert(info.device_id.clone());
                     reg.hub = Some(info);
                     continue;
                 }
                 if !kind.is_supported() {
                     debug!(device_type = %info.device_type, "Skipping unsupported device type");
+                    reg.not_bridged.insert(info.device_id.clone());
                     continue;
                 }
                 let id = info.device_id.clone();
@@ -343,6 +409,14 @@ impl Shared {
                                 dev.schema_sent = None;
                             }
                             renamed.push(id.clone());
+                        }
+                        if dev.info.model_name != info.model_name {
+                            // What it can do follows the model; a plug seen
+                            // metering still meters. The schema follows.
+                            let mut caps =
+                                crate::devices::Caps::from_model(info.model_name.as_deref());
+                            caps.metering |= dev.caps.metering;
+                            dev.caps = caps;
                         }
                         dev.info = info;
                         dev.kind = kind;
@@ -374,10 +448,22 @@ impl Shared {
             };
             // Names this kind no longer publishes, removed from homeCore.
             if let Some(gone) = crate::schema::retired_state(&kind) {
-                let _ = self.publisher.publish_state_partial(&hc_id, &gone).await;
+                if let Err(e) = self.publisher.publish_state_partial(&hc_id, &gone).await {
+                    warn!(hc_id, error = %e, "Could not clear the names this kind no longer uses");
+                }
             }
             if let Err(e) = self.publisher.subscribe_commands(&hc_id).await {
                 warn!(hc_id, error = %e, "Failed to subscribe commands");
+            }
+        }
+        // One found after startup (just paired) is read now, not at the
+        // next hourly poll. At startup the first poll does it.
+        if !first {
+            for id in &fresh {
+                let info = self.registry().devices.get(id).map(|d| d.info.clone());
+                if let Some(info) = info {
+                    self.poll_one(id, &info).await;
+                }
             }
         }
 
@@ -409,14 +495,22 @@ impl Shared {
             };
             if gone {
                 info!(hc_id, "No longer in the hub's list twice running; removing");
-                if self
+                match self
                     .publisher
                     .unregister_device(self.publisher.plugin_id(), &hc_id)
                     .await
-                    .is_ok()
                 {
-                    self.registry().devices.remove(&id);
-                    self.registry().metering.remove(&id);
+                    Ok(_) => {
+                        self.registry().devices.remove(&id);
+                        let forgot = self.registry().metering.remove(&id);
+                        if forgot {
+                            self.save_store();
+                        }
+                    }
+                    // Kept, and tried again at the next inventory.
+                    Err(e) => {
+                        warn!(hc_id, error = %e, "Could not remove it; trying again next time")
+                    }
                 }
             } else {
                 warn!(
@@ -671,9 +765,25 @@ fn said(e: &anyhow::Error) -> String {
             "The hub is busy ({}) — too many requests to it in a minute; try again shortly",
             a.code
         ),
-        Some(a) => format!("YoLink said no ({}: {})", a.code, a.desc),
-        None => format!("The hub didn't answer: {e}"),
+        Some(a) if a.is_token_refused() || ApiError::kind_of(&a.code) == "auth_failed" => format!(
+            "YoLink refused the sign-in ({}: {}) — check the Client ID and Secret under Configuration",
+            a.code,
+            a.words()
+        ),
+        Some(a) => format!("YoLink said no ({}: {})", a.code, a.words()),
+        None => format!("The hub didn't answer: {e:#}"),
     }
+}
+
+/// The YoLink code a [`said`] message carries: `(020104` → `020104`.
+fn code_in(e: &str) -> Option<&str> {
+    e.match_indices('(').find_map(|(i, _)| {
+        let rest = &e[i + 1..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        (end >= 3).then(|| &rest[..end])
+    })
 }
 
 /// The attributes a command sets, without homeCore's own metadata
@@ -692,8 +802,11 @@ fn operation_of(cmd: &Value) -> String {
 
 /// A failure's kind, for `plugin_command_result`.
 pub fn error_code(e: &str) -> &'static str {
+    if let Some(code) = code_in(e) {
+        return ApiError::kind_of(code);
+    }
     let l = e.to_ascii_lowercase();
-    if l.contains("000201") || l.contains("couldn't reach") {
+    if l.contains("couldn't reach") {
         "unreachable"
     } else if l.contains("busy") || l.contains("020104") || l.contains("010301") {
         "rate_limited"
@@ -708,6 +821,18 @@ pub fn error_code(e: &str) -> &'static str {
     }
 }
 
+/// Keep a device's `last_command_error` and say whether it needs publishing:
+/// when it changed, and the first time since the plugin started — core kept
+/// the one from before.
+fn error_changed(
+    held: &mut HashMap<String, Option<String>>,
+    hc_id: &str,
+    now: &Option<String>,
+) -> bool {
+    let before = held.insert(hc_id.to_string(), now.clone());
+    before.as_ref() != Some(now)
+}
+
 /// Say how a command went: on the device (`last_command_error`, null once
 /// one succeeds), as `cmd/result`, and as a `plugin_command_result` event.
 pub async fn report(s: &Shared, hc_id: &str, operation: &str, result: Result<(), String>) {
@@ -715,16 +840,17 @@ pub async fn report(s: &Shared, hc_id: &str, operation: &str, result: Result<(),
         warn!(hc_id, operation, error = %e, "Command failed");
     }
     let now = result.as_ref().err().cloned();
-    let changed = {
-        let mut held = lock(&s.last_errors);
-        let before = held.insert(hc_id.to_string(), now.clone());
-        before.flatten() != now
-    };
+    let changed = error_changed(&mut lock(&s.last_errors), hc_id, &now);
     if changed {
-        let _ = s
+        if let Err(e) = s
             .publisher
             .publish_state_partial(hc_id, &json!({ "last_command_error": now }))
-            .await;
+            .await
+        {
+            warn!(hc_id, error = %e, "Could not publish last_command_error");
+            // Not held as said, so the next result says it again.
+            lock(&s.last_errors).remove(hc_id);
+        }
     }
     // `cmd/result` first: homeCore then ignores this plugin's older
     // `plugin_command_result` events, which any plugin could send.
@@ -733,7 +859,7 @@ pub async fn report(s: &Shared, hc_id: &str, operation: &str, result: Result<(),
         Err(e) => plugin_sdk_rs::CommandResult::failed(error_code(e), e.as_str()),
     };
     if let Err(e) = s.publisher.publish_command_result(hc_id, &said).await {
-        debug!(hc_id, error = %e, "Could not publish the command result");
+        warn!(hc_id, error = %e, "Could not publish the command result");
     }
     let mut payload = json!({
         "plugin_id": s.publisher.plugin_id(),
@@ -750,7 +876,7 @@ pub async fn report(s: &Shared, hc_id: &str, operation: &str, result: Result<(),
         .publish_event("plugin_command_result", &payload)
         .await
     {
-        debug!(hc_id, error = %e, "Could not publish the command result");
+        warn!(hc_id, error = %e, "Could not publish the command result");
     }
 }
 
@@ -806,16 +932,30 @@ pub async fn poll_loop(s: Arc<Shared>) {
     let mut inv = tokio::time::interval(s.opts.inventory_interval);
     inv.tick().await;
     let mut last_sweep: Option<Instant> = None;
+    let mut last_stranger: Option<Instant> = None;
     loop {
         tokio::select! {
+            _ = s.stranger.notified() => {
+                // At most once per STRANGER_EVERY: a device the hub reports
+                // but never lists (a shared one) must not hammer the API.
+                if let Some(t) = last_stranger.filter(|t| t.elapsed() < STRANGER_EVERY) {
+                    tokio::time::sleep(STRANGER_EVERY - t.elapsed()).await;
+                }
+                last_stranger = Some(Instant::now());
+                if let Err(e) = s.sync_inventory(false).await {
+                    warn!(error = %e, "Reading the hub's device list for a new device failed");
+                }
+            }
             _ = poll.tick() => s.poll_all("hourly").await,
             _ = inv.tick() => {
+                s.registry().strangers.clear();
                 if let Err(e) = s.sync_inventory(false).await {
                     warn!(error = %e, "Reading the hub's device list failed");
                 }
             }
             _ = s.poll_now.notified() => s.poll_all("asked").await,
             _ = s.rescan.notified() => {
+                s.registry().strangers.clear();
                 if let Err(e) = s.sync_inventory(true).await {
                     warn!(error = %e, "Rescan failed");
                 }
@@ -976,8 +1116,74 @@ mod tests {
         );
         assert_eq!(
             error_code("YoLink said no (010200: params is not valid)"),
-            "rejected"
+            "invalid_params"
         );
+    }
+
+    /// A bridge over a stand-in hub whose device list is `lists[n]` on the
+    /// n-th read (the last one repeated).
+    async fn over_fake_hub(lists: Vec<Value>) -> Arc<Shared> {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (url, _) = crate::testing::http(move |req| {
+            if req.path.ends_with("/token") {
+                return json!({ "access_token": "t", "expires_in": 7200 });
+            }
+            assert!(req.body.contains("Home.getDeviceList"), "{}", req.body);
+            let n = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let devices = lists[n.min(lists.len() - 1)].clone();
+            json!({ "code": "000000", "data": { "devices": devices } })
+        })
+        .await;
+        let tokens = crate::auth::TokenManager::new(
+            format!("{url}/open/yolink/token"),
+            "c".into(),
+            "s".into(),
+        );
+        Shared::new(
+            DevicePublisher::test_instance("plugin.yolink"),
+            Arc::new(YolinkApi::new(url, tokens)),
+            PluginNotices::test_instance(),
+            Options {
+                poll_interval: Duration::from_secs(3600),
+                inventory_interval: Duration::from_secs(3600),
+                poll_device_delay: Duration::ZERO,
+                initial_fetch_delay: Duration::ZERO,
+                silent_after: Span::minutes(540),
+            },
+            Mode::Local,
+            "127.0.0.1".into(),
+            std::env::temp_dir().join("hc-yolink-test-never-written.json"),
+        )
+    }
+
+    /// The model is not in every listing. A probe first listed without one
+    /// and then with `YS8004` is a probe from then on: no humidity.
+    #[tokio::test]
+    async fn a_model_learnt_from_a_later_listing_sets_what_the_device_can_do() {
+        let bare = json!([{ "deviceId": "aa00000000000001", "token": "t", "name": "Freezer", "type": "THSensor" }]);
+        let full = json!([{ "deviceId": "aa00000000000001", "token": "t", "name": "Freezer", "type": "THSensor", "modelName": "YS8004-UC" }]);
+        let s = over_fake_hub(vec![bare, full]).await;
+        s.sync_inventory(false).await.unwrap();
+        assert!(!s.registry().devices["aa00000000000001"].caps.temp_only);
+        s.sync_inventory(false).await.unwrap();
+        assert!(
+            s.registry().devices["aa00000000000001"].caps.temp_only,
+            "the model now says it is a probe"
+        );
+    }
+
+    /// core keeps `last_command_error` across a restart of the plugin. The
+    /// first command after a start says it, so an error from before the
+    /// restart is cleared by the next success instead of staying for good.
+    #[test]
+    fn the_first_result_after_a_restart_says_the_error() {
+        let mut held = HashMap::new();
+        assert!(error_changed(&mut held, "yolink.a", &None), "said once");
+        assert!(!error_changed(&mut held, "yolink.a", &None), "not again");
+        let e = Some("The hub is busy".to_string());
+        assert!(error_changed(&mut held, "yolink.a", &e));
+        assert!(!error_changed(&mut held, "yolink.a", &e));
+        assert!(error_changed(&mut held, "yolink.a", &None));
     }
 
     #[test]
@@ -1018,5 +1224,42 @@ mod tests {
         }
         .into();
         assert_eq!(error_code(&said(&e)), "unreachable");
+    }
+
+    /// Every documented code is in words, and its kind reaches cmd/result.
+    #[test]
+    fn api_codes_are_said_plainly() {
+        let said_of = |code: &str| {
+            said(
+                &ApiError {
+                    code: code.into(),
+                    desc: String::new(),
+                }
+                .into(),
+            )
+        };
+        let s = said_of("010203");
+        assert_eq!(
+            s,
+            "YoLink said no (010203: this device doesn't support that command)"
+        );
+        assert_eq!(error_code(&s), "unsupported");
+        let s = said_of("010102");
+        assert!(s.starts_with("YoLink refused the sign-in (010102"), "{s}");
+        assert_eq!(error_code(&s), "auth_failed");
+        assert_eq!(error_code(&said_of("010200")), "invalid_params");
+        assert_eq!(error_code(&said_of("010301")), "rate_limited");
+        assert_eq!(error_code(&said_of("020101")), "not_found");
+        assert_eq!(error_code(&said_of("010000")), "unavailable");
+        // An unknown code keeps YoLink's own words.
+        let s = said(
+            &ApiError {
+                code: "123456".into(),
+                desc: "Something new".into(),
+            }
+            .into(),
+        );
+        assert_eq!(s, "YoLink said no (123456: Something new)");
+        assert_eq!(error_code(&s), "rejected");
     }
 }

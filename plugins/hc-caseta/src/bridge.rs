@@ -7,9 +7,9 @@
 //! backoff, and connects again.
 //!
 //! While there is no session nothing is queued for later: a command that
-//! arrives is refused at once with `last_command_error` "the Smart Bridge is
-//! offline", and one that waited longer than [`STALE_AFTER`] is not sent
-//! late. Every command ends in a `plugin_command_result` event.
+//! arrives — during the backoff, or while connecting and logging in — is
+//! refused at once with `last_command_error` "the Smart Bridge is offline",
+//! and one that waited longer than [`STALE_AFTER`] is not sent late. Every command ends in a `plugin_command_result` event.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -28,7 +28,7 @@ use crate::lip::protocol::{
 };
 use crate::memory::{Learned, Memory};
 use crate::pico::{Buttons, Effect};
-use crate::session::{next_backoff, InFlight, Liveness, Sent};
+use crate::session::{next_backoff, Answered, InFlight, Liveness, Sent};
 use crate::ui_actions::{self, Heard, LinkState, Press, StatusHandle};
 use plugin_sdk_rs::types::PluginNotice;
 use plugin_sdk_rs::{DeviceHardware, DevicePublisher, PluginNotices};
@@ -36,9 +36,15 @@ use plugin_sdk_rs::{DeviceHardware, DevicePublisher, PluginNotices};
 /// A command from homeCore: the device, the body, and when it arrived.
 pub type Command = (String, Value, Instant);
 
+/// A hold timer ran out: the Pico, the button, and which press it timed.
+type HoldFired = (u32, u32, u64);
+
 /// A command older than this is not sent: whoever asked has moved on, and a
 /// light switching itself on half a minute later is worse than an error.
 pub const STALE_AFTER: Duration = Duration::from_secs(30);
+
+/// Why a command that arrives while the session is being set up is refused.
+const CONNECTING: &str = "the Smart Bridge is offline: still connecting, so this was not sent";
 
 /// Backoff between connection attempts, from `reconnect_delay_secs` up to
 /// this.
@@ -74,7 +80,9 @@ pub struct Bridge {
     /// Pico integration ID → which of its buttons are down.
     picos: HashMap<u32, Buttons>,
     /// (Pico, button) → stops its hold timer.
-    hold_timers: HashMap<(u32, u32), oneshot::Sender<()>>,
+    hold_timers: HashMap<(u32, u32), (u64, oneshot::Sender<()>)>,
+    /// Presses counted, so a hold timer names the press it belongs to.
+    presses: u64,
     in_flight: InFlight,
     /// The `last_command_error` each device shows, so it is published only
     /// when it changes.
@@ -147,6 +155,7 @@ impl Bridge {
             bridge_ids,
             picos,
             hold_timers: HashMap::new(),
+            presses: 0,
             in_flight: InFlight::default(),
             last_errors: HashMap::new(),
             schemas: HashMap::new(),
@@ -196,19 +205,19 @@ impl Bridge {
             // Names this device no longer publishes (`brightness`,
             // `occupancy`), removed from the retained state.
             if let Some(gone) = crate::schema::retired_state(&dev.config) {
-                let _ = self.publisher.publish_state_partial(&hc_id, &gone).await;
+                self.publish_partial(&hc_id, &gone).await;
             }
             let is_pico = dev.kind == DeviceKind::Pico;
             self.publish_schema(id).await;
             if is_pico {
                 self.publish_pico_layout(id).await;
                 let rest = crate::schema::pico_at_rest(&self.devices[&id]);
-                let _ = self.publisher.publish_state_partial(&hc_id, &rest).await;
+                self.publish_partial(&hc_id, &rest).await;
             }
             // Offline until the bridge is: nothing is said to work before the
             // plugin has a session that could make it work. Last, because
             // homeCore takes any state published as the device being there.
-            let _ = self.publisher.publish_availability(&hc_id, false).await;
+            self.publish_up(&hc_id, false).await;
             live.insert(hc_id);
         }
 
@@ -244,14 +253,9 @@ impl Bridge {
             self.schemas.insert(scene.hc_id.clone(), schema);
             // Activation used to leave an unconfirmed `on: true` that nothing
             // ever reset; a scene here reports nothing, so it is removed.
-            let _ = self
-                .publisher
-                .publish_state_partial(&scene.hc_id, &json!({ "on": null }))
+            self.publish_partial(&scene.hc_id, &json!({ "on": null }))
                 .await;
-            let _ = self
-                .publisher
-                .publish_availability(&scene.hc_id, false)
-                .await;
+            self.publish_up(&scene.hc_id, false).await;
             live.insert(scene.hc_id.clone());
         }
 
@@ -291,7 +295,7 @@ impl Bridge {
             return;
         };
         if let Some(cat) = crate::schema::button_catalogue(dev) {
-            let _ = self.publisher.publish_state_partial(&dev.hc_id, &cat).await;
+            self.publish_partial(&dev.hc_id, &cat).await;
         }
         let learned = self
             .memory
@@ -444,7 +448,8 @@ impl Bridge {
             s.state = state;
             s.error = Some(why);
         });
-        for (_, cancel) in self.hold_timers.drain() {
+        for (_, (_, cancel)) in self.hold_timers.drain() {
+            // Harmless if it fails: the timer has already run out.
             let _ = cancel.send(());
         }
         for b in self.picos.values_mut() {
@@ -461,7 +466,22 @@ impl Bridge {
             }
         }
         for id in self.all_ids() {
-            let _ = self.publisher.publish_availability(&id, false).await;
+            self.publish_up(&id, false).await;
+        }
+    }
+
+    /// A partial state publish, its failure logged: homeCore's view of the
+    /// device is behind the room until the next one gets through.
+    async fn publish_partial(&self, hc_id: &str, patch: &Value) {
+        if let Err(e) = self.publisher.publish_state_partial(hc_id, patch).await {
+            warn!(hc_id, error = %e, "Failed to publish state");
+        }
+    }
+
+    /// An availability publish, its failure logged.
+    async fn publish_up(&self, hc_id: &str, online: bool) {
+        if let Err(e) = self.publisher.publish_availability(hc_id, online).await {
+            warn!(hc_id, online, error = %e, "Failed to publish availability");
         }
     }
 
@@ -485,13 +505,23 @@ impl Bridge {
     ) -> anyhow::Result<End> {
         info!(host = %self.caseta_cfg.host, port = self.caseta_cfg.port, "Connecting to Caseta Pro bridge");
 
-        let (mut reader, writer) = connect(
-            &self.caseta_cfg.host,
-            self.caseta_cfg.port,
-            &self.caseta_cfg.username,
-            &self.caseta_cfg.password,
-        )
-        .await?;
+        // Connecting and logging in can take the better part of a minute
+        // against a bridge that is slow or gone. Commands are not left
+        // waiting through it to go out late: each is refused as it arrives.
+        let cfg = self.caseta_cfg.clone();
+        let connecting = connect(&cfg.host, cfg.port, &cfg.username, &cfg.password);
+        tokio::pin!(connecting);
+        let (mut reader, writer) = loop {
+            tokio::select! {
+                r = &mut connecting => break r?,
+                cmd = cmd_rx.recv() => match cmd {
+                    Some((hc_id, payload, _)) => {
+                        self.refuse(&hc_id, &payload, CONNECTING).await;
+                    }
+                    None => return Ok(End::Shutdown),
+                },
+            }
+        };
         let crate::lip::connection::LipWriter { tx, mut dead } = writer;
         *was_up = true;
 
@@ -499,7 +529,7 @@ impl Bridge {
         self.came_online().await;
         self.query_initial_states(&tx).await;
 
-        let (hold_tx, mut hold_rx) = mpsc::channel::<(u32, u32)>(32);
+        let (hold_tx, mut hold_rx) = mpsc::channel::<HoldFired>(32);
         let mut live = Liveness::new(Instant::now());
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -521,8 +551,8 @@ impl Bridge {
                         None => return Ok(End::Shutdown),
                     }
                 }
-                Some((pico, button)) = hold_rx.recv() => {
-                    self.handle_hold(pico, button).await;
+                Some(fired) = hold_rx.recv() => {
+                    self.handle_hold(fired).await;
                 }
                 Some(()) = reconnect_rx.recv() => return Ok(End::Reconnect),
                 why = &mut dead => {
@@ -539,7 +569,7 @@ impl Bridge {
                         live.sent_keepalive(now);
                     }
                     for sent in self.in_flight.expire(now) {
-                        self.settle(sent, &tx).await;
+                        self.settle(sent, &tx, false).await;
                     }
                 }
             }
@@ -558,7 +588,7 @@ impl Bridge {
             s.last_heard = Some(ui_actions::now());
         });
         for id in self.all_ids() {
-            let _ = self.publisher.publish_availability(&id, true).await;
+            self.publish_up(&id, true).await;
         }
         // Nothing is down after a reconnect: a release lost with the old
         // session must not leave a button "pressed" for good.
@@ -569,10 +599,7 @@ impl Bridge {
             }
             if let Some(dev) = self.devices.get(&id) {
                 let rest = crate::schema::pico_at_rest(dev);
-                let _ = self
-                    .publisher
-                    .publish_state_partial(&dev.hc_id, &rest)
-                    .await;
+                self.publish_partial(&dev.hc_id, &rest).await;
             }
         }
     }
@@ -585,7 +612,7 @@ impl Bridge {
         &mut self,
         msg: LipMessage,
         tx: &mpsc::Sender<String>,
-        hold_tx: &mpsc::Sender<(u32, u32)>,
+        hold_tx: &mpsc::Sender<HoldFired>,
     ) -> anyhow::Result<()> {
         match msg {
             LipMessage::Output {
@@ -624,10 +651,7 @@ impl Bridge {
                     if dev.is_group() {
                         let occupied = state == OccupancyState::Occupied;
                         let patch = dev.translate_occupancy_state(occupied);
-                        let _ = self
-                            .publisher
-                            .publish_state_partial(&dev.hc_id, &patch)
-                            .await;
+                        self.publish_partial(&dev.hc_id, &patch).await;
                     }
                 }
             }
@@ -635,16 +659,23 @@ impl Bridge {
             LipMessage::Error { code, raw } => {
                 let words = error_words(code);
                 if self.in_flight.error(&words).is_none() {
-                    warn!(line = %raw, "The bridge sent an error with nothing waiting for an answer");
+                    // Not guessed at: blaming the wrong line is how a zone
+                    // that exists was once marked offline.
+                    warn!(
+                        line = %raw,
+                        error = %words,
+                        unsure = self.in_flight.is_unsure(),
+                        "The bridge sent an error that can't be matched to anything sent"
+                    );
                 } else {
                     debug!(line = %raw, "The bridge refused a line");
                 }
             }
-            LipMessage::Prompt => {
-                if let Some(sent) = self.in_flight.prompt() {
-                    self.settle(sent, tx).await;
-                }
-            }
+            LipMessage::Prompt => match self.in_flight.prompt() {
+                Some(Answered::Done(sent)) => self.settle(sent, tx, false).await,
+                Some(Answered::Late(sent)) => self.settle(sent, tx, true).await,
+                None => {}
+            },
             LipMessage::LoginPrompt => {
                 anyhow::bail!("the bridge asked for the login again");
             }
@@ -655,6 +686,20 @@ impl Bridge {
 
     /// `~OUTPUT,id,1,level`.
     async fn handle_level(&mut self, integration_id: u32, value: f64) {
+        self.in_flight.heard_level(integration_id);
+        // A zone once taken for missing has spoken: it is there after all.
+        let was_missing = ui_actions::with_ret(&self.status, |s| {
+            s.not_on_bridge.remove(&integration_id).is_some()
+        });
+        if was_missing {
+            if let Some(dev) = self.devices.get(&integration_id) {
+                info!(hc_id = %dev.hc_id, "A zone taken for missing reported a level; back online");
+                if let Err(e) = self.publisher.publish_availability(&dev.hc_id, true).await {
+                    warn!(hc_id = %dev.hc_id, error = %e, "Failed to publish availability");
+                }
+            }
+            self.refresh_unknown_notice();
+        }
         let Some(dev) = self.devices.get_mut(&integration_id) else {
             self.heard(
                 integration_id.to_string(),
@@ -673,15 +718,12 @@ impl Bridge {
             c.extend(s.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
         dev.confirmed = Some(confirmed);
+        let (hc_id, kind) = (dev.hc_id.clone(), dev.kind.clone());
         // Partial: a full publish would wipe `last_command_error`.
-        let _ = self
-            .publisher
-            .publish_state_partial(&dev.hc_id, &state)
-            .await;
+        self.publish_partial(&hc_id, &state).await;
 
         // Set up as a switch, but it reports a level between: it dims.
-        if dev.kind == DeviceKind::Switch && value > 0.0 && value < 100.0 {
-            let hc_id = dev.hc_id.clone();
+        if kind == DeviceKind::Switch && value > 0.0 && value < 100.0 {
             let new = ui_actions::with_ret(&self.status, |s| {
                 s.dims.insert(hc_id.clone(), value).is_none()
             });
@@ -748,7 +790,7 @@ impl Bridge {
         integration_id: u32,
         component: u32,
         action: DeviceAction,
-        hold_tx: &mpsc::Sender<(u32, u32)>,
+        hold_tx: &mpsc::Sender<HoldFired>,
     ) {
         if self.bridge_ids.contains(&integration_id) && !self.devices.contains_key(&integration_id)
         {
@@ -761,7 +803,7 @@ impl Bridge {
                 Some(&i) => {
                     let scene = &self.scenes[i];
                     info!(scene = %scene.hc_id, "The bridge says a scene ran");
-                    let _ = self
+                    if let Err(e) = self
                         .publisher
                         .publish_event(
                             "caseta_scene_activated",
@@ -773,7 +815,10 @@ impl Bridge {
                                 "button": component,
                             }),
                         )
-                        .await;
+                        .await
+                    {
+                        warn!(error = %e, "Failed to publish a scene activation");
+                    }
                 }
                 None => self.heard(
                     format!("{integration_id}:{component}"),
@@ -807,13 +852,8 @@ impl Bridge {
                 .filter(|b| !next.contains(b))
                 .map(|b| (format!("button_{b}"), Value::Null))
                 .collect();
-            if !gone.is_empty() {
-                let _ = self
-                    .publisher
-                    .publish_state_partial(&dev.hc_id, &Value::Object(gone))
-                    .await;
-            }
             dev.buttons = next.clone();
+            let hc_id = dev.hc_id.clone();
             self.memory.learned_buttons.insert(
                 dev.config.local_id(),
                 Learned {
@@ -821,16 +861,16 @@ impl Bridge {
                     over: dev.config.buttons.clone(),
                 },
             );
+            if !gone.is_empty() {
+                self.publish_partial(&hc_id, &Value::Object(gone)).await;
+            }
             self.memory.save(&self.memory_path);
             self.publish_schema(integration_id).await;
             self.publish_pico_layout(integration_id).await;
             if let Some(dev) = self.devices.get(&integration_id) {
                 let rest = crate::schema::pico_at_rest(dev);
                 // Every button at rest, but not the one going down now.
-                let _ = self
-                    .publisher
-                    .publish_state_partial(&dev.hc_id, &rest)
-                    .await;
+                self.publish_partial(&dev.hc_id, &rest).await;
             }
         }
 
@@ -865,8 +905,19 @@ impl Bridge {
     }
 
     /// A hold timer ran out.
-    async fn handle_hold(&mut self, pico: u32, button: u32) {
-        self.hold_timers.remove(&(pico, button));
+    async fn handle_hold(&mut self, (pico, button, press): HoldFired) {
+        // Only the timer of the press still down holds it: a fire queued
+        // while the loop was busy may belong to an earlier press, already
+        // released, of the same button.
+        match self.hold_timers.get(&(pico, button)) {
+            Some((current, _)) if *current == press => {
+                self.hold_timers.remove(&(pico, button));
+            }
+            _ => {
+                debug!(pico, button, "A hold for a press already over");
+                return;
+            }
+        }
         let Some(hc_id) = self.devices.get(&pico).map(|d| d.hc_id.clone()) else {
             return;
         };
@@ -889,21 +940,25 @@ impl Bridge {
         pico: u32,
         hc_id: &str,
         effects: Vec<Effect>,
-        hold_tx: &mpsc::Sender<(u32, u32)>,
+        hold_tx: &mpsc::Sender<HoldFired>,
     ) {
         for e in effects {
             match e {
                 Effect::Publish(patch) => {
-                    let _ = self.publisher.publish_state_partial(hc_id, &patch).await;
+                    self.publish_partial(hc_id, &patch).await;
                 }
                 Effect::CancelHold(n) => {
-                    if let Some(cancel) = self.hold_timers.remove(&(pico, n)) {
+                    if let Some((_, cancel)) = self.hold_timers.remove(&(pico, n)) {
+                        // Harmless if it fails: the timer has already run out.
                         let _ = cancel.send(());
                     }
                 }
                 Effect::StartHold(n) => {
                     let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-                    if let Some(old) = self.hold_timers.insert((pico, n), cancel_tx) {
+                    self.presses += 1;
+                    let press = self.presses;
+                    if let Some((_, old)) = self.hold_timers.insert((pico, n), (press, cancel_tx)) {
+                        // Harmless if it fails: the timer has already run out.
                         let _ = old.send(());
                     }
                     let tx = hold_tx.clone();
@@ -911,7 +966,8 @@ impl Bridge {
                     tokio::spawn(async move {
                         tokio::select! {
                             _ = tokio::time::sleep(threshold) => {
-                                let _ = tx.send((pico, n)).await;
+                                // Harmless if it fails: the session that started it is over.
+                                let _ = tx.send((pico, n, press)).await;
                             }
                             _ = cancel_rx => {}
                         }
@@ -1020,7 +1076,7 @@ impl Bridge {
             Instant::now(),
         );
         if let Some(state) = echo {
-            let _ = self
+            if let Err(e) = self
                 .publisher
                 .publish_state_partial_for_command(
                     &dev_hc,
@@ -1028,7 +1084,10 @@ impl Bridge {
                     payload,
                     self.publisher.plugin_id(),
                 )
-                .await;
+                .await
+            {
+                warn!(hc_id = %dev_hc, error = %e, "Failed to publish a command's echo");
+            }
         }
     }
 
@@ -1053,41 +1112,73 @@ impl Bridge {
     }
 
     /// A command (or query) the bridge has answered, or that answer timed
-    /// out silently — which, for the bridge, is success.
-    async fn settle(&mut self, sent: Sent, tx: &mpsc::Sender<String>) {
+    /// out silently — which, for the bridge, is success. `late`: it was
+    /// already reported done by silence, and the bridge has refused it since.
+    async fn settle(&mut self, sent: Sent, tx: &mpsc::Sender<String>, late: bool) {
         if let (Some(id), Some(err)) = (sent.query, sent.error.as_ref()) {
+            if sent.answered {
+                // The zone's own level came back while the query waited, so
+                // the zone is there: this error is someone else's.
+                warn!(integration_id = id, error = %err, "An error matched to a query the bridge answered; not believed");
+                return;
+            }
+            if !err.contains("doesn't know") {
+                warn!(integration_id = id, error = %err, "The bridge refused a state query");
+                return;
+            }
             warn!(integration_id = id, error = %err, "The bridge has no zone with this ID");
             if let Some(dev) = self.devices.get(&id) {
                 let (hc_id, name) = (dev.hc_id.clone(), dev.config.name.clone());
                 ui_actions::with(&self.status, |s| {
                     s.not_on_bridge.insert(id, name);
                 });
-                let _ = self.publisher.publish_availability(&hc_id, false).await;
+                if let Err(e) = self.publisher.publish_availability(&hc_id, false).await {
+                    warn!(hc_id, error = %e, "Failed to publish availability");
+                }
                 self.refresh_unknown_notice();
             }
             return;
         }
         let Some(hc_id) = sent.hc_id.clone() else {
+            if let Some(err) = &sent.error {
+                warn!(operation = %sent.operation, error = %err, "The bridge refused one of the plugin's own lines");
+            }
             return;
         };
         match sent.error {
             None => self.report(&hc_id, &sent.operation, Ok(())).await,
             Some(err) => {
                 // Refused: the echo published for it is put back, and the
-                // zone asked what it really is.
+                // zone asked what it really is. Not put back when the
+                // refusal came late: newer state may have been heard since,
+                // and the query settles it either way.
                 if let Some(&id) = self.hc_to_id.get(&hc_id) {
                     if let Some(dev) = self.devices.get(&id) {
                         if let Some(restore) = sent
                             .restore
-                            .filter(|r| r.as_object().is_some_and(|o| !o.is_empty()))
+                            .filter(|r| !late && r.as_object().is_some_and(|o| !o.is_empty()))
                         {
-                            let _ = self.publisher.publish_state_partial(&hc_id, &restore).await;
+                            if let Err(e) =
+                                self.publisher.publish_state_partial(&hc_id, &restore).await
+                            {
+                                warn!(hc_id, error = %e, "Failed to put back a refused command's state");
+                            }
                         }
-                        if dev.is_output() && send_cmd(tx, &query_output(id)).await.is_ok() {
-                            self.in_flight.push(Sent::query(id), 1, Instant::now());
+                        if dev.is_output() {
+                            match send_cmd(tx, &query_output(id)).await {
+                                Ok(()) => self.in_flight.push(Sent::query(id), 1, Instant::now()),
+                                Err(e) => {
+                                    warn!(hc_id, error = %e, "Could not ask a refused zone its level");
+                                }
+                            }
                         }
                     }
                 }
+                let err = if late {
+                    format!("{err} (the bridge said so after it had been taken as done)")
+                } else {
+                    err
+                };
                 self.report(&hc_id, &sent.operation, Err(err)).await;
             }
         }
@@ -1101,6 +1192,8 @@ impl Bridge {
                 .collect::<Vec<_>>()
         });
         if missing.is_empty() {
+            // Every zone once missing has been heard from: nothing to say.
+            self.notices.clear("not_on_bridge");
             return;
         }
         self.notices.raise(
@@ -1127,15 +1220,13 @@ impl Bridge {
         let now = result.as_ref().err().cloned();
         let before = self.last_errors.insert(hc_id.to_string(), now.clone());
         if before.flatten() != now {
-            let _ = self
-                .publisher
-                .publish_state_partial(hc_id, &json!({ "last_command_error": now }))
+            self.publish_partial(hc_id, &json!({ "last_command_error": now }))
                 .await;
             // homeCore takes any state published as the device being there;
             // while there is no session, it is not.
             let up = ui_actions::with_ret(&self.status, |s| s.state == LinkState::Connected);
             if !up {
-                let _ = self.publisher.publish_availability(hc_id, false).await;
+                self.publish_up(hc_id, false).await;
             }
         }
         // `cmd/result` first: homeCore then ignores this plugin's older
@@ -1441,5 +1532,209 @@ mod action_tests {
         );
         assert_eq!(error_code("a scene only takes activate"), "invalid_params");
         assert_eq!(error_code("the bridge refused it (error 9)"), "rejected");
+    }
+}
+
+/// The bridge loop's handling of Pico events, against a broker that keeps
+/// what it is told.
+#[cfg(test)]
+mod pico_tests {
+    use super::*;
+    use crate::config::DeviceConfig;
+    use crate::test_support;
+
+    async fn bridge(plugin_id: &str) -> (Bridge, test_support::Published, String) {
+        let (publisher, published) = test_support::publisher(plugin_id).await;
+        let cfg = DeviceConfig {
+            integration_id: 6,
+            name: "Living room Pico".into(),
+            kind: Some(DeviceKind::Pico),
+            area: None,
+            fade_secs: None,
+            invert_position: false,
+            buttons: vec![],
+            button_names: vec![],
+        };
+        let id = publisher.device_id(&cfg.local_id()).unwrap();
+        let dev = DeviceEntry::new(cfg, id.clone()).unwrap();
+        let b = Bridge::new(
+            vec![dev],
+            vec![],
+            publisher,
+            CasetaConfig {
+                hold_threshold_ms: 50,
+                ..Default::default()
+            },
+            PluginNotices::test_instance(),
+            ui_actions::handle(Default::default()),
+            (
+                Memory::default(),
+                PathBuf::from("/nonexistent/.caseta-memory.json"),
+            ),
+        );
+        (b, published, id)
+    }
+
+    /// **A short press reported as a hold.** The first press's timer ran
+    /// out while its release and the next press were still waiting to be
+    /// read; its fire, handled after the second press, held that one at once
+    /// — and took the second press's timer entry with it.
+    #[tokio::test]
+    async fn an_earlier_press_does_not_hold_a_newer_one() {
+        let (mut b, published, id) = bridge("plugin.caseta-hold").await;
+        let (hold_tx, mut hold_rx) = mpsc::channel(8);
+
+        b.handle_device_event(6, 2, DeviceAction::Press, &hold_tx)
+            .await;
+        let fired = hold_rx.recv().await.unwrap();
+        b.handle_device_event(6, 2, DeviceAction::Release, &hold_tx)
+            .await;
+        b.handle_device_event(6, 2, DeviceAction::Press, &hold_tx)
+            .await;
+        b.handle_hold(fired).await;
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let partials = published.json_on(&id, "state/partial");
+        assert!(!partials.iter().any(|v| v["held"] == 2), "{partials:?}");
+        // The second press's own timer holds it.
+        let second = hold_rx.recv().await.unwrap();
+        b.handle_hold(second).await;
+        assert!(
+            published
+                .until(2, |p| p
+                    .json_on(&id, "state/partial")
+                    .iter()
+                    .any(|v| v["held"] == 2))
+                .await
+        );
+    }
+}
+
+/// The bridge against a stand-in Smart Bridge on loopback.
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use crate::config::DeviceConfig;
+    use crate::test_support;
+    use tokio::net::TcpListener;
+
+    async fn bridge_at(plugin_id: &str, port: u16) -> (Bridge, test_support::Published, String) {
+        let (publisher, published) = test_support::publisher(plugin_id).await;
+        let cfg = DeviceConfig {
+            integration_id: 2,
+            name: "Hall".into(),
+            kind: Some(DeviceKind::Dimmer),
+            area: None,
+            fade_secs: None,
+            invert_position: false,
+            buttons: vec![],
+            button_names: vec![],
+        };
+        let id = publisher.device_id(&cfg.local_id()).unwrap();
+        let dev = DeviceEntry::new(cfg, id.clone()).unwrap();
+        let b = Bridge::new(
+            vec![dev],
+            vec![],
+            publisher,
+            CasetaConfig {
+                host: "127.0.0.1".into(),
+                port,
+                ..Default::default()
+            },
+            PluginNotices::test_instance(),
+            ui_actions::handle(Default::default()),
+            (
+                Memory::default(),
+                PathBuf::from("/nonexistent/.caseta-memory.json"),
+            ),
+        );
+        (b, published, id)
+    }
+
+    /// A zone marked missing on a query's error is back the moment it
+    /// reports a level — and a query its level answered is not blamed for an
+    /// error at all.
+    #[tokio::test]
+    async fn a_zone_that_speaks_is_not_missing() {
+        let (mut b, published, id) = bridge_at("plugin.caseta-missing", 1).await;
+        let (tx, _rx) = mpsc::channel(8);
+        let (hold_tx, _hold_rx) = mpsc::channel(8);
+        let err = || LipMessage::Error {
+            code: Some(2),
+            raw: "~ERROR,2".into(),
+        };
+        let level = || LipMessage::parse("~OUTPUT,2,1,50.00");
+
+        // Answered by its level, then an error matched to it: not believed.
+        b.in_flight.push(Sent::query(2), 1, Instant::now());
+        b.handle_lip_message(level(), &tx, &hold_tx).await.unwrap();
+        b.handle_lip_message(err(), &tx, &hold_tx).await.unwrap();
+        b.handle_lip_message(LipMessage::Prompt, &tx, &hold_tx)
+            .await
+            .unwrap();
+        assert!(ui_actions::with_ret(&b.status, |s| s
+            .not_on_bridge
+            .is_empty()));
+
+        // Unanswered and refused: missing, and offline.
+        b.in_flight.push(Sent::query(2), 1, Instant::now());
+        b.handle_lip_message(err(), &tx, &hold_tx).await.unwrap();
+        b.handle_lip_message(LipMessage::Prompt, &tx, &hold_tx)
+            .await
+            .unwrap();
+        assert!(ui_actions::with_ret(&b.status, |s| s
+            .not_on_bridge
+            .contains_key(&2)));
+        assert!(
+            published
+                .until(2, |p| p.text_on_last(&id, "availability").as_deref()
+                    == Some("offline"))
+                .await
+        );
+
+        // Then it reports a level: back.
+        b.handle_lip_message(level(), &tx, &hold_tx).await.unwrap();
+        assert!(ui_actions::with_ret(&b.status, |s| s
+            .not_on_bridge
+            .is_empty()));
+        assert!(
+            published
+                .until(2, |p| p.text_on_last(&id, "availability").as_deref()
+                    == Some("online"))
+                .await
+        );
+    }
+
+    /// **A light that came on half a minute late.** While the plugin was
+    /// connecting and logging in — up to 40 s against a slow bridge — the
+    /// command channel was not read, so a command waited through it and went
+    /// out up to 30 s after it was asked for. It is refused at once now.
+    #[tokio::test]
+    async fn a_command_during_login_is_refused_at_once() {
+        // Accepts the connection and never offers a login prompt.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (_s, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let (mut b, published, id) = bridge_at("plugin.caseta-login", port).await;
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (_reconnect_tx, reconnect_rx) = mpsc::channel(1);
+        tokio::spawn(async move { b.run(cmd_rx, reconnect_rx).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cmd_tx
+            .send((id.clone(), json!({"on": true}), Instant::now()))
+            .await
+            .unwrap();
+        assert!(
+            published
+                .until(2, |p| !p.json_on(&id, "cmd/result").is_empty())
+                .await,
+            "no answer while connecting"
+        );
+        let r = published.json_on(&id, "cmd/result");
+        assert_eq!(r[0]["ok"], false, "{r:?}");
+        assert_eq!(r[0]["code"], "unreachable", "{r:?}");
     }
 }

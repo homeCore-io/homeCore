@@ -3,9 +3,9 @@
 
 use std::time::{Duration, Instant};
 
-/// How often a keepalive (a bare CR/LF) is sent.
+/// How often a keepalive (`?SYSTEM,1`, the time) is sent.
 pub const KEEPALIVE_EVERY: Duration = Duration::from_secs(60);
-/// How long the repeater has to answer one (`GNET>`).
+/// How long the repeater has to answer one (`~SYSTEM,1,…`).
 pub const KEEPALIVE_REPLY: Duration = Duration::from_secs(10);
 /// Hearing nothing at all for this long ends the session regardless.
 pub const SILENCE: Duration = Duration::from_secs(150);
@@ -36,6 +36,11 @@ impl Liveness {
     pub fn heard(&mut self, now: Instant) {
         self.last_heard = now;
         self.keepalive_at = None;
+    }
+
+    /// How long since anything was heard.
+    pub fn quiet_for(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.last_heard)
     }
 
     /// Whether to send a keepalive now.

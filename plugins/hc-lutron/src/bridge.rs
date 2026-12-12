@@ -13,16 +13,82 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::{DeviceKind, LutronConfig};
 use crate::devices::{DeviceEntry, SceneEntry, TimeclockEntry};
-use crate::lip::connection::{connect, send_cmd, send_keepalive};
-use crate::lip::liveness::Liveness;
+use crate::lip::connection::{connect, send_cmd, send_keepalive, LipReader};
+use crate::lip::liveness::{Liveness, KEEPALIVE_REPLY};
 use crate::lip::protocol::{
     button_for_led_component, cmd_device_action, cmd_timeclock_enable, cmd_timeclock_execute,
-    is_led_state, led_component_for_button, led_component_for_phantom_button, query_device_led,
-    query_output, DeviceAction, LipMessage, OccupancyState, OutputAction, LED_COMPONENT_OFFSET,
-    PHANTOM_LED_COMPONENT_OFFSET,
+    error_words, is_led_state, led_component_for_button, led_component_for_phantom_button,
+    query_device_led, query_output, DeviceAction, LipMessage, OccupancyState, OutputAction,
+    LED_COMPONENT_OFFSET, PHANTOM_LED_COMPONENT_OFFSET, QUERY_TIME,
 };
 use plugin_sdk_rs::types::PluginNotice;
 use plugin_sdk_rs::{DeviceHardware, DevicePublisher, PluginNotices, PluginStateWriter};
+
+/// Why a command was not sent while there is no session.
+const REPEATER_AWAY: &str = "The Main Repeater is not connected, so this was not sent";
+
+/// Why a command was not done: a `cmd/result` code, and words for the person
+/// running the house.
+type Failure = (&'static str, String);
+
+/// How a command went: `Err` when it was not done.
+type Outcome = Result<Reply, Failure>;
+
+/// A command that went well so far.
+#[derive(Debug)]
+enum Reply {
+    /// Done here; nothing went to the repeater.
+    Done,
+    /// Lines went to the repeater. Whether it took them is known once it has
+    /// answered the [`Fence`] sent after them; if it refused, `Revert` puts
+    /// back what was published for it ahead of that.
+    Sent(Option<Revert>),
+}
+
+/// What a refused command's early publish is put back to.
+#[derive(Debug, Clone, Copy)]
+enum Revert {
+    /// The timeclock event (index) was enabled or not before.
+    Timeclock(usize, bool),
+    /// The scene (index) was active or not before.
+    Scene(usize, bool),
+}
+
+/// A `?SYSTEM,1` sent after some lines, and what it is for.
+///
+/// The repeater says nothing about a line that worked, and `~ERROR,N` for one
+/// it refused — without naming the line. It works through its lines in order,
+/// so an error that comes before a fence's `~SYSTEM` answer belongs to the
+/// lines sent before that fence and after the one ahead of it. A fence after
+/// every command, the startup queries and each keepalive keeps every error
+/// with what caused it, and the command is answered only then: `ok` because
+/// the repeater took it, not because it was written to a socket.
+#[derive(Debug)]
+struct Fence {
+    /// The command it closes; `None` for the plugin's own lines.
+    hc_id: Option<String>,
+    sent: std::time::Instant,
+    /// The repeater's first `~ERROR` against these lines.
+    error: Option<Failure>,
+    revert: Option<Revert>,
+}
+
+/// A hold timer ran out: the keypad, the button, and which press it timed.
+type HoldFired = (u32, u32, u64);
+
+fn invalid(words: impl Into<String>) -> Outcome {
+    Err(("invalid_params", words.into()))
+}
+
+fn unsent() -> Outcome {
+    Err((
+        "unreachable",
+        "It could not be sent to the Main Repeater".into(),
+    ))
+}
+
+/// What a command still waiting is told when its session ends.
+const DROPPED: &str = "The connection to the Main Repeater dropped before it confirmed this";
 
 // ---------------------------------------------------------------------------
 // Bridge
@@ -44,7 +110,20 @@ pub struct Bridge {
     /// (main_repeater_id, button_component) → scene index
     repeater_button_to_scene: HashMap<(u32, u32), usize>,
     /// Active hold timers: (keypad_integration_id, button_component) → cancel sender
-    hold_timers: HashMap<(u32, u32), oneshot::Sender<()>>,
+    hold_timers: HashMap<(u32, u32), (u64, oneshot::Sender<()>)>,
+    /// Presses counted, so a hold timer names the press it belongs to.
+    presses: u64,
+    /// Buttons pressed (or held) and not yet released: (keypad, button).
+    down: std::collections::HashSet<(u32, u32)>,
+    /// Fences sent and not yet answered, oldest first.
+    fences: std::collections::VecDeque<Fence>,
+    /// The repeater has answered a time query this session.
+    time_answered: bool,
+    /// This repeater doesn't answer time queries: commands are answered
+    /// when sent (no fences) and the keepalive asks a zone's level instead.
+    /// Per session: a session that died just after login looks the same for
+    /// a moment, and must not cost the next one its error reporting.
+    no_fences: bool,
     publisher: DevicePublisher,
     lutron_cfg: LutronConfig,
     global_fade: f64,
@@ -107,6 +186,11 @@ impl Bridge {
             time_clocks: tc_list,
             hc_to_tc,
             hold_timers: HashMap::new(),
+            presses: 0,
+            down: std::collections::HashSet::new(),
+            fences: std::collections::VecDeque::new(),
+            time_answered: false,
+            no_fences: false,
             publisher,
             lutron_cfg,
             global_fade,
@@ -132,14 +216,35 @@ impl Bridge {
         let mut backoff = base;
 
         loop {
+            // While there is no session nothing waits for one: a command
+            // that arrives is refused, never sent late — a garage door that
+            // opens minutes after someone gave up on it is worse than an error.
             let mut was_up = false;
-            let ended = self
-                .run_once(&mut homecore_rx, &mut learned_rx, &mut was_up)
-                .await;
+            let ended = match self.connect_refusing(&mut homecore_rx).await {
+                None => Ok(()),
+                Some(Err(e)) => Err(e),
+                Some(Ok((reader, write_tx))) => {
+                    was_up = true;
+                    self.run_once(reader, write_tx, &mut homecore_rx, &mut learned_rx)
+                        .await
+                }
+            };
             if was_up {
                 // It connected and logged in: this is a fresh failure, not
                 // the next of a run of them.
                 backoff = base;
+            }
+            // Commands still waiting for the repeater's word: it will not
+            // come now, and the next session starts with nothing in flight.
+            for f in std::mem::take(&mut self.fences) {
+                if let Some(hc_id) = f.hc_id {
+                    warn!(
+                        hc_id,
+                        "Session ended before the repeater confirmed a command"
+                    );
+                    self.answer(&hc_id, Err(("unreachable", DROPPED.into())))
+                        .await;
+                }
             }
             match ended {
                 Ok(()) => {
@@ -169,13 +274,243 @@ impl Bridge {
                              plugin speaks LIP on port 23.",
                         ),
                     );
+                    // Nothing served through the repeater can be reached
+                    // until it is back; registration says online again then.
+                    for id in self.all_ids() {
+                        if let Err(e) = self.publisher.publish_availability(&id, false).await {
+                            warn!(hc_id = %id, error = %e, "Failed to publish availability");
+                        }
+                    }
                     // Cancel any pending hold timers before reconnecting
                     self.hold_timers.clear();
-                    tokio::time::sleep(backoff).await;
+                    self.let_go_of_buttons().await;
+                    if self.wait_refusing(backoff, &mut homecore_rx).await {
+                        info!("Bridge shutting down");
+                        return;
+                    }
                     backoff = (backoff * 2).min(Duration::from_secs(60));
                 }
             }
         }
+    }
+
+    /// Connect and log in, refusing every command that arrives meanwhile.
+    /// `None` when homeCore's channel closed.
+    async fn connect_refusing(
+        &mut self,
+        homecore_rx: &mut mpsc::Receiver<(String, serde_json::Value)>,
+    ) -> Option<anyhow::Result<(LipReader, mpsc::Sender<String>)>> {
+        let cfg = self.lutron_cfg.clone();
+        let connecting = connect(&cfg.host, cfg.port, &cfg.username, &cfg.password);
+        tokio::pin!(connecting);
+        loop {
+            tokio::select! {
+                r = &mut connecting => return Some(r),
+                cmd = homecore_rx.recv() => match cmd {
+                    Some((hc_id, _)) => self.refuse(&hc_id, REPEATER_AWAY).await,
+                    None => return None,
+                },
+            }
+        }
+    }
+
+    /// Wait out a backoff, refusing every command that arrives meanwhile.
+    /// True when homeCore's channel closed.
+    async fn wait_refusing(
+        &mut self,
+        delay: Duration,
+        homecore_rx: &mut mpsc::Receiver<(String, serde_json::Value)>,
+    ) -> bool {
+        let until = tokio::time::sleep(delay);
+        tokio::pin!(until);
+        loop {
+            tokio::select! {
+                _ = &mut until => return false,
+                cmd = homecore_rx.recv() => match cmd {
+                    Some((hc_id, _)) => self.refuse(&hc_id, REPEATER_AWAY).await,
+                    None => return true,
+                },
+            }
+        }
+    }
+
+    /// A command not sent: say so on `cmd/result`, for one of ours.
+    async fn refuse(&self, hc_id: &str, why: &str) {
+        warn!(hc_id, why, "Command refused");
+        self.answer(hc_id, Err(("unreachable", why.to_string())))
+            .await;
+    }
+
+    /// Say how a command went on `cmd/result`, once, for one of ours.
+    async fn answer(&self, hc_id: &str, outcome: Result<(), Failure>) {
+        if !self.knows(hc_id) {
+            return;
+        }
+        let result = match &outcome {
+            Ok(()) => plugin_sdk_rs::CommandResult::ok(),
+            Err((code, words)) => plugin_sdk_rs::CommandResult::failed(*code, words.as_str()),
+        };
+        if let Err(e) = self.publisher.publish_command_result(hc_id, &result).await {
+            warn!(hc_id, error = %e, "Could not publish the command result");
+        }
+    }
+
+    /// Follow lines just sent with a fence, so the repeater's verdict on
+    /// them is known. For a command, its answer waits until then.
+    async fn fence(
+        &mut self,
+        write_tx: &mpsc::Sender<String>,
+        hc_id: Option<String>,
+        revert: Option<Revert>,
+    ) {
+        if self.no_fences {
+            // Nothing will say how it went: sent is as far as can be known.
+            if let Some(hc_id) = hc_id {
+                self.answer(&hc_id, Ok(())).await;
+            }
+            return;
+        }
+        if let Err(e) = send_cmd(write_tx, QUERY_TIME).await {
+            warn!(error = %e, "Could not follow a command with its fence");
+            if let Some(hc_id) = hc_id {
+                self.answer(&hc_id, Err(("unreachable", DROPPED.into())))
+                    .await;
+            }
+            return;
+        }
+        self.fences.push_back(Fence {
+            hc_id,
+            sent: std::time::Instant::now(),
+            error: None,
+            revert,
+        });
+    }
+
+    /// The repeater has gone quiet with fences waiting and has never answered
+    /// a time query this session: take it for one that doesn't, rather than
+    /// end every session over it. Each waiting command gets what is known
+    /// (an error the repeater sent, else ok), and from now on commands are
+    /// answered when sent, as before fences existed.
+    async fn stop_fencing(&mut self) {
+        warn!(
+            "The repeater doesn't answer time queries (?SYSTEM,1): commands are now \
+             reported done when sent, and a refusal can't be tied to its command"
+        );
+        self.no_fences = true;
+        for f in std::mem::take(&mut self.fences) {
+            if let Some(hc_id) = f.hc_id {
+                match f.error {
+                    None => self.answer(&hc_id, Ok(())).await,
+                    Some(failure) => {
+                        if let Some(r) = f.revert {
+                            self.revert(r).await;
+                        }
+                        self.answer(&hc_id, Err(failure)).await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// A line the repeater always answers, for the keepalive once it is
+    /// known not to answer time queries: a zone's level.
+    fn level_query(&self) -> Option<String> {
+        self.devices
+            .values()
+            .filter(|d| d.is_output())
+            .map(|d| d.config.integration_id)
+            .min()
+            .map(query_output)
+    }
+
+    /// The repeater answered the oldest fence: everything before it is done.
+    async fn settle_fence(&mut self) {
+        let Some(f) = self.fences.pop_front() else {
+            // The keepalive of an earlier session, or a time query someone
+            // else asked: nothing here is waiting on it.
+            debug!("A time answer with no fence waiting");
+            return;
+        };
+        let Some(hc_id) = f.hc_id else {
+            if let Some((_, words)) = f.error {
+                warn!(error = %words, "The repeater refused one of the plugin's own queries");
+            }
+            return;
+        };
+        match f.error {
+            None => self.answer(&hc_id, Ok(())).await,
+            Some(failure) => {
+                warn!(hc_id, error = %failure.1, "The repeater refused a command");
+                if let Some(r) = f.revert {
+                    self.revert(r).await;
+                }
+                self.answer(&hc_id, Err(failure)).await;
+            }
+        }
+    }
+
+    /// Put back what was published for a command the repeater refused.
+    async fn revert(&mut self, r: Revert) {
+        let (hc_id, patch) = match r {
+            Revert::Timeclock(i, was) => {
+                self.time_clocks[i].enabled = was;
+                (
+                    self.time_clocks[i].hc_id.clone(),
+                    serde_json::json!({ "enabled": was }),
+                )
+            }
+            Revert::Scene(i, was) => {
+                self.scenes[i].active = was;
+                (
+                    self.scenes[i].hc_id.clone(),
+                    serde_json::json!({ "active": was }),
+                )
+            }
+        };
+        if let Err(e) = self.publisher.publish_state_partial(&hc_id, &patch).await {
+            warn!(hc_id, error = %e, "Failed to put back the state of a refused command");
+        }
+    }
+
+    /// The session ended with buttons down. Their release, if it came, went
+    /// with the connection, so each would read "press" (or "hold") for good.
+    /// Each goes back to `release` in its `button_N` — the state only, not
+    /// the `released` event: nobody saw it let go, and a release automation
+    /// should not run for a release that did not happen.
+    async fn let_go_of_buttons(&mut self) {
+        let mut down: Vec<(u32, u32)> = self.down.drain().collect();
+        down.sort_unstable();
+        for (keypad, button) in down {
+            let Some(dev) = self.devices.get(&keypad) else {
+                continue;
+            };
+            let hc_id = dev.hc_id.clone();
+            warn!(
+                hc_id,
+                button, "A button was down when the session ended; shown released"
+            );
+            let patch = serde_json::json!({ format!("button_{button}"): "release" });
+            if let Err(e) = self.publisher.publish_state_partial(&hc_id, &patch).await {
+                warn!(hc_id, error = %e, "Failed to publish a button's release");
+            }
+        }
+    }
+
+    /// Every device, scene and timeclock event this plugin publishes.
+    fn all_ids(&self) -> Vec<String> {
+        self.devices
+            .values()
+            .map(|d| d.hc_id.clone())
+            .chain(self.scenes.iter().map(|s| s.hc_id.clone()))
+            .chain(self.time_clocks.iter().map(|t| t.hc_id.clone()))
+            .collect()
+    }
+
+    /// Whether `hc_id` is one of this plugin's devices, scenes or events.
+    fn knows(&self, hc_id: &str) -> bool {
+        self.hc_to_id.contains_key(hc_id)
+            || self.hc_to_scene.contains_key(hc_id)
+            || self.hc_to_tc.contains_key(hc_id)
     }
 
     // -----------------------------------------------------------------------
@@ -184,19 +519,11 @@ impl Bridge {
 
     async fn run_once(
         &mut self,
+        mut reader: LipReader,
+        write_tx: mpsc::Sender<String>,
         homecore_rx: &mut mpsc::Receiver<(String, serde_json::Value)>,
         learned_rx: &mut mpsc::UnboundedReceiver<serde_json::Value>,
-        was_up: &mut bool,
     ) -> anyhow::Result<()> {
-        let (mut reader, write_tx) = connect(
-            &self.lutron_cfg.host,
-            self.lutron_cfg.port,
-            &self.lutron_cfg.username,
-            &self.lutron_cfg.password,
-        )
-        .await?;
-        *was_up = true;
-
         // Connected and logged in: whatever the last failure was, it is over.
         // Clearing here rather than in the caller means a repeater that drops
         // and recovers leaves nothing stale on the page.
@@ -208,7 +535,7 @@ impl Bridge {
         // from the config file, even after a homeCore restart.
         self.register_all_devices().await;
 
-        // Publish initial enabled=true state for all timeclock events (optimistic assumption).
+        // Each timeclock event as this plugin last left it (enabled at start).
         // The RA2 has no query command for individual event enabled state.
         self.publish_timeclock_initial_states().await;
 
@@ -217,11 +544,15 @@ impl Bridge {
         // will update to true when scenes are actually activated.
         self.publish_scene_initial_states().await;
 
-        // Query initial state for all controllable devices
+        // Query initial state for all controllable devices, fenced so that
+        // an error against a query is not taken for the first command's.
         self.query_all_states(&write_tx).await;
+        self.time_answered = false;
+        self.no_fences = false;
+        self.fence(&write_tx, None, None).await;
 
         // Channel for hold timer fire events: (keypad_id, button_component)
-        let (hold_tx, mut hold_rx) = mpsc::channel::<(u32, u32)>(32);
+        let (hold_tx, mut hold_rx) = mpsc::channel::<HoldFired>(32);
 
         // Whether the repeater is still there: a half-open connection
         // otherwise looks connected for ~15 minutes.
@@ -248,7 +579,13 @@ impl Bridge {
                 cmd = homecore_rx.recv() => {
                     match cmd {
                         Some((hc_id, payload)) => {
-                            self.handle_homecore_command(&hc_id, payload, &write_tx).await;
+                            match self.handle_homecore_command(&hc_id, payload, &write_tx).await {
+                                Ok(Reply::Sent(revert)) => {
+                                    self.fence(&write_tx, Some(hc_id), revert).await;
+                                }
+                                Ok(Reply::Done) => self.answer(&hc_id, Ok(())).await,
+                                Err(failure) => self.answer(&hc_id, Err(failure)).await,
+                            }
                         }
                         None => return Ok(()), // homeCore channel closed
                     }
@@ -260,8 +597,8 @@ impl Bridge {
                 }
 
                 // ── Hold timer fired ──────────────────────────────────────
-                Some((keypad_id, button)) = hold_rx.recv() => {
-                    self.handle_hold_event(keypad_id, button).await;
+                Some(fired) = hold_rx.recv() => {
+                    self.handle_hold_event(fired).await;
                 }
 
                 // ── Keepalive heartbeat ───────────────────────────────────
@@ -270,8 +607,42 @@ impl Bridge {
                     if let Some(why) = alive.check(now) {
                         anyhow::bail!("{why}");
                     }
+                    // A command the repeater has not worked through in this
+                    // long will not be: the session is as good as gone.
+                    // (A long run of startup queries is still being answered
+                    // while lines keep arriving, so silence is what counts.)
+                    if let Some(f) = self.fences.front() {
+                        if now.duration_since(f.sent) > KEEPALIVE_REPLY
+                            && alive.quiet_for(now) > KEEPALIVE_REPLY
+                        {
+                            if !self.time_answered {
+                                // Never once answered: a repeater that
+                                // doesn't, not a dead session.
+                                self.stop_fencing().await;
+                                alive.heard(now);
+                            } else {
+                                anyhow::bail!(
+                                    "the repeater didn't answer within {} s",
+                                    KEEPALIVE_REPLY.as_secs()
+                                );
+                            }
+                        }
+                    }
                     if alive.keepalive_due(now) {
-                        send_keepalive(&write_tx).await?;
+                        if self.no_fences {
+                            match self.level_query() {
+                                Some(q) => send_cmd(&write_tx, &q).await?,
+                                None => send_keepalive(&write_tx).await?,
+                            }
+                        } else {
+                            send_keepalive(&write_tx).await?;
+                            self.fences.push_back(Fence {
+                                hc_id: None,
+                                sent: now,
+                                error: None,
+                                revert: None,
+                            });
+                        }
                         alive.sent_keepalive(now);
                     }
                 }
@@ -286,8 +657,8 @@ impl Bridge {
     async fn handle_lip_message(
         &mut self,
         msg: LipMessage,
-        write_tx: &mpsc::Sender<String>,
-        hold_tx: &mpsc::Sender<(u32, u32)>,
+        _write_tx: &mpsc::Sender<String>,
+        hold_tx: &mpsc::Sender<HoldFired>,
     ) {
         match msg {
             LipMessage::Output {
@@ -338,8 +709,27 @@ impl Bridge {
                 debug!("GNET> prompt received");
             }
 
-            LipMessage::Error(e) => {
-                warn!(lip_error = %e, "RA2 returned error");
+            LipMessage::System { action, value } => {
+                debug!(action, value, "Repeater answered a system query");
+                if action == 1 {
+                    self.time_answered = true;
+                    self.settle_fence().await;
+                }
+            }
+
+            LipMessage::Error(code) => {
+                // Against the lines before the oldest fence still waiting;
+                // the first error is the one that is told.
+                let (kind, words) = error_words(&code);
+                match self.fences.front_mut() {
+                    Some(f) => {
+                        debug!(lip_error = %code, for_command = ?f.hc_id, "The repeater refused a line");
+                        f.error.get_or_insert((kind, words));
+                    }
+                    None => {
+                        warn!(lip_error = %code, error = %words, "The repeater sent an error with nothing waiting for an answer");
+                    }
+                }
             }
 
             LipMessage::Unknown(s) if !s.is_empty() => {
@@ -348,9 +738,6 @@ impl Bridge {
 
             _ => {}
         }
-
-        // suppress unused variable warning for write_tx in non-shade arms
-        let _ = write_tx;
     }
 
     async fn handle_device_event(
@@ -358,7 +745,7 @@ impl Bridge {
         integration_id: u32,
         component: u32,
         action: DeviceAction,
-        hold_tx: &mpsc::Sender<(u32, u32)>,
+        hold_tx: &mpsc::Sender<HoldFired>,
     ) {
         // Check for phantom scene LED events on the main repeater.
         // These arrive as ~DEVICE,{repeater_id},{led_component},9,{state}.
@@ -381,6 +768,7 @@ impl Bridge {
                                     // Partial: a full publish would replace the retained state and
                                     // with it the `phantom_button` / `led_component` beside it.
                 let patch = serde_json::json!({ "active": on });
+                self.scenes[scene_idx].active = on;
                 if let Err(e) = self.publisher.publish_state_partial(&hc_id, &patch).await {
                     warn!(hc_id, error = %e, "Failed to publish scene LED state");
                 }
@@ -436,7 +824,7 @@ impl Bridge {
             let closed = matches!(action, DeviceAction::Press);
             let attr = crate::schema::cci_attribute(component);
             let patch = serde_json::json!({ &attr: crate::schema::cci_open(closed) });
-            let _ = self.publisher.publish_state_partial(&hc_id, &patch).await;
+            self.publish_partial(&hc_id, &patch).await;
             debug!(hc_id, component, closed, "CCI state changed");
             return;
         }
@@ -462,21 +850,27 @@ impl Bridge {
                     .unwrap_or_else(|| format!("Button {component}"));
                 let patch = serde_json::json!({
                     &attr: "press",
+                    "pushed": component,
                     "last_button": component,
                     "last_button_name": named,
                 });
-                let _ = self.publisher.publish_state_partial(&hc_id, &patch).await;
+                self.publish_partial(&hc_id, &patch).await;
+                self.clear_button_event(&hc_id, "pushed").await;
+                self.down.insert((integration_id, component));
 
                 // Start software hold timer (fires if button is not released within threshold)
                 let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+                self.presses += 1;
+                let press = self.presses;
                 self.hold_timers
-                    .insert((integration_id, component), cancel_tx);
+                    .insert((integration_id, component), (press, cancel_tx));
                 let tx = hold_tx.clone();
                 let threshold = self.hold_threshold_ms;
                 tokio::spawn(async move {
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_millis(threshold)) => {
-                            let _ = tx.send((integration_id, component)).await;
+                            // Harmless if it fails: the session that started it is over.
+                            let _ = tx.send((integration_id, component, press)).await;
                         }
                         _ = cancel_rx => {}
                     }
@@ -484,23 +878,30 @@ impl Bridge {
             }
 
             DeviceAction::Release => {
+                self.down.remove(&(integration_id, component));
                 // Cancel hold timer (press was short)
-                if let Some(cancel) = self.hold_timers.remove(&(integration_id, component)) {
+                if let Some((_, cancel)) = self.hold_timers.remove(&(integration_id, component)) {
+                    // Harmless if it fails: the timer has already run out.
                     let _ = cancel.send(());
                 }
                 let attr = format!("button_{component}");
-                let patch = serde_json::json!({ &attr: "release" });
-                let _ = self.publisher.publish_state_partial(&hc_id, &patch).await;
+                let patch = serde_json::json!({ &attr: "release", "released": component });
+                self.publish_partial(&hc_id, &patch).await;
+                self.clear_button_event(&hc_id, "released").await;
             }
 
             DeviceAction::DoubleClick => {
+                self.down.remove(&(integration_id, component));
                 // Cancel any pending hold timer
-                if let Some(cancel) = self.hold_timers.remove(&(integration_id, component)) {
+                if let Some((_, cancel)) = self.hold_timers.remove(&(integration_id, component)) {
+                    // Harmless if it fails: the timer has already run out.
                     let _ = cancel.send(());
                 }
                 let attr = format!("button_{component}");
-                let patch = serde_json::json!({ &attr: "double_click" });
-                let _ = self.publisher.publish_state_partial(&hc_id, &patch).await;
+                let patch =
+                    serde_json::json!({ &attr: "double_click", "double_tapped": component });
+                self.publish_partial(&hc_id, &patch).await;
+                self.clear_button_event(&hc_id, "double_tapped").await;
             }
 
             DeviceAction::Led(state) => {
@@ -517,7 +918,7 @@ impl Bridge {
                     if let Some(button) = button_for_led_component(component) {
                         let attr = format!("led_{button}");
                         let patch = serde_json::json!({ &attr: state });
-                        let _ = self.publisher.publish_state_partial(&hc_id, &patch).await;
+                        self.publish_partial(&hc_id, &patch).await;
                     } else {
                         debug!(
                             hc_id,
@@ -529,31 +930,61 @@ impl Bridge {
         }
     }
 
-    async fn handle_hold_event(&mut self, keypad_id: u32, button: u32) {
-        // Timer has fired — the hold_timers entry was already removed when the spawn
-        // completed; clean up in case it wasn't (e.g. button never released)
-        self.hold_timers.remove(&(keypad_id, button));
+    async fn handle_hold_event(&mut self, (keypad_id, button, press): HoldFired) {
+        // Only the timer of the press still down holds it. A fire queued
+        // while the loop was busy may arrive after the release (the entry is
+        // gone) or after a newer press of the same button (another entry).
+        match self.hold_timers.get(&(keypad_id, button)) {
+            Some((current, _)) if *current == press => {
+                self.hold_timers.remove(&(keypad_id, button));
+            }
+            _ => {
+                debug!(keypad_id, button, "A hold for a press already over");
+                return;
+            }
+        }
 
         if let Some(dev) = self.devices.get(&keypad_id) {
+            let hc_id = dev.hc_id.clone();
             let attr = format!("button_{button}");
-            let patch = serde_json::json!({ &attr: "hold" });
-            let _ = self
-                .publisher
-                .publish_state_partial(&dev.hc_id.clone(), &patch)
-                .await;
+            let patch = serde_json::json!({ &attr: "hold", "held": button });
+            self.publish_partial(&hc_id, &patch).await;
+            self.clear_button_event(&hc_id, "held").await;
         }
+    }
+
+    /// A partial state publish, its failure logged: homeCore's view of the
+    /// device is behind the room until the next one gets through.
+    async fn publish_partial(&self, hc_id: &str, patch: &serde_json::Value) {
+        if let Err(e) = self.publisher.publish_state_partial(hc_id, patch).await {
+            warn!(hc_id, error = %e, "Failed to publish state");
+        }
+    }
+
+    /// homeCore's button trigger reads `pushed` / `held` / `released` /
+    /// `double_tapped` — the button's number, set as it happens and cleared
+    /// at once, so the same button twice is two changes and two events.
+    async fn clear_button_event(&self, hc_id: &str, key: &str) {
+        let patch = serde_json::json!({ key: null });
+        self.publish_partial(hc_id, &patch).await;
     }
 
     // -----------------------------------------------------------------------
     // homeCore command handler
     // -----------------------------------------------------------------------
 
+    /// Act on one command from homeCore, and say how it went.
+    ///
+    /// Every command gets exactly one answer: at once when it is refused here
+    /// or needs nothing from the repeater, and otherwise once the repeater
+    /// has answered the [`Fence`] sent after its lines — `ok`, or the
+    /// `~ERROR` it gave them.
     async fn handle_homecore_command(
         &mut self,
         hc_id: &str,
         cmd: serde_json::Value,
         write_tx: &mpsc::Sender<String>,
-    ) {
+    ) -> Outcome {
         // Action style — `{"action":"activate"}` — is what a declared action
         // sends. Rewrite it into the attribute form the branches below speak,
         // before any of them run: a scene and a shade take declared actions
@@ -573,8 +1004,10 @@ impl Bridge {
                 let lip_cmd = cmd_timeclock_enable(tid, eidx, enable);
                 if let Err(e) = send_cmd(write_tx, &lip_cmd).await {
                     warn!(hc_id, error = %e, "Failed to send TIMECLOCK enable command");
-                    return;
+                    return unsent();
                 }
+                // Kept to say again on the next connection.
+                let was = std::mem::replace(&mut self.time_clocks[tc_idx].enabled, enable);
                 // Optimistic state update — no query available for individual event state
                 let patch = serde_json::json!({ "enabled": enable });
                 let hc_id_owned = hc_id.to_string();
@@ -596,92 +1029,117 @@ impl Bridge {
                     "Timeclock event {}",
                     if enable { "enabled" } else { "disabled" }
                 );
+                return Ok(Reply::Sent(Some(Revert::Timeclock(tc_idx, was))));
             } else if cmd["execute"].as_bool() == Some(true) {
                 let lip_cmd = cmd_timeclock_execute(tid, eidx);
                 if let Err(e) = send_cmd(write_tx, &lip_cmd).await {
                     warn!(hc_id, error = %e, "Failed to send TIMECLOCK execute command");
-                    return;
+                    return unsent();
                 }
                 info!(hc_id, "Timeclock event executed");
             } else {
                 warn!(hc_id, ?cmd, "Unrecognised timeclock command");
+                return invalid("A timeclock event takes enabled or execute");
             }
-            return;
+            return Ok(Reply::Sent(None));
         }
 
         // Scene activation
         if let Some(&scene_idx) = self.hc_to_scene.get(hc_id) {
-            if cmd["activate"].as_bool() == Some(true) {
-                let scene = &self.scenes[scene_idx];
-                let rid = scene.config.main_repeater_id;
-                let btn = scene.config.button_component;
-                let press = cmd_device_action(rid, btn, 3);
-                let release = cmd_device_action(rid, btn, 4);
-                let _ = send_cmd(write_tx, &press).await;
-                // Small gap between press and release
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                let _ = send_cmd(write_tx, &release).await;
-
-                // Optimistic state update — the RA2 may not send LED events
-                // for programmatic phantom button activations.
-                let patch = serde_json::json!({ "active": true });
-                let _ = self.publisher.publish_state_partial(hc_id, &patch).await;
-
-                info!(scene = %hc_id, "Scene activated");
+            if cmd["activate"].as_bool() != Some(true) {
+                return invalid("A scene only takes activate");
             }
-            return;
+            let scene = &self.scenes[scene_idx];
+            let rid = scene.config.main_repeater_id;
+            let btn = scene.config.button_component;
+            let press = cmd_device_action(rid, btn, 3);
+            let release = cmd_device_action(rid, btn, 4);
+            if send_cmd(write_tx, &press).await.is_err() {
+                return unsent();
+            }
+            // Small gap between press and release
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if send_cmd(write_tx, &release).await.is_err() {
+                return unsent();
+            }
+
+            // Optimistic state update — the RA2 may not send LED events
+            // for programmatic phantom button activations.
+            let patch = serde_json::json!({ "active": true });
+            let was = std::mem::replace(&mut self.scenes[scene_idx].active, true);
+            if let Err(e) = self.publisher.publish_state_partial(hc_id, &patch).await {
+                warn!(hc_id, error = %e, "Failed to publish scene state");
+            }
+
+            info!(scene = %hc_id, "Scene activated");
+            return Ok(Reply::Sent(Some(Revert::Scene(scene_idx, was))));
         }
 
         // Regular device command
-        if let Some(&integration_id) = self.hc_to_id.get(hc_id) {
-            // Naming a button stays here; nothing goes to the repeater.
-            if cmd.get("action").and_then(serde_json::Value::as_str) == Some("set_button_name") {
-                self.set_button_name(integration_id, &cmd).await;
-                return;
+        let Some(&integration_id) = self.hc_to_id.get(hc_id) else {
+            return Err(("not_found", "This plugin has no such device".into()));
+        };
+        // Naming a button stays here; nothing goes to the repeater.
+        if cmd.get("action").and_then(serde_json::Value::as_str) == Some("set_button_name") {
+            return self.set_button_name(integration_id, &cmd).await;
+        }
+        let Some(dev) = self.devices.get(&integration_id) else {
+            return Err(("not_found", "This plugin has no such device".into()));
+        };
+        // press_button requires an async press+release with a gap — handle before
+        // translate_command (which is synchronous and cannot produce the delay).
+        if matches!(dev.config.kind, DeviceKind::Keypad | DeviceKind::Vcrx) {
+            // A button the keypad does not have: the repeater would only log
+            // an `~ERROR`, so it is refused here, where the buttons are known.
+            let asked = cmd["press_button"]
+                .as_u64()
+                .or_else(|| cmd["set_led"]["button"].as_u64());
+            if let Some(b) = asked {
+                let all = &dev.config.all_buttons;
+                if !all.is_empty() && !all.contains(&(b as u32)) {
+                    return invalid(format!("{} has no button {b}", dev.config.name));
+                }
             }
-            if let Some(dev) = self.devices.get(&integration_id) {
-                // press_button requires an async press+release with a gap — handle before
-                // translate_command (which is synchronous and cannot produce the delay).
-                if matches!(dev.config.kind, DeviceKind::Keypad | DeviceKind::Vcrx) {
-                    if let Some(btn) = cmd["press_button"].as_u64() {
-                        let button = btn as u32;
-                        let press = cmd_device_action(integration_id, button, 3);
-                        let release = cmd_device_action(integration_id, button, 4);
-                        if let Err(e) = send_cmd(write_tx, &press).await {
-                            warn!(hc_id, error = %e, "Failed to send button press");
-                            return;
-                        }
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        if let Err(e) = send_cmd(write_tx, &release).await {
-                            warn!(hc_id, error = %e, "Failed to send button release");
-                        }
-                        info!(hc_id, button, "Keypad button press simulated");
-                        return;
-                    }
+            if let Some(btn) = cmd["press_button"].as_u64() {
+                let button = btn as u32;
+                let press = cmd_device_action(integration_id, button, 3);
+                let release = cmd_device_action(integration_id, button, 4);
+                if let Err(e) = send_cmd(write_tx, &press).await {
+                    warn!(hc_id, error = %e, "Failed to send button press");
+                    return unsent();
                 }
-
-                let lip_cmds = dev.translate_command(&cmd, self.global_fade);
-                if lip_cmds.is_empty() {
-                    warn!(hc_id, ?cmd, "Unrecognised command for device");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if let Err(e) = send_cmd(write_tx, &release).await {
+                    warn!(hc_id, error = %e, "Failed to send button release");
+                    return unsent();
                 }
-                for lip_cmd in lip_cmds {
-                    if let Err(e) = send_cmd(write_tx, &lip_cmd).await {
-                        warn!(hc_id, error = %e, "Failed to send LIP command");
-                        return;
-                    }
-                }
-                debug!(hc_id, "Command sent to RA2");
+                info!(hc_id, button, "Keypad button press simulated");
+                return Ok(Reply::Sent(None));
             }
         }
+
+        let lip_cmds = dev.translate_command(&cmd, self.global_fade);
+        if lip_cmds.is_empty() {
+            warn!(hc_id, ?cmd, "Unrecognised command for device");
+            return invalid(format!("{} doesn't take that", dev.config.name));
+        }
+        for lip_cmd in lip_cmds {
+            if let Err(e) = send_cmd(write_tx, &lip_cmd).await {
+                warn!(hc_id, error = %e, "Failed to send LIP command");
+                return unsent();
+            }
+        }
+        debug!(hc_id, "Command sent to RA2");
+        Ok(Reply::Sent(None))
     }
 
     /// `{"action": "set_button_name", "button": 3, "name": "Movie"}`: keep the
     /// household's name for a button, or with no name (or an empty one) go
     /// back to the engraving. Kept in the learned state, one key per button,
     /// then said on the keypad at once.
-    async fn set_button_name(&mut self, integration_id: u32, cmd: &serde_json::Value) {
+    async fn set_button_name(&mut self, integration_id: u32, cmd: &serde_json::Value) -> Outcome {
         let Some(dev) = self.devices.get_mut(&integration_id) else {
-            return;
+            return Err(("not_found", "This plugin has no such device".into()));
         };
         let hc_id = dev.hc_id.clone();
         if !matches!(
@@ -689,18 +1147,18 @@ impl Bridge {
             DeviceKind::Keypad | DeviceKind::Pico | DeviceKind::Vcrx
         ) {
             warn!(hc_id, "set_button_name: this device has no buttons");
-            return;
+            return invalid("This device has no buttons");
         }
         let Some(button) = cmd.get("button").and_then(as_number).map(|b| b as u32) else {
             warn!(hc_id, ?cmd, "set_button_name: missing or invalid button");
-            return;
+            return invalid("Which button? The button number is missing");
         };
         if !dev.config.all_buttons.is_empty() && !dev.config.all_buttons.contains(&button) {
             warn!(
                 hc_id,
                 button, "set_button_name: this keypad has no such button"
             );
-            return;
+            return invalid(format!("{} has no button {button}", dev.config.name));
         }
         let name = cmd
             .get("name")
@@ -712,7 +1170,7 @@ impl Bridge {
         };
         if !changed {
             debug!(hc_id, button, "set_button_name: unchanged");
-            return;
+            return Ok(Reply::Done);
         }
         let delta = crate::labels::delta(&dev.config.local_id(), button, name.as_deref());
         if let Err(e) = self.state_writer.persist(&delta).await {
@@ -721,6 +1179,7 @@ impl Bridge {
         }
         info!(hc_id, button, name = ?name, "Button named");
         self.publish_buttons(integration_id).await;
+        Ok(Reply::Done)
     }
 
     /// The household's names, from a learned-state document: once shortly
@@ -954,12 +1413,13 @@ impl Bridge {
     }
 
     // -----------------------------------------------------------------------
-    // Timeclock initial state (optimistic: assume enabled on every connect)
+    // Timeclock state on connect: what this plugin last sent (enabled until
+    // it has sent otherwise), since RA2 cannot be asked
     // -----------------------------------------------------------------------
 
     async fn publish_timeclock_initial_states(&self) {
-        let patch = serde_json::json!({ "enabled": true });
         for tc in &self.time_clocks {
+            let patch = serde_json::json!({ "enabled": tc.enabled });
             if let Err(e) = self.publisher.publish_state(&tc.hc_id, &patch).await {
                 warn!(hc_id = %tc.hc_id, error = %e, "Failed to publish timeclock initial state");
             }
@@ -967,7 +1427,8 @@ impl Bridge {
     }
 
     // -----------------------------------------------------------------------
-    // Scene initial state (assume off; LED events will update to true)
+    // Scene state on connect: as last known (off at the start); the LED
+    // query's answer updates it
     // -----------------------------------------------------------------------
 
     async fn publish_scene_initial_states(&self) {
@@ -978,9 +1439,15 @@ impl Bridge {
             // just published moments earlier. Every scene that then confirmed
             // its LED kept a schema declaring plumbing attributes its state no
             // longer had, so "this scene supports status, via LED 103" could
-            // not be shown for the scenes that actually do.
-            let mut state = crate::schema::scene_plumbing_state(&scene.config, false);
-            state["active"] = serde_json::json!(false);
+            // not be shown for the scenes that actually do. The same goes for
+            // a confirmed LED on a reconnect, and for `active`: off and back
+            // on at every reconnect was two changes, and an automation on
+            // the scene becoming active ran again.
+            let mut state = crate::schema::scene_plumbing_state(
+                &scene.config,
+                scene.reports_state == Some(true),
+            );
+            state["active"] = serde_json::json!(scene.active);
             if let Err(e) = self.publisher.publish_state(&scene.hc_id, &state).await {
                 warn!(hc_id = %scene.hc_id, error = %e, "Failed to publish scene initial state");
             }
@@ -1228,5 +1695,693 @@ mod action_style_tests {
         assert_eq!(normalise_action_style(&raw), raw);
         let unknown = json!({"action": "fly"});
         assert_eq!(normalise_action_style(&unknown), unknown);
+    }
+}
+
+/// The bridge against a stand-in repeater on loopback and a broker that keeps
+/// what it is told.
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use crate::config::DeviceConfig;
+    use crate::test_support::{self, Published};
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    fn device(integration_id: u32, name: &str, kind: DeviceKind) -> DeviceConfig {
+        DeviceConfig {
+            integration_id,
+            name: name.into(),
+            kind,
+            area: None,
+            fade_secs: None,
+            invert_position: false,
+            buttons: vec![],
+            all_buttons: vec![],
+            button_names: vec![],
+            ccis: vec![],
+        }
+    }
+
+    /// A repeater that hangs up on the first `refuse` connections, then logs
+    /// each later one in and hands over every line it is sent. Each session's
+    /// sender says something to the plugin; dropping it ends that session.
+    ///
+    /// Like a real one after `#MONITORING,12,2`, it prints no prompt once
+    /// logged in. It answers `?SYSTEM,1` with the time, and refuses anything
+    /// for integration ID 99 with `~ERROR,2` (no such object).
+    struct Repeater {
+        port: u16,
+        lines: mpsc::UnboundedReceiver<String>,
+        logins: mpsc::UnboundedReceiver<mpsc::UnboundedSender<&'static str>>,
+    }
+
+    async fn repeater(refuse: usize) -> Repeater {
+        repeater_answering_time(refuse, true).await
+    }
+
+    /// The same, but one that never answers `?SYSTEM,1`, as some firmware
+    /// might not.
+    async fn repeater_answering_time(refuse: usize, answers_time: bool) -> Repeater {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (line_tx, lines) = mpsc::unbounded_channel();
+        let (login_tx, logins) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut n = 0;
+            while let Ok((s, _)) = listener.accept().await {
+                n += 1;
+                if n <= refuse {
+                    drop(s);
+                    continue;
+                }
+                let (r, mut w) = s.into_split();
+                let mut r = BufReader::new(r).lines();
+                let line_tx = line_tx.clone();
+                let (say_tx, mut say) = mpsc::unbounded_channel::<&'static str>();
+                let _ = login_tx.send(say_tx);
+                tokio::spawn(async move {
+                    w.write_all(b"login: ").await.unwrap();
+                    let _ = r.next_line().await;
+                    w.write_all(b"password: ").await.unwrap();
+                    let _ = r.next_line().await;
+                    w.write_all(b"GNET> ").await.unwrap();
+                    loop {
+                        tokio::select! {
+                            l = r.next_line() => match l {
+                                Ok(Some(l)) => {
+                                    let answer: &[u8] = if l == "?SYSTEM,1" {
+                                        if answers_time { b"~SYSTEM,1,12:00:00\r\n" } else { b"" }
+                                    } else if l.starts_with("#OUTPUT,99,")
+                                        || l.starts_with("#DEVICE,99,")
+                                    {
+                                        b"~ERROR,2\r\n"
+                                    } else {
+                                        b""
+                                    };
+                                    let _ = line_tx.send(l);
+                                    let _ = w.write_all(answer).await;
+                                }
+                                _ => return,
+                            },
+                            s = say.recv() => match s {
+                                Some(s) => { let _ = w.write_all(s.as_bytes()).await; }
+                                None => return,
+                            },
+                        }
+                    }
+                });
+            }
+        });
+        Repeater {
+            port,
+            lines,
+            logins,
+        }
+    }
+
+    async fn bridge(
+        plugin_id: &str,
+        port: u16,
+        devices: Vec<DeviceConfig>,
+    ) -> (Bridge, Published, Vec<String>) {
+        let (publisher, published) = test_support::publisher(plugin_id).await;
+        let mut ids = vec![];
+        let devices = devices
+            .into_iter()
+            .map(|d| {
+                let id = publisher.device_id(&d.local_id()).unwrap();
+                ids.push(id.clone());
+                DeviceEntry::new(d, id)
+            })
+            .collect();
+        let cfg = LutronConfig {
+            host: "127.0.0.1".into(),
+            port,
+            reconnect_delay_secs: 1,
+            ..Default::default()
+        };
+        let b = Bridge::new(
+            devices,
+            vec![],
+            vec![],
+            publisher,
+            cfg,
+            PluginNotices::test_instance(),
+            crate::ui_actions::link(),
+            PluginStateWriter::test_instance(plugin_id),
+        );
+        (b, published, ids)
+    }
+
+    /// Lines the repeater got within `ms`.
+    async fn lines_for(r: &mut Repeater, ms: u64) -> Vec<String> {
+        let mut got = vec![];
+        let end = tokio::time::Instant::now() + Duration::from_millis(ms);
+        while let Ok(Some(l)) = tokio::time::timeout_at(end, r.lines.recv()).await {
+            got.push(l);
+        }
+        got
+    }
+
+    /// A repeater that never answers the time query must not cost the
+    /// house its lights: after one quiet spell the plugin stops fencing,
+    /// answers what was waiting, and goes on answering commands when sent
+    /// (as before fences), on the same session.
+    #[tokio::test]
+    async fn a_repeater_that_never_answers_the_time_is_still_used() {
+        let mut r = repeater_answering_time(0, false).await;
+        let (b, published, ids) = bridge(
+            "plugin.lutron-no-time",
+            r.port,
+            vec![device(12, "Hall", DeviceKind::Dimmer)],
+        )
+        .await;
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (_learned_tx, learned_rx) = mpsc::unbounded_channel();
+        tokio::spawn(b.run(cmd_rx, learned_rx));
+        let _session = tokio::time::timeout(Duration::from_secs(5), r.logins.recv())
+            .await
+            .expect("it connects")
+            .unwrap();
+        assert!(
+            published
+                .until(3, |p| p.text_on(&ids[0], "availability") == ["online"])
+                .await
+        );
+        cmd_tx
+            .send((ids[0].clone(), json!({"brightness_pct": 50})))
+            .await
+            .unwrap();
+        // The fence waits out KEEPALIVE_REPLY (10 s), then gives up on fences.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while published.json_on(&ids[0], "cmd/result").is_empty()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let said = published.json_on(&ids[0], "cmd/result");
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0]["ok"], true, "{said:?}");
+        // The next is answered at once, with no time query after it, and
+        // the session that never answered the time was not dropped.
+        let _ = lines_for(&mut r, 100).await;
+        cmd_tx
+            .send((ids[0].clone(), json!({"brightness_pct": 20})))
+            .await
+            .unwrap();
+        let sent = lines_for(&mut r, 800).await;
+        assert!(
+            sent.iter().any(|l| l.starts_with("#OUTPUT,12,1,20")),
+            "{sent:?}"
+        );
+        assert!(!sent.iter().any(|l| l == "?SYSTEM,1"), "{sent:?}");
+        assert_eq!(published.json_on(&ids[0], "cmd/result").len(), 2);
+        assert!(r.logins.try_recv().is_err(), "it reconnected");
+    }
+
+    /// **A garage door that opened by itself.** The command channel was not
+    /// read while the repeater was away, so a pulse asked for then — and
+    /// long given up on by whoever asked — went out the moment it came back.
+    #[tokio::test]
+    async fn a_command_while_the_repeater_is_away_is_not_sent_when_it_returns() {
+        let mut r = repeater(1).await;
+        let (b, published, ids) = bridge(
+            "plugin.lutron-away",
+            r.port,
+            vec![device(40, "Garage door", DeviceKind::CcoPulsed)],
+        )
+        .await;
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (_learned_tx, learned_rx) = mpsc::unbounded_channel();
+        tokio::spawn(b.run(cmd_rx, learned_rx));
+        // The first connection is hung up on; the bridge is in its backoff.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cmd_tx
+            .send((ids[0].clone(), json!({"action": "activate"})))
+            .await
+            .unwrap();
+        let _session = tokio::time::timeout(Duration::from_secs(5), r.logins.recv())
+            .await
+            .expect("it reconnects")
+            .unwrap();
+        let sent = lines_for(&mut r, 1500).await;
+        assert!(
+            !sent.iter().any(|l| l == "#OUTPUT,40,6"),
+            "the pulse went out late: {sent:?}"
+        );
+        // And whoever asked was told at once.
+        let said = published.json_on(&ids[0], "cmd/result");
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0]["ok"], false);
+        assert_eq!(said[0]["code"], "unreachable");
+    }
+
+    /// Every command ends in one `cmd/result`: a command nothing here can do
+    /// used to be a warning in the log and nothing else, so the rule that
+    /// sent it waited out homeCore's timeout and said "no answer".
+    #[tokio::test]
+    async fn every_command_is_answered_and_a_bad_one_refused() {
+        let mut r = repeater(0).await;
+        let mut keypad = device(72, "Hall keypad", DeviceKind::Keypad);
+        keypad.buttons = vec![1, 2, 3];
+        keypad.all_buttons = vec![1, 2, 3];
+        let (b, published, ids) = bridge(
+            "plugin.lutron-answers",
+            r.port,
+            vec![device(12, "Hall", DeviceKind::Dimmer), keypad],
+        )
+        .await;
+        let (dimmer, keypad) = (ids[0].clone(), ids[1].clone());
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (_learned_tx, learned_rx) = mpsc::unbounded_channel();
+        tokio::spawn(b.run(cmd_rx, learned_rx));
+        let _session = tokio::time::timeout(Duration::from_secs(5), r.logins.recv())
+            .await
+            .expect("it connects")
+            .unwrap();
+        assert!(
+            published
+                .until(3, |p| p.text_on(&keypad, "availability") == ["online"])
+                .await
+        );
+
+        for cmd in [
+            (dimmer.clone(), json!({"brightness_pct": 40})),
+            (dimmer.clone(), json!({"color_temp": 3000})),
+            (
+                keypad.clone(),
+                json!({"action": "set_led", "button": 3, "state": "1"}),
+            ),
+            // Not an LED state: refused, not turned into a rapid flash.
+            (
+                keypad.clone(),
+                json!({"action": "set_led", "button": 3, "state": "7"}),
+            ),
+        ] {
+            cmd_tx.send(cmd).await.unwrap();
+        }
+        let sent = lines_for(&mut r, 1500).await;
+        assert!(
+            sent.contains(&"#OUTPUT,12,1,40.00,1".to_string()),
+            "{sent:?}"
+        );
+        assert!(sent.contains(&"#DEVICE,72,83,9,1".to_string()), "{sent:?}");
+        assert!(!sent.contains(&"#DEVICE,72,83,9,3".to_string()), "{sent:?}");
+
+        // A refusal here is answered at once; a sent command once the
+        // repeater has worked through it — so not necessarily in order.
+        let d = published.json_on(&dimmer, "cmd/result");
+        assert_eq!(d.len(), 2, "{d:?}");
+        assert_eq!(d.iter().filter(|r| r["ok"] == true).count(), 1, "{d:?}");
+        assert!(d.iter().any(|r| r["code"] == "invalid_params"), "{d:?}");
+        let k = published.json_on(&keypad, "cmd/result");
+        assert_eq!(k.len(), 2, "{k:?}");
+        assert_eq!(k.iter().filter(|r| r["ok"] == true).count(), 1, "{k:?}");
+    }
+
+    /// **The repeater's refusal was only logged.** A command it answered
+    /// with `~ERROR` was reported done the moment it was written. Each
+    /// command is followed by a time query now, so the error is told against
+    /// the command that caused it — not the one after it.
+    #[tokio::test]
+    async fn a_refusal_is_told_against_the_command_that_caused_it() {
+        let mut r = repeater(0).await;
+        let (b, published, ids) = bridge(
+            "plugin.lutron-refused",
+            r.port,
+            vec![
+                device(99, "Gone", DeviceKind::Dimmer),
+                device(12, "Hall", DeviceKind::Dimmer),
+            ],
+        )
+        .await;
+        let (gone, hall) = (ids[0].clone(), ids[1].clone());
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (_learned_tx, learned_rx) = mpsc::unbounded_channel();
+        tokio::spawn(b.run(cmd_rx, learned_rx));
+        let _session = tokio::time::timeout(Duration::from_secs(5), r.logins.recv())
+            .await
+            .expect("it connects")
+            .unwrap();
+        assert!(
+            published
+                .until(3, |p| p.text_on(&hall, "availability") == ["online"])
+                .await
+        );
+        // Back to back: the second is on the wire before the first's error.
+        cmd_tx
+            .send((gone.clone(), json!({"brightness_pct": 40})))
+            .await
+            .unwrap();
+        cmd_tx
+            .send((hall.clone(), json!({"brightness_pct": 40})))
+            .await
+            .unwrap();
+        assert!(
+            published
+                .until(3, |p| !p.json_on(&gone, "cmd/result").is_empty()
+                    && !p.json_on(&hall, "cmd/result").is_empty())
+                .await
+        );
+        let g = published.json_on(&gone, "cmd/result");
+        assert_eq!(g.len(), 1, "{g:?}");
+        assert_eq!(g[0]["ok"], false);
+        assert_eq!(g[0]["code"], "not_found");
+        let h = published.json_on(&hall, "cmd/result");
+        assert_eq!(h.len(), 1, "{h:?}");
+        assert_eq!(h[0]["ok"], true, "{h:?}");
+        let sent = lines_for(&mut r, 300).await;
+        assert!(sent.iter().any(|l| l == "?SYSTEM,1"), "{sent:?}");
+    }
+
+    /// **A keypad press never started a button trigger.** homeCore's button
+    /// trigger reads `pushed` / `held` / `released` / `double_tapped` — the
+    /// button's number, set as it happens — and a keypad published only
+    /// `button_N`, so an automation made with "when a button is pushed" on a
+    /// Lutron keypad never ran.
+    #[tokio::test]
+    async fn a_keypad_press_reaches_the_button_trigger() {
+        let mut r = repeater(0).await;
+        let mut keypad = device(72, "Hall keypad", DeviceKind::Keypad);
+        keypad.buttons = vec![1, 2, 3];
+        keypad.all_buttons = vec![1, 2, 3];
+        let (b, published, ids) = bridge("plugin.lutron-press", r.port, vec![keypad]).await;
+        let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (_learned_tx, learned_rx) = mpsc::unbounded_channel();
+        tokio::spawn(b.run(cmd_rx, learned_rx));
+        let session = tokio::time::timeout(Duration::from_secs(5), r.logins.recv())
+            .await
+            .expect("it connects")
+            .unwrap();
+        session
+            .send("~DEVICE,72,2,3\r\n~DEVICE,72,2,4\r\n~DEVICE,72,3,6\r\n")
+            .unwrap();
+        let has = |p: &Published, k: &str, n: u64| {
+            p.json_on(&ids[0], "state/partial")
+                .iter()
+                .any(|v| v[k] == json!(n))
+        };
+        assert!(
+            published
+                .until(3, |p| has(p, "pushed", 2)
+                    && has(p, "released", 2)
+                    && has(p, "double_tapped", 3))
+                .await,
+            "{:?}",
+            published.json_on(&ids[0], "state/partial")
+        );
+        // Cleared at once, so the same button twice is two changes.
+        let partials = published.json_on(&ids[0], "state/partial");
+        let i = partials
+            .iter()
+            .position(|v| v["pushed"] == json!(2))
+            .unwrap();
+        assert!(partials[i + 1..]
+            .iter()
+            .any(|v| v.get("pushed") == Some(&serde_json::Value::Null)));
+        // And the schema says so.
+        let schema =
+            crate::schema::device_schema_json(&device(72, "K", DeviceKind::Keypad)).unwrap();
+        for k in ["pushed", "held", "released", "double_tapped"] {
+            assert!(schema["attributes"].get(k).is_some(), "{k}");
+        }
+    }
+
+    /// **A button pressed for good.** A press whose release went with the
+    /// connection left `button_2` reading "press" until it was next touched.
+    /// It is put back to `release` — without the `released` event, since
+    /// nobody saw it let go.
+    #[tokio::test]
+    async fn a_button_down_when_the_session_ends_is_shown_released() {
+        let mut r = repeater(0).await;
+        let mut keypad = device(72, "Hall keypad", DeviceKind::Keypad);
+        keypad.all_buttons = vec![1, 2, 3];
+        let (b, published, ids) = bridge("plugin.lutron-letgo", r.port, vec![keypad]).await;
+        let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (_learned_tx, learned_rx) = mpsc::unbounded_channel();
+        tokio::spawn(b.run(cmd_rx, learned_rx));
+        let session = tokio::time::timeout(Duration::from_secs(5), r.logins.recv())
+            .await
+            .expect("it connects")
+            .unwrap();
+        session.send("~DEVICE,72,2,3\r\n").unwrap();
+        let partials = |p: &Published| p.json_on(&ids[0], "state/partial");
+        assert!(
+            published
+                .until(3, |p| partials(p).iter().any(|v| v["button_2"] == "press"))
+                .await
+        );
+        drop(session);
+        assert!(
+            published
+                .until(3, |p| partials(p).last().map(|v| v["button_2"].clone())
+                    == Some(json!("release")))
+                .await,
+            "{:?}",
+            partials(&published)
+        );
+        assert!(
+            !partials(&published).iter().any(|v| v["released"] == 2),
+            "no release event for a release nobody saw"
+        );
+    }
+
+    /// **A hold after the release.** A hold timer that ran out while the
+    /// loop was busy (a press_button's 100 ms, a scene's) queued its "hold",
+    /// and a release read first left the button reading `hold`, the held
+    /// automation running for a button already let go. Likewise the timer of
+    /// an earlier press of the same button must not hold a newer one.
+    #[tokio::test]
+    async fn a_hold_that_arrives_after_its_release_is_ignored() {
+        let mut keypad = device(72, "Hall keypad", DeviceKind::Keypad);
+        keypad.all_buttons = vec![1, 2, 3];
+        let (mut b, published, ids) = bridge("plugin.lutron-hold", 1, vec![keypad]).await;
+        let (hold_tx, mut hold_rx) = mpsc::channel(8);
+        b.lutron_cfg.hold_threshold_ms = 50;
+        b.hold_threshold_ms = 50;
+
+        // Pressed; its timer runs out; the release is read before the fire.
+        b.handle_device_event(72, 2, DeviceAction::Press, &hold_tx)
+            .await;
+        let fired = hold_rx.recv().await.unwrap();
+        b.handle_device_event(72, 2, DeviceAction::Release, &hold_tx)
+            .await;
+        b.handle_hold_event(fired).await;
+
+        // Pressed again; the first press's timer fire arriving now is stale.
+        b.handle_device_event(72, 2, DeviceAction::Press, &hold_tx)
+            .await;
+        b.handle_hold_event(fired).await;
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let partials = published.json_on(&ids[0], "state/partial");
+        assert!(
+            !partials.iter().any(|v| v["button_2"] == "hold"),
+            "{partials:?}"
+        );
+        // The second press's own timer still holds it.
+        let second = hold_rx.recv().await.unwrap();
+        b.handle_hold_event(second).await;
+        assert!(
+            published
+                .until(2, |p| p
+                    .json_on(&ids[0], "state/partial")
+                    .iter()
+                    .any(|v| v["button_2"] == "hold"))
+                .await
+        );
+    }
+
+    /// **A disabled timeclock event read "enabled" after a reconnect.** RA2
+    /// cannot be asked whether an event is enabled, so the plugin says what
+    /// it last sent — but every connection published `enabled: true`, so a
+    /// rule that disabled an event (holidays, say) was contradicted by the
+    /// first network blip, while the repeater still had it disabled.
+    #[tokio::test]
+    async fn a_reconnect_keeps_a_timeclock_event_disabled() {
+        let mut r = repeater(0).await;
+        let (publisher, published) = test_support::publisher("plugin.lutron-tc").await;
+        let tc = crate::config::TimeclockConfig {
+            timeclock_id: 1,
+            event_index: 3,
+            name: "Porch at dusk".into(),
+            area: None,
+        };
+        let id = publisher.device_id(&tc.local_id()).unwrap();
+        let b = Bridge::new(
+            vec![],
+            vec![],
+            vec![TimeclockEntry::new(tc, id.clone())],
+            publisher,
+            LutronConfig {
+                host: "127.0.0.1".into(),
+                port: r.port,
+                reconnect_delay_secs: 1,
+                ..Default::default()
+            },
+            PluginNotices::test_instance(),
+            crate::ui_actions::link(),
+            PluginStateWriter::test_instance("plugin.lutron-tc"),
+        );
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (_learned_tx, learned_rx) = mpsc::unbounded_channel();
+        tokio::spawn(b.run(cmd_rx, learned_rx));
+        let session = r.logins.recv().await.unwrap();
+        assert!(
+            published
+                .until(3, |p| !p.json_on(&id, "state").is_empty())
+                .await
+        );
+        cmd_tx
+            .send((id.clone(), json!({"enabled": false})))
+            .await
+            .unwrap();
+        assert!(lines_for(&mut r, 500)
+            .await
+            .contains(&"#TIMECLOCK,1,6,3,2".to_string()));
+        drop(session);
+        let _again = tokio::time::timeout(Duration::from_secs(5), r.logins.recv())
+            .await
+            .expect("it reconnects")
+            .unwrap();
+        assert!(
+            published
+                .until(3, |p| p.json_on(&id, "state").len() >= 2)
+                .await
+        );
+        let states = published.json_on(&id, "state");
+        assert_eq!(states.last().unwrap()["enabled"], false, "{states:?}");
+    }
+
+    /// **Every reconnect switched each active scene off and on again.** The
+    /// connection published `active: false` for every scene, and the LED
+    /// query's answer put it back — two state changes, and an automation on
+    /// "the scene became active" ran again, on every network blip.
+    #[tokio::test]
+    async fn a_reconnect_does_not_turn_an_active_scene_off() {
+        let mut r = repeater(0).await;
+        let plugin_id = "plugin.lutron-scene";
+        let (publisher, published) = test_support::publisher(plugin_id).await;
+        let scene = crate::config::SceneConfig {
+            name: "Deck On".into(),
+            main_repeater_id: 1,
+            button_component: 6,
+        };
+        let id = publisher.device_id(&scene.local_id()).unwrap();
+        let b = Bridge::new(
+            vec![],
+            vec![SceneEntry::new(scene, id.clone())],
+            vec![],
+            publisher,
+            LutronConfig {
+                host: "127.0.0.1".into(),
+                port: r.port,
+                reconnect_delay_secs: 1,
+                ..Default::default()
+            },
+            PluginNotices::test_instance(),
+            crate::ui_actions::link(),
+            PluginStateWriter::test_instance(plugin_id),
+        );
+        let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (_learned_tx, learned_rx) = mpsc::unbounded_channel();
+        tokio::spawn(b.run(cmd_rx, learned_rx));
+        let session = r.logins.recv().await.unwrap();
+        session.send("~DEVICE,1,106,9,1\r\n").unwrap();
+        assert!(
+            published
+                .until(3, |p| p
+                    .json_on(&id, "state/partial")
+                    .iter()
+                    .any(|v| v["active"] == true))
+                .await
+        );
+        drop(session);
+        let _again = tokio::time::timeout(Duration::from_secs(5), r.logins.recv())
+            .await
+            .expect("it reconnects")
+            .unwrap();
+        assert!(
+            published
+                .until(3, |p| p.json_on(&id, "state").len() >= 2)
+                .await
+        );
+        let states = published.json_on(&id, "state");
+        assert_eq!(states[0]["active"], false, "unknown at the start");
+        assert_eq!(states.last().unwrap()["active"], true, "{states:?}");
+        // The whole state is replaced, so the LED it has confirmed stays in it.
+        assert_eq!(states.last().unwrap()["led_component"], 106, "{states:?}");
+    }
+
+    /// A press or a light for a button the keypad does not have went to the
+    /// repeater anyway and was reported done; the repeater's `~ERROR` is only
+    /// logged. The keypad's own buttons are known, so it is refused here.
+    #[tokio::test]
+    async fn a_button_the_keypad_lacks_is_refused() {
+        let mut keypad = device(72, "Hall keypad", DeviceKind::Keypad);
+        keypad.buttons = vec![1, 2, 3];
+        keypad.all_buttons = vec![1, 2, 3, 18, 19];
+        let (mut b, _published, ids) = bridge("plugin.lutron-nobutton", 1, vec![keypad]).await;
+        let (tx, mut rx) = mpsc::channel(8);
+        for cmd in [
+            json!({"action": "press_button", "button": 9}),
+            json!({"action": "set_led", "button": 9, "state": "1"}),
+        ] {
+            let out = b.handle_homecore_command(&ids[0], cmd.clone(), &tx).await;
+            assert_eq!(
+                out.map(|_| ()).map_err(|e| e.0),
+                Err("invalid_params"),
+                "{cmd}"
+            );
+        }
+        assert!(rx.try_recv().is_err(), "nothing went to the repeater");
+        // Its own buttons still work.
+        let out = b
+            .handle_homecore_command(
+                &ids[0],
+                json!({"action": "press_button", "button": 18}),
+                &tx,
+            )
+            .await;
+        assert!(out.is_ok());
+        assert_eq!(rx.try_recv().unwrap(), "#DEVICE,72,18,3\r\n");
+    }
+
+    /// The repeater going away left every load "online": homeCore showed
+    /// working lights and rules kept commanding them, while nothing could
+    /// reach them.
+    #[tokio::test]
+    async fn losing_the_repeater_takes_its_devices_offline() {
+        let mut r = repeater(0).await;
+        let (b, published, ids) = bridge(
+            "plugin.lutron-lost",
+            r.port,
+            vec![device(12, "Hall", DeviceKind::Dimmer)],
+        )
+        .await;
+        let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (_learned_tx, learned_rx) = mpsc::unbounded_channel();
+        tokio::spawn(b.run(cmd_rx, learned_rx));
+        let session = tokio::time::timeout(Duration::from_secs(5), r.logins.recv())
+            .await
+            .expect("it connects")
+            .unwrap();
+        assert!(
+            published
+                .until(3, |p| p.text_on(&ids[0], "availability") == ["online"])
+                .await
+        );
+        drop(session); // the repeater hangs up
+        assert!(
+            published
+                .until(3, |p| p
+                    .text_on(&ids[0], "availability")
+                    .contains(&"offline".to_string()))
+                .await,
+            "{:?}",
+            published.text_on(&ids[0], "availability")
+        );
     }
 }

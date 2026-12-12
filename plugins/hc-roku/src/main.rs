@@ -115,8 +115,9 @@ async fn try_start(
     // Conditions for the plugin page, not only the log.
     let notices = client.notices();
     let state_writer = client.state_writer();
-    // Channel icons, kept beside the config and served to the screens.
-    let files_dir = sibling(config_path, ".roku-files");
+    // Channel icons, kept beside the config and served to the screens; a
+    // copy of the plugin keeps its own.
+    let files_dir = files_dir(config_path, &cfg.homecore.plugin_id);
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<(String, serde_json::Value)>(256);
 
@@ -258,6 +259,17 @@ fn published_ids_path(config_path: &str) -> std::path::PathBuf {
     sibling(config_path, ".published-device-ids.json")
 }
 
+/// The folder its channel icons are kept in and served from: beside the
+/// config, and a copy of the plugin (`plugin.roku-2`), whose config is in the
+/// same folder, gets its own.
+fn files_dir(config_path: &str, plugin_id: &str) -> std::path::PathBuf {
+    plugin_sdk_rs::instance_file(
+        &sibling(config_path, ".roku-files"),
+        plugin_id,
+        config::PACKAGE,
+    )
+}
+
 /// A file or folder beside the config.
 fn sibling(config_path: &str, name: &str) -> std::path::PathBuf {
     std::path::Path::new(config_path)
@@ -282,6 +294,7 @@ fn alert_kinds() -> Vec<plugin_sdk_rs::types::PluginAlertKind> {
         ),
         severity: AlertSeverity::Warning,
         default_on: true,
+        notify_by_default: false,
     }]
 }
 
@@ -501,6 +514,20 @@ fn capabilities_manifest() -> plugin_sdk_rs::types::Capabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two copies keep their configs in one folder: each keeps and serves
+    /// only its own icons, and the first keeps the folder it had.
+    #[test]
+    fn a_copy_keeps_its_icons_apart() {
+        let first = files_dir("/h/config/plugins/plugin.roku.toml", "plugin.roku");
+        let copy = files_dir("/h/config/plugins/plugin.roku-2.toml", "plugin.roku-2");
+        assert_eq!(
+            first,
+            std::path::PathBuf::from("/h/config/plugins/.roku-files")
+        );
+        assert_ne!(first, copy);
+        assert_eq!(copy.parent(), first.parent());
+    }
 
     /// Every action the manifest advertises must actually be routed —
     /// either to the bridge or to a streaming handler. An advertised

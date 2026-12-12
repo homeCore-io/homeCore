@@ -174,6 +174,16 @@ fn error(msg: impl std::fmt::Display) -> Option<Value> {
     Some(json!({ "status": "error", "error": msg.to_string() }))
 }
 
+/// Whether an action's params name a controller (`device_id` or `host`).
+fn names_a_device(params: &Value) -> bool {
+    ["device_id", "host"].iter().any(|k| {
+        params
+            .get(k)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    })
+}
+
 /// The controller an action names, or why not.
 fn target<'a>(rt: &'a Runtime, params: &Value) -> Result<&'a DeviceConfig, Option<Value>> {
     rt.named(params).map_err(error)
@@ -192,6 +202,31 @@ fn backup_file(rt: &Runtime, dev: &DeviceConfig, name: &str) -> Result<std::path
         .join(name))
 }
 
+/// A per-controller read's answer: ok when every controller answered, else an
+/// error naming those that didn't (with what was read from the rest).
+fn refreshed(devices: serde_json::Map<String, Value>, failed: Vec<String>) -> Option<Value> {
+    if failed.is_empty() {
+        return Some(json!({ "status": "ok", "devices": devices }));
+    }
+    Some(json!({
+        "status": "error",
+        "error": format!("couldn't read {}", failed.join(", ")),
+        "devices": devices,
+    }))
+}
+
+/// A kept backup: missing, unreadable and damaged each said as such.
+fn read_backup(path: &std::path::Path, name: &str) -> Result<Value, String> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("no backup {name}")
+        } else {
+            format!("couldn't read the backup {name}: {e}")
+        }
+    })?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("the backup {name} is damaged: {e}"))
+}
+
 async fn catalogue(host: &str) -> anyhow::Result<Value> {
     let client = WledClient::new(host);
     let (names, meta, pal_names) = futures_util::join!(
@@ -200,14 +235,23 @@ async fn catalogue(host: &str) -> anyhow::Result<Value> {
         client.get_json("/json/palettes"),
     );
     let names = names?;
-    let meta = meta.unwrap_or(Value::Array(vec![]));
+    // Without these (older firmware has neither) the catalogue still names
+    // every effect and palette, only without their controls and colours.
+    let meta = meta.unwrap_or_else(|e| {
+        warn!(host, error = %e, "no effect controls (/json/fxdata) in the catalogue");
+        Value::Array(vec![])
+    });
     let pal_names = pal_names?;
     // Palette colours come a page at a time; `m` says how many pages.
     let mut colours = serde_json::Map::new();
     let mut page = 0;
     loop {
-        let Ok(p) = client.get_json(&format!("/json/palx?page={page}")).await else {
-            break;
+        let p = match client.get_json(&format!("/json/palx?page={page}")).await {
+            Ok(p) => p,
+            Err(e) => {
+                warn!(host, page, error = %e, "palette colours stop short in the catalogue");
+                break;
+            }
         };
         if let Some(o) = p.get("p").and_then(Value::as_object) {
             colours.extend(o.clone());
@@ -237,7 +281,10 @@ async fn catalogue(host: &str) -> anyhow::Result<Value> {
             ))
         })
         .collect();
-    let (ver, _, _) = firmware::identify(host).await.unwrap_or_default();
+    let (ver, _, _) = firmware::identify(host).await.unwrap_or_else(|e| {
+        warn!(host, error = %e, "the catalogue doesn't say which firmware it is from");
+        Default::default()
+    });
     Ok(json!({
         "firmware": ver,
         "fetched_at": chrono::Utc::now().to_rfc3339(),
@@ -262,8 +309,9 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
         // nothing.
         "republish_devices" => {
             let mut republished = 0usize;
+            let mut failed: Vec<String> = Vec::new();
             for dev in &rt.cfg.devices {
-                if rt
+                if let Err(e) = rt
                     .publisher
                     .register_device_full(
                         &dev.device_id,
@@ -273,19 +321,34 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                         Some(crate::schema::capabilities()),
                     )
                     .await
-                    .is_err()
                 {
+                    warn!(hc_id = %dev.device_id, error = %e, "couldn't republish the registration");
+                    failed.push(dev.device_id.clone());
                     continue;
                 }
-                let _ = rt
+                if let Err(e) = rt
                     .publisher
                     .register_device_schema_json(&dev.device_id, &rt.schema_for(&dev.device_id))
-                    .await;
+                    .await
+                {
+                    warn!(hc_id = %dev.device_id, error = %e, "couldn't republish the schema");
+                    failed.push(dev.device_id.clone());
+                    continue;
+                }
                 rt.wake(&dev.device_id);
                 republished += 1;
             }
             info!(republished, "Republished device registrations and schemas");
-            Some(json!({ "status": "ok", "republished": republished }))
+            if failed.is_empty() {
+                Some(json!({ "status": "ok", "republished": republished }))
+            } else {
+                Some(json!({
+                    "status": "error",
+                    "error": format!("couldn't republish {}", failed.join(", ")),
+                    "republished": republished,
+                    "failed": failed,
+                }))
+            }
         }
         "discover_devices" => {
             // PRIMARY: mDNS browse for `_wled._tcp.local.` — finds every WLED
@@ -393,48 +456,64 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                     let client = WledClient::new(&d.host);
                     let (effects, palettes) =
                         futures_util::join!(client.get_effect_names(), client.get_palette_names());
-                    (d, effects.ok(), palettes.ok())
+                    (d, effects, palettes)
                 }))
                 .await;
 
             let mut per_device = serde_json::Map::new();
+            let mut failed = Vec::new();
             for (d, effects, palettes) in results {
+                let mut why = Vec::new();
+                for (what, e) in [
+                    ("effects", effects.as_ref().err()),
+                    ("palettes", palettes.as_ref().err()),
+                ] {
+                    if let Some(e) = e {
+                        warn!(host = %d.host, error = %e, "couldn't read its {what}");
+                        why.push(format!("{what}: {e}"));
+                    }
+                }
+                if !why.is_empty() {
+                    failed.push(format!("{} ({})", d.device_id, why.join("; ")));
+                }
                 per_device.insert(
                     d.device_id.clone(),
                     json!({
                         "host": d.host,
-                        "effects": effects,
-                        "palettes": palettes,
+                        "effects": effects.ok(),
+                        "palettes": palettes.ok(),
+                        "errors": why,
                     }),
                 );
             }
-            Some(json!({
-                "status": "ok",
-                "devices": per_device,
-            }))
+            refreshed(per_device, failed)
         }
         "refresh_presets" => {
             let results =
                 futures_util::future::join_all(rt.cfg.devices.iter().map(|d| async move {
                     let client = WledClient::new(&d.host);
-                    (d, client.get_presets().await.ok())
+                    (d, client.get_presets().await)
                 }))
                 .await;
 
             let mut per_device = serde_json::Map::new();
+            let mut failed = Vec::new();
             for (d, presets) in results {
+                let error = presets.as_ref().err().map(|e| {
+                    warn!(host = %d.host, error = %e, "couldn't read its presets");
+                    failed.push(format!("{} ({e})", d.device_id));
+                    e.to_string()
+                });
                 per_device.insert(
                     d.device_id.clone(),
                     json!({
                         "host": d.host,
-                        "presets": presets,
+                        "presets": presets.ok(),
+                        "error": error,
                     }),
                 );
             }
-            Some(json!({
-                "status": "ok",
-                "devices": per_device,
-            }))
+            refreshed(per_device, failed)
         }
         "reboot" => {
             // `host` narrows it to one device, named by its address or its
@@ -452,18 +531,33 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
             .await;
 
             let mut rebooted = Vec::new();
+            let mut failed = Vec::new();
             for (d, outcome) in outcomes {
-                match outcome {
+                match outcome.map_err(|e| (reboot_refused(&e), e)) {
                     Ok(()) => rebooted.push(d.host.clone()),
-                    Err(e) => {
+                    Err((false, e)) => {
+                        // Sent, but no answer: most likely it went down
+                        // before answering, as a reboot does.
+                        info!(host = %d.host, error = %e, "no answer to the reboot; taken as rebooting");
+                        rebooted.push(d.host.clone());
+                    }
+                    Err((true, e)) => {
                         warn!(host = %d.host, error = %e, "reboot failed");
+                        failed.push(json!({ "host": d.host, "error": e.to_string() }));
                     }
                 }
             }
-            Some(json!({
-                "status": "ok",
-                "rebooted": rebooted,
-            }))
+            if failed.is_empty() {
+                Some(json!({ "status": "ok", "rebooted": rebooted }))
+            } else {
+                let hosts: Vec<&str> = failed.iter().filter_map(|f| f["host"].as_str()).collect();
+                Some(json!({
+                    "status": "error",
+                    "error": format!("couldn't reboot {}", hosts.join(", ")),
+                    "rebooted": rebooted,
+                    "failed": failed,
+                }))
+            }
         }
         "get_catalog" => {
             let dev = match target(rt, params) {
@@ -499,7 +593,16 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
             let restart = params.get("restart").and_then(Value::as_bool) == Some(true);
             if restart {
                 rt.expect_restart(&dev.device_id);
-                let _ = WledClient::new(&dev.host).reboot().await;
+                if let Err(e) = WledClient::new(&dev.host).reboot().await {
+                    if reboot_refused(&e) {
+                        warn!(host = %dev.host, error = %e, "settings saved, but the restart failed");
+                        rt.wake(&dev.device_id);
+                        return error(format!(
+                            "the settings are saved, but the controller didn't restart to take them: {e}"
+                        ));
+                    }
+                    info!(host = %dev.host, error = %e, "no answer to the restart; taken as restarting");
+                }
             }
             rt.wake(&dev.device_id);
             ok(json!({ "restarted": restart }))
@@ -513,26 +616,62 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                 Ok(b) => b,
                 Err(e) => return error(e),
             };
-            let kept = bridge::save_backup(rt, dev, "on-request").await;
-            ok(json!({ "backup": backup, "file": kept.ok() }))
+            // Taken (and answered); keeping a copy with the plugin may still
+            // fail, which the answer says.
+            match bridge::save_backup(rt, dev, "on-request").await {
+                Ok(file) => ok(json!({ "backup": backup, "file": file })),
+                Err(e) => {
+                    warn!(hc_id = %dev.device_id, error = %e, "backup taken but not kept");
+                    ok(json!({ "backup": backup, "file": null, "not_kept": e.to_string() }))
+                }
+            }
         }
         "list_backups" => {
             let root = rt.cfg.wled.backups_path(&rt.config_path);
-            let only = rt.named(params).ok().map(|d| d.device_id.clone());
+            // One controller when one is named, and it must be one: an
+            // unknown id used to list every controller's backups instead.
+            let only = if names_a_device(params) {
+                match target(rt, params) {
+                    Ok(d) => Some(d.device_id.clone()),
+                    Err(e) => return e,
+                }
+            } else {
+                None
+            };
             let mut out = Vec::new();
             for dev in &rt.cfg.devices {
                 if only.as_ref().is_some_and(|o| o != &dev.device_id) {
                     continue;
                 }
-                let Ok(rd) = std::fs::read_dir(root.join(&dev.local_id)) else {
-                    continue;
+                let dir = root.join(&dev.local_id);
+                let rd = match std::fs::read_dir(&dir) {
+                    Ok(rd) => rd,
+                    // None kept for it yet.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        return error(format!(
+                            "couldn't read the backups of {} ({}): {e}",
+                            dev.device_id,
+                            dir.display()
+                        ))
+                    }
                 };
-                for e in rd.flatten() {
+                for e in rd {
+                    let e = match e {
+                        Ok(e) => e,
+                        Err(e) => return error(format!("couldn't read {}: {e}", dir.display())),
+                    };
                     let name = e.file_name().to_string_lossy().to_string();
                     if !name.ends_with(".json") {
                         continue;
                     }
-                    let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                    let size = match e.metadata() {
+                        Ok(m) => m.len(),
+                        Err(err) => {
+                            warn!(file = %e.path().display(), error = %err, "can't read a backup's size");
+                            0
+                        }
+                    };
                     out.push(json!({ "device_id": dev.device_id, "file": name, "bytes": size }));
                 }
             }
@@ -549,12 +688,9 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                 Ok(p) => p,
                 Err(e) => return error(e),
             };
-            match std::fs::read(&path)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            {
-                Some(b) => ok(json!({ "backup": b })),
-                None => error(format!("no backup {name}")),
+            match read_backup(&path, name) {
+                Ok(b) => ok(json!({ "backup": b })),
+                Err(e) => error(e),
             }
         }
         "restore" => {
@@ -572,12 +708,9 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                         Ok(p) => p,
                         Err(e) => return error(e),
                     };
-                    match std::fs::read(&path)
-                        .ok()
-                        .and_then(|b| serde_json::from_slice(&b).ok())
-                    {
-                        Some(b) => b,
-                        None => return error(format!("no backup {name}")),
+                    match read_backup(&path, name) {
+                        Ok(b) => b,
+                        Err(e) => return error(e),
                     }
                 }
                 _ => return error("a `backup` or a kept `file`"),
@@ -593,7 +726,11 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                     .unwrap_or(false),
             };
             // What it holds now, first: a restore is undone with a restore.
-            let _ = bridge::save_backup(rt, dev, "before-restore").await;
+            if let Err(e) = bridge::save_backup(rt, dev, "before-restore").await {
+                return error(format!(
+                    "couldn't back up what it holds now, so nothing was restored: {e}"
+                ));
+            }
             match controller::restore(&dev.host, &backup, parts).await {
                 Ok(v) => {
                     rt.wake(&dev.device_id);
@@ -619,11 +756,16 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                 Ok(f) => f,
                 Err(e) => return error(format!("{}: {e}", from.name)),
             };
-            let _ = bridge::save_backup(rt, &to, "before-copy").await;
+            if let Err(e) = bridge::save_backup(rt, &to, "before-copy").await {
+                return error(format!(
+                    "couldn't back up {} first, so nothing was copied: {e}",
+                    to.name
+                ));
+            }
             match controller::upload_file(
                 &to.host,
                 "presets.json",
-                serde_json::to_vec(&file).unwrap_or_default(),
+                serde_json::to_vec(&file).expect("a JSON value always serialises"),
             )
             .await
             {
@@ -668,11 +810,16 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                 Ok(x) => x,
                 Err(e) => return error(e),
             };
-            let _ = bridge::save_backup(rt, &to, "before-copy").await;
+            if let Err(e) = bridge::save_backup(rt, &to, "before-copy").await {
+                return error(format!(
+                    "couldn't back up {} first, so nothing was copied: {e}",
+                    to.name
+                ));
+            }
             match controller::upload_file(
                 &to.host,
                 "presets.json",
-                serde_json::to_vec(&file).unwrap_or_default(),
+                serde_json::to_vec(&file).expect("a JSON value always serialises"),
             )
             .await
             {
@@ -700,9 +847,14 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
             ok(json!({ "channel": rt.cfg.wled.firmware_channel, "devices": devices }))
         }
         "check_firmware" => {
-            let chosen: Vec<DeviceConfig> = match rt.named(params) {
-                Ok(d) => vec![d.clone()],
-                Err(_) => rt.cfg.devices.clone(),
+            // The one named (which must be one), else every one.
+            let chosen: Vec<DeviceConfig> = if names_a_device(params) {
+                match target(rt, params) {
+                    Ok(d) => vec![d.clone()],
+                    Err(e) => return e,
+                }
+            } else {
+                rt.cfg.devices.clone()
             };
             let mut errors = Vec::new();
             for d in &chosen {
@@ -722,7 +874,28 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                     )
                 })
                 .collect();
-            ok(json!({ "devices": devices, "errors": errors }))
+            if errors.is_empty() {
+                ok(json!({ "devices": devices, "errors": errors }))
+            } else {
+                // The statuses are current as far as they could be made; the
+                // check itself didn't all work.
+                let why: Vec<String> = errors
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "{}: {}",
+                            e["device_id"].as_str().unwrap_or("?"),
+                            e["error"].as_str().unwrap_or("?")
+                        )
+                    })
+                    .collect();
+                Some(json!({
+                    "status": "error",
+                    "error": format!("couldn't check {}", why.join("; ")),
+                    "devices": devices,
+                    "errors": errors,
+                }))
+            }
         }
         "firmware_file_begin" => {
             let dev = match target(rt, params) {
@@ -741,6 +914,7 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                 let mut all = rt.firmware.lock().unwrap();
                 let s = all.entry(dev.device_id.clone()).or_default();
                 s.installing = Some(version);
+                s.installing_since = Some(std::time::Instant::now());
                 s.state = Some("installing".into());
                 s.failure = None;
             }
@@ -877,8 +1051,20 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                 Err(e) => return e,
             };
             let host = params.get("host").and_then(Value::as_str);
-            let poll = params.get("poll_interval_secs").map(|v| v.as_u64());
-            let catalog = params.get("catalog").map(|v| v.as_str());
+            let poll = match poll_param(params.get("poll_interval_secs")) {
+                Ok(p) => p,
+                Err(e) => return error(e),
+            };
+            let catalog = match params.get("catalog") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(Value::String(s)) => Some(Some(s.as_str())),
+                Some(other) => {
+                    return error(format!(
+                        "the catalogue is kept on the `controller` or in the `app`, not {other}"
+                    ))
+                }
+            };
             match config::devices::update(&rt.config_path, &dev.local_id, host, poll, catalog) {
                 Ok(()) => ok(json!({ "restart_required": true })),
                 Err(e) => error(e),
@@ -1054,6 +1240,39 @@ fn legacy() -> Vec<Action> {
     ]
 }
 
+/// Whether a reboot request certainly failed: it couldn't be sent, or the
+/// controller answered it with an error. A request sent but left without an
+/// answer (timed out, cut off) is a controller going down before answering,
+/// as a rebooting WLED may — not a failure.
+fn reboot_refused(e: &anyhow::Error) -> bool {
+    match e.downcast_ref::<reqwest::Error>() {
+        Some(r) => r.is_connect() || r.is_builder() || r.is_status(),
+        None => true,
+    }
+}
+
+/// `update_device`'s `poll_interval_secs`: left out (unchanged), `null` (back
+/// to the default), or a whole number of seconds, 1 or more — as a number or
+/// as text, as a form may send it. Anything else is refused rather than read
+/// as `null`, which would quietly drop the interval set.
+fn poll_param(v: Option<&Value>) -> Result<Option<Option<u64>>, String> {
+    let secs = match v {
+        None => return Ok(None),
+        Some(Value::Null) => return Ok(Some(None)),
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) if s.trim().is_empty() => return Ok(Some(None)),
+        Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
+        Some(_) => None,
+    };
+    match secs {
+        Some(s) if s >= 1 => Ok(Some(Some(s))),
+        _ => Err(format!(
+            "`poll_interval_secs` is a whole number of seconds, 1 or more, not {}",
+            v.map(Value::to_string).unwrap_or_default()
+        )),
+    }
+}
+
 /// The devices a `reboot` reaches: the one its `host` names — by address or
 /// homeCore id — or, with no `host`, every one.
 fn reboot_targets<'a>(
@@ -1078,6 +1297,100 @@ fn reboot_targets<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn backups_of_an_unknown_controller_are_refused_not_all_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg: crate::config::WledConfig = toml::from_str(&format!(
+            "[wled]\nbackups_dir = {:?}\n\
+             [[devices]]\nhost = \"192.0.2.1\"\nhc_id = \"a\"\nname = \"A\"\n\
+             [[devices]]\nhost = \"192.0.2.2\"\nhc_id = \"b\"\nname = \"B\"\n",
+            dir.path().display().to_string()
+        ))
+        .unwrap();
+        for (d, id) in cfg.devices.iter_mut().zip(["a", "b"]) {
+            d.local_id = id.into();
+            d.device_id = format!("wled.{id}");
+            std::fs::create_dir_all(dir.path().join(id)).unwrap();
+            std::fs::write(dir.path().join(id).join(format!("{id}-1.json")), "{}").unwrap();
+        }
+        let rt = Runtime::new(
+            cfg,
+            "",
+            plugin_sdk_rs::DevicePublisher::test_instance("plugin.wled"),
+            plugin_sdk_rs::PluginNotices::test_instance(),
+        );
+        let list = |p: Value| {
+            let rt = &rt;
+            async move { run(rt, "list_backups", &p).await.unwrap() }
+        };
+        let all = list(json!({})).await;
+        assert_eq!(all["backups"].as_array().unwrap().len(), 2, "{all}");
+        let one = list(json!({ "device_id": "wled.b" })).await;
+        assert_eq!(one["backups"].as_array().unwrap().len(), 1, "{one}");
+        assert_eq!(one["backups"][0]["device_id"], "wled.b");
+        let unknown = list(json!({ "device_id": "wled.nope" })).await;
+        assert_eq!(unknown["status"], "error", "{unknown}");
+    }
+
+    #[tokio::test]
+    async fn a_reboot_that_couldnt_be_sent_failed_one_left_unanswered_didnt() {
+        // Nothing listening: it couldn't be sent.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let quick = reqwest::Client::builder()
+            .timeout(Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let e = quick
+            .get(format!("http://127.0.0.1:{port}/win&RB=1"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(reboot_refused(
+            &anyhow::Error::new(e).context("GET /win&RB=1")
+        ));
+        // Taken, but never answered: it went down to reboot.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = silent.local_addr().unwrap();
+        let hold = tokio::spawn(async move {
+            let (_s, _) = silent.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let e = quick
+            .get(format!("http://{addr}/win&RB=1"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(!reboot_refused(
+            &anyhow::Error::new(e).context("GET /win&RB=1")
+        ));
+        hold.abort();
+        // The controller answered with an error.
+        assert!(reboot_refused(&anyhow::anyhow!("WLED reboot failed: 500")));
+    }
+
+    #[test]
+    fn a_poll_interval_as_text_is_read_and_a_bad_one_refused() {
+        assert_eq!(poll_param(None), Ok(None));
+        assert_eq!(poll_param(Some(&json!(null))), Ok(Some(None)));
+        assert_eq!(poll_param(Some(&json!(30))), Ok(Some(Some(30))));
+        // A form's text: read, not taken as "back to the default".
+        assert_eq!(poll_param(Some(&json!("30"))), Ok(Some(Some(30))));
+        assert_eq!(poll_param(Some(&json!(" 45 "))), Ok(Some(Some(45))));
+        assert_eq!(poll_param(Some(&json!(""))), Ok(Some(None)));
+        for bad in [
+            json!("soon"),
+            json!(0),
+            json!("0"),
+            json!(-5),
+            json!(2.5),
+            json!(true),
+        ] {
+            assert!(poll_param(Some(&bad)).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn a_reboot_with_a_host_reaches_only_that_device() {

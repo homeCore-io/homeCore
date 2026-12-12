@@ -25,6 +25,8 @@ mod api;
 mod auth;
 mod config;
 mod device;
+#[cfg(test)]
+mod fake;
 mod link;
 mod runtime;
 mod units;
@@ -37,7 +39,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 use config::Config;
 use runtime::Runtime;
@@ -208,6 +210,8 @@ async fn try_start(
         let link = link.clone();
         mgmt.with_custom_handler(move |cmd| match cmd["action"].as_str()? {
             "refresh" => {
+                // Harmless if it fails: a full channel already holds a
+                // wake-up, and a closed one means the plugin is exiting.
                 let _ = wake.try_send(());
                 Some(json!({ "status": "ok", "message": "refreshing" }))
             }
@@ -254,15 +258,13 @@ async fn try_start(
     // 64 messages. Registering one device costs four of them, so registering
     // first works with three thermostats and hangs at startup with seventeen —
     // no error, no log line, just a stop.
+    let dropped = client.dropped_commands();
+    let busy = rt.publisher.clone();
     tokio::spawn(async move {
         if let Err(e) = client
             .run_managed(
                 move |device_id, payload| {
-                    // try_send, not send: dropping a command under load beats
-                    // blocking the event loop behind it.
-                    if cmd_tx.try_send((device_id.clone(), payload)).is_err() {
-                        warn!(device_id = %device_id, "Command queue full, dropped");
-                    }
+                    take_command(&cmd_tx, &dropped, &busy, device_id, payload);
                 },
                 mgmt,
             )
@@ -306,6 +308,26 @@ async fn try_start(
         rt.apply(&device_id, &payload).await;
     }
     Ok(())
+}
+
+/// Hand a command from homeCore to the command loop. try_send, not send:
+/// refusing a command under load beats blocking the MQTT loop behind it. One
+/// that can't be queued is counted (heartbeat `dropped_commands`, logged at
+/// warn) and, for a full queue, answered `busy` at once rather than left to
+/// time out.
+fn take_command(
+    tx: &mpsc::Sender<(String, serde_json::Value)>,
+    dropped: &plugin_sdk_rs::DroppedCommands,
+    busy: &plugin_sdk_rs::DevicePublisher,
+    device_id: String,
+    payload: serde_json::Value,
+) {
+    if let Err(e) = tx.try_send((device_id.clone(), payload)) {
+        dropped.record(&device_id, &e.to_string());
+        if matches!(e, mpsc::error::TrySendError::Full(_)) {
+            busy.report_busy(&device_id, "NuHeat");
+        }
+    }
 }
 
 /// The action manifest: each entry becomes a button on the plugin's page and a
@@ -454,6 +476,26 @@ mod tests {
             };
             assert_eq!(action.requires_role, expected, "{}", action.id);
         }
+    }
+
+    /// A command the queue could not take was a log line and nothing else:
+    /// not in the heartbeat's `dropped_commands`, and whoever sent it waited
+    /// out homeCore's window instead of hearing "busy".
+    #[tokio::test]
+    async fn a_command_the_queue_cannot_take_is_counted() {
+        let (tx, _rx) = mpsc::channel(1);
+        let dropped = plugin_sdk_rs::DroppedCommands::test_instance();
+        let busy = plugin_sdk_rs::DevicePublisher::test_instance("plugin.nuheat");
+        for _ in 0..3 {
+            take_command(
+                &tx,
+                &dropped,
+                &busy,
+                "nuheat.1".into(),
+                serde_json::json!({"setpoint": 22}),
+            );
+        }
+        assert_eq!(dropped.count(), 2);
     }
 
     #[test]

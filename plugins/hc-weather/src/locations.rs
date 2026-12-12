@@ -78,15 +78,30 @@ pub struct Cache {
 }
 
 impl Cache {
-    pub fn open(config_path: &str) -> Self {
-        let path = Path::new(config_path)
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join(".weather-places.json");
-        let found = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+    /// Beside the settings, which every copy of the plugin shares: this copy's
+    /// own file.
+    pub fn open(config_path: &str, plugin_id: &str) -> Self {
+        let path = plugin_sdk_rs::instance_file(
+            &Path::new(config_path)
+                .parent()
+                .unwrap_or(Path::new("."))
+                .join(".weather-places.json"),
+            plugin_id,
+            crate::config::PACKAGE,
+        );
+        // Only a cache: anything wrong with it costs a lookup, so it is said
+        // and started afresh. No file yet is the usual first start.
+        let found = match std::fs::read(&path) {
+            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
+                tracing::warn!(path = %path.display(), error = %e, "place lookups unreadable; looking places up again");
+                BTreeMap::new()
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "couldn't read the place lookups; looking places up again");
+                BTreeMap::new()
+            }
+        };
         Self { path, found }
     }
 
@@ -96,8 +111,12 @@ impl Cache {
 
     fn put(&mut self, key: String, f: Found) {
         self.found.insert(key, f);
-        if let Ok(b) = serde_json::to_vec_pretty(&self.found) {
-            let _ = std::fs::write(&self.path, b);
+        let written = serde_json::to_vec_pretty(&self.found)
+            .map_err(std::io::Error::other)
+            .and_then(|b| std::fs::write(&self.path, b));
+        if let Err(e) = written {
+            // Kept for this run; the next start looks the place up again.
+            tracing::warn!(path = %self.path.display(), error = %e, "couldn't keep a place lookup");
         }
     }
 }
@@ -123,10 +142,12 @@ fn lookup_of(e: &LocationEntry) -> Option<(String, String, Option<String>)> {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
+    // Kept per country too: "Paris" in the US is not the one in France.
+    let country = country.map(str::to_uppercase);
     Some((
-        format!("name:{q}"),
+        format!("name:{q}:{}", country.as_deref().unwrap_or("")),
         q.to_string(),
-        country.map(str::to_uppercase),
+        country,
     ))
 }
 
@@ -297,9 +318,77 @@ pub async fn resolve(
     Ok((found.latitude, found.longitude, country.or(found_cc)))
 }
 
+/// [`resolve`], tried again after each of `waits` while it fails. A place
+/// given by postal code or name and looked up while the internet is still
+/// coming back (the power back on, the server up before the router) is
+/// placed once it is, not only when the plugin next restarts. `failed` hears
+/// each failure.
+pub async fn resolve_patiently(
+    e: &LocationEntry,
+    cache: &tokio::sync::Mutex<Cache>,
+    http: &reqwest::Client,
+    geocoding_url: &str,
+    waits: impl IntoIterator<Item = std::time::Duration>,
+    mut failed: impl FnMut(&anyhow::Error),
+) -> Option<(f64, f64, Option<String>)> {
+    let mut waits = waits.into_iter();
+    loop {
+        let r = resolve(e, &mut *cache.lock().await, http, geocoding_url).await;
+        match r {
+            Ok(found) => return Some(found),
+            Err(err) => {
+                failed(&err);
+                tokio::time::sleep(waits.next()?).await;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The geocoder can't be reached at first, then answers: the place is
+    /// found on a later try.
+    #[tokio::test]
+    async fn a_place_is_found_once_the_geocoder_answers() {
+        let fake = crate::fake::serve(vec![
+            (503, "{}"),
+            (200, include_str!("fixtures/geocode.json")),
+        ])
+        .await;
+        let e = LocationEntry {
+            id: "p".into(),
+            name: "P".into(),
+            latitude: None,
+            longitude: None,
+            postal_code: None,
+            country: None,
+            query: Some("Paris".into()),
+            alerts: AlertSource::Auto,
+            meteoalarm_area: None,
+        };
+        let dir = std::env::temp_dir().join(format!("hc-weather-test-{}", std::process::id()));
+        let cache = tokio::sync::Mutex::new(Cache {
+            path: dir.join(".weather-places.json"),
+            found: BTreeMap::new(),
+        });
+        let mut failures = 0;
+        let found = resolve_patiently(
+            &e,
+            &cache,
+            &reqwest::Client::new(),
+            &format!("{}/v1/search", fake.base),
+            [std::time::Duration::from_millis(1); 3],
+            |_| failures += 1,
+        )
+        .await;
+        let (lat, _, country) = found.expect("found on the second try");
+        assert!((lat - 48.85).abs() < 0.01);
+        assert_eq!(country.as_deref(), Some("FR"));
+        assert_eq!(failures, 1);
+        assert_eq!(fake.seen().len(), 2);
+    }
 
     /// The house's place (`sandbox/replica/house/devices.json`: `weather_home`).
     #[test]
@@ -325,6 +414,16 @@ mod tests {
         assert!(device_id(&publisher, &"x".repeat(65)).is_err());
     }
 
+    /// What the lookups found is kept beside the settings, which every copy
+    /// of the plugin shares: a copy keeps its own.
+    #[test]
+    fn each_copy_keeps_its_own_lookups() {
+        let first = Cache::open("/cfg/plugins/plugin.weather.toml", "plugin.weather");
+        let second = Cache::open("/cfg/plugins/plugin.weather-2.toml", "plugin.weather-2");
+        assert_eq!(first.path, Path::new("/cfg/plugins/.weather-places.json"));
+        assert_ne!(first.path, second.path);
+    }
+
     #[test]
     fn a_name_found() {
         let v: Value = serde_json::from_str(include_str!("fixtures/geocode.json")).unwrap();
@@ -332,6 +431,27 @@ mod tests {
         assert!((f.latitude - 48.85).abs() < 0.01);
         assert_eq!(f.country, Some(*b"FR"));
         assert_eq!(parse_geocode(&serde_json::json!({})), None);
+    }
+
+    /// "Paris" alone is found in France and kept. Given a country after
+    /// that ("Paris", US, for Paris, Texas), it is looked up again, not read
+    /// back from what was kept for France.
+    #[test]
+    fn a_name_is_kept_per_country() {
+        let entry = |country: Option<&str>| LocationEntry {
+            id: "p".into(),
+            name: "P".into(),
+            latitude: None,
+            longitude: None,
+            postal_code: None,
+            country: country.map(str::to_string),
+            query: Some("Paris".into()),
+            alerts: AlertSource::Auto,
+            meteoalarm_area: None,
+        };
+        let (anywhere, ..) = lookup_of(&entry(None)).unwrap();
+        let (us, ..) = lookup_of(&entry(Some("US"))).unwrap();
+        assert_ne!(anywhere, us);
     }
 
     #[test]

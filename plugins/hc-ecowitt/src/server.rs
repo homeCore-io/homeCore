@@ -76,7 +76,8 @@ pub async fn note_report(last_report: &Mutex<Option<Instant>>, via: &'static str
 /// listener. Empty allowlist means "accept everything," matching the
 /// pre-allowlist default behavior.
 pub fn ip_allowed(allowed: &HashSet<IpAddr>, peer: IpAddr) -> bool {
-    allowed.is_empty() || allowed.contains(&peer)
+    // A dual-stack socket sees an IPv4 peer as `::ffff:a.b.c.d`.
+    allowed.is_empty() || allowed.contains(&peer) || allowed.contains(&peer.to_canonical())
 }
 
 /// Build the axum router.
@@ -188,6 +189,9 @@ pub fn check_silence(since: Option<Duration>, watch: &SilenceWatch, notices: &Pl
             // have to dismiss a warning that fixed itself.
             notices.clear("gateway_silent");
             notices.clear("no_reports_received");
+            // The startup warning that a gateway cannot reach a loopback
+            // receiver: reports arriving prove it can.
+            notices.clear("receiver_unreachable");
         }
         (Some(ago), None) => {
             let mins = ago.as_secs() / 60;
@@ -381,6 +385,17 @@ mod tests {
         assert!(!ip_allowed(&allow, ip("127.0.0.1")));
     }
 
+    /// Bound to `::`, a dual-stack socket sees an IPv4 gateway as
+    /// `::ffff:192.168.1.50`. The gateway listed as `192.168.1.50` is still
+    /// that gateway, and its uploads are taken.
+    #[test]
+    fn a_v4_gateway_seen_on_a_dual_stack_socket_is_still_allowed() {
+        let mut allow = HashSet::new();
+        allow.insert(ip("192.168.1.50"));
+        assert!(ip_allowed(&allow, ip("::ffff:192.168.1.50")));
+        assert!(!ip_allowed(&allow, ip("::ffff:192.168.1.99")));
+    }
+
     #[test]
     fn allowlist_distinguishes_v4_from_v6_loopback() {
         // Operators sometimes assume "127.0.0.1" covers "::1" (or vice
@@ -424,6 +439,24 @@ mod tests {
         assert!(since.is_some());
         check_silence(since, &w, &notices);
         assert!(codes(&notices).is_empty());
+    }
+
+    /// Bound to loopback with no gateway_ip, the plugin warns at startup that
+    /// a gateway cannot reach it. Uploads that arrive anyway (a proxy on this
+    /// host, a gateway forwarded in) prove otherwise, and the warning goes.
+    #[test]
+    fn uploads_arriving_on_loopback_clear_the_unreachable_warning() {
+        let notices = PluginNotices::test_instance();
+        notices.raise(PluginNotice::warning(
+            "receiver_unreachable",
+            "bound to loopback",
+        ));
+        check_silence(
+            Some(Duration::from_secs(60)),
+            &watch("127.0.0.1", None),
+            &notices,
+        );
+        assert!(codes(&notices).is_empty(), "{:?}", codes(&notices));
     }
 
     #[test]

@@ -162,15 +162,22 @@ pub fn parse_integration_report(text: &str) -> Result<Import> {
         let buttons = dev.get("Buttons").and_then(Value::as_array);
 
         if id == SMART_BRIDGE_ID {
-            let all = buttons.map_or(0, Vec::len);
+            // Each left-out button counted for what it is. This used to be
+            // "all buttons minus every scene so far", which called a button
+            // the report could not be read for "unprogrammed", and would
+            // underflow — a panic, or an absurd count — had the bridge been
+            // listed twice.
+            let (mut unprogrammed, mut unreadable) = (0usize, 0usize);
             for button in buttons.unwrap_or(&vec![]) {
                 let (Some(number), Some(label)) = (
                     button.get("Number").and_then(Value::as_u64),
                     button.get("Name").and_then(Value::as_str),
                 ) else {
+                    unreadable += 1;
                     continue;
                 };
                 if is_placeholder_button(label) {
+                    unprogrammed += 1;
                     continue;
                 }
                 out.scenes.push(json!({
@@ -179,11 +186,16 @@ pub fn parse_integration_report(text: &str) -> Result<Import> {
                     "bridge_id": id,
                 }));
             }
-            let unnamed = all - out.scenes.len();
-            if unnamed > 0 {
+            if unprogrammed > 0 {
                 out.skipped.push(format!(
-                    "Ignored {unnamed} unprogrammed phantom button{} on the bridge.",
-                    plural(unnamed)
+                    "Ignored {unprogrammed} unprogrammed phantom button{} on the bridge.",
+                    plural(unprogrammed)
+                ));
+            }
+            if unreadable > 0 {
+                out.skipped.push(format!(
+                    "Skipped {unreadable} phantom button{} with no number or name in the report.",
+                    plural(unreadable)
                 ));
             }
             continue;
@@ -338,6 +350,32 @@ mod tests {
         assert_eq!(out.scenes[1]["name"], "Sonos Play");
         // "Button 5"/"Button 6" are unprogrammed slots, and the operator is told.
         assert!(out.summary().contains("Ignored 2 unprogrammed"));
+    }
+
+    /// The count was "all buttons minus every scene so far": a button with
+    /// no number was called unprogrammed, and a bridge listed twice
+    /// underflowed it.
+    #[test]
+    fn left_out_phantom_buttons_are_counted_for_what_they_are() {
+        let report = r#"{"LIPIdList":{"Devices":[
+          {"ID":1,"Name":"Smart Bridge","Buttons":[
+            {"Name":"Movie","Number":1},{"Name":"Dinner","Number":2},
+            {"Name":"Button 3","Number":3},{"Name":"Broken"}]},
+          {"ID":1,"Name":"Smart Bridge","Buttons":[{"Name":"Button 4","Number":4}]}]}}"#;
+        let out = parse_integration_report(report).unwrap();
+        assert_eq!(out.scenes.len(), 2);
+        let summary = out.summary();
+        assert_eq!(
+            summary
+                .matches("Ignored 1 unprogrammed phantom button on")
+                .count(),
+            2,
+            "{summary}"
+        );
+        assert!(
+            summary.contains("Skipped 1 phantom button with no number or name"),
+            "{summary}"
+        );
     }
 
     #[test]

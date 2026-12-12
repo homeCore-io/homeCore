@@ -1,5 +1,38 @@
 import { describe, expect, it } from 'vitest';
-import { batteryLow } from './hue.js';
+import { batteryLow, refreshProblem, runStreaming } from './hue.js';
+
+describe('a streaming action', () => {
+	const streaming = (end, events = []) => ({
+		stream(action, params, onEvent) {
+			for (const e of events) onEvent(e);
+			return { requestId: 'r1', cancel() {}, done: Promise.resolve(end) };
+		}
+	});
+
+	it('ends in an error the page can show', async () => {
+		const r = await runStreaming(streaming({ stage: 'error', message: 'no such bridge' }), 'unpair_bridge', { bridge_id: 'x' });
+		expect(r).toMatchObject({ ok: false, error: 'no such bridge' });
+	});
+
+	it('says which bridges a refresh could not read', async () => {
+		const r = await runStreaming(
+			streaming({ stage: 'complete', data: { bridges: 2, ok: 1, failed: 1 } }, [
+				{ stage: 'item', data: { bridge_id: 'b1', name: 'Upstairs', status: 'refreshing' } },
+				{ stage: 'item', data: { bridge_id: 'b1', name: 'Upstairs', status: 'error', error: 'timed out' } },
+				{ stage: 'item', data: { bridge_id: 'b2', name: 'Down', status: 'ok' } }
+			]),
+			'refresh_devices'
+		);
+		expect(r.ok).toBe(true);
+		expect(refreshProblem(r)).toBe('Upstairs: timed out');
+		expect(refreshProblem({ ok: true, data: { failed: 0 }, items: [] })).toBe('');
+	});
+
+	it('falls back to host.action on an older app', async () => {
+		const r = await runStreaming({ action: async () => ({ ok: false, error: 'nope' }) }, 'refresh_devices');
+		expect(r).toMatchObject({ ok: false, error: 'nope' });
+	});
+});
 
 describe('a low battery', () => {
 	const sensor = (pct) => ({ device_id: 'hue.b1_m1', attributes: { battery_pct: pct } });

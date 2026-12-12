@@ -12,7 +12,7 @@ use tokio::sync::RwLock;
 use sonor::Speaker;
 
 use crate::speaker::{Caps, SpeakerState};
-use crate::subscription::Subscriptions;
+use crate::subscription::{Sids, Subscriptions};
 
 // ---------------------------------------------------------------------------
 // Entry
@@ -62,6 +62,9 @@ pub struct SharedState {
     pub room_to_uuid: HashMap<String, String>,
     /// uuid → original room name
     pub uuid_to_room: HashMap<String, String>,
+    /// The GENA subscriptions this run holds, by SID: an event under any
+    /// other is not acted on.
+    pub sids: Sids,
 }
 
 impl SharedState {

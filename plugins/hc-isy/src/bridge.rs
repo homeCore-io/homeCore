@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use futures_util::StreamExt;
 use plugin_sdk_rs::types::PluginNotice;
-use plugin_sdk_rs::{DevicePublisher, PluginNotices};
+use plugin_sdk_rs::{CommandResult, DevicePublisher, PluginNotices};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_tungstenite::{
@@ -36,7 +36,8 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
 use crate::device::{
-    classify_node, cmd_to_isy, event_to_patch, node_to_state, DeviceKind, NodeContext,
+    classify_node, cmd_to_isy, event_to_patch, node_to_state, thermostat_problem, DeviceKind,
+    IsyCmd, NodeContext,
 };
 use crate::isy::{
     addr_to_local_id, addr_to_previous_id, is_auth_refused, is_auth_status, parse_event_xml,
@@ -213,6 +214,15 @@ impl Bridge {
         if self.config.isy.host.trim().is_empty() {
             while let Some((device_id, _)) = self.cmd_rx.recv().await {
                 warn!(device_id, "No controller address is set; command dropped");
+                report(
+                    &self.publisher,
+                    &device_id,
+                    &CommandResult::failed(
+                        "not_configured",
+                        "No ISY/IoX controller address is set, so the command wasn't sent.",
+                    ),
+                )
+                .await;
             }
             return Ok(());
         }
@@ -325,10 +335,19 @@ impl Bridge {
             tokio::select! {
                 _ = &mut until => return false,
                 cmd = self.cmd_rx.recv() => match cmd {
-                    Some((device_id, _)) => warn!(
-                        device_id,
-                        "The ISY/IoX controller is offline; command dropped"
-                    ),
+                    Some((device_id, _)) => {
+                        warn!(device_id, "The ISY/IoX controller is offline; command dropped");
+                        report(
+                            &self.publisher,
+                            &device_id,
+                            &CommandResult::failed(
+                                "not_connected",
+                                "The ISY/IoX controller isn't answering, so the command \
+                                 wasn't sent. It is reconnecting.",
+                            ),
+                        )
+                        .await;
+                    }
                     None => return true,
                 },
             }
@@ -562,7 +581,7 @@ async fn run_once(
             }
             cmd = cmd_rx.recv() => match cmd {
                 Some((device_id, payload)) => {
-                    handle_command(&device_id, &payload, &isy, &registry).await;
+                    handle_command(&device_id, &payload, &isy, &registry, publisher).await;
                 }
                 None => return Ok(SessionEnd::Stopping),
             }
@@ -574,30 +593,113 @@ async fn run_once(
 // Command handler
 // ---------------------------------------------------------------------------
 
-async fn handle_command(device_id: &str, payload: &Value, isy: &IsyClient, registry: &Registry) {
-    let Some(kind) = registry.kinds.get(device_id) else {
-        debug!(device_id = %device_id, "Unknown device; command ignored");
-        return;
+/// What a command becomes: the node's ISY address and the ISY commands to
+/// send it, or — when there is nothing to send — the failed `cmd/result`
+/// saying why.
+fn plan_command<'a>(
+    device_id: &str,
+    payload: &Value,
+    registry: &'a Registry,
+) -> std::result::Result<(&'a str, Vec<IsyCmd>), CommandResult> {
+    let (Some(kind), Some(addr)) = (registry.kinds.get(device_id), registry.addrs.get(device_id))
+    else {
+        return Err(CommandResult::failed(
+            "not_found",
+            "The ISY/IoX controller doesn't have this device (any more), so the command \
+             wasn't sent.",
+        ));
     };
-    let Some(addr) = registry.addrs.get(device_id) else {
-        return;
-    };
-    let ctx = registry.ctxs.get(device_id).cloned().unwrap_or_default();
-
-    let cmds = cmd_to_isy(payload, kind, &ctx);
-    if cmds.is_empty() {
-        debug!(device_id = %device_id, "No ISY commands for payload");
-        return;
-    }
-
-    for ic in &cmds {
-        if let Err(e) = isy.send_cmd(addr, ic.cmd, ic.value).await {
-            warn!(device_id = %device_id, cmd = ic.cmd, error = %e,
-                  "ISY command failed");
-        } else {
-            info!(device_id = %device_id, cmd = ic.cmd, value = ?ic.value,
-                  "ISY command sent");
+    if *kind == DeviceKind::Thermostat {
+        if let Some(problem) = thermostat_problem(payload) {
+            return Err(CommandResult::failed(
+                "invalid_params",
+                format!("Not sent: {problem}."),
+            ));
         }
+    }
+    let ctx = registry.ctxs.get(device_id).cloned().unwrap_or_default();
+    let cmds = cmd_to_isy(payload, kind, &ctx);
+    if !cmds.is_empty() {
+        return Ok((addr.as_str(), cmds));
+    }
+    let read_only = matches!(
+        kind,
+        DeviceKind::ContactSensor
+            | DeviceKind::MotionSensor
+            | DeviceKind::WaterSensor
+            | DeviceKind::BinarySensor
+            | DeviceKind::Sensor
+    );
+    Err(if read_only {
+        CommandResult::failed(
+            "unsupported",
+            format!(
+                "An ISY {} only reports; it takes no commands.",
+                kind.as_str()
+            ),
+        )
+    } else {
+        let asked: Vec<&str> = payload
+            .as_object()
+            .map(|o| {
+                o.keys()
+                    .map(String::as_str)
+                    .filter(|k| !k.starts_with('_') && *k != "correlation_id")
+                    .collect()
+            })
+            .unwrap_or_default();
+        CommandResult::failed(
+            "invalid_params",
+            format!(
+                "Nothing in {{{}}} is something an ISY {} can do, or a value isn't one it \
+                 takes.",
+                asked.join(", "),
+                kind.as_str()
+            ),
+        )
+    })
+}
+
+async fn handle_command(
+    device_id: &str,
+    payload: &Value,
+    isy: &IsyClient,
+    registry: &Registry,
+    publisher: &DevicePublisher,
+) {
+    let result = match plan_command(device_id, payload, registry) {
+        Err(refused) => {
+            debug!(device_id = %device_id, reason = ?refused.message, "Command not sent");
+            refused
+        }
+        Ok((addr, cmds)) => {
+            let mut failed = None;
+            for ic in &cmds {
+                if let Err(e) = isy.send_cmd(addr, ic.cmd, ic.value).await {
+                    warn!(device_id = %device_id, cmd = ic.cmd, error = %e,
+                          "ISY command failed");
+                    failed.get_or_insert(format!(
+                        "The ISY/IoX controller didn't carry out {}: {e:#}",
+                        ic.cmd
+                    ));
+                } else {
+                    info!(device_id = %device_id, cmd = ic.cmd, value = ?ic.value,
+                          "ISY command sent");
+                }
+            }
+            match failed {
+                Some(m) => CommandResult::failed("rejected", m),
+                None => CommandResult::ok(),
+            }
+        }
+    };
+    report(publisher, device_id, &result).await;
+}
+
+/// Say how a command went on the device's `cmd/result`.
+async fn report(publisher: &DevicePublisher, device_id: &str, result: &CommandResult) {
+    if let Err(e) = publisher.publish_command_result(device_id, result).await {
+        warn!(device_id, error = %e, "Couldn't publish a command result");
     }
 }
 
@@ -725,6 +827,86 @@ mod tests {
         assert_eq!(live.window(), MIN_SILENCE);
         live.heartbeat_every(secs(3600));
         assert_eq!(live.window(), MAX_SILENCE);
+    }
+
+    fn registry() -> Registry {
+        let mut r = Registry {
+            kinds: HashMap::new(),
+            addrs: HashMap::new(),
+            ctxs: HashMap::new(),
+        };
+        for (id, addr, kind) in [
+            ("isy.13_a6_99_1", "13 A6 99 1", DeviceKind::Light),
+            ("isy.13_a6_99_2", "13 A6 99 2", DeviceKind::MotionSensor),
+            ("isy.13_a6_99_3", "13 A6 99 3", DeviceKind::Thermostat),
+        ] {
+            r.kinds.insert(id.into(), kind);
+            r.addrs.insert(id.into(), addr.into());
+        }
+        r
+    }
+
+    /// A command that can't become an ISY command is answered with a failed
+    /// `cmd/result` saying why, not dropped in silence for core to time out.
+    #[test]
+    fn a_command_that_cannot_be_sent_says_why() {
+        let r = registry();
+        let (addr, cmds) =
+            plan_command("isy.13_a6_99_1", &serde_json::json!({"on": false}), &r).unwrap();
+        assert_eq!(addr, "13 A6 99 1");
+        assert_eq!(cmds.len(), 1);
+
+        let refused = |id: &str, p: Value| plan_command(id, &p, &r).unwrap_err();
+        let e = refused("isy.13_a6_99_1", serde_json::json!({"brightness": 50}));
+        assert!(!e.ok);
+        assert_eq!(e.code.as_deref(), Some("invalid_params"));
+        assert!(e.message.unwrap().contains("brightness"));
+
+        let e = refused("isy.13_a6_99_2", serde_json::json!({"motion": true}));
+        assert_eq!(e.code.as_deref(), Some("unsupported"));
+
+        let e = refused("isy.gone", serde_json::json!({"on": true}));
+        assert_eq!(e.code.as_deref(), Some("not_found"));
+    }
+
+    /// Setpoints are °C. A number that is really °F (68) would be written as
+    /// 154 °F and run the heat flat out; it is refused, and so is a heat
+    /// setpoint above the cool one. Nothing of such a command is sent.
+    #[test]
+    fn an_impossible_setpoint_is_refused() {
+        let r = registry();
+        let t = "isy.13_a6_99_3";
+        let refused = |p: Value| plan_command(t, &p, &r).unwrap_err();
+        let e = refused(serde_json::json!({"heat_setpoint": 68, "hvac_mode": "heat"}));
+        assert_eq!(e.code.as_deref(), Some("invalid_params"));
+        assert!(e.message.unwrap().contains("°F"));
+        let e = refused(serde_json::json!({"heat_setpoint": 24, "cool_setpoint": 20}));
+        assert_eq!(e.code.as_deref(), Some("invalid_params"));
+        let e = refused(serde_json::json!({"cool_setpoint": -60}));
+        assert_eq!(e.code.as_deref(), Some("invalid_params"));
+
+        let (_, cmds) = plan_command(
+            t,
+            &serde_json::json!({"heat_setpoint": 20, "cool_setpoint": 24}),
+            &r,
+        )
+        .unwrap();
+        assert_eq!(cmds.len(), 2);
+    }
+
+    /// A mode the thermostat hasn't got is refused, not dropped while the
+    /// rest of the command goes out and is answered ok.
+    #[test]
+    fn an_unknown_mode_is_refused_with_the_rest() {
+        let r = registry();
+        let t = "isy.13_a6_99_3";
+        for p in [
+            serde_json::json!({"hvac_mode": "dry", "heat_setpoint": 20}),
+            serde_json::json!({"fan_mode": "high", "cool_setpoint": 24}),
+        ] {
+            let e = plan_command(t, &p, &r).unwrap_err();
+            assert_eq!(e.code.as_deref(), Some("invalid_params"), "{p}");
+        }
     }
 
     #[test]

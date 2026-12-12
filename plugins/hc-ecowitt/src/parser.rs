@@ -10,6 +10,7 @@ use crate::battery::{self, BatteryKind};
 use crate::id_map::{common_id, rain_id, Dest, Quantity};
 use crate::units;
 use serde_json::{json, Map, Value};
+use tracing::warn;
 
 /// A parsed device update ready to be published to homeCore. `local_id` is
 /// the device's local id (`weather`, `temp_1`); the registry makes it the
@@ -174,18 +175,34 @@ fn parse_common_list(
             put(target, item, "val", attr, q, unit_of(item));
         }
 
-        if let Some(batt) = item.get("battery").and_then(|v| v.as_str()) {
-            if !has_battery {
-                if let Some((b, _)) = units::parse_reading(batt) {
-                    // Outdoor weather block can be reporting from WH65 (binary),
-                    // WH68 (AA voltage), or WS80/WS85/WS90 (supercap voltage) —
-                    // the API doesn't tell us which sensor. Skip
-                    // classification rather than guess.
-                    battery::classify(weather, b, None);
-                    has_battery = true;
-                }
-            }
+        // The outdoor block can be a WH65 (a 0/1 flag), a WH68 (AA volts)
+        // or a WS80/85/90 (supercap volts), and the poll doesn't say which.
+        // Judged from the value, so it publishes what the upload publishes
+        // for the same sensor (`battery_low`, `battery_kind`, `voltage`):
+        // it used to publish `battery_raw` instead, and the device's
+        // attributes changed with the way the plugin heard it.
+        if !has_battery {
+            has_battery = put_ambiguous_battery(weather, item);
         }
+    }
+}
+
+/// A battery the poll gives without saying which sensor it is from: the
+/// item's own `voltage` when it has one, else its `battery`, read by
+/// [`battery::guess_kind`].
+fn put_ambiguous_battery(state: &mut Map<String, Value>, item: &Value) -> bool {
+    let reading = |k: &str| {
+        item.get(k)
+            .and_then(|v| v.as_str())
+            .and_then(units::parse_reading)
+            .map(|(v, _)| v)
+    };
+    match reading("voltage").or_else(|| reading("battery")) {
+        Some(v) => {
+            battery::classify(state, v, Some(battery::guess_kind(v)));
+            true
+        }
+        None => false,
     }
 }
 
@@ -231,14 +248,9 @@ fn parse_rain_array(items: &[Value], state: &mut Map<String, Value>) {
             put(state, item, "val", attr, Quantity::Rain, unit_of(item));
         }
 
-        if let Some(batt) = item.get("battery").and_then(|v| v.as_str()) {
-            if let Some((b, _)) = units::parse_reading(batt) {
-                // Rain block can be WH40 (AA voltage) or rolled up from WS90
-                // (supercap voltage) or WH65 (binary) — same ambiguity as
-                // common_list. Skip classification.
-                battery::classify(state, b, None);
-            }
-        }
+        // A WH40 (AA volts), or rolled up from a WS90 (supercap volts) or a
+        // WH65 (a 0/1 flag): the same ambiguity as the outdoor block.
+        put_ambiguous_battery(state, item);
     }
 }
 
@@ -356,7 +368,14 @@ fn parse_multi_channel(
     };
 
     for item in items {
-        let channel = item["channel"].as_str().unwrap_or("0");
+        // A string on most firmware, a number on some: either is the
+        // channel. Without one there is no telling sensors apart, so the
+        // item is skipped — it used to become channel "0", and every
+        // numbered sensor merged into one device.
+        let Some(channel) = channel_of(&item["channel"]) else {
+            warn!(key, item = %item, "A sensor with no channel number; skipped");
+            continue;
+        };
         let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let unit = unit_of(item);
         let mut state = Map::new();
@@ -428,12 +447,22 @@ fn parse_multi_channel(
             }
         }
 
-        if let Some((v, _)) = item
-            .get("battery")
-            .and_then(|v| v.as_str())
-            .and_then(units::parse_reading)
-        {
-            battery::classify(&mut state, v, multi_channel_battery_kind(slug));
+        // A voltage-class sensor's volts are its `voltage` when the item has
+        // one: the upload sends volts, and `battery` here may be a level. It
+        // used to overwrite `voltage` with `battery`.
+        let kind = multi_channel_battery_kind(slug, &channel);
+        let reading = |k: &str| {
+            item.get(k)
+                .and_then(|v| v.as_str())
+                .and_then(units::parse_reading)
+                .map(|(v, _)| v)
+        };
+        let raw = match kind {
+            Some(BatteryKind::Voltage { .. }) => reading("voltage").or_else(|| reading("battery")),
+            _ => reading("battery"),
+        };
+        if let Some(v) = raw {
+            battery::classify(&mut state, v, kind);
         }
 
         if state.is_empty() {
@@ -453,6 +482,16 @@ fn parse_multi_channel(
             state: Value::Object(state),
         });
     }
+}
+
+/// A channel number, sent as `"2"` or `2`; `None` when there is none.
+fn channel_of(v: &Value) -> Option<String> {
+    let n = match v {
+        Value::String(s) => s.trim().parse::<u32>().ok()?,
+        Value::Number(n) => u32::try_from(n.as_u64()?).ok()?,
+        _ => return None,
+    };
+    Some(n.to_string())
 }
 
 /// A leak detector's status as wet or dry; `None` for one this cannot read.
@@ -483,15 +522,18 @@ pub(crate) fn slug_to_label(slug: &str) -> &str {
 /// Each channel block has a generic `battery` field and the surrounding key
 /// (e.g. `ch_soil`) tells us which sensor model is reporting. See
 /// `battery::BatteryKind` docs for the per-family rules.
-fn multi_channel_battery_kind(slug: &str) -> Option<BatteryKind> {
+fn multi_channel_battery_kind(slug: &str, channel: &str) -> Option<BatteryKind> {
     match slug {
         // WH31 multi-channel T/H — binary 0/1
         "temp" => Some(BatteryKind::Binary),
         // WN34 soil temp / WH51 soil moisture / WN35 leaf wetness / LDS / EC
         // — all single-AA powered, voltage with ~1.2V threshold
         "tf" | "soil" | "leaf" | "lds" | "ec" => Some(BatteryKind::Voltage { low_threshold: 1.2 }),
-        // PM2.5 channels 1-4 + leak detectors — discrete level 0..=5
-        "pm25" | "leak" => Some(BatteryKind::Level { max: 5 }),
+        // The same as the upload's `pm25batt{n}`: channels 1–4 a level,
+        // 5–8 a flag.
+        "pm25" => battery::kind_for(&format!("pm25batt{channel}")),
+        // Leak detectors — discrete level 0..=5
+        "leak" => Some(BatteryKind::Level { max: 5 }),
         _ => None,
     }
 }
@@ -499,6 +541,27 @@ fn multi_channel_battery_kind(slug: &str) -> Option<BatteryKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Numbered channels stay apart whether the firmware sends `"2"` or
+    /// `2`; one with no channel is skipped, not merged into channel 0.
+    #[test]
+    fn numeric_channels_do_not_merge() {
+        let u = parse_livedata(&json!({
+            "ch_aisle": [
+                { "channel": 1, "temp": "20.0", "unit": "C", "humidity": "40%" },
+                { "channel": "2", "temp": "21.0", "unit": "C", "humidity": "41%" },
+                { "channel": 3, "temp": "22.0", "unit": "C", "humidity": "42%" },
+                { "temp": "23.0", "unit": "C" }
+            ]
+        }));
+        let ids: Vec<&str> = u.iter().map(|d| d.local_id.as_str()).collect();
+        assert_eq!(ids, ["temp_1", "temp_2", "temp_3"]);
+        assert_eq!(find(&u, "temp_3")["temperature"], json!(22.0));
+        assert_eq!(u[0].name, "Temp/Humidity Ch 1");
+        assert_eq!(channel_of(&json!("01")), Some("1".into()));
+        assert_eq!(channel_of(&json!(-1)), None);
+        assert_eq!(channel_of(&json!("x")), None);
+    }
 
     fn find<'a>(u: &'a [DeviceUpdate], id: &str) -> &'a Map<String, Value> {
         u.iter()

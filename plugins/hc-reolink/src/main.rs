@@ -100,6 +100,17 @@ fn beside_config(config_path: &str, name: &str) -> PathBuf {
         .join(name)
 }
 
+/// The folder its snapshots are kept in and served from: beside the config,
+/// and a copy of the plugin (`plugin.reolink-2`), whose config is in the
+/// same folder, gets its own.
+fn files_dir(config_path: &str, plugin_id: &str) -> PathBuf {
+    plugin_sdk_rs::instance_file(
+        &beside_config(config_path, "reolink-files"),
+        plugin_id,
+        config::PACKAGE,
+    )
+}
+
 async fn run(
     cfg: &Config,
     config_path: &str,
@@ -123,7 +134,7 @@ async fn run(
     let notices = client.notices();
 
     // Snapshots live here, served to the plugin's screens by name.
-    let files_dir = beside_config(config_path, "reolink-files");
+    let files_dir = files_dir(config_path, &cfg.homecore.plugin_id);
 
     let go2rtc = if cfg.reolink.go2rtc.url.trim().is_empty() {
         None
@@ -223,15 +234,13 @@ async fn run(
     };
 
     let (tx, mut rx) = mpsc::channel::<(String, Value)>(64);
+    let dropped = client.dropped_commands();
+    let busy = publisher.clone();
     // The event loop first: see the template for why the order matters.
     tokio::spawn(async move {
         if let Err(e) = client
             .run_managed(
-                move |device_id, payload| {
-                    if tx.try_send((device_id.clone(), payload)).is_err() {
-                        warn!(device_id = %device_id, "command queue full, dropped");
-                    }
-                },
+                move |device_id, payload| queue(&tx, &dropped, &busy, device_id, payload),
                 mgmt,
             )
             .await
@@ -289,17 +298,54 @@ async fn run(
         }
     }
     info!(hosts = cfg.reolink.hosts.len(), "watching");
+    // go2rtc, watched: its alert raised and cleared as it comes and goes,
+    // and the streams added once it is back.
+    if ctx.go2rtc.is_some() {
+        let ctx = ctx.clone();
+        let hosts = signed_in.lock().map(|h| h.clone()).unwrap_or_default();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(host::GO2RTC_CHECK_EVERY).await;
+                host::check_go2rtc(&ctx, &hosts).await;
+            }
+        });
+    }
 
     // Commands, each on its own task: a slow camera doesn't hold the rest.
     while let Some((device_id, payload)) = rx.recv().await {
         let ctx = ctx.clone();
         tokio::spawn(async move {
-            if let Err(e) = host::command(&ctx, &device_id, &payload).await {
-                warn!(device_id = %device_id, error = %crate::redact::redact(&e.to_string()), "command failed");
+            match host::command(&ctx, &device_id, &payload).await {
+                Ok(host::Done::Echoed) => {}
+                Ok(host::Done::Unsaid) => {
+                    let ok = plugin_sdk_rs::CommandResult::ok();
+                    if let Err(e) = ctx.publisher.publish_command_result(&device_id, &ok).await {
+                        tracing::warn!(device = %device_id, error = %e, "couldn't answer the command");
+                    }
+                }
+                Err(e) => host::report_failure(&ctx, &device_id, &e).await,
             }
         });
     }
     Ok(())
+}
+
+/// Hand a command to the command loop. One that can't be taken is counted
+/// (the heartbeat's `dropped_commands`) and logged, and when the queue is
+/// full, answered `busy` so whoever sent it hears now.
+fn queue(
+    tx: &mpsc::Sender<(String, Value)>,
+    dropped: &plugin_sdk_rs::DroppedCommands,
+    busy: &plugin_sdk_rs::DevicePublisher,
+    device_id: String,
+    payload: Value,
+) {
+    if let Err(e) = tx.try_send((device_id.clone(), payload)) {
+        dropped.record(&device_id, &e.to_string());
+        if matches!(e, mpsc::error::TrySendError::Full(_)) {
+            busy.report_busy(&device_id, "Reolink");
+        }
+    }
 }
 
 /// The alerts this plugin can raise, about its addresses and go2rtc.
@@ -311,6 +357,7 @@ fn alert_kinds() -> Vec<PluginAlertKind> {
             description: Some("Its cameras are offline until it answers again.".into()),
             severity: AlertSeverity::Warning,
             default_on: true,
+            notify_by_default: false,
         },
         PluginAlertKind {
             topic: "login_refused".into(),
@@ -320,6 +367,7 @@ fn alert_kinds() -> Vec<PluginAlertKind> {
             ),
             severity: AlertSeverity::Warning,
             default_on: true,
+            notify_by_default: false,
         },
         PluginAlertKind {
             topic: "account_limited".into(),
@@ -329,6 +377,7 @@ fn alert_kinds() -> Vec<PluginAlertKind> {
             ),
             severity: AlertSeverity::Info,
             default_on: true,
+            notify_by_default: false,
         },
         PluginAlertKind {
             topic: "push_down".into(),
@@ -338,6 +387,7 @@ fn alert_kinds() -> Vec<PluginAlertKind> {
             ),
             severity: AlertSeverity::Info,
             default_on: true,
+            notify_by_default: false,
         },
         PluginAlertKind {
             topic: "no_serial".into(),
@@ -347,6 +397,7 @@ fn alert_kinds() -> Vec<PluginAlertKind> {
             ),
             severity: AlertSeverity::Warning,
             default_on: true,
+            notify_by_default: false,
         },
         PluginAlertKind {
             topic: "go2rtc_unreachable".into(),
@@ -354,6 +405,7 @@ fn alert_kinds() -> Vec<PluginAlertKind> {
             description: Some("Cameras still report what they see; there's no live video.".into()),
             severity: AlertSeverity::Warning,
             default_on: true,
+            notify_by_default: false,
         },
     ]
 }
@@ -380,6 +432,44 @@ fn capabilities() -> plugin_sdk_rs::types::Capabilities {
             danger: false,
         }],
         api_scopes: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    /// A command the queue can't take is counted, as the heartbeat's
+    /// `dropped_commands` says, not only logged.
+    #[tokio::test]
+    async fn a_command_that_cant_be_queued_is_counted() {
+        let (tx, _rx) = mpsc::channel(1);
+        let dropped = plugin_sdk_rs::DroppedCommands::test_instance();
+        let busy = plugin_sdk_rs::DevicePublisher::test_instance("plugin.reolink");
+        for _ in 0..3 {
+            queue(
+                &tx,
+                &dropped,
+                &busy,
+                "reolink.cam".into(),
+                json!({ "on": true }),
+            );
+        }
+        assert_eq!(dropped.count(), 2);
+    }
+
+    /// Two copies keep their configs in one folder: each serves only its
+    /// own snapshots, and the first keeps the folder it had.
+    #[test]
+    fn a_copy_keeps_its_snapshots_apart() {
+        let first = files_dir("/h/config/plugins/plugin.reolink.toml", "plugin.reolink");
+        let copy = files_dir(
+            "/h/config/plugins/plugin.reolink-2.toml",
+            "plugin.reolink-2",
+        );
+        assert_eq!(first, PathBuf::from("/h/config/plugins/reolink-files"));
+        assert_ne!(first, copy);
+        assert_eq!(copy.parent(), first.parent());
     }
 }
 

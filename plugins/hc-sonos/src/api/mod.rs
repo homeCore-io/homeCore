@@ -299,13 +299,42 @@ mod tests {
         );
     }
 
+    /// The guard never stands in the speakers' way; the SID decides. An event
+    /// under this run's SID is taken (and reaches the bridge); one without,
+    /// or under a SID from before a restart, is answered 412 and dropped.
     #[tokio::test]
     async fn speakers_can_always_deliver_events() {
-        let lan = Some(peer("192.168.1.50:1400", "192.168.1.10:5005"));
+        let speaker = peer("192.168.1.50:1400", "192.168.1.10:5005");
+        let lan = Some(speaker);
         assert_eq!(
             status(app(false), "NOTIFY", "/sonos/callback/RINCON_1/avt", lan).await,
-            StatusCode::OK
+            StatusCode::PRECONDITION_FAILED
         );
+
+        let state = crate::shared_state::new_state();
+        state.read().await.sids.insert_for_test("uuid:RINCON_1_sub");
+        let (tx, mut rx) = mpsc::channel(8);
+        let notify = |sid: &str| {
+            let mut req = Request::builder()
+                .method("NOTIFY")
+                .uri("/sonos/callback/RINCON_1/zgt")
+                .header("SID", sid)
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(speaker));
+            req
+        };
+        let app = router(state, tx, false);
+        let ours = app
+            .clone()
+            .oneshot(notify("uuid:RINCON_1_sub"))
+            .await
+            .unwrap();
+        assert_eq!(ours.status(), StatusCode::OK);
+        assert!(matches!(rx.try_recv(), Ok((u, NotifyEvent::Topology)) if u == "RINCON_1"));
+        let old = app.oneshot(notify("uuid:from_before")).await.unwrap();
+        assert_eq!(old.status(), StatusCode::PRECONDITION_FAILED);
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

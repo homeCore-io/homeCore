@@ -47,6 +47,8 @@ pub async fn ssdp_search(timeout: Duration, repeats: u8) -> Result<Vec<SsdpHit>>
     // route to the multicast group. On a multi-NIC host this reaches
     // exactly one subnet — the `manual_hosts` config exists for the rest.
     let socket = Arc::new(UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?);
+    // Harmless if refused: the search goes to a multicast group, which needs
+    // no broadcast permission.
     socket.set_broadcast(true).ok();
 
     // MX must be <= the listen window: it tells devices the maximum
