@@ -44,11 +44,13 @@
 //!      http://localhost:8080/api/v1/system/restore
 //! ```
 //!
-//! The route carries `DefaultBodyLimit::max(500 MiB)`, so an archive larger than
-//! that is rejected with 413 before the handler runs.
+//! The upload is streamed to a file in the kept-backups folder (beside the
+//! state database when there is none), never held in memory, and refused with
+//! 413 past [`RESTORE_UPLOAD_LIMIT`]. A kept backup of any size can be restored
+//! where it is (`POST /system/backups/{name}/restore`).
 
 use axum::{
-    body::Bytes,
+    body::{Body, Bytes},
     extract::State,
     http::{header, StatusCode},
     response::{IntoResponse, Response},
@@ -669,11 +671,113 @@ pub struct RestoreQuery {
     pub check: bool,
 }
 
+/// The largest archive `POST /system/restore` takes: 8 GiB. It is streamed
+/// to disk, so this bounds the disk an upload can fill, not memory. (It was
+/// 500 MiB while the upload was held in memory.)
+pub const RESTORE_UPLOAD_LIMIT: u64 = 8 * 1024 * 1024 * 1024;
+
+/// The upload's temporary file, removed when dropped (staging may have moved
+/// it into place first).
+#[derive(Debug)]
+struct UploadFile(PathBuf);
+
+impl Drop for UploadFile {
+    fn drop(&mut self) {
+        match std::fs::remove_file(&self.0) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!(path = %self.0.display(), error = %e,
+                "Could not remove an uploaded restore archive's temporary file"),
+        }
+    }
+}
+
+/// Where an upload is written while it arrives: the kept-backups folder, else
+/// beside the state database (where it is staged).
+fn upload_dir(paths: &BackupPaths) -> PathBuf {
+    match &paths.kept {
+        Some(k) => k.dir.clone(),
+        None => paths
+            .state_db_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf(),
+    }
+}
+
+/// Stream `body` into a new file in `dir`, a piece at a time, refusing it with
+/// 413 once it passes `limit` bytes. Returns the file and its length.
+async fn receive_upload(body: Body, dir: &Path, limit: u64) -> Result<(UploadFile, u64), Response> {
+    use tokio::io::AsyncWriteExt;
+    use tokio_stream::StreamExt;
+    let fail =
+        |code: StatusCode, msg: String| (code, Json(json!({ "error": msg }))).into_response();
+    if let Err(e) = tokio::fs::create_dir_all(dir).await {
+        warn!(path = %dir.display(), error = %e, "Could not make the folder for a restore upload");
+        return Err(fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not make {}: {e}", dir.display()),
+        ));
+    }
+    let tmp = UploadFile(dir.join(format!(".restore-upload-{}.zip.part", uuid::Uuid::new_v4())));
+    let mut file = match tokio::fs::File::create(&tmp.0).await {
+        Ok(f) => f,
+        Err(e) => {
+            warn!(path = %tmp.0.display(), error = %e, "Could not write a restore upload");
+            return Err(fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("could not write {}: {e}", tmp.0.display()),
+            ));
+        }
+    };
+    let mut len: u64 = 0;
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(error = %e, "A restore upload was cut off");
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    format!("the upload was cut off: {e}"),
+                ));
+            }
+        };
+        len += chunk.len() as u64;
+        if len > limit {
+            return Err(fail(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "the archive is larger than {} MiB; copy it into the backups folder and \
+                     restore it from there",
+                    limit / (1024 * 1024)
+                ),
+            ));
+        }
+        if let Err(e) = file.write_all(&chunk).await {
+            warn!(path = %tmp.0.display(), error = %e, "Could not write a restore upload");
+            return Err(fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("could not write {}: {e}", tmp.0.display()),
+            ));
+        }
+    }
+    if let Err(e) = file.sync_all().await {
+        warn!(path = %tmp.0.display(), error = %e, "Could not write a restore upload");
+        return Err(fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not write {}: {e}", tmp.0.display()),
+        ));
+    }
+    Ok((tmp, len))
+}
+
 pub async fn restore_handler(
     State(state): State<AppState>,
     AuthUser(claims): AuthUser,
     axum::extract::Query(q): axum::extract::Query<RestoreQuery>,
-    body: Bytes,
+    headers: axum::http::HeaderMap,
+    body: Body,
 ) -> Response {
     if !claims.is_admin() {
         return (
@@ -694,7 +798,28 @@ pub async fn restore_handler(
         }
     };
 
-    if body.is_empty() {
+    // Said up front, before a byte is written, when the client says how much.
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > RESTORE_UPLOAD_LIMIT) {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "error": format!(
+                "the archive is larger than {} MiB; copy it into the backups folder and restore \
+                 it from there",
+                RESTORE_UPLOAD_LIMIT / (1024 * 1024)
+            ) })),
+        )
+            .into_response();
+    }
+
+    let (file, len) = match receive_upload(body, &upload_dir(&paths), RESTORE_UPLOAD_LIMIT).await {
+        Ok(f) => f,
+        Err(r) => return r,
+    };
+    if len == 0 {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "empty request body" })),
@@ -706,7 +831,7 @@ pub async fn restore_handler(
         &state,
         &claims,
         paths,
-        Archive::Uploaded(body),
+        Archive::Uploaded(file),
         q.check,
         None,
     )
@@ -715,8 +840,8 @@ pub async fn restore_handler(
 
 /// Where the archive being restored is.
 enum Archive {
-    /// Uploaded with the request (bounded by the route's body limit).
-    Uploaded(Bytes),
+    /// Uploaded with the request, streamed to a temporary file.
+    Uploaded(UploadFile),
     /// A kept backup on disk, read from there: it can be gigabytes.
     Kept(PathBuf),
 }
@@ -781,12 +906,15 @@ async fn restore_from(
 ) -> Response {
     let staged = tokio::task::spawn_blocking(move || -> anyhow::Result<(RestorePlan, u64)> {
         match archive {
-            Archive::Uploaded(body) => {
-                let plan = plan_restore(&paths, &body)?;
+            Archive::Uploaded(upload) => {
+                let f = std::fs::File::open(&upload.0)
+                    .map_err(|e| anyhow::anyhow!("failed to read {}: {e}", upload.0.display()))?;
+                let len = f.metadata()?.len();
+                let plan = plan_restore_from(&paths, std::io::BufReader::new(f))?;
                 if !check {
-                    stage(&paths, &body)?;
+                    stage_upload(&paths, &upload.0)?;
                 }
-                Ok((plan, body.len() as u64))
+                Ok((plan, len))
             }
             Archive::Kept(file) => {
                 let f = std::fs::File::open(&file)
@@ -961,16 +1089,18 @@ fn plan_restore_from<R: Read + Seek>(
     Ok(plan)
 }
 
-/// Put an archive beside the state database to be applied at the next start.
-fn stage(paths: &BackupPaths, zip_bytes: &[u8]) -> anyhow::Result<()> {
+/// Stage an uploaded archive: moved into place when the kept-backups folder
+/// is on the state database's filesystem, else copied ([`stage_file`]). The
+/// upload's own file is removed either way, when it is dropped.
+fn stage_upload(paths: &BackupPaths, upload: &Path) -> anyhow::Result<()> {
     let dest = paths.pending();
-    let tmp = dest.with_extension("zip.tmp");
-    std::fs::write(&tmp, zip_bytes)
-        .map_err(|e| anyhow::anyhow!("failed to stage {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &dest)
-        .map_err(|e| anyhow::anyhow!("failed to stage {}: {e}", dest.display()))?;
-    info!(path = %dest.display(), "Restore staged for the next start");
-    Ok(())
+    match std::fs::rename(upload, &dest) {
+        Ok(()) => {
+            info!(path = %dest.display(), "Restore staged for the next start");
+            Ok(())
+        }
+        Err(_) => stage_file(paths, upload),
+    }
 }
 
 /// [`stage`] a kept backup, copied file to file.
@@ -1403,7 +1533,10 @@ mod tests {
         assert_eq!(fs::read(&paths.state_db_path).unwrap(), b"live-redb");
 
         // Staging leaves the live files alone too.
-        stage(&paths, &bytes).unwrap();
+        let upload = dst.path().join("upload.zip");
+        fs::write(&upload, &bytes).unwrap();
+        stage_upload(&paths, &upload).unwrap();
+        assert!(!upload.exists(), "moved, not copied");
         assert_eq!(fs::read(&paths.state_db_path).unwrap(), b"live-redb");
         assert!(paths.pending().exists());
 
@@ -1508,5 +1641,129 @@ mod tests {
         let err = plan_restore(&paths, &bytes).unwrap_err().to_string();
         assert!(err.contains("isn't a homeCore backup"), "{err}");
         assert!(plan_restore(&paths, b"not a zip").is_err());
+    }
+
+    fn chunks(parts: Vec<Vec<u8>>) -> Body {
+        Body::from_stream(tokio_stream::iter(
+            parts
+                .into_iter()
+                .map(|p| Ok::<_, std::io::Error>(Bytes::from(p))),
+        ))
+    }
+
+    /// An upload arrives in a file, a piece at a time; one past the limit is
+    /// 413 and leaves nothing behind.
+    #[tokio::test]
+    async fn an_upload_is_streamed_to_a_file_and_refused_past_the_limit() {
+        let dir = tempdir().unwrap();
+        let (file, len) = receive_upload(chunks(vec![vec![1; 10], vec![2; 10]]), dir.path(), 20)
+            .await
+            .unwrap();
+        assert_eq!(len, 20);
+        assert_eq!(fs::read(&file.0).unwrap(), [[1u8; 10], [2u8; 10]].concat());
+        let path = file.0.clone();
+        drop(file);
+        assert!(!path.exists(), "the temporary file is removed");
+
+        let r = receive_upload(chunks(vec![vec![1; 10], vec![2; 11]]), dir.path(), 20)
+            .await
+            .unwrap_err();
+        assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0, "left a file");
+
+        let cut = Body::from_stream(tokio_stream::iter(vec![
+            Ok(Bytes::from_static(b"abc")),
+            Err(std::io::Error::other("connection reset")),
+        ]));
+        let r = receive_upload(cut, dir.path(), 20).await.unwrap_err();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0, "left a file");
+    }
+
+    /// `POST /system/restore` checks and stages an upload streamed into the
+    /// kept-backups folder, and leaves no temporary file there.
+    #[tokio::test]
+    async fn an_uploaded_restore_is_checked_and_staged_from_a_file() {
+        let src = tempdir().unwrap();
+        let bytes = build_zip(&make_paths(src.path(), vec![])).unwrap();
+
+        let dir = tempdir().unwrap();
+        let mut paths = make_paths(dir.path(), vec![]);
+        let kept = dir.path().join("backups");
+        paths.kept = Some(KeptBackups {
+            dir: kept.clone(),
+            every_hours: 0,
+            keep: 3,
+        });
+        let store = hc_state::StateStore::open(
+            &dir.path().join("live.redb").to_string_lossy(),
+            &dir.path().join("live-history.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let state = AppState::new(crate::AppStateParams::new(
+            store,
+            hc_core::EventBus::new(16),
+            hc_auth::JwtService::new_hs256(b"unit-test-secret-32-bytes-minimum!", 24),
+        ))
+        .with_backup_paths(paths.clone());
+        let uid = uuid::Uuid::new_v4();
+        let admin = hc_auth::Claims {
+            sub: "kim".into(),
+            uid: uid.to_string(),
+            exp: u64::MAX,
+            role: hc_auth::Role::Admin,
+            scopes: hc_auth::Role::Admin.scopes(),
+            actor: Some(hc_auth::Actor::User {
+                uid,
+                username: "kim".into(),
+            }),
+            tv: 0,
+            sid: None,
+        };
+        let halves = || {
+            let (a, b) = bytes.split_at(bytes.len() / 2);
+            chunks(vec![a.to_vec(), b.to_vec()])
+        };
+        let call = |check: bool, body: Body| {
+            restore_handler(
+                State(state.clone()),
+                AuthUser(admin.clone()),
+                axum::extract::Query(RestoreQuery { check }),
+                axum::http::HeaderMap::new(),
+                body,
+            )
+        };
+
+        let r = call(true, halves()).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(!paths.pending().exists(), "a check stages nothing");
+        assert_eq!(fs::read_dir(&kept).unwrap().count(), 0, "left a file");
+
+        let r = call(false, halves()).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(fs::read(paths.pending()).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&kept).unwrap().count(), 0, "left a file");
+
+        // Not a backup: refused, and nothing left behind either.
+        let r = call(false, chunks(vec![b"not a zip".to_vec()])).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(fs::read_dir(&kept).unwrap().count(), 0, "left a file");
+
+        // Said too large up front: refused before a byte is read.
+        let mut big = axum::http::HeaderMap::new();
+        big.insert(
+            header::CONTENT_LENGTH,
+            (RESTORE_UPLOAD_LIMIT + 1).to_string().parse().unwrap(),
+        );
+        let r = restore_handler(
+            State(state.clone()),
+            AuthUser(admin.clone()),
+            axum::extract::Query(RestoreQuery { check: true }),
+            big,
+            halves(),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

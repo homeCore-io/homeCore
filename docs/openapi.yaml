@@ -10320,11 +10320,15 @@ paths:
       summary: Restore from a backup zip (raw zip body)
       description: |
         **Admin role required.**  The body is the **raw zip archive bytes** —
-        not multipart, not JSON, not base64.  The handler reads the request
-        body directly (`body: Bytes`) and parses it as a ZIP.
+        not multipart, not JSON, not base64.
 
-        The route raises axum's body limit to **500 MiB**; larger uploads are
-        rejected by the framework before the handler runs.
+        The upload is streamed to a temporary file in the kept-backups folder
+        (beside the state database when there is none) and read from there, so
+        memory stays flat however large it is. It may be up to **8 GiB**
+        (it was 500 MiB while it was held in memory); a larger one is
+        refused with 413 — when `Content-Length` says so, before it is read. A
+        kept backup of any size can be restored where it is
+        (`POST /system/backups/{name}/restore`).
 
         Each archive entry maps back to its canonical location (`state.redb`,
         `history.db`, `config/*`, `rules/*`, `calendars/*`, and
@@ -10390,6 +10394,12 @@ paths:
                     type: string
         "400":
           description: Empty request body, not a ZIP archive, not a homeCore backup, or it could not be staged
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: The archive is larger than 8 GiB
           content:
             application/json:
               schema:

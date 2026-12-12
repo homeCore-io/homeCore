@@ -8,12 +8,6 @@ use axum::{
     Router,
 };
 
-/// Maximum size of an uploaded restore archive. Axum's per-route default
-/// is 2 MiB, which rejects any realistic backup — state.redb plus
-/// history.db plus plugin configs together easily clear that. 500 MiB is
-/// roomy enough for years of history on a home installation; operators
-/// with larger archives can edit this constant.
-const RESTORE_BODY_LIMIT_BYTES: usize = 500 * 1024 * 1024;
 use hc_auth::JwtService;
 use hc_core::RuleSet;
 use hc_core::{CalendarHandle, EventBus};
@@ -1762,7 +1756,10 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
         )
         .route(
             "/system/restore",
-            post(backup::restore_handler).layer(DefaultBodyLimit::max(RESTORE_BODY_LIMIT_BYTES)),
+            // Streamed to a file by the handler, which keeps its own limit
+            // (`backup::RESTORE_UPLOAD_LIMIT`); axum's 2 MiB default would
+            // refuse any real backup.
+            post(backup::restore_handler).layer(DefaultBodyLimit::disable()),
         )
         .route(
             "/system/log-level",
