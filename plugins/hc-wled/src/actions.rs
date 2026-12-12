@@ -202,6 +202,18 @@ fn backup_file(rt: &Runtime, dev: &DeviceConfig, name: &str) -> Result<std::path
         .join(name))
 }
 
+/// A kept backup: missing, unreadable and damaged each said as such.
+fn read_backup(path: &std::path::Path, name: &str) -> Result<Value, String> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("no backup {name}")
+        } else {
+            format!("couldn't read the backup {name}: {e}")
+        }
+    })?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("the backup {name} is damaged: {e}"))
+}
+
 async fn catalogue(host: &str) -> anyhow::Result<Value> {
     let client = WledClient::new(host);
     let (names, meta, pal_names) = futures_util::join!(
@@ -547,8 +559,15 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                 Ok(b) => b,
                 Err(e) => return error(e),
             };
-            let kept = bridge::save_backup(rt, dev, "on-request").await;
-            ok(json!({ "backup": backup, "file": kept.ok() }))
+            // Taken (and answered); keeping a copy with the plugin may still
+            // fail, which the answer says.
+            match bridge::save_backup(rt, dev, "on-request").await {
+                Ok(file) => ok(json!({ "backup": backup, "file": file })),
+                Err(e) => {
+                    warn!(hc_id = %dev.device_id, error = %e, "backup taken but not kept");
+                    ok(json!({ "backup": backup, "file": null, "not_kept": e.to_string() }))
+                }
+            }
         }
         "list_backups" => {
             let root = rt.cfg.wled.backups_path(&rt.config_path);
@@ -612,12 +631,9 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                 Ok(p) => p,
                 Err(e) => return error(e),
             };
-            match std::fs::read(&path)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            {
-                Some(b) => ok(json!({ "backup": b })),
-                None => error(format!("no backup {name}")),
+            match read_backup(&path, name) {
+                Ok(b) => ok(json!({ "backup": b })),
+                Err(e) => error(e),
             }
         }
         "restore" => {
@@ -635,12 +651,9 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                         Ok(p) => p,
                         Err(e) => return error(e),
                     };
-                    match std::fs::read(&path)
-                        .ok()
-                        .and_then(|b| serde_json::from_slice(&b).ok())
-                    {
-                        Some(b) => b,
-                        None => return error(format!("no backup {name}")),
+                    match read_backup(&path, name) {
+                        Ok(b) => b,
+                        Err(e) => return error(e),
                     }
                 }
                 _ => return error("a `backup` or a kept `file`"),
@@ -656,7 +669,11 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                     .unwrap_or(false),
             };
             // What it holds now, first: a restore is undone with a restore.
-            let _ = bridge::save_backup(rt, dev, "before-restore").await;
+            if let Err(e) = bridge::save_backup(rt, dev, "before-restore").await {
+                return error(format!(
+                    "couldn't back up what it holds now, so nothing was restored: {e}"
+                ));
+            }
             match controller::restore(&dev.host, &backup, parts).await {
                 Ok(v) => {
                     rt.wake(&dev.device_id);
@@ -682,11 +699,16 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                 Ok(f) => f,
                 Err(e) => return error(format!("{}: {e}", from.name)),
             };
-            let _ = bridge::save_backup(rt, &to, "before-copy").await;
+            if let Err(e) = bridge::save_backup(rt, &to, "before-copy").await {
+                return error(format!(
+                    "couldn't back up {} first, so nothing was copied: {e}",
+                    to.name
+                ));
+            }
             match controller::upload_file(
                 &to.host,
                 "presets.json",
-                serde_json::to_vec(&file).unwrap_or_default(),
+                serde_json::to_vec(&file).expect("a JSON value always serialises"),
             )
             .await
             {
@@ -731,11 +753,16 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                 Ok(x) => x,
                 Err(e) => return error(e),
             };
-            let _ = bridge::save_backup(rt, &to, "before-copy").await;
+            if let Err(e) = bridge::save_backup(rt, &to, "before-copy").await {
+                return error(format!(
+                    "couldn't back up {} first, so nothing was copied: {e}",
+                    to.name
+                ));
+            }
             match controller::upload_file(
                 &to.host,
                 "presets.json",
-                serde_json::to_vec(&file).unwrap_or_default(),
+                serde_json::to_vec(&file).expect("a JSON value always serialises"),
             )
             .await
             {

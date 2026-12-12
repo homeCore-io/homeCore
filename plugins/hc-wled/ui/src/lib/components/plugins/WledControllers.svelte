@@ -136,10 +136,18 @@
 	async function backupAll() {
 		busy = true;
 		const out: Record<string, unknown> = {};
+		const failed: string[] = [];
+		const notKept: string[] = [];
 		for (const d of list) {
 			note = `Backing up ${displayName(d)}…`;
-			const r = await reply('backup', { device_id: d.device_id });
-			if (r) out[d.device_id] = r.backup;
+			const r = await runAction(wledId(), 'backup', { device_id: d.device_id });
+			if (!r.ok) {
+				failed.push(`${displayName(d)} (${r.error})`);
+				continue;
+			}
+			const got = r.data.kind === 'reply' ? r.data.reply : {};
+			out[d.device_id] = got.backup;
+			if (typeof got.not_kept === 'string') notKept.push(displayName(d));
 		}
 		busy = false;
 		const a = document.createElement('a');
@@ -149,7 +157,13 @@
 		a.download = `wled-backups-${new Date().toISOString().slice(0, 10)}.json`;
 		a.click();
 		URL.revokeObjectURL(a.href);
-		note = `Backed up ${Object.keys(out).length} controller${Object.keys(out).length === 1 ? '' : 's'} — and kept with the plugin too.`;
+		const n = Object.keys(out).length;
+		note =
+			`Backed up ${n} controller${n === 1 ? '' : 's'}` +
+			(notKept.length
+				? `; the plugin couldn't keep a copy of ${notKept.join(', ')}.`
+				: ' — and kept with the plugin too.') +
+			(failed.length ? ` Couldn't back up ${failed.join(', ')}.` : '');
 	}
 	const waiting = $derived(list.filter((d) => d.attributes.firmware_update_available === true));
 	/** One at a time, and stop at the first that doesn't come back. */
