@@ -487,9 +487,17 @@ pub mod devices {
             .expect("devices is an array of tables")
     }
 
+    /// The entry for `hc_id`. A MAC matches however either side writes it:
+    /// the plugin knows a controller by its canonical MAC (`20500d54366c`),
+    /// and the file may say `20:50:0D:54:36:6C`.
     fn find(list: &ArrayOfTables, hc_id: &str) -> Option<usize> {
-        list.iter()
-            .position(|t| t.get("hc_id").and_then(|v| v.as_str()) == Some(hc_id))
+        let mac = crate::identity::canonical_mac(hc_id);
+        list.iter().position(|t| {
+            let Some(listed) = t.get("hc_id").and_then(|v| v.as_str()) else {
+                return false;
+            };
+            listed == hc_id || (mac.is_some() && crate::identity::canonical_mac(listed) == mac)
+        })
     }
 
     /// Add a controller. Its id is fixed from here on; adding one that is
@@ -511,7 +519,7 @@ pub mod devices {
             let listed_by_mac = t
                 .get("hc_id")
                 .and_then(|v| v.as_str())
-                .is_some_and(crate::identity::is_local_id);
+                .is_some_and(|id| crate::identity::canonical_mac(id).is_some());
             if listed_by_mac {
                 bail!("{host} is already one of this plugin's controllers");
             }
@@ -657,6 +665,29 @@ pub mod devices {
                 text.contains("# my WLEDs") && text.contains("# half a minute"),
                 "{text}"
             );
+        }
+
+        /// An entry whose `hc_id` was typed as a MAC some other way is the
+        /// controller the plugin knows by its canonical MAC: changed and
+        /// removed from its page, and not added a second time.
+        #[test]
+        fn a_hand_typed_mac_is_found_by_its_canonical_form() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let path = path.to_str().unwrap();
+            std::fs::write(
+                path,
+                "[[devices]]\nhost = \"192.168.1.75\"\nhc_id = \"20:50:0D:54:36:6C\"\nname = \"Porch\"\n",
+            )
+            .unwrap();
+            assert!(add(path, "20500d54366c", "192.168.1.99", "Again", None).is_err());
+            assert!(add(path, "aabbccddeeff", "192.168.1.75", "Same host", None).is_err());
+            update(path, "20500d54366c", Some("192.168.1.76"), None, None).unwrap();
+            let cfg: crate::config::WledConfig =
+                toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(cfg.devices.len(), 1);
+            assert_eq!(cfg.devices[0].host, "192.168.1.76");
+            assert!(remove(path, "20500d54366c").unwrap());
         }
     }
 }
