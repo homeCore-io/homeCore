@@ -10,7 +10,7 @@
 	import { commands } from '#lib/commands.svelte.js';
 	import { session } from '#lib/me.svelte.js';
 	import { ask } from '#lib/confirm.svelte.js';
-	import { lifecycle, runAction } from '#lib/pluginAdmin.js';
+	import { lifecycle, query, runAction } from '#lib/pluginAdmin.js';
 	import { wledCatalogs } from '#lib/wledCatalog.svelte.js';
 	import { catalogStorage, presetsOf, wledId } from '#lib/wled.js';
 	import type { Timer } from '#lib/wledSettings.js';
@@ -51,10 +51,14 @@
 	const groupOn = (mask: number | undefined, g: number) => ((mask ?? 0) & (1 << (g - 1))) !== 0;
 	const flip = (mask: number | undefined, g: number) => (mask ?? 0) ^ (1 << (g - 1));
 	let peers = $state<{ name?: string; ip?: string }[] | undefined>(undefined);
+	let peersError = $state('');
 	async function loadPeers() {
-		const r = await host().query('nodes', { device_id: id });
-		const nodes = r.ok ? r.data.nodes : undefined;
-		peers = Array.isArray(nodes) ? nodes : [];
+		peersError = '';
+		const r = await query('nodes', { device_id: id });
+		if (!r.ok) return void (peersError = r.error);
+		const nodes = r.data.nodes;
+		if (!Array.isArray(nodes)) return void (peersError = "Its answer had no list of WLEDs.");
+		peers = nodes;
 	}
 
 	// ---- firmware ----
@@ -73,8 +77,9 @@
 	let channel = $state('stable');
 	let fwMsg = $state('');
 	async function loadFirmware() {
-		const r = await host().query('firmware_status');
-		const data = (r.ok ? r.data : {}) as { devices?: Record<string, Fw>; channel?: string };
+		const r = await query('firmware_status');
+		if (!r.ok) return void (fwMsg = `Couldn't read its firmware: ${r.error}`);
+		const data = r.data as { devices?: Record<string, Fw>; channel?: string };
 		fw = data.devices?.[id] ?? undefined;
 		channel = data.channel ?? 'stable';
 	}
@@ -290,6 +295,7 @@
 			{/each}
 			{#if peers === undefined}
 				<button class="link" onclick={loadPeers}>Which WLEDs it sees</button>
+				{#if peersError}<p class="quiet small" role="alert">Couldn't ask it: {peersError}</p>{/if}
 			{:else if peers.length === 0}
 				<p class="quiet small">It sees no other WLED on WLED-Sync.</p>
 			{:else}
