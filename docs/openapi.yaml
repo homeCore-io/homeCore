@@ -8029,7 +8029,7 @@ paths:
         | type | attributes (`config` keys used) |
         |---|---|
         | `switch` | `on` = false |
-        | `timer` | `state` = "idle", `duration_secs` = 0, `remaining_secs` = 0, `repeat` = false |
+        | `timer` | `state` = "idle", `duration_secs` and `default_secs` (`duration_secs`, default 0), `remaining_secs` = 0, `repeat` (`repeat`, default false) |
         | `counter` | `count` = 0, `step` (default 1), optional `min`, `max` |
         | `number` | `value` (0.0), `min` (0.0), `max` (100.0), `step` (1.0), optional `unit` |
         | `select` | `options` (default `[]`), `selected` = first option or `""` |
@@ -11720,8 +11720,11 @@ components:
                   description: |
                     What plays after now, in order: in turn, one lap from
                     the next; shuffled, the rest of this round (then it
-                    shuffles again); null for random. Missing choices are
-                    left out; choices not for now stay in (homeCore 0.3.6)
+                    shuffles again); null for random, and for a shuffle
+                    between rounds (the next play shuffles a new one). A
+                    choice skipped to by hand comes first. Missing choices
+                    are left out; choices not for now stay in (homeCore
+                    0.3.6)
                 upcoming_names:
                   type: [array, "null"]
                   items: { type: string }

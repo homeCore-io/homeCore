@@ -58,33 +58,42 @@ fn view(rotation: &Rotation, state: &RotationState, for_now: &[bool], names: &[S
     // A choice known to be missing is passed over, as playing it would.
     let n = rotation.choices.len();
     let here = |i: &usize| !state.missing.contains(i) && for_now.get(*i).copied().unwrap_or(true);
+    // State from before the choices changed says nothing, as `pick` treats
+    // it: a current past the end, or a round that isn't one of these choices.
+    let current = state.current.filter(|&c| c < n);
+    // A shuffled round in progress. Before the first play, and once a round
+    // has played out, the next play shuffles a new one: unknown until then.
+    let round = (rotation.order == RotationOrder::Shuffle
+        && state.order.len() == n
+        && state.order.iter().all(|&i| i < n)
+        && state.position < state.order.len())
+    .then(|| &state.order[state.position..]);
+    // Skipped to by hand: the next play is the choice skipped to.
+    let held = current.filter(|_| state.held);
     let next = match rotation.order {
+        _ if held.is_some_and(|c| here(&c)) => held,
         RotationOrder::InTurn if n > 0 => (0..n).map(|k| (state.position + k) % n).find(here),
-        RotationOrder::Shuffle => state.order.iter().skip(state.position).copied().find(here),
+        RotationOrder::Shuffle => round.and_then(|r| r.iter().copied().find(here)),
         _ => None,
     };
     // What plays after now, in order, where that can be known: in turn, one
     // lap from the next; shuffled, the rest of this round (then it shuffles
-    // again). Missing choices are left out, as playing passes them over;
-    // choices not for now stay in, since their time may come. Random: null.
-    let upcoming: Option<Vec<usize>> = match rotation.order {
-        RotationOrder::InTurn => Some(
-            (0..n)
-                .map(|k| (state.position + k) % n)
-                .filter(|i| !state.missing.contains(i))
-                .collect(),
-        ),
-        RotationOrder::Shuffle => Some(
-            state
-                .order
-                .iter()
-                .skip(state.position)
-                .copied()
-                .filter(|i| *i < n && !state.missing.contains(i))
-                .collect(),
-        ),
+    // again; unknown between rounds). Missing choices are left out, as
+    // playing passes them over; choices not for now stay in, since their
+    // time may come. Random: null.
+    let after: Option<Vec<usize>> = match rotation.order {
+        RotationOrder::InTurn => Some((0..n).map(|k| (state.position + k) % n).collect()),
+        RotationOrder::Shuffle => round.map(<[usize]>::to_vec),
         RotationOrder::Random => None,
     };
+    let upcoming: Option<Vec<usize>> = after.map(|after| {
+        let mut out: Vec<usize> = held.into_iter().chain(after).collect();
+        out.retain(|i| !state.missing.contains(i));
+        // One lap: a held choice comes first, and the lap ends before it
+        // would come round again.
+        out.truncate(n);
+        out
+    });
     let mut v = json!(rotation);
     v["now"] = json!({
         "names": (0..n).filter_map(name).collect::<Vec<_>>(),
@@ -92,8 +101,8 @@ fn view(rotation: &Rotation, state: &RotationState, for_now: &[bool], names: &[S
             .as_ref()
             .map(|u| u.iter().filter_map(|&i| name(i)).collect::<Vec<_>>()),
         "upcoming": upcoming,
-        "current": state.current,
-        "current_name": state.current.and_then(name),
+        "current": current,
+        "current_name": current.and_then(name),
         "next": next,
         "next_name": next.and_then(name),
         "missing": state.missing,
@@ -455,6 +464,31 @@ mod tests {
         // Random has no order to show.
         let r = view(&rotation(RotationOrder::Random), &shuffled, &[], &[]);
         assert!(r["now"]["upcoming"].is_null());
+        // A round played out, or none shuffled yet: the next play shuffles
+        // a new one, so what comes is unknown, not nothing.
+        for between in [
+            RotationState {
+                position: 3,
+                order: vec![1, 2, 0],
+                ..Default::default()
+            },
+            RotationState::default(),
+        ] {
+            let s = view(&rotation(RotationOrder::Shuffle), &between, &[], &[]);
+            assert!(s["now"]["upcoming"].is_null(), "{between:?}");
+            assert!(s["now"]["next"].is_null(), "{between:?}");
+        }
+        // A round from before the choices changed is no round of these.
+        let stale = RotationState {
+            current: Some(7),
+            position: 0,
+            order: vec![0, 1, 5],
+            ..Default::default()
+        };
+        let s = view(&rotation(RotationOrder::Shuffle), &stale, &[], &[]);
+        assert!(s["now"]["upcoming"].is_null());
+        assert!(s["now"]["next"].is_null());
+        assert!(s["now"]["current"].is_null());
         // Folk is missing: after Jazz comes Chill again.
         let after_jazz = RotationState {
             position: 2,
@@ -475,5 +509,33 @@ mod tests {
         // Random can't know what's next.
         let v = view(&rotation(RotationOrder::Random), &state, &[], &[]);
         assert!(v["now"]["next"].is_null());
+    }
+
+    #[test]
+    fn a_choice_skipped_to_by_hand_plays_next() {
+        // Skipped to Jazz: it plays at the next use, then on from Folk.
+        let held = RotationState {
+            current: Some(1),
+            position: 2,
+            held: true,
+            ..Default::default()
+        };
+        let v = view(&rotation(RotationOrder::InTurn), &held, &[], &[]);
+        assert_eq!(v["now"]["next_name"], "Jazz");
+        assert_eq!(v["now"]["upcoming_names"], json!(["Jazz", "Folk", "Chill"]));
+        let shuffled = RotationState {
+            current: Some(2),
+            position: 1,
+            order: vec![2, 0, 1],
+            held: true,
+            ..Default::default()
+        };
+        let s = view(&rotation(RotationOrder::Shuffle), &shuffled, &[], &[]);
+        assert_eq!(s["now"]["next_name"], "Folk");
+        assert_eq!(s["now"]["upcoming_names"], json!(["Folk", "Chill", "Jazz"]));
+        // Random, held: the held one is known; what follows isn't.
+        let r = view(&rotation(RotationOrder::Random), &held, &[], &[]);
+        assert_eq!(r["now"]["next_name"], "Jazz");
+        assert!(r["now"]["upcoming"].is_null());
     }
 }

@@ -1585,10 +1585,36 @@ pub async fn create_glue(
             dev.attributes.insert("on".into(), json!(false));
         }
         "timer" => {
+            // Its own length and repeat, when given, as an update sets them:
+            // `default_secs` is the length a start without one runs for.
+            // Left out here, they were dropped and the timer had no length.
+            let secs = body
+                .config
+                .get("duration_secs")
+                .cloned()
+                .unwrap_or(json!(0_u64));
+            if !secs.is_u64() {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({ "error": "a timer's duration_secs is whole seconds" })),
+                )
+                    .into_response();
+            }
+            let repeat = body.config.get("repeat").cloned().unwrap_or(json!(false));
+            if !repeat.is_boolean() {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({ "error": "a timer's repeat is true or false" })),
+                )
+                    .into_response();
+            }
             dev.attributes.insert("state".into(), json!("idle"));
-            dev.attributes.insert("duration_secs".into(), json!(0_u64));
+            if secs.as_u64().is_some_and(|s| s > 0) {
+                dev.attributes.insert("default_secs".into(), secs.clone());
+            }
+            dev.attributes.insert("duration_secs".into(), secs);
             dev.attributes.insert("remaining_secs".into(), json!(0_u64));
-            dev.attributes.insert("repeat".into(), json!(false));
+            dev.attributes.insert("repeat".into(), repeat);
         }
         "counter" => {
             dev.attributes.insert("count".into(), json!(0));
@@ -10694,6 +10720,71 @@ token = "TOKEN-TWO"
             .expect("d1 exists");
         assert_eq!(d1.effective_area(), Some("office"));
         assert_eq!(d1.area_override.as_deref(), Some("office"));
+    }
+
+    /// A timer made with a length and repeat keeps them: they were dropped,
+    /// and a start without its own length then had none.
+    #[tokio::test]
+    async fn a_new_timer_keeps_its_length_and_repeat() {
+        let state = mk_state().await;
+        let made = |config: serde_json::Value, name: &str| CreateGlueBody {
+            glue_type: "timer".into(),
+            id: format!("core.timer_{name}"),
+            name: name.into(),
+            config: config.as_object().cloned().unwrap_or_default(),
+        };
+        let resp = create_glue(
+            State(state.clone()),
+            DevicesWrite(whitelist_claims()),
+            Json(made(json!({ "duration_secs": 300, "repeat": true }), "tea")),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let tea = state
+            .store
+            .get_device("core.timer_tea")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tea.attributes["duration_secs"], json!(300));
+        assert_eq!(tea.attributes["default_secs"], json!(300));
+        assert_eq!(tea.attributes["repeat"], json!(true));
+
+        // Without them, as before.
+        let resp = create_glue(
+            State(state.clone()),
+            DevicesWrite(whitelist_claims()),
+            Json(made(json!({}), "egg")),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let egg = state
+            .store
+            .get_device("core.timer_egg")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(egg.attributes["duration_secs"], json!(0));
+        assert_eq!(egg.attributes["repeat"], json!(false));
+        assert!(!egg.attributes.contains_key("default_secs"));
+
+        // A length that isn't whole seconds is refused, not stored.
+        let resp = create_glue(
+            State(state.clone()),
+            DevicesWrite(whitelist_claims()),
+            Json(made(json!({ "duration_secs": "5 min" }), "bad")),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(state
+            .store
+            .get_device("core.timer_bad")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     /// `/automations/vocabulary` must not be swallowed by `/automations/:id`.
