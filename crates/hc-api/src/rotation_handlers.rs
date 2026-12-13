@@ -65,6 +65,7 @@ fn view(rotation: &Rotation, state: &RotationState, for_now: &[bool], names: &[S
     };
     let mut v = json!(rotation);
     v["now"] = json!({
+        "names": (0..n).filter_map(name).collect::<Vec<_>>(),
         "current": state.current,
         "current_name": state.current.and_then(name),
         "next": next,
@@ -403,6 +404,15 @@ mod tests {
         let v = view(&rotation(RotationOrder::InTurn), &state, &[], &[]);
         assert_eq!(v["now"]["current_name"], "Chill");
         assert_eq!(v["now"]["next_name"], "Jazz");
+        // Every choice by name, in its order.
+        assert_eq!(v["now"]["names"], json!(["Chill", "Jazz", "Folk"]));
+        let named = view(
+            &rotation(RotationOrder::InTurn),
+            &state,
+            &[],
+            &["Calm".into(), "Swing".into(), "Banjo".into()],
+        );
+        assert_eq!(named["now"]["names"], json!(["Calm", "Swing", "Banjo"]));
         // Folk is missing: after Jazz comes Chill again.
         let after_jazz = RotationState {
             position: 2,
