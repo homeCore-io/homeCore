@@ -311,7 +311,7 @@ async fn build_attrs(
             attrs.insert("wifi_signal_pct".into(), json!(n));
         }
         if let Some(n) = w.get("rssi").and_then(Value::as_i64) {
-            attrs.insert("wifi_rssi".into(), json!(n));
+            attrs.insert("rssi".into(), json!(n));
         }
         if let Some(n) = w.get("channel").and_then(Value::as_i64) {
             attrs.insert("wifi_channel".into(), json!(n));

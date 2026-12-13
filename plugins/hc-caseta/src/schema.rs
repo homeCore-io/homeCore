@@ -284,7 +284,7 @@ pub fn device_schema_json(dev: &DeviceEntry) -> Option<Value> {
 }
 
 /// Keys this device used to publish under names it no longer uses, as a
-/// partial-state patch of `null`s — which removes them. Published at
+/// partial that removes them. Published at
 /// registration so a retained state does not carry a stale `brightness` or
 /// `occupancy` after the plugin moved on.
 pub fn retired_state(cfg: &DeviceConfig) -> Option<Value> {
@@ -293,7 +293,7 @@ pub fn retired_state(cfg: &DeviceConfig) -> Option<Value> {
         DeviceKind::OccupancySensor => "occupancy",
         _ => return None,
     };
-    Some(serde_json::json!({ key: null }))
+    Some(plugin_sdk_rs::removal_patch([key]))
 }
 
 /// The button catalogue a Pico publishes about itself: `[{number, name}]`,
@@ -466,11 +466,11 @@ mod output_schema_tests {
     fn retired_names_are_cleared() {
         assert_eq!(
             retired_state(&cfg(DeviceKind::Dimmer)),
-            Some(json!({"brightness": null}))
+            Some(json!({"_hc": {"remove": ["brightness"]}}))
         );
         assert_eq!(
             retired_state(&cfg(DeviceKind::OccupancySensor)),
-            Some(json!({"occupancy": null}))
+            Some(json!({"_hc": {"remove": ["occupancy"]}}))
         );
         assert_eq!(retired_state(&cfg(DeviceKind::Switch)), None);
     }

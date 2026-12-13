@@ -135,6 +135,7 @@ use Convert::{Ambiguous, Reciprocal, Same, Times};
 const THERMOSTAT: &[&str] = &["thermostat"];
 const HVAC_MODES: &[&str] = &["off", "heat", "cool", "auto", "fan_only", "dry"];
 const HVAC_ACTIONS: &[&str] = &["idle", "heating", "cooling", "fan", "drying", "off"];
+const SIGNAL: &[&str] = &["good", "fair", "poor", "unknown"];
 const MEDIA: &[&str] = &["media_player"];
 const PLAYBACK: &[&str] = &["playing", "paused", "stopped", "idle", "buffering"];
 const AIR_QUALITY: &[&str] = &[
@@ -272,6 +273,16 @@ pub const TERMS: &[Term] = &[
         .range(0.0, 100.0)
         .replaces(&[was("battery", Same), was("battery_level", Same)]),
     term("battery_low", Bool, "The battery needs replacing soon."),
+    // ── The device's link ───────────────────────────────────────────────
+    term(
+        "rssi",
+        Integer,
+        "Received signal strength of the device's radio.",
+    )
+    .unit("dBm")
+    .range(-130.0, 0.0)
+    .replaces(&[was("wifi_rssi", Same), was("signal_dbm", Same)]),
+    term("signal", Enum, "How good the device's link is, in words.").options(SIGNAL),
     // ── Media ───────────────────────────────────────────────────────────
     term("volume", Float, "Volume.").unit("%").range(0.0, 100.0),
     term("muted", Bool, "Sound is muted."),
@@ -356,6 +367,8 @@ mod tests {
             "cool_setpoint",
             "media_position",
             "media_duration",
+            // RSSI is in dBm by definition, and it is Z-Wave's name already.
+            "rssi",
         ];
         const SUFFIXES: &[&str] = &["_pct", "_ms", "_secs", "_w", "_kwh", "_a", "_mm"];
         for t in TERMS.iter().filter(|t| matches!(t.kind, Float | Integer)) {
@@ -376,6 +389,20 @@ mod tests {
         {
             assert_eq!(t.unit, Some("°C"), "{}", t.name);
         }
+    }
+
+    #[test]
+    fn signal_strength_has_one_name() {
+        let rssi = term_named("rssi").expect("rssi");
+        assert_eq!(rssi.unit, Some("dBm"));
+        for old in ["wifi_rssi", "signal_dbm"] {
+            assert_eq!(
+                replacement(old, None).map(|(t, _)| t.name),
+                Some("rssi"),
+                "{old}"
+            );
+        }
+        assert_eq!(term_named("signal").expect("signal").options, SIGNAL);
     }
 
     #[test]
