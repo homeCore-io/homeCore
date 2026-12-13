@@ -62,52 +62,6 @@ pub fn delta(local_id: &str, button: u32, name: Option<&str>) -> Value {
     Value::Object(m)
 }
 
-/// TRANSITION(plugin-identity): names kept under a device's old id
-/// (`button_name:lutron_12:3`, from before ids carried their instance) moved
-/// to its local id (`button_name:12:3`): the learned-state change that does
-/// it, `None` when there is nothing to move. A name already kept under the
-/// new key wins over the old one. Any device's, configured now or not, so a
-/// keypad left out of the settings for a while keeps its names. Goes with the
-/// transition layer.
-pub fn migrate_old_keys(doc: &Value) -> Option<Value> {
-    let obj = doc.as_object()?;
-    let mut change = Map::new();
-    for (k, v) in obj {
-        let Some((old_id, button)) = k.strip_prefix(PREFIX).and_then(|r| r.rsplit_once(':')) else {
-            continue;
-        };
-        // Exactly the old formula, `lutron_{integration_id}`.
-        let Some(integration_id) = old_id
-            .strip_prefix("lutron_")
-            .and_then(|n| n.parse::<u32>().ok())
-            .filter(|n| format!("lutron_{n}") == old_id)
-        else {
-            continue;
-        };
-        let new = format!("{PREFIX}{integration_id}:{button}");
-        if !obj.contains_key(&new) {
-            change.insert(new, v.clone());
-        }
-        change.insert(k.clone(), Value::Null);
-    }
-    (!change.is_empty()).then_some(Value::Object(change))
-}
-
-/// TRANSITION(plugin-identity): `doc` with a learned-state change merged as
-/// core merges it (shallow, `null` deletes), so the moved names are used at
-/// once rather than after core sends the document back.
-pub fn merged(doc: &Value, change: &Value) -> Value {
-    let mut out = doc.as_object().cloned().unwrap_or_default();
-    for (k, v) in change.as_object().into_iter().flatten() {
-        if v.is_null() {
-            out.remove(k);
-        } else {
-            out.insert(k.clone(), v.clone());
-        }
-    }
-    Value::Object(out)
-}
-
 /// A name as kept: trimmed and capped, `None` when nothing is left.
 pub fn clean(name: &str) -> Option<String> {
     let t = name.trim();
@@ -156,43 +110,12 @@ mod tests {
         assert_eq!(delta("12", 3, None), json!({ "button_name:12:3": null }));
     }
 
-    /// TRANSITION(plugin-identity): names kept under the old ids move to the
-    /// local ids, once; a name already under the new key is not overwritten,
-    /// and nothing that isn't an old device id is touched.
+    /// Names are read by local id only: one kept under a device id from
+    /// before 0.3 (`lutron_72`) names no device (0.3.x moved them all).
     #[test]
-    fn names_under_old_ids_move_to_local_ids() {
-        let doc = json!({
-            "button_name:lutron_72:3": "Movie",
-            "button_name:lutron_72:4": "Dinner",
-            "button_name:lutron_73:1": "Old name",
-            "button_name:73:1": "Newer name",
-            "button_name:lutron_tc_1_3:1": "not a device id",
-            "button_name:lutron_072:1": "not the formula",
-            "button_name:40:3": "Porch",
-            "something_else": "kept by someone else",
-        });
-        let change = migrate_old_keys(&doc).expect("old keys to move");
-        assert_eq!(
-            change,
-            json!({
-                "button_name:72:3": "Movie",
-                "button_name:72:4": "Dinner",
-                "button_name:lutron_72:3": null,
-                "button_name:lutron_72:4": null,
-                "button_name:lutron_73:1": null,
-            })
-        );
-        let after = merged(&doc, &change);
-        let all = from_doc(&after);
-        assert_eq!(all["72"][&3], "Movie");
-        assert_eq!(all["72"][&4], "Dinner");
-        assert_eq!(all["73"][&1], "Newer name", "the newer name wins");
-        assert_eq!(all["40"][&3], "Porch");
-        assert_eq!(after["something_else"], "kept by someone else");
-        assert!(after.get("button_name:lutron_72:3").is_none());
-        // Done once: nothing left to move.
-        let left = migrate_old_keys(&after);
-        assert_eq!(left, None);
+    fn a_name_under_an_old_device_id_names_no_device() {
+        let all = from_doc(&json!({ "button_name:lutron_72:3": "Movie" }));
+        assert!(!all.contains_key("72"));
     }
 
     #[test]

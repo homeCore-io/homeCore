@@ -510,7 +510,9 @@ pub fn spawn_plugin_api_access(
                     sending.retain(|_, h| !h.is_finished());
                 }
                 Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!(missed = n, "Plugin access: fell behind the event bus and missed events; a plugin's access grant may not have been sent");
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }

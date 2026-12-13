@@ -208,28 +208,16 @@ async fn try_start(
     }
 
     let memory_path = memory::Memory::path_for(config_path, publisher.plugin_id());
-    let mut memory = memory::Memory::load(&memory_path);
-    // TRANSITION(plugin-identity): Pico layouts learned under the old device
-    // ids move to the local ids, once; and each scene's old id, by the old
-    // rule (remembered through renames, else the slug of its name), is sent
-    // as `previous_id`.
-    if memory.migrate_old_ids() {
-        info!("Learned Pico layouts moved to the new device ids");
-    }
-    let (previous_ids, remembered) = devices::previous_scene_ids(&cfg.scenes, &memory.scene_ids);
-    memory.scene_ids.extend(remembered);
-    memory.save(&memory_path);
+    let memory = memory::Memory::load(&memory_path);
     // A scene's id is its phantom button, so a rename in the Lutron app
     // keeps it.
     let scenes: Vec<SceneEntry> = cfg
         .scenes
         .iter()
-        .zip(previous_ids)
-        .map(|(s, previous)| {
+        .map(|s| {
             Ok(SceneEntry::new(
                 s.clone(),
                 publisher.device_id(&s.local_id())?,
-                previous,
             ))
         })
         .collect::<Result<_>>()?;

@@ -110,6 +110,14 @@ the plugin's, unique within the instance. The device's topics follow the id:
 `hc_types::device_id` is the one parser and builder (`split`,
 `device_topic`, `parse_device_topic`, `local_id`); the SDKs mirror it.
 
+homeCore's own devices (`core.mode_night`, `core.timer_<name>`,
+`core.switch_<name>` and the other helpers) are on MQTT the same way, in the
+`core` branch: their whole state, `online` and schema are retained on
+`homecore/devices/core/<local id>/state|availability|schema`, and each command
+to one is answered on its `cmd/result`. A plugin that follows devices (a
+thermostat driving a helper switch) subscribes to a core device exactly as to
+any other plugin's.
+
 - **Build every id with the SDK**, never by formatting a prefix:
   `publisher.device_id(local)?` (or `client.device_id`), and
   `plugin_sdk_rs::local_id(&[hub, serial])` for a local id from parts
@@ -134,23 +142,6 @@ the plugin's, unique within the instance. The device's topics follow the id:
   Reading any device's state/availability/schema is allowed.
 - A plugin id with `_` (`plugin.hello_node`) has no valid instance until
   core names instances itself: use `-`.
-
-<!-- TRANSITION(plugin-identity) -->
-**Moving devices that have old ids.** Register each under its new id with
-the old one as `previous_id`: Rust
-`register_device_detailed(…, DeviceHardware::new().previously(old))`,
-Python `previous_id=`, JS `previousId`, .NET `previousId:`. Core renames the
-device on first sight (`rename_on_registration`: store, history, rule files,
-scenes, rotations, room lights, alert rules, mode definitions, parent ids)
-and clears the old id's retained topics; the SDK drops the old id from its
-known set. Register before reconciling, or the old id is unregistered
-first. Migrate the plugin's own files that hold old ids (memory files,
-rosters, config `hc_id`s) at the same time, also marked TRANSITION. Until
-the transition ends core also reads the flat topics
-(`homecore/devices/<id>/…`) for ids without an instance and sends each
-command to a dotted id on the flat topic too (the SDKs ignore that copy);
-Mosquitto allows only the branch. Dashboard card settings holding device ids
-are not followed yet (app work).
 
 ### Registering, state and commands
 
@@ -407,7 +398,7 @@ When state can't show the outcome — the command failed, or it changed
 nothing — say so with
 `publisher.publish_command_result(device_id, &CommandResult::ok())` or
 `CommandResult::failed(code, message)`. It goes to
-`homecore/devices/{id}/cmd/result` (QoS 1, not retained), once per command,
+`homecore/devices/<instance>/<local id>/cmd/result` (QoS 1, not retained), once per command,
 after acting on it. The message is shown on the rule run that sent the
 command, so write it for the person running the house. hc-hue publishes one
 for every command. If you also send the older `plugin_command_result` event,

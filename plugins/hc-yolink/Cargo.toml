@@ -1,6 +1,6 @@
 [package]
 name        = "hc-yolink"
-version     = "0.1.30"
+version     = "0.2.0"
 edition     = "2021"
 license     = "MIT OR Apache-2.0"
 description = "YoLink sensors, locks and plugs, through a YS1606 local hub or the YoLink cloud"
@@ -8,7 +8,7 @@ repository  = "https://github.com/homeCore-io/homeCore"
 
 [package.metadata.homecore]
 # The oldest homeCore it runs on (0.3.0: device ids carry their instance).
-min_core = "0.3.0"
+min_core = "0.3.5"
 # The name people see in the Catalog (the registry index).
 name = "YoLink"
 # Where the web app's Catalog groups it.

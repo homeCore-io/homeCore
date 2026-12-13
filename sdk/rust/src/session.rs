@@ -30,7 +30,7 @@ use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tracing::info;
+use tracing::{info, warn};
 
 /// What a plugin's manifest declares; see
 /// [`ManagementHandle`](crate::ManagementHandle) for each part.
@@ -208,16 +208,27 @@ impl Session {
     }
 }
 
-/// A device command, from a message on its command topic in either shape
-/// (`homecore/devices/{id}/cmd`, or `…/{instance}/{local}/cmd` for `{instance}.{local}`):
-/// the device id and the command. Not the flat copy core also sends to a
-/// device with an instance during the transition.
+/// A device command, from a message on its command topic
+/// (`homecore/devices/<instance>/<local id>/cmd`): the device id and the
+/// command. `None` for any other message. A command that isn't JSON, and a
+/// message under `homecore/devices/` that isn't a device topic (the flat
+/// `homecore/devices/<id>/cmd` of homeCore before 0.3), are said with a
+/// warning.
 pub fn command_of(publish: &rumqttc::Publish) -> Option<(String, Value)> {
-    let t = hc_types::device_id::parse_device_topic(&publish.topic)
-        // TRANSITION(plugin-identity): copy filter goes with the doubled commands.
-        .filter(|t| t.kind == "cmd" && !t.is_transition_copy())?;
-    let command = serde_json::from_slice(&publish.payload).ok()?;
-    Some((t.device_id, command))
+    let Some(t) = hc_types::device_id::parse_device_topic(&publish.topic) else {
+        crate::not_a_device_topic(&publish.topic);
+        return None;
+    };
+    if t.kind != "cmd" {
+        return None;
+    }
+    match serde_json::from_slice(&publish.payload) {
+        Ok(command) => Some((t.device_id(), command)),
+        Err(e) => {
+            warn!(topic = %publish.topic, error = %e, "Non-JSON cmd payload");
+            None
+        }
+    }
 }
 
 /// A session the SDK drives: see
@@ -344,13 +355,13 @@ mod tests {
     async fn an_attached_session_speaks_the_device_protocol() {
         let (session, rx) = captured("plugin.example");
         let p = session.publisher();
-        p.register_device_full("tv", "TV", Some("media_player"), None, None)
+        p.register_device_full("example.tv", "TV", Some("media_player"), None, None)
             .await
             .unwrap();
-        p.publish_state("tv", &json!({"muted": false}))
+        p.publish_state("example.tv", &json!({"muted": false}))
             .await
             .unwrap();
-        p.publish_availability("tv", true).await.unwrap();
+        p.publish_availability("example.tv", true).await.unwrap();
         session
             .set_manifest(Manifest {
                 config_schema: Some(json!({"type": "object"})),
@@ -370,9 +381,13 @@ mod tests {
                     false,
                     QoS::AtLeastOnce
                 ),
-                ("homecore/devices/tv/state".into(), true, QoS::AtLeastOnce),
                 (
-                    "homecore/devices/tv/availability".into(),
+                    "homecore/devices/example/tv/state".into(),
+                    true,
+                    QoS::AtLeastOnce
+                ),
+                (
+                    "homecore/devices/example/tv/availability".into(),
                     true,
                     QoS::AtLeastOnce
                 ),
@@ -408,7 +423,11 @@ mod tests {
     #[tokio::test]
     async fn a_connect_restores_the_session_and_a_failure_says_how_long_to_wait() {
         let (session, rx) = captured("plugin.example");
-        session.publisher().subscribe_commands("tv").await.unwrap();
+        session
+            .publisher()
+            .subscribe_commands("example.tv")
+            .await
+            .unwrap();
         session.set_manifest(Manifest::default()).await.unwrap();
         while rx.try_recv().is_ok() {}
         let connack = Ok(Event::Incoming(Packet::ConnAck(ConnAck {
@@ -419,7 +438,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let requests: Vec<Request> = rx.try_iter().collect();
         assert!(requests.iter().any(|r| matches!(r,
-            Request::Subscribe(s) if s.filters.iter().any(|f| f.path == "homecore/devices/tv/cmd"))));
+            Request::Subscribe(s) if s.filters.iter().any(|f| f.path == "homecore/devices/example/tv/cmd"))));
         assert!(requests.iter().any(|r| matches!(r,
             Request::Publish(p) if p.topic == "homecore/plugins/plugin.example/capabilities")));
 
@@ -434,33 +453,32 @@ mod tests {
 
     #[test]
     fn a_command_is_read_from_its_topic() {
-        let p = rumqttc::Publish::new(
-            "homecore/devices/tv/cmd",
-            QoS::AtLeastOnce,
-            br#"{"on":true}"#.to_vec(),
-        );
-        assert_eq!(command_of(&p), Some(("tv".into(), json!({"on": true}))));
-        let other = rumqttc::Publish::new(
-            "homecore/devices/tv/state",
-            QoS::AtLeastOnce,
-            b"{}".to_vec(),
-        );
-        assert_eq!(command_of(&other), None);
-        let branch = rumqttc::Publish::new(
-            "homecore/devices/roku/tv/cmd",
-            QoS::AtLeastOnce,
-            br#"{"on":true}"#.to_vec(),
-        );
+        let publish = |topic: &str, payload: &[u8]| {
+            rumqttc::Publish::new(topic, QoS::AtLeastOnce, payload.to_vec())
+        };
         assert_eq!(
-            command_of(&branch),
+            command_of(&publish("homecore/devices/roku/tv/cmd", br#"{"on":true}"#)),
             Some(("roku.tv".into(), json!({"on": true})))
         );
-        // The flat copy core also sends to `roku.tv` is not a second command.
-        let copy = rumqttc::Publish::new(
-            "homecore/devices/roku.tv/cmd",
-            QoS::AtLeastOnce,
-            br#"{"on":true}"#.to_vec(),
+        // Another kind of message for the device is not a command.
+        assert_eq!(
+            command_of(&publish("homecore/devices/roku/tv/state", b"{}")),
+            None
         );
-        assert_eq!(command_of(&copy), None);
+        // Nor is one that isn't JSON.
+        assert_eq!(
+            command_of(&publish("homecore/devices/roku/tv/cmd", b"on")),
+            None
+        );
+        // The flat topics of homeCore before 0.3 are not device topics: a
+        // message on one is ignored (with a warning), whatever its id.
+        assert_eq!(
+            command_of(&publish("homecore/devices/tv/cmd", br#"{"on":true}"#)),
+            None
+        );
+        assert_eq!(
+            command_of(&publish("homecore/devices/roku.tv/cmd", br#"{"on":true}"#)),
+            None
+        );
     }
 }

@@ -482,13 +482,6 @@ impl Bridge {
         // Every id this plugin publishes for a bridge is the bridge's own or
         // starts with it (`hue.<bridge>_<rid>`).
         let kept: Vec<String> = unanswered.iter().map(|t| t.device_id()).collect();
-        // TRANSITION(plugin-identity): and the ids from before, `hue_<bridge>_…`,
-        // not yet renamed: one removed here would lose its rules and history
-        // instead of being renamed when the bridge answers.
-        let kept_previous: Vec<String> = unanswered
-            .iter()
-            .map(|t| ids::previous_bridge_prefix(&t.bridge_id))
-            .collect();
         if !kept.is_empty() {
             let bridges: Vec<&str> = unanswered.iter().map(|t| t.bridge_id.as_str()).collect();
             info!(
@@ -501,7 +494,6 @@ impl Bridge {
             .publisher
             .reconcile_devices_in_scope(live, |id| {
                 !kept.iter().any(|b| ids::belongs_to_bridge(id, b))
-                    && !kept_previous.iter().any(|p| id.starts_with(p))
             })
             .await
         {
@@ -2166,7 +2158,7 @@ mod tests {
         assert!(!Bridge::is_own_device_id("hue-2.001788fffe6841b3"));
         assert!(!Bridge::is_own_device_id("lutron.72"));
         assert!(!Bridge::is_own_device_id("caseta_10"));
-        // An old id is not routed here any more: the SDK subscribes the new.
+        // An id without an instance is never this plugin's.
         assert!(!Bridge::is_own_device_id(
             "hue_001788fffe6841b3_light_03113f8a"
         ));
@@ -2388,7 +2380,7 @@ mod bridge_scope_tests {
 
     /// A bridge's devices are its own id and those starting with it, and no
     /// other bridge's on the same instance (one bridge id may be the start of
-    /// another's). Ids from before are told apart by their old prefix.
+    /// another's), and never an id without an instance.
     #[test]
     fn a_bridges_devices_are_its_own_only() {
         let target = |id: &str| BridgeTarget {
@@ -2413,18 +2405,9 @@ mod bridge_scope_tests {
         }
         assert!(ids::belongs_to_bridge(&bridge, &bridge));
         assert!(!ids::belongs_to_bridge(&longer.device_id(), &bridge));
-
-        let old = ids::previous_bridge_prefix(&a.bridge_id);
-        assert_eq!(old, "hue_001788fffe68_");
-        for id in [
-            a.previous_device_id(),
-            a.previous_resource_id("light", "L1"),
-            a.previous_resource_id("group", "g"),
-            a.previous_resource_id("scene", "s"),
-            a.previous_resource_id("motion", "m"),
-        ] {
-            assert!(id.starts_with(&old), "{id}");
-        }
-        assert!(!longer.previous_resource_id("light", "L1").starts_with(&old));
+        assert!(!ids::belongs_to_bridge(
+            "hue_001788fffe68_light_l1",
+            &bridge
+        ));
     }
 }

@@ -660,13 +660,6 @@ pub fn id_problem(id: &str) -> Option<String> {
     None
 }
 
-/// TRANSITION(plugin-identity): the id a thermostat's device had before ids
-/// carried the instance (`thermostat_office`), sent as `previous_id` so core
-/// renames it with its rules and history. Goes with the per-device rename.
-pub fn previous_id(id: &str) -> String {
-    format!("thermostat_{id}")
-}
-
 /// An id from a name: "Den Heater" → `den_heater`.
 pub fn id_from_name(name: &str) -> String {
     let mut out = String::new();
@@ -1116,7 +1109,7 @@ setpoint = 20.0
     /// The house has no thermostats of this plugin's; these are the config's
     /// own examples.
     #[test]
-    fn new_and_previous_ids() {
+    fn device_ids() {
         for id in ["office_ac", "mbr", "garage-heater"] {
             assert!(id_problem(id).is_none(), "{id}");
             assert_eq!(
@@ -1125,7 +1118,6 @@ setpoint = 20.0
                     .unwrap(),
                 format!("thermostat.{id}")
             );
-            assert_eq!(previous_id(id), format!("thermostat_{id}"));
         }
     }
 

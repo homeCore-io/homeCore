@@ -40,8 +40,7 @@ use crate::device::{
     IsyCmd, NodeContext,
 };
 use crate::isy::{
-    addr_to_local_id, addr_to_previous_id, is_auth_refused, is_auth_status, parse_event_xml,
-    AuthRefused, IsyClient,
+    addr_to_local_id, is_auth_refused, is_auth_status, parse_event_xml, AuthRefused, IsyClient,
 };
 
 /// First wait before reconnecting.
@@ -407,20 +406,11 @@ async fn run_once(
     notices.clear("auth_refused");
 
     // ── Register devices and build registry ───────────────────────────
-    let mut current_ids: std::collections::HashSet<String> = nodes
+    let current_ids: std::collections::HashSet<String> = nodes
         .iter()
         .filter(|node| node.enabled)
         .filter_map(|node| device_id_of(publisher, &node.address))
         .collect();
-    // TRANSITION(plugin-identity): reconcile runs before the registrations
-    // below, so a node's old id is still in the persisted set here; it is
-    // renamed by its registration, never retired as stale.
-    current_ids.extend(
-        nodes
-            .iter()
-            .filter(|node| node.enabled)
-            .map(|node| addr_to_previous_id(&node.address)),
-    );
 
     // SDK reconcile against the persisted set: anything from a prior
     // session that isn't in `current_ids` gets unregistered.
@@ -443,19 +433,8 @@ async fn run_once(
             continue;
         };
 
-        // TRANSITION(plugin-identity): the id it had before ids carried the
-        // instance; core moves it, rules and history included.
-        let hardware =
-            plugin_sdk_rs::DeviceHardware::new().previously(addr_to_previous_id(&node.address));
         publisher
-            .register_device_detailed(
-                &device_id,
-                &node.name,
-                Some(kind.as_str()),
-                None,
-                None,
-                Some(&hardware),
-            )
+            .register_device_full(&device_id, &node.name, Some(kind.as_str()), None, None)
             .await?;
         // Retained, so a client connecting later still knows what this
         // device's attributes mean rather than inferring them.

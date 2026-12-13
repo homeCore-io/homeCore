@@ -385,7 +385,9 @@ async fn main() -> Result<()> {
         let paths = hc_api::backup::BackupPaths {
             state_db_path: PathBuf::from(&config.storage.state_db_path),
             history_db_path: PathBuf::from(&config.storage.history_db_path),
+            with_history: true,
             config_path: config_path.clone(),
+            config_dir: base_dir.join("config"),
             rules_dir: PathBuf::from(&config.rules.dir),
             plugin_configs: config
                 .plugins
@@ -664,6 +666,89 @@ async fn main() -> Result<()> {
             "Gave rooms names and stable ids"
         ),
         Err(e) => tracing::warn!(error = %e, "Room migration failed"),
+    }
+
+    // TRANSITION(core-ids): core's own devices move from bare ids
+    // (`mode_night`) to `core.<id>`, once, before rules, modes and glue load,
+    // with a backup first. See `hc_api::core_ids`.
+    {
+        let config_dir = base_dir.join("config");
+        let files = hc_api::core_ids::Files {
+            rules_dir: PathBuf::from(&config.rules.dir),
+            modes_path: config_dir.join("modes.toml"),
+            mode_definitions_path: hc_api::mode_definition_store::mode_definitions_path(
+                &config_dir.join("modes.toml"),
+            ),
+            glue_path: config_dir.join("glue.toml"),
+            config_path: Some(config_path.clone()),
+        };
+        let backup_paths = hc_api::backup::BackupPaths {
+            state_db_path: PathBuf::from(&config.storage.state_db_path),
+            history_db_path: PathBuf::from(&config.storage.history_db_path),
+            with_history: false,
+            config_path: config_path.clone(),
+            config_dir: config_dir.clone(),
+            rules_dir: PathBuf::from(&config.rules.dir),
+            plugin_configs: Vec::new(),
+            plugins_store: None,
+            calendars_dir: None,
+            kept: Some(hc_api::backup::KeptBackups {
+                dir: {
+                    let d = PathBuf::from(&config.backup.dir);
+                    if d.is_absolute() {
+                        d
+                    } else {
+                        base_dir.join(d)
+                    }
+                },
+                every_hours: config.backup.every_hours,
+                keep: config.backup.keep,
+            }),
+        };
+        let backup = || hc_api::backup::make_kept_now(&store, &backup_paths);
+        match hc_api::core_ids::migrate(&store, &files, backup).await {
+            Ok(done) if done.backup.is_none() => {}
+            Ok(done) => {
+                info!(
+                    devices = done.devices_moved,
+                    files = done.files.len(),
+                    problems = done.problems.len(),
+                    "Core's devices moved to core.<id>"
+                );
+                // Core's old flat topics may still hold retained messages for
+                // the old ids; clear them once the broker is reachable.
+                let old: Vec<String> = done.old_ids().map(str::to_string).collect();
+                let ph = publish_handle.clone();
+                tokio::spawn(async move {
+                    // The broker comes up after this runs: wait for it (ten
+                    // minutes at most).
+                    let mut tries = 0;
+                    while let Err(e) = ph.wait_connected().await {
+                        tries += 1;
+                        if tries >= 120 {
+                            tracing::warn!(error = %e,
+                                "Old retained topics of core's moved devices not cleared: no broker");
+                            return;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    }
+                    for id in old {
+                        for kind in ["state", "availability", "schema", "alerts"] {
+                            let topic = format!("homecore/devices/{id}/{kind}");
+                            if let Err(e) = ph.publish_retained(&topic, Vec::new()).await {
+                                tracing::warn!(topic, error = %e,
+                                    "Could not clear an old retained topic of a moved core device");
+                            }
+                        }
+                    }
+                });
+            }
+            Err(e) => tracing::error!(
+                error = %format!("{e:#}"),
+                "Core's devices were not moved to core.<id>; they get no commands until \
+                 they are. Tried again at the next start"
+            ),
+        }
     }
 
     // ── 11. Event buses ─────────────────────────────────────────────────────
@@ -1005,9 +1090,29 @@ async fn main() -> Result<()> {
     if let Some(logins) = live_logins.get() {
         let _ = topic_gate.set(hc_api::topic_access::TopicGate::new(
             logins.clone(),
-            store.clone(),
             Some(pub_bus.clone()),
         ));
+        // Keep the gate's lookups (files, runtimes, logins) off the broker's
+        // thread, which routes every message: refresh them here instead.
+        let gate = topic_gate.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(hc_api::topic_access::REFRESH_EVERY);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                let gate = gate.clone();
+                let done = tokio::task::spawn_blocking(move || {
+                    if let Some(g) = gate.get() {
+                        g.refresh_now();
+                    }
+                })
+                .await;
+                if let Err(e) = done {
+                    // The broker falls back to refreshing on its own thread.
+                    warn!(error = %e, "Broker topic check refresh failed");
+                }
+            }
+        });
     }
     if let (Some(m), Some(logins)) = (&mosquitto_logins, live_logins.get()) {
         let (m, logins) = (Arc::clone(m), logins.clone());
@@ -1360,11 +1465,6 @@ async fn main() -> Result<()> {
     // Rules follow a device out however it goes: removed in the app, by its
     // plugin, or with its mode.
     rule_file_store.follow_removals(&pub_bus, store.clone());
-    // TRANSITION(plugin-identity): mode definitions follow a renamed device.
-    hc_api::mode_definition_store::ModeDefinitionStore::new(
-        hc_api::mode_definition_store::mode_definitions_path(&modes_path),
-    )
-    .follow_renames(&pub_bus, store.clone());
 
     let group_store = GroupStore::new(groups_path(&rules_dir));
     let groups = group_store.load().unwrap_or_else(|e| {
@@ -1392,7 +1492,9 @@ async fn main() -> Result<()> {
     let backup_paths = hc_api::backup::BackupPaths {
         state_db_path: std::path::PathBuf::from(&config.storage.state_db_path),
         history_db_path: std::path::PathBuf::from(&config.storage.history_db_path),
+        with_history: true,
         config_path: config_path.clone(),
+        config_dir: base_dir.join("config"),
         rules_dir: rules_dir.clone(),
         plugin_configs,
         plugins_store: Some(backup_config_store.clone()),

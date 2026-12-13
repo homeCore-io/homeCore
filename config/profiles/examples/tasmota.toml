@@ -15,13 +15,12 @@
 #   A single profile covers all Tasmota devices simultaneously.
 #
 # Device IDs in homeCore:
-#   stat/{device}/POWER → homecore device "tasmota_{device}"
+#   stat/{device}/POWER → homecore device "tasmota.{device}"
 #   {device} is the Tasmota topic name, set via: Console → `Topic mydevice`
 
 [ecosystem]
 name        = "tasmota"
 description = "Tasmota firmware devices (ESP8266/ESP32)"
-prefix      = "tasmota_"
 
 
 # ---------------------------------------------------------------------------
@@ -60,7 +59,7 @@ pattern   = "stat/{device}/RESULT"
 
 [[ecosystem.state_topics]]
 pattern     = "stat/{device}/POWER1"
-device_id   = "tasmota_{device}_relay1"
+device_id   = "{device}_relay1"
 attribute   = "on"
 device_type = "switch"
 
@@ -69,7 +68,7 @@ device_type = "switch"
 
 [[ecosystem.state_topics]]
 pattern     = "stat/{device}/POWER2"
-device_id   = "tasmota_{device}_relay2"
+device_id   = "{device}_relay2"
 attribute   = "on"
 device_type = "switch"
 
@@ -126,13 +125,13 @@ pattern = "tele/{device}/SENSOR"
 # Outbound commands
 # ---------------------------------------------------------------------------
 # The first entry whose source matches a command is the only one used, so the
-# relay entries come before the general one: `tasmota_{device}/cmd` also
-# matches `tasmota_strip_relay1/cmd`, with device = "strip_relay1".
+# relay entries come before the general one: `tasmota/{device}/cmd` also
+# matches `tasmota/strip_relay1/cmd`, with device = "strip_relay1".
 
 # Dual relay
 
 [[ecosystem.cmd_topics]]
-source    = "homecore/devices/tasmota_{device}_relay1/cmd"
+source    = "homecore/devices/tasmota/{device}_relay1/cmd"
 target    = "cmnd/{device}/POWER1"
 attribute = "on"                 # extract only "on" from the cmd JSON payload
 
@@ -140,7 +139,7 @@ attribute = "on"                 # extract only "on" from the cmd JSON payload
   on = "bool_to_onoff"           # true → "ON", false → "OFF"
 
 [[ecosystem.cmd_topics]]
-source    = "homecore/devices/tasmota_{device}_relay2/cmd"
+source    = "homecore/devices/tasmota/{device}_relay2/cmd"
 target    = "cmnd/{device}/POWER2"
 attribute = "on"
 
@@ -155,13 +154,13 @@ attribute = "on"
 # config/profiles. Without the script these commands are not translated (and
 # homeCore says so at startup). For relays alone, replace this entry with:
 #
-#   source    = "homecore/devices/tasmota_{device}/cmd"
+#   source    = "homecore/devices/tasmota/{device}/cmd"
 #   target    = "cmnd/{device}/POWER"
 #   attribute = "on"
 #   coerce    = { on = "bool_to_onoff" }
 
 [[ecosystem.cmd_topics]]
-source    = "homecore/devices/tasmota_{device}/cmd"
+source    = "homecore/devices/tasmota/{device}/cmd"
 target    = "cmnd/{device}/Backlog"
 transform = "homecore_cmd_to_tasmota_backlog"
 
@@ -171,10 +170,10 @@ transform = "homecore_cmd_to_tasmota_backlog"
 #
 # A device_type gives a device that type's schema from device-types.toml, so
 # the app shows its controls. The POWER topics above make every Tasmota a
-# "switch"; say otherwise for one device here, by its homeCore device ID, and
+# "switch"; say otherwise for one device here, by its local id (`tasmota.<this>`), and
 # give it the name homeCore shows (a rename in the app still wins).
 # ---------------------------------------------------------------------------
 
-# [ecosystem.devices.tasmota_hall_dimmer]
+# [ecosystem.devices.hall_dimmer]
 # device_type = "dimmer_light"
 # name        = "Hall lights"

@@ -11,12 +11,6 @@ Reolink cameras, NVRs and Home Hubs in homeCore.
   `…_spotlight`, `…_siren`. A camera is added once its address has said its
   serial (`GetDevInfo`), and an NVR's camera once the NVR lists its uid (it
   leaves it out for a camera that is off).
-- **Moving from the old ids.** Earlier versions made ids from the configured
-  host id (`reolink_driveway`, `reolink_nvr_2`, `reolink_driveway_spotlight`).
-  This version tells homeCore each device's old id when it registers it, which
-  renames the device with its rules and history, and renames the stored
-  snapshots. The old go2rtc streams (`reolink_driveway`, `…_hd`) are left in
-  go2rtc, unused; remove them there if you like.
 - **Cameras** are `camera` devices reporting what they see in homeCore's
   shared names: `motion`, `person_detected`, `vehicle_detected`,
   `animal_detected`, `package_detected`. A doorbell's press is a button press

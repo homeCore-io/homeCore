@@ -42,6 +42,13 @@ impl LiveDevices {
         self.attrs.insert(device_id, attributes);
     }
 
+    /// Forget a device that left the house.
+    pub fn remove(&self, device_id: &str) {
+        let mut snapshot = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        snapshot.remove(device_id);
+        self.attrs.remove(device_id);
+    }
+
     /// Every device as it is now, unchanged by later reports.
     pub fn snapshot(&self) -> DeviceSnapshot {
         self.snapshot

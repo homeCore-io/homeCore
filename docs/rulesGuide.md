@@ -18,7 +18,7 @@ Rule(
         attribute: Some("on"),
     ),
     conditions: [                                    // zero or more (AND logic)
-        ModeIs(mode_id: "mode_night", on: true),
+        ModeIs(mode_id: "core.mode_night", on: true),
     ],
     actions: [                                       // one or more (sequential)
         RuleAction(
@@ -194,8 +194,8 @@ end   = "12:00:00"
 - Times are `HH:MM:SS` in 24-hour local time.
 - **Overnight windows** work correctly: if `start > end` the window wraps
   midnight (e.g. `start = "22:00:00"`, `end = "06:00:00"` matches 10 PM – 6 AM).
-- **Prefer `mode_night` over `time_window` for day/night conditions.** Fixed
-  clock times drift with the seasons; `mode_night` tracks actual sunrise/sunset
+- **Prefer `core.mode_night` over `time_window` for day/night conditions.** Fixed
+  clock times drift with the seasons; `core.mode_night` tracks actual sunrise/sunset
   computed from your lat/lon. See [Modes](#modes-coremode) below.
 
 ---
@@ -225,7 +225,7 @@ block other rules.
 ### `set_device_state`
 
 Sends a command to a device via its MQTT cmd topic
-(`homecore/devices/{device_id}/cmd`).
+(`homecore/devices/<instance>/<local id>/cmd`).
 
 ```toml
 [[actions]]
@@ -616,7 +616,7 @@ method = "GET"
 
 [[actions]]
 type      = "set_device_state"
-device_id = "timer_bathroom"
+device_id = "core.timer_bathroom"
 [actions.state]
 action        = "start"
 duration_secs = 300
@@ -634,12 +634,12 @@ priority = 10
 
 [trigger]
 type      = "device_state_changed"
-device_id = "timer_bathroom"
+device_id = "core.timer_bathroom"
 attribute = "state"
 
 [[conditions]]
 type      = "device_state"
-device_id = "timer_bathroom"
+device_id = "core.timer_bathroom"
 attribute = "state"
 op        = "eq"
 value     = "finished"
@@ -696,7 +696,7 @@ time  = "23:00:00"
 type   = "run_script"
 script = """
   let office = device_state("lutron_63");
-  let vacation = device_state("switch_vacation");
+  let vacation = device_state("core.switch_vacation");
 
   if vacation["on"] == true {
       set_device_state("lutron_63", #{ on: false });
@@ -722,17 +722,18 @@ the same trigger/condition/action primitives.
 
 Countdown timers that fire a `DeviceStateChanged` event when they elapse.
 A timer is a helper (`plugin_id = "core.glue"`, `device_type = "timer"`).
-Device IDs are always prefixed `timer_`.
+Device ids are `core.timer_<name>`.
 
 #### Create
 
 ```bash
 curl -X POST http://localhost:8080/api/v1/glue \
   -H 'Content-Type: application/json' \
-  -d '{"type": "timer", "id": "garage_close", "name": "Garage OH1 Auto-Close"}'
+  -d '{"type": "timer", "id": "core.timer_garage_close", "name": "Garage OH1 Auto-Close"}'
 ```
 
-`id` becomes the suffix: `"garage_close"` → `device_id = "timer_garage_close"`.
+`id` is the device id in full; anything else is refused (400). The response is
+the new device, its id in `device_id`.
 
 #### List
 
@@ -740,7 +741,7 @@ curl -X POST http://localhost:8080/api/v1/glue \
 curl http://localhost:8080/api/v1/glue   # every helper; timers have device_type "timer"
 ```
 
-#### Commands (`PATCH /api/v1/devices/timer_{id}/state`)
+#### Commands (`PATCH /api/v1/devices/core.timer_{name}/state`)
 
 | Command | Payload | Description |
 |---|---|---|
@@ -754,12 +755,12 @@ curl http://localhost:8080/api/v1/glue   # every helper; timers have device_type
 
 ```bash
 # Start a 10-minute timer
-curl -X PATCH http://localhost:8080/api/v1/devices/timer_garage_close/state \
+curl -X PATCH http://localhost:8080/api/v1/devices/core.timer_garage_close/state \
   -H 'Content-Type: application/json' \
   -d '{"action": "start", "duration_secs": 600}'
 
 # Cancel
-curl -X PATCH http://localhost:8080/api/v1/devices/timer_garage_close/state \
+curl -X PATCH http://localhost:8080/api/v1/devices/core.timer_garage_close/state \
   -H 'Content-Type: application/json' \
   -d '{"action": "cancel"}'
 ```
@@ -785,12 +786,12 @@ curl -X PATCH http://localhost:8080/api/v1/devices/timer_garage_close/state \
 # Trigger when the timer fires
 [trigger]
 type      = "device_state_changed"
-device_id = "timer_garage_close"
+device_id = "core.timer_garage_close"
 attribute = "state"
 
 [[conditions]]
 type      = "device_state"
-device_id = "timer_garage_close"
+device_id = "core.timer_garage_close"
 attribute = "state"
 op        = "eq"
 value     = "finished"
@@ -798,7 +799,7 @@ value     = "finished"
 # Start the timer from an action (duration_secs is required)
 [[actions]]
 type      = "set_device_state"
-device_id = "timer_garage_close"
+device_id = "core.timer_garage_close"
 
 [actions.state]
 action        = "start"
@@ -813,17 +814,18 @@ label         = "Garage OH1 auto-close"
 Software-only on/off switches — useful as flags and guards in automation logic
 (e.g., "auto-close enabled", "vacation mode", "guest mode").
 A switch is a helper (`plugin_id = "core.glue"`, `device_type = "switch"`).
-Device IDs are always prefixed `switch_`.
+Device ids are `core.switch_<name>`.
 
 #### Create
 
 ```bash
 curl -X POST http://localhost:8080/api/v1/glue \
   -H 'Content-Type: application/json' \
-  -d '{"type": "switch", "id": "auto_garage_door", "name": "Auto Garage Door"}'
+  -d '{"type": "switch", "id": "core.switch_auto_garage_door", "name": "Auto Garage Door"}'
 ```
 
-`id` becomes the suffix: `"auto_garage_door"` → `device_id = "switch_auto_garage_door"`.
+`id` is the device id in full; anything else is refused (400). The response is
+the new device, its id in `device_id`.
 
 #### List
 
@@ -831,7 +833,7 @@ curl -X POST http://localhost:8080/api/v1/glue \
 curl http://localhost:8080/api/v1/glue   # every helper; switches have device_type "switch"
 ```
 
-#### Commands (`PATCH /api/v1/devices/switch_{id}/state`)
+#### Commands (`PATCH /api/v1/devices/core.switch_{name}/state`)
 
 | Command | Payload | Description |
 |---|---|---|
@@ -841,12 +843,12 @@ curl http://localhost:8080/api/v1/glue   # every helper; switches have device_ty
 
 ```bash
 # Turn on
-curl -X PATCH http://localhost:8080/api/v1/devices/switch_auto_garage_door/state \
+curl -X PATCH http://localhost:8080/api/v1/devices/core.switch_auto_garage_door/state \
   -H 'Content-Type: application/json' \
   -d '{"on": true}'
 
 # Turn off
-curl -X PATCH http://localhost:8080/api/v1/devices/switch_auto_garage_door/state \
+curl -X PATCH http://localhost:8080/api/v1/devices/core.switch_auto_garage_door/state \
   -H 'Content-Type: application/json' \
   -d '{"on": false}'
 ```
@@ -863,13 +865,13 @@ curl -X PATCH http://localhost:8080/api/v1/devices/switch_auto_garage_door/state
 # Trigger when the switch changes
 [trigger]
 type      = "device_state_changed"
-device_id = "switch_auto_garage_door"
+device_id = "core.switch_auto_garage_door"
 attribute = "on"
 
 # Condition: switch must be on
 [[conditions]]
 type      = "device_state"
-device_id = "switch_auto_garage_door"
+device_id = "core.switch_auto_garage_door"
 attribute = "on"
 op        = "eq"
 value     = true
@@ -877,7 +879,7 @@ value     = true
 # Action: turn the switch on
 [[actions]]
 type      = "set_device_state"
-device_id = "switch_auto_garage_door"
+device_id = "core.switch_auto_garage_door"
 
 [actions.state]
 on = true
@@ -888,13 +890,13 @@ on = true
 ### Modes (`core.mode`)
 
 Named boolean modes driven by solar events or user control.
-Device IDs use a `mode_` prefix.
+A mode's id is its device id, `core.mode_<name>`.
 
-`mode_night` is **built-in** — created automatically on first startup, cannot
+`core.mode_night` is **built-in** — created automatically on first startup, cannot
 be deleted. It turns ON at sunset and OFF at sunrise using the lat/lon from
 `homecore.toml`. All other modes must be created explicitly.
 
-#### Built-in: `mode_night`
+#### Built-in: `core.mode_night`
 
 | When | State |
 |---|---|
@@ -910,12 +912,12 @@ Offsets persist across restarts (written back to `config/modes.toml`).
 
 ```bash
 # Turn night mode on 30 minutes before sunset
-curl -X PATCH http://localhost:8080/api/v1/devices/mode_night/state \
+curl -X PATCH http://localhost:8080/api/v1/devices/core.mode_night/state \
   -H 'Content-Type: application/json' \
   -d '{"on_offset_minutes": -30}'
 
 # Turn night mode off 15 minutes after sunrise
-curl -X PATCH http://localhost:8080/api/v1/devices/mode_night/state \
+curl -X PATCH http://localhost:8080/api/v1/devices/core.mode_night/state \
   -H 'Content-Type: application/json' \
   -d '{"off_offset_minutes": 15}'
 ```
@@ -944,7 +946,7 @@ applied. Useful for verifying the schedule is what you expect.
 # Passes only while night mode is active (after sunset, before sunrise)
 [[conditions]]
 type      = "device_state"
-device_id = "mode_night"
+device_id = "core.mode_night"
 attribute = "on"
 op        = "eq"
 value     = true
@@ -954,7 +956,7 @@ value     = true
 # Passes only while it is daytime (after sunrise, before sunset)
 [[conditions]]
 type      = "device_state"
-device_id = "mode_night"
+device_id = "core.mode_night"
 attribute = "on"
 op        = "eq"
 value     = false
@@ -963,10 +965,10 @@ value     = false
 #### Rule trigger: fire at mode change
 
 ```toml
-# Trigger whenever mode_night turns on or off
+# Trigger whenever core.mode_night turns on or off
 [trigger]
 type      = "device_state_changed"
-device_id = "mode_night"
+device_id = "core.mode_night"
 attribute = "on"
 ```
 
@@ -976,12 +978,12 @@ Add a condition on the same attribute to restrict to one direction:
 # Fires only when night mode becomes active (sunset)
 [trigger]
 type      = "device_state_changed"
-device_id = "mode_night"
+device_id = "core.mode_night"
 attribute = "on"
 
 [[conditions]]
 type      = "device_state"
-device_id = "mode_night"
+device_id = "core.mode_night"
 attribute = "on"
 op        = "eq"
 value     = true
@@ -995,19 +997,19 @@ name = "Porch Light — Night On"
 
 [trigger]
 type      = "device_state_changed"
-device_id = "mode_night"
+device_id = "core.mode_night"
 attribute = "on"
 
 [[conditions]]
 type      = "device_state"
-device_id = "mode_night"
+device_id = "core.mode_night"
 attribute = "on"
 op        = "eq"
 value     = true
 
 [[actions]]
 type      = "set_device_state"
-device_id = "switch_porch_light"
+device_id = "core.switch_porch_light"
 [actions.state]
 on = true
 ```
@@ -1018,19 +1020,19 @@ name = "Porch Light — Day Off"
 
 [trigger]
 type      = "device_state_changed"
-device_id = "mode_night"
+device_id = "core.mode_night"
 attribute = "on"
 
 [[conditions]]
 type      = "device_state"
-device_id = "mode_night"
+device_id = "core.mode_night"
 attribute = "on"
 op        = "eq"
 value     = false
 
 [[actions]]
 type      = "set_device_state"
-device_id = "switch_porch_light"
+device_id = "core.switch_porch_light"
 [actions.state]
 on = false
 ```
@@ -1041,26 +1043,27 @@ on = false
 # Create a manual mode (user/rule controlled only)
 curl -X POST http://localhost:8080/api/v1/modes \
   -H 'Content-Type: application/json' \
-  -d '{"id": "mode_away", "name": "Away Mode", "kind": "manual"}'
+  -d '{"id": "core.mode_away", "name": "Away Mode", "kind": "manual"}'
 ```
 
-`id` must start with `mode_`. The new entry is appended to `config/modes.toml`
+`id` must be `core.mode_<name>` (anything else is refused, 400); the
+response is the new mode, its id in `id`. The new entry is appended to `config/modes.toml`
 and hot-reloaded automatically.
 
 #### List / inspect modes
 
 ```bash
 curl http://localhost:8080/api/v1/modes
-curl http://localhost:8080/api/v1/modes/mode_night
+curl http://localhost:8080/api/v1/modes/core.mode_night
 ```
 
 #### Delete a mode
 
 ```bash
-curl -X DELETE http://localhost:8080/api/v1/modes/mode_away
+curl -X DELETE http://localhost:8080/api/v1/modes/core.mode_away
 ```
 
-`mode_night` cannot be deleted (returns 400). Deleting a mode removes it from
+`core.mode_night` cannot be deleted (returns 400). Deleting a mode removes it from
 `modes.toml` and cleans up its device record from the state store.
 
 ---

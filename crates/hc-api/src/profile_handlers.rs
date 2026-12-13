@@ -42,9 +42,9 @@ fn admin_profiles(state: &AppState, claims: &Claims) -> Result<Arc<ProfileSet>, 
 }
 
 /// Which loaded profile a device belongs to: the one it came through this
-/// session, else the one whose prefix its ID starts with (the longest).
-/// Only devices no plugin owns: a profile device is filed under its prefix
-/// word (`tasmota`), never `plugin.…` or `core.…`.
+/// session, else the one whose instance its id is in (`tasmota.x`). Only
+/// devices no plugin owns: a profile device is filed under its instance
+/// (`tasmota`), never `plugin.…` or `core.…`.
 fn profile_for(set: &ProfileSet, files: &[ProfileFileStatus], d: &DeviceState) -> Option<String> {
     if d.plugin_id.starts_with("plugin.") || d.plugin_id.starts_with("core.") {
         return None;
@@ -52,12 +52,11 @@ fn profile_for(set: &ProfileSet, files: &[ProfileFileStatus], d: &DeviceState) -
     if let Some(p) = set.profile_of(&d.device_id) {
         return Some(p.to_string());
     }
+    let instance = hc_types::device_id::owning_instance(&d.device_id)?;
     files
         .iter()
-        .filter_map(|f| Some((f.name.as_deref()?, f.prefix.as_deref()?)))
-        .filter(|(_, prefix)| !prefix.is_empty() && d.device_id.starts_with(prefix))
-        .max_by_key(|(_, prefix)| prefix.len())
-        .map(|(name, _)| name.to_string())
+        .find(|f| f.instance.as_deref() == Some(instance))
+        .and_then(|f| f.name.clone())
 }
 
 /// `GET /mqtt`
@@ -585,7 +584,7 @@ async fn push_off(s: &AppState, logins: &crate::mqtt_logins::DeviceLogins, user:
 pub async fn device_profile(
     State(s): State<AppState>,
     AuthUser(claims): AuthUser,
-    Path(id): Path<String>,
+    crate::handlers::DeviceIdPath(id): crate::handlers::DeviceIdPath,
 ) -> Response {
     let set = match admin_profiles(&s, &claims) {
         Ok(p) => p,
@@ -631,12 +630,12 @@ pub async fn take_shipped(
 mod tests {
     use super::*;
 
-    fn status(name: &str, prefix: &str) -> ProfileFileStatus {
+    fn status(name: &str) -> ProfileFileStatus {
         ProfileFileStatus {
             file: format!("{name}.toml"),
             name: Some(name.into()),
             description: None,
-            prefix: Some(prefix.into()),
+            instance: Some(name.into()),
             shipped: true,
             differs_from_shipped: false,
             error: None,
@@ -644,32 +643,30 @@ mod tests {
     }
 
     /// A device belongs to the ecosystem it came through, else the one whose
-    /// prefix it starts with (the longest); a plugin's or core's to none.
+    /// instance it is in; a plugin's or core's to none.
     #[test]
     fn a_device_belongs_to_the_ecosystem_it_comes_in_through() {
         let set = ProfileSet::fixed(None, None);
-        let files = vec![
-            status("shelly-gen1", "shelly_"),
-            status("shelly-plus", "shelly_plus_"),
-        ];
+        let files = vec![status("shelly-gen1"), status("shelly-gen2")];
         let d = |id: &str, plugin: &str| DeviceState::new(id, id, plugin);
         assert_eq!(
-            profile_for(&set, &files, &d("shelly_plus_1", "shelly")).as_deref(),
-            Some("shelly-plus")
+            profile_for(&set, &files, &d("shelly-gen2.sh1_switch_0", "shelly-gen2")).as_deref(),
+            Some("shelly-gen2")
         );
         assert_eq!(
-            profile_for(&set, &files, &d("shelly_abc", "shelly")).as_deref(),
+            profile_for(&set, &files, &d("shelly-gen1.abc_relay0", "shelly-gen1")).as_deref(),
             Some("shelly-gen1")
         );
-        set.came_through("shelly_plus_2", &std::sync::Arc::from("shelly-gen1"));
+        set.came_through("shelly-gen2.x", &std::sync::Arc::from("shelly-gen1"));
         assert_eq!(
-            profile_for(&set, &files, &d("shelly_plus_2", "shelly")).as_deref(),
+            profile_for(&set, &files, &d("shelly-gen2.x", "shelly-gen2")).as_deref(),
             Some("shelly-gen1")
         );
         assert_eq!(
-            profile_for(&set, &files, &d("shelly_x", "plugin.shelly")),
+            profile_for(&set, &files, &d("shelly-gen1.x", "plugin.shelly")),
             None
         );
-        assert_eq!(profile_for(&set, &files, &d("hue_1", "hue")), None);
+        assert_eq!(profile_for(&set, &files, &d("hue.1", "hue")), None);
+        assert_eq!(profile_for(&set, &files, &d("tasmota.1", "tasmota")), None);
     }
 }

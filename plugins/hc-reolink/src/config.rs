@@ -308,10 +308,8 @@ fn default_siren_times() -> u32 {
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct HostEntry {
-    /// Names the address in alerts and status. TRANSITION(plugin-identity):
-    /// cameras' ids used to be made from it (`reolink_<id>[_<n>]`); that
-    /// old id is sent as each camera's previous id, so keep it until this
-    /// version has run once. Their ids now come from serial numbers. Left
+    /// Names the address in alerts and status; cameras' ids come from their
+    /// serial numbers, not from this. Left
     /// out (a row added in the form), it's made from the name, else the
     /// address.
     #[serde(default)]

@@ -1,7 +1,6 @@
 //! What the plugin remembers across restarts that its settings do not say:
-//! Pico layouts learned from presses, and (until the transition layer goes)
-//! each scene's old device id. A small JSON file beside the config, like the published
-//! device ids; losing it costs nothing worse than a re-learn.
+//! Pico layouts learned from presses. A small JSON file beside the config,
+//! like the published device ids; losing it costs nothing worse than a re-learn.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -11,12 +10,6 @@ use tracing::warn;
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Memory {
-    /// TRANSITION(plugin-identity): `bridge_id:button` → the scene's device
-    /// id from before ids carried their instance (`caseta_scene_sonos_play`),
-    /// kept only to send as `previous_id`. A scene's id is now its button, so
-    /// nothing else needs it; it goes with the transition layer.
-    #[serde(default)]
-    pub scene_ids: BTreeMap<String, String>,
     /// Pico local id (its integration ID, `"9"`) → the buttons a press showed
     /// it has.
     #[serde(default)]
@@ -70,29 +63,6 @@ impl Memory {
         }
     }
 
-    /// TRANSITION(plugin-identity): learned layouts kept under a Pico's old
-    /// device id (`caseta_9`, from before ids carried their instance) moved to
-    /// its local id (`9`). A layout already under the new key wins. Any
-    /// Pico's, configured now or not. True when something moved, so the
-    /// caller saves the file. Goes with the transition layer.
-    pub fn migrate_old_ids(&mut self) -> bool {
-        let old: Vec<(String, String)> = self
-            .learned_buttons
-            .keys()
-            .filter_map(|k| {
-                // Exactly the old formula, `caseta_{integration_id}`.
-                let n = k.strip_prefix("caseta_")?.parse::<u32>().ok()?;
-                (format!("caseta_{n}") == *k).then(|| (k.clone(), n.to_string()))
-            })
-            .collect();
-        for (old_key, new_key) in &old {
-            if let Some(l) = self.learned_buttons.remove(old_key) {
-                self.learned_buttons.entry(new_key.clone()).or_insert(l);
-            }
-        }
-        !old.is_empty()
-    }
-
     /// The learned layout for a Pico configured with `configured`, if one
     /// still applies.
     pub fn learned_for(&self, local_id: &str, configured: &[u32]) -> Option<Vec<u32>> {
@@ -118,8 +88,6 @@ mod tests {
         assert_eq!(Memory::load(&path), Memory::default());
 
         let mut m = Memory::default();
-        m.scene_ids
-            .insert("1:3".into(), "caseta_scene_sonos_play".into());
         m.learned_buttons.insert(
             "9".into(),
             Learned {
@@ -151,36 +119,20 @@ mod tests {
         assert_eq!(m.learned_for("6", &[]), None);
     }
 
-    /// TRANSITION(plugin-identity): a file written before ids carried their
-    /// instance: learned layouts move from the old device ids to the local
-    /// ids, once; one already under the new key wins; the scenes' old ids
-    /// stay as they are, for `previous_id`.
+    /// A file written by 0.3.x still loads: its `scene_ids` (the scenes' old
+    /// device ids) are no longer read and go at the next save; layouts are
+    /// read by local id only.
     #[test]
-    fn old_ids_in_the_file_move_to_local_ids() {
+    fn a_file_with_the_old_scene_ids_still_loads() {
         let text = r#"{
             "scene_ids": { "1:3": "caseta_scene_sonos_play" },
             "learned_buttons": {
-                "caseta_9": { "buttons": [8, 9, 10, 11], "over": [] },
-                "caseta_6": { "buttons": [2, 4], "over": [] },
-                "6": { "buttons": [2, 3, 4], "over": [] },
-                "caseta_09": { "buttons": [1], "over": [] }
+                "9": { "buttons": [8, 9, 10, 11], "over": [] }
             }
         }"#;
-        let mut m: Memory = serde_json::from_str(text).unwrap();
-        assert!(m.migrate_old_ids());
+        let m: Memory = serde_json::from_str(text).unwrap();
         assert_eq!(m.learned_for("9", &[]), Some(vec![8, 9, 10, 11]));
-        assert_eq!(
-            m.learned_for("6", &[]),
-            Some(vec![2, 3, 4]),
-            "the newer one wins"
-        );
-        assert!(!m.learned_buttons.contains_key("caseta_9"));
-        assert!(!m.learned_buttons.contains_key("caseta_6"));
-        assert!(
-            m.learned_buttons.contains_key("caseta_09"),
-            "not the old formula, left alone"
-        );
-        assert_eq!(m.scene_ids["1:3"], "caseta_scene_sonos_play");
-        assert!(!m.migrate_old_ids(), "once: nothing left to move");
+        let saved = serde_json::to_value(&m).unwrap();
+        assert!(saved.get("scene_ids").is_none(), "{saved}");
     }
 }

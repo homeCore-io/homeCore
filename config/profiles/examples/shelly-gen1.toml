@@ -14,24 +14,24 @@
 #
 # ─── homeCore Device IDs ──────────────────────────────────────────────────────
 #   Relay channels (single and multi-relay):
-#     shellies/{device}/relay/N  →  shelly_{device}_relay{N}
+#     shellies/{device}/relay/N  →  shelly-gen1.{device}_relay{N}
 #   Roller/cover channels:
-#     shellies/{device}/roller/N →  shelly_{device}_roller{N}
+#     shellies/{device}/roller/N →  shelly-gen1.{device}_roller{N}
 #   Dimmer and bulb channels:
-#     shellies/{device}/light/N  →  shelly_{device}_light{N}
+#     shellies/{device}/light/N  →  shelly-gen1.{device}_light{N}
 #   RGBW2 color mode:
-#     shellies/{device}/color/N  →  shelly_{device}_color{N}
+#     shellies/{device}/color/N  →  shelly-gen1.{device}_color{N}
 #   Sensors (HT, DW, Flood, Smoke, Motion — one device per box):
-#     shellies/{device}/sensor/* →  shelly_{device}
+#     shellies/{device}/sensor/* →  shelly-gen1.{device}
 #   Input lines (Button1, i3, etc.):
-#     shellies/{device}/input/N  →  shelly_{device}_input{N}
+#     shellies/{device}/input/N  →  shelly-gen1.{device}_input{N}
 #   Energy meter phases (EM, 3EM):
-#     shellies/{device}/emeter/N →  shelly_{device}_em{N}
+#     shellies/{device}/emeter/N →  shelly-gen1.{device}_em{N}
 #   Gas valve (controllable part of gas sensor):
-#     shellies/{device}/valve/*  →  shelly_{device}_valve
+#     shellies/{device}/valve/*  →  shelly-gen1.{device}_valve
 #   TRV thermostat:
-#     shellies/{device}/thermostat* →  shelly_{device}_trv
-#   Availability:          shelly_{device}
+#     shellies/{device}/thermostat* →  shelly-gen1.{device}_trv
+#   Availability:          shelly-gen1.{device}
 #
 # ─── Command payloads ─────────────────────────────────────────────────────────
 #   Relay:    {"on": true}  or  {"on": false}
@@ -57,7 +57,6 @@
 [ecosystem]
 name        = "shelly-gen1"
 description = "Shelly Gen1 devices (original firmware, shellies/ prefix)"
-prefix      = "shelly_"
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -71,7 +70,7 @@ prefix      = "shelly_"
 # {relay} captures the relay index (0, 1, 2, 3).
 [[ecosystem.state_topics]]
 pattern     = "shellies/{device}/relay/{relay}"
-device_id   = "shelly_{device}_relay{relay}"
+device_id   = "{device}_relay{relay}"
 attribute   = "on"
 device_type = "switch"
 
@@ -83,7 +82,7 @@ device_type = "switch"
 # Payload: float (Watts)
 [[ecosystem.state_topics]]
 pattern   = "shellies/{device}/relay/{relay}/power"
-device_id = "shelly_{device}_relay{relay}"
+device_id = "{device}_relay{relay}"
 attribute = "power_w"
 
   [ecosystem.state_topics.coerce]
@@ -93,7 +92,7 @@ attribute = "power_w"
 # Relay cumulative energy (Watt-minutes, resets on reboot)
 [[ecosystem.state_topics]]
 pattern   = "shellies/{device}/relay/{relay}/energy"
-device_id = "shelly_{device}_relay{relay}"
+device_id = "{device}_relay{relay}"
 attribute = "energy_wmin"
 
   [ecosystem.state_topics.coerce]
@@ -104,7 +103,7 @@ attribute = "energy_wmin"
 # Payload: float (°C)
 [[ecosystem.state_topics]]
 pattern   = "shellies/{device}/temperature"
-device_id = "shelly_{device}_relay0"   # associate with the primary relay device
+device_id = "{device}_relay0"   # associate with the primary relay device
 attribute = "device_temperature_c"
 
   [ecosystem.state_topics.coerce]
@@ -115,7 +114,7 @@ attribute = "device_temperature_c"
 # Payload: "0" (normal) | "1" (overtemperature shutdown)
 [[ecosystem.state_topics]]
 pattern   = "shellies/{device}/overtemperature"
-device_id = "shelly_{device}_relay0"
+device_id = "{device}_relay0"
 attribute = "overtemperature"
 
   [ecosystem.state_topics.coerce]
@@ -129,7 +128,7 @@ attribute = "overtemperature"
 # Shelly accepts "on", "off", "toggle" (all case-insensitive).
 
 [[ecosystem.cmd_topics]]
-source    = "homecore/devices/shelly_{device}_relay0/cmd"
+source    = "homecore/devices/shelly-gen1/{device}_relay0/cmd"
 target    = "shellies/{device}/relay/0/command"
 attribute = "on"
 
@@ -137,7 +136,7 @@ attribute = "on"
   on = "bool_to_onoff"    # true → "ON", false → "OFF"
 
 [[ecosystem.cmd_topics]]
-source    = "homecore/devices/shelly_{device}_relay1/cmd"
+source    = "homecore/devices/shelly-gen1/{device}_relay1/cmd"
 target    = "shellies/{device}/relay/1/command"
 attribute = "on"
 
@@ -145,7 +144,7 @@ attribute = "on"
   on = "bool_to_onoff"
 
 [[ecosystem.cmd_topics]]
-source    = "homecore/devices/shelly_{device}_relay2/cmd"
+source    = "homecore/devices/shelly-gen1/{device}_relay2/cmd"
 target    = "shellies/{device}/relay/2/command"
 attribute = "on"
 
@@ -153,7 +152,7 @@ attribute = "on"
   on = "bool_to_onoff"
 
 [[ecosystem.cmd_topics]]
-source    = "homecore/devices/shelly_{device}_relay3/cmd"
+source    = "homecore/devices/shelly-gen1/{device}_relay3/cmd"
 target    = "shellies/{device}/relay/3/command"
 attribute = "on"
 
@@ -164,14 +163,14 @@ attribute = "on"
 # ═══════════════════════════════════════════════════════════════════════════════
 # SECTION 2 — ROLLER / COVER DEVICES
 # Models: Shelly 2 (SHSW-21), Shelly 2.5 (SHSW-25) in roller mode
-# Device IDs: shelly_{device}_roller{roller}
+# Device IDs: shelly-gen1.{device}_roller{roller}
 # ═══════════════════════════════════════════════════════════════════════════════
 
 # Roller movement state
 # Payload: "open" | "close" | "stop"
 [[ecosystem.state_topics]]
 pattern     = "shellies/{device}/roller/{roller}"
-device_id   = "shelly_{device}_roller{roller}"
+device_id   = "{device}_roller{roller}"
 attribute   = "state"
 device_type = "cover"
 # "state" is passed through as-is (string)
@@ -181,7 +180,7 @@ device_type = "cover"
 # Payload: integer 0–100 (% open). Only published after calibration.
 [[ecosystem.state_topics]]
 pattern   = "shellies/{device}/roller/{roller}/pos"
-device_id = "shelly_{device}_roller{roller}"
+device_id = "{device}_roller{roller}"
 attribute = "position"
 
   [ecosystem.state_topics.coerce]
@@ -191,7 +190,7 @@ attribute = "position"
 # Roller instantaneous power (2.5 only)
 [[ecosystem.state_topics]]
 pattern   = "shellies/{device}/roller/{roller}/power"
-device_id = "shelly_{device}_roller{roller}"
+device_id = "{device}_roller{roller}"
 attribute = "power_w"
 
   [ecosystem.state_topics.coerce]
@@ -204,7 +203,7 @@ attribute = "power_w"
 # Router extracts the "state" attribute and publishes its string value.
 
 [[ecosystem.cmd_topics]]
-source    = "homecore/devices/shelly_{device}_roller0/cmd"
+source    = "homecore/devices/shelly-gen1/{device}_roller0/cmd"
 target    = "shellies/{device}/roller/0/command"
 attribute = "state"
 
@@ -213,7 +212,7 @@ attribute = "state"
 # SECTION 3 — DIMMER AND WHITE BULB DEVICES
 # Models: Dimmer 1 (SHDM-1), Dimmer 2 (SHDM-2), Bulb RGBW in white mode,
 #         Duo (SHBDUO-1), Vintage (SHVIN-1)
-# Device IDs: shelly_{device}_light{light}
+# Device IDs: shelly-gen1.{device}_light{light}
 #
 # Status payload (Dimmer): {"ison":true,"brightness":75,"source":"..."}
 # Status payload (Duo):    {"ison":true,"brightness":75,"temp":4750}
@@ -222,7 +221,7 @@ attribute = "state"
 
 [[ecosystem.state_topics]]
 pattern   = "shellies/{device}/light/{light}"
-device_id = "shelly_{device}_light{light}"
+device_id = "{device}_light{light}"
 
   [ecosystem.state_topics.field_map]
   ison       = "on"            # JSON bool — no coercion needed
@@ -233,7 +232,7 @@ device_id = "shelly_{device}_light{light}"
 # Dimmer / metered bulb instantaneous power
 [[ecosystem.state_topics]]
 pattern   = "shellies/{device}/light/{light}/power"
-device_id = "shelly_{device}_light{light}"
+device_id = "{device}_light{light}"
 attribute = "power_w"
 
   [ecosystem.state_topics.coerce]
@@ -249,7 +248,7 @@ attribute = "power_w"
 # applies bool_to_onoff for turn.
 
 [[ecosystem.cmd_topics]]
-source    = "homecore/devices/shelly_{device}_light0/cmd"
+source    = "homecore/devices/shelly-gen1/{device}_light0/cmd"
 target    = "shellies/{device}/light/0/set"
 
   [ecosystem.cmd_topics.field_map]
@@ -261,7 +260,7 @@ target    = "shellies/{device}/light/0/set"
   turn = "bool_to_onoff"      # true → "ON", false → "OFF"
 
 [[ecosystem.cmd_topics]]
-source    = "homecore/devices/shelly_{device}_light1/cmd"
+source    = "homecore/devices/shelly-gen1/{device}_light1/cmd"
 target    = "shellies/{device}/light/1/set"
 
   [ecosystem.cmd_topics.field_map]
@@ -276,7 +275,7 @@ target    = "shellies/{device}/light/1/set"
 # ═══════════════════════════════════════════════════════════════════════════════
 # SECTION 4 — RGBW2 COLOR MODE
 # Model: Shelly RGBW2 (SHRGBW2) in color mode, Shelly Bulb RGBW (SHBLB-1)
-# Device IDs: shelly_{device}_color{color}
+# Device IDs: shelly-gen1.{device}_color{color}
 #
 # Status payload:
 #   {"ison":true,"mode":"color","red":255,"green":0,"blue":128,
@@ -286,7 +285,7 @@ target    = "shellies/{device}/light/1/set"
 
 [[ecosystem.state_topics]]
 pattern   = "shellies/{device}/color/{color}"
-device_id = "shelly_{device}_color{color}"
+device_id = "{device}_color{color}"
 
   [ecosystem.state_topics.field_map]
   ison  = "on"
@@ -304,7 +303,7 @@ device_id = "shelly_{device}_color{color}"
 # Router renames on→ison, brightness_pct→gain.
 
 [[ecosystem.cmd_topics]]
-source    = "homecore/devices/shelly_{device}_color0/cmd"
+source    = "homecore/devices/shelly-gen1/{device}_color0/cmd"
 target    = "shellies/{device}/color/0/set"
 
   [ecosystem.cmd_topics.field_map]
@@ -321,7 +320,7 @@ target    = "shellies/{device}/color/0/set"
 # Models: HT (SHHT-1), Door/Window 1 (SHDW-1), Door/Window 2 (SHDW-2),
 #         Flood (SHWT-1), Smoke (SHSM-01), Motion (SHMOS-01/02),
 #         Gas (SHGS-1)
-# All sensors from one physical device map to: shelly_{device}
+# All sensors from one physical device map to: shelly-gen1.{device}
 # ═══════════════════════════════════════════════════════════════════════════════
 
 # Temperature — HT, Door/Window 2, Motion 2
@@ -437,14 +436,14 @@ attribute = "gas_status"
 # ═══════════════════════════════════════════════════════════════════════════════
 # SECTION 6 — GAS SENSOR VALVE (controllable)
 # Model: Shelly Gas (SHGS-1)
-# Valve device ID: shelly_{device}_valve   (separate from the sensor device)
+# Valve device ID: shelly-gen1.{device}_valve   (separate from the sensor device)
 # ═══════════════════════════════════════════════════════════════════════════════
 
 # Valve state
 # Payload: "open" | "closed"
 [[ecosystem.state_topics]]
 pattern   = "shellies/{device}/valve/0/state"
-device_id = "shelly_{device}_valve"
+device_id = "{device}_valve"
 attribute = "valve_state"
 # Passed through as string: "open" or "closed"
 
@@ -455,7 +454,7 @@ attribute = "valve_state"
 # Separate device_id (_valve) avoids conflict with the sensor cmd pattern.
 
 [[ecosystem.cmd_topics]]
-source    = "homecore/devices/shelly_{device}_valve/cmd"
+source    = "homecore/devices/shelly-gen1/{device}_valve/cmd"
 target    = "shellies/{device}/valve/0/command"
 attribute = "valve_state"    # extracts scalar value → publishes "open" or "close"
 
@@ -464,14 +463,14 @@ attribute = "valve_state"    # extracts scalar value → publishes "open" or "cl
 # SECTION 7 — ENERGY METERS
 # Models: Shelly EM (SHEM), Shelly 3EM (SHEM-3)
 # Note: EM/3EM also have a relay covered in Section 1.
-# Device IDs: shelly_{device}_em{phase}
+# Device IDs: shelly-gen1.{device}_em{phase}
 # ═══════════════════════════════════════════════════════════════════════════════
 
 # Per-phase instantaneous power
 # Payload: float (Watts)
 [[ecosystem.state_topics]]
 pattern   = "shellies/{device}/emeter/{phase}/power"
-device_id = "shelly_{device}_em{phase}"
+device_id = "{device}_em{phase}"
 attribute = "power_w"
 
   [ecosystem.state_topics.coerce]
@@ -482,7 +481,7 @@ attribute = "power_w"
 # Payload: float (VAr)
 [[ecosystem.state_topics]]
 pattern   = "shellies/{device}/emeter/{phase}/reactive_power"
-device_id = "shelly_{device}_em{phase}"
+device_id = "{device}_em{phase}"
 attribute = "reactive_power_var"
 
   [ecosystem.state_topics.coerce]
@@ -493,7 +492,7 @@ attribute = "reactive_power_var"
 # Payload: float (V)
 [[ecosystem.state_topics]]
 pattern   = "shellies/{device}/emeter/{phase}/voltage"
-device_id = "shelly_{device}_em{phase}"
+device_id = "{device}_em{phase}"
 attribute = "voltage"
 
   [ecosystem.state_topics.coerce]
@@ -504,7 +503,7 @@ attribute = "voltage"
 # Payload: float (A)
 [[ecosystem.state_topics]]
 pattern   = "shellies/{device}/emeter/{phase}/current"
-device_id = "shelly_{device}_em{phase}"
+device_id = "{device}_em{phase}"
 attribute = "current_a"
 
   [ecosystem.state_topics.coerce]
@@ -515,7 +514,7 @@ attribute = "current_a"
 # Payload: float (0.0–1.0)
 [[ecosystem.state_topics]]
 pattern   = "shellies/{device}/emeter/{phase}/pf"
-device_id = "shelly_{device}_em{phase}"
+device_id = "{device}_em{phase}"
 attribute = "power_factor"
 
   [ecosystem.state_topics.coerce]
@@ -525,7 +524,7 @@ attribute = "power_factor"
 # Per-phase cumulative energy (Watt-minutes, counter resets on reboot)
 [[ecosystem.state_topics]]
 pattern   = "shellies/{device}/emeter/{phase}/energy"
-device_id = "shelly_{device}_em{phase}"
+device_id = "{device}_em{phase}"
 attribute = "energy_wmin"
 
   [ecosystem.state_topics.coerce]
@@ -536,7 +535,7 @@ attribute = "energy_wmin"
 # Payload: float (Wh)
 [[ecosystem.state_topics]]
 pattern   = "shellies/{device}/emeter/{phase}/total"
-device_id = "shelly_{device}_em{phase}"
+device_id = "{device}_em{phase}"
 attribute = "energy_wh"
 
   [ecosystem.state_topics.coerce]
@@ -547,7 +546,7 @@ attribute = "energy_wh"
 # Payload: float (Watts, sum of phases A+B+C)
 [[ecosystem.state_topics]]
 pattern   = "shellies/{device}/emeter/total_power"
-device_id = "shelly_{device}_em_total"
+device_id = "{device}_em_total"
 attribute = "power_w"
 
   [ecosystem.state_topics.coerce]
@@ -557,7 +556,7 @@ attribute = "power_w"
 # ═══════════════════════════════════════════════════════════════════════════════
 # SECTION 8 — TRV (Thermostatic Radiator Valve)
 # Model: Shelly TRV (SHTRV-01)
-# Device ID: shelly_{device}_trv
+# Device ID: shelly-gen1.{device}_trv
 # The _trv suffix prevents the cmd pattern from matching non-TRV devices
 # (relay/light/cover/switch cmd topics all use more-specific device IDs).
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -566,7 +565,7 @@ attribute = "power_w"
 # Payload: float (°C)
 [[ecosystem.state_topics]]
 pattern   = "shellies/{device}/thermostats/0/temperature"
-device_id = "shelly_{device}_trv"
+device_id = "{device}_trv"
 attribute = "temperature"
 
   [ecosystem.state_topics.coerce]
@@ -577,7 +576,7 @@ attribute = "temperature"
 # Payload: float (°C) — also subscribable to set the target
 [[ecosystem.state_topics]]
 pattern   = "shellies/{device}/thermostats/0/target_t/value"
-device_id = "shelly_{device}_trv"
+device_id = "{device}_trv"
 attribute = "heat_setpoint"
 
   [ecosystem.state_topics.coerce]
@@ -588,7 +587,7 @@ attribute = "heat_setpoint"
 # Payload: integer (0–100 % open)
 [[ecosystem.state_topics]]
 pattern   = "shellies/{device}/thermostats/0/pos"
-device_id = "shelly_{device}_trv"
+device_id = "{device}_trv"
 attribute = "valve_position"
 
   [ecosystem.state_topics.coerce]
@@ -599,7 +598,7 @@ attribute = "valve_position"
 # Payload: "open" | "closed"
 [[ecosystem.state_topics]]
 pattern   = "shellies/{device}/window"
-device_id = "shelly_{device}_trv"
+device_id = "{device}_trv"
 attribute = "window_open"
 
   [ecosystem.state_topics.value_map]
@@ -614,7 +613,7 @@ attribute = "window_open"
 # The _trv suffix in the source ensures only TRV devices match — not relay/light/cover.
 
 [[ecosystem.cmd_topics]]
-source    = "homecore/devices/shelly_{device}_trv/cmd"
+source    = "homecore/devices/shelly-gen1/{device}_trv/cmd"
 target    = "shellies/{device}/thermostats/0/target_t"
 attribute = "heat_setpoint"   # extracts scalar float → publishes to target_t topic
 
@@ -622,14 +621,14 @@ attribute = "heat_setpoint"   # extracts scalar float → publishes to target_t 
 # ═══════════════════════════════════════════════════════════════════════════════
 # SECTION 9 — INPUT / BUTTON STATE (read-only)
 # Models: Button1 (SHBTN-1/2), i3 (SHIX3-1), all devices with input lines
-# Each input line is a separate homeCore device: shelly_{device}_input{input_id}
+# Each input line is a separate homeCore device: shelly-gen1.{device}_input{input_id}
 # ═══════════════════════════════════════════════════════════════════════════════
 
 # Binary input line state
 # Payload: "0" (inactive/open) | "1" (active/closed)
 [[ecosystem.state_topics]]
 pattern   = "shellies/{device}/input/{input_id}"
-device_id = "shelly_{device}_input{input_id}"
+device_id = "{device}_input{input_id}"
 attribute = "on"
 
   [ecosystem.state_topics.coerce]
@@ -642,7 +641,7 @@ attribute = "on"
 # Use a rule triggered on this device's attribute changes for button automations.
 [[ecosystem.state_topics]]
 pattern   = "shellies/{device}/input_event/{input_id}"
-device_id = "shelly_{device}_input{input_id}"
+device_id = "{device}_input{input_id}"
 # No field_map — passes through the full JSON object as device state
 
 
@@ -655,6 +654,6 @@ device_id = "shelly_{device}_input{input_id}"
 [[ecosystem.availability_topics]]
 pattern = "shellies/{device}/online"
 payload = "raw_bool"
-# Creates/updates the physical device shelly_{device} as available/unavailable.
-# Component devices (shelly_{device}_relay0, _light0, etc.) inherit implicit
+# Creates/updates the physical device shelly-gen1.{device} as available/unavailable.
+# Component devices (shelly-gen1.{device}_relay0, _light0, etc.) inherit implicit
 # availability from state updates (last_seen timestamp).

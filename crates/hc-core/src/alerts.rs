@@ -70,6 +70,9 @@ pub struct AlertsHandle {
     automations: Arc<std::sync::OnceLock<Arc<crate::RuleSet>>>,
     /// The house's `[alerts]` channel, once the engine has started.
     notify_channel: Arc<std::sync::OnceLock<Option<String>>>,
+    /// What each config file's last load left out, by file: see
+    /// [`crate::config_problems`].
+    config: Arc<RwLock<BTreeMap<String, Vec<crate::config_problems::ConfigProblem>>>>,
 }
 
 impl Default for AlertsHandle {
@@ -87,6 +90,7 @@ impl Default for AlertsHandle {
             wake,
             automations: Default::default(),
             notify_channel: Default::default(),
+            config: Default::default(),
         }
     }
 }
@@ -340,6 +344,39 @@ impl AlertsHandle {
         self.wake.notify_one();
     }
 
+    /// What loading `file` just left out, replacing what its last load did
+    /// (empty: nothing). Wakes the engine if it changed. See
+    /// [`crate::config_problems`].
+    pub fn set_config_problems(
+        &self,
+        file: &str,
+        problems: Vec<crate::config_problems::ConfigProblem>,
+    ) {
+        let changed = match self.config.write() {
+            Ok(mut c) => {
+                let before = c.get(file).cloned().unwrap_or_default();
+                if problems.is_empty() {
+                    c.remove(file);
+                } else {
+                    c.insert(file.to_string(), problems.clone());
+                }
+                before != problems
+            }
+            Err(_) => false,
+        };
+        if changed {
+            self.wake.notify_one();
+        }
+    }
+
+    /// Every config problem held, by file.
+    pub fn list_config_problems(&self) -> Vec<crate::config_problems::ConfigProblem> {
+        self.config
+            .read()
+            .map(|c| c.values().flatten().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// The time rules changed: work the alerts out again now.
     pub fn rules_changed(&self) {
         self.wake.notify_one();
@@ -573,6 +610,8 @@ async fn run(
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut memory = Memory::default();
+    // Automations a removed device turned off, as of an edit count.
+    let mut off_seen: Option<(u64, Vec<RuleOff>)> = None;
     let mut primed = false;
     loop {
         tokio::select! {
@@ -588,7 +627,9 @@ async fn run(
                     }
                 }
                 Ok(_) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!(missed = n, "Alert engine: fell behind the event bus and missed events; plugin alerts in them were lost (device alerts are re-checked now)");
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                     info!("Alert engine: event bus closed, stopping");
                     return;
@@ -635,8 +676,20 @@ async fn run(
         after.extend(plugins_down(&plugins.down, &before, now));
         after.extend(crate::plugin_health::alerts(&plugins, &before, now));
         after.extend(refusals(&plugins.refused, now));
+        if let Ok(config) = handle.config.read() {
+            after.extend(crate::config_problems::alerts(&config, &before, now));
+        }
         if let Some(automations) = handle.automations.get() {
-            after.extend(automations_off(&automations.read().await, &before, now));
+            // Which automations a removed device turned off changes only when
+            // the automations do: look again only after an edit, not on
+            // every pass (a pass runs after any device report).
+            let edits = automations.edits();
+            if off_seen.as_ref().is_none_or(|(at, _)| *at != edits) {
+                off_seen = Some((edits, rules_off(&automations.read().await)));
+            }
+            if let Some((_, off)) = &off_seen {
+                after.extend(alerts_for_rules_off(off, &before, now));
+            }
         }
         unignored(&mut after, &ignores, now);
         if let Ok(mut acks) = handle.acks.write() {
@@ -1116,33 +1169,60 @@ pub fn refusals(
     out
 }
 
-/// Automations a removed device turned off: each names the device by a
+/// An automation a removed device turned off, and the devices it used.
+#[derive(Debug, Clone)]
+pub struct RuleOff {
+    id: String,
+    name: String,
+    gone: Vec<String>,
+}
+
+/// The automations a removed device or mode turned off: each names it by a
 /// `DELETED:<id>` placeholder (see `hc_api::rule_file_store`) until someone
-/// points it at another device or deletes it, and is off until then. One
-/// alert per automation, kept from when it was first raised.
-pub fn automations_off(
-    rules: &[hc_types::rule::Rule],
-    active: &BTreeMap<String, Alert>,
-    now: DateTime<Utc>,
-) -> BTreeMap<String, Alert> {
-    let mut out = BTreeMap::new();
+/// points it at another or deletes it, and is off until then.
+pub fn rules_off(rules: &[hc_types::rule::Rule]) -> Vec<RuleOff> {
+    let mut out = Vec::new();
     for rule in rules {
         let mut gone: Vec<String> = Vec::new();
-        for r in crate::rule_resolver::device_refs(rule) {
+        let refs = crate::rule_resolver::device_refs(rule)
+            .into_iter()
+            .chain(crate::rule_resolver::mode_refs(rule));
+        for r in refs {
             if let Some(id) = r.strip_prefix(hc_types::alert::DELETED_RULE) {
                 if !gone.iter().any(|g| g == id) {
                     gone.push(id.to_string());
                 }
             }
         }
-        let Some(first) = gone.first().cloned() else {
-            continue;
-        };
-        let which = match gone.as_slice() {
+        if !gone.is_empty() {
+            out.push(RuleOff {
+                id: rule.id.to_string(),
+                name: rule.name.clone(),
+                gone,
+            });
+        }
+    }
+    out
+}
+
+/// One alert per automation in `off`, kept from when it was first raised.
+pub fn alerts_for_rules_off(
+    off: &[RuleOff],
+    active: &BTreeMap<String, Alert>,
+    now: DateTime<Utc>,
+) -> BTreeMap<String, Alert> {
+    let mut out = BTreeMap::new();
+    for rule in off {
+        let which = match rule.gone.as_slice() {
             [one] => format!("{one}, which was removed"),
             many => format!("{}, which were removed", many.join(", ")),
         };
-        let reason = format!("Off: it used {which}. Choose another device for it, or delete it.");
+        let modes = rule
+            .gone
+            .iter()
+            .all(|g| crate::core_ids::is_core_kind(g, crate::mode_manager::MODE_PREFIX));
+        let what = if modes { "mode" } else { "device" };
+        let reason = format!("Off: it used {which}. Choose another {what} for it, or delete it.");
         let id = format!("automation:{}", rule.id);
         out.insert(
             id.clone(),
@@ -1150,7 +1230,7 @@ pub fn automations_off(
                 raised_at: active.get(&id).map(|a| a.raised_at).unwrap_or(now),
                 id,
                 kind: AlertKind::Automation,
-                device_id: first,
+                device_id: rule.gone[0].clone(),
                 rule_id: None,
                 message: format!("{} is off: it used {which}", rule.name),
                 reason,
@@ -1158,13 +1238,23 @@ pub fn automations_off(
                 acknowledged: None,
                 plugin_id: None,
                 topic: None,
-                key: Some(rule.id.to_string()),
+                key: Some(rule.id.clone()),
                 action: None,
                 device_plugin_id: None,
             },
         );
     }
     out
+}
+
+/// Automations a removed device turned off, as alerts: [`rules_off`] then
+/// [`alerts_for_rules_off`].
+pub fn automations_off(
+    rules: &[hc_types::rule::Rule],
+    active: &BTreeMap<String, Alert>,
+    now: DateTime<Utc>,
+) -> BTreeMap<String, Alert> {
+    alerts_for_rules_off(&rules_off(rules), active, now)
 }
 
 /// A plugin's name for a person, from its id: `plugin.wled` → `WLED` would
@@ -1209,6 +1299,73 @@ fn lower_first(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A config file's entry left out is an alert from the engine, sent to
+    /// the house's channel like the other built-in kinds, and cleared when
+    /// a load no longer leaves it out.
+    #[tokio::test]
+    async fn a_config_problem_is_raised_and_cleared_by_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateStore::open(
+            dir.path().join("state.redb").to_str().unwrap(),
+            dir.path().join("history.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let bus = EventBus::new(64);
+        let mut rx = bus.subscribe();
+        let handle = AlertsHandle::new();
+        spawn(
+            bus.clone(),
+            state,
+            handle.clone(),
+            None,
+            AlertNotify::default(),
+        );
+        let problem = crate::config_problems::ConfigProblem {
+            file: "glue.toml".into(),
+            entry: "timer_tea".into(),
+            what: "helper".into(),
+            problem: "its id is not a timer id".into(),
+            fix: "use core.timer_tea".into(),
+        };
+        handle.set_config_problems("glue.toml", vec![problem]);
+        let raised = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(Event::AlertRaised { alert, .. }) = rx.recv().await {
+                    break alert;
+                }
+            }
+        })
+        .await
+        .expect("raised");
+        assert_eq!(raised.id, "config:glue.toml:timer_tea");
+        assert_eq!(raised.kind, AlertKind::Config);
+        assert_eq!(raised.severity, AlertSeverity::Warning);
+        assert_eq!(
+            raised.message,
+            "glue.toml: helper \"timer_tea\" is left out: its id is not a timer id. \
+             Use core.timer_tea."
+        );
+        assert_eq!(
+            channel_for(&raised, &[], &[], Some("phone"), false),
+            Some("phone"),
+            "notified like the other built-in kinds"
+        );
+        assert_eq!(handle.list().len(), 1);
+
+        handle.set_config_problems("glue.toml", Vec::new());
+        let cleared = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(Event::AlertCleared { alert_id, .. }) = rx.recv().await {
+                    break alert_id;
+                }
+            }
+        })
+        .await
+        .expect("cleared");
+        assert_eq!(cleared, "config:glue.toml:timer_tea");
+    }
 
     #[test]
     fn a_plugin_refused_lately_is_an_alert_until_it_stops() {

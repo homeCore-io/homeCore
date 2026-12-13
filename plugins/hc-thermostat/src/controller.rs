@@ -147,6 +147,15 @@ pub fn attribute_writes(payload: &Value) -> (Option<f64>, Option<&str>) {
     (setpoint, mode)
 }
 
+/// Why `id` can't name a sensor or a switch: another plugin's device is named
+/// by its full id, `<instance>.<local id>` (`yolink.d88b4c01000413df`).
+/// Anything else has no topics, so it would never be heard from or obey.
+pub fn device_id_problem(id: &str) -> Option<String> {
+    hc_types::device_id::split(id).is_none().then(|| {
+        format!("\"{id}\" isn't a device id (<plugin>.<id>, like yolink.d88b4c01000413df)")
+    })
+}
+
 /// The sensor ids a `set_sensors` command names: a list, or one string of
 /// ids separated by commas.
 pub fn sensor_ids_of(v: &Value) -> Option<Vec<String>> {
@@ -671,12 +680,7 @@ impl Controller {
             self.fx.push(Effect::Register(Box::new(t.cfg.clone())));
             self.fx.push(Effect::UnsubscribeOwn(t.device_id.clone()));
         }
-        let mut live = self.own_ids();
-        // TRANSITION(plugin-identity): each thermostat's old id stays live
-        // until its registration (above, sent first) has core rename it; one
-        // whose registration failed is renamed next start, not retired.
-        live.extend(ids.iter().map(|id| crate::config::previous_id(id)));
-        self.fx.push(Effect::Reconcile(live));
+        self.fx.push(Effect::Reconcile(self.own_ids()));
         for id in &ids {
             let observed = self.observed(id);
             let t = self.therms.get_mut(id).expect("listed");
@@ -1692,6 +1696,9 @@ impl Controller {
                     .map(str::to_string);
                 let t = self.therm(id)?;
                 if let Some(ids) = &ids {
+                    if let Some(p) = ids.iter().find_map(|s| device_id_problem(s)) {
+                        return Err(p);
+                    }
                     if ids.iter().any(|s| own.contains(s)) {
                         return Err("a thermostat isn't a sensor".into());
                     }
@@ -1800,6 +1807,9 @@ impl Controller {
         if new.is_empty() {
             self.switch_to(id, String::new(), now);
             return Ok(Outcome::Done { changed: true });
+        }
+        if let Some(p) = device_id_problem(&new) {
+            return Err(p);
         }
         if self.is_ours(&new) {
             return Err("a thermostat can't switch a thermostat".into());
@@ -2009,6 +2019,36 @@ impl Controller {
             ));
         }
         for t in self.therms.values() {
+            // A sensor or switch named in the settings by something that isn't
+            // a device id is never heard from: said, not left to look idle.
+            let bad: Vec<&str> = t
+                .cfg
+                .sensor_device_ids
+                .iter()
+                .chain(std::iter::once(&t.cfg.actuator_device_id).filter(|a| !a.is_empty()))
+                .map(String::as_str)
+                .filter(|id| device_id_problem(id).is_some())
+                .collect();
+            if !bad.is_empty() {
+                n.push(
+                    PluginNotice::warning(
+                        format!("not_a_device_id:{}", t.cfg.id),
+                        format!(
+                            "“{}” names {} in its settings, which {} no device id \
+                             (<plugin>.<id>, like yolink.d88b4c01000413df): it never hears \
+                             from {}.",
+                            t.cfg.name,
+                            bad.iter()
+                                .map(|b| format!("“{b}”"))
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                            if bad.len() == 1 { "is" } else { "are" },
+                            if bad.len() == 1 { "it" } else { "them" },
+                        ),
+                    )
+                    .with_remedy("Choose its sensors and switch again on this page."),
+                );
+            }
             if t.kind() == Kind::Ac && t.cfg.min_on_secs == 0 && t.cfg.min_off_secs == 0 {
                 n.push(
                     PluginNotice::warning(
@@ -2326,20 +2366,20 @@ mod tests {
 [[thermostat]]
 id = "mbr"
 name = "Master Bedroom AC Thermostat"
-sensor_device_ids = ["mbr_temp"]
+sensor_device_ids = ["yolink.mbr_temp"]
 setpoint = 20.0
 hysteresis = 1.0
 mode = "cool"
-actuator_device_id = "mbr_ac"
+actuator_device_id = "zwave.mbr_ac"
 
 [[thermostat]]
 id = "office"
 name = "Office AC Thermostat"
-sensor_device_ids = ["office_temp"]
+sensor_device_ids = ["yolink.office_temp"]
 setpoint = 20.0
 hysteresis = 1.0
 mode = "cool"
-actuator_device_id = "office_ac"
+actuator_device_id = "zwave.office_ac"
 min_on_secs = 300
 min_off_secs = 300
 
@@ -2347,7 +2387,7 @@ min_off_secs = 300
 id = "garage"
 name = "Garage Heater Thermostat"
 kind = "heater"
-sensor_device_ids = ["garage_temp"]
+sensor_device_ids = ["yolink.garage_temp"]
 setpoint = 7.0
 mode = "heat"
 actuator_device_id = "heater"
@@ -2355,10 +2395,10 @@ actuator_device_id = "heater"
 [[thermostat]]
 id = "den"
 name = "Den"
-sensor_device_ids = ["den_temp"]
+sensor_device_ids = ["yolink.den_temp"]
 setpoint = 20.0
 mode = "off"
-actuator_device_id = "den_ac"
+actuator_device_id = "zwave.den_ac"
 "#,
             )
             .unwrap(),
@@ -2423,12 +2463,17 @@ actuator_device_id = "den_ac"
     fn started(room: f64) -> Controller {
         let mut c = house();
         for (s, a) in [
-            ("mbr_temp", "mbr_ac"),
-            ("office_temp", "office_ac"),
-            ("garage_temp", "heater"),
-            ("den_temp", "den_ac"),
+            ("yolink.mbr_temp", "zwave.mbr_ac"),
+            ("yolink.office_temp", "zwave.office_ac"),
+            ("yolink.garage_temp", "heater"),
+            ("yolink.den_temp", "zwave.den_ac"),
         ] {
-            temp(&mut c, s, if s == "garage_temp" { 3.0 } else { room }, 0);
+            temp(
+                &mut c,
+                s,
+                if s == "yolink.garage_temp" { 3.0 } else { room },
+                0,
+            );
             switch(&mut c, a, false, 0);
         }
         c.start(at(0));
@@ -2440,10 +2485,10 @@ actuator_device_id = "den_ac"
     #[test]
     fn nothing_is_sent_before_start_and_off_is_never_switched_at_boot() {
         let mut c = house();
-        temp(&mut c, "mbr_temp", 25.0, 0);
-        switch(&mut c, "mbr_ac", false, 0);
-        switch(&mut c, "den_ac", true, 0);
-        temp(&mut c, "den_temp", 30.0, 0);
+        temp(&mut c, "yolink.mbr_temp", 25.0, 0);
+        switch(&mut c, "zwave.mbr_ac", false, 0);
+        switch(&mut c, "zwave.den_ac", true, 0);
+        temp(&mut c, "yolink.den_temp", 30.0, 0);
         c.on_command(
             "thermostat.mbr",
             &json!({"action": "set_setpoint", "value": 21.0}),
@@ -2456,8 +2501,8 @@ actuator_device_id = "den_ac"
         c.start(at(1));
         let fx = c.take_effects();
         let sent = cmds(&fx);
-        assert!(sent.contains(&("mbr_ac".into(), true)), "{sent:?}");
-        assert!(!sent.iter().any(|(a, _)| a == "den_ac"), "{sent:?}");
+        assert!(sent.contains(&("zwave.mbr_ac".into(), true)), "{sent:?}");
+        assert!(!sent.iter().any(|(a, _)| a == "zwave.den_ac"), "{sent:?}");
         // Registered before anything is published for it.
         let reg = fx
             .iter()
@@ -2478,8 +2523,11 @@ actuator_device_id = "den_ac"
         let mut c = c;
         let fx = c.take_effects();
         let sent = cmds(&fx);
-        assert!(sent.contains(&("mbr_ac".into(), false)), "{sent:?}");
-        assert!(sent.contains(&("office_ac".into(), false)), "{sent:?}");
+        assert!(sent.contains(&("zwave.mbr_ac".into(), false)), "{sent:?}");
+        assert!(
+            sent.contains(&("zwave.office_ac".into(), false)),
+            "{sent:?}"
+        );
     }
 
     /// H1: the reading ages out; with none current the switch is turned off,
@@ -2488,26 +2536,29 @@ actuator_device_id = "den_ac"
     #[test]
     fn a_quiet_sensor_turns_the_switch_off_and_says_so() {
         let mut c = started(25.0);
-        switch(&mut c, "mbr_ac", true, 1);
+        switch(&mut c, "zwave.mbr_ac", true, 1);
         c.take_effects();
         c.tick(at(7000));
-        assert!(sent(&c.take_effects(), "mbr_ac").is_empty());
+        assert!(sent(&c.take_effects(), "zwave.mbr_ac").is_empty());
         c.tick(at(7210));
         let fx = c.take_effects();
-        assert_eq!(sent(&fx, "mbr_ac"), [false]);
+        assert_eq!(sent(&fx, "zwave.mbr_ac"), [false]);
         let s = last_state(&fx, "thermostat.mbr").unwrap();
         assert_eq!(s["sensors_stale"], json!(true));
         assert_eq!(s["reason"], json!("sensors_stale"));
-        assert_eq!(s["sensor_readings"]["mbr_temp"]["stale"], json!(true));
+        assert_eq!(
+            s["sensor_readings"]["yolink.mbr_temp"]["stale"],
+            json!(true)
+        );
         assert_eq!(s["temperature"], Value::Null);
         assert_eq!(
             alert_topics(&fx, "thermostat.mbr").unwrap(),
             ["sensors_stale"]
         );
-        switch(&mut c, "mbr_ac", false, 7215);
-        temp(&mut c, "mbr_temp", 25.0, 7300);
+        switch(&mut c, "zwave.mbr_ac", false, 7215);
+        temp(&mut c, "yolink.mbr_temp", 25.0, 7300);
         let fx = c.take_effects();
-        assert_eq!(sent(&fx, "mbr_ac"), [true]);
+        assert_eq!(sent(&fx, "zwave.mbr_ac"), [true]);
         assert_eq!(
             alert_topics(&fx, "thermostat.mbr").unwrap(),
             Vec::<String>::new()
@@ -2519,21 +2570,24 @@ actuator_device_id = "den_ac"
     fn offline_null_and_impossible_readings_do_not_count() {
         let mut c = started(25.0);
         c.take_effects();
-        c.on_availability("mbr_temp", false, at(10));
+        c.on_availability("yolink.mbr_temp", false, at(10));
         let s = last_state(&c.take_effects(), "thermostat.mbr").unwrap();
         assert_eq!(s["sensors_stale"], json!(true));
-        assert_eq!(s["sensor_readings"]["mbr_temp"]["online"], json!(false));
-        c.on_availability("mbr_temp", true, at(20));
+        assert_eq!(
+            s["sensor_readings"]["yolink.mbr_temp"]["online"],
+            json!(false)
+        );
+        c.on_availability("yolink.mbr_temp", true, at(20));
         assert_eq!(
             last_state(&c.take_effects(), "thermostat.mbr").unwrap()["sensors_stale"],
             json!(false)
         );
-        c.on_state("mbr_temp", &json!({"temperature": null}), at(30));
+        c.on_state("yolink.mbr_temp", &json!({"temperature": null}), at(30));
         assert_eq!(
             last_state(&c.take_effects(), "thermostat.mbr").unwrap()["sensors_stale"],
             json!(true)
         );
-        temp(&mut c, "mbr_temp", 85.0, 40);
+        temp(&mut c, "yolink.mbr_temp", 85.0, 40);
         assert!(last_state(&c.take_effects(), "thermostat.mbr").is_none());
         assert!(c.t("mbr").stale);
     }
@@ -2545,21 +2599,21 @@ actuator_device_id = "den_ac"
         let mut c = started(19.0);
         c.take_effects();
         c.on_schema(
-            "mbr_temp",
+            "yolink.mbr_temp",
             &json!({"attributes": {"temperature": {"kind": "float", "unit": "°F"}}}),
         );
-        temp(&mut c, "mbr_temp", 77.0, 10);
+        temp(&mut c, "yolink.mbr_temp", 77.0, 10);
         let fx = c.take_effects();
-        assert_eq!(sent(&fx, "mbr_ac"), [true]);
+        assert_eq!(sent(&fx, "zwave.mbr_ac"), [true]);
         let s = last_state(&fx, "thermostat.mbr").unwrap();
         assert_eq!(s["temperature"], json!(25.0));
 
         // Back to °C: the same number is read as it is, and is impossible.
         c.on_schema(
-            "mbr_temp",
+            "yolink.mbr_temp",
             &json!({"attributes": {"temperature": {"kind": "float", "unit": "°C"}}}),
         );
-        temp(&mut c, "mbr_temp", 77.0, 20);
+        temp(&mut c, "yolink.mbr_temp", 77.0, 20);
         assert!(last_state(&c.take_effects(), "thermostat.mbr").is_none());
     }
 
@@ -2592,18 +2646,18 @@ actuator_device_id = "den_ac"
         let mut c = house();
         c.on_state(
             "thermostat.mbr",
-            &json!({"sensor_readings": {"mbr_temp": {"temperature": 25.0, "at": "2026-10-21T10:00:00Z"}}}),
+            &json!({"sensor_readings": {"yolink.mbr_temp": {"temperature": 25.0, "at": "2026-10-21T10:00:00Z"}}}),
             at(0),
         );
-        temp(&mut c, "mbr_temp", 25.0, 0);
-        switch(&mut c, "mbr_ac", true, 0);
+        temp(&mut c, "yolink.mbr_temp", 25.0, 0);
+        switch(&mut c, "zwave.mbr_ac", true, 0);
         c.start(at(0));
         let fx = c.take_effects();
         assert_eq!(
             last_state(&fx, "thermostat.mbr").unwrap()["sensors_stale"],
             json!(true)
         );
-        assert!(cmds(&fx).contains(&("mbr_ac".to_string(), false)));
+        assert!(cmds(&fx).contains(&("zwave.mbr_ac".to_string(), false)));
     }
 
     /// H3: a switch that never says it went on is "not responding" after
@@ -2611,11 +2665,11 @@ actuator_device_id = "den_ac"
     #[test]
     fn an_unconfirmed_command_is_retried_and_alerted() {
         let mut c = started(19.0);
-        switch(&mut c, "mbr_ac", false, 1);
+        switch(&mut c, "zwave.mbr_ac", false, 1);
         c.take_effects();
-        temp(&mut c, "mbr_temp", 25.0, 10);
+        temp(&mut c, "yolink.mbr_temp", 25.0, 10);
         let fx = c.take_effects();
-        assert_eq!(sent(&fx, "mbr_ac"), [true]);
+        assert_eq!(sent(&fx, "zwave.mbr_ac"), [true]);
         let s = last_state(&fx, "thermostat.mbr").unwrap();
         assert_eq!(s["actuator_confirmed"], json!(false));
         assert_eq!(
@@ -2624,10 +2678,10 @@ actuator_device_id = "den_ac"
             "not cooling until it says so"
         );
         c.tick(at(30));
-        assert!(sent(&c.take_effects(), "mbr_ac").is_empty());
+        assert!(sent(&c.take_effects(), "zwave.mbr_ac").is_empty());
         c.tick(at(41));
         let fx = c.take_effects();
-        assert_eq!(sent(&fx, "mbr_ac"), [true]);
+        assert_eq!(sent(&fx, "zwave.mbr_ac"), [true]);
         assert_eq!(
             alert_topics(&fx, "thermostat.mbr").unwrap(),
             ["actuator_not_responding"]
@@ -2638,10 +2692,10 @@ actuator_device_id = "den_ac"
         );
         // Next try 60 s later, not 30.
         c.tick(at(80));
-        assert!(sent(&c.take_effects(), "mbr_ac").is_empty());
+        assert!(sent(&c.take_effects(), "zwave.mbr_ac").is_empty());
         c.tick(at(102));
-        assert_eq!(sent(&c.take_effects(), "mbr_ac").len(), 1);
-        switch(&mut c, "mbr_ac", true, 105);
+        assert_eq!(sent(&c.take_effects(), "zwave.mbr_ac").len(), 1);
+        switch(&mut c, "zwave.mbr_ac", true, 105);
         let fx = c.take_effects();
         let s = last_state(&fx, "thermostat.mbr").unwrap();
         assert_eq!(s["actuator_confirmed"], json!(true));
@@ -2656,13 +2710,82 @@ actuator_device_id = "den_ac"
         );
     }
 
+    /// homeCore's own devices are on MQTT like a plugin's: a helper switch
+    /// (`core.switch_*`) as the actuator and a helper number (`core.number_*`)
+    /// as the sensor work as any plugin's would. Their state is core's whole
+    /// retained state on `homecore/devices/core/<local id>/state`; the
+    /// switch's echo confirms the command, so nothing is retried or alerted.
+    #[test]
+    fn homecores_own_switch_and_sensor_drive_a_thermostat() {
+        let mut c = Controller::new(
+            Config::parse(
+                r#"
+[[thermostat]]
+id = "porch"
+name = "Porch Heater"
+kind = "heater"
+sensor_device_ids = ["core.number_porch_temp"]
+sensor_attribute = "value"
+setpoint = 7.0
+mode = "heat"
+actuator_device_id = "core.switch_porch_heat"
+"#,
+            )
+            .unwrap(),
+        );
+        for id in ["core.number_porch_temp", "core.switch_porch_heat"] {
+            assert_eq!(
+                hc_types::device_id::device_topic(id, "state").unwrap(),
+                format!(
+                    "homecore/devices/core/{}/state",
+                    id.trim_start_matches("core.")
+                ),
+                "followed on core's branch"
+            );
+            c.on_availability(id, true, at(0));
+        }
+        // As core publishes them: the whole state, retained.
+        c.on_state_retained(
+            "core.number_porch_temp",
+            &json!({"value": 3.0, "min": -20.0, "max": 40.0, "step": 0.5}),
+            true,
+            at(0),
+        );
+        c.on_state_retained("core.switch_porch_heat", &json!({"on": false}), true, at(0));
+        c.start(at(0));
+        let fx = c.take_effects();
+        assert_eq!(sent(&fx, "core.switch_porch_heat"), [true], "{fx:?}");
+
+        // Core carries the command out and publishes the switch's new state.
+        c.on_state("core.switch_porch_heat", &json!({"on": true}), at(1));
+        let fx = c.take_effects();
+        let s = last_state(&fx, "thermostat.porch").unwrap();
+        assert_eq!(s["actuator_confirmed"], json!(true));
+        assert_eq!(s["hvac_action"], json!("heating"));
+        c.tick(at(60));
+        let fx = c.take_effects();
+        assert!(sent(&fx, "core.switch_porch_heat").is_empty(), "{fx:?}");
+        assert!(
+            c.t("porch").override_until.is_none(),
+            "an echo, not a hand flip"
+        );
+
+        // Warm enough: off, and confirmed the same way.
+        c.on_state("core.number_porch_temp", &json!({"value": 9.0}), at(120));
+        assert_eq!(sent(&c.take_effects(), "core.switch_porch_heat"), [false]);
+        c.on_state("core.switch_porch_heat", &json!({"on": false}), at(121));
+        let s = last_state(&c.take_effects(), "thermostat.porch").unwrap();
+        assert_eq!(s["actuator_confirmed"], json!(true));
+        assert_eq!(s["hvac_action"], json!("idle"));
+    }
+
     /// H3: a switch that goes offline is said at once, and asked again the
     /// moment it is back.
     #[test]
     fn an_offline_switch_is_said_and_asked_again_when_back() {
         let mut c = started(19.0);
-        switch(&mut c, "mbr_ac", false, 1);
-        c.on_availability("mbr_ac", false, at(5));
+        switch(&mut c, "zwave.mbr_ac", false, 1);
+        c.on_availability("zwave.mbr_ac", false, at(5));
         let fx = c.take_effects();
         assert_eq!(
             last_state(&fx, "thermostat.mbr").unwrap()["actuator_online"],
@@ -2672,15 +2795,15 @@ actuator_device_id = "den_ac"
             alert_topics(&fx, "thermostat.mbr").unwrap(),
             ["actuator_not_responding"]
         );
-        temp(&mut c, "mbr_temp", 25.0, 10);
-        assert_eq!(sent(&c.take_effects(), "mbr_ac").len(), 1);
+        temp(&mut c, "yolink.mbr_temp", 25.0, 10);
+        assert_eq!(sent(&c.take_effects(), "zwave.mbr_ac").len(), 1);
         c.tick(at(100));
         assert!(
-            sent(&c.take_effects(), "mbr_ac").is_empty(),
+            sent(&c.take_effects(), "zwave.mbr_ac").is_empty(),
             "not sent into the void"
         );
-        c.on_availability("mbr_ac", true, at(110));
-        assert_eq!(sent(&c.take_effects(), "mbr_ac"), [true]);
+        c.on_availability("zwave.mbr_ac", true, at(110));
+        assert_eq!(sent(&c.take_effects(), "zwave.mbr_ac"), [true]);
     }
 
     /// M1: a hand flip is an override — left alone, said, and over when the
@@ -2688,11 +2811,11 @@ actuator_device_id = "den_ac"
     #[test]
     fn a_hand_flip_is_left_alone_until_the_override_ends() {
         let mut c = started(25.0);
-        switch(&mut c, "mbr_ac", true, 1);
+        switch(&mut c, "zwave.mbr_ac", true, 1);
         c.take_effects();
-        switch(&mut c, "mbr_ac", false, 100);
+        switch(&mut c, "zwave.mbr_ac", false, 100);
         let fx = c.take_effects();
-        assert!(sent(&fx, "mbr_ac").is_empty());
+        assert!(sent(&fx, "zwave.mbr_ac").is_empty());
         let s = last_state(&fx, "thermostat.mbr").unwrap();
         assert_eq!(s["reason"], json!("override"));
         assert_eq!(s["override_until"], json!("2026-10-21T15:01:40Z"));
@@ -2701,33 +2824,33 @@ actuator_device_id = "den_ac"
             ["manual_override"]
         );
         c.tick(at(3000));
-        assert!(sent(&c.take_effects(), "mbr_ac").is_empty());
+        assert!(sent(&c.take_effects(), "zwave.mbr_ac").is_empty());
         c.tick(at(3700));
-        assert_eq!(sent(&c.take_effects(), "mbr_ac"), [true]);
+        assert_eq!(sent(&c.take_effects(), "zwave.mbr_ac"), [true]);
 
         // …or a person changing the target ends it now.
-        switch(&mut c, "mbr_ac", true, 3705);
-        switch(&mut c, "mbr_ac", false, 3800);
+        switch(&mut c, "zwave.mbr_ac", true, 3705);
+        switch(&mut c, "zwave.mbr_ac", false, 3800);
         c.take_effects();
         c.on_command("thermostat.mbr", &json!({"setpoint": 19.5}), at(3810));
-        assert_eq!(sent(&c.take_effects(), "mbr_ac"), [true]);
+        assert_eq!(sent(&c.take_effects(), "zwave.mbr_ac"), [true]);
     }
 
     /// M1: Off sends one OFF and then leaves the switch to the household.
     #[test]
     fn off_sends_one_off_then_hands_off() {
         let mut c = started(25.0);
-        switch(&mut c, "mbr_ac", true, 1);
+        switch(&mut c, "zwave.mbr_ac", true, 1);
         c.take_effects();
         c.on_command("thermostat.mbr", &json!({"hvac_mode": "off"}), at(10));
         let fx = c.take_effects();
-        assert_eq!(sent(&fx, "mbr_ac"), [false]);
+        assert_eq!(sent(&fx, "zwave.mbr_ac"), [false]);
         assert_eq!(results(&fx), vec![("hvac_mode".to_string(), None)]);
-        switch(&mut c, "mbr_ac", false, 11);
-        switch(&mut c, "mbr_ac", true, 200);
+        switch(&mut c, "zwave.mbr_ac", false, 11);
+        switch(&mut c, "zwave.mbr_ac", true, 200);
         c.tick(at(400));
         let fx = c.take_effects();
-        assert!(sent(&fx, "mbr_ac").is_empty());
+        assert!(sent(&fx, "zwave.mbr_ac").is_empty());
         let s = last_state(&fx, "thermostat.mbr").unwrap();
         assert_eq!(s["hvac_action"], json!("off"));
         assert_eq!(
@@ -2754,8 +2877,8 @@ actuator_device_id = "den_ac"
     #[test]
     fn what_failed_to_publish_is_sent_again() {
         let mut c = started(25.0);
-        switch(&mut c, "mbr_ac", false, 1);
-        c.on_availability("mbr_ac", false, at(2));
+        switch(&mut c, "zwave.mbr_ac", false, 1);
+        c.on_availability("zwave.mbr_ac", false, at(2));
         c.take_effects();
         c.tick(at(5));
         let fx = c.take_effects();
@@ -2778,16 +2901,16 @@ actuator_device_id = "den_ac"
     #[test]
     fn an_off_the_switch_ignores_is_asked_for_until_it_obeys() {
         let mut c = started(25.0);
-        switch(&mut c, "mbr_ac", true, 1);
+        switch(&mut c, "zwave.mbr_ac", true, 1);
         c.take_effects();
         c.on_command("thermostat.mbr", &json!({"hvac_mode": "off"}), at(10));
-        assert_eq!(sent(&c.take_effects(), "mbr_ac"), [false]);
+        assert_eq!(sent(&c.take_effects(), "zwave.mbr_ac"), [false]);
         let mut asked = 1;
         let mut last = None;
         for s in (20..=4 * 3600).step_by(10) {
             c.tick(at(s));
             let fx = c.take_effects();
-            asked += sent(&fx, "mbr_ac").len();
+            asked += sent(&fx, "zwave.mbr_ac").len();
             if let Some(a) = fx.iter().rev().find_map(|e| match e {
                 Effect::Alerts { device_id, alerts } if device_id == "thermostat.mbr" => {
                     Some(alerts.clone())
@@ -2813,10 +2936,10 @@ actuator_device_id = "den_ac"
             &json!({"action": "resync"}),
             at(4 * 3600 + 1),
         );
-        assert_eq!(sent(&c.take_effects(), "mbr_ac"), [false]);
+        assert_eq!(sent(&c.take_effects(), "zwave.mbr_ac"), [false]);
 
         // It obeys: the alert clears, and it is the household's again.
-        switch(&mut c, "mbr_ac", false, 4 * 3600 + 5);
+        switch(&mut c, "zwave.mbr_ac", false, 4 * 3600 + 5);
         let fx = c.take_effects();
         assert_eq!(
             alert_topics(&fx, "thermostat.mbr").unwrap(),
@@ -2826,30 +2949,30 @@ actuator_device_id = "den_ac"
             last_state(&fx, "thermostat.mbr").unwrap()["reason"],
             json!("off")
         );
-        switch(&mut c, "mbr_ac", true, 4 * 3600 + 100);
+        switch(&mut c, "zwave.mbr_ac", true, 4 * 3600 + 100);
         c.tick(at(5 * 3600));
-        assert!(sent(&c.take_effects(), "mbr_ac").is_empty());
+        assert!(sent(&c.take_effects(), "zwave.mbr_ac").is_empty());
     }
 
     /// M2 + guards: a lockout delays; a forced re-sync is not lost behind it.
     #[test]
     fn the_short_cycle_guard_waits_and_a_resync_survives_it() {
         let mut c = started(25.0);
-        switch(&mut c, "office_ac", true, 1);
+        switch(&mut c, "zwave.office_ac", true, 1);
         c.take_effects();
-        temp(&mut c, "office_temp", 18.0, 60);
+        temp(&mut c, "yolink.office_temp", 18.0, 60);
         let fx = c.take_effects();
-        assert!(sent(&fx, "office_ac").is_empty());
+        assert!(sent(&fx, "zwave.office_ac").is_empty());
         let s = last_state(&fx, "thermostat.office").unwrap();
         assert_eq!(s["reason"], json!("waiting_min_on"));
         assert_eq!(s["lockout_until"], json!("2026-10-21T14:05:00Z"));
         c.on_command("thermostat.office", &json!({"action": "resync"}), at(70));
-        assert!(sent(&c.take_effects(), "office_ac").is_empty());
+        assert!(sent(&c.take_effects(), "zwave.office_ac").is_empty());
         c.tick(at(301));
-        assert_eq!(sent(&c.take_effects(), "office_ac"), [false]);
+        assert_eq!(sent(&c.take_effects(), "zwave.office_ac"), [false]);
         // start_now skips the guard once.
-        switch(&mut c, "office_ac", false, 302);
-        temp(&mut c, "office_temp", 25.0, 310);
+        switch(&mut c, "zwave.office_ac", false, 302);
+        temp(&mut c, "yolink.office_temp", 25.0, 310);
         assert_eq!(
             last_state(&c.take_effects(), "thermostat.office").unwrap()["reason"],
             json!("waiting_min_off")
@@ -2859,7 +2982,7 @@ actuator_device_id = "den_ac"
             &json!({"action": "start_now"}),
             at(320),
         );
-        assert_eq!(sent(&c.take_effects(), "office_ac"), [true]);
+        assert_eq!(sent(&c.take_effects(), "zwave.office_ac"), [true]);
     }
 
     /// H5: removing a thermostat turns its running switch off first; one that
@@ -2867,45 +2990,45 @@ actuator_device_id = "den_ac"
     #[test]
     fn removing_turns_its_switch_off_first() {
         let mut c = started(25.0);
-        switch(&mut c, "mbr_ac", true, 1);
-        switch(&mut c, "den_ac", true, 1);
+        switch(&mut c, "zwave.mbr_ac", true, 1);
+        switch(&mut c, "zwave.den_ac", true, 1);
         c.take_effects();
         assert!(c.remove("mbr"));
         let fx = c.take_effects();
-        assert_eq!(sent(&fx, "mbr_ac"), [false]);
+        assert_eq!(sent(&fx, "zwave.mbr_ac"), [false]);
         assert!(fx.contains(&Effect::Unregister("thermostat.mbr".into())));
-        assert!(fx.contains(&Effect::Unsubscribe("mbr_ac".into())));
+        assert!(fx.contains(&Effect::Unsubscribe("zwave.mbr_ac".into())));
         assert!(c.remove("den"));
-        assert!(sent(&c.take_effects(), "den_ac").is_empty());
+        assert!(sent(&c.take_effects(), "zwave.den_ac").is_empty());
     }
 
     /// H5 + M7: a new switch must show it is one; the old one is turned off.
     #[test]
     fn choosing_another_switch_checks_it_and_turns_the_old_one_off() {
         let mut c = started(25.0);
-        switch(&mut c, "mbr_ac", true, 1);
+        switch(&mut c, "zwave.mbr_ac", true, 1);
         c.take_effects();
         c.on_command(
             "thermostat.mbr",
-            &json!({"action": "set_actuator", "device_id": "front_door"}),
+            &json!({"action": "set_actuator", "device_id": "zwave.front_door"}),
             at(10),
         );
         let fx = c.take_effects();
-        assert!(fx.contains(&Effect::Subscribe("front_door".into())));
+        assert!(fx.contains(&Effect::Subscribe("zwave.front_door".into())));
         assert!(results(&fx).is_empty(), "answered once it shows itself");
         c.on_state(
-            "front_door",
+            "zwave.front_door",
             &json!({"locked": true, "battery_pct": 80}),
             at(11),
         );
         let fx = c.take_effects();
         assert!(results(&fx)[0].1.as_ref().unwrap().contains("lock"));
-        assert!(fx.contains(&Effect::Unsubscribe("front_door".into())));
-        assert_eq!(c.t("mbr").cfg.actuator_device_id, "mbr_ac");
+        assert!(fx.contains(&Effect::Unsubscribe("zwave.front_door".into())));
+        assert_eq!(c.t("mbr").cfg.actuator_device_id, "zwave.mbr_ac");
 
         for bad in [
             json!({"action": "set_actuator", "device_id": "thermostat.office"}),
-            json!({"action": "set_actuator", "device_id": "mbr_temp"}),
+            json!({"action": "set_actuator", "device_id": "yolink.mbr_temp"}),
             json!({"action": "set_actuator", "device_id": "x", "on_cmd": {"open": true}}),
         ] {
             c.on_command("thermostat.mbr", &bad, at(12));
@@ -2914,22 +3037,25 @@ actuator_device_id = "den_ac"
 
         c.on_command(
             "thermostat.mbr",
-            &json!({"action": "set_actuator", "device_id": "plug_2"}),
+            &json!({"action": "set_actuator", "device_id": "zwave.plug_2"}),
             at(20),
         );
         c.take_effects();
-        c.on_state("plug_2", &json!({"on": false}), at(21));
+        c.on_state("zwave.plug_2", &json!({"on": false}), at(21));
         let fx = c.take_effects();
         assert_eq!(results(&fx), vec![("set_actuator".to_string(), None)]);
         let sent = cmds(&fx);
-        assert_eq!(sent[0], ("mbr_ac".to_string(), false), "{sent:?}");
-        assert!(sent.contains(&("plug_2".to_string(), true)), "{sent:?}");
+        assert_eq!(sent[0], ("zwave.mbr_ac".to_string(), false), "{sent:?}");
+        assert!(
+            sent.contains(&("zwave.plug_2".to_string(), true)),
+            "{sent:?}"
+        );
         assert!(fx.iter().any(|e| matches!(e, Effect::PersistLearned(_))));
 
         // One that never answers is refused after 10 s.
         c.on_command(
             "thermostat.mbr",
-            &json!({"action": "set_actuator", "device_id": "ghost"}),
+            &json!({"action": "set_actuator", "device_id": "zwave.ghost"}),
             at(30),
         );
         c.take_effects();
@@ -2941,7 +3067,10 @@ actuator_device_id = "den_ac"
             .unwrap()
             .contains("didn't report"));
         let s = last_state(&fx, "thermostat.mbr").unwrap();
-        assert!(s["last_command_error"].as_str().unwrap().contains("ghost"));
+        assert!(s["last_command_error"]
+            .as_str()
+            .unwrap()
+            .contains("zwave.ghost"));
     }
 
     /// H8: an AC offers Cool and Off; Heat is refused with a command error.
@@ -2996,11 +3125,11 @@ actuator_device_id = "den_ac"
     fn a_heater_is_never_left_running() {
         let mut c = started(25.0);
         switch(&mut c, "heater", true, 2);
-        switch(&mut c, "mbr_ac", true, 2);
+        switch(&mut c, "zwave.mbr_ac", true, 2);
         c.take_effects();
-        temp(&mut c, "garage_temp", 3.0, 4 * 3600);
+        temp(&mut c, "yolink.garage_temp", 3.0, 4 * 3600);
         // The MBR AC keeps cooling as asked.
-        temp(&mut c, "mbr_temp", 25.0, 4 * 3600);
+        temp(&mut c, "yolink.mbr_temp", 25.0, 4 * 3600);
         c.tick(at(4 * 3600 + 5));
         let fx = c.take_effects();
         assert!(cmds(&fx).contains(&("heater".to_string(), false)));
@@ -3032,8 +3161,8 @@ actuator_device_id = "den_ac"
     #[test]
     fn stopping_resends_an_unconfirmed_off() {
         let mut c = started(25.0);
-        switch(&mut c, "mbr_ac", true, 1);
-        switch(&mut c, "office_ac", true, 1);
+        switch(&mut c, "zwave.mbr_ac", true, 1);
+        switch(&mut c, "zwave.office_ac", true, 1);
         switch(&mut c, "heater", true, 1);
         c.take_effects();
         // The office set to Off; its switch never says so.
@@ -3048,7 +3177,7 @@ actuator_device_id = "den_ac"
             sent,
             vec![
                 ("heater".to_string(), false),
-                ("office_ac".to_string(), false)
+                ("zwave.office_ac".to_string(), false)
             ],
             "the MBR AC runs as asked and is left"
         );
@@ -3191,9 +3320,19 @@ override_secs = 86400
     #[test]
     fn a_retained_reading_after_a_reconnect_does_not_refresh_it() {
         let mut c = heating();
-        c.on_state_retained("garage_temp", &json!({"temperature": 3.0}), true, at(7000));
+        c.on_state_retained(
+            "yolink.garage_temp",
+            &json!({"temperature": 3.0}),
+            true,
+            at(7000),
+        );
         // Retained with a different value: the value, not the age.
-        c.on_state_retained("garage_temp", &json!({"temperature": 3.5}), true, at(7100));
+        c.on_state_retained(
+            "yolink.garage_temp",
+            &json!({"temperature": 3.5}),
+            true,
+            at(7100),
+        );
         c.take_effects();
         c.tick(at(7210));
         let fx = c.take_effects();
@@ -3208,8 +3347,18 @@ override_secs = 86400
     #[test]
     fn a_new_report_of_the_same_reading_refreshes_it() {
         let mut c = heating();
-        c.on_state_retained("garage_temp", &json!({"temperature": 3.0}), true, at(3000));
-        c.on_state_retained("garage_temp", &json!({"temperature": 3.0}), false, at(7000));
+        c.on_state_retained(
+            "yolink.garage_temp",
+            &json!({"temperature": 3.0}),
+            true,
+            at(3000),
+        );
+        c.on_state_retained(
+            "yolink.garage_temp",
+            &json!({"temperature": 3.0}),
+            false,
+            at(7000),
+        );
         c.take_effects();
         c.tick(at(7210));
         let fx = c.take_effects();
@@ -3249,17 +3398,17 @@ override_secs = 86400
     #[test]
     fn a_sensor_the_broker_kept_nothing_for_is_read_from_homecore() {
         let mut c = house();
-        assert!(c.unheard().contains(&"garage_temp".to_string()));
+        assert!(c.unheard().contains(&"yolink.garage_temp".to_string()));
         assert!(c.unheard().contains(&"heater".to_string()));
         // Last spoke 10 minutes before now.
         c.on_current(
-            "garage_temp",
+            "yolink.garage_temp",
             &json!({"temperature": 3.0, "humidity": 50.0}),
             Some(at(-600)),
             at(0),
         );
         c.on_current("heater", &json!({"on": false}), Some(at(-60)), at(0));
-        assert!(!c.unheard().contains(&"garage_temp".to_string()));
+        assert!(!c.unheard().contains(&"yolink.garage_temp".to_string()));
         assert!(!c.unheard().contains(&"heater".to_string()));
         c.start(at(0));
         assert!(!c.t("garage").stale);
@@ -3278,18 +3427,18 @@ override_secs = 86400
     #[test]
     fn what_mqtt_said_wins_over_homecore() {
         let mut c = house();
-        temp(&mut c, "garage_temp", 9.0, 0);
+        temp(&mut c, "yolink.garage_temp", 9.0, 0);
         c.on_current(
-            "garage_temp",
+            "yolink.garage_temp",
             &json!({"temperature": 3.0}),
             Some(at(-600)),
             at(1),
         );
         assert_eq!(
-            c.readings[&rkey("garage_temp", "temperature")].value,
+            c.readings[&rkey("yolink.garage_temp", "temperature")].value,
             Some(9.0)
         );
-        assert!(!c.unheard().contains(&"garage_temp".to_string()));
+        assert!(!c.unheard().contains(&"yolink.garage_temp".to_string()));
     }
 
     /// Hold: a different target for a while, then back by itself.
@@ -3303,17 +3452,17 @@ override_secs = 86400
             at(10),
         );
         let fx = c.take_effects();
-        assert_eq!(sent(&fx, "mbr_ac"), [true]);
+        assert_eq!(sent(&fx, "zwave.mbr_ac"), [true]);
         let s = last_state(&fx, "thermostat.mbr").unwrap();
         assert_eq!(s["hold_setpoint"], json!(19.0));
         assert_eq!(s["hold_until"], json!("2026-10-21T15:00:10Z"));
-        switch(&mut c, "mbr_ac", true, 11);
+        switch(&mut c, "zwave.mbr_ac", true, 11);
         // Cooled to 19.4: still above the hold's band, below the usual one.
-        temp(&mut c, "mbr_temp", 19.4, 3000);
-        assert!(sent(&c.take_effects(), "mbr_ac").is_empty());
+        temp(&mut c, "yolink.mbr_temp", 19.4, 3000);
+        assert!(sent(&c.take_effects(), "zwave.mbr_ac").is_empty());
         c.tick(at(3611));
         let fx = c.take_effects();
-        assert_eq!(sent(&fx, "mbr_ac"), [false]);
+        assert_eq!(sent(&fx, "zwave.mbr_ac"), [false]);
         assert_eq!(
             last_state(&fx, "thermostat.mbr").unwrap()["hold_until"],
             Value::Null
@@ -3332,10 +3481,10 @@ override_secs = 86400
     fn nothing_changes_by_itself() {
         let mut c = started(19.0);
         c.take_effects();
-        temp(&mut c, "mbr_temp", 19.0, 60);
+        temp(&mut c, "yolink.mbr_temp", 19.0, 60);
         c.tick(at(70));
         assert!(last_state(&c.take_effects(), "thermostat.mbr").is_none());
-        temp(&mut c, "mbr_temp", 19.0, 400);
+        temp(&mut c, "yolink.mbr_temp", 19.0, 400);
         assert!(last_state(&c.take_effects(), "thermostat.mbr").is_some());
     }
 
@@ -3343,12 +3492,12 @@ override_secs = 86400
     #[test]
     fn today_counts_runs() {
         let mut c = started(25.0);
-        switch(&mut c, "mbr_ac", true, 10);
-        switch(&mut c, "mbr_ac", false, 610);
+        switch(&mut c, "zwave.mbr_ac", true, 10);
+        switch(&mut c, "zwave.mbr_ac", false, 610);
         c.take_effects();
         c.on_command("thermostat.mbr", &json!({"action": "resume"}), at(700));
-        switch(&mut c, "mbr_ac", true, 701);
-        switch(&mut c, "mbr_ac", false, 1001);
+        switch(&mut c, "zwave.mbr_ac", true, 701);
+        switch(&mut c, "zwave.mbr_ac", false, 1001);
         let s = last_state(&c.take_effects(), "thermostat.mbr").unwrap();
         assert_eq!(s["cycles_today"], json!(2));
         assert_eq!(s["run_secs_today"], json!(900));
@@ -3366,11 +3515,14 @@ override_secs = 86400
                     "hold_until": "2026-10-21T16:00:00Z", "hold_setpoint": 19.0}),
             at(0),
         );
-        temp(&mut c, "office_temp", 25.0, 0);
-        switch(&mut c, "office_ac", false, 0);
+        temp(&mut c, "yolink.office_temp", 25.0, 0);
+        switch(&mut c, "zwave.office_ac", false, 0);
         c.start(at(0));
         let fx = c.take_effects();
-        assert!(!cmds(&fx).iter().any(|(a, _)| a == "office_ac"), "{fx:?}");
+        assert!(
+            !cmds(&fx).iter().any(|(a, _)| a == "zwave.office_ac"),
+            "{fx:?}"
+        );
         let s = last_state(&fx, "thermostat.office").unwrap();
         assert_eq!(s["reason"], json!("waiting_min_off"));
         assert_eq!(s["hold_setpoint"], json!(19.0));
@@ -3382,13 +3534,13 @@ override_secs = 86400
 
     /// Its devices are `<instance>.<id>`, told apart by the instance, never a
     /// prefix; at start each is registered before the reconcile, which keeps
-    /// the old ids live (TRANSITION) so they are renamed, not retired.
+    /// exactly the configured ones live.
     #[test]
     fn device_ids_carry_the_instance() {
         let mut c = house();
         assert_eq!(c.device_id_of("office"), "thermostat.office");
         assert_eq!(c.own_id("thermostat.office").as_deref(), Some("office"));
-        assert!(c.own_id("thermostat_office").is_none(), "the old id");
+        assert!(c.own_id("thermostat_office").is_none(), "no instance");
         assert!(c.is_ours("thermostat.anything"));
         assert!(!c.is_ours("thermostat_office"));
         assert!(!c.is_ours("thermostat-2.office"));
@@ -3405,14 +3557,17 @@ override_secs = 86400
         let Effect::Reconcile(live) = &fx[reconcile] else {
             unreachable!()
         };
-        for id in [
-            "thermostat.office",
-            "thermostat_office",
-            "thermostat.mbr",
-            "thermostat_mbr",
-        ] {
-            assert!(live.iter().any(|l| l == id), "{id} in {live:?}");
-        }
+        let mut live: Vec<&str> = live.iter().map(String::as_str).collect();
+        live.sort();
+        assert_eq!(
+            live,
+            [
+                "thermostat.den",
+                "thermostat.garage",
+                "thermostat.mbr",
+                "thermostat.office"
+            ]
+        );
     }
 
     /// What a homeCore restart would lose (our own retained state with it) is
@@ -3439,7 +3594,7 @@ override_secs = 86400
         assert_eq!(kept[0]["mbr"]["hold_until"], json!("2026-10-21T15:00:10Z"));
         assert!(kept[0]["mbr"].get("sensor_readings").is_none());
         // A new reading alone changes nothing kept.
-        temp(&mut c, "mbr_temp", 19.7, 20);
+        temp(&mut c, "yolink.mbr_temp", 19.7, 20);
         assert!(!c
             .take_effects()
             .iter()
@@ -3456,11 +3611,14 @@ override_secs = 86400
             "hold_until": "2026-10-21T16:00:00Z", "hold_setpoint": 19.0}}});
         let mut c = house();
         c.apply_learned(&runtime, at(0));
-        temp(&mut c, "office_temp", 25.0, 0);
-        switch(&mut c, "office_ac", false, 0);
+        temp(&mut c, "yolink.office_temp", 25.0, 0);
+        switch(&mut c, "zwave.office_ac", false, 0);
         c.start(at(0));
         let fx = c.take_effects();
-        assert!(!cmds(&fx).iter().any(|(a, _)| a == "office_ac"), "{fx:?}");
+        assert!(
+            !cmds(&fx).iter().any(|(a, _)| a == "zwave.office_ac"),
+            "{fx:?}"
+        );
         let s = last_state(&fx, "thermostat.office").unwrap();
         assert_eq!(s["reason"], json!("waiting_min_off"));
         assert_eq!(s["hold_setpoint"], json!(19.0));
@@ -3482,15 +3640,15 @@ override_secs = 86400
                     "cycles_today": 2, "longest_run_secs_today": 400}),
             at(0),
         );
-        temp(&mut c, "mbr_temp", 19.0, 0);
-        switch(&mut c, "mbr_ac", false, 0);
+        temp(&mut c, "yolink.mbr_temp", 19.0, 0);
+        switch(&mut c, "zwave.mbr_ac", false, 0);
         c.start(at(0));
         let s = last_state(&c.take_effects(), "thermostat.mbr").unwrap();
         assert_eq!(
             (s["cycles_today"].clone(), s["run_secs_today"].clone()),
             (json!(2), json!(600))
         );
-        temp(&mut c, "mbr_temp", 19.0, 11 * 3600 - 60);
+        temp(&mut c, "yolink.mbr_temp", 19.0, 11 * 3600 - 60);
         c.tick(at(11 * 3600));
         let s = last_state(&c.take_effects(), "thermostat.mbr").unwrap();
         assert_eq!(s["cycles_today"], json!(0));
@@ -3582,19 +3740,19 @@ override_secs = 86400
     #[test]
     fn at_start_an_unheard_sensor_gets_a_grace() {
         let mut c = house();
-        switch(&mut c, "mbr_ac", true, 0);
+        switch(&mut c, "zwave.mbr_ac", true, 0);
         c.start(at(0));
         let fx = c.take_effects();
-        assert!(sent(&fx, "mbr_ac").is_empty(), "{fx:?}");
+        assert!(sent(&fx, "zwave.mbr_ac").is_empty(), "{fx:?}");
         assert_eq!(
             alert_topics(&fx, "thermostat.mbr").unwrap(),
             Vec::<String>::new()
         );
         c.tick(at(60));
-        assert!(sent(&c.take_effects(), "mbr_ac").is_empty());
+        assert!(sent(&c.take_effects(), "zwave.mbr_ac").is_empty());
         c.tick(at(121));
         let fx = c.take_effects();
-        assert_eq!(sent(&fx, "mbr_ac"), [false]);
+        assert_eq!(sent(&fx, "zwave.mbr_ac"), [false]);
         assert_eq!(
             alert_topics(&fx, "thermostat.mbr").unwrap(),
             ["sensors_stale"]
@@ -3615,6 +3773,42 @@ override_secs = 86400
             .unwrap();
         assert!(n.iter().any(|n| n.code == "short_cycle_unguarded:mbr"));
         assert!(!n.iter().any(|n| n.code == "short_cycle_unguarded:office"));
+    }
+
+    /// A sensor or switch named by an id without an instance (`heater`, or a
+    /// flat id from before 0.3 such as `zwave_39`) is a notice naming it, and
+    /// the page can't choose one.
+    #[test]
+    fn an_id_without_an_instance_is_said_and_refused() {
+        let mut c = house();
+        let fx = c.take_effects();
+        let n = fx
+            .iter()
+            .find_map(|e| match e {
+                Effect::Notices(n) => Some(n.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let garage = n
+            .iter()
+            .find(|n| n.code == "not_a_device_id:garage")
+            .expect("the garage's switch is said");
+        assert!(garage.message.contains("“heater”"), "{}", garage.message);
+        assert!(!n.iter().any(|n| n.code == "not_a_device_id:mbr"));
+
+        let mut c = started(25.0);
+        c.take_effects();
+        for bad in [
+            json!({"action": "set_actuator", "device_id": "zwave_39"}),
+            json!({"action": "set_sensors", "sensor_ids": ["yolink.a", "yolink_b"]}),
+        ] {
+            c.on_command("thermostat.mbr", &bad, at(5));
+            let fx = c.take_effects();
+            let e = results(&fx)[0].1.clone().expect("refused");
+            assert!(e.contains("isn't a device id"), "{bad}: {e}");
+        }
+        assert_eq!(c.t("mbr").cfg.actuator_device_id, "zwave.mbr_ac");
+        assert_eq!(c.t("mbr").cfg.sensor_device_ids, ["yolink.mbr_temp"]);
     }
 
     #[test]
@@ -3675,11 +3869,11 @@ override_secs = 86400
     fn what_homecore_holds_is_not_converted_again() {
         let mut c = house();
         c.on_schema(
-            "garage_temp",
+            "yolink.garage_temp",
             &json!({"attributes": {"temperature": {"kind": "float", "unit": "°F"}}}),
         );
         c.on_current(
-            "garage_temp",
+            "yolink.garage_temp",
             &json!({"temperature": 10.0}),
             Some(at(-60)),
             at(0),
@@ -3688,15 +3882,15 @@ override_secs = 86400
         c.start(at(0));
         let fx = c.take_effects();
         assert_eq!(
-            c.readings[&rkey("garage_temp", "temperature")].value,
+            c.readings[&rkey("yolink.garage_temp", "temperature")].value,
             Some(10.0)
         );
         // The settling pass: off, as 10 °C is over its 7 °C.
         assert_eq!(sent(&fx, "heater"), [false]);
         // Over MQTT the plugin's own °F is still converted.
-        temp(&mut c, "garage_temp", 50.0, 10);
+        temp(&mut c, "yolink.garage_temp", 50.0, 10);
         assert_eq!(
-            c.readings[&rkey("garage_temp", "temperature")].value,
+            c.readings[&rkey("yolink.garage_temp", "temperature")].value,
             Some(10.0)
         );
     }
@@ -3735,7 +3929,7 @@ override_secs = 86400
         let mut c = started(25.0);
         let fx = c.take_effects();
         assert_eq!(sent(&fx, "heater"), [true], "3 °C under 7 °C: heat");
-        temp(&mut c, "garage_temp", 8.0, 5);
+        temp(&mut c, "yolink.garage_temp", 8.0, 5);
         assert_eq!(sent(&c.take_effects(), "heater"), [false]);
     }
 
@@ -3745,7 +3939,7 @@ override_secs = 86400
     #[test]
     fn a_refused_target_leaves_the_mode_written_with_it() {
         let mut c = started(25.0);
-        switch(&mut c, "mbr_ac", true, 1);
+        switch(&mut c, "zwave.mbr_ac", true, 1);
         c.take_effects();
         c.on_command(
             "thermostat.mbr",
@@ -3760,7 +3954,7 @@ override_secs = 86400
             "{r:?}"
         );
         assert_eq!(c.t("mbr").cfg.mode, "cool");
-        assert!(sent(&fx, "mbr_ac").is_empty());
+        assert!(sent(&fx, "zwave.mbr_ac").is_empty());
     }
 
     /// A run remembered from the last run (homeCore restarted while the
@@ -3774,7 +3968,7 @@ override_secs = 86400
                 "on_since": "2026-10-21T09:00:00Z", "reason": "heating"}}}),
             at(0),
         );
-        temp(&mut c, "garage_temp", 3.0, 0);
+        temp(&mut c, "yolink.garage_temp", 3.0, 0);
         c.start(at(0));
         assert_eq!(sent(&c.take_effects(), "heater"), [true]);
         switch(&mut c, "heater", true, 2);
@@ -3783,7 +3977,7 @@ override_secs = 86400
         assert!(sent(&fx, "heater").is_empty(), "{:?}", cmds(&fx));
         assert!(!c.t("garage").max_run_tripped);
         // …and it still trips 4 h on.
-        temp(&mut c, "garage_temp", 3.0, 4 * 3600);
+        temp(&mut c, "yolink.garage_temp", 3.0, 4 * 3600);
         c.tick(at(4 * 3600 + 5));
         assert_eq!(sent(&c.take_effects(), "heater"), [false]);
     }

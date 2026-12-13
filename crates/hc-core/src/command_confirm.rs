@@ -20,6 +20,10 @@
 //! that only reports changes (hc-matter, hc-isy) would never answer it, and
 //! it would count against the plugin for nothing.
 //!
+//! A command to one of core's own devices (`core.*`) is always held once
+//! core's devices are on MQTT ([`crate::core_mqtt`]): core answers every one
+//! on its `cmd/result`. It counts against no plugin's health.
+//!
 //! # How a held command settles
 //!
 //! Each is held for its window (see [`CommandConfirm::track`]) and settles one
@@ -50,7 +54,7 @@
 //! that a command simply isn't tracked.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -82,10 +86,6 @@ pub const OUTCOMES_KEPT: usize = 10;
 /// How many commands that were not confirmed are remembered, newest kept,
 /// for `GET /diagnostics`.
 pub const NOT_CONFIRMED_KEPT: usize = 200;
-
-/// The Matter controller's commands (commissioning and the like) change no
-/// state of their own, so are never held.
-pub const MATTER_CONTROLLER_DEVICE_ID: &str = "matter_controller";
 
 /// The words the `device_command_unconfirmed` event uses for an unconfirmed
 /// command. A command's window varies (see [`CommandConfirm::track`]); a rule
@@ -176,6 +176,10 @@ struct Inner {
     /// failed, oldest first, each as the `device_command_unconfirmed` event
     /// announced for it.
     not_confirmed: Mutex<VecDeque<Event>>,
+    /// Whether core answers commands to its own devices (`core.*`) on
+    /// `cmd/result`: set when its devices are on MQTT
+    /// ([`crate::core_mqtt`]). Until then they aren't held.
+    core_answers: AtomicBool,
 }
 
 /// The commands awaiting confirmation. Cheap to clone; one per homeCore,
@@ -183,6 +187,12 @@ struct Inner {
 #[derive(Clone)]
 pub struct CommandConfirm {
     inner: Arc<Inner>,
+}
+
+/// Whether the command is to one of core's own devices (`core.mode_night`,
+/// of `core.mode` or `core.glue`).
+fn is_core(device_id: &str, plugin_id: &str) -> bool {
+    plugin_id.starts_with("core.") && crate::core_mqtt::is_core_device(device_id)
 }
 
 /// Keys a device reports about itself rather than about what it was told:
@@ -263,6 +273,7 @@ impl CommandConfirm {
                 per_queued: WINDOW_PER_QUEUED,
                 max_window: MAX_WINDOW,
                 not_confirmed: Mutex::new(VecDeque::new()),
+                core_answers: AtomicBool::new(false),
             }),
         }
     }
@@ -296,12 +307,18 @@ impl CommandConfirm {
     }
 
     /// Whether commands to `device_id` of `plugin_id` can be held at all: a
-    /// plugin's (`plugin.*`), but not the Matter controller, whose
-    /// commissioning commands change no state of their own. Core's own
-    /// devices (`core.*`) and profile devices have no plugin to hold to
-    /// account.
+    /// plugin's (`plugin.*`), and one of core's own devices (`core.*`, see
+    /// [`Self::set_core_answers`]). Profile devices have nothing that answers.
     pub fn tracks(device_id: &str, plugin_id: &str) -> bool {
-        plugin_id.starts_with("plugin.") && device_id != MATTER_CONTROLLER_DEVICE_ID
+        plugin_id.starts_with("plugin.") || is_core(device_id, plugin_id)
+    }
+
+    /// Core answers every command to its own devices on their `cmd/result`
+    /// ([`crate::core_mqtt`]): from now on each is held until that answer
+    /// comes, like a command to a plugin that answers. Not set (no broker),
+    /// they aren't held: nothing would answer.
+    pub fn set_core_answers(&self) {
+        self.inner.core_answers.store(true, Ordering::Relaxed);
     }
 
     /// Whether `plugin_id` has said how a command went since core started.
@@ -327,7 +344,11 @@ impl CommandConfirm {
         if !Self::tracks(&sent.device_id, &sent.plugin_id) {
             return None;
         }
-        let answers = {
+        let core = is_core(&sent.device_id, &sent.plugin_id);
+        if core && !self.inner.core_answers.load(Ordering::Relaxed) {
+            return None;
+        }
+        let answers = core || {
             let mut seen = self.inner.seen.lock().unwrap();
             seen.of_device
                 .insert(sent.device_id.clone(), sent.plugin_id.clone());
@@ -557,7 +578,12 @@ impl CommandConfirm {
 
     fn finish(&self, p: Pending, r: Resolution) {
         let ok = r.is_confirmed();
-        self.record(&p.sent.plugin_id, ok);
+        // Core is no plugin: its commands have no plugin health to count
+        // against (one turning on a mode that follows the sun is the
+        // sender's mistake). Those not confirmed are still announced.
+        if !is_core(&p.sent.device_id, &p.sent.plugin_id) {
+            self.record(&p.sent.plugin_id, ok);
+        }
         if !ok {
             let (status, message, code) = match &r {
                 Resolution::Failed { code, message } => (
@@ -927,10 +953,6 @@ mod tests {
         assert_eq!(c.pending_count(), 1);
         c.cmd_result("matter_1", true, None, None);
         assert_eq!(rx.await.unwrap(), Resolution::Confirmed);
-        // The Matter controller's never are.
-        let mut ctl = s.clone();
-        ctl.device_id = MATTER_CONTROLLER_DEVICE_ID.into();
-        assert!(c.track(ctl, Some(&off())).is_none());
     }
 
     /// A report confirms a command only when it shows the command took.

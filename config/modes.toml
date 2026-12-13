@@ -3,14 +3,14 @@
 # Edit directly or use POST /api/v1/modes.
 
 [[modes]]
-id = "mode_night"
+id = "core.mode_night"
 name = "Night Mode"
 kind = "solar"
 on_event = "Sunset"
 off_event = "Sunrise"
 
 [[modes]]
-id = "mode_day"
+id = "core.mode_day"
 name = "Day Mode"
 kind = "solar"
 on_event = "Sunrise"

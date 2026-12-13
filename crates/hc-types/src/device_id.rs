@@ -6,9 +6,7 @@
 //! `homecore/devices/<instance>/<local id>/…`, so the broker can tell from
 //! the topic alone which plugin a device belongs to and check it against the
 //! login that sent it. See `claude-notes/plans/plugin_identity.md` §5.
-//!
-//! Until the transition release ends, the flat topics
-//! (`homecore/devices/<device id>/…`) are still accepted.
+//! Every device has an instance, core's own included (`core.mode_night`).
 
 /// The longest instance name.
 pub const INSTANCE_MAX: usize = 32;
@@ -85,16 +83,13 @@ pub const DEVICE_TOPICS: [&str; 7] = [
     "cmd",
 ];
 
-/// The topic for `kind` (one of [`DEVICE_TOPICS`]) of a device. A device id
-/// with an instance (`hue.x`) is in its instance's branch
-/// (`homecore/devices/hue/x/cmd`); an id from before instances is flat
-/// (`homecore/devices/hue_x/cmd`).
-pub fn device_topic(device_id: &str, kind: &str) -> String {
-    match split(device_id) {
-        Some((instance, local)) => format!("homecore/devices/{instance}/{local}/{kind}"),
-        // TRANSITION(plugin-identity): flat topic for an id without an instance; remove with the flat topics.
-        None => format!("homecore/devices/{device_id}/{kind}"),
-    }
+/// The topic for `kind` (one of [`DEVICE_TOPICS`]) of a device, in its
+/// instance's branch: `hue.x` → `homecore/devices/hue/x/cmd`. `None` for an
+/// id that isn't `<instance>.<local id>` ([`split`]): such a device has no
+/// topics.
+pub fn device_topic(device_id: &str, kind: &str) -> Option<String> {
+    let (instance, local) = split(device_id)?;
+    Some(format!("homecore/devices/{instance}/{local}/{kind}"))
 }
 
 /// A local id built from parts (hub, kind, upstream id…), each made safe:
@@ -140,34 +135,39 @@ pub fn device_id_for(plugin_id: &str, local: &str) -> Option<String> {
     (valid_instance(instance) && valid_local_id(local)).then(|| format!("{instance}.{local}"))
 }
 
-/// A device topic read back: the device and what the topic is for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeviceTopic {
-    /// `hue.x` from a branch topic; the id as written from a flat one.
-    pub device_id: String,
+/// A device topic read back: the device and what the topic is for, borrowed
+/// from the topic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceTopic<'a> {
+    /// `hue` in `homecore/devices/hue/x/state`.
+    pub instance: &'a str,
+    /// `x` in `homecore/devices/hue/x/state`.
+    pub local: &'a str,
     /// One of [`DEVICE_TOPICS`].
     pub kind: &'static str,
-    /// Whether it came in the instance's branch.
-    pub branch: bool,
 }
 
-impl DeviceTopic {
-    /// The flat copy of a command [`command_topics`] also sends to a device
-    /// with an instance. Core hears both; anything acting on a command acts
-    /// on the branch one only.
-    // TRANSITION(plugin-identity): goes when commands stop being doubled (command_topics).
-    pub fn is_transition_copy(&self) -> bool {
-        !self.branch && split(&self.device_id).is_some()
+impl DeviceTopic<'_> {
+    /// The device: `hue.x`.
+    pub fn device_id(&self) -> String {
+        format!("{}.{}", self.instance, self.local)
+    }
+
+    /// Whether this is the device `device_id`, without building its id.
+    pub fn is(&self, device_id: &str) -> bool {
+        split(device_id) == Some((self.instance, self.local))
     }
 }
 
-/// Read a device topic of either shape. `None` for anything else, including
-/// filters (`+`, `#`) and a branch whose instance or local id is not valid.
+/// Read a device topic: `homecore/devices/<instance>/<local id>/<kind>`.
+/// `None` for anything else, including filters (`+`, `#`) and an instance
+/// or local id that is not valid.
 ///
-/// The shapes can't be confused: what follows the device is one of
-/// [`DEVICE_TOPICS`], whose two-level ones (`state/partial`, `cmd/result`)
-/// are matched first, and no one-level kind is `partial` or `result`.
-pub fn parse_device_topic(topic: &str) -> Option<DeviceTopic> {
+/// What follows the device is one of [`DEVICE_TOPICS`]; the two-level ones
+/// (`state/partial`, `cmd/result`) are matched first, and no one-level kind
+/// is `partial` or `result`, so a local id that is also a kind's name
+/// (`hue/state/state`) still reads right.
+pub fn parse_device_topic(topic: &str) -> Option<DeviceTopic<'_>> {
     let rest = topic.strip_prefix("homecore/devices/")?;
     if rest.contains(['+', '#']) {
         return None;
@@ -176,22 +176,12 @@ pub fn parse_device_topic(topic: &str) -> Option<DeviceTopic> {
         let middle = rest.strip_suffix(kind)?.strip_suffix('/')?;
         Some((middle, *kind))
     })?;
-    match middle.split_once('/') {
-        // TRANSITION(plugin-identity): flat shape; remove with the flat topics (and `branch`).
-        None if !middle.is_empty() => Some(DeviceTopic {
-            device_id: middle.to_string(),
-            kind,
-            branch: false,
-        }),
-        None => None,
-        Some((instance, local)) => {
-            (valid_instance(instance) && valid_local_id(local)).then(|| DeviceTopic {
-                device_id: format!("{instance}.{local}"),
-                kind,
-                branch: true,
-            })
-        }
-    }
+    let (instance, local) = middle.split_once('/')?;
+    (valid_instance(instance) && valid_local_id(local)).then_some(DeviceTopic {
+        instance,
+        local,
+        kind,
+    })
 }
 
 /// The instance a device id says it belongs to, when it has one: `hue.x` →
@@ -200,34 +190,18 @@ pub fn owning_instance(device_id: &str) -> Option<&str> {
     split(device_id).map(|(instance, _)| instance)
 }
 
-/// Where a command for a device goes. A device id with an instance gets it
-/// in its branch and, until the transition release ends, on the flat topic
-/// too: an id that only looks like one (`light.kitchen`, from before
-/// instances) belongs to a plugin still listening there. The two shapes
-/// can't both match one subscription, so no plugin hears it twice.
-// TRANSITION(plugin-identity): the flat copy; becomes device_topic(id, "cmd") alone.
-pub fn command_topics(device_id: &str) -> Vec<String> {
-    let flat = format!("homecore/devices/{device_id}/cmd");
-    match split(device_id) {
-        Some(_) => vec![device_topic(device_id, "cmd"), flat],
-        None => vec![flat],
-    }
-}
-
-/// The device a command topic of either shape is for, when its local id
-/// (the whole id, for one from before instances) starts with `prefix`:
-/// how core's own devices (`mode_…`, `timer_…`, `switch_…`) find their
-/// commands, before and after they move under the `core` instance. Another
-/// instance's device (`hue.switch_1`) is never core's, whatever its local id.
+/// The device a command topic is for, when it is one of core's own
+/// (`homecore/devices/core/<local>/cmd`) whose local id starts with
+/// `prefix`: how core's managers (`mode_…`, `timer_…`, `switch_…`) find
+/// their commands. Another instance's device (`hue.switch_1`) is never
+/// core's, whatever its local id.
 pub fn cmd_for_prefix(topic: &str, prefix: &str) -> Option<String> {
-    // TRANSITION(plugin-identity): drop the copy filter and the whole-id fallback below once core's devices are `core.…`.
-    let t = parse_device_topic(topic).filter(|t| t.kind == "cmd" && !t.is_transition_copy())?;
-    let local = match split(&t.device_id) {
-        Some(("core", local)) => local,
-        Some(_) => return None,
-        None => t.device_id.as_str(),
-    };
-    local.starts_with(prefix).then_some(t.device_id)
+    // The cheap test first: this runs for every message core hears.
+    if !topic.ends_with("/cmd") || !topic.starts_with("homecore/devices/core/") {
+        return None;
+    }
+    let t = parse_device_topic(topic)?;
+    (t.kind == "cmd" && t.instance == "core" && t.local.starts_with(prefix)).then(|| t.device_id())
 }
 
 #[cfg(test)]
@@ -262,40 +236,28 @@ mod tests {
     }
 
     #[test]
-    fn a_device_topic_reads_back_in_either_shape() {
-        let t = |s| parse_device_topic(s).map(|d| (d.device_id, d.kind, d.branch));
+    fn a_device_topic_reads_back() {
+        let t = |s| parse_device_topic(s).map(|d| (d.device_id(), d.kind));
         assert_eq!(
             t("homecore/devices/hue/x/state"),
-            Some(("hue.x".into(), "state", true))
+            Some(("hue.x".into(), "state"))
         );
         assert_eq!(
             t("homecore/devices/hue/x/state/partial"),
-            Some(("hue.x".into(), "state/partial", true))
+            Some(("hue.x".into(), "state/partial"))
         );
         assert_eq!(
             t("homecore/devices/hue/x/cmd/result"),
-            Some(("hue.x".into(), "cmd/result", true))
-        );
-        assert_eq!(
-            t("homecore/devices/hue_x/cmd"),
-            Some(("hue_x".into(), "cmd", false))
-        );
-        assert_eq!(
-            t("homecore/devices/hue_x/state/partial"),
-            Some(("hue_x".into(), "state/partial", false))
-        );
-        assert_eq!(
-            t("homecore/devices/hue_x/cmd/result"),
-            Some(("hue_x".into(), "cmd/result", false))
+            Some(("hue.x".into(), "cmd/result"))
         );
         // A local id that is also a kind's name.
         assert_eq!(
             t("homecore/devices/hue/state/state"),
-            Some(("hue.state".into(), "state", true))
+            Some(("hue.state".into(), "state"))
         );
         assert_eq!(
             t("homecore/devices/hue/cmd/cmd/result"),
-            Some(("hue.cmd".into(), "cmd/result", true))
+            Some(("hue.cmd".into(), "cmd/result"))
         );
         for bad in [
             "homecore/devices/state",
@@ -308,37 +270,50 @@ mod tests {
             "homecore/devices/a/b/c/state",
             "homecore/devices/hue_x/whatever",
             "homecore/plugins/hue/state",
+            // The flat shape from before instances is no device topic.
+            "homecore/devices/hue_x/cmd",
+            "homecore/devices/hue_x/state/partial",
+            "homecore/devices/mode_night/state",
         ] {
             assert_eq!(t(bad), None, "{bad}");
         }
+        let parsed = parse_device_topic("homecore/devices/hue/x/state").unwrap();
+        assert!(parsed.is("hue.x"));
+        assert!(!parsed.is("hue.y"));
+        assert!(!parsed.is("hue_x"));
     }
 
     #[test]
-    fn a_device_topic_is_built_in_the_shape_its_id_has() {
-        assert_eq!(device_topic("hue.x", "cmd"), "homecore/devices/hue/x/cmd");
-        assert_eq!(device_topic("hue_x", "cmd"), "homecore/devices/hue_x/cmd");
-        for id in ["hue.x", "lutron.10", "hue_x"] {
+    fn a_device_topic_is_built_only_for_an_id_with_an_instance() {
+        assert_eq!(
+            device_topic("hue.x", "cmd").as_deref(),
+            Some("homecore/devices/hue/x/cmd")
+        );
+        assert_eq!(device_topic("hue_x", "cmd"), None);
+        assert_eq!(device_topic("mode_night", "state"), None);
+        for id in ["hue.x", "lutron.10", "core.mode_night"] {
             for kind in DEVICE_TOPICS {
-                let back = parse_device_topic(&device_topic(id, kind)).unwrap();
-                assert_eq!((back.device_id.as_str(), back.kind), (id, kind));
+                let topic = device_topic(id, kind).unwrap();
+                let back = parse_device_topic(&topic).unwrap();
+                assert_eq!((back.device_id().as_str(), back.kind), (id, kind));
             }
         }
         assert_eq!(owning_instance("hue-2.x"), Some("hue-2"));
         assert_eq!(owning_instance("hue_x"), None);
     }
 
-    /// Core's own devices find their commands by prefix, flat or under the
-    /// `core` instance; a plugin's device whose local id happens to start
-    /// the same (`hue.switch_1`) is the plugin's, not core's.
+    /// Core's own devices find their commands by prefix under the `core`
+    /// instance; a plugin's device whose local id happens to start the same
+    /// (`hue.switch_1`) is the plugin's, not core's.
     #[test]
     fn core_finds_only_its_own_commands_by_prefix() {
         assert_eq!(
-            cmd_for_prefix("homecore/devices/switch_1/cmd", "switch_").as_deref(),
-            Some("switch_1")
-        );
-        assert_eq!(
             cmd_for_prefix("homecore/devices/core/switch_1/cmd", "switch_").as_deref(),
             Some("core.switch_1")
+        );
+        assert_eq!(
+            cmd_for_prefix("homecore/devices/switch_1/cmd", "switch_"),
+            None
         );
         assert_eq!(
             cmd_for_prefix("homecore/devices/hue/switch_1/cmd", "switch_"),
@@ -350,6 +325,10 @@ mod tests {
         );
         assert_eq!(
             cmd_for_prefix("homecore/devices/core/switch_1/state", "switch_"),
+            None
+        );
+        assert_eq!(
+            cmd_for_prefix("homecore/devices/core/mode_1/cmd", "switch_"),
             None
         );
     }

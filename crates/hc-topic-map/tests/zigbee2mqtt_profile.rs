@@ -42,10 +42,10 @@ fn a_command_goes_to_the_devices_own_name() {
     else {
         panic!("no state");
     };
-    assert_eq!(device_id, "zigbee_Living_Room");
+    assert_eq!(device_id, "zigbee.living_room");
     let out = r
         .route_outbound(
-            "homecore/devices/zigbee_Living_Room/cmd",
+            "homecore/devices/zigbee/living_room/cmd",
             br#"{"on":false}"#,
         )
         .unwrap()

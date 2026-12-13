@@ -296,12 +296,12 @@ pub enum Trigger {
     ///
     /// ```ron
     /// trigger: ModeChanged(
-    ///     mode_id: Some("mode_night"),  // leave out to fire on any mode
+    ///     mode_id: Some("core.mode_night"),  // leave out to fire on any mode
     ///     to: Some(true),               // leave out to fire on and off
     /// ),
     /// ```
     ModeChanged {
-        /// Mode device ID (e.g. `"mode_night"`).  `None` matches any mode.
+        /// Mode device ID (e.g. `"core.mode_night"`).  `None` matches any mode.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode_id: Option<String>,
         /// Only fire when the mode transitions to this on/off state.
@@ -500,10 +500,10 @@ pub enum Condition {
     /// Reads the mode device's `on` attribute from the device cache.
     ///
     /// ```ron
-    /// ModeIs(mode_id: "mode_night", on: true)
+    /// ModeIs(mode_id: "core.mode_night", on: true)
     /// ```
     ModeIs {
-        /// Mode device ID (e.g. `"mode_night"`).
+        /// Mode device ID (e.g. `"core.mode_night"`).
         mode_id: String,
         /// Expected on/off state.
         on: bool,
@@ -847,8 +847,8 @@ pub enum Action {
     /// SetDeviceStatePerMode(
     ///     device_id: "light_desk",
     ///     modes: [
-    ///         (mode: "mode_night", state: {"on": true, "brightness_pct": 12}),
-    ///         (mode: "mode_away", state: {"on": false}),
+    ///         (mode: "core.mode_night", state: {"on": true, "brightness_pct": 12}),
+    ///         (mode: "core.mode_away", state: {"on": false}),
     ///     ],
     ///     default_state: Some({"on": true, "brightness_pct": 80}),
     /// )
@@ -927,8 +927,8 @@ pub enum Action {
     /// ```ron
     /// DelayPerMode(
     ///     modes: [
-    ///         (mode: "mode_night", duration_secs: 300),
-    ///         (mode: "mode_away", duration_secs: 0),  // no wait when away
+    ///         (mode: "core.mode_night", duration_secs: 300),
+    ///         (mode: "core.mode_away", duration_secs: 0),  // no wait when away
     ///     ],
     ///     default_secs: Some(60),
     /// )
@@ -961,7 +961,7 @@ pub enum Action {
     ///
     /// ```ron
     /// ActivateScenePerMode(
-    ///     modes: [(mode: "mode_night", scene_id: "11111111-0000-0000-0000-000000000001")],
+    ///     modes: [(mode: "core.mode_night", scene_id: "11111111-0000-0000-0000-000000000001")],
     ///     default_scene_id: Some("22222222-0000-0000-0000-000000000002"),
     /// )
     /// ```
@@ -1005,10 +1005,10 @@ pub enum Action {
     /// `mode_changed` event that other rules can react to.
     ///
     /// ```ron
-    /// SetMode(mode_id: "mode_away", command: On)
+    /// SetMode(mode_id: "core.mode_away", command: On)
     /// ```
     SetMode {
-        /// Mode device ID (e.g. `"mode_away"`).
+        /// Mode device ID (e.g. `"core.mode_away"`).
         mode_id: String,
         /// Whether to turn the mode on, off, or toggle its current state.
         command: ModeCommand,
@@ -1132,7 +1132,7 @@ pub struct TriggerContext {
 /// A mode → state mapping entry for `Action::SetDeviceStatePerMode`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModeStateEntry {
-    /// Device ID of the mode (e.g. `"mode_night"`).
+    /// Device ID of the mode (e.g. `"core.mode_night"`).
     pub mode: String,
     /// State to apply when this mode is active (`on == true`).
     pub state: JsonValue,

@@ -30,10 +30,7 @@ own numbers, so renaming anything in RadioStar keeps it:
 | scene | `<instance>.scene_<main repeater ID>_<phantom button>` | `lutron.scene_1_5` |
 
 One instance talks to one main repeater; a second repeater is a second
-instance (`lutron-2.72`). Devices registered under the earlier ids
-(`lutron_72`, `lutron_tc_1_3`, `lutron_scene_<name>`) are renamed to these by
-homeCore, with their automations and history, the first time this version
-registers them; the household's button names move with them.
+instance (`lutron-2.72`).
 
 ## What devices report and take
 

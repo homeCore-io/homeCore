@@ -131,17 +131,6 @@ pub fn addr_to_local_id(addr: &str) -> Option<String> {
     plugin_sdk_rs::local_id(&[addr])
 }
 
-/// TRANSITION(plugin-identity): the id a node's device had before ids
-/// carried the instance (`isy_13_a6_99_1`), sent as `previous_id` so core
-/// renames it with its rules and history. Goes with the per-device rename.
-///
-/// `"13 A6 99 1"` → `"isy_13_a6_99_1"`
-/// `"00:3C:89:AB:00:00"` → `"isy_00_3c_89_ab_00_00"`
-pub fn addr_to_previous_id(addr: &str) -> String {
-    let normalized = addr.replace([' ', ':'], "_").to_lowercase();
-    format!("isy_{normalized}")
-}
-
 /// URL-encode an ISY address for use in REST endpoint paths.
 /// Only spaces need encoding; other address characters are URL-safe.
 pub fn addr_to_url(addr: &str) -> String {
@@ -621,17 +610,13 @@ mod xml_tests {
     /// uses (an Insteon address, a MAC-style one, a Z-Wave node
     /// and a node-server node).
     #[test]
-    fn new_and_previous_ids_from_isy_addresses() {
+    fn device_ids_from_isy_addresses() {
         let publisher = plugin_sdk_rs::DevicePublisher::test_instance("plugin.isy");
-        for (addr, local, old) in [
-            ("13 A6 99 1", "13_a6_99_1", "isy_13_a6_99_1"),
-            (
-                "00:3C:89:AB:00:00",
-                "00_3c_89_ab_00_00",
-                "isy_00_3c_89_ab_00_00",
-            ),
-            ("ZW002_1", "zw002_1", "isy_zw002_1"),
-            ("n001_t1234", "n001_t1234", "isy_n001_t1234"),
+        for (addr, local) in [
+            ("13 A6 99 1", "13_a6_99_1"),
+            ("00:3C:89:AB:00:00", "00_3c_89_ab_00_00"),
+            ("ZW002_1", "zw002_1"),
+            ("n001_t1234", "n001_t1234"),
         ] {
             assert_eq!(addr_to_local_id(addr).as_deref(), Some(local), "{addr}");
             assert_eq!(
@@ -639,7 +624,6 @@ mod xml_tests {
                 format!("isy.{local}"),
                 "{addr}"
             );
-            assert_eq!(addr_to_previous_id(addr), old, "{addr}");
         }
         assert_eq!(addr_to_local_id(""), None);
     }

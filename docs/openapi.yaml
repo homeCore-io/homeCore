@@ -2,7 +2,7 @@ openapi: "3.1.0"
 
 info:
   title: homeCore API
-  version: "0.3.4"
+  version: "0.3.5"
   description: |
     homeCore home automation platform REST + WebSocket API.
     All endpoints are under `/api/v1/`.
@@ -699,6 +699,8 @@ paths:
       parameters:
         - $ref: "#/components/parameters/DeviceId"
       responses:
+        "400":
+          $ref: "#/components/responses/InvalidDeviceId"
         "200":
           description: Device state and schema
           content:
@@ -752,6 +754,8 @@ paths:
               canonical_name: living_room.floor_lamp
               status_icon: lightbulb
       responses:
+        "400":
+          $ref: "#/components/responses/InvalidDeviceId"
         "200":
           description: Updated device state
           content:
@@ -786,6 +790,8 @@ paths:
       parameters:
         - $ref: "#/components/parameters/DeviceId"
       responses:
+        "400":
+          $ref: "#/components/responses/InvalidDeviceId"
         "200":
           description: Device deleted; any automations it broke are listed
           content:
@@ -840,6 +846,8 @@ paths:
               on: true
               brightness_pct: 70
       responses:
+        "400":
+          $ref: "#/components/responses/InvalidDeviceId"
         "202":
           description: |
             Command accepted and published to MQTT. `correlation_id` is the id
@@ -906,6 +914,8 @@ paths:
       parameters:
         - $ref: "#/components/parameters/DeviceId"
       responses:
+        "400":
+          $ref: "#/components/responses/InvalidDeviceId"
         "200":
           description: Image bytes
           content:
@@ -972,6 +982,8 @@ paths:
             type: integer
             minimum: 3
       responses:
+        "400":
+          $ref: "#/components/responses/InvalidDeviceId"
         "200":
           description: |
             Array of historical state snapshots, newest first.
@@ -1783,6 +1795,8 @@ paths:
             schema:
               $ref: "#/components/schemas/SceneCreate"
       responses:
+        "400":
+          description: "A key of `states` is not a device id (`<instance>.<local id>`); `invalid_device_ids` lists them"
         "201":
           description: Created scene
           content:
@@ -1823,6 +1837,8 @@ paths:
             schema:
               $ref: "#/components/schemas/SceneCreate"
       responses:
+        "400":
+          description: "A key of `states` is not a device id (`<instance>.<local id>`); `invalid_device_ids` lists them"
         "200":
           description: Updated scene
           content:
@@ -2113,6 +2129,8 @@ paths:
           schema:
             type: string
       responses:
+        "400":
+          description: "`device_id` is not a device id (`<instance>.<local id>`)"
         "200":
           description: Array of log entries (newest first)
           content:
@@ -2484,7 +2502,7 @@ paths:
         - **plugins**, about their own devices or themselves: a plugin declares
           the kinds it can raise on its manifest (`alert_kinds`, listed at
           `GET /alerts/kinds`) and publishes, retained on
-          `homecore/devices/{id}/alerts` (or `homecore/plugins/{id}/alerts`
+          `homecore/devices/<instance>/<local id>/alerts` (or `homecore/plugins/{id}/alerts`
           for itself), the JSON array of those true now — an empty array
           clears them. A plugin speaks only for devices it registered, never
           raises `critical` (capped at `error`), and a kind that is off —
@@ -2960,7 +2978,8 @@ paths:
 
         **Filtering (optional):**
         - `type` — comma-separated event type names (e.g. `device_state_changed,rule_fired`)
-        - `device_id` — only forward events for this device
+        - `device_id` — only forward events for this device; an id that is not
+          `<instance>.<local id>` is refused (400) before the upgrade
 
         **Snapshot (optional):** with `snapshot=true` the first frame is the
         house as it stands — `{"type": "snapshot", "timestamp", "devices",
@@ -3609,109 +3628,6 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
-
-  /plugins/matter/commission:
-    post:
-      operationId: matterCommission
-      summary: Start Matter commissioning flow
-      tags: [plugins]
-      security:
-        - bearerAuth: []
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/MatterCommissionRequest"
-      responses:
-        "202":
-          description: Commission command accepted
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AcceptedActionResponse"
-        "422":
-          description: Invalid request payload
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-
-  /plugins/matter/nodes:
-    get:
-      operationId: listMatterNodes
-      summary: List commissioned Matter nodes from plugin inventory
-      tags: [plugins]
-      security:
-        - bearerAuth: []
-      responses:
-        "200":
-          description: Matter node inventory
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/MatterNodesResponse"
-        "404":
-          description: Matter controller device not found
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-
-  /plugins/matter/reinterview:
-    post:
-      operationId: matterReinterview
-      summary: Re-interview a commissioned Matter node
-      tags: [plugins]
-      security:
-        - bearerAuth: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/MatterReinterviewRequest"
-      responses:
-        "202":
-          description: Re-interview command accepted
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AcceptedActionResponse"
-        "422":
-          description: Invalid request payload
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-
-  /plugins/matter/nodes/{id}:
-    delete:
-      operationId: removeMatterNode
-      summary: Remove a commissioned Matter node from plugin inventory
-      tags: [plugins]
-      security:
-        - bearerAuth: []
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema:
-            type: string
-          description: Matter node identifier
-      responses:
-        "202":
-          description: Remove-node command accepted
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AcceptedActionResponse"
-        "422":
-          description: Invalid node id
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
 
   # ---------------------------------------------------------------------------
   # Webhooks
@@ -4806,7 +4722,9 @@ paths:
       summary: List rules that reference device IDs no longer in the device registry
       description: |
         Walks every rule's trigger, conditions and actions, collects the device IDs they
-        reference, and reports the ones that are not registered in the device store.
+        reference — modes included (`ModeIs`, `ModeChanged`, `SetMode`, per-mode steps;
+        a mode is a device, `core.mode_<name>`) — and reports the ones that are not
+        registered in the device store.
         Useful for finding automations broken by a device rename or deletion.
         IDs already rewritten to the `DELETED:` placeholder by device deletion are excluded.
         Rules with no stale references are omitted from the result.
@@ -5165,6 +5083,8 @@ paths:
       parameters:
         - $ref: "#/components/parameters/DeviceId"
       responses:
+        "400":
+          $ref: "#/components/responses/InvalidDeviceId"
         "200":
           description: Device capability schema
           content:
@@ -6006,6 +5926,8 @@ paths:
           schema:
             type: string
       responses:
+        "400":
+          $ref: "#/components/responses/InvalidDeviceId"
         "200":
           description: Its ecosystem
         "404":
@@ -6038,14 +5960,14 @@ paths:
       operationId: listRenamedDevices
       summary: Devices that moved to a new id
       description: |
-        A device moves to a new id once, when its plugin moves to ids that
-        carry the plugin's instance (`hue_abc` → `hue.abc`) and says what
-        each device was called before. homeCore moves its automations,
-        history, scenes and the rest itself; this list is for clients that
-        keep device ids of their own (saved pages and cards, scripts) to
-        follow them. A device moved twice lists each earlier id with its
-        latest. Part of the move to instance ids: goes once every plugin is
-        on them. Needs `devices:read`.
+        homeCore's own devices moved once, at the first start of this version,
+        from bare ids to `core.<id>` (`mode_night` → `core.mode_night`), as did
+        earlier plugin devices to `<instance>.<local id>`. homeCore moves its
+        automations, history, scenes and the rest itself; this list is for
+        clients that keep device ids of their own (saved pages and cards,
+        scripts) to follow them. A device moved twice lists each earlier id
+        with its latest. TRANSITION(core-ids): removed the release after. Needs
+        `devices:read`.
       tags: [devices]
       security:
         - bearerAuth: []
@@ -6080,6 +6002,11 @@ paths:
         plugin's next report. Its recorded history is kept, so a device
         brought back has it. homeCore's own devices (helpers, modes) aren't
         remembered: nothing reports them. Newest first. Needs `devices:read`.
+
+        Uninstalling a plugin (`DELETE /plugins/{id}`) keeps its devices out
+        the same way, marked `uninstalled`, so a plugin still running for a
+        moment after it is stopped can't bring them back; installing the
+        plugin again brings those back (not ones removed one by one).
       tags: [devices]
       security:
         - bearerAuth: []
@@ -6104,6 +6031,11 @@ paths:
                     removed_at:
                       type: string
                       format: date-time
+                    uninstalled:
+                      type: boolean
+                      description: |
+                        Removed by its plugin's uninstall rather than one by
+                        one; installing the plugin again brings it back.
 
   /devices/removed/{id}:
     delete:
@@ -6118,6 +6050,8 @@ paths:
       parameters:
         - $ref: "#/components/parameters/DeviceId"
       responses:
+        "400":
+          $ref: "#/components/responses/InvalidDeviceId"
         "204":
           description: No longer kept out
         "404":
@@ -8082,12 +8016,13 @@ paths:
       operationId: createGlue
       summary: Create a glue (virtual helper) device
       description: |
-        Creates a virtual device with `plugin_id` `core.glue`.  The `id` is prefixed
-        automatically with the type's prefix if not already present
-        (`switch` → `switch_`, `timer` → `timer_`, `counter` → `counter_`,
-        `number` → `number_`, `select` → `select_`, `text` → `text_`,
-        `button` → `button_`, `datetime` → `datetime_`, `group` → `group_`,
-        `threshold` → `threshold_`, `schedule` → `schedule_`).
+        Creates a virtual device with `plugin_id` `core.glue`. `id` is its device id
+        in full, `core.<type>_<name>`: `core.switch_…`, `core.timer_…`,
+        `core.counter_…`, `core.number_…`, `core.select_…`, `core.text_…`,
+        `core.button_…`, `core.datetime_…`, `core.group_…`, `core.threshold_…`,
+        `core.schedule_…`. Anything else is refused (400) with the shape it must
+        have; nothing is added to it. The response is the new device (its id in
+        `device_id`).
 
         Type-specific default attributes seeded from `config`:
 
@@ -8123,7 +8058,7 @@ paths:
                   description: Glue device type
                 id:
                   type: string
-                  description: Device id slug — the type prefix is added if missing
+                  description: The device id, `core.<type>_<name>` (e.g. `core.timer_garage_close`)
                 name:
                   type: string
                   description: Display name
@@ -8295,7 +8230,7 @@ paths:
                       properties:
                         id:
                           type: string
-                          description: Must start with `mode_`
+                          description: The mode's device id, `core.mode_<name>`
                         name:
                           type: string
                         kind:
@@ -8361,7 +8296,9 @@ paths:
       operationId: createMode
       summary: Create a mode
       description: |
-        Appends a new mode to `config/modes.toml`.  `id` must start with `mode_`.
+        Appends a new mode to `config/modes.toml`. `id` is the mode's device id,
+        `core.mode_<name>` (`a-z 0-9 _ -`); anything else is refused (400) with the
+        shape it must have. The response is the mode, its id in `id`.
         The created config is always written with no solar events and zero offsets
         (`on_event`/`off_event` cannot be supplied through this endpoint), so a
         `kind: solar` mode created here has no sun events attached.
@@ -8387,7 +8324,7 @@ paths:
               properties:
                 id:
                   type: string
-                  description: Must start with `mode_`
+                  description: The mode's device id, `core.mode_<name>`
                 name:
                   type: string
                 kind:
@@ -8428,7 +8365,7 @@ paths:
                     type: string
                     enum: [solar, manual]
         "400":
-          description: "`id` does not start with `mode_`"
+          description: "`id` is not `core.mode_<name>`"
           content:
             application/json:
               schema:
@@ -8487,7 +8424,7 @@ paths:
           required: true
           schema:
             type: string
-          description: Mode identifier (e.g. `mode_night`)
+          description: Mode id, which is its device id (e.g. `core.mode_night`)
       responses:
         "200":
           description: Mode config + state + definition
@@ -8592,7 +8529,7 @@ paths:
           required: true
           schema:
             type: string
-          description: Mode identifier (e.g. `mode_night`)
+          description: Mode id, which is its device id (e.g. `core.mode_night`)
       requestBody:
         required: true
         content:
@@ -8636,7 +8573,14 @@ paths:
         Removes the mode from `modes.toml`, deletes its criteria definition and any
         managed rules it generated, and removes its device from the registry
         (device-removal failure is logged, not surfaced).  The built-in solar modes
-        `mode_night` and `mode_day` cannot be deleted (400).
+        `core.mode_night` and `core.mode_day` cannot be deleted (400).
+
+        Rules naming the mode — a mode moment (`ModeChanged`), check
+        (`ModeIs`), step (`SetMode`) or per-mode step — are handled as for a
+        deleted device: the reference becomes `DELETED:<mode id>`, the rule is
+        turned off with `error: "references deleted device: <mode id>"`, and an
+        `automation` alert says it is off. Repointing the placeholder at
+        another mode (`POST /automations/repoint`) turns it on again.
 
         Requires scope `devices:write`.
       tags: [devices]
@@ -8648,13 +8592,13 @@ paths:
           required: true
           schema:
             type: string
-          description: Mode identifier (e.g. `mode_vacation`)
+          description: Mode identifier (e.g. `core.mode_vacation`)
       responses:
         # The handler returns 204 with an empty JSON object body attached.
         "204":
           description: Mode deleted
         "400":
-          description: "`mode_night` / `mode_day` are built-in and cannot be deleted"
+          description: "`core.mode_night` / `core.mode_day` are built-in and cannot be deleted"
           content:
             application/json:
               schema:
@@ -10186,14 +10130,17 @@ paths:
         - `state.redb` — device registry, rules, scenes, areas, users
         - `history.db` — time-series history (SQLite)
         - `config/homecore.toml`, `config/modes.toml`,
-          `config/mode_definitions.json` (each optional)
+          `config/mode_definitions.json`, `config/glue.toml` (virtual
+          devices; each optional)
         - `rules/*.ron` (and legacy `*.toml`)
         - `plugins/<plugin_id>/config.toml` for each registered plugin
           (optional per plugin)
         - `calendars/*` — the calendars rules check
 
-        Not included: the audit log (`audit.db`). The archive is built whole
-        in memory before the first byte is sent, so allow it time.
+        Not included: the audit log (`audit.db`). The archive is written to a
+        temporary file beside the kept backups before the first byte is sent
+        (so allow it time, and disk for it), then streamed with a
+        `Content-Length`.
 
         Plugin configs are keyed by plugin id, not absolute path, so a backup
         taken on host A restores correctly on host B.
@@ -10296,7 +10243,7 @@ paths:
             type: string
       responses:
         "200":
-          description: Zip archive, as `POST /system/backup` makes
+          description: Zip archive, as `POST /system/backup` makes, streamed from its file
           content:
             application/zip:
               schema:
@@ -10308,6 +10255,12 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           description: No such backup
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: The backup is there but could not be read
           content:
             application/json:
               schema:
@@ -10376,11 +10329,15 @@ paths:
       summary: Restore from a backup zip (raw zip body)
       description: |
         **Admin role required.**  The body is the **raw zip archive bytes** —
-        not multipart, not JSON, not base64.  The handler reads the request
-        body directly (`body: Bytes`) and parses it as a ZIP.
+        not multipart, not JSON, not base64.
 
-        The route raises axum's body limit to **500 MiB**; larger uploads are
-        rejected by the framework before the handler runs.
+        The upload is streamed to a temporary file in the kept-backups folder
+        (beside the state database when there is none) and read from there, so
+        memory stays flat however large it is. It may be up to **8 GiB**
+        (it was 500 MiB while it was held in memory); a larger one is
+        refused with 413 — when `Content-Length` says so, before it is read. A
+        kept backup of any size can be restored where it is
+        (`POST /system/backups/{name}/restore`).
 
         Each archive entry maps back to its canonical location (`state.redb`,
         `history.db`, `config/*`, `rules/*`, `calendars/*`, and
@@ -10450,13 +10407,16 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: The archive is larger than 8 GiB
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
-        # Returned by axum's DefaultBodyLimit layer (500 MiB) before the handler runs.
-        "413":
-          description: Uploaded archive exceeds the 500 MiB body limit
         "500":
           description: Restore task panicked
           content:
@@ -10505,7 +10465,7 @@ components:
       required: true
       schema:
         type: string
-      description: Device identifier (e.g. `light.living_room_main`)
+      description: Device id, `<instance>.<local id>` (e.g. `hue.light_7`)
 
     AlertRuleId:
       name: id
@@ -10591,6 +10551,17 @@ components:
 
     UnprocessableEntity:
       description: The request is well formed but can't be used; `error` says why
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+    InvalidDeviceId:
+      description: |
+        The id isn't a device id: device ids are `<instance>.<local id>`
+        (`hue.light_7`, `core.mode_night`). `error` says so. A valid id that
+        names no device is 404 instead. (A leftover device stored under a
+        bare id can still be removed with `DELETE /devices`.)
       content:
         application/json:
           schema:
@@ -11058,10 +11029,10 @@ components:
       properties:
         id:
           type: string
-          description: Stable while the condition lasts — `wet:{device}`, `rule:{rule}:{device}`, `plugin:{plugin}:{topic}:{device}[:{key}]`, `automation:{automation}`.
+          description: Stable while the condition lasts — `wet:{device}`, `rule:{rule}:{device}`, `plugin:{plugin}:{topic}:{device}[:{key}]`, `automation:{automation}`, `config:{file}:{entry}`.
         kind:
           type: string
-          enum: [wet, smoke, carbon_monoxide, offline, jammed, low_battery, rule, plugin, automation, refused]
+          enum: [wet, smoke, carbon_monoxide, offline, jammed, low_battery, rule, plugin, automation, refused, config]
           description: |
             `automation`: an automation turned off because a device it used
             was removed. `key` is the automation's id and `device_id` the
@@ -11071,6 +11042,15 @@ components:
             own (another plugin's device, or a topic its login may not use).
             `plugin_id` and `device_id` are that plugin; it clears ten
             minutes after the last refusal.
+            `config`: an entry of homeCore's own config files left out when
+            the file was loaded (at start or on a hot reload) — a mode in
+            `modes.toml` or a helper in `glue.toml` whose id isn't
+            `core.<kind>_<name>`, a helper of an unknown type, or the whole
+            file when it doesn't parse. `key` is the file, `device_id` the
+            entry's id (empty for the whole file); the message names the fix
+            ("Use core.mode_away."). A warning, sent to `[alerts]
+            notify_channel` like the other built-in kinds; it clears when a
+            load no longer leaves the entry out. Added with the core-ids move.
         device_id:
           type: string
         rule_id:
@@ -11214,7 +11194,7 @@ components:
       properties:
         kind:
           type: string
-          enum: [wet, smoke, carbon_monoxide, offline, jammed, low_battery, rule, plugin, automation, refused]
+          enum: [wet, smoke, carbon_monoxide, offline, jammed, low_battery, rule, plugin, automation, refused, config]
         plugin_id:
           type: string
           description: |
@@ -11273,7 +11253,7 @@ components:
           readOnly: true
         kind:
           type: string
-          enum: [wet, smoke, carbon_monoxide, offline, jammed, low_battery, rule, plugin, automation, refused]
+          enum: [wet, smoke, carbon_monoxide, offline, jammed, low_battery, rule, plugin, automation, refused, config]
           description: Only this kind; every kind when left out.
         device_id:
           type: string
@@ -12355,66 +12335,6 @@ components:
           $ref: "#/components/schemas/PluginHealth"
         instance:
           $ref: "#/components/schemas/PluginInstance"
-
-    MatterNode:
-      type: object
-      required: [node_id, commissioned_at_unix, last_interview_unix, endpoint, clusters]
-      properties:
-        node_id:
-          type: string
-        commissioned_at_unix:
-          type: integer
-          format: int64
-        last_interview_unix:
-          type: integer
-          format: int64
-        endpoint:
-          type: integer
-          format: int32
-        clusters:
-          type: array
-          items:
-            type: string
-
-    MatterNodesResponse:
-      type: object
-      required: [nodes]
-      properties:
-        nodes:
-          type: array
-          items:
-            $ref: "#/components/schemas/MatterNode"
-
-    MatterCommissionRequest:
-      type: object
-      description: Optional commissioning parameters forwarded to the Matter plugin.
-      additionalProperties: true
-
-    MatterReinterviewRequest:
-      type: object
-      required: [node_id]
-      properties:
-        node_id:
-          type: string
-        endpoint:
-          type: integer
-          minimum: 0
-          maximum: 65535
-        clusters:
-          type: array
-          items:
-            type: string
-      additionalProperties: true
-
-    AcceptedActionResponse:
-      type: object
-      required: [status, action]
-      properties:
-        status:
-          type: string
-          enum: [accepted]
-        action:
-          type: string
 
     # ---- System ----
 

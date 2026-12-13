@@ -233,9 +233,15 @@ async fn try_start(
         error!(error = %e, "Failed to publish plugin status");
     }
 
-    // Start SDK event loop (weather sensors are read-only — no commands).
+    // Start SDK event loop. Weather sensors are read-only: a command for one
+    // is answered at once with a refusal, never left unanswered.
+    let cmd_publisher = publisher.clone();
+    let on_command = move |device_id: String, _payload: serde_json::Value| {
+        let p = cmd_publisher.clone();
+        tokio::spawn(async move { registry::refuse_command(&p, &device_id).await });
+    };
     tokio::spawn(async move {
-        if let Err(e) = client.run_managed(|_device_id, _payload| {}, mgmt).await {
+        if let Err(e) = client.run_managed(on_command, mgmt).await {
             error!(error = %e, "SDK event loop exited with error");
         }
     });
@@ -243,13 +249,7 @@ async fn try_start(
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // --- Create shared state with dynamic device registry ---
-    // TRANSITION(plugin-identity): the configured prefix names old ids only.
-    let mut registry = DeviceRegistry::new(
-        publisher,
-        cfg.homecore.plugin_id.clone(),
-        cfg.ecowitt.device_prefix.clone(),
-        config_path,
-    );
+    let mut registry = DeviceRegistry::new(publisher, cfg.homecore.plugin_id.clone(), config_path);
     registry.with_force_republish(Arc::clone(&force_republish));
 
     // Parse allowed_source_ips into a typed set. Bad entries are
@@ -271,7 +271,6 @@ async fn try_start(
 
     let shared = Arc::new(SharedState {
         registry: Mutex::new(registry),
-        old_device_prefix: cfg.ecowitt.device_prefix.clone(),
         allowed_source_ips,
         last_report: Mutex::new(None),
     });
@@ -371,8 +370,6 @@ async fn try_start(
     // patch can have it nudge the poller).
     {
         let publisher = gateway_publisher;
-        // TRANSITION(plugin-identity): names the gateway's old id.
-        let old_prefix = cfg.ecowitt.device_prefix.clone();
         let plugin_id = cfg.homecore.plugin_id.clone();
         let manual_hosts = cfg.ecowitt.manual_hosts.clone();
         let configured_ip = cfg.ecowitt.gateway_ip.clone();
@@ -407,7 +404,6 @@ async fn try_start(
                 };
                 let e = match gateway_device::refresh(
                     &publisher,
-                    &old_prefix,
                     &plugin_id,
                     &ip,
                     &password,
@@ -1753,12 +1749,7 @@ async fn retire_unpaired(
         return;
     };
     let reported = shared.registry.lock().await.reported().clone();
-    let unbacked = retire::unbacked(
-        &publisher.known_devices(),
-        &reported,
-        &slots,
-        &shared.old_device_prefix,
-    );
+    let unbacked = retire::unbacked(&publisher.known_devices(), &reported, &slots);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

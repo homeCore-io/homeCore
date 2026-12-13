@@ -65,7 +65,24 @@ A plugin's device id is `<instance>.<local id>` (`hue.001788fffe6841b3_<rid>`,
 the local id is `[a-z0-9][a-z0-9_-]{0,63}`, taken from the device's permanent
 identity. Its topics are in the instance's branch. `hc_types::device_id` is
 the one parser/builder (`split`, `device_topic`, `parse_device_topic`,
-`command_topics`, `local_id`); never format a device topic by hand.
+`local_id`); never format a device topic by hand. Core's own devices are
+`core.<local id>` (`core.mode_night`, `core.timer_<name>`,
+`core.switch_<name>`; a mode's id is its device id); an ecosystem profile's
+are `<profile instance>.<local id>` (`tasmota.kitchen`). An id without an
+instance is no device id: core refuses it wherever one is required.
+
+Core's own devices are on MQTT like a plugin's (`hc_core::core_mqtt`): core
+publishes each one's whole state, `online` and schema, retained, on
+`homecore/devices/core/<local id>/{state,availability,schema}` (at start, on
+every change and reconnect; cleared with an empty retained message when the
+device is removed), and answers every command to one on its `cmd/result`
+(`bad_payload`, `not_found`, `invalid_state`, `unsupported`, `internal`). A
+plugin follows a `core.switch_*` as it follows any device. The managers never
+wait on the broker: a publisher task follows the public bus (one pending entry
+per device, latest state wins) and results go through a bounded queue. The
+state bridge ignores core's own state/availability/schema heard back (core is
+their source) and takes `cmd/result`, so `command_confirm` holds and confirms
+commands to core devices like a plugin's.
 
 ```
 # Device state  (adapter → broker → core)
@@ -87,7 +104,7 @@ homecore/devices/{instance}/{local_id}/alerts
 homecore/events/{event_type}                  # rule_fired, scene_activated, etc.
 
 # Plugin registration
-homecore/plugins/{plugin_id}/register         # capability schema JSON (may carry previous_id)
+homecore/plugins/{plugin_id}/register         # capability schema JSON
 homecore/plugins/{plugin_id}/status           # "active" | "degraded" | "offline"
 
 # System
@@ -95,19 +112,9 @@ homecore/system/status                        # broker health, retained
 homecore/system/log                           # structured log stream (optional)
 ```
 
-<!-- TRANSITION(plugin-identity) -->
-**Transition:** ids without an instance (core's own `mode_…`/`timer_…`/
-`switch_…`, topic-mapper devices, plugins on old SDKs) still use the flat
-`homecore/devices/{device_id}/…`; core reads both shapes and sends a command
-for a dotted id on both (`command_topics`; `DeviceTopic::is_transition_copy`
-marks the flat copy, which core and the SDKs skip). A registration with
-`previous_id` renames that device and everything naming it
-(`rename_on_registration`). Both go a couple of releases on; grep
-`TRANSITION(plugin-identity)`.
-
 **Design rationale:**
 - Retained messages on `state` and `availability` → new subscribers get last-known state immediately
-- Separate `cmd` topics → state flows one direction, commands the other; core never writes to `state`
+- Separate `cmd` topics → state flows one direction, commands the other; core never writes to a plugin's `state` (only its own devices', in the `core` branch)
 - `state/partial` → high-frequency sensors send diffs, not full blobs
 - The instance in the topic → the broker can tell whose a device is from the topic alone, so permissions are per plugin, never per device
 
@@ -133,8 +140,7 @@ event, `refused` alert), and both brokers check topics against the login:
     fixed roles (`hc_api::mosquitto_logins`): `hc.plugin.<plugin_id>`
     (own topics + branch) and the shared `hc.devices.read`, plus
     `hc.device-login`. Nothing per device, so devices coming and going
-    disconnect no one. Flat device topics are not allowed there. The old
-    `hc.owned.<id>` / `hc.devices.any` roles are deleted at first start.
+    disconnect no one.
 - **`[[broker.clients]]` entries** (core's own `internal.core`, scripts):
   unrestricted on the embedded broker; on Mosquitto their `allow_pub` /
   `allow_sub` become the ACL file (`hc-cli broker generate-mosquitto-config`).
@@ -249,18 +255,27 @@ plugin such as hc-thermostat checks its source's declared unit itself.
 
 ## Topic mapper (non-standard device support)
 
-Config-driven translation so Tasmota, Shelly, ESPHome, and similar devices work without a plugin. Transforms are Rhai functions for payload reshaping.
+Ecosystem profiles (`config/profiles/*.toml`, `hc-topic-map`) translate so
+Tasmota, Shelly, Zigbee2MQTT and similar devices work without a plugin. A
+profile is an instance of its own (`instance`, default its `name`): its
+devices are `<instance>.<local id>` and their commands come on
+`homecore/devices/<instance>/<local id>/cmd`. Transforms are Rhai functions
+for payload reshaping.
 
 ```toml
-[[topic_map]]
-source_pattern  = "stat/{device}/POWER"
-target_template = "homecore/devices/tasmota_{device}/state"
-transform       = "tasmota_power_to_state"
+[ecosystem]
+name = "tasmota"            # instance: tasmota
 
-[[topic_map]]
-source_pattern  = "shellies/{device}/relay/0"
-target_template = "homecore/devices/shelly_{device}/state"
-transform       = "shelly_relay_to_state"
+[[ecosystem.state_topics]]
+pattern   = "stat/{device}/POWER"   # → device tasmota.<device>
+attribute = "on"
+coerce    = { on = "onoff_to_bool" }
+
+[[ecosystem.cmd_topics]]
+source    = "homecore/devices/tasmota/{device}/cmd"
+target    = "cmnd/{device}/POWER"
+attribute = "on"
+coerce    = { on = "bool_to_onoff" }
 ```
 
 Rhai transform example:
@@ -498,7 +513,7 @@ homeCore/                          # container dir (no git)
 ### Phase 3 additions (beyond original plan)
 - [x] `hc-logging` crate: tracing setup, rolling file sink, log stream ring buffer
 - [x] `hc-notify` crate: Pushover + email notifications from rule actions
-- [x] `ModeManager`: solar modes (`mode_night`, `mode_day`) + named boolean modes; `modes.toml` hot-reload
+- [x] `ModeManager`: solar modes (`core.mode_night`, `core.mode_day`) + named boolean modes; `modes.toml` hot-reload
 - [x] `TimerManager`: virtual countdown timer devices; start/pause/resume/cancel/restart commands
 - [x] `SwitchManager`: virtual on/off switch devices (software flags for rules)
 - [x] `GET /logs/stream` WebSocket: live log tail with `level` and `module` filters
@@ -611,12 +626,6 @@ id       = "internal.core"
 password = "CHANGE_ME"
 allow_pub = ["homecore/#"]
 allow_sub = ["homecore/#"]
-
-# Topic maps for non-standard devices
-[[topic_map]]
-source_pattern  = "stat/{device}/POWER"
-target_template = "homecore/devices/tasmota_{device}/state"
-transform       = "tasmota_power_to_state"
 ```
 
 ---

@@ -351,14 +351,12 @@ pub(crate) async fn register_bridge_device(
 ) {
     let bridge_device_id = bridge.device_id();
     if let Err(e) = publisher
-        .register_device_detailed(
+        .register_device_full(
             &bridge_device_id,
             &format!("Hue Bridge {}", bridge.name),
             Some("bridge"),
             None,
             None,
-            // TRANSITION(plugin-identity): say the old id so core renames it.
-            Some(&plugin_sdk_rs::DeviceHardware::new().previously(bridge.previous_device_id())),
         )
         .await
     {

@@ -50,7 +50,7 @@ use tracing::{debug, info, warn};
 
 use crate::alarms;
 use crate::api::content;
-use crate::config::{DeviceConfig, SonosConfig};
+use crate::config::SonosConfig;
 use crate::events::NotifyEvent;
 use crate::grouping;
 use crate::roster::{self, Known, Roster};
@@ -259,7 +259,6 @@ struct Catalog {
 pub struct Bridge {
     state: AppState,
     hc_to_uuid: HashMap<String, String>,
-    config_map: HashMap<String, DeviceConfig>,
     publisher: DevicePublisher,
     /// Base URL for GENA callbacks, e.g. `"http://192.168.1.10:5005"`;
     /// `None` with the HTTP API off — nothing to call back to.
@@ -271,7 +270,7 @@ pub struct Bridge {
     roster: Roster,
     roster_path: PathBuf,
     /// The roster has changes not yet on disk (a save failed, or the start's
-    /// migration): saved again on the next heartbeat.
+    /// start dropped a speaker from it): saved again on the next heartbeat.
     roster_unsaved: bool,
     /// The last topology read, and the speakers it says are part of others.
     topology: Option<Topology>,
@@ -303,11 +302,6 @@ impl Bridge {
         redeclare: Redeclare,
         status: StatusBoard,
     ) -> Self {
-        let config_map = cfg
-            .devices
-            .iter()
-            .map(|d| (d.uuid.clone(), d.clone()))
-            .collect();
         let callback_base = callback_base(&cfg.api);
         // Without a reachable callback, speakers cannot say what changed and
         // the page is only as fresh as the 60-second heartbeat.
@@ -333,13 +327,8 @@ impl Bridge {
             );
         }
         let mut roster = Roster::load(&roster_path);
-        // TRANSITION(plugin-identity): ids from the speaker's name become ids
-        // from its UUID; the old one is kept to send as `previous_id`.
         // Saved when the bridge starts running.
-        let roster_unsaved = roster.migrate(|uuid| new_id(&publisher, uuid));
-        if roster_unsaved {
-            info!("Speaker roster moved to ids from each speaker's UUID");
-        }
+        let roster_unsaved = roster.drop_foreign_ids(|uuid| new_id(&publisher, uuid));
         let not_answering = plugin_sdk_rs::NotAnswering::new(notices.clone(), "Sonos speaker")
             .with_remedy(
                 "Check each one is powered and on the network. A speaker that has gone for \
@@ -351,7 +340,6 @@ impl Bridge {
             state,
             hc_to_uuid: HashMap::new(),
             not_answering,
-            config_map,
             publisher,
             callback_base,
             notices,
@@ -611,11 +599,6 @@ impl Bridge {
             return;
         };
         let mut hw = DeviceHardware::new().manufacturer("Sonos");
-        // TRANSITION(plugin-identity): the id it had before (a pin, else the
-        // roster's), so core renames that device to this one.
-        if let Some(prev) = self.previous_id(uuid) {
-            hw = hw.previously(prev);
-        }
         if !model.trim().is_empty() {
             hw = hw.model(model);
         }
@@ -668,43 +651,6 @@ impl Bridge {
                 self.roster_unsaved = true;
             }
         }
-    }
-
-    /// TRANSITION(plugin-identity): the id a speaker had before ids came from
-    /// its UUID. A `[[devices]]` pin first: it was the operator's choice of
-    /// id, the one their rules named, so it is the device core has to rename.
-    /// Else the roster's old id; none for a speaker new since the change.
-    fn previous_id(&self, uuid: &str) -> Option<String> {
-        let current = self.roster.speakers.get(uuid).map(|k| k.hc_id.as_str());
-        self.config_map
-            .get(uuid)
-            .map(|c| c.hc_id.trim().to_string())
-            .filter(|p| !p.is_empty())
-            .or_else(|| {
-                self.roster
-                    .speakers
-                    .get(uuid)
-                    .and_then(|k| k.previous_id.clone())
-            })
-            .filter(|p| Some(p.as_str()) != current)
-    }
-
-    /// TRANSITION(plugin-identity): a speaker named by the id it had before
-    /// (a "group with" saved in a rule, an action's argument) is the speaker
-    /// with that previous id now; any other id is returned as it is.
-    fn current_id(&self, said: &str) -> String {
-        if self.hc_to_uuid.contains_key(said) || self.roster.uuid_of(said).is_some() {
-            return said.to_string();
-        }
-        if let Some(id) = self.roster.current_id_of(said) {
-            return id.to_string();
-        }
-        self.config_map
-            .values()
-            .find(|c| c.hc_id == said)
-            .and_then(|c| self.roster.speakers.get(&c.uuid))
-            .map(|k| k.hc_id.clone())
-            .unwrap_or_else(|| said.to_string())
     }
 
     // ── Discovery ─────────────────────────────────────────────────────────────
@@ -760,7 +706,6 @@ impl Bridge {
                         hc_id,
                         name,
                         host: Some(host_port),
-                        previous_id: None,
                     },
                 );
                 self.save_roster().await;
@@ -865,7 +810,6 @@ impl Bridge {
                 hc_id: hc_id.clone(),
                 name: room_name,
                 host: Some(host_port),
-                previous_id: None,
             },
         );
         self.save_roster().await;
@@ -1326,15 +1270,7 @@ impl Bridge {
                     }
                 };
                 let host = self.roster.speakers.get(uuid).and_then(|k| k.host.clone());
-                self.roster.remember(
-                    uuid,
-                    Known {
-                        hc_id,
-                        name,
-                        host,
-                        previous_id: None,
-                    },
-                );
+                self.roster.remember(uuid, Known { hc_id, name, host });
                 self.declare(uuid).await;
             }
             self.save_roster().await;
@@ -1481,12 +1417,7 @@ impl Bridge {
                 leader,
                 members,
                 reply,
-            } => {
-                // TRANSITION(plugin-identity): speakers named by their old ids.
-                let leader = self.current_id(&leader);
-                let members = members.iter().map(|m| self.current_id(m)).collect();
-                self.start_group(leader, members, Reply::Action(reply))
-            }
+            } => self.start_group(leader, members, Reply::Action(reply)),
             Request::Forget { device_id, reply } => {
                 let answer = self.forget(&device_id).await;
                 let _ = reply.send(answer);
@@ -1581,8 +1512,6 @@ impl Bridge {
     /// homeCore, and the plugin no longer remembers it. Refused while it
     /// answers — it would only be found and registered again.
     async fn forget(&mut self, device_id: &str) -> Value {
-        // TRANSITION(plugin-identity): a speaker named by its old id.
-        let device_id = &self.current_id(device_id);
         let uuid = self
             .hc_to_uuid
             .get(device_id)
@@ -1674,11 +1603,7 @@ impl Bridge {
         // asleep, who are asked anyway and answer "no answer". Reported when
         // it finishes.
         if BRIDGE_ACTIONS.contains(&action.as_str()) {
-            // TRANSITION(plugin-identity): members named by their old ids.
-            let members = members_of(&cmd)
-                .iter()
-                .map(|m| self.current_id(m))
-                .collect();
+            let members = members_of(&cmd);
             self.start_group(hc_id.clone(), members, Reply::Device(hc_id));
             return;
         }
@@ -1807,8 +1732,7 @@ impl Bridge {
         if cmd["action"] != "join" {
             return Ok(cmd);
         }
-        // TRANSITION(plugin-identity): a leader named by its old id.
-        let said = self.current_id(cmd["coordinator"].as_str().unwrap_or(""));
+        let said = cmd["coordinator"].as_str().unwrap_or("").to_string();
         let st = self.state.read().await;
         let uuid = self
             .hc_to_uuid
@@ -2030,10 +1954,13 @@ mod members_tests {
     fn members_are_a_list_or_one() {
         let ids = |v| members_of(&json!({ "action": "group", "members": v }));
         assert_eq!(
-            ids(json!(["sonos_office_2", "sonos_bathroom"])),
-            vec!["sonos_office_2", "sonos_bathroom"]
+            ids(json!(["sonos.rincon_office2", "sonos.rincon_bathroom"])),
+            vec!["sonos.rincon_office2", "sonos.rincon_bathroom"]
         );
-        assert_eq!(ids(json!("sonos_office_2")), vec!["sonos_office_2"]);
+        assert_eq!(
+            ids(json!("sonos.rincon_office2")),
+            vec!["sonos.rincon_office2"]
+        );
         assert!(ids(json!([])).is_empty());
         assert!(ids(json!(null)).is_empty());
         assert!(ids(json!("")).is_empty());
@@ -2161,10 +2088,9 @@ mod not_answering_tests {
         roster.remember(
             "RINCON_TEST01400",
             crate::roster::Known {
-                hc_id: "sonos_kitchen".into(),
+                hc_id: "sonos.rincon_test01400".into(),
                 name: "Kitchen".into(),
                 host: None,
-                previous_id: None,
             },
         );
         roster.save(&roster_path).await.unwrap();
@@ -2188,8 +2114,7 @@ mod not_answering_tests {
         assert_eq!(notice.level, plugin_sdk_rs::types::NoticeLevel::Warning);
         assert!(notice.message.contains("Kitchen"), "{}", notice.message);
 
-        // TRANSITION(plugin-identity): forgotten by the id it had before.
-        b.forget("sonos_kitchen").await;
+        b.forget("sonos.rincon_test01400").await;
         assert!(b.roster.speakers.is_empty());
         assert!(!notices
             .current()
@@ -2221,7 +2146,6 @@ mod not_answering_tests {
                     hc_id: (*id).into(),
                     name: (*name).into(),
                     host: None,
-                    previous_id: None,
                 },
             );
         }
@@ -2253,85 +2177,31 @@ mod not_answering_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// TRANSITION(plugin-identity): the house's `sonos_office_1` and
-    /// `sonos_bathroom` get ids from their UUIDs, report the old ones, and
-    /// the roster file on disk says so after one start.
+    /// A roster speaker under a name-made id from before homeCore 0.3 is
+    /// dropped at start (it has no topics), and the file on disk loses it
+    /// once the bridge saves; one under its UUID's id stays.
     #[tokio::test]
-    async fn ids_come_from_the_uuid_and_the_old_one_is_previous() {
+    async fn a_speaker_under_an_old_id_is_dropped_at_start() {
         let (mut b, dir) = bridge_with(
             "ids",
             &SonosConfig::default(),
             &[
                 ("RINCON_347E5C3D12E401400", "sonos_office_1", "Office-1"),
-                ("RINCON_B8E9372A0C9A01400", "sonos_bathroom", "Bathroom"),
+                (
+                    "RINCON_B8E9372A0C9A01400",
+                    "sonos.rincon_b8e9372a0c9a01400",
+                    "Bathroom",
+                ),
             ],
         );
-        let k = &b.roster.speakers["RINCON_347E5C3D12E401400"];
-        assert_eq!(k.hc_id, "sonos.rincon_347e5c3d12e401400");
-        assert_eq!(
-            b.previous_id("RINCON_347E5C3D12E401400").as_deref(),
-            Some("sonos_office_1")
-        );
-        assert_eq!(
-            b.previous_id("RINCON_B8E9372A0C9A01400").as_deref(),
-            Some("sonos_bathroom")
-        );
-        // A speaker the plugin never knew before has no previous id.
-        assert_eq!(b.previous_id("RINCON_000E58A1B2C301400"), None);
-        // Old ids in actions still find the speaker.
-        assert_eq!(
-            b.current_id("sonos_office_1"),
-            "sonos.rincon_347e5c3d12e401400"
-        );
-        assert_eq!(
-            b.current_id("sonos.rincon_347e5c3d12e401400"),
-            "sonos.rincon_347e5c3d12e401400"
-        );
-        assert_eq!(b.current_id("sonos_nowhere"), "sonos_nowhere");
-        // The migration is saved as the bridge starts running (off the
-        // runtime threads), and again each heartbeat until it is.
+        assert!(!b.roster.speakers.contains_key("RINCON_347E5C3D12E401400"));
         assert!(b.roster_unsaved);
         b.save_roster().await;
         assert!(!b.roster_unsaved);
         let on_disk = Roster::load(&b.roster_path);
         assert_eq!(
-            on_disk.speakers["RINCON_B8E9372A0C9A01400"]
-                .previous_id
-                .as_deref(),
-            Some("sonos_bathroom")
-        );
-        assert_eq!(
-            on_disk.speakers["RINCON_B8E9372A0C9A01400"].hc_id,
-            "sonos.rincon_b8e9372a0c9a01400"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// TRANSITION(plugin-identity): a `[[devices]]` pin was the operator's
-    /// id for the speaker; it is the previous id, even over the roster's.
-    #[tokio::test]
-    async fn a_pinned_id_is_the_previous_id() {
-        let cfg = SonosConfig {
-            devices: vec![DeviceConfig {
-                uuid: "RINCON_347E5C3D12E401400".into(),
-                hc_id: "den_speaker".into(),
-                name: String::new(),
-                area: None,
-            }],
-            ..SonosConfig::default()
-        };
-        let (b, dir) = bridge_with(
-            "pin",
-            &cfg,
-            &[("RINCON_347E5C3D12E401400", "sonos_office_1", "Office-1")],
-        );
-        assert_eq!(
-            b.previous_id("RINCON_347E5C3D12E401400").as_deref(),
-            Some("den_speaker")
-        );
-        assert_eq!(
-            b.current_id("den_speaker"),
-            "sonos.rincon_347e5c3d12e401400"
+            on_disk.speakers.keys().collect::<Vec<_>>(),
+            ["RINCON_B8E9372A0C9A01400"]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2415,7 +2285,7 @@ mod not_answering_tests {
         let (b, dir) = bridge_with(
             "absent-cmd",
             &SonosConfig::default(),
-            &[("RINCON_TEST01400", "sonos_kitchen", "Kitchen")],
+            &[("RINCON_TEST01400", "sonos.rincon_test01400", "Kitchen")],
         );
         let why = b.unreachable("sonos.rincon_test01400");
         assert_eq!(why, "Kitchen is not answering");

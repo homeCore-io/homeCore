@@ -241,6 +241,9 @@ pub async fn ws_events_handler(
         Ok(c) => c,
         Err(resp) => return *resp,
     };
+    if let Some(bad) = crate::handlers::not_device_ids(query.device_id.iter()) {
+        return bad.into_response();
+    }
 
     let user_agent = headers
         .get(axum::http::header::USER_AGENT)

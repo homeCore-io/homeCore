@@ -65,9 +65,7 @@ resource id: `hue.001788fffe6841b3` for the bridge,
 `hue.001788fffe6841b3_019f9c7b-e17d-4bf0-86c6-30610690fd62` for a light,
 room, scene or sensor (a sensor is its motion, contact or button resource,
 with its other resources folded in). Several bridges on one instance never
-share an id. A device registered under the old id
-(`hue_001788fffe6841b3_light_019f9c7b_e17d_…`) is renamed to the new one,
-with its rules and history, the first time this version sees it.
+share an id.
 
 | Device | Publishes | Takes |
 |---|---|---|

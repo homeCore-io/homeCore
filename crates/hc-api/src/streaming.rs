@@ -178,7 +178,9 @@ pub fn spawn_stream_cache_populator(raw_bus: &EventBus, cache: StreamCache) {
                             cache.append(cache_key(&pid, &request_id), val, is_term).await;
                         }
                         Ok(_) => {}
-                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            tracing::warn!(missed = n, "Stream cache: fell behind the event bus and missed messages; some stream output was not kept");
+                        }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -326,7 +328,9 @@ pub fn spawn_terminal_observer(registry: StreamingRegistry, event_bus: &EventBus
                     }
                 }
                 Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!(missed = n, "Streams: fell behind the event bus and missed messages; a finished stream may stay open until it times out");
+                }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }

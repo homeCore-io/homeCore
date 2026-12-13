@@ -32,9 +32,7 @@ add_streams = true
 # cameras arrive as channels. A camera's device id comes from its serial
 # number (reolink.<serial>), and an NVR's camera's from the NVR's serial and
 # the camera's uid (reolink.<nvr serial>_<uid>); its spotlight and siren add
-# _spotlight and _siren. TRANSITION(plugin-identity): `id` made the old ids
-# (reolink_<id>, reolink_<id>_<channel>), sent once so homeCore renames each
-# device; keep it as it is until this version has run.
+# _spotlight and _siren. `id` names the address in alerts and status.
 #[[reolink.hosts]]
 #id       = "driveway"
 #name     = "Driveway"

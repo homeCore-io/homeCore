@@ -129,7 +129,7 @@ homeCore's home directory — and restarts the plugin when that file changes.
 | Code | Means |
 |---|---|
 | `no_devices_configured` | No controllers configured yet, so there is nothing to bridge. Clears when one is added. |
-| `controllers_held` | Controllers listed under an old id that haven't answered yet, so their MAC (their new id) isn't known; they are added once they answer. |
+| `controllers_without_mac` | Controllers whose `hc_id` isn't their MAC (an id from before 0.3, or a typo); they are not added, and no removed controller is retired, until it is fixed. |
 
 ## Configuration
 
@@ -146,13 +146,5 @@ homeCore's home directory — and restarts the plugin when that file changes.
   in homeCore is the plugin's instance and the MAC (`wled.20500d54366c`).
   `add_device` writes it.
 
-### Moving from the old ids
-
-Earlier versions listed a controller under a whole device id
-(`hc_id = "wled_54366c"`). On its first start this version asks each such
-controller for its MAC, rewrites the entry to `hc_id = "<mac>"` with
-`previous_id = "<old id>"`, moves its backups, and tells homeCore the old id,
-which renames the device with its rules and history. A controller that
-doesn't answer is left out (a `controllers_held` warning names it) until it
-does; the plugin then restarts itself to add it. Actions still accept the
-old id.
+A `previous_id` left in a `[[devices]]` entry by 0.3.x is no longer read;
+the plugin names it in a warning, and it can be removed.

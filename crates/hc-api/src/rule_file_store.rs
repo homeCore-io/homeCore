@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 /// Recognised rule file extensions (RON preferred, TOML legacy).
-fn is_rule_file(path: &Path) -> bool {
+pub(crate) fn is_rule_file(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|e| e.to_str()),
         Some("ron") | Some("toml")
@@ -94,56 +94,27 @@ impl RuleFileStore {
         names
     }
 
-    /// TRANSITION(plugin-identity): point rules at every rename the store
-    /// keeps whose old id is not a device. Rules follow a rename from its
-    /// event, which lives only in memory: core stopped before they followed
-    /// it, or this follower fell behind the bus, and they would name an id
-    /// nothing has any more, for good. Run at start and after missed events;
-    /// a rename already followed finds nothing to change.
-    pub async fn catch_up_renames(&self, store: &hc_state::StateStore) {
-        let renamed = match store.list_renamed_devices().await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!(error = %e, "rules could not catch up with renamed devices");
-                return;
-            }
-        };
-        let devices = store.list_devices().await.unwrap_or_default();
-        // An old id that is a device again (moved back) is itself.
-        let renames: Vec<(String, String)> = renamed
-            .into_iter()
-            .filter(|r| r.from != r.to && !devices.iter().any(|d| d.device_id == r.from))
-            .map(|r| (r.from, r.to))
-            .collect();
-        if renames.is_empty() {
-            return;
-        }
-        let dir = self.dir.clone();
-        match tokio::task::spawn_blocking(move || repoint_many(&dir, &renames, &devices)).await {
-            Ok(Ok(rules)) if !rules.is_empty() => {
-                tracing::info!(?rules, "Automations caught up with renamed devices")
-            }
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                tracing::warn!(error = %e, "rules could not catch up with renamed devices")
-            }
-            Err(e) => tracing::warn!(error = %e, "rule rename catch-up task failed"),
-        }
-    }
-
     /// Follow every device removal announced on `bus`, whatever removed it.
     pub fn follow_removals(&self, bus: &hc_core::EventBus, store: hc_state::StateStore) {
         let me = self.clone();
         let mut rx = bus.subscribe();
         tokio::spawn(async move {
-            // Subscribed first, so a rename now is caught by one or the other.
-            me.catch_up_renames(&store).await;
             loop {
                 match rx.recv().await {
                     Ok(hc_types::event::Event::DeviceRemoved {
                         device_id, removed, ..
                     }) => {
-                        let mut devices = store.list_devices().await.unwrap_or_default();
+                        let mut devices = match store.list_devices().await {
+                            Ok(d) => d,
+                            Err(e) => {
+                                // Rules naming it by name may then be missed.
+                                tracing::warn!(
+                                    device = %device_id, error = %e,
+                                    "Rules following a removed device: couldn't read the devices"
+                                );
+                                Vec::new()
+                            }
+                        };
                         if let Some(d) = removed {
                             devices.push((*d).clone());
                         }
@@ -156,38 +127,12 @@ impl RuleFileStore {
                             );
                         }
                     }
-                    // TRANSITION(plugin-identity): rules follow a device to
-                    // its new id.
-                    Ok(hc_types::event::Event::DeviceRenamed { from, to, .. }) => {
-                        let devices = store.list_devices().await.unwrap_or_default();
-                        let dir = me.dir.clone();
-                        let (f, t) = (from.clone(), to.clone());
-                        match tokio::task::spawn_blocking(move || {
-                            repoint_device_refs(&dir, &f, &t, &devices)
-                        })
-                        .await
-                        {
-                            Ok(Ok(rules)) if !rules.is_empty() => {
-                                tracing::info!(
-                                    from,
-                                    to,
-                                    ?rules,
-                                    "Automations follow a renamed device"
-                                )
-                            }
-                            Ok(Ok(_)) => {}
-                            Ok(Err(e)) => tracing::warn!(from, to, error = %e,
-                                "rules naming a renamed device were not updated"),
-                            Err(e) => tracing::warn!(error = %e, "rule rename task failed"),
-                        }
-                    }
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         tracing::warn!(
                             "rules: missed {n} events; a rule naming a device removed meanwhile \
                              is held off when it is next loaded, but keeps the device's id"
                         );
-                        me.catch_up_renames(&store).await;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
@@ -380,7 +325,7 @@ pub fn rule_path(dir: &Path, name: &str) -> PathBuf {
 }
 
 /// Parse a rule file based on its extension.
-fn parse_rule_file(path: &Path, content: &str) -> Option<Rule> {
+pub(crate) fn parse_rule_file(path: &Path, content: &str) -> Option<Rule> {
     match path.extension().and_then(|e| e.to_str()) {
         Some("ron") => ron::from_str(content).ok(),
         Some("toml") => toml::from_str(content).ok(),
@@ -568,13 +513,18 @@ fn repoint_many(
 }
 
 /// Returns `true` if any trigger, check, or step in `rule` directly
-/// references `device_id` (does not search inside Rhai script strings).
-/// The fields searched are the resolver's own list,
-/// [`hc_core::rule_resolver::visit_device_refs_mut`].
+/// references `device_id` (does not search inside Rhai script strings):
+/// as a device, by id or name, or as a mode, by id (a mode is a device too).
+/// The fields searched are the resolver's own lists,
+/// [`hc_core::rule_resolver::visit_device_refs_mut`] and
+/// [`hc_core::rule_resolver::visit_mode_refs_mut`].
 fn rule_references_device(rule: &Rule, device_id: &str, devices: &[DeviceState]) -> bool {
     hc_core::rule_resolver::device_refs(rule)
         .iter()
         .any(|id| hc_core::rule_resolver::reference_points_to_device(id, device_id, devices))
+        || hc_core::rule_resolver::mode_refs(rule)
+            .iter()
+            .any(|id| id == device_id)
 }
 
 /// Mutably replace all occurrences of `device_id` with `placeholder` in a rule.
@@ -586,6 +536,12 @@ fn replace_device_refs(
 ) {
     let _ = hc_core::rule_resolver::visit_device_refs_mut(rule, &mut |id| {
         if hc_core::rule_resolver::reference_points_to_device(id, device_id, devices) {
+            *id = placeholder.to_string();
+        }
+        Ok(())
+    });
+    let _ = hc_core::rule_resolver::visit_mode_refs_mut(rule, &mut |id| {
+        if id == device_id {
             *id = placeholder.to_string();
         }
         Ok(())
@@ -745,75 +701,6 @@ mod tests {
         assert_eq!(device_id, "other_door");
     }
 
-    /// TRANSITION(plugin-identity): rules follow a rename from its event,
-    /// which is in memory only. Core stopped before they followed it (or the
-    /// follower fell behind the bus): the store has the device under its new
-    /// id and the rules still name the old one, which is nothing any more.
-    /// They catch up from the store's renames, but not for an old id that is
-    /// a device again.
-    #[tokio::test]
-    async fn rules_catch_up_with_a_rename_whose_event_they_missed() {
-        use super::{parse_rule_file, Rule, RuleFileStore};
-        use hc_types::device::DeviceState;
-        use hc_types::rule::Trigger;
-
-        let rule = |name: &str, device: &str| -> Rule {
-            serde_json::from_value(serde_json::json!({
-                "id": uuid::Uuid::new_v4(), "name": name, "enabled": true, "priority": 0,
-                "trigger": { "DeviceStateChanged": { "device_id": device } },
-                "conditions": [], "actions": []
-            }))
-            .unwrap()
-        };
-        let dir = tempfile::TempDir::new().unwrap();
-        let state = hc_state::StateStore::open(
-            dir.path().join("state.redb").to_str().unwrap(),
-            dir.path().join("history.db").to_str().unwrap(),
-        )
-        .await
-        .unwrap();
-        for id in ["hue_a", "hue_b"] {
-            state
-                .upsert_device(&DeviceState::new(id, id, "plugin.hue"))
-                .await
-                .unwrap();
-        }
-        let (hall, den) = (rule("Hall", "hue_a"), rule("Den", "hue_b"));
-        let rules = RuleFileStore::new(dir.path().join("rules"));
-        rules.write_rule(&hall).unwrap();
-        rules.write_rule(&den).unwrap();
-        state
-            .rename_device("hue_a", "hue.a")
-            .await
-            .unwrap()
-            .unwrap();
-        // Renamed and renamed back: `hue_b` is a device, its rule is right.
-        state
-            .rename_device("hue_b", "hue.b")
-            .await
-            .unwrap()
-            .unwrap();
-        state
-            .rename_device("hue.b", "hue_b")
-            .await
-            .unwrap()
-            .unwrap();
-
-        rules.catch_up_renames(&state).await;
-
-        let named = |r: &Rule| {
-            let path = rules.find_file(r.id).unwrap().unwrap();
-            let text = std::fs::read_to_string(&path).unwrap();
-            let r = parse_rule_file(&path, &text).unwrap();
-            let Trigger::DeviceStateChanged { device_id, .. } = r.trigger else {
-                panic!()
-            };
-            device_id
-        };
-        assert_eq!(named(&hall), "hue.a");
-        assert_eq!(named(&den), "hue_b");
-    }
-
     /// Deleting a device turns off a rule that names it only in a field the
     /// reference walk used to skip: a picture to send, or a step nested in a
     /// for each alert.
@@ -884,6 +771,105 @@ mod tests {
             }
         }
     }
+    /// Deleting a mode turns off the rules naming it, wherever they do — a
+    /// mode moment, check or step — with the `DELETED:` placeholder a deleted
+    /// device leaves, and repointing it at another mode turns them on again.
+    #[test]
+    fn deleting_a_mode_turns_off_the_rules_naming_it() {
+        use super::{nullify_device_refs, repoint_device_refs, Rule, RuleFileStore};
+
+        let rule = |name: &str, v: serde_json::Value| -> Rule {
+            let mut base = serde_json::json!({
+                "id": uuid::Uuid::new_v4(),
+                "name": name,
+                "enabled": true,
+                "priority": 0,
+                "tags": [],
+                "trigger": "ManualTrigger",
+                "actions": [],
+            });
+            for (k, x) in v.as_object().unwrap() {
+                base[k] = x.clone();
+            }
+            serde_json::from_value(base).unwrap()
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = RuleFileStore::new(dir.path());
+        for r in [
+            rule(
+                "Check",
+                serde_json::json!({ "conditions": [
+                    { "ModeIs": { "mode_id": "core.mode_away", "on": true } }
+                ] }),
+            ),
+            rule(
+                "Moment",
+                serde_json::json!({ "trigger": { "ModeChanged": { "mode_id": "core.mode_away" } } }),
+            ),
+            rule(
+                "Step",
+                serde_json::json!({ "actions": [{ "action":
+                    { "SetMode": { "mode_id": "core.mode_away", "command": "On" } } }] }),
+            ),
+            rule(
+                "Other",
+                serde_json::json!({ "conditions": [
+                    { "ModeIs": { "mode_id": "core.mode_night", "on": true } }
+                ] }),
+            ),
+        ] {
+            store.write_rule(&r).unwrap();
+        }
+
+        let mut off = nullify_device_refs(dir.path(), "core.mode_away", &[]).unwrap();
+        off.sort();
+        assert_eq!(off, ["Check", "Moment", "Step"]);
+        let rules = || -> Vec<Rule> {
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(|e| {
+                    let path = e.unwrap().path();
+                    let text = std::fs::read_to_string(&path).ok()?;
+                    super::parse_rule_file(&path, &text)
+                })
+                .collect()
+        };
+        for r in rules() {
+            let modes = hc_core::rule_resolver::mode_refs(&r);
+            if r.name == "Other" {
+                assert!(r.enabled);
+                assert_eq!(modes, ["core.mode_night"]);
+            } else {
+                assert!(!r.enabled, "{} left on", r.name);
+                assert_eq!(modes, ["DELETED:core.mode_away"], "{}", r.name);
+                assert_eq!(
+                    r.error.as_deref(),
+                    Some("references deleted device: core.mode_away")
+                );
+            }
+        }
+        // And they are what the alert engine says are off.
+        let off = hc_core::alerts::automations_off(
+            &rules(),
+            &std::collections::BTreeMap::new(),
+            chrono::Utc::now(),
+        );
+        assert_eq!(off.len(), 3);
+        assert!(off.values().all(|a| a
+            .message
+            .ends_with("is off: it used core.mode_away, which was removed")
+            && a.reason.contains("Choose another mode")));
+
+        let mut back =
+            repoint_device_refs(dir.path(), "core.mode_away", "core.mode_guest", &[]).unwrap();
+        back.sort();
+        assert_eq!(back, ["Check", "Moment", "Step"]);
+        for r in rules().into_iter().filter(|r| r.name != "Other") {
+            assert!(r.enabled, "{} still off", r.name);
+            assert_eq!(hc_core::rule_resolver::mode_refs(&r), ["core.mode_guest"]);
+        }
+    }
+
     /// A device removed outside the API (its plugin unregistering it, a mode
     /// deleted) turns its rules off too, including one naming it by name,
     /// and the API caller of the same removal gets the same list.
@@ -938,7 +924,8 @@ mod tests {
         // Removed the way a plugin's unregister does: the store only.
         assert!(state.delete_device("lamp_1").await.unwrap());
         let mut off = Vec::new();
-        for _ in 0..100 {
+        // Up to 10 s: the rewrite is quick, but a loaded machine is slow.
+        for _ in 0..500 {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             off = hc_core::rule_loader::load_all(&rules.dir)
                 .unwrap()

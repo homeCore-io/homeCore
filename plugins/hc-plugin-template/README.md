@@ -115,12 +115,11 @@ which is where the broker checks that the device is yours.
   rewritten: a silent fix-up would move its rules and history to a different
   device the day the rule changed. The template raises a notice for one the
   SDK refuses and leaves that device out.
-- Never reuse a local id.
-
-Moving a plugin that already has devices under other ids: register each with
-`DeviceHardware::new().previously(old_id)` and `register_device_detailed`, and
-homeCore renames the device, with its rules and history, the first time it
-sees it.
+- Never reuse a local id, and never change one: a device under a new id is a
+  new device, without the old one's rules and history.
+- Registration refuses any id that isn't `<instance>.<local id>` in your
+  instance, with an error naming it; build ids with `device_id` and you never
+  see it.
 
 ## Why the event loop starts first
 

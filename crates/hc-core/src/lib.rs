@@ -15,6 +15,9 @@ pub mod alerts;
 pub mod battery_watcher;
 pub mod calendar_store;
 pub mod command_confirm;
+pub mod config_problems;
+pub mod core_ids;
+pub mod core_mqtt;
 pub mod device_naming;
 pub mod engine;
 pub mod executor;
@@ -398,6 +401,21 @@ impl Core {
     )> {
         info!("homeCore kernel starting");
 
+        // Core's own devices on MQTT like a plugin's (`core_mqtt`): started
+        // before the managers, so it hears every change they announce. With
+        // it, commands to core's devices are answered on `cmd/result`, so
+        // they are held for confirmation like a plugin's.
+        let answers = match &self.publish {
+            Some(ph) => {
+                let answers = core_mqtt::spawn(ph.clone(), &self.pub_bus, self.state.clone());
+                if let Some(a) = &self.alerts {
+                    a.commands().set_core_answers();
+                }
+                answers
+            }
+            None => core_mqtt::CoreAnswers::none(),
+        };
+
         // State bridge: internal bus MqttMessage → DeviceStateChanged on public bus.
         let bridge_bus = self.internal_bus.clone();
         let bridge_pub_bus = self.pub_bus.clone();
@@ -536,7 +554,8 @@ impl Core {
             self.internal_bus.clone(),
             self.pub_bus.clone(),
             self.state.clone(),
-        );
+        )
+        .with_answers(answers.clone());
         tokio::spawn(timer_mgr.start());
 
         // Battery watcher: synthesizes DeviceBatteryLow/Recovered events from
@@ -566,8 +585,9 @@ impl Core {
 
         // Load glue device definitions from config/glue.toml (seed-only).
         if let Some(glue_path) = self.glue_path.as_ref() {
-            if let Err(e) = glue::config::load_glue_config(glue_path, &self.state).await {
-                warn!(error = %e, "Failed to load glue.toml");
+            let problems = glue::config::load_and_check(glue_path, &self.state).await;
+            if let Some(a) = &self.alerts {
+                a.set_config_problems(&glue::config::file_name_of(glue_path), problems);
             }
         }
 
@@ -577,9 +597,13 @@ impl Core {
             self.internal_bus.clone(),
             self.pub_bus.clone(),
             self.state.clone(),
-        );
+        )
+        .with_answers(answers.clone());
         if let Some(ref path) = self.glue_path {
             glue_mgr = glue_mgr.with_config_path(path.clone());
+        }
+        if let Some(a) = &self.alerts {
+            glue_mgr = glue_mgr.with_alerts(a.clone());
         }
         tokio::spawn(glue_mgr.start());
 
@@ -617,14 +641,18 @@ impl Core {
 
         // Mode manager: solar + manual named boolean modes.
         if let Some(modes_path) = self.modes_path.clone() {
-            let mode_mgr = mode_manager::ModeManager::new(
+            let mut mode_mgr = mode_manager::ModeManager::new(
                 self.internal_bus.clone(),
                 self.pub_bus.clone(),
                 self.state.clone(),
                 self.location,
                 modes_path,
                 self.startup_delay_secs,
-            );
+            )
+            .with_answers(answers.clone());
+            if let Some(a) = &self.alerts {
+                mode_mgr = mode_mgr.with_alerts(a.clone());
+            }
             tokio::spawn(mode_mgr.start());
         }
 

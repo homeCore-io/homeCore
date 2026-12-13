@@ -21,14 +21,14 @@
 #   Online:   {device}/online                     "true"/"false"
 #
 # ─── homeCore Device IDs ──────────────────────────────────────────────────────
-#   Switch components:     shelly_{device}_switch_{id}
-#   Light/Dimmer:          shelly_{device}_light_{id}
-#   Cover/Roller:          shelly_{device}_cover_{id}
-#   Sensor (HT, add-on):  shelly_{device}_sensor
-#   Energy meter (3EM):   shelly_{device}_em
-#   Input:                 shelly_{device}_input_{id}
-#   Voltmeter (Uni):       shelly_{device}_voltmeter_{id}
-#   Availability:          shelly_{device}  (physical device)
+#   Switch components:     shelly-gen2.{device}_switch_{id}
+#   Light/Dimmer:          shelly-gen2.{device}_light_{id}
+#   Cover/Roller:          shelly-gen2.{device}_cover_{id}
+#   Sensor (HT, add-on):  shelly-gen2.{device}_sensor
+#   Energy meter (3EM):   shelly-gen2.{device}_em
+#   Input:                 shelly-gen2.{device}_input_{id}
+#   Voltmeter (Uni):       shelly-gen2.{device}_voltmeter_{id}
+#   Availability:          shelly-gen2.{device}  (physical device)
 #
 # ─── Command payloads (homeCore → device) ─────────────────────────────────────
 #   Switch / Plug:  {"on": true}  or  {"on": false}
@@ -72,7 +72,6 @@
 [ecosystem]
 name        = "shelly-gen2"
 description = "Shelly Gen2/Gen3 devices (Plus, Pro, Mini — JSON-RPC over MQTT)"
-prefix      = "shelly_"
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -91,11 +90,11 @@ prefix      = "shelly_"
 # ═══════════════════════════════════════════════════════════════════════════════
 
 # {device}/status/switch:{switch_id} captures device ID + component index.
-# Device ID template: shelly_{device}_switch_{switch_id}
+# Device ID template: shelly-gen2.{device}_switch_{switch_id}
 
 [[ecosystem.state_topics]]
 pattern   = "{device}/status/switch:{switch_id}"
-device_id = "shelly_{device}_switch_{switch_id}"
+device_id = "{device}_switch_{switch_id}"
 device_type = "switch"
 
   [ecosystem.state_topics.field_map]
@@ -115,7 +114,7 @@ device_type = "switch"
 # The router wraps this in the RPC envelope and adds "id" from rpc_id.
 
 [[ecosystem.cmd_topics]]
-source     = "homecore/devices/shelly_{device}_switch_0/cmd"
+source     = "homecore/devices/shelly-gen2/{device}_switch_0/cmd"
 target     = "{device}/rpc"
 rpc_method = "Switch.Set"
 rpc_id     = 0
@@ -124,7 +123,7 @@ rpc_id     = 0
   on = "on"    # homeCore "on" → RPC params "on" (bool, unchanged)
 
 [[ecosystem.cmd_topics]]
-source     = "homecore/devices/shelly_{device}_switch_1/cmd"
+source     = "homecore/devices/shelly-gen2/{device}_switch_1/cmd"
 target     = "{device}/rpc"
 rpc_method = "Switch.Set"
 rpc_id     = 1
@@ -133,7 +132,7 @@ rpc_id     = 1
   on = "on"
 
 [[ecosystem.cmd_topics]]
-source     = "homecore/devices/shelly_{device}_switch_2/cmd"
+source     = "homecore/devices/shelly-gen2/{device}_switch_2/cmd"
 target     = "{device}/rpc"
 rpc_method = "Switch.Set"
 rpc_id     = 2
@@ -142,7 +141,7 @@ rpc_id     = 2
   on = "on"
 
 [[ecosystem.cmd_topics]]
-source     = "homecore/devices/shelly_{device}_switch_3/cmd"
+source     = "homecore/devices/shelly-gen2/{device}_switch_3/cmd"
 target     = "{device}/rpc"
 rpc_method = "Switch.Set"
 rpc_id     = 3
@@ -164,7 +163,7 @@ rpc_id     = 3
 
 [[ecosystem.state_topics]]
 pattern   = "{device}/status/light:{light_id}"
-device_id = "shelly_{device}_light_{light_id}"
+device_id = "{device}_light_{light_id}"
 device_type = "light"
 
   [ecosystem.state_topics.field_map]
@@ -182,7 +181,7 @@ device_type = "light"
 # homeCore sends: {"on": true, "brightness_pct": 75}
 
 [[ecosystem.cmd_topics]]
-source     = "homecore/devices/shelly_{device}_light_0/cmd"
+source     = "homecore/devices/shelly-gen2/{device}_light_0/cmd"
 target     = "{device}/rpc"
 rpc_method = "Light.Set"
 rpc_id     = 0
@@ -192,7 +191,7 @@ rpc_id     = 0
   brightness_pct = "brightness"
 
 [[ecosystem.cmd_topics]]
-source     = "homecore/devices/shelly_{device}_light_1/cmd"
+source     = "homecore/devices/shelly-gen2/{device}_light_1/cmd"
 target     = "{device}/rpc"
 rpc_method = "Light.Set"
 rpc_id     = 1
@@ -218,7 +217,7 @@ rpc_id     = 1
 
 [[ecosystem.state_topics]]
 pattern   = "{device}/status/cover:{cover_id}"
-device_id = "shelly_{device}_cover_{cover_id}"
+device_id = "{device}_cover_{cover_id}"
 device_type = "cover"
 
   [ecosystem.state_topics.field_map]
@@ -245,7 +244,7 @@ device_type = "cover"
 # the REST /rpc endpoint directly.
 
 [[ecosystem.cmd_topics]]
-source     = "homecore/devices/shelly_{device}_cover_0/cmd"
+source     = "homecore/devices/shelly-gen2/{device}_cover_0/cmd"
 target     = "{device}/rpc"
 rpc_method = "Cover.GoToPosition"
 rpc_id     = 0
@@ -267,7 +266,7 @@ rpc_id     = 0
 
 [[ecosystem.state_topics]]
 pattern   = "{device}/status/temperature:{temp_id}"
-device_id = "shelly_{device}_sensor"
+device_id = "{device}_sensor"
 device_type = "temperature_sensor"
 
   [ecosystem.state_topics.field_map]
@@ -276,7 +275,7 @@ device_type = "temperature_sensor"
 
 [[ecosystem.state_topics]]
 pattern   = "{device}/status/humidity:{hum_id}"
-device_id = "shelly_{device}_sensor"    # same device ID → partial update merges
+device_id = "{device}_sensor"    # same device ID → partial update merges
 device_type = "temperature_sensor"
 
   [ecosystem.state_topics.field_map]
@@ -292,7 +291,7 @@ device_type = "temperature_sensor"
 
 [[ecosystem.state_topics]]
 pattern   = "{device}/status/input:{input_id}"
-device_id = "shelly_{device}_input_{input_id}"
+device_id = "{device}_input_{input_id}"
 
   [ecosystem.state_topics.field_map]
   state   = "on"       # bool: true=active/pressed, false=inactive
@@ -307,7 +306,7 @@ device_id = "shelly_{device}_input_{input_id}"
 
 [[ecosystem.state_topics]]
 pattern   = "{device}/status/voltmeter:{vm_id}"
-device_id = "shelly_{device}_voltmeter_{vm_id}"
+device_id = "{device}_voltmeter_{vm_id}"
 
   [ecosystem.state_topics.field_map]
   voltage = "voltage"    # V (null if sensor error)
@@ -338,7 +337,7 @@ device_id = "shelly_{device}_voltmeter_{vm_id}"
 
 [[ecosystem.state_topics]]
 pattern   = "{device}/status/em:{em_id}"
-device_id = "shelly_{device}_em"
+device_id = "{device}_em"
 
   [ecosystem.state_topics.field_map]
   a_current       = "current_a_a"
@@ -365,7 +364,7 @@ device_id = "shelly_{device}_em"
 
 [[ecosystem.state_topics]]
 pattern   = "{device}/status/emdata:{emdata_id}"
-device_id = "shelly_{device}_em"    # same device — partial update merges
+device_id = "{device}_em"    # same device — partial update merges
 
   [ecosystem.state_topics.field_map]
   a_total_act_energy = "energy_wh_a"
@@ -382,5 +381,5 @@ device_id = "shelly_{device}_em"    # same device — partial update merges
 [[ecosystem.availability_topics]]
 pattern = "{device}/online"
 payload = "raw_bool"    # Payload is literal "true" or "false"
-# Creates/updates the physical device shelly_{device} availability.
-# Component devices (shelly_{device}_switch_0 etc.) track state independently.
+# Creates/updates the physical device shelly-gen2.{device} availability.
+# Component devices (shelly-gen2.{device}_switch_0 etc.) track state independently.

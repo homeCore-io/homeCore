@@ -50,7 +50,7 @@ pub struct RotationChoice {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChoiceWhen {
-    /// One of these modes is on (mode device ids, e.g. `mode_night`).
+    /// One of these modes is on (mode device ids, e.g. `core.mode_night`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modes: Vec<String>,
     /// Between these times of day, local; `22:00`–`06:00` runs past

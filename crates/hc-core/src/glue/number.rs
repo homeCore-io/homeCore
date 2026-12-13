@@ -15,22 +15,23 @@
 //! ```
 
 use super::apply_state_update;
+use crate::core_mqtt::{CmdFailure, CmdOutcome};
 use crate::EventBus;
 use hc_state::StateStore;
 use hc_types::device::extract_change_from_command_payload;
 use serde_json::{json, Value};
-use tracing::{debug, warn};
+use tracing::debug;
 
 pub const NUMBER_ID_PREFIX: &str = "number_";
 
-pub async fn handle_cmd(state: &StateStore, pub_bus: &EventBus, device_id: &str, payload: &[u8]) {
-    let value: Value = match serde_json::from_slice(payload) {
-        Ok(v) => v,
-        Err(_) => {
-            warn!(%device_id, "Number: invalid JSON");
-            return;
-        }
-    };
+pub async fn handle_cmd(
+    state: &StateStore,
+    pub_bus: &EventBus,
+    device_id: &str,
+    payload: &[u8],
+) -> CmdOutcome {
+    let value: Value = serde_json::from_slice(payload)
+        .map_err(|e| CmdFailure::bad_payload(format!("not JSON: {e}")))?;
     let change = extract_change_from_command_payload(&value).unwrap_or_default();
 
     let cmd = match value.get("command").and_then(|v| v.as_str()) {
@@ -40,21 +41,18 @@ pub async fn handle_cmd(state: &StateStore, pub_bus: &EventBus, device_id: &str,
             if value.get("value").is_some() {
                 "set".to_string()
             } else {
-                warn!(%device_id, "Number: missing command");
-                return;
+                return Err(CmdFailure::bad_payload("no command given"));
             }
         }
     };
 
     let dev = match state.get_device(device_id).await {
         Ok(Some(d)) => d,
-        Ok(None) => {
-            warn!(%device_id, "Number: device not found");
-            return;
-        }
+        Ok(None) => return Err(CmdFailure::not_found(format!("no device {device_id}"))),
         Err(e) => {
-            warn!(%device_id, error = %e, "Number: read failed");
-            return;
+            return Err(CmdFailure::internal(format!(
+                "could not read the device: {e}"
+            )))
         }
     };
 
@@ -81,27 +79,24 @@ pub async fn handle_cmd(state: &StateStore, pub_bus: &EventBus, device_id: &str,
     };
 
     let new_val = match cmd.as_str() {
-        "set" => clamp(
-            value
-                .get("value")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(current),
-        ),
+        "set" => match value.get("value").and_then(|v| v.as_f64()) {
+            Some(v) => clamp(v),
+            None => return Err(CmdFailure::bad_payload("set needs a number value")),
+        },
         "increment" => clamp(current + step),
         "decrement" => clamp(current - step),
         _ => {
-            warn!(%device_id, %cmd, "Number: unknown command");
-            return;
+            return Err(CmdFailure::bad_payload(format!("no command {cmd:?}")));
         }
     };
 
     if (new_val - current).abs() < f64::EPSILON {
         debug!(%device_id, value = new_val, "Number: unchanged");
-        return;
+        return Ok(());
     }
 
     apply_state_update(state, pub_bus, device_id, change, |attrs| {
         attrs.insert("value".into(), json!(new_val));
     })
-    .await;
+    .await
 }

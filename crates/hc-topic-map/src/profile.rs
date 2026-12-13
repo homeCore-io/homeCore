@@ -28,9 +28,17 @@ pub struct EcosystemProfile {
     /// Unique name, e.g. "zigbee2mqtt".
     pub name: String,
     pub description: Option<String>,
-    /// Prefix prepended to the captured device variable to form homeCore device IDs.
-    /// e.g. "zigbee_" → device ID "zigbee_{friendly_name}".
-    pub prefix: String,
+    /// The instance its devices are in: a device is `<instance>.<local id>`
+    /// and its topics `homecore/devices/<instance>/<local id>/…`, like a
+    /// plugin's. `a-z 0-9 -`, starting with a letter; not `core`. Defaults to
+    /// `name`. See [`EcosystemProfile::instance`].
+    #[serde(default)]
+    pub instance: Option<String>,
+    /// Gone: device ids carry the profile's instance now. A profile that still
+    /// sets it is refused, saying what to change (see
+    /// [`crate::loader::load_profile_str`]).
+    #[serde(default)]
+    pub prefix: Option<String>,
 
     #[serde(default)]
     pub state_topics: Vec<StateTopicConfig>,
@@ -38,8 +46,9 @@ pub struct EcosystemProfile {
     pub availability_topics: Vec<AvailabilityTopicConfig>,
     #[serde(default)]
     pub cmd_topics: Vec<CmdTopicConfig>,
-    /// What individual devices are, keyed by homeCore device ID. Overrides a
-    /// state topic's `device_type` and `name` for that one device.
+    /// What individual devices are, keyed by local id (`hall_dimmer` for
+    /// `tasmota.hall_dimmer`). Overrides a state topic's `device_type` and
+    /// `name` for that one device.
     #[serde(default)]
     pub devices: HashMap<String, DeviceConfig>,
 }
@@ -64,9 +73,10 @@ pub struct DeviceConfig {
 pub struct StateTopicConfig {
     /// MQTT topic pattern with `{var}` captures.
     pub pattern: String,
-    /// Override the homeCore device ID template.
-    /// Defaults to `{prefix}{device}` if not set.
-    /// Supports `{var}` substitution from the topic captures.
+    /// The device's local id, as a template with `{var}` substitution from the
+    /// topic captures (`{device}_relay{relay}`); the device is
+    /// `<instance>.<local id>`. Defaults to the `device` capture (else
+    /// `nodeId`, else the first).
     pub device_id: Option<String>,
     /// For scalar payloads: wrap the value under this attribute name.
     /// e.g. `attribute = "on"` turns `"1"` into `{"on": "1"}` before coercion.
@@ -127,7 +137,8 @@ pub struct AvailabilityTopicConfig {
 
 #[derive(Debug, Deserialize)]
 pub struct CmdTopicConfig {
-    /// homeCore cmd topic pattern to match (source side).
+    /// homeCore cmd topic pattern to match (source side), in the profile's
+    /// branch: `homecore/devices/<instance>/{device}/cmd`.
     pub source: String,
     /// Native device command topic template (target side).
     pub target: Option<String>,
@@ -146,4 +157,11 @@ pub struct CmdTopicConfig {
     pub rpc_id: Option<u32>,
     /// Optional Rhai function for custom cmd payload transformation.
     pub transform: Option<String>,
+}
+
+impl EcosystemProfile {
+    /// The instance its devices are in: `instance`, else `name`.
+    pub fn instance(&self) -> &str {
+        self.instance.as_deref().unwrap_or(&self.name)
+    }
 }

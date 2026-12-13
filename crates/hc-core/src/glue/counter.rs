@@ -16,43 +16,41 @@
 //! ```
 
 use super::apply_state_update;
+use crate::core_mqtt::{CmdFailure, CmdOutcome};
 use crate::EventBus;
 use hc_state::StateStore;
 use hc_types::device::extract_change_from_command_payload;
 use serde_json::{json, Value};
-use tracing::{debug, warn};
+use tracing::debug;
 
 pub const COUNTER_ID_PREFIX: &str = "counter_";
 
-pub async fn handle_cmd(state: &StateStore, pub_bus: &EventBus, device_id: &str, payload: &[u8]) {
-    let value: Value = match serde_json::from_slice(payload) {
-        Ok(v) => v,
-        Err(_) => {
-            warn!(%device_id, "Counter: invalid JSON");
-            return;
-        }
-    };
+pub async fn handle_cmd(
+    state: &StateStore,
+    pub_bus: &EventBus,
+    device_id: &str,
+    payload: &[u8],
+) -> CmdOutcome {
+    let value: Value = serde_json::from_slice(payload)
+        .map_err(|e| CmdFailure::bad_payload(format!("not JSON: {e}")))?;
     let change = extract_change_from_command_payload(&value).unwrap_or_default();
 
-    let cmd = match value.get("command").and_then(|v| v.as_str()) {
-        Some(c) => c.to_string(),
-        None => {
-            warn!(%device_id, "Counter: missing command field");
-            return;
-        }
+    let Some(cmd) = value.get("command").and_then(|v| v.as_str()) else {
+        return Err(CmdFailure::bad_payload(
+            "a counter takes {\"command\": \"increment\" | \"decrement\" | \"reset\" | \"set\"}",
+        ));
     };
+    let cmd = cmd.to_string();
     debug!(%device_id, %cmd, "Counter command");
 
     // Read current state for bounds checking.
     let dev = match state.get_device(device_id).await {
         Ok(Some(d)) => d,
-        Ok(None) => {
-            warn!(%device_id, "Counter: device not found");
-            return;
-        }
+        Ok(None) => return Err(CmdFailure::not_found(format!("no device {device_id}"))),
         Err(e) => {
-            warn!(%device_id, error = %e, "Counter: failed to read state");
-            return;
+            return Err(CmdFailure::internal(format!(
+                "could not read the device: {e}"
+            )))
         }
     };
 
@@ -91,8 +89,12 @@ pub async fn handle_cmd(state: &StateStore, pub_bus: &EventBus, device_id: &str,
             // A value missing or not a whole number is refused: it set the
             // count to 0.
             let Some(v) = value.get("value").and_then(|v| v.as_i64()) else {
-                warn!(%device_id, value = ?value.get("value"), "Counter: set needs a whole-number value");
-                return;
+                return Err(CmdFailure::bad_payload(format!(
+                    "set needs a whole-number value, not {}",
+                    value
+                        .get("value")
+                        .map_or("nothing".into(), |v| v.to_string())
+                )));
             };
             let v = if let Some(mn) = min { v.max(mn) } else { v };
             if let Some(mx) = max {
@@ -101,21 +103,22 @@ pub async fn handle_cmd(state: &StateStore, pub_bus: &EventBus, device_id: &str,
                 v
             }
         }
-        _ => {
-            warn!(%device_id, %cmd, "Counter: unknown command");
-            return;
+        other => {
+            return Err(CmdFailure::bad_payload(format!(
+                "a counter has no command {other:?}: increment, decrement, reset or set"
+            )));
         }
     };
 
     if new_count == current {
         debug!(%device_id, count = new_count, "Counter: unchanged");
-        return;
+        return Ok(());
     }
 
     apply_state_update(state, pub_bus, device_id, change, |attrs| {
         attrs.insert("count".into(), json!(new_count));
     })
-    .await;
+    .await
 }
 
 #[cfg(test)]
@@ -159,7 +162,8 @@ mod tests {
             "counter_visits",
             br#"{"command":"increment"}"#,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(count(&store).await, json!(i64::MAX));
     }
 
@@ -172,7 +176,10 @@ mod tests {
             r#"{"command":"set","value":"9"}"#,
             r#"{"command":"set","value":2.5}"#,
         ] {
-            handle_cmd(&store, &bus, "counter_visits", bad.as_bytes()).await;
+            let e = handle_cmd(&store, &bus, "counter_visits", bad.as_bytes())
+                .await
+                .unwrap_err();
+            assert_eq!(e.code, "bad_payload", "{bad}");
             assert_eq!(count(&store).await, json!(7), "{bad}");
         }
         handle_cmd(
@@ -181,7 +188,8 @@ mod tests {
             "counter_visits",
             br#"{"command":"set","value":9}"#,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(count(&store).await, json!(9));
     }
 }

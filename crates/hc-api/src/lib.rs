@@ -8,12 +8,6 @@ use axum::{
     Router,
 };
 
-/// Maximum size of an uploaded restore archive. Axum's per-route default
-/// is 2 MiB, which rejects any realistic backup — state.redb plus
-/// history.db plus plugin configs together easily clear that. 500 MiB is
-/// roomy enough for years of history on a home installation; operators
-/// with larger archives can edit this constant.
-const RESTORE_BODY_LIMIT_BYTES: usize = 500 * 1024 * 1024;
 use hc_auth::JwtService;
 use hc_core::RuleSet;
 use hc_core::{CalendarHandle, EventBus};
@@ -38,6 +32,8 @@ pub mod broker_handlers;
 pub mod change_audit;
 mod config_secrets;
 pub mod config_writer;
+// TRANSITION(core-ids): the one-time move of core's device ids.
+pub mod core_ids;
 pub mod diagnostics;
 pub mod display_handlers;
 pub mod event_access;
@@ -711,7 +707,9 @@ pub fn spawn_plugin_registry_listener(
                     rec.ui = ui;
                 }
                 Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!(missed = n, "Plugin capabilities: fell behind the event bus and missed events; a plugin's capabilities may be out of date until it announces them again");
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -772,7 +770,9 @@ pub fn spawn_plugin_state_listener(raw_bus: EventBus, store: StateStore, publish
                     }
                 }
                 Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!(missed = n, "Plugin state/set: fell behind the event bus and missed messages; plugin state writes in them were lost");
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -1007,7 +1007,9 @@ impl AppState {
                                 .await;
                         }
                         Ok(_) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                            tracing::warn!(missed = n, "Streams: fell behind the event bus and missed events; a plugin going offline may not have ended its streams");
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -1439,7 +1441,7 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
         )
         .route("/broker/deny/{id}", delete(broker_handlers::remove_deny))
         .route("/devices/removed", get(handlers::list_removed_devices))
-        // TRANSITION(plugin-identity)
+        // TRANSITION(core-ids)
         .route("/devices/renamed", get(handlers::list_renamed_devices))
         .route("/devices/removed/{id}", delete(handlers::bring_back_device))
         .route(
@@ -1726,19 +1728,6 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
             "/plugins/{id}/devices",
             delete(handlers::delete_plugin_devices),
         )
-        .route(
-            "/plugins/matter/commission",
-            post(handlers::matter_commission),
-        )
-        .route("/plugins/matter/nodes", get(handlers::list_matter_nodes))
-        .route(
-            "/plugins/matter/reinterview",
-            post(handlers::matter_reinterview),
-        )
-        .route(
-            "/plugins/matter/nodes/{id}",
-            delete(handlers::remove_matter_node),
-        )
         // Events
         .route("/events", get(handlers::list_events))
         // Calendars
@@ -1767,7 +1756,10 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
         )
         .route(
             "/system/restore",
-            post(backup::restore_handler).layer(DefaultBodyLimit::max(RESTORE_BODY_LIMIT_BYTES)),
+            // Streamed to a file by the handler, which keeps its own limit
+            // (`backup::RESTORE_UPLOAD_LIMIT`); axum's 2 MiB default would
+            // refuse any real backup.
+            post(backup::restore_handler).layer(DefaultBodyLimit::disable()),
         )
         .route(
             "/system/log-level",

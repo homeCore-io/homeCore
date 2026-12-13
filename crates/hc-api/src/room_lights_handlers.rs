@@ -201,7 +201,7 @@ mod tests {
         .await
         .unwrap();
         let (room, _) = hc_core::rooms::create(&store, None, "Den").await.unwrap();
-        for (id, on) in [("lamp", true), ("ceiling", false)] {
+        for (id, on) in [("test.lamp", true), ("test.ceiling", false)] {
             let mut d = DeviceState::new(id, id, "plugin.test");
             d.device_type = Some("light".into());
             d.area = Some("den".into());
@@ -248,7 +248,7 @@ mod tests {
         assert_eq!(st, StatusCode::OK, "{body}");
         assert_eq!(body["room_id"], json!(room.to_string()));
         assert_eq!(body["on"], json!(false));
-        assert_eq!(body["lights"], json!(["ceiling", "lamp"]));
+        assert_eq!(body["lights"], json!(["test.ceiling", "test.lamp"]));
         assert_eq!(body["snapshot_saved"], json!(true));
         assert_eq!(body["commands"][1]["command"]["on"], json!(false));
         let mut announced = false;
@@ -270,7 +270,7 @@ mod tests {
         let (st, body) = h.call("POST", &format!("/areas/{room}/on"), &member).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         assert_eq!(body["snapshot_used"], json!(true));
-        assert_eq!(body["lights"], json!(["lamp"]));
+        assert_eq!(body["lights"], json!(["test.lamp"]));
 
         let audit = h
             .store

@@ -546,8 +546,7 @@ export function isSensor(dev) {
 export function configId(dev) {
 	const id = String(dev?.device_id ?? '');
 	const dot = id.indexOf('.');
-	// TRANSITION(plugin-identity): an id from before instances, `thermostat_office`.
-	return dot >= 0 ? id.slice(dot + 1) : id.replace(/^thermostat_/, '');
+	return dot >= 0 ? id.slice(dot + 1) : id;
 }
 
 /** A house device's name, as the house shows it. */

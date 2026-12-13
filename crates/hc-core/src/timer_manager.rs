@@ -2,16 +2,16 @@
 //!
 //! Timers appear as first-class devices in the state store (`plugin_id = "core.glue"`,
 //! `device_type = "timer"`).
-//! They accept commands on the standard `homecore/devices/{id}/cmd` MQTT topic,
+//! They accept commands on the standard `homecore/devices/core/<local>/cmd` MQTT topic,
 //! and emit `DeviceStateChanged` events on the internal bus so the rule engine
 //! can trigger on timer state transitions.
 //!
 //! # Creating a timer
 //!
-//! `POST /api/v1/glue` with `{"type": "timer", "id": "garage_close", "name": "Garage close delay"}`.
-//! This creates a device with `device_id = "timer_garage_close"`.
+//! `POST /api/v1/glue` with `{"type": "timer", "id": "core.timer_garage_close", "name": "Garage close delay"}`
+//! creates the device `core.timer_garage_close`.
 //!
-//! # Commands  (PATCH /api/v1/devices/timer_garage_close/state)
+//! # Commands  (PATCH /api/v1/devices/core.timer_garage_close/state)
 //!
 //! ```json
 //! { "command": "start",   "duration_secs": 600, "label": "optional", "repeat": false }
@@ -43,12 +43,12 @@
 //! ```toml
 //! [[triggers]]
 //! type      = "DeviceStateChanged"
-//! device_id = "timer_garage_close"
+//! device_id = "core.timer_garage_close"
 //! attribute = "state"
 //!
 //! [[conditions]]
 //! type      = "DeviceState"
-//! device_id = "timer_garage_close"
+//! device_id = "core.timer_garage_close"
 //! attribute = "state"
 //! op        = "eq"
 //! value     = "finished"
@@ -65,6 +65,7 @@ use tokio::sync::{mpsc, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use crate::core_mqtt::{CmdFailure, CmdOutcome, CoreAnswers};
 use crate::EventBus;
 
 pub const TIMER_ID_PREFIX: &str = "timer_";
@@ -127,6 +128,7 @@ pub struct TimerManager {
     pub_bus: EventBus,
     state: StateStore,
     handles: Arc<RwLock<HashMap<String, TimerHandle>>>,
+    answers: CoreAnswers,
 }
 
 impl TimerManager {
@@ -136,22 +138,31 @@ impl TimerManager {
             pub_bus,
             state,
             handles: Arc::new(RwLock::new(HashMap::new())),
+            answers: CoreAnswers::none(),
         }
+    }
+
+    /// Where how each command went is said (its `cmd/result`).
+    pub fn with_answers(mut self, answers: CoreAnswers) -> Self {
+        self.answers = answers;
+        self
     }
 
     /// Reconstruct running timers from persisted state, then listen for commands.
     /// Call `tokio::spawn(manager.start())`.
     pub async fn start(self) {
-        self.reconstruct_timers().await;
-
+        // Subscribed first: a command sent while running timers are put
+        // back is carried out after, not lost.
         let mut rx = self.bus.subscribe();
+        self.reconstruct_timers().await;
         info!("TimerManager started");
         loop {
             match rx.recv().await {
                 Ok(Event::MqttMessage { topic, payload, .. }) => {
                     if let Some(device_id) = parse_timer_cmd_topic(&topic) {
                         let payload = crate::glue::action_as_command(&payload);
-                        self.handle_cmd(&device_id, &payload).await;
+                        let outcome = self.handle_cmd(&device_id, &payload).await;
+                        self.answers.answer(&device_id, outcome);
                     }
                 }
                 Ok(_) => {}
@@ -177,7 +188,8 @@ impl TimerManager {
         };
 
         for dev in devices {
-            let is_timer = dev.plugin_id == "core.glue" && dev.device_id.starts_with("timer_");
+            let is_timer = dev.plugin_id == "core.glue"
+                && crate::core_ids::is_core_kind(&dev.device_id, TIMER_ID_PREFIX);
             if !is_timer {
                 continue;
             }
@@ -230,13 +242,17 @@ impl TimerManager {
                             device_id = %dev.device_id,
                             "TimerManager: timer elapsed while stopped — firing now"
                         );
-                        self.set_state(
-                            &dev.device_id,
-                            "finished",
-                            None,
-                            DeviceChange::homecore("timer_manager"),
-                        )
-                        .await;
+                        if let Err(e) = self
+                            .set_state(
+                                &dev.device_id,
+                                "finished",
+                                None,
+                                DeviceChange::homecore("timer_manager"),
+                            )
+                            .await
+                        {
+                            warn!(device_id = %dev.device_id, error = %e, "TimerManager: could not mark the timer finished");
+                        }
                     }
                 }
                 "paused" => {
@@ -254,21 +270,15 @@ impl TimerManager {
     // Command dispatch
     // -----------------------------------------------------------------------
 
-    async fn handle_cmd(&self, device_id: &str, payload: &[u8]) {
+    async fn handle_cmd(&self, device_id: &str, payload: &[u8]) -> CmdOutcome {
         let value: serde_json::Value = match serde_json::from_slice(payload) {
             Ok(c) => c,
-            Err(e) => {
-                warn!(%device_id, error = %e, "Timer: invalid command payload");
-                return;
-            }
+            Err(e) => return Err(CmdFailure::bad_payload(format!("not a timer command: {e}"))),
         };
         let change = extract_change_from_command_payload(&value).unwrap_or_default();
         let cmd: TimerCommand = match serde_json::from_value(value) {
             Ok(c) => c,
-            Err(e) => {
-                warn!(%device_id, error = %e, "Timer: invalid command payload");
-                return;
-            }
+            Err(e) => return Err(CmdFailure::bad_payload(format!("not a timer command: {e}"))),
         };
         debug!(%device_id, ?cmd, "Timer command received");
 
@@ -283,13 +293,21 @@ impl TimerManager {
                 // which was their own until a start overwrote it).
                 let attrs = match self.state.get_device(device_id).await {
                     Ok(Some(dev)) => dev.attributes,
-                    _ => Default::default(),
+                    Ok(None) => {
+                        return Err(CmdFailure::not_found(format!("no timer {device_id}")));
+                    }
+                    Err(e) => {
+                        return Err(CmdFailure::internal(format!(
+                            "could not read the timer: {e}"
+                        )));
+                    }
                 };
                 let num = |k: &str| attrs.get(k).and_then(|v| v.as_u64());
                 let own_secs = num("default_secs").or_else(|| num("duration_secs"));
                 let Some(duration_secs) = duration_secs.or(own_secs).filter(|s| *s > 0) else {
-                    warn!(%device_id, "Timer: start with no length, and the timer has none of its own");
-                    return;
+                    return Err(CmdFailure::bad_payload(
+                        "start needs duration_secs: the timer has no length of its own",
+                    ));
                 };
                 let repeat = repeat
                     .or_else(|| attrs.get("repeat").and_then(|v| v.as_bool()))
@@ -306,7 +324,7 @@ impl TimerManager {
                     extra.insert("label", serde_json::json!(lbl));
                 }
                 self.set_state(device_id, "running", Some(extra), change.clone())
-                    .await;
+                    .await?;
                 self.spawn_timer_task(device_id, duration_secs, duration_secs, repeat)
                     .await;
             }
@@ -314,8 +332,7 @@ impl TimerManager {
             TimerCommand::Pause => {
                 let has_task = self.handles.read().await.contains_key(device_id);
                 if !has_task {
-                    warn!(%device_id, "Timer: pause requested but timer not running");
-                    return;
+                    return Err(CmdFailure::invalid_state("the timer isn't running"));
                 }
                 // Compute remaining before cancelling the task.
                 let remaining_secs = self.compute_remaining(device_id).await;
@@ -323,15 +340,14 @@ impl TimerManager {
                 let mut extra: HashMap<&str, serde_json::Value> = HashMap::new();
                 extra.insert("remaining_secs", serde_json::json!(remaining_secs));
                 self.set_state(device_id, "paused", Some(extra), change.clone())
-                    .await;
+                    .await?;
             }
 
             TimerCommand::Resume => {
                 let dev = match self.state.get_device(device_id).await {
                     Ok(Some(d)) => d,
                     _ => {
-                        warn!(%device_id, "Timer: resume — device not found");
-                        return;
+                        return Err(CmdFailure::not_found(format!("no timer {device_id}")));
                     }
                 };
                 let state_str = dev
@@ -340,8 +356,9 @@ impl TimerManager {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 if state_str != "paused" {
-                    warn!(%device_id, %state_str, "Timer: resume called but timer not paused");
-                    return;
+                    return Err(CmdFailure::invalid_state(format!(
+                        "the timer is {state_str}, not paused"
+                    )));
                 }
                 let remaining_secs = dev
                     .attributes
@@ -369,12 +386,12 @@ impl TimerManager {
                     extra.insert("started_at", serde_json::json!(started.to_rfc3339()));
                     extra.insert("remaining_secs", serde_json::json!(remaining_secs));
                     self.set_state(device_id, "running", Some(extra), change.clone())
-                        .await;
+                        .await?;
                     self.spawn_timer_task(device_id, remaining_secs, duration_secs, repeat)
                         .await;
                 } else {
                     self.set_state(device_id, "finished", None, change.clone())
-                        .await;
+                        .await?;
                 }
             }
 
@@ -382,8 +399,7 @@ impl TimerManager {
                 duration_secs: more,
             } => {
                 let Ok(Some(dev)) = self.state.get_device(device_id).await else {
-                    warn!(%device_id, "Timer: extend — device not found");
-                    return;
+                    return Err(CmdFailure::not_found(format!("no timer {device_id}")));
                 };
                 let attr_u64 = |k: &str| dev.attributes.get(k).and_then(|v| v.as_u64());
                 let state_str = dev
@@ -417,7 +433,7 @@ impl TimerManager {
                             extra.insert("started_at", started.clone());
                         }
                         self.set_state(device_id, "running", Some(extra), change.clone())
-                            .await;
+                            .await?;
                         self.spawn_timer_task(device_id, left, usual, repeat).await;
                     }
                     "paused" => {
@@ -426,10 +442,12 @@ impl TimerManager {
                         extra.insert("duration_secs", serde_json::json!(duration_secs + more));
                         extra.insert("remaining_secs", serde_json::json!(left));
                         self.set_state(device_id, "paused", Some(extra), change.clone())
-                            .await;
+                            .await?;
                     }
                     other => {
-                        warn!(%device_id, state = %other, "Timer: extend — not running or paused");
+                        return Err(CmdFailure::invalid_state(format!(
+                            "the timer is {other}: only a running or paused one is extended"
+                        )));
                     }
                 }
             }
@@ -437,7 +455,7 @@ impl TimerManager {
             TimerCommand::Cancel => {
                 self.cancel_task(device_id).await;
                 self.set_state(device_id, "cancelled", None, change.clone())
-                    .await;
+                    .await?;
             }
 
             TimerCommand::Restart => {
@@ -456,14 +474,14 @@ impl TimerManager {
                             .and_then(|v| v.as_u64())
                             .unwrap_or(0),
                         _ => {
-                            warn!(%device_id, "Timer: restart — device not found");
-                            return;
+                            return Err(CmdFailure::not_found(format!("no timer {device_id}")));
                         }
                     }
                 };
                 if duration_secs == 0 {
-                    warn!(%device_id, "Timer: restart called but no duration configured");
-                    return;
+                    return Err(CmdFailure::invalid_state(
+                        "the timer has no length to restart with",
+                    ));
                 }
                 let repeat = match self.state.get_device(device_id).await {
                     Ok(Some(dev)) => dev
@@ -480,11 +498,12 @@ impl TimerManager {
                 extra.insert("duration_secs", serde_json::json!(duration_secs));
                 extra.insert("remaining_secs", serde_json::json!(duration_secs));
                 self.set_state(device_id, "running", Some(extra), change)
-                    .await;
+                    .await?;
                 self.spawn_timer_task(device_id, duration_secs, duration_secs, repeat)
                     .await;
             }
         }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -527,8 +546,10 @@ impl TimerManager {
                             break;
                         }
                         info!(device_id = %id, "Timer finished");
-                        fire_timer(&id, &state, &bus).await;
-                        if repeat {
+                        // A timer removed while it ran stops here: a repeating
+                        // one went round for ever, finishing nothing.
+                        let there = fire_timer(&id, &state, &bus).await;
+                        if repeat && there {
                             rem = duration_secs;
                             reset_for_repeat(&id, duration_secs, &state, &bus).await;
                             continue;
@@ -596,10 +617,15 @@ impl TimerManager {
         new_state: &str,
         extra: Option<HashMap<&str, serde_json::Value>>,
         change: DeviceChange,
-    ) {
-        let Ok(Some(mut dev)) = self.state.get_device(device_id).await else {
-            warn!(%device_id, "Timer: device not found in state store");
-            return;
+    ) -> CmdOutcome {
+        let mut dev = match self.state.get_device(device_id).await {
+            Ok(Some(d)) => d,
+            Ok(None) => return Err(CmdFailure::not_found(format!("no timer {device_id}"))),
+            Err(e) => {
+                return Err(CmdFailure::internal(format!(
+                    "could not read the timer: {e}"
+                )))
+            }
         };
         let previous = dev.attributes.clone();
         dev.attributes
@@ -618,8 +644,9 @@ impl TimerManager {
         dev.last_seen = Utc::now();
         dev.last_change = Some(change.clone());
         if let Err(e) = self.state.upsert_device(&dev).await {
-            warn!(%device_id, error = %e, "Timer: failed to persist state");
-            return;
+            return Err(CmdFailure::internal(format!(
+                "could not save the timer's state: {e}"
+            )));
         }
         let device_name = dev.effective_name().to_string();
         let current = dev.attributes;
@@ -649,6 +676,7 @@ impl TimerManager {
             state: new_state.to_string(),
             remaining_secs: remaining,
         });
+        Ok(())
     }
 }
 
@@ -656,9 +684,11 @@ impl TimerManager {
 // Free functions used inside spawned tasks (no &self available)
 // ---------------------------------------------------------------------------
 
-async fn fire_timer(device_id: &str, state: &StateStore, bus: &EventBus) {
+/// Mark the timer finished. False when it is no longer in the store.
+async fn fire_timer(device_id: &str, state: &StateStore, bus: &EventBus) -> bool {
     let Ok(Some(mut dev)) = state.get_device(device_id).await else {
-        return;
+        warn!(%device_id, "Timer: device gone from the store — stopped");
+        return false;
     };
     let previous = dev.attributes.clone();
     dev.attributes
@@ -668,7 +698,9 @@ async fn fire_timer(device_id: &str, state: &StateStore, bus: &EventBus) {
     dev.last_seen = Utc::now();
     let change = DeviceChange::homecore("timer_manager");
     dev.last_change = Some(change.clone());
-    let _ = state.upsert_device(&dev).await;
+    if let Err(e) = state.upsert_device(&dev).await {
+        warn!(%device_id, error = %e, "Timer: failed to persist finished");
+    }
     let device_name = dev.effective_name().to_string();
     let current = dev.attributes;
     let changed: Vec<String> = current
@@ -693,10 +725,12 @@ async fn fire_timer(device_id: &str, state: &StateStore, bus: &EventBus) {
         state: "finished".to_string(),
         remaining_secs: Some(0),
     });
+    true
 }
 
 async fn reset_for_repeat(device_id: &str, duration_secs: u64, state: &StateStore, bus: &EventBus) {
     let Ok(Some(mut dev)) = state.get_device(device_id).await else {
+        warn!(%device_id, "Timer: device gone from the store — next cycle not recorded");
         return;
     };
     let previous = dev.attributes.clone();
@@ -714,7 +748,9 @@ async fn reset_for_repeat(device_id: &str, duration_secs: u64, state: &StateStor
     dev.last_seen = Utc::now();
     let change = DeviceChange::homecore("timer_manager");
     dev.last_change = Some(change.clone());
-    let _ = state.upsert_device(&dev).await;
+    if let Err(e) = state.upsert_device(&dev).await {
+        warn!(%device_id, error = %e, "Timer: failed to persist the next cycle");
+    }
     let device_name = dev.effective_name().to_string();
     let current = dev.attributes;
     let changed: Vec<String> = current
@@ -756,7 +792,7 @@ mod tests {
         )
         .await
         .expect("store opens");
-        let mut dev = DeviceState::new("timer_tea", "Tea", "core.glue");
+        let mut dev = DeviceState::new("core.timer_tea", "Tea", "core.glue");
         dev.device_type = Some("timer".into());
         for (k, v) in [
             ("state", serde_json::json!("idle")),
@@ -772,27 +808,33 @@ mod tests {
     }
 
     async fn attrs(m: &TimerManager) -> HashMap<String, serde_json::Value> {
-        let d = m.state.get_device("timer_tea").await.unwrap().unwrap();
+        let d = m.state.get_device("core.timer_tea").await.unwrap().unwrap();
         d.attributes.into_iter().collect()
     }
 
     #[tokio::test]
     async fn a_start_keeps_the_timers_own_length_and_repeat() {
         let m = manager().await;
-        m.handle_cmd("timer_tea", br#"{"command":"start"}"#).await;
+        m.handle_cmd("core.timer_tea", br#"{"command":"start"}"#)
+            .await
+            .unwrap();
         let a = attrs(&m).await;
         assert_eq!(a["state"], "running");
         assert_eq!(a["duration_secs"], 240, "its own length");
         assert_eq!(a["repeat"], true, "a start doesn't turn repeating off");
 
         // A rule's longer start is this run only.
-        m.handle_cmd("timer_tea", br#"{"command":"start","duration_secs":600}"#)
-            .await;
+        m.handle_cmd(
+            "core.timer_tea",
+            br#"{"command":"start","duration_secs":600}"#,
+        )
+        .await
+        .unwrap();
         let a = attrs(&m).await;
         assert_eq!(a["duration_secs"], 600);
         assert_eq!(a["default_secs"], 240, "its own length is kept");
         assert_eq!(a["repeat"], true);
-        m.cancel_task("timer_tea").await;
+        m.cancel_task("core.timer_tea").await;
     }
 
     /// A timer cancelled (or started again) just as it ran out: its task
@@ -803,23 +845,24 @@ mod tests {
     async fn a_replaced_timer_task_neither_fires_nor_takes_the_new_handle() {
         let m = manager().await;
         for _ in 0..20 {
-            m.spawn_timer_task("timer_tea", 0, 240, false).await;
-            m.cancel_task("timer_tea").await;
+            m.spawn_timer_task("core.timer_tea", 0, 240, false).await;
+            m.cancel_task("core.timer_tea").await;
             m.set_state(
-                "timer_tea",
+                "core.timer_tea",
                 "cancelled",
                 None,
                 DeviceChange::homecore("test"),
             )
-            .await;
-            m.spawn_timer_task("timer_tea", 100, 100, false).await;
+            .await
+            .unwrap();
+            m.spawn_timer_task("core.timer_tea", 100, 100, false).await;
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             assert_eq!(attrs(&m).await["state"], "cancelled");
             assert!(
-                m.handles.read().await.contains_key("timer_tea"),
+                m.handles.read().await.contains_key("core.timer_tea"),
                 "the new task's handle is gone"
             );
-            m.cancel_task("timer_tea").await;
+            m.cancel_task("core.timer_tea").await;
         }
     }
 
@@ -828,14 +871,63 @@ mod tests {
     #[tokio::test]
     async fn a_restart_after_an_extend_records_the_usual_length() {
         let m = manager().await;
-        m.handle_cmd("timer_tea", br#"{"command":"start"}"#).await;
-        m.handle_cmd("timer_tea", br#"{"command":"extend","duration_secs":300}"#)
-            .await;
+        m.handle_cmd("core.timer_tea", br#"{"command":"start"}"#)
+            .await
+            .unwrap();
+        m.handle_cmd(
+            "core.timer_tea",
+            br#"{"command":"extend","duration_secs":300}"#,
+        )
+        .await
+        .unwrap();
         assert_eq!(attrs(&m).await["duration_secs"], 540);
-        m.handle_cmd("timer_tea", br#"{"command":"restart"}"#).await;
-        m.handle_cmd("timer_tea", br#"{"command":"pause"}"#).await;
+        m.handle_cmd("core.timer_tea", br#"{"command":"restart"}"#)
+            .await
+            .unwrap();
+        m.handle_cmd("core.timer_tea", br#"{"command":"pause"}"#)
+            .await
+            .unwrap();
         let a = attrs(&m).await;
         assert_eq!(a["duration_secs"], 240);
         assert!(a["remaining_secs"].as_u64().unwrap() <= 240, "{a:?}");
+    }
+
+    /// A start for a timer that isn't there started a task anyway, which
+    /// held a handle and later fired at nothing.
+    #[tokio::test]
+    async fn a_start_for_no_such_timer_starts_nothing() {
+        let m = manager().await;
+        let e = m
+            .handle_cmd(
+                "core.timer_ghost",
+                br#"{"command":"start","duration_secs":60}"#,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "not_found");
+        assert!(!m.handles.read().await.contains_key("core.timer_ghost"));
+        assert!(m
+            .state
+            .get_device("core.timer_ghost")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// A repeating timer removed while it ran went round for ever: each
+    /// cycle found no device, recorded nothing and slept again.
+    #[tokio::test]
+    async fn a_repeating_timer_removed_while_it_runs_stops() {
+        let m = manager().await;
+        m.spawn_timer_task("core.timer_gone", 0, 0, true).await;
+        let mut stopped = false;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            if !m.handles.read().await.contains_key("core.timer_gone") {
+                stopped = true;
+                break;
+            }
+        }
+        assert!(stopped, "the task let go of its handle and ended");
     }
 }

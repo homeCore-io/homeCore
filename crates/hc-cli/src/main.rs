@@ -721,7 +721,7 @@ fn cmd_broker_gen_mosquitto(
         bail!(
             "these [[broker.clients]] topic patterns use + or # inside a level, which \
              Mosquitto takes literally, so they would match nothing:\n{}\n\
-             Use a whole level instead (homecore/devices/+/state).",
+             Use a whole level instead (homecore/devices/zigbee/+/state).",
             partial.join("\n")
         );
     }
@@ -1562,7 +1562,7 @@ mod wildcard_tests {
 
     #[test]
     fn a_wildcard_must_be_a_whole_level() {
-        assert!(ok("homecore/devices/+/state"));
+        assert!(ok("homecore/devices/zigbee/+/state"));
         assert!(ok("homecore/plugins/plugin.hue/#"));
         assert!(ok("#"));
         assert!(!ok("homecore/devices/zigbee_+/state"));

@@ -50,6 +50,12 @@ pub enum AlertKind {
     /// the refused plugin, `device_id` the last device it tried. Clears ten
     /// minutes after the last refusal.
     Refused,
+    /// An entry of homeCore's own config files left out when the file was
+    /// loaded: a mode in `modes.toml` or a helper in `glue.toml` whose id
+    /// isn't `core.<kind>_<name>`, a helper of an unknown type, a file that
+    /// doesn't parse. `key` is the file, `device_id` the entry's id (empty
+    /// for the whole file). Clears when a load no longer leaves it out.
+    Config,
 }
 
 impl AlertKind {
@@ -65,6 +71,7 @@ impl AlertKind {
             AlertKind::Plugin => "plugin",
             AlertKind::Automation => "automation",
             AlertKind::Refused => "refused",
+            AlertKind::Config => "config",
         }
     }
 }

@@ -12,10 +12,66 @@ use tracing::{info, warn};
 /// and the logins devices use to reach the broker.
 pub const NOT_PROFILES: &[&str] = &["device-types.toml", "logins.toml"];
 
-/// Load a single profile from a TOML string (used in tests and for inline profiles).
+/// Load a single profile from a TOML string: every profile is read through
+/// here (the folder, the app's edits and previews).
+///
+/// Refused, with what to change: an instance that isn't one (`a-z 0-9 -`,
+/// starting with a letter, not `core`), the `prefix` of before device ids
+/// carried an instance, a `device_id` template with an instance in it, a
+/// device table key that isn't a local id, and a command source outside the
+/// profile's own branch (`homecore/devices/<instance>/…/cmd`), which would
+/// never match.
 pub fn load_profile_str(src: &str) -> Result<EcosystemProfile> {
     let file: ProfileFile = toml::from_str(src).context("Failed to parse ecosystem profile")?;
-    Ok(file.ecosystem)
+    let profile = file.ecosystem;
+    check(&profile).with_context(|| format!("ecosystem profile {:?}", profile.name))?;
+    Ok(profile)
+}
+
+fn check(p: &EcosystemProfile) -> Result<()> {
+    use hc_types::device_id::{valid_instance, valid_local_id};
+    let instance = p.instance();
+    if !valid_instance(instance) || instance == "core" {
+        anyhow::bail!(
+            "instance {instance:?} is not an instance name (a-z 0-9 -, starting with a \
+             letter, not core): set `instance` in [ecosystem]"
+        );
+    }
+    if let Some(prefix) = &p.prefix {
+        anyhow::bail!(
+            "`prefix = {prefix:?}` is gone: devices are <instance>.<local id> \
+             ({instance}.<local id> here). Remove `prefix`, write `device_id` templates as \
+             local ids and command sources as homecore/devices/{instance}/…/cmd"
+        );
+    }
+    for s in &p.state_topics {
+        if let Some(t) = s.device_id.as_deref().filter(|t| t.contains('.')) {
+            anyhow::bail!(
+                "device_id {t:?} on {:?} is a local id: no instance in it (the device is \
+                 {instance}.<local id>)",
+                s.pattern
+            );
+        }
+    }
+    for id in p.devices.keys() {
+        if !valid_local_id(id) {
+            anyhow::bail!(
+                "[ecosystem.devices.{id}] is keyed by local id (a-z 0-9 _ -): {instance}.<this>"
+            );
+        }
+    }
+    let branch = format!("homecore/devices/{instance}/");
+    for c in &p.cmd_topics {
+        let levels = c.source.split('/').count();
+        if !c.source.starts_with(&branch) || !c.source.ends_with("/cmd") || levels != 5 {
+            anyhow::bail!(
+                "command source {:?} is not in the profile's branch: write it as \
+                 {branch}<local id pattern>/cmd",
+                c.source
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Load all `*.toml` ecosystem profiles from `dir`.
@@ -153,4 +209,58 @@ pub fn read_profiles_from_dir(dir: &str) -> Result<Vec<ProfileRead>> {
             }
         })
         .collect())
+}
+
+#[cfg(test)]
+mod check_tests {
+    use super::load_profile_str;
+
+    fn err(src: &str) -> String {
+        format!("{:#}", load_profile_str(src).unwrap_err())
+    }
+
+    /// A profile from before device ids carried an instance is refused, with
+    /// what to change, not loaded to make devices nothing can command.
+    #[test]
+    fn a_profile_of_the_old_shape_is_refused_saying_what_to_change() {
+        let old = "[ecosystem]\nname = \"plugs\"\nprefix = \"plug_\"\n";
+        assert!(
+            err(old).contains("`prefix = \"plug_\"` is gone"),
+            "{}",
+            err(old)
+        );
+
+        let flat = "[ecosystem]\nname = \"plugs\"\n[[ecosystem.cmd_topics]]\n\
+                    source = \"homecore/devices/plug_{device}/cmd\"\ntarget = \"x/{device}\"\n";
+        assert!(
+            err(flat).contains("homecore/devices/plugs/<local id pattern>/cmd"),
+            "{}",
+            err(flat)
+        );
+
+        let dotted = "[ecosystem]\nname = \"plugs\"\n[[ecosystem.state_topics]]\n\
+                      pattern = \"p/{device}\"\ndevice_id = \"plugs.{device}\"\n";
+        assert!(err(dotted).contains("is a local id"), "{}", err(dotted));
+
+        let key =
+            "[ecosystem]\nname = \"plugs\"\n[ecosystem.devices.\"plugs.kettle\"]\nname = \"K\"\n";
+        assert!(err(key).contains("keyed by local id"), "{}", err(key));
+
+        for bad in ["Plugs", "core", "my_plugs"] {
+            let src = format!("[ecosystem]\nname = \"{bad}\"\n");
+            assert!(err(&src).contains("set `instance`"), "{bad}: {}", err(&src));
+        }
+    }
+
+    #[test]
+    fn the_instance_is_the_name_unless_given() {
+        let p = load_profile_str("[ecosystem]\nname = \"plugs\"\n").unwrap();
+        assert_eq!(p.instance(), "plugs");
+        let p = load_profile_str(
+            "[ecosystem]\nname = \"Zigbee2MQTT\"\ninstance = \"zigbee\"\n\
+             [[ecosystem.cmd_topics]]\nsource = \"homecore/devices/zigbee/{device}/cmd\"\n",
+        )
+        .unwrap();
+        assert_eq!(p.instance(), "zigbee");
+    }
 }

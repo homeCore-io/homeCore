@@ -452,20 +452,6 @@ impl SceneConfig {
             &self.button_component.to_string(),
         ])
     }
-
-    /// TRANSITION(plugin-identity): the old id's formula,
-    /// `caseta_scene_{name_slug}`, for a scene whose old id isn't remembered
-    /// (see `crate::devices::previous_scene_ids`). Goes with the transition
-    /// layer.
-    pub fn old_slug_id(&self) -> String {
-        let slug = self
-            .name
-            .to_lowercase()
-            .chars()
-            .map(|c| if c.is_alphanumeric() { c } else { '_' })
-            .collect::<String>();
-        format!("caseta_scene_{slug}")
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -546,13 +532,6 @@ impl DeviceConfig {
     /// instance (`caseta-2.9`).
     pub fn local_id(&self) -> String {
         numeric_local_id(&[&self.integration_id.to_string()])
-    }
-
-    /// TRANSITION(plugin-identity): the id this device had before ids carried
-    /// their instance, `caseta_{integration_id}`, sent as `previous_id` so
-    /// core renames it. Goes with the transition layer.
-    pub fn previous_id(&self) -> String {
-        format!("caseta_{}", self.integration_id)
     }
 }
 

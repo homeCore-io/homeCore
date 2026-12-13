@@ -321,18 +321,8 @@ pub struct DeviceConfig {
     /// The controller's local id: its full MAC, 12 lower-case hex digits
     /// (`20500d54366c`), as `/json/info` reports it. Its homeCore device id
     /// is the plugin's instance and this (`wled.20500d54366c`).
-    ///
-    /// TRANSITION(plugin-identity): earlier versions kept the whole device id
-    /// here (`wled_54366c`); the plugin rewrites it to the MAC on its first
-    /// start and keeps the old one in `previous_id`.
     #[serde(rename = "hc_id")]
     pub local_id: String,
-    /// TRANSITION(plugin-identity): the device id an earlier version gave this
-    /// controller (`wled_54366c`), sent at registration so homeCore renames
-    /// that device, with its rules and history, to the new id. Written by the
-    /// plugin; goes with the transition layer.
-    #[serde(default)]
-    pub previous_id: Option<String>,
     /// Its homeCore device id (`wled.20500d54366c`), made from `local_id`
     /// when the plugin starts. Not in the file.
     #[serde(skip)]
@@ -351,10 +341,9 @@ pub struct DeviceConfig {
 }
 
 impl DeviceConfig {
-    /// Whether `id` names this controller: its device id or its local id —
-    /// or, TRANSITION(plugin-identity), the device id it had before.
+    /// Whether `id` names this controller: its device id or its local id.
     pub fn is(&self, id: &str) -> bool {
-        self.device_id == id || self.local_id == id || self.previous_id.as_deref() == Some(id)
+        self.device_id == id || self.local_id == id
     }
 }
 
@@ -362,8 +351,28 @@ impl WledConfig {
     pub fn load(path: &str) -> Result<Self> {
         let content =
             std::fs::read_to_string(path).with_context(|| format!("reading config: {path}"))?;
+        for key in obsolete_keys(&content) {
+            tracing::warn!(path, key, "Obsolete setting ignored; remove it");
+        }
         toml::from_str(&content).with_context(|| format!("parsing config: {path}"))
     }
+}
+
+/// Settings earlier versions read and this one ignores, as
+/// `devices[N].previous_id`: the id a controller had before 0.3, which 0.3.x
+/// wrote beside its MAC for homeCore to rename the device.
+pub fn obsolete_keys(content: &str) -> Vec<String> {
+    let Ok(doc) = content.parse::<toml::Table>() else {
+        return Vec::new(); // the parse proper says what is wrong
+    };
+    doc.get("devices")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, d)| d.get("previous_id").is_some())
+        .map(|(i, _)| format!("devices[{i}].previous_id"))
+        .collect()
 }
 #[cfg(all(test, feature = "schema"))]
 mod tests {
@@ -385,6 +394,17 @@ mod tests {
 
     /// ...and an explicit section still wins, which is how this kind of fix
     /// usually goes wrong.
+    /// An entry 0.3.x wrote with `previous_id` still loads; the key is named
+    /// obsolete and otherwise ignored.
+    #[test]
+    fn an_old_previous_id_loads_and_is_named_obsolete() {
+        let toml = "[[devices]]\nhost = \"10.0.10.75\"\nhc_id = \"20500d54366c\"\nprevious_id = \"wled_54366c\"\nname = \"Deck\"\n";
+        let cfg: WledConfig = toml::from_str(toml).unwrap();
+        assert_eq!(cfg.devices[0].local_id, "20500d54366c");
+        assert_eq!(obsolete_keys(toml), ["devices[0].previous_id"]);
+        assert!(obsolete_keys("").is_empty());
+    }
+
     #[test]
     fn an_explicit_homecore_section_beats_the_defaults() {
         let cfg: WledConfig = toml::from_str("[homecore]\nbroker_host = \"10.0.0.5\"\n").unwrap();
@@ -418,9 +438,6 @@ mod tests {
                 // stale host means editing TOML. Revisit if that bites.
                 "devices[].host",
                 "devices[].hc_id",
-                // TRANSITION(plugin-identity): written by the plugin when it
-                // moves a controller to its MAC id; not an operator setting.
-                "devices[].previous_id",
                 "devices[].poll_interval_secs",
                 // Set per controller by the `update_device` action, from its
                 // page; the default is `wled.catalog`.
@@ -470,23 +487,44 @@ pub mod devices {
             .expect("devices is an array of tables")
     }
 
+    /// The entry for `hc_id`. A MAC matches however either side writes it:
+    /// the plugin knows a controller by its canonical MAC (`20500d54366c`),
+    /// and the file may say `20:50:0D:54:36:6C`.
     fn find(list: &ArrayOfTables, hc_id: &str) -> Option<usize> {
-        list.iter()
-            .position(|t| t.get("hc_id").and_then(|v| v.as_str()) == Some(hc_id))
+        let mac = crate::identity::canonical_mac(hc_id);
+        list.iter().position(|t| {
+            let Some(listed) = t.get("hc_id").and_then(|v| v.as_str()) else {
+                return false;
+            };
+            listed == hc_id || (mac.is_some() && crate::identity::canonical_mac(listed) == mac)
+        })
     }
 
     /// Add a controller. Its id is fixed from here on; adding one that is
-    /// there already (by id or address) is refused.
+    /// there already (by id or address) is refused — except an entry at the
+    /// same address whose `hc_id` isn't a MAC (an id from before 0.3, which
+    /// the plugin skips at start): that entry takes `hc_id` and keeps the
+    /// rest, so adding it again is how it is put right from the plugin's page.
     pub fn add(path: &str, hc_id: &str, host: &str, name: &str, area: Option<&str>) -> Result<()> {
         let mut doc = load(path)?;
         let l = list(&mut doc);
         if find(l, hc_id).is_some() {
             bail!("{hc_id} is already one of this plugin's controllers");
         }
-        if l.iter()
-            .any(|t| t.get("host").and_then(|v| v.as_str()) == Some(host))
-        {
-            bail!("{host} is already one of this plugin's controllers");
+        let at_host = l
+            .iter()
+            .position(|t| t.get("host").and_then(|v| v.as_str()) == Some(host));
+        if let Some(i) = at_host {
+            let t = l.get_mut(i).expect("found");
+            let listed_by_mac = t
+                .get("hc_id")
+                .and_then(|v| v.as_str())
+                .is_some_and(|id| crate::identity::canonical_mac(id).is_some());
+            if listed_by_mac {
+                bail!("{host} is already one of this plugin's controllers");
+            }
+            t.insert("hc_id", value(hc_id));
+            return save(path, &doc);
         }
         let mut t = Table::new();
         t.insert("host", value(host));
@@ -544,25 +582,6 @@ pub mod devices {
         save(path, &doc)
     }
 
-    /// TRANSITION(plugin-identity): move a controller listed under an old
-    /// device id (`hc_id = "wled_54366c"`) to its MAC (`hc_id =
-    /// "20500d54366c"`), keeping the old id as `previous_id` for the rename.
-    /// Whether it was there.
-    pub fn move_to_mac(path: &str, old: &str, mac: &str) -> Result<bool> {
-        let mut doc = load(path)?;
-        let l = list(&mut doc);
-        let Some(i) = find(l, old) else {
-            return Ok(false);
-        };
-        let t = l.get_mut(i).expect("found");
-        t.insert("hc_id", value(mac));
-        if t.get("previous_id").is_none() {
-            t.insert("previous_id", value(old));
-        }
-        save(path, &doc)?;
-        Ok(true)
-    }
-
     /// Stop looking after a controller. Whether it was there.
     pub fn remove(path: &str, hc_id: &str) -> Result<bool> {
         let mut doc = load(path)?;
@@ -608,22 +627,27 @@ pub mod devices {
             .unwrap();
             add(
                 path,
-                "wled_garage",
+                "aabbccddeeff",
                 "192.168.1.80",
                 "Garage strip",
                 Some("garage"),
             )
             .unwrap();
             assert!(add(path, "wled_x", "192.168.1.80", "Again", None).is_err());
+            // The entry from before 0.3 at .74 (skipped at start: its hc_id
+            // isn't a MAC) is put right by adding the controller again; one
+            // listed by its MAC is not taken over.
+            add(path, "20e7c86ace04", "192.168.1.74", "Again", None).unwrap();
+            assert!(add(path, "20e7c86ace05", "192.168.1.74", "Third", None).is_err());
             update(
                 path,
-                "wled_garage",
+                "aabbccddeeff",
                 Some("192.168.1.81"),
                 Some(Some(15)),
                 Some(Some("app")),
             )
             .unwrap();
-            assert!(update(path, "wled_garage", None, None, Some(Some("cloud"))).is_err());
+            assert!(update(path, "aabbccddeeff", None, None, Some(Some("cloud"))).is_err());
             let cfg: crate::config::WledConfig =
                 toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
             assert_eq!(cfg.devices.len(), 2);
@@ -631,22 +655,39 @@ pub mod devices {
             assert_eq!(cfg.devices[1].poll_interval_secs, Some(15));
             assert_eq!(cfg.devices[1].catalog.as_deref(), Some("app"));
             assert_eq!(cfg.devices[1].area.as_deref(), Some("garage"));
-            assert!(remove(path, "wled_garage").unwrap());
-            assert!(!remove(path, "wled_garage").unwrap());
-            // TRANSITION(plugin-identity): the house's `wled_6ace04` moves to
-            // its MAC, the old id kept as its previous id.
-            assert!(move_to_mac(path, "wled_6ace04", "20e7c86ace04").unwrap());
-            assert!(!move_to_mac(path, "wled_6ace04", "20e7c86ace04").unwrap());
-            let cfg: crate::config::WledConfig =
-                toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-            assert_eq!(cfg.devices[0].local_id, "20e7c86ace04");
-            assert_eq!(cfg.devices[0].previous_id.as_deref(), Some("wled_6ace04"));
+            assert!(remove(path, "aabbccddeeff").unwrap());
+            assert!(!remove(path, "aabbccddeeff").unwrap());
             assert_eq!(cfg.devices[0].host, "192.168.1.74");
+            assert_eq!(cfg.devices[0].local_id, "20e7c86ace04");
+            assert_eq!(cfg.devices[0].name, "wled-6ace04", "its name is kept");
             let text = std::fs::read_to_string(path).unwrap();
             assert!(
                 text.contains("# my WLEDs") && text.contains("# half a minute"),
                 "{text}"
             );
+        }
+
+        /// An entry whose `hc_id` was typed as a MAC some other way is the
+        /// controller the plugin knows by its canonical MAC: changed and
+        /// removed from its page, and not added a second time.
+        #[test]
+        fn a_hand_typed_mac_is_found_by_its_canonical_form() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let path = path.to_str().unwrap();
+            std::fs::write(
+                path,
+                "[[devices]]\nhost = \"192.168.1.75\"\nhc_id = \"20:50:0D:54:36:6C\"\nname = \"Porch\"\n",
+            )
+            .unwrap();
+            assert!(add(path, "20500d54366c", "192.168.1.99", "Again", None).is_err());
+            assert!(add(path, "aabbccddeeff", "192.168.1.75", "Same host", None).is_err());
+            update(path, "20500d54366c", Some("192.168.1.76"), None, None).unwrap();
+            let cfg: crate::config::WledConfig =
+                toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(cfg.devices.len(), 1);
+            assert_eq!(cfg.devices[0].host, "192.168.1.76");
+            assert!(remove(path, "20500d54366c").unwrap());
         }
     }
 }

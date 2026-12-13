@@ -12,9 +12,7 @@ The operator documentation is `homeCore-io.github.io/docs/plugins/zwave.md`.
 
 Each node's device id is the plugin's instance and its node number:
 `zwave.46`, the controller `zwave.1`. One instance talks to one controller;
-a second stick is a second instance (`zwave-2.5`). A node registered under
-the old id (`zwave_46`) is renamed to the new one, with its rules and
-history, the first time this version sees it.
+a second stick is a second instance (`zwave-2.5`).
 
 ## How it talks to zwave-js
 

@@ -5,7 +5,7 @@
 //! homeCore cmd → native device command topic.
 
 use crate::coerce;
-use crate::pattern::{match_segments, parse_pattern, render_template, sanitize_id, Segment};
+use crate::pattern::{local_part, match_segments, parse_pattern, render_template, Segment};
 use crate::profile::{
     AvailabilityTopicConfig, CmdTopicConfig, DeviceConfig, EcosystemProfile, StateTopicConfig,
 };
@@ -64,7 +64,8 @@ pub struct OutboundResult {
 
 struct CompiledState {
     segments: Vec<Segment>,
-    profile_prefix: String,
+    /// The profile's instance: its devices are `<instance>.<local id>`.
+    instance: Arc<str>,
     profile_name: Arc<str>,
     /// The profile's per-device table, shared by its state topics.
     devices: Arc<HashMap<String, DeviceConfig>>,
@@ -73,7 +74,7 @@ struct CompiledState {
 
 struct CompiledAvailability {
     segments: Vec<Segment>,
-    profile_prefix: String,
+    instance: Arc<str>,
     profile_name: Arc<str>,
     /// The profile's state topics' `device_id` templates.
     id_templates: Arc<Vec<String>>,
@@ -95,10 +96,14 @@ pub struct EcosystemRouter {
     cmd_entries: Vec<CompiledCmd>,
     rhai_engine: Engine,
     rhai_ast: Option<AST>,
-    /// A device's topic captures as they were, where its id had to change
-    /// them (`zigbee2mqtt/Living Room` is `zigbee_Living_Room`): a command
-    /// goes to the device's own topic, not one made from its id.
-    raw_vars: std::sync::Mutex<HashMap<String, HashMap<String, String>>>,
+    /// Per instance, topic captures as they were where an id had to change
+    /// them (`zigbee2mqtt/Living Room` is `zigbee.living_room`,
+    /// `shellyplus1-A8032A` is `…-a8032a`), by what the id made of them: a
+    /// command goes to the device's own topic, not one made from its id.
+    /// Learned from any of the instance's topics, availability too, so the
+    /// retained `online` a device or bridge announces on (re)connect teaches
+    /// its name before its first state report.
+    raw_vars: std::sync::Mutex<HashMap<Arc<str>, HashMap<String, String>>>,
 }
 
 impl EcosystemRouter {
@@ -170,8 +175,9 @@ impl EcosystemRouter {
         router
     }
 
-    /// Every device a loaded profile describes by ID in its
-    /// `[ecosystem.devices]` table, with the profile it is in, once each.
+    /// Every device a loaded profile describes in its `[ecosystem.devices]`
+    /// table, by device id (`<instance>.<local id>`), with the profile it is
+    /// in, once each.
     pub fn configured_devices(&self) -> Vec<(Arc<str>, String, DeviceConfig)> {
         let mut out: Vec<(Arc<str>, String, DeviceConfig)> = Vec::new();
         let mut seen: Vec<*const HashMap<String, DeviceConfig>> = Vec::new();
@@ -182,7 +188,11 @@ impl EcosystemRouter {
             }
             seen.push(table);
             for (id, d) in e.devices.iter() {
-                out.push((Arc::clone(&e.profile_name), id.clone(), d.clone()));
+                out.push((
+                    Arc::clone(&e.profile_name),
+                    format!("{}.{id}", e.instance),
+                    d.clone(),
+                ));
             }
         }
         out.sort_by(|a, b| a.1.cmp(&b.1));
@@ -312,7 +322,7 @@ impl EcosystemRouter {
         let mut cmd_entries = Vec::new();
 
         for profile in profiles {
-            let prefix = profile.prefix.clone();
+            let instance: Arc<str> = Arc::from(profile.instance());
             let devices = Arc::new(profile.devices);
             let profile_name: Arc<str> = Arc::from(profile.name.as_str());
             let mut templates: Vec<String> = profile
@@ -327,7 +337,7 @@ impl EcosystemRouter {
             for sc in profile.state_topics {
                 state_entries.push(CompiledState {
                     segments: parse_pattern(&sc.pattern),
-                    profile_prefix: prefix.clone(),
+                    instance: Arc::clone(&instance),
                     devices: Arc::clone(&devices),
                     profile_name: Arc::clone(&profile_name),
                     config: sc,
@@ -336,7 +346,7 @@ impl EcosystemRouter {
             for ac in profile.availability_topics {
                 availability_entries.push(CompiledAvailability {
                     segments: parse_pattern(&ac.pattern),
-                    profile_prefix: prefix.clone(),
+                    instance: Arc::clone(&instance),
                     profile_name: Arc::clone(&profile_name),
                     id_templates: Arc::clone(&id_templates),
                     config: ac,
@@ -400,17 +410,11 @@ impl EcosystemRouter {
         raw_payload: &[u8],
     ) -> Result<InboundResult> {
         let config = &entry.config;
-        let prefix = &entry.profile_prefix;
-
         // Resolve device ID.
-        let device_id = resolve_device_id(config, prefix, &entry.segments, vars);
-        if vars.values().any(|v| sanitize_id(v) != *v) {
-            self.raw_vars
-                .lock()
-                .unwrap()
-                .insert(device_id.clone(), vars.clone());
-        }
-        let device = describe_device(entry, &device_id, vars);
+        let local = resolve_local_id(config, &entry.segments, vars)?;
+        let device_id = format!("{}.{local}", entry.instance);
+        self.learn_raw_vars(&entry.instance, vars);
+        let device = describe_device(entry, &local, vars);
 
         // Apply optional Rhai transform on the raw payload first.
         let payload_bytes = if let Some(fn_name) = &config.transform {
@@ -504,11 +508,15 @@ impl EcosystemRouter {
         raw_payload: &[u8],
     ) -> Result<Option<InboundResult>> {
         let config = &entry.config;
-        let prefix = entry.profile_prefix.as_str();
+        self.learn_raw_vars(&entry.instance, vars);
         let device_var = device_capture(&entry.segments, vars);
 
         let device_id = match device_var {
-            Some(d) => format!("{}{}", prefix, sanitize_id(d)),
+            Some(d) => format!(
+                "{}.{}",
+                entry.instance,
+                checked_local(&local_part(d), &config.pattern)?
+            ),
             None => return Ok(None),
         };
 
@@ -543,7 +551,11 @@ impl EcosystemRouter {
         let mut covers = vec![device_id.clone()];
         for t in entry.id_templates.iter() {
             if vars.keys().any(|k| t.contains(&format!("{{{k}}}"))) {
-                let id = sanitize_id(&render_template(t, vars));
+                let id = format!(
+                    "{}.{}",
+                    entry.instance,
+                    local_part(&render_template(t, vars))
+                );
                 if !covers.contains(&id) {
                     covers.push(id);
                 }
@@ -580,22 +592,37 @@ impl EcosystemRouter {
         Ok(None)
     }
 
-    /// Put back what a device's id changed in its captures: a capture from
-    /// the id (`Living_Room`) is the topic's (`Living Room`) when that is
-    /// what the id was made from.
+    /// Remember the captures of an instance's topic that its ids change.
+    fn learn_raw_vars(&self, instance: &Arc<str>, vars: &HashMap<String, String>) {
+        let changed: Vec<(String, String)> = vars
+            .values()
+            .filter_map(|v| {
+                let id = local_part(v);
+                (id != *v && !id.is_empty()).then(|| (id, v.clone()))
+            })
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        let mut raw = self.raw_vars.lock().unwrap();
+        let known = raw.entry(Arc::clone(instance)).or_default();
+        known.extend(changed);
+    }
+
+    /// Put back what an id changed in a command topic's captures: a capture
+    /// (`living_room`) is the topic's (`Living Room`) when that is what the
+    /// instance's ids were made from.
     fn restore_raw_vars(&self, topic: &str, vars: &mut HashMap<String, String>) {
-        let Some(id) = topic
-            .strip_prefix("homecore/devices/")
-            .and_then(|t| t.strip_suffix("/cmd"))
+        let Some(instance) = hc_types::device_id::parse_device_topic(topic).map(|t| t.instance)
         else {
             return;
         };
         let raw = self.raw_vars.lock().unwrap();
-        let Some(was) = raw.get(id) else {
+        let Some(was) = raw.get(instance) else {
             return;
         };
-        for (k, v) in vars.iter_mut() {
-            if let Some(r) = was.get(k).filter(|r| sanitize_id(r) == *v) {
+        for v in vars.values_mut() {
+            if let Some(r) = was.get(v.as_str()) {
                 *v = r.clone();
             }
         }
@@ -605,7 +632,10 @@ impl EcosystemRouter {
     /// so a reload doesn't send commands astray until each reports again.
     pub fn learn_from(&self, older: &EcosystemRouter) {
         let was = older.raw_vars.lock().unwrap().clone();
-        self.raw_vars.lock().unwrap().extend(was);
+        let mut raw = self.raw_vars.lock().unwrap();
+        for (instance, names) in was {
+            raw.entry(instance).or_default().extend(names);
+        }
     }
 
     fn apply_cmd(
@@ -864,10 +894,10 @@ fn result_device_id(r: &InboundResult) -> &str {
 /// device's own entry wins, field by field, over the topic's.
 fn describe_device(
     entry: &CompiledState,
-    device_id: &str,
+    local: &str,
     vars: &HashMap<String, String>,
 ) -> Option<DeviceConfig> {
-    let own = entry.devices.get(device_id);
+    let own = entry.devices.get(local);
     let device_type = own
         .and_then(|d| d.device_type.clone())
         .or_else(|| entry.config.device_type.clone())
@@ -897,21 +927,33 @@ fn device_capture<'a>(
         })
 }
 
-fn resolve_device_id(
+/// The local id of the device a state topic is for: its `device_id`
+/// template filled in, else the capture that names the device
+/// ([`device_capture`]), made a local id ([`local_part`]).
+fn resolve_local_id(
     config: &StateTopicConfig,
-    prefix: &str,
     segments: &[Segment],
     vars: &HashMap<String, String>,
-) -> String {
-    if let Some(tmpl) = &config.device_id {
-        // Explicit override template from profile.
-        sanitize_id(&render_template(tmpl, vars))
+) -> Result<String> {
+    let raw = match &config.device_id {
+        Some(tmpl) => render_template(tmpl, vars),
+        None => device_capture(segments, vars)
+            .cloned()
+            .ok_or_else(|| anyhow!("{} names no device: it has no capture", config.pattern))?,
+    };
+    checked_local(&local_part(&raw), &config.pattern)
+}
+
+/// `local` when it is a valid local id; else an error naming the topic
+/// pattern it came through.
+fn checked_local(local: &str, pattern: &str) -> Result<String> {
+    if hc_types::device_id::valid_local_id(local) {
+        Ok(local.to_string())
     } else {
-        // Default: prefix + first capture variable (prefer "device" then "nodeId").
-        let var_val = device_capture(segments, vars)
-            .map(|s| s.as_str())
-            .unwrap_or("unknown");
-        format!("{}{}", prefix, sanitize_id(var_val))
+        Err(anyhow!(
+            "{pattern}: {local:?} is not a local id (a-z 0-9 _ -, at most {} characters)",
+            hc_types::device_id::LOCAL_ID_MAX
+        ))
     }
 }
 
@@ -928,7 +970,7 @@ mod tests {
     const Z2M_PROFILE: &str = r#"
 [ecosystem]
 name   = "zigbee2mqtt"
-prefix = "zigbee_"
+instance = "zigbee"
 
 [[ecosystem.state_topics]]
 pattern = "zigbee2mqtt/{device}"
@@ -947,7 +989,7 @@ json_field = "state"
   offline = false
 
 [[ecosystem.cmd_topics]]
-source = "homecore/devices/zigbee_{device}/cmd"
+source = "homecore/devices/zigbee/{device}/cmd"
 target = "zigbee2mqtt/{device}/set"
   [ecosystem.cmd_topics.field_map]
   on = "state"
@@ -959,7 +1001,7 @@ target = "zigbee2mqtt/{device}/set"
     const SHELLY_PROFILE: &str = r#"
 [ecosystem]
 name   = "shelly-gen1"
-prefix = "shelly_"
+instance = "shelly"
 
 [[ecosystem.state_topics]]
 pattern   = "shellies/{device}/relay/0"
@@ -972,7 +1014,7 @@ pattern = "shellies/{device}/online"
 payload = "raw_bool"
 
 [[ecosystem.cmd_topics]]
-source    = "homecore/devices/shelly_{device}/cmd"
+source    = "homecore/devices/shelly/{device}/cmd"
 target    = "shellies/{device}/relay/0/command"
 attribute = "on"
   [ecosystem.cmd_topics.coerce]
@@ -998,7 +1040,7 @@ attribute = "on"
             InboundResult::State {
                 device_id, payload, ..
             } => {
-                assert_eq!(device_id, "zigbee_living_room_light");
+                assert_eq!(device_id, "zigbee.living_room_light");
                 assert_eq!(payload["on"], true);
                 assert_eq!(payload["brightness_pct"], 50.4);
             }
@@ -1040,7 +1082,7 @@ attribute = "on"
                 available,
                 ..
             } => {
-                assert_eq!(device_id, "zigbee_living_room_light");
+                assert_eq!(device_id, "zigbee.living_room_light");
                 assert!(available);
             }
             _ => panic!("Expected Availability"),
@@ -1070,7 +1112,7 @@ attribute = "on"
         let router = make_router(Z2M_PROFILE);
         let results = router
             .route_outbound(
-                "homecore/devices/zigbee_living_room_light/cmd",
+                "homecore/devices/zigbee/living_room_light/cmd",
                 br#"{"on":true}"#,
             )
             .unwrap()
@@ -1086,7 +1128,7 @@ attribute = "on"
         let router = make_router(Z2M_PROFILE);
         let results = router
             .route_outbound(
-                "homecore/devices/zigbee_living_room_light/cmd",
+                "homecore/devices/zigbee/living_room_light/cmd",
                 br#"{"on":false}"#,
             )
             .unwrap()
@@ -1111,7 +1153,7 @@ attribute = "on"
                 partial,
                 ..
             } => {
-                assert_eq!(device_id, "shelly_myplug");
+                assert_eq!(device_id, "shelly.myplug");
                 assert_eq!(payload["on"], true);
                 assert!(partial);
             }
@@ -1153,7 +1195,7 @@ attribute = "on"
     fn shelly_cmd_on() {
         let router = make_router(SHELLY_PROFILE);
         let results = router
-            .route_outbound("homecore/devices/shelly_myplug/cmd", br#"{"on":true}"#)
+            .route_outbound("homecore/devices/shelly/myplug/cmd", br#"{"on":true}"#)
             .unwrap()
             .unwrap();
         assert_eq!(results.len(), 1);
@@ -1165,13 +1207,83 @@ attribute = "on"
     fn shelly_cmd_off() {
         let router = make_router(SHELLY_PROFILE);
         let results = router
-            .route_outbound("homecore/devices/shelly_myplug/cmd", br#"{"on":false}"#)
+            .route_outbound("homecore/devices/shelly/myplug/cmd", br#"{"on":false}"#)
             .unwrap()
             .unwrap();
         assert_eq!(results[0].payload, b"0");
     }
 
     // --- No match ---
+
+    /// A Shelly's MAC is upper case in its topics and lower case in its id.
+    /// A command before the device's first state report (after a restart)
+    /// still goes to its own topic, once its retained `online` was heard; and
+    /// a command for one channel learns from a report on another.
+    #[test]
+    fn a_command_goes_to_the_device_s_own_topic_once_any_of_its_topics_was_heard() {
+        let r = make_router(SHELLY_PROFILE);
+        r.route_inbound("shellies/shelly1-A8032A/online", b"true")
+            .unwrap()
+            .unwrap();
+        let out = r
+            .route_outbound(
+                "homecore/devices/shelly/shelly1-a8032a/cmd",
+                br#"{"on":true}"#,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            out[0].target_topic,
+            "shellies/shelly1-A8032A/relay/0/command"
+        );
+
+        // A device never heard from goes where its id says.
+        let out = r
+            .route_outbound(
+                "homecore/devices/shelly/shelly1-b00000/cmd",
+                br#"{"on":true}"#,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            out[0].target_topic,
+            "shellies/shelly1-b00000/relay/0/command"
+        );
+
+        // What was learned survives a reload.
+        let newer = make_router(SHELLY_PROFILE);
+        newer.learn_from(&r);
+        let out = newer
+            .route_outbound(
+                "homecore/devices/shelly/shelly1-a8032a/cmd",
+                br#"{"on":false}"#,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            out[0].target_topic,
+            "shellies/shelly1-A8032A/relay/0/command"
+        );
+    }
+
+    #[test]
+    fn gen2_channels_share_what_one_of_them_taught() {
+        let r = example("shelly-gen2");
+        r.route_inbound(
+            "shellyplus2pm-A8032ABC/status/switch:1",
+            br#"{"id":1,"output":true}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let out = r
+            .route_outbound(
+                "homecore/devices/shelly-gen2/shellyplus2pm-a8032abc_switch_0/cmd",
+                br#"{"on":true}"#,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(out[0].target_topic, "shellyplus2pm-A8032ABC/rpc");
+    }
 
     #[test]
     fn no_match_returns_none() {
@@ -1195,7 +1307,7 @@ attribute = "on"
             r#"
 [ecosystem]
 name   = "rooms"
-prefix = "r_"
+instance = "r"
 
 [[ecosystem.state_topics]]
 pattern   = "tele/{room}/{sensor}/temp"
@@ -1212,7 +1324,7 @@ payload = "raw_bool"
                 .unwrap()
                 .unwrap()
             {
-                InboundResult::State { device_id, .. } => assert_eq!(device_id, "r_den"),
+                InboundResult::State { device_id, .. } => assert_eq!(device_id, "r.den"),
                 _ => panic!("expected state"),
             }
             match router
@@ -1220,7 +1332,7 @@ payload = "raw_bool"
                 .unwrap()
                 .unwrap()
             {
-                InboundResult::Availability { device_id, .. } => assert_eq!(device_id, "r_den"),
+                InboundResult::Availability { device_id, .. } => assert_eq!(device_id, "r.den"),
                 _ => panic!("expected availability"),
             }
         }
@@ -1295,7 +1407,7 @@ payload = "raw_bool"
     #[test]
     fn z2m_example_takes_shared_names() {
         let z2m = example("zigbee2mqtt");
-        let cmd = "homecore/devices/zigbee_lamp/cmd";
+        let cmd = "homecore/devices/zigbee/lamp/cmd";
         let out = outbound(
             &z2m,
             cmd,
@@ -1332,14 +1444,14 @@ payload = "raw_bool"
     const TRANSFORM_PROFILE: &str = r#"
 [ecosystem]
 name = "rhai-test"
-prefix = "rt"
+instance = "rt"
 
 [[ecosystem.state_topics]]
 pattern = "rt/{device}/raw"
 transform = "raw_to_state"
 
 [[ecosystem.cmd_topics]]
-source = "homecore/devices/rt_{device}/cmd"
+source = "homecore/devices/rt/{device}/cmd"
 target = "rt/{device}/set"
 transform = "cmd_to_native"
 "#;
@@ -1382,7 +1494,7 @@ transform = "cmd_to_native"
             r#"fn cmd_to_native(p) { "LEVEL " + parse_json(p).level }"#,
         )]);
         let out = r
-            .route_outbound("homecore/devices/rt_lamp/cmd", br#"{"level":7}"#)
+            .route_outbound("homecore/devices/rt/lamp/cmd", br#"{"level":7}"#)
             .unwrap()
             .unwrap();
         assert_eq!(out[0].target_topic, "rt/lamp/set");
@@ -1393,7 +1505,7 @@ transform = "cmd_to_native"
     fn a_transform_returning_nothing_is_an_error_not_a_payload() {
         let r = transform_router(&[("a.rhai", "fn cmd_to_native(p) { }")]);
         let err = r
-            .route_outbound("homecore/devices/rt_lamp/cmd", b"{}")
+            .route_outbound("homecore/devices/rt/lamp/cmd", b"{}")
             .unwrap_err();
         assert!(
             err.to_string().contains("return a string or a map"),
@@ -1444,7 +1556,7 @@ transform = "cmd_to_native"
             r#"
             [ecosystem]
             name   = "demo"
-            prefix = "demo_"
+            instance = "demo"
 
             [[ecosystem.state_topics]]
             pattern     = "demo/{device}/power"
@@ -1455,10 +1567,10 @@ transform = "cmd_to_native"
             [[ecosystem.state_topics]]
             pattern = "demo/{device}/sensor"
 
-            [ecosystem.devices.demo_hall]
+            [ecosystem.devices.hall]
             name = "Hall lamp"
 
-            [ecosystem.devices.demo_porch]
+            [ecosystem.devices.porch]
             device_type = "light"
             "#,
         )

@@ -5,10 +5,13 @@
 //!
 //! Each glue device:
 //! - Registers as `plugin_id = "core.glue"` with `device_type` set to the subtype
-//! - Publishes state to `homecore/devices/{id}/state`
-//! - Listens for commands on `homecore/devices/{id}/cmd`
+//! - Has the id `core.<type>_<name>` (`core.switch_porch`)
+//! - Listens for commands on `homecore/devices/core/<type>_<name>/cmd`
 //! - Persists state in redb (survives restarts)
 //! - Emits `DeviceStateChanged` events (triggers rules like any other device)
+//! - Is on MQTT like a plugin's device: its state, availability and schema
+//!   retained on `homecore/devices/core/<type>_<name>/…`, and each command
+//!   answered on its `cmd/result` (see [`crate::core_mqtt`])
 
 pub mod button;
 pub mod config;
@@ -24,6 +27,7 @@ pub mod text;
 pub mod threshold;
 pub mod timer;
 
+use crate::core_mqtt::{CmdFailure, CmdOutcome, CoreAnswers};
 use crate::EventBus;
 use chrono::Utc;
 use hc_state::StateStore;
@@ -70,22 +74,24 @@ pub(crate) fn publish_state_change(
 }
 
 /// Read device from store, apply a state mutation, persist, and emit event.
+/// An error when the device isn't there or can't be read or written (the
+/// caller says so: a command's result, or a warning).
 pub(crate) async fn apply_state_update(
     state: &StateStore,
     pub_bus: &EventBus,
     device_id: &str,
     change: DeviceChange,
     mutate: impl FnOnce(&mut HashMap<String, Value>),
-) {
+) -> CmdOutcome {
     let mut dev = match state.get_device(device_id).await {
         Ok(Some(d)) => d,
         Ok(None) => {
-            warn!(%device_id, "Glue: device not found in state store");
-            return;
+            return Err(CmdFailure::not_found(format!("no device {device_id}")));
         }
         Err(e) => {
-            warn!(%device_id, error = %e, "Glue: failed to read device state");
-            return;
+            return Err(CmdFailure::internal(format!(
+                "could not read the device: {e}"
+            )));
         }
     };
 
@@ -95,8 +101,9 @@ pub(crate) async fn apply_state_update(
     dev.last_change = Some(change.clone());
 
     if let Err(e) = state.upsert_device(&dev).await {
-        warn!(%device_id, error = %e, "Glue: failed to persist state");
-        return;
+        return Err(CmdFailure::internal(format!(
+            "could not save the device's state: {e}"
+        )));
     }
 
     publish_state_change(
@@ -107,6 +114,7 @@ pub(crate) async fn apply_state_update(
         dev.attributes,
         change,
     );
+    Ok(())
 }
 
 /// `{"action": "start", …}` as the `{"command": "start", …}` homeCore's own
@@ -126,9 +134,10 @@ pub(crate) fn action_as_command(payload: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     std::borrow::Cow::Owned(serde_json::to_vec(&map).unwrap_or_else(|_| payload.to_vec()))
 }
 
-/// Parse a command topic: `homecore/devices/{id}/cmd` → Some(device_id).
-fn parse_glue_cmd_topic(topic: &str, prefix: &str) -> Option<String> {
-    hc_types::device_id::cmd_for_prefix(topic, prefix)
+/// Where core's devices of a kind start in the store: `core.group_` for
+/// `group_`.
+fn core_prefix(kind_prefix: &str) -> String {
+    format!("{}.{kind_prefix}", crate::core_ids::CORE)
 }
 
 // ── GlueManager ──────────────────────────────────────────────────────────────
@@ -138,6 +147,9 @@ pub struct GlueManager {
     pub_bus: EventBus,
     state: StateStore,
     glue_path: Option<PathBuf>,
+    answers: CoreAnswers,
+    /// Where what glue.toml's reload leaves out is reported.
+    alerts: Option<crate::alerts::AlertsHandle>,
 }
 
 impl GlueManager {
@@ -147,12 +159,75 @@ impl GlueManager {
             pub_bus,
             state,
             glue_path: None,
+            answers: CoreAnswers::none(),
+            alerts: None,
         }
+    }
+
+    /// Where how each command went is said (its `cmd/result`).
+    pub fn with_answers(mut self, answers: CoreAnswers) -> Self {
+        self.answers = answers;
+        self
+    }
+
+    /// Report what a reload of glue.toml leaves out as alerts.
+    pub fn with_alerts(mut self, alerts: crate::alerts::AlertsHandle) -> Self {
+        self.alerts = Some(alerts);
+        self
     }
 
     pub fn with_config_path(mut self, path: PathBuf) -> Self {
         self.glue_path = Some(path);
         self
+    }
+
+    /// A command on one of core's devices' topics, other than a timer's
+    /// (TimerManager's) or a mode's (ModeManager's): carried out, and how it
+    /// went said on the device's `cmd/result`. A core device of a kind that
+    /// takes no commands (a threshold, a schedule) says so rather than
+    /// leaving the command unanswered.
+    async fn handle_command(&self, topic: &str, payload: &[u8]) {
+        let Some(t) = hc_types::device_id::parse_device_topic(topic) else {
+            return;
+        };
+        if t.kind != "cmd" || t.instance != crate::core_ids::CORE {
+            return;
+        }
+        let device_id = t.device_id();
+        if crate::core_ids::is_core_kind(&device_id, crate::timer_manager::TIMER_ID_PREFIX)
+            || crate::core_ids::is_core_kind(&device_id, crate::mode_manager::MODE_PREFIX)
+        {
+            return;
+        }
+        let payload = action_as_command(payload);
+        let (state, bus, id, p) = (&self.state, &self.pub_bus, device_id.as_str(), &*payload);
+        let kind = |prefix: &str| crate::core_ids::is_core_kind(id, prefix);
+        let outcome = if kind(switch::SWITCH_ID_PREFIX) {
+            switch::handle_cmd(state, bus, id, p).await
+        } else if kind(counter::COUNTER_ID_PREFIX) {
+            counter::handle_cmd(state, bus, id, p).await
+        } else if kind(number::NUMBER_ID_PREFIX) {
+            number::handle_cmd(state, bus, id, p).await
+        } else if kind(select::SELECT_ID_PREFIX) {
+            select::handle_cmd(state, bus, id, p).await
+        } else if kind(text::TEXT_ID_PREFIX) {
+            text::handle_cmd(state, bus, id, p).await
+        } else if kind(button::BUTTON_ID_PREFIX) {
+            button::handle_cmd(state, bus, id, p).await
+        } else if kind(datetime::DATETIME_ID_PREFIX) {
+            datetime::handle_cmd(state, bus, id, p).await
+        } else if kind(group::GROUP_ID_PREFIX) {
+            group::handle_cmd(state, bus, id, p).await
+        } else {
+            match state.get_device(id).await {
+                Ok(Some(_)) => Err(CmdFailure::unsupported(format!("{id} takes no commands"))),
+                Ok(None) => Err(CmdFailure::not_found(format!("no device {id}"))),
+                Err(e) => Err(CmdFailure::internal(format!(
+                    "could not read the device: {e}"
+                ))),
+            }
+        };
+        self.answers.answer(id, outcome);
     }
 
     /// Drive the glue device event loop. Dispatches commands to type-specific handlers
@@ -207,27 +282,7 @@ impl GlueManager {
                         // Only commands concern glue here: every state report
                         // comes through too, and its payload isn't parsed.
                         Ok(Event::MqttMessage { topic, payload, .. }) if topic.ends_with("/cmd") => {
-                            let payload = action_as_command(&payload);
-                            // Command dispatch by device ID prefix.
-                            // Timer: handled by TimerManager (complex async countdown tasks).
-                            // Switch: handled here (migrated from SwitchManager).
-                            if let Some(device_id) = parse_glue_cmd_topic(&topic, switch::SWITCH_ID_PREFIX) {
-                                switch::handle_cmd(&self.state, &self.pub_bus, &device_id, &payload).await;
-                            } else if let Some(device_id) = parse_glue_cmd_topic(&topic, counter::COUNTER_ID_PREFIX) {
-                                counter::handle_cmd(&self.state, &self.pub_bus, &device_id, &payload).await;
-                            } else if let Some(device_id) = parse_glue_cmd_topic(&topic, number::NUMBER_ID_PREFIX) {
-                                number::handle_cmd(&self.state, &self.pub_bus, &device_id, &payload).await;
-                            } else if let Some(device_id) = parse_glue_cmd_topic(&topic, select::SELECT_ID_PREFIX) {
-                                select::handle_cmd(&self.state, &self.pub_bus, &device_id, &payload).await;
-                            } else if let Some(device_id) = parse_glue_cmd_topic(&topic, text::TEXT_ID_PREFIX) {
-                                text::handle_cmd(&self.state, &self.pub_bus, &device_id, &payload).await;
-                            } else if let Some(device_id) = parse_glue_cmd_topic(&topic, button::BUTTON_ID_PREFIX) {
-                                button::handle_cmd(&self.state, &self.pub_bus, &device_id, &payload).await;
-                            } else if let Some(device_id) = parse_glue_cmd_topic(&topic, datetime::DATETIME_ID_PREFIX) {
-                                datetime::handle_cmd(&self.state, &self.pub_bus, &device_id, &payload).await;
-                            } else if let Some(device_id) = parse_glue_cmd_topic(&topic, group::GROUP_ID_PREFIX) {
-                                group::handle_cmd(&self.state, &self.pub_bus, &device_id, &payload).await;
-                            }
+                            self.handle_command(&topic, &payload).await;
                         }
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
@@ -243,8 +298,8 @@ impl GlueManager {
                             // check if it's a member of a group or source of a threshold.
                             // Skip if the changed device is itself a group/threshold
                             // (avoid infinite loops).
-                            if !device_id.starts_with(group::GROUP_ID_PREFIX)
-                                && !device_id.starts_with(threshold::THRESHOLD_ID_PREFIX)
+                            if !crate::core_ids::is_core_kind(&device_id, group::GROUP_ID_PREFIX)
+                                && !crate::core_ids::is_core_kind(&device_id, threshold::THRESHOLD_ID_PREFIX)
                             {
                                 self.recalculate_dependents(&device_id).await;
                             }
@@ -265,8 +320,9 @@ impl GlueManager {
                     while reload_rx.try_recv().is_ok() {}
                     if let Some(ref path) = self.glue_path {
                         info!("glue.toml changed — reloading");
-                        if let Err(e) = config::load_glue_config(path, &self.state).await {
-                            warn!(error = %e, "Glue hot-reload failed");
+                        let problems = config::load_and_check(path, &self.state).await;
+                        if let Some(a) = &self.alerts {
+                            a.set_config_problems(&config::file_name_of(path), problems);
                         }
                     }
                 }
@@ -278,10 +334,12 @@ impl GlueManager {
     async fn recalculate_dependents(&self, changed_device_id: &str) {
         // Scan the group and threshold devices only (a key range in the
         // store's memory), not every device: this runs on every change.
-        let mut devices = self.state.list_devices_with_prefix(group::GROUP_ID_PREFIX);
+        let mut devices = self
+            .state
+            .list_devices_with_prefix(&core_prefix(group::GROUP_ID_PREFIX));
         devices.extend(
             self.state
-                .list_devices_with_prefix(threshold::THRESHOLD_ID_PREFIX),
+                .list_devices_with_prefix(&core_prefix(threshold::THRESHOLD_ID_PREFIX)),
         );
 
         if devices.is_empty() {
@@ -298,7 +356,7 @@ impl GlueManager {
             .and_then(|d| d.canonical_name);
 
         for dev in &devices {
-            if dev.device_id.starts_with(group::GROUP_ID_PREFIX) {
+            if crate::core_ids::is_core_kind(&dev.device_id, group::GROUP_ID_PREFIX) {
                 let is_member = dev
                     .attributes
                     .get("member_ids")
@@ -312,9 +370,14 @@ impl GlueManager {
                     })
                     .unwrap_or(false);
                 if is_member {
-                    group::recalculate(&self.state, &self.pub_bus, &dev.device_id).await;
+                    if let Err(e) =
+                        group::recalculate(&self.state, &self.pub_bus, &dev.device_id).await
+                    {
+                        warn!(device_id = %dev.device_id, error = %e, "Glue: group not recalculated");
+                    }
                 }
-            } else if dev.device_id.starts_with(threshold::THRESHOLD_ID_PREFIX) {
+            } else if crate::core_ids::is_core_kind(&dev.device_id, threshold::THRESHOLD_ID_PREFIX)
+            {
                 let is_source = dev
                     .attributes
                     .get("source_device_id")
@@ -331,7 +394,7 @@ impl GlueManager {
     async fn tick_schedules(&self) {
         for dev in self
             .state
-            .list_devices_with_prefix(schedule::SCHEDULE_ID_PREFIX)
+            .list_devices_with_prefix(&core_prefix(schedule::SCHEDULE_ID_PREFIX))
         {
             schedule::recalculate(&self.state, &self.pub_bus, &dev.device_id).await;
         }
@@ -449,8 +512,12 @@ pub async fn recalculate_all_groups(state: &StateStore, pub_bus: &EventBus) {
         if dev.plugin_id != GLUE_PLUGIN_ID || dev.device_type.as_deref() != Some("group") {
             continue;
         }
-        group::recalculate(state, pub_bus, &dev.device_id).await;
-        done += 1;
+        match group::recalculate(state, pub_bus, &dev.device_id).await {
+            Ok(()) => done += 1,
+            Err(e) => {
+                warn!(device_id = %dev.device_id, error = %e, "Group startup recalculation failed")
+            }
+        }
     }
 
     if done > 0 {
@@ -480,6 +547,75 @@ mod tests {
         dev
     }
 
+    /// A helper glue.toml leaves out — a bare id, an unknown type, or the
+    /// whole file when it doesn't parse — is reported for an alert, on a
+    /// reload too, and no longer once the file is fixed.
+    #[tokio::test]
+    async fn helpers_left_out_of_glue_toml_are_reported_on_reload() {
+        let state = store().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("glue.toml");
+        std::fs::write(
+            &path,
+            "[[glue]]\ntype = \"timer\"\nid = \"timer_tea\"\nname = \"Tea\"\n\n\
+             [[glue]]\ntype = \"gizmo\"\nid = \"core.gizmo_x\"\nname = \"X\"\n\n\
+             [[glue]]\ntype = \"switch\"\nid = \"core.switch_ok\"\nname = \"Ok\"\n",
+        )
+        .unwrap();
+        let p = config::load_and_check(&path, &state).await;
+        assert_eq!(p.len(), 2, "{p:?}");
+        assert_eq!(p[0].entry, "timer_tea");
+        assert_eq!(p[0].fix, "use core.timer_tea");
+        assert_eq!(p[1].entry, "core.gizmo_x");
+        assert!(state.get_device("core.switch_ok").await.unwrap().is_some());
+
+        std::fs::write(&path, "[[glue]\n").unwrap();
+        let p = config::load_and_check(&path, &state).await;
+        assert_eq!(p.len(), 1);
+        assert!(p[0].entry.is_empty(), "{p:?}");
+
+        // Hot reload: the manager reports what each reload leaves out.
+        let alerts = crate::alerts::AlertsHandle::new();
+        let manager = GlueManager::new(EventBus::new(16), EventBus::new(16), state.clone())
+            .with_config_path(path.clone())
+            .with_alerts(alerts.clone());
+        let task = tokio::spawn(manager.start());
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let reported = |want: &'static [&'static str]| {
+            let alerts = alerts.clone();
+            async move {
+                for _ in 0..100 {
+                    let entries: Vec<String> = alerts
+                        .list_config_problems()
+                        .into_iter()
+                        .map(|p| p.entry)
+                        .collect();
+                    if entries == want {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                panic!(
+                    "never reported {want:?}: {:?}",
+                    alerts.list_config_problems()
+                );
+            }
+        };
+        std::fs::write(
+            &path,
+            "[[glue]]\ntype = \"timer\"\nid = \"timer_tea\"\nname = \"Tea\"\n",
+        )
+        .unwrap();
+        reported(&["timer_tea"]).await;
+        std::fs::write(
+            &path,
+            "[[glue]]\ntype = \"timer\"\nid = \"core.timer_tea\"\nname = \"Tea\"\n",
+        )
+        .unwrap();
+        reported(&[]).await;
+        task.abort();
+    }
+
     /// A member's change is announced on the public bus; the group must
     /// follow it from there. It used to listen for it on the internal bus,
     /// which never carries it, so groups never followed their members. The
@@ -487,11 +623,11 @@ mod tests {
     #[tokio::test]
     async fn a_group_follows_its_members_changes() {
         let state = store().await;
-        let mut lamp = DeviceState::new("hue_lamp_1", "Lamp", "plugin.hue");
+        let mut lamp = DeviceState::new("hue.lamp_1", "Lamp", "plugin.hue");
         lamp.canonical_name = Some("kitchen.lamp".into());
         lamp.attributes.insert("on".into(), json!(true));
         state.upsert_device(&lamp).await.unwrap();
-        let mut group = glue("group_kitchen", "group");
+        let mut group = glue("core.group_kitchen", "group");
         group
             .attributes
             .insert("member_ids".into(), json!(["kitchen.lamp"]));
@@ -508,7 +644,7 @@ mod tests {
         public
             .publish(Event::DeviceStateChanged {
                 timestamp: chrono::Utc::now(),
-                device_id: "hue_lamp_1".into(),
+                device_id: "hue.lamp_1".into(),
                 device_name: None,
                 previous: [("on".to_string(), json!(false))].into(),
                 current: [("on".to_string(), json!(true))].into(),
@@ -520,7 +656,11 @@ mod tests {
         let mut on = None;
         for _ in 0..100 {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            let g = state.get_device("group_kitchen").await.unwrap().unwrap();
+            let g = state
+                .get_device("core.group_kitchen")
+                .await
+                .unwrap()
+                .unwrap();
             on = g.attributes.get("on").cloned();
             if on == Some(json!(true)) {
                 break;
@@ -537,10 +677,14 @@ mod tests {
     #[tokio::test]
     async fn a_helper_made_now_has_its_rule_name_at_once() {
         let store = store().await;
-        upsert_device_with_schema(&store, &glue("counter_cups", "counter"))
+        upsert_device_with_schema(&store, &glue("core.counter_cups", "counter"))
             .await
             .unwrap();
-        let d = store.get_device("counter_cups").await.unwrap().unwrap();
+        let d = store
+            .get_device("core.counter_cups")
+            .await
+            .unwrap()
+            .unwrap();
         assert!(
             d.canonical_name.is_some(),
             "named when made, not at the next start"
@@ -554,12 +698,12 @@ mod tests {
         // race with the GlueManager.
         publish_core_device_schemas(&store).await;
 
-        upsert_device_with_schema(&store, &glue("timer_kettle", "timer"))
+        upsert_device_with_schema(&store, &glue("core.timer_kettle", "timer"))
             .await
             .expect("timer is written");
 
         let schema = store
-            .get_device_schema("timer_kettle")
+            .get_device_schema("core.timer_kettle")
             .await
             .expect("schema reads")
             .expect("a timer created later still has a schema");
@@ -572,12 +716,12 @@ mod tests {
     #[tokio::test]
     async fn a_mode_is_core_owned_too() {
         let store = store().await;
-        let dev = DeviceState::new("mode_night", "Night", "core.mode");
+        let dev = DeviceState::new("core.mode_night", "Night", "core.mode");
         upsert_device_with_schema(&store, &dev)
             .await
             .expect("mode is written");
         assert!(store
-            .get_device_schema("mode_night")
+            .get_device_schema("core.mode_night")
             .await
             .expect("schema reads")
             .is_some());
@@ -586,13 +730,13 @@ mod tests {
     #[tokio::test]
     async fn a_plugin_device_is_left_to_publish_its_own() {
         let store = store().await;
-        let dev = DeviceState::new("lutron_9", "Sconce", "plugin.lutron");
+        let dev = DeviceState::new("lutron.9", "Sconce", "plugin.lutron");
         upsert_device_with_schema(&store, &dev)
             .await
             .expect("device is written");
         assert!(
             store
-                .get_device_schema("lutron_9")
+                .get_device_schema("lutron.9")
                 .await
                 .expect("schema reads")
                 .is_none(),
@@ -603,21 +747,21 @@ mod tests {
     #[tokio::test]
     async fn a_published_schema_is_not_overwritten() {
         let store = store().await;
-        let dev = glue("switch_porch", "switch");
+        let dev = glue("core.switch_porch", "switch");
         store.upsert_device(&dev).await.expect("device is written");
 
         let mut mine = hc_types::DeviceSchema::default();
         mine.attributes
             .insert("on".into(), hc_types::AttributeSchema::default());
         store
-            .upsert_device_schema("switch_porch", &mine)
+            .upsert_device_schema("core.switch_porch", &mine)
             .await
             .expect("schema is written");
 
         ensure_device_schema(&store, &dev).await;
 
         let after = store
-            .get_device_schema("switch_porch")
+            .get_device_schema("core.switch_porch")
             .await
             .expect("schema reads")
             .expect("schema survives");

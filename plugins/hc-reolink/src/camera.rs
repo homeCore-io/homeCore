@@ -49,22 +49,6 @@ pub fn child_local(camera_local: &str, kind: &str) -> Option<String> {
     plugin_sdk_rs::local_id(&[camera_local, kind])
 }
 
-/// TRANSITION(plugin-identity): the id earlier versions gave a camera:
-/// `reolink_<host>` on its own, `reolink_<host>_<n>` for an NVR's channel
-/// `n - 1`, from the configured host id. Sent as its previous id.
-pub fn old_camera_id(host: &str, channel: Option<u32>) -> String {
-    let host = slug(host);
-    match channel {
-        Some(c) => format!("reolink_{host}_{}", c + 1),
-        None => format!("reolink_{host}"),
-    }
-}
-
-/// TRANSITION(plugin-identity): a spotlight's or siren's old id.
-pub fn old_child_id(old_camera: &str, kind: &str) -> String {
-    format!("{old_camera}_{kind}")
-}
-
 /// Lowercase letters, digits and `_`: safe in an MQTT topic and a go2rtc name.
 pub fn slug(s: &str) -> String {
     let out: String = s
@@ -396,23 +380,6 @@ mod tests {
         assert_eq!(
             (sub.as_str(), hd.as_str()),
             ("reolink_c1234abcd5678", "reolink_c1234abcd5678_hd")
-        );
-    }
-
-    /// TRANSITION(plugin-identity): the old ids, from the configured host id:
-    /// the house's `reolink_driveway` and its spotlight.
-    #[test]
-    fn the_old_ids_come_from_the_host_id() {
-        assert_eq!(old_camera_id("driveway", None), "reolink_driveway");
-        assert_eq!(old_camera_id("Front-Door", None), "reolink_front_door");
-        assert_eq!(old_camera_id("nvr", Some(0)), "reolink_nvr_1");
-        assert_eq!(
-            old_child_id("reolink_driveway", "spotlight"),
-            "reolink_driveway_spotlight"
-        );
-        assert_eq!(
-            old_child_id("reolink_nvr_2", "siren"),
-            "reolink_nvr_2_siren"
         );
     }
 

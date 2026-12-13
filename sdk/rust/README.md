@@ -165,12 +165,9 @@ are in your plugin's branch, `homecore/devices/<instance>/<local>/…`, which
 the broker lets only your plugin write. A plugin id with `_` in it has no
 instance name, so `device_id` refuses it.
 
-<!-- TRANSITION(plugin-identity) -->
-**Moving existing devices to new ids:** register each with
-`DeviceHardware::new().previously(old_id)` (through
-`register_device_detailed`). homeCore renames the device, its automations,
-history and scenes, the first time it sees that. Register before you
-reconcile, or the old ids are unregistered instead of renamed.
+Registration refuses any other id (one without an instance, or another
+instance's) with an error naming it, and publishing for such an id is an
+error too: a device never goes out on a topic that isn't its own.
 
 ## What it gives you
 
@@ -360,7 +357,7 @@ publisher
     .await?;
 ```
 
-It goes to `homecore/devices/{id}/cmd/result`, QoS 1, not retained: once per
+It goes to `homecore/devices/<instance>/<local>/cmd/result`, QoS 1, not retained: once per
 command, after acting on it. A failure's message is shown on the rule run
 that sent the command.
 

@@ -15,22 +15,23 @@
 //! ```
 
 use super::apply_state_update;
+use crate::core_mqtt::{CmdFailure, CmdOutcome};
 use crate::EventBus;
 use hc_state::StateStore;
 use hc_types::device::extract_change_from_command_payload;
 use serde_json::{json, Value};
-use tracing::{debug, warn};
+use tracing::debug;
 
 pub const SELECT_ID_PREFIX: &str = "select_";
 
-pub async fn handle_cmd(state: &StateStore, pub_bus: &EventBus, device_id: &str, payload: &[u8]) {
-    let value: Value = match serde_json::from_slice(payload) {
-        Ok(v) => v,
-        Err(_) => {
-            warn!(%device_id, "Select: invalid JSON");
-            return;
-        }
-    };
+pub async fn handle_cmd(
+    state: &StateStore,
+    pub_bus: &EventBus,
+    device_id: &str,
+    payload: &[u8],
+) -> CmdOutcome {
+    let value: Value = serde_json::from_slice(payload)
+        .map_err(|e| CmdFailure::bad_payload(format!("not JSON: {e}")))?;
     let change = extract_change_from_command_payload(&value).unwrap_or_default();
 
     let cmd = match value.get("command").and_then(|v| v.as_str()) {
@@ -39,21 +40,18 @@ pub async fn handle_cmd(state: &StateStore, pub_bus: &EventBus, device_id: &str,
             if value.get("option").is_some() || value.get("selected").is_some() {
                 "select".to_string()
             } else {
-                warn!(%device_id, "Select: missing command");
-                return;
+                return Err(CmdFailure::bad_payload("no command given"));
             }
         }
     };
 
     let dev = match state.get_device(device_id).await {
         Ok(Some(d)) => d,
-        Ok(None) => {
-            warn!(%device_id, "Select: device not found");
-            return;
-        }
+        Ok(None) => return Err(CmdFailure::not_found(format!("no device {device_id}"))),
         Err(e) => {
-            warn!(%device_id, error = %e, "Select: read failed");
-            return;
+            return Err(CmdFailure::internal(format!(
+                "could not read the device: {e}"
+            )))
         }
     };
 
@@ -75,8 +73,7 @@ pub async fn handle_cmd(state: &StateStore, pub_bus: &EventBus, device_id: &str,
         .unwrap_or_default();
 
     if options.is_empty() {
-        warn!(%device_id, "Select: no options configured");
-        return;
+        return Err(CmdFailure::invalid_state("the select has no options"));
     }
 
     let current_idx = options.iter().position(|o| o == &current);
@@ -89,8 +86,10 @@ pub async fn handle_cmd(state: &StateStore, pub_bus: &EventBus, device_id: &str,
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             if !options.iter().any(|o| o == opt) {
-                warn!(%device_id, option = opt, "Select: invalid option");
-                return;
+                return Err(CmdFailure::bad_payload(format!(
+                    "{opt:?} is not one of the options: {}",
+                    options.join(", ")
+                )));
             }
             opt.to_string()
         }
@@ -105,18 +104,17 @@ pub async fn handle_cmd(state: &StateStore, pub_bus: &EventBus, device_id: &str,
             options[idx].clone()
         }
         _ => {
-            warn!(%device_id, %cmd, "Select: unknown command");
-            return;
+            return Err(CmdFailure::bad_payload(format!("no command {cmd:?}")));
         }
     };
 
     if new_val == current {
         debug!(%device_id, "Select: unchanged");
-        return;
+        return Ok(());
     }
 
     apply_state_update(state, pub_bus, device_id, change, |attrs| {
         attrs.insert("selected".into(), json!(new_val));
     })
-    .await;
+    .await
 }

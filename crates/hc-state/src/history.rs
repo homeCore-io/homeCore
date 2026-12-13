@@ -50,7 +50,7 @@ pub struct HistoryEntry {
 
 pub struct HistoryStore {
     conn: Arc<Mutex<Connection>>,
-    /// TRANSITION(plugin-identity): ids renamed while running, each to the
+    /// TRANSITION(core-ids): ids renamed while running, each to the
     /// device's newest id. A report taken in before a rename can be written
     /// after its history moved: written under the old id, it would be left
     /// where nothing reads it. See [`note_rename`](Self::note_rename).
@@ -336,7 +336,7 @@ impl HistoryStore {
         })
     }
 
-    /// TRANSITION(plugin-identity): from now on, history written for `from`
+    /// TRANSITION(core-ids): from now on, history written for `from`
     /// is written for `to`. Called when the device is renamed, before its
     /// history is moved ([`rename_device`](Self::rename_device)).
     pub fn note_rename(&self, from: &str, to: &str) {
@@ -357,7 +357,7 @@ impl HistoryStore {
         self.conn.lock().unwrap()
     }
 
-    /// TRANSITION(plugin-identity): `device_id` is a device again (added
+    /// TRANSITION(core-ids): `device_id` is a device again (added
     /// anew after it was renamed away), and its history is its own.
     pub fn forget_rename(&self, device_id: &str) {
         self.renamed.lock().unwrap().remove(device_id);
@@ -374,7 +374,7 @@ impl HistoryStore {
             .unwrap_or_else(|| device_id.to_string())
     }
 
-    /// TRANSITION(plugin-identity): the history of `from`, renamed with
+    /// TRANSITION(core-ids): the history of `from`, renamed with
     /// [`note_rename`](Self::note_rename), moved to the device's newest id —
     /// where it went then, or after: the moves run as tasks of their own and
     /// a later one can run first. Returns the rows moved.

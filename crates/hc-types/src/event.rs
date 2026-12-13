@@ -179,11 +179,11 @@ pub enum Event {
         #[serde(skip)]
         removed: Option<std::sync::Arc<DeviceState>>,
     },
-    /// TRANSITION(plugin-identity): a device moved to its new id (`hue_abc` →
-    /// `hue.abc`) when its plugin said so at registration. The store has
-    /// moved the record, its history, schema, scenes, rotations, saved room
-    /// lights and alert rules; what lives outside the store (rule files,
-    /// mode definitions, glue) follows this event.
+    /// TRANSITION(core-ids): a device moved to its new id (`mode_night` →
+    /// `core.mode_night`, the one-time move of core's own devices). The
+    /// store has moved the record, its history, schema, scenes, rotations,
+    /// saved room lights and alert rules; core rewrote its rule files, mode
+    /// definitions and glue config. For clients that keep device ids.
     DeviceRenamed {
         timestamp: DateTime<Utc>,
         from: String,

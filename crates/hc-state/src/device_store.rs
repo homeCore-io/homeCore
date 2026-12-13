@@ -11,7 +11,7 @@ const DEVICES: TableDefinition<&str, &str> = TableDefinition::new("devices");
 /// Plugin devices a person removed: kept out when their plugin reports them
 /// again, until brought back.
 const FORGOTTEN: TableDefinition<&str, &str> = TableDefinition::new("forgotten_devices");
-/// TRANSITION(plugin-identity): devices moved to a new id, old id → record,
+/// TRANSITION(core-ids): devices moved to a new id, old id → record,
 /// for what keeps ids outside homeCore (the web app's pages and cards) to
 /// follow them, even if it wasn't listening when the rename happened.
 const RENAMED: TableDefinition<&str, &str> = TableDefinition::new("renamed_devices");
@@ -24,9 +24,14 @@ pub struct ForgottenDevice {
     /// What it was called, to recognise it in the list.
     pub name: String,
     pub removed_at: chrono::DateTime<chrono::Utc>,
+    /// Removed because its plugin was uninstalled, not one by one: kept out
+    /// so a plugin still running briefly after its Stop can't bring it back,
+    /// and brought back when the plugin is installed again.
+    #[serde(default)]
+    pub uninstalled: bool,
 }
 
-/// TRANSITION(plugin-identity): a device that moved to a new id, and when.
+/// TRANSITION(core-ids): a device that moved to a new id, and when.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RenamedDevice {
     pub from: String,
@@ -338,7 +343,7 @@ impl DeviceStore {
             };
             table.insert(state.device_id.as_str(), json.as_str())?;
             if kind == DeviceWrite::Added {
-                // TRANSITION(plugin-identity): an id renamed away and now a
+                // TRANSITION(core-ids): an id renamed away and now a
                 // device again is not an old id any more.
                 write_txn
                     .open_table(RENAMED)?
@@ -443,7 +448,7 @@ impl DeviceStore {
         Ok(out)
     }
 
-    // ---- renamed devices (TRANSITION(plugin-identity)) ----
+    // ---- renamed devices (TRANSITION(core-ids)) ----
 
     /// Remember that `from` is now `to`. A device renamed again (`a` → `b` →
     /// `c`) leaves every earlier id pointing at the latest.
@@ -481,7 +486,7 @@ impl DeviceStore {
         Ok(())
     }
 
-    /// TRANSITION(plugin-identity): move device `from` to `to` in one commit
+    /// TRANSITION(core-ids): move device `from` to `to` in one commit
     /// — the record at its new id, none at the old, `to` no longer removed
     /// ([`forget`](Self::forget)), and the rename recorded. The record moved
     /// is `from` as it stands now, so a report taken in meanwhile goes with
@@ -540,13 +545,6 @@ impl DeviceStore {
         Ok(Some(moved))
     }
 
-    /// Whether `device_id` is an old id of a device renamed since.
-    pub fn was_renamed(&self, device_id: &str) -> Result<bool> {
-        let read_txn = self.db.begin_read()?;
-        let table = read_txn.open_table(RENAMED)?;
-        Ok(table.get(device_id)?.is_some())
-    }
-
     /// Every rename, oldest id first.
     pub fn list_renamed(&self) -> Result<Vec<RenamedDevice>> {
         let read_txn = self.db.begin_read()?;
@@ -588,6 +586,7 @@ mod forgotten_tests {
             plugin_id: "plugin.hue".into(),
             name: "Lamp".into(),
             removed_at: chrono::Utc::now(),
+            uninstalled: false,
         };
         assert!(!store.is_forgotten("hue_lamp").unwrap());
         store.forget(&f).unwrap();

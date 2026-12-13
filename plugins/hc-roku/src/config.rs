@@ -278,8 +278,8 @@ pub struct RokuConfig {
     #[serde(default)]
     pub roku: RokuGlobalConfig,
     /// Explicitly configured devices. Optional — with discovery on, this
-    /// is only needed to pin an id, to reach a device SSDP cannot see, or
-    /// to run with `discovery_enabled = false`.
+    /// is only needed to reach a device SSDP cannot see, to set its room
+    /// or poll interval, or to run with `discovery_enabled = false`.
     #[serde(default)]
     pub devices: Vec<DeviceConfig>,
 }
@@ -410,13 +410,6 @@ impl Default for RokuGlobalConfig {
 pub struct DeviceConfig {
     /// IP address or hostname of the Roku.
     pub host: String,
-    /// TRANSITION(plugin-identity): the device id an earlier version gave this
-    /// Roku (a pin, e.g. "roku_living_room"). A Roku's id now comes from its
-    /// serial (`roku.yk00xf435811`); this is sent as its previous id, so
-    /// homeCore renames that device with its rules. Optional; leave it out
-    /// for a Roku added now.
-    #[serde(default)]
-    pub hc_id: String,
     /// Human-readable display name.
     pub name: String,
     #[serde(default)]
@@ -434,8 +427,32 @@ impl RokuConfig {
     pub fn load(path: &str) -> Result<Self> {
         let content =
             std::fs::read_to_string(path).with_context(|| format!("reading config: {path}"))?;
+        for key in obsolete_keys(&content) {
+            tracing::warn!(
+                path,
+                key,
+                "Obsolete setting ignored: a Roku's id comes from its serial; remove it"
+            );
+        }
         toml::from_str(&content).with_context(|| format!("parsing config: {path}"))
     }
+}
+
+/// Settings earlier versions read and this one ignores, as `devices[N].hc_id`:
+/// a `[[devices]]` entry's `hc_id` pinned the id a Roku had before ids came
+/// from its serial.
+pub fn obsolete_keys(content: &str) -> Vec<String> {
+    let Ok(doc) = content.parse::<toml::Table>() else {
+        return Vec::new(); // the parse proper says what is wrong
+    };
+    doc.get("devices")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, d)| d.get("hc_id").is_some())
+        .map(|(i, _)| format!("devices[{i}].hc_id"))
+        .collect()
 }
 
 /// This plugin's own id as published. A copy of it runs as another id
@@ -495,7 +512,6 @@ mod tests {
 
             [[devices]]
             host  = "192.168.1.40"
-            hc_id = "roku_living_room"
             name  = "Living Room Roku"
             "#,
         )
@@ -504,6 +520,28 @@ mod tests {
         assert!(d.area.is_none());
         assert!(d.port.is_none());
         assert!(d.poll_interval_secs.is_none());
+    }
+
+    /// A `[[devices]]` entry from an earlier version still loads with its
+    /// `hc_id` pin, which is named as obsolete and otherwise ignored.
+    #[test]
+    fn an_old_hc_id_pin_loads_and_is_named_obsolete() {
+        let toml = r#"
+            [homecore]
+
+            [[devices]]
+            host  = "192.168.1.40"
+            name  = "Living Room Roku"
+
+            [[devices]]
+            host  = "192.168.1.41"
+            hc_id = "roku_living_room"
+            name  = "Den Roku"
+            "#;
+        let cfg: RokuConfig = toml::from_str(toml).unwrap();
+        assert_eq!(cfg.devices.len(), 2);
+        assert_eq!(obsolete_keys(toml), ["devices[1].hc_id"]);
+        assert!(obsolete_keys("[homecore]\n").is_empty());
     }
 
     /// A published descriptor is *authoritative* — the editor renders it
@@ -524,16 +562,15 @@ mod tests {
                 // reach this file's [[devices]] array. What remains there is
                 // either written by discovery or is a rare escape hatch:
                 //
-                //   host, hc_id        — address, and the id it had before (TRANSITION)
+                //   host               — address
                 //   port               — non-default ECP port (port-forwarding)
                 //   poll_interval_secs — per-device override; the global one
                 //                        covers every normal case
                 //
-                // The plugin does read all four (bridge.rs), so this is an
+                // The plugin does read all three (bridge.rs), so this is an
                 // editing gap rather than dead config: changing them means
                 // editing TOML.
                 "devices[].host",
-                "devices[].hc_id",
                 "devices[].name",
                 "devices[].area",
                 "devices[].port",

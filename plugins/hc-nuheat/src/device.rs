@@ -43,13 +43,6 @@ pub fn local_id(serial: &str) -> Option<String> {
     plugin_sdk_rs::local_id(&[serial])
 }
 
-/// TRANSITION(plugin-identity): the id a thermostat had before ids carried
-/// the instance (`nuheat_1499664`), sent as `previous_id` so core renames
-/// it with its rules and history. Goes with the per-device rename.
-pub fn previous_id(serial: &str) -> String {
-    format!("nuheat_{}", serial.trim().to_lowercase())
-}
-
 /// What a command turned out to mean.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Intent {
@@ -554,13 +547,11 @@ mod tests {
         assert_eq!(local_id("ABC123").as_deref(), Some("abc123"));
         assert_eq!(local_id(" abc123 ").as_deref(), Some("abc123"));
         assert_eq!(local_id(" "), None);
-        assert_eq!(previous_id("ABC123"), "nuheat_abc123");
-        assert_eq!(previous_id(" abc123 "), "nuheat_abc123");
     }
 
     /// The house's three floors (`sandbox/replica/house/devices.json`).
     #[test]
-    fn new_and_previous_ids_for_the_house() {
+    fn device_ids_for_the_house() {
         let publisher = plugin_sdk_rs::DevicePublisher::test_instance("plugin.nuheat");
         for serial in ["1499664", "1618293", "1618307"] {
             let local = local_id(serial).unwrap();
@@ -568,7 +559,6 @@ mod tests {
                 publisher.device_id(&local).unwrap(),
                 format!("nuheat.{serial}")
             );
-            assert_eq!(previous_id(serial), format!("nuheat_{serial}"));
         }
     }
 

@@ -65,6 +65,13 @@ impl PublishHandle {
         *self.link.borrow()
     }
 
+    /// Whether the client is connected, to watch: it changes as the
+    /// connection comes and goes. For a publisher that must send its retained
+    /// messages again whenever core is back on the broker.
+    pub fn link(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.link.clone()
+    }
+
     /// Wait up to [`COMMAND_GRACE`] for the broker connection; an error
     /// ([`BrokerUnavailable`]) if it doesn't come. Device commands check this
     /// before they are sent, and before they are tracked for confirmation, so
@@ -95,24 +102,26 @@ impl PublishHandle {
             .context("MQTT publish failed")
     }
 
-    /// Send a command to a device, on every topic it may be listening on
-    /// ([`hc_types::device_id::command_topics`]).
+    /// Send a command to a device, on its command topic
+    /// (`homecore/devices/<instance>/<local id>/cmd`). An id without an
+    /// instance has no topic: that is an error, not a silent no-op.
     ///
     /// Boxed: the rule executor awaits this inside its recursive step
     /// future, where every byte counts against the stack of a rule that
     /// runs another (see the Delay step's boxing there).
-    // TRANSITION(plugin-identity): loops over the doubled topics; one publish after.
     pub fn publish_command<'a>(
         &'a self,
         device_id: &'a str,
         payload: Vec<u8>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
+            let topic = hc_types::device_id::device_topic(device_id, "cmd").ok_or_else(|| {
+                anyhow::anyhow!(
+                    "device id {device_id:?} is not <instance>.<local id>, so it has no command topic"
+                )
+            })?;
             self.wait_connected().await?;
-            for topic in hc_types::device_id::command_topics(device_id) {
-                self.publish(&topic, payload.clone()).await?;
-            }
-            Ok(())
+            self.publish(&topic, payload).await
         })
     }
 
