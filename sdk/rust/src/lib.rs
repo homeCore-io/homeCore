@@ -552,7 +552,8 @@ impl DevicePublisher {
 
     // ── Partial state publishing ─────────────────────────────────────────
 
-    /// Publish a partial state update (JSON merge-patch, not retained).
+    /// Publish a partial state update (not retained): only the keys given; a
+    /// null is kept as a null. To remove keys, send [`removal_patch`].
     pub async fn publish_state_partial(&self, device_id: &str, patch: &Value) -> Result<()> {
         self.publish_state_partial_with_change(device_id, patch, None)
             .await
@@ -1853,7 +1854,8 @@ impl PluginClient {
 
     // ── Partial state publishing ─────────────────────────────────────────
 
-    /// Publish a partial state update (JSON merge-patch, not retained).
+    /// Publish a partial state update (not retained): only the keys given; a
+    /// null is kept as a null. To remove keys, send [`removal_patch`].
     pub async fn publish_state_partial(&self, device_id: &str, patch: &Value) -> Result<()> {
         self.publish_state_partial_with_change(device_id, patch, None)
             .await
@@ -2922,6 +2924,16 @@ pub(crate) fn check_fits(topic: &str, payload_len: usize) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// A partial that takes attribute names out of the device's stored state:
+/// `{"_hc": {"remove": [...]}}`, for `publish_state_partial`. For names a
+/// plugin no longer publishes (moved to the shared vocabulary): homeCore keeps
+/// a null in a partial as a null, so sending the old name as null would leave
+/// it there.
+pub fn removal_patch<'a>(names: impl IntoIterator<Item = &'a str>) -> Value {
+    let names: Vec<Value> = names.into_iter().map(|n| Value::String(n.into())).collect();
+    serde_json::json!({ "_hc": { "remove": names } })
 }
 
 /// An availability payload: `online` / `offline`, or `true` / `false` (also as

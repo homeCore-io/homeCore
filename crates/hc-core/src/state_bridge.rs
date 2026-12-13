@@ -840,6 +840,9 @@ impl StateBridge {
         let had_canonical_name = device.canonical_name.is_some();
         let change = self.resolve_state_change(device_id, incoming);
         let mut attrs = attrs;
+        // Keys a partial removes, named in its envelope: a null keeps the key
+        // (a value the device can't read now), so retiring a name is said.
+        let removed = removed_keys(&attrs);
         // **Provenance is not a reading.** `_hc.change` is the modern
         // envelope; `origin`, `correlation_id` and `timestamp` are the legacy
         // spelling that `extract_change_from_state_payload` still recognises.
@@ -868,6 +871,9 @@ impl StateBridge {
 
         if partial {
             apply_partial_merge_patch(&mut device.attributes, &attrs);
+            for key in &removed {
+                device.attributes.remove(key);
+            }
         } else {
             device.attributes = attrs.into_iter().collect();
         }
@@ -1891,17 +1897,35 @@ fn plugin_of_instance(instance: &str) -> String {
     }
 }
 
+/// A partial's keys over the stored state. Unlike a JSON merge patch, a null
+/// is kept as a null: it says the device can't read that value now, and the
+/// key stays so screens and automations still know the device has it. A key
+/// is removed only when the partial names it in `_hc.remove`
+/// ([`removed_keys`]).
 fn apply_partial_merge_patch(
     target: &mut HashMap<String, Value>,
     patch: &serde_json::Map<String, Value>,
 ) {
     for (key, value) in patch {
-        if value.is_null() {
-            target.remove(key);
-        } else {
-            target.insert(key.clone(), value.clone());
-        }
+        target.insert(key.clone(), value.clone());
     }
+}
+
+/// The keys a state payload's envelope removes: `{"_hc": {"remove": ["old", …]}}`.
+/// For a plugin retiring names it no longer publishes, whose last values a
+/// partial would otherwise leave in the stored state for good.
+fn removed_keys(payload: &serde_json::Map<String, Value>) -> Vec<String> {
+    payload
+        .get("_hc")
+        .and_then(|h| h.get("remove"))
+        .and_then(Value::as_array)
+        .map(|keys| {
+            keys.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// One hardware-identity field from a registration payload.
@@ -1922,7 +1946,8 @@ fn hardware_field(json: &serde_json::Value, key: &str) -> Option<String> {
 mod tests {
     use super::{
         apply_partial_merge_patch, check_protocol, is_generic_plugin_external_change,
-        parse_plugin_notices, schema_change_payload, sdk_versions_compatible, ProtocolCheck,
+        parse_plugin_notices, removed_keys, schema_change_payload, sdk_versions_compatible,
+        ProtocolCheck,
     };
     use hc_types::device::{DeviceChange, DeviceChangeKind};
     use serde_json::json;
@@ -2177,15 +2202,15 @@ mod tests {
     }
 
     #[test]
-    fn partial_merge_patch_removes_null_fields() {
+    fn partial_keeps_a_null_as_a_null() {
         let mut target = HashMap::new();
         target.insert("motion".to_string(), json!(true));
         target.insert("temperature".to_string(), json!(72.5));
-        target.insert("legacy".to_string(), json!("stale"));
+        target.insert("message".to_string(), json!("hello"));
 
         let mut patch = serde_json::Map::new();
         patch.insert("temperature".to_string(), json!(70.0));
-        patch.insert("legacy".to_string(), serde_json::Value::Null);
+        patch.insert("message".to_string(), serde_json::Value::Null);
         patch.insert("illuminance".to_string(), json!(145.0));
 
         apply_partial_merge_patch(&mut target, &patch);
@@ -2193,7 +2218,18 @@ mod tests {
         assert_eq!(target.get("motion"), Some(&json!(true)));
         assert_eq!(target.get("temperature"), Some(&json!(70.0)));
         assert_eq!(target.get("illuminance"), Some(&json!(145.0)));
-        assert!(!target.contains_key("legacy"));
+        assert_eq!(target.get("message"), Some(&serde_json::Value::Null));
+    }
+
+    #[test]
+    fn the_envelope_names_the_keys_a_partial_removes() {
+        let payload = json!({ "_hc": { "remove": ["brightness", "cct", 7] }, "on": true });
+        assert_eq!(
+            removed_keys(payload.as_object().unwrap()),
+            vec!["brightness".to_string(), "cct".to_string()]
+        );
+        assert!(removed_keys(json!({ "on": true }).as_object().unwrap()).is_empty());
+        assert!(removed_keys(json!({ "_hc": { "change": {} } }).as_object().unwrap()).is_empty());
     }
 
     #[test]
@@ -2450,6 +2486,47 @@ mod alert_tests {
             refused,
             Some(("registering hue.b".into(), Some("plugin.hue".into())))
         );
+    }
+
+    /// Over MQTT: a partial's null stays a null, and its envelope's
+    /// `remove` takes a retired name out of the stored state.
+    #[tokio::test]
+    async fn a_partial_keeps_nulls_and_removes_what_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            &dir.path().join("s.redb").to_string_lossy(),
+            &dir.path().join("h.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let bridge = StateBridge::new(EventBus::new(16), EventBus::new(64), store.clone());
+        bridge
+            .handle_mqtt(
+                "homecore/plugins/plugin.wled/register",
+                br#"{"device_id":"wled.a","name":"Strip"}"#,
+            )
+            .await
+            .unwrap();
+        bridge
+            .handle_mqtt(
+                "homecore/devices/wled/a/state",
+                br#"{"on":true,"message":"hi","wifi_rssi":-60}"#,
+            )
+            .await
+            .unwrap();
+        bridge
+            .handle_mqtt(
+                "homecore/devices/wled/a/state/partial",
+                br#"{"message":null,"rssi":-60,"_hc":{"remove":["wifi_rssi"]}}"#,
+            )
+            .await
+            .unwrap();
+        let d = store.get_device("wled.a").await.unwrap().unwrap();
+        assert_eq!(d.attributes.get("message"), Some(&serde_json::Value::Null));
+        assert_eq!(d.attributes.get("rssi"), Some(&serde_json::json!(-60)));
+        assert!(!d.attributes.contains_key("wifi_rssi"));
+        assert!(!d.attributes.contains_key("_hc"));
+        assert_eq!(d.attributes.get("on"), Some(&serde_json::json!(true)));
     }
 
     /// A device belongs to the plugin that provides it: another plugin

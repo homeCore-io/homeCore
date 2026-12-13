@@ -258,7 +258,7 @@ pub fn device_schema() -> DeviceSchema {
         ("presets_count", "Presets stored", None),
         ("peers_count", "Mesh peers", None),
         ("wifi_signal_pct", "WiFi signal", Some("%")),
-        ("wifi_rssi", "WiFi RSSI", Some("dBm")),
+        ("rssi", "Wi-Fi signal strength", Some("dBm")),
         ("wifi_channel", "WiFi channel", None),
         ("firmware_build", "Firmware build", None),
         ("firmware_source", "Firmware source", None),
@@ -486,22 +486,21 @@ pub fn actions() -> Vec<plugin_sdk_rs::device_actions::Action> {
 }
 
 /// The top-level names a controller published before it moved to the shared
-/// vocabulary, as a partial of `null`s — which removes them. homeCore only
-/// merges a partial, so without this a stored state keeps the old name with
-/// its last value for good. Published once per controller at startup.
+/// vocabulary. homeCore only merges a partial, so without removing them a
+/// stored state keeps the old name with its last value for good.
+pub const RETIRED: [&str; 6] = [
+    "brightness",
+    "cct",
+    "color",
+    "led_power_mw",
+    "led_max_power_mw",
+    "wifi_rssi",
+];
+
+/// [`RETIRED`] as a partial that removes them. Published once per controller
+/// at startup.
 pub fn retired_state() -> serde_json::Value {
-    serde_json::Value::Object(
-        [
-            "brightness",
-            "cct",
-            "color",
-            "led_power_mw",
-            "led_max_power_mw",
-        ]
-        .into_iter()
-        .map(|k| (k.to_string(), serde_json::Value::Null))
-        .collect(),
-    )
+    plugin_sdk_rs::removal_patch(RETIRED)
 }
 
 /// The schema WLED devices register: attributes, and the actions above.
@@ -634,7 +633,7 @@ mod tests {
                 "effects_count",
                 "palettes_count",
                 "wifi_signal_pct",
-                "wifi_rssi",
+                "rssi",
                 "wifi_channel",
                 "peers_count",
                 "presets_count",
@@ -683,7 +682,7 @@ mod tests {
         let schema = device_schema();
         for name in [
             "led_count",
-            "wifi_rssi",
+            "rssi",
             "effects_count",
             "presets_count",
             "mac",
@@ -880,16 +879,14 @@ mod tests {
     /// name still published.
     #[test]
     fn retired_names_are_cleared() {
-        let gone = retired_state();
         assert_eq!(
-            gone,
-            json!({
-                "brightness": null, "cct": null, "color": null,
-                "led_power_mw": null, "led_max_power_mw": null
-            })
+            retired_state(),
+            json!({ "_hc": { "remove": [
+                "brightness", "cct", "color", "led_power_mw", "led_max_power_mw", "wifi_rssi"
+            ] } })
         );
         let declared = device_schema().attributes;
-        for k in gone.as_object().unwrap().keys() {
+        for k in RETIRED {
             assert!(!declared.contains_key(k), "{k} is retired and declared");
         }
     }

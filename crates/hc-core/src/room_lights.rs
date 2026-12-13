@@ -118,7 +118,9 @@ pub fn lights_in<'a>(room: &Area, devices: &'a [DeviceState]) -> Vec<&'a DeviceS
 
 /// Whether a light is on: its `on`, else a brightness above nothing.
 pub fn is_on(device: &DeviceState) -> bool {
-    match device.attributes.get("on") {
+    // A null `on` is a light that can't say right now: like none, go by its
+    // brightness.
+    match device.attributes.get("on").filter(|v| !v.is_null()) {
         Some(v) => v.as_bool().unwrap_or(false),
         None => device
             .attributes

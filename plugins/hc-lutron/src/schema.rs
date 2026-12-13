@@ -518,7 +518,7 @@ pub fn cci_open(closed: bool) -> bool {
 }
 
 /// Keys this device used to publish under names it no longer uses, as a
-/// partial-state patch of `null`s — which removes them. Published once at
+/// partial that removes them. Published once at
 /// registration so a retained state does not carry a stale `brightness`,
 /// `occupancy` or `cci_N` string after the plugin moved on.
 pub fn retired_state(cfg: &DeviceConfig) -> Option<Value> {
@@ -531,8 +531,8 @@ pub fn retired_state(cfg: &DeviceConfig) -> Option<Value> {
     if keys.is_empty() {
         return None;
     }
-    Some(Value::Object(
-        keys.into_iter().map(|k| (k, Value::Null)).collect(),
+    Some(plugin_sdk_rs::removal_patch(
+        keys.iter().map(String::as_str),
     ))
 }
 
@@ -1030,12 +1030,15 @@ mod output_schema_tests {
     #[test]
     fn retired_names_are_cleared() {
         let d = retired_state(&cfg(DeviceKind::Dimmer)).unwrap();
-        assert_eq!(d, json!({"brightness": null}));
+        assert_eq!(d, json!({"_hc": {"remove": ["brightness"]}}));
         let g = retired_state(&cfg(DeviceKind::OccupancyGroup)).unwrap();
-        assert_eq!(g, json!({"occupancy": null}));
+        assert_eq!(g, json!({"_hc": {"remove": ["occupancy"]}}));
         let mut v = cfg(DeviceKind::Vcrx);
         v.ccis = vec![30];
-        assert_eq!(retired_state(&v).unwrap(), json!({"cci_30": null}));
+        assert_eq!(
+            retired_state(&v).unwrap(),
+            json!({"_hc": {"remove": ["cci_30"]}})
+        );
         assert!(retired_state(&cfg(DeviceKind::Switch)).is_none());
     }
 

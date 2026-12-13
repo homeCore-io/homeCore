@@ -222,9 +222,10 @@ plugins/hc-*     plugin-sdk-rs (every Rust plugin)
   helpers. Core's own devices are `core.<local id>` (`core.mode_night`), a profile's
   `<profile instance>.<local id>`; an id without an instance is refused wherever a device id is
   required.
-- A device's `state/partial` is treated as a JSON merge-patch for top-level attributes.
-  A partial payload value of `null` removes that attribute from stored device state instead of
-  storing a literal JSON null.
+- A device's `state/partial` updates only the top-level attributes it carries. A `null` is
+  stored as a null (the device can't read that value now; the key stays). To take names out
+  of the stored state, a partial lists them in its envelope: `{"_hc": {"remove": ["old"]}}`
+  (Rust SDK `removal_patch`). homeCore 0.3.6 and earlier removed the key on a null, as a JSON merge patch does.
 - `hc-hue` compacts Hue sensor facets onto the primary motion device when possible. That now
   includes `grouped_motion` and `grouped_light_level`, so Hue eventstream updates for grouped
   motion sensors should patch the existing compacted sensor state instead of forcing a full

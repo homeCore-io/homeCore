@@ -162,7 +162,7 @@
 		<div class="tile">
 			<span class="hc-label">Signal</span>
 			<span class="v">{SIGNAL_WORDS[row?.signal ?? 'unknown']}</span>
-			{#if row?.signal_dbm}<span class="hc-quiet small">{row.signal_dbm} dBm</span>{/if}
+			{#if row?.rssi}<span class="hc-quiet small">{row.rssi} dBm</span>{/if}
 		</div>
 		<div class="tile" class:warn={batteryLow(dev, alerts)}>
 			<span class="hc-label">Battery</span>

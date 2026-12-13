@@ -184,7 +184,7 @@ error too: a device never goes out on a topic that isn't its own.
   control the plugin has not promised, so a device without a schema is a row
   of raw JSON that nobody can operate. See
   [Declaring a device](https://homecore.io/docs/plugins/developing-plugins#declaring-a-device).
-- **State publishing** — full (retained) and partial (merge-patch), each with
+- **State publishing** — full (retained) and partial (only the keys given; a null stays a null, `removal_patch` removes keys), each with
   a `_with_change` variant that attaches provenance, so the UI and the audit
   log can say what caused a change.
 - **Management protocol** — heartbeat, remote config, dynamic log level, via

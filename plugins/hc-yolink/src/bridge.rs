@@ -1031,7 +1031,7 @@ pub fn status(s: &Shared) -> Value {
                 "battery_powered": d.kind.is_battery(),
                 "last_report_at": d.last_report.map(iso),
                 "battery_level": d.battery_level,
-                "signal_dbm": d.signal,
+                "rssi": d.signal,
                 "signal": signal_words(d.signal),
                 "online": d.online,
                 "silent": d.silent,

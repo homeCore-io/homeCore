@@ -87,7 +87,7 @@ commands to core devices like a plugin's.
 ```
 # Device state  (adapter → broker → core)
 homecore/devices/{instance}/{local_id}/state            # full state JSON, retained=true
-homecore/devices/{instance}/{local_id}/state/partial    # partial update (JSON merge patch)
+homecore/devices/{instance}/{local_id}/state/partial    # partial update: only the keys given; a null stays a null; {"_hc":{"remove":[…]}} removes keys
 
 # Commands  (core → broker → adapter), and how each went
 homecore/devices/{instance}/{local_id}/cmd              # {"brightness_pct":50} or {"action":"start",…}

@@ -644,10 +644,9 @@ pub enum RetiredKind {
     Sensor,
 }
 
-/// The names this plugin once published and no longer does, as a partial of
-/// nulls — a null in a partial removes the key from homeCore's stored state,
-/// which otherwise keeps a dropped name forever with its last value. Rooms,
-/// zones and scenes retired nothing.
+/// The names this plugin once published and no longer does, as a partial that
+/// removes them from homeCore's stored state, which otherwise keeps a dropped
+/// name forever with its last value. Rooms, zones and scenes retired nothing.
 pub fn retired_state(kind: RetiredKind) -> Value {
     let names: &[&str] = match kind {
         RetiredKind::Light => &[
@@ -665,7 +664,7 @@ pub fn retired_state(kind: RetiredKind) -> Value {
             "contact_state",
         ],
     };
-    Value::Object(names.iter().map(|n| (n.to_string(), Value::Null)).collect())
+    plugin_sdk_rs::removal_patch(names.iter().copied())
 }
 
 /// Mirek from Kelvin, clamped to the range every Hue light accepts.
@@ -1695,26 +1694,19 @@ mod group_schema_tests {
     use crate::hue::models::HueGroupedLight;
 
     #[test]
-    fn retired_names_are_cleared_with_nulls() {
+    fn retired_names_are_removed() {
         assert_eq!(
             retired_state(RetiredKind::Light),
-            json!({
-                "color_temp_mirek": null,
-                "color_temp_mirek_min": null,
-                "color_temp_mirek_max": null,
-            })
+            json!({ "_hc": { "remove": [
+                "color_temp_mirek", "color_temp_mirek_min", "color_temp_mirek_max",
+            ] } })
         );
         assert_eq!(
             retired_state(RetiredKind::Sensor),
-            json!({
-                "temperature_c": null,
-                "temperature_f": null,
-                "temperature_unit": null,
-                "illuminance_lux": null,
-                "illuminance_raw": null,
-                "illuminance_unit": null,
-                "contact_state": null,
-            })
+            json!({ "_hc": { "remove": [
+                "temperature_c", "temperature_f", "temperature_unit",
+                "illuminance_lux", "illuminance_raw", "illuminance_unit", "contact_state",
+            ] } })
         );
     }
 

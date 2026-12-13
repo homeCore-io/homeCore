@@ -161,7 +161,10 @@ any other plugin's.
 - **State:** publish the whole state once, then partials. Never publish a value
   that changes by itself every refresh (uptime, a clock) — every publish is a
   state-changed event. Publish null rather than dropping a key you sometimes
-  can't read.
+  can't read: a null in a partial is kept as a null (the key stays). A name
+  you no longer publish (moved to a shared name) is removed with
+  `removal_patch(["old"])`, a partial whose `_hc.remove` lists it; otherwise
+  homeCore keeps it with its last value.
 - **Commands** arrive on the SDK's callback; hand them to a channel so slow
   device I/O never stalls the MQTT loop. Read and write the same attribute
   names.
