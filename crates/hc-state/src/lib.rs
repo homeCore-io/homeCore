@@ -12,7 +12,6 @@ use hc_types::device::{Area, DeviceState, RoomLightsSnapshot};
 use hc_types::event::Event;
 use hc_types::rule::{Rule, Scene};
 use redb::Database;
-use serde_json::Value;
 use std::sync::{Arc, OnceLock};
 use tracing::info;
 use uuid::Uuid;
@@ -84,59 +83,10 @@ pub struct StateStore {
     plugin_runtimes: Arc<PluginRuntimeStore>,
     room_lights: Arc<RoomLightsStore>,
     rotations: Arc<RotationStore>,
-    /// TRANSITION(core-ids): renamed devices' history moves one device
-    /// at a time, after the rename. See [`StateStore::rename_device`].
-    history_moves: Arc<tokio::sync::Mutex<()>>,
     /// Where changes to the house's catalogue are announced. See [`on_change`].
     ///
     /// [`on_change`]: StateStore::on_change
     changes: Arc<OnceLock<ChangeSink>>,
-    /// Test hook: run at each step of a rename, to fail one or to change a
-    /// device while it runs. See [`StateStore::rename_step`].
-    #[cfg(test)]
-    rename_hook: Arc<std::sync::Mutex<Option<RenameHook>>>,
-}
-
-#[cfg(test)]
-type RenameHook = Box<dyn Fn(&str) -> Result<()> + Send + Sync>;
-
-/// TRANSITION(core-ids): what [`StateStore::rename_device`] moved
-/// besides the device itself.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct RenameReport {
-    /// Other devices that named it (children, glue groups and thresholds).
-    pub devices: usize,
-    pub scenes: usize,
-    pub rotations: usize,
-    pub room_lights: usize,
-    /// Alert rules and ignores.
-    pub alert_rules: usize,
-}
-
-/// TRANSITION(core-ids): point what `d` says of device `from` —
-/// its parent, glue `member_ids` and `source_device_id` — at `to`. Whether
-/// anything changed.
-fn repoint_device(d: &mut DeviceState, from: &str, to: &str) -> bool {
-    let mut changed = false;
-    if d.parent_device_id.as_deref() == Some(from) {
-        d.parent_device_id = Some(to.to_string());
-        changed = true;
-    }
-    if let Some(Value::Array(members)) = d.attributes.get_mut("member_ids") {
-        for m in members.iter_mut() {
-            if m.as_str() == Some(from) {
-                *m = Value::String(to.to_string());
-                changed = true;
-            }
-        }
-    }
-    if let Some(src) = d.attributes.get_mut("source_device_id") {
-        if src.as_str() == Some(from) {
-            *src = Value::String(to.to_string());
-            changed = true;
-        }
-    }
-    changed
 }
 
 /// Receives the events the store raises. See [`StateStore::on_change`].
@@ -159,21 +109,6 @@ impl StateStore {
     /// A store with no sink — a test, a tool — raises nothing.
     pub fn on_change(&self, sink: impl Fn(Event) + Send + Sync + 'static) {
         let _ = self.changes.set(Arc::new(sink));
-    }
-
-    /// Test hook: a rename reaching `step`. Nothing outside tests.
-    #[cfg(test)]
-    fn rename_step(&self, step: &str) -> Result<()> {
-        match self.rename_hook.lock().unwrap().as_ref() {
-            Some(hook) => hook(step),
-            None => Ok(()),
-        }
-    }
-
-    #[cfg(not(test))]
-    #[inline]
-    fn rename_step(&self, _step: &str) -> Result<()> {
-        Ok(())
     }
 
     fn announce(&self, event: impl FnOnce() -> Event) {
@@ -287,7 +222,6 @@ impl StateStore {
             rules: Arc::new(rules),
             history,
             history_writer,
-            history_moves: Arc::new(tokio::sync::Mutex::new(())),
             schemas: Arc::new(schemas),
             users: Arc::new(users),
             api_keys: Arc::new(api_keys),
@@ -300,8 +234,6 @@ impl StateStore {
             room_lights: Arc::new(room_lights),
             rotations: Arc::new(rotations),
             changes: Arc::new(OnceLock::new()),
-            #[cfg(test)]
-            rename_hook: Arc::default(),
         })
     }
 
@@ -629,15 +561,10 @@ impl StateStore {
         let kind = tokio::task::spawn_blocking(move || store.upsert(&s)).await??;
         let timestamp = chrono::Utc::now();
         match kind {
-            DeviceWrite::Added => {
-                // TRANSITION(core-ids): an id renamed away and now a
-                // device again keeps its own history.
-                self.history.forget_rename(&state.device_id);
-                self.announce(|| Event::DeviceAdded {
-                    timestamp,
-                    device: Box::new(state.clone()),
-                })
-            }
+            DeviceWrite::Added => self.announce(|| Event::DeviceAdded {
+                timestamp,
+                device: Box::new(state.clone()),
+            }),
             DeviceWrite::MetadataChanged => self.announce(|| Event::DeviceMetadataChanged {
                 timestamp,
                 device: Box::new(state.clone()),
@@ -686,12 +613,6 @@ impl StateStore {
         tokio::task::spawn_blocking(move || store.is_forgotten(&id)).await?
     }
 
-    /// TRANSITION(core-ids): every device moved to a new id.
-    pub async fn list_renamed_devices(&self) -> Result<Vec<device_store::RenamedDevice>> {
-        let store = Arc::clone(&self.devices);
-        tokio::task::spawn_blocking(move || store.list_renamed()).await?
-    }
-
     pub async fn list_forgotten(&self) -> Result<Vec<device_store::ForgottenDevice>> {
         let store = Arc::clone(&self.devices);
         tokio::task::spawn_blocking(move || store.list_forgotten()).await?
@@ -724,193 +645,6 @@ impl StateStore {
         }
         Ok(removed)
     }
-    /// TRANSITION(core-ids): move a device to its new id (`mode_night` →
-    /// `core.mode_night`, the one-time move of core's own devices), with
-    /// everything the store holds that names it: its record (name, room and
-    /// the rest kept), other devices' `parent_device_id` and glue
-    /// `member_ids`/`source_device_id`, its schema, history, scenes,
-    /// rotations (keeping where they are; a mode is named in their choices),
-    /// saved room lights, alert rules and
-    /// ignores. `None` when there is no device `from`.
-    ///
-    /// Not a removal and an addition: a removal would turn off every rule
-    /// naming the device. What lives outside the store (rule files, mode
-    /// definitions, glue config) is rewritten by the caller.
-    ///
-    /// When `to` already exists, the old record wins: it carries what the
-    /// house set by hand — unless it has nothing set by hand (see
-    /// [`DeviceStore::rename`]).
-    ///
-    /// **What names the device moves first, the device itself last**, in one
-    /// commit. A step that fails leaves the device at its old id, so the next
-    /// try — which looks for it there — finishes the job; each step skips
-    /// what an earlier try already moved.
-    pub async fn rename_device(&self, from: &str, to: &str) -> Result<Option<RenameReport>> {
-        if self.devices.get_shared(from).is_none() {
-            return Ok(None);
-        }
-        let mut report = RenameReport::default();
-
-        // Other devices naming it: children, and glue groups and thresholds.
-        // Each is changed as it stands when written, not as listed: a
-        // child's report landing meanwhile is kept.
-        let swap = |v: &mut String| {
-            if v == from {
-                *v = to.to_string();
-                true
-            } else {
-                false
-            }
-        };
-        for d in self.devices.list_shared() {
-            if !repoint_device(&mut DeviceState::clone(&d), from, to) {
-                continue;
-            }
-            self.rename_step("child")?;
-            let store = Arc::clone(&self.devices);
-            let (id, f, t) = (d.device_id.clone(), from.to_string(), to.to_string());
-            if tokio::task::spawn_blocking(move || store.modify(&id, |d| repoint_device(d, &f, &t)))
-                .await??
-            {
-                report.devices += 1;
-            }
-        }
-
-        if let Some(schema) = self.schemas.get(from)? {
-            self.upsert_device_schema(to, &schema).await?;
-            self.delete_device_schema(from).await?;
-        }
-        if let Err(e) = self.forget_battery(from).await {
-            tracing::warn!(device_id = from, error = %e, "could not clear the battery latch of a renamed device");
-        }
-
-        self.rename_step("scenes")?;
-        for mut scene in self.list_scenes().await? {
-            if let Some(v) = scene.states.remove(from) {
-                scene.states.insert(to.to_string(), v);
-                self.upsert_scene(&scene).await?;
-                report.scenes += 1;
-            }
-        }
-        for mut r in self.list_rotations().await? {
-            // The device it plays on, or a mode (a device too) one of its
-            // choices waits for.
-            let mut changed = swap(&mut r.device_id);
-            for c in &mut r.choices {
-                if let Some(when) = c.only_when.as_mut() {
-                    for m in &mut when.modes {
-                        changed |= swap(m);
-                    }
-                }
-            }
-            if changed {
-                // Saving a rotation for another device starts it again;
-                // this is the same device, so it keeps its place — in the
-                // same commit, so a crash can't lose it in between.
-                let store = Arc::clone(&self.rotations);
-                let saved = r.clone();
-                tokio::task::spawn_blocking(move || store.put_keeping_state(&saved)).await??;
-                self.announce(|| Event::RotationChanged {
-                    timestamp: chrono::Utc::now(),
-                    rotation: r,
-                });
-                report.rotations += 1;
-            }
-        }
-        {
-            let store = Arc::clone(&self.room_lights);
-            let (from, to) = (from.to_string(), to.to_string());
-            report.room_lights = tokio::task::spawn_blocking(move || -> Result<usize> {
-                let mut n = 0;
-                for mut s in store.list()? {
-                    let mut changed = false;
-                    for l in &mut s.lights {
-                        if l.device_id == from {
-                            l.device_id = to.clone();
-                            changed = true;
-                        }
-                    }
-                    for id in &mut s.scenes {
-                        if *id == from {
-                            *id = to.clone();
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        store.put(&s)?;
-                        n += 1;
-                    }
-                }
-                Ok(n)
-            })
-            .await??;
-        }
-        for mut rule in self.list_alert_rules().await? {
-            if rule.device_ids.iter().any(|d| d == from) {
-                for d in &mut rule.device_ids {
-                    swap(d);
-                }
-                self.upsert_alert_rule(rule).await?;
-                report.alert_rules += 1;
-            }
-        }
-        for mut ignore in self.list_alert_ignores().await? {
-            if ignore.device_id.as_mut().is_some_and(swap) {
-                self.upsert_alert_ignore(ignore).await?;
-                report.alert_rules += 1;
-            }
-        }
-
-        // Last, in one commit: the device itself.
-        self.rename_step("device")?;
-        let moved = {
-            let store = Arc::clone(&self.devices);
-            let (from, to) = (from.to_string(), to.to_string());
-            tokio::task::spawn_blocking(move || store.rename(&from, &to, chrono::Utc::now()))
-                .await??
-        };
-        let Some(moved) = moved else {
-            // Removed while the rest moved.
-            return Ok(None);
-        };
-
-        // The history moves afterwards, not while the caller waits. A busy
-        // device has a great many rows, and moving them made each rename take
-        // the state bridge seconds during the 0.3.0 upgrade, holding up every
-        // device report and plugin reply behind it. New readings go under the
-        // new id meanwhile; the old ones follow shortly, and so does any
-        // reading for the old id written late.
-        self.history.note_rename(from, to);
-        {
-            let store = Arc::clone(&self.history);
-            let moves = Arc::clone(&self.history_moves);
-            let (from, to) = (from.to_string(), to.to_string());
-            tokio::spawn(async move {
-                let _one_at_a_time = moves.lock().await;
-                let f = from.clone();
-                match tokio::task::spawn_blocking(move || store.move_renamed(&f)).await {
-                    Ok(Ok(rows)) => info!(from, to, rows, "Renamed device's history moved"),
-                    Ok(Err(e)) => tracing::warn!(from, to, error = %e,
-                        "Renamed device's history could not be moved; it stays under the old id"),
-                    Err(e) => tracing::warn!(from, to, error = %e,
-                        "Renamed device's history move stopped"),
-                }
-            });
-        }
-
-        self.announce(|| Event::DeviceRenamed {
-            timestamp: chrono::Utc::now(),
-            from: from.to_string(),
-            to: to.to_string(),
-        });
-        // Clients list it under its new id from here.
-        self.announce(|| Event::DeviceAdded {
-            timestamp: chrono::Utc::now(),
-            device: Box::new(moved.clone()),
-        });
-        Ok(Some(report))
-    }
-
     /// From memory: no disk read, so no blocking thread.
     pub async fn list_devices(&self) -> Result<Vec<DeviceState>> {
         self.devices.list()
@@ -1462,368 +1196,13 @@ mod change_tests {
         store.delete_scene(scene.id).await.unwrap();
         assert_eq!(names(&seen), ["scene", "scene_removed"]);
     }
-
-    /// A device moved to its new id takes along everything the store holds
-    /// that names it, keeps what was set by hand, and is announced as a
-    /// rename, not a removal (which would turn off its rules).
-    #[tokio::test]
-    async fn a_renamed_device_takes_everything_that_names_it() {
-        let (_dir, store, seen) = store_with_sink().await;
-        let mut lamp = DeviceState::new("hue_a", "Hall lamp", "plugin.hue");
-        lamp.area = Some("hall".into());
-        store.upsert_device(&lamp).await.unwrap();
-        let mut bulb = DeviceState::new("hue_b", "Bulb", "plugin.hue");
-        bulb.parent_device_id = Some("hue_a".into());
-        store.upsert_device(&bulb).await.unwrap();
-        let mut group = DeviceState::new("group_hall", "Hall", "core.glue");
-        group
-            .attributes
-            .insert("member_ids".into(), serde_json::json!(["hue_a", "other"]));
-        store.upsert_device(&group).await.unwrap();
-        let scene = Scene {
-            id: Uuid::new_v4(),
-            name: "Evening".into(),
-            states: [("hue_a".to_string(), serde_json::json!({"on": true}))].into(),
-        };
-        store.upsert_scene(&scene).await.unwrap();
-        let rotation: hc_types::rotation::Rotation = serde_json::from_value(serde_json::json!({
-            "id": Uuid::new_v4(), "name": "Colours", "device_id": "hue_a", "choices": []
-        }))
-        .unwrap();
-        store.upsert_rotation(&rotation).await.unwrap();
-        let mut at = store.rotation_state(rotation.id).await.unwrap();
-        at.current = Some(2);
-        let rs = Arc::clone(&store.rotations);
-        rs.put_state(rotation.id, &at).unwrap();
-        let room = Uuid::new_v4();
-        store
-            .room_lights_put(&RoomLightsSnapshot {
-                room_id: room,
-                saved_at: chrono::Utc::now(),
-                lights: vec![hc_types::device::SavedLight {
-                    device_id: "hue_a".into(),
-                    on: true,
-                    settings: Default::default(),
-                }],
-                scenes: vec![],
-            })
-            .await
-            .unwrap();
-        let ignore: hc_types::alert::AlertIgnore =
-            serde_json::from_value(serde_json::json!({"id": "i1", "device_id": "hue_a"})).unwrap();
-        store.upsert_alert_ignore(ignore).await.unwrap();
-        store
-            .append_history("hue_a", "on", &serde_json::json!(true))
-            .await
-            .unwrap();
-        seen.lock().unwrap().clear();
-
-        let report = store
-            .rename_device("hue_a", "hue.a")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            report,
-            RenameReport {
-                devices: 2,
-                scenes: 1,
-                rotations: 1,
-                room_lights: 1,
-                alert_rules: 1,
-            }
-        );
-        assert!(store.get_device("hue_a").await.unwrap().is_none());
-        let moved = store.get_device("hue.a").await.unwrap().unwrap();
-        assert_eq!(
-            (moved.name.as_str(), moved.area.as_deref()),
-            ("Hall lamp", Some("hall"))
-        );
-        let bulb = store.get_device("hue_b").await.unwrap().unwrap();
-        assert_eq!(bulb.parent_device_id.as_deref(), Some("hue.a"));
-        let group = store.get_device("group_hall").await.unwrap().unwrap();
-        assert_eq!(
-            group.attributes["member_ids"],
-            serde_json::json!(["hue.a", "other"])
-        );
-        let scene = store.get_scene(scene.id).await.unwrap().unwrap();
-        assert!(scene.states.contains_key("hue.a") && !scene.states.contains_key("hue_a"));
-        let rotation = store.get_rotation(rotation.id).await.unwrap().unwrap();
-        assert_eq!(rotation.device_id, "hue.a");
-        assert_eq!(
-            store.rotation_state(rotation.id).await.unwrap().current,
-            Some(2)
-        );
-        let saved = store.room_lights_get(room).await.unwrap().unwrap();
-        assert_eq!(saved.lights[0].device_id, "hue.a");
-        let ignores = store.list_alert_ignores().await.unwrap();
-        assert_eq!(ignores[0].device_id.as_deref(), Some("hue.a"));
-        // The history follows after the rename, not during it.
-        let far = chrono::Duration::days(1);
-        let now = chrono::Utc::now();
-        let mut hist = Vec::new();
-        for _ in 0..100 {
-            hist = store
-                .query_history("hue.a", now - far, now + far, None, 10)
-                .await
-                .unwrap();
-            if !hist.is_empty() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert_eq!(hist.len(), 1);
-        assert!(store
-            .query_history("hue_a", now - far, now + far, None, 10)
-            .await
-            .unwrap()
-            .is_empty());
-
-        let events = seen.lock().unwrap().clone();
-        assert!(events.iter().any(|e| matches!(e,
-            Event::DeviceRenamed { from, to, .. } if from == "hue_a" && to == "hue.a")));
-        assert!(!events
-            .iter()
-            .any(|e| matches!(e, Event::DeviceRemoved { .. })));
-
-        // Kept for what follows ids outside homeCore; a second move updates
-        // the first.
-        let renamed = store.list_renamed_devices().await.unwrap();
-        assert_eq!(
-            renamed
-                .iter()
-                .map(|r| (r.from.as_str(), r.to.as_str()))
-                .collect::<Vec<_>>(),
-            [("hue_a", "hue.a")]
-        );
-        store
-            .rename_device("hue.a", "hue.b")
-            .await
-            .unwrap()
-            .unwrap();
-        let mut renamed: Vec<(String, String)> = store
-            .list_renamed_devices()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|r| (r.from, r.to))
-            .collect();
-        renamed.sort();
-        assert_eq!(
-            renamed,
-            [
-                ("hue.a".into(), "hue.b".into()),
-                ("hue_a".into(), "hue.b".into())
-            ]
-        );
-        store
-            .rename_device("hue.b", "hue.a")
-            .await
-            .unwrap()
-            .unwrap();
-
-        // Nothing to move.
-        assert_eq!(store.rename_device("hue_a", "hue.a").await.unwrap(), None);
-    }
-
-    /// History for `id` within a day of now, waiting up to two seconds for
-    /// it to reach `want` rows (renamed history moves in the background).
-    async fn history_of(store: &StateStore, id: &str, want: usize) -> usize {
-        let far = chrono::Duration::days(1);
-        let mut n = 0;
-        for _ in 0..100 {
-            let now = chrono::Utc::now();
-            n = store
-                .query_history(id, now - far, now + far, None, 100)
-                .await
-                .unwrap()
-                .len();
-            if n == want {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        n
-    }
-
-    /// A report for the old id that was taken in before the rename but
-    /// written after its history moved (each write is its own task) lands
-    /// with the device, not under an id nothing has any more.
-    #[tokio::test]
-    async fn history_written_late_for_the_old_id_follows_the_rename() {
-        let (_dir, store, _) = store_with_sink().await;
-        let lamp = DeviceState::new("hue_a", "Lamp", "plugin.hue");
-        store.upsert_device(&lamp).await.unwrap();
-        let on = vec![("on".to_string(), serde_json::json!(true))];
-        let at = chrono::Utc::now();
-        store
-            .append_history_batch("hue_a", on.clone(), at)
-            .await
-            .unwrap();
-
-        store
-            .rename_device("hue_a", "hue.a")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(history_of(&store, "hue.a", 1).await, 1, "moved");
-        store
-            .append_history_batch("hue_a", on, at + chrono::Duration::milliseconds(1))
-            .await
-            .unwrap();
-
-        assert_eq!(history_of(&store, "hue.a", 2).await, 2);
-        assert_eq!(history_of(&store, "hue_a", 0).await, 0, "nothing stranded");
-    }
-
-    fn renamed_pairs(renamed: Vec<device_store::RenamedDevice>) -> Vec<(String, String)> {
-        let mut out: Vec<_> = renamed.into_iter().map(|r| (r.from, r.to)).collect();
-        out.sort();
-        out
-    }
-
-    /// A rename that fails part-way leaves the device where it was, so the
-    /// registration's next try finds it and finishes the job. Moving the
-    /// device first left what names it on the old id for good: the retry
-    /// found no old device and returned.
-    #[tokio::test]
-    async fn a_rename_that_fails_part_way_is_finished_by_the_next_try() {
-        let (_dir, store, seen) = store_with_sink().await;
-        store
-            .upsert_device(&DeviceState::new("hue_a", "Lamp", "plugin.hue"))
-            .await
-            .unwrap();
-        let scene = Scene {
-            id: Uuid::new_v4(),
-            name: "Evening".into(),
-            states: [("hue_a".to_string(), serde_json::json!({"on": true}))].into(),
-        };
-        store.upsert_scene(&scene).await.unwrap();
-
-        *store.rename_hook.lock().unwrap() = Some(Box::new(|step| {
-            anyhow::ensure!(step != "scenes", "disk full");
-            Ok(())
-        }));
-        assert!(store.rename_device("hue_a", "hue.a").await.is_err());
-        *store.rename_hook.lock().unwrap() = None;
-        seen.lock().unwrap().clear();
-
-        assert!(
-            store
-                .rename_device("hue_a", "hue.a")
-                .await
-                .unwrap()
-                .is_some(),
-            "the retry finds the device still to move"
-        );
-        assert!(store.get_device("hue_a").await.unwrap().is_none());
-        assert!(store.get_device("hue.a").await.unwrap().is_some());
-        let scene = store.get_scene(scene.id).await.unwrap().unwrap();
-        assert!(scene.states.contains_key("hue.a") && !scene.states.contains_key("hue_a"));
-        assert!(seen.lock().unwrap().iter().any(|e| matches!(e,
-            Event::DeviceRenamed { from, to, .. } if from == "hue_a" && to == "hue.a")));
-    }
-
-    /// A child that reports while its parent is renamed keeps its report:
-    /// the rename used to write back the copy it listed before.
-    #[tokio::test]
-    async fn a_child_reporting_during_a_rename_keeps_its_report() {
-        let (_dir, store, _) = store_with_sink().await;
-        store
-            .upsert_device(&DeviceState::new("hue_a", "Lamp", "plugin.hue"))
-            .await
-            .unwrap();
-        let mut bulb = DeviceState::new("hue_b", "Bulb", "plugin.hue");
-        bulb.parent_device_id = Some("hue_a".into());
-        bulb.attributes
-            .insert("on".into(), serde_json::json!(false));
-        store.upsert_device(&bulb).await.unwrap();
-
-        let devices = Arc::clone(&store.devices);
-        *store.rename_hook.lock().unwrap() = Some(Box::new(move |step| {
-            if step == "child" {
-                let mut b = devices.get("hue_b").unwrap().unwrap();
-                b.attributes.insert("on".into(), serde_json::json!(true));
-                assert!(devices.upsert_state_only(&b));
-            }
-            Ok(())
-        }));
-        store
-            .rename_device("hue_a", "hue.a")
-            .await
-            .unwrap()
-            .unwrap();
-
-        let bulb = store.get_device("hue_b").await.unwrap().unwrap();
-        assert_eq!(bulb.parent_device_id.as_deref(), Some("hue.a"));
-        assert_eq!(bulb.attributes["on"], serde_json::json!(true), "kept");
-    }
-
-    /// An id renamed away and then taken by another device again is a device,
-    /// not an old name: GET /devices/renamed must not send it elsewhere.
-    #[tokio::test]
-    async fn an_id_that_is_a_device_again_is_not_listed_as_renamed() {
-        let (_dir, store, _) = store_with_sink().await;
-        for id in ["a", "c"] {
-            store
-                .upsert_device(&DeviceState::new(id, id, "plugin.test"))
-                .await
-                .unwrap();
-        }
-        store.rename_device("a", "b").await.unwrap().unwrap();
-        store.rename_device("c", "a").await.unwrap().unwrap();
-        assert_eq!(
-            renamed_pairs(store.list_renamed_devices().await.unwrap()),
-            [("c".to_string(), "a".to_string())]
-        );
-
-        // Nor when it comes back as a device of its own.
-        store.rename_device("a", "d").await.unwrap().unwrap();
-        store
-            .upsert_device(&DeviceState::new("a", "A again", "plugin.test"))
-            .await
-            .unwrap();
-        let renamed = renamed_pairs(store.list_renamed_devices().await.unwrap());
-        assert!(!renamed.iter().any(|(from, _)| from == "a"));
-        assert!(renamed.iter().any(|(from, _)| from == "c"));
-    }
-
-    /// A bare old record (made from a stray report: no name or room of its
-    /// own) moving onto a device that has them doesn't wipe them.
-    #[tokio::test]
-    async fn a_bare_old_record_does_not_overwrite_the_new_one() {
-        let (_dir, store, _) = store_with_sink().await;
-        store
-            .upsert_device(&DeviceState::new("hue_a", "hue_a", "hue"))
-            .await
-            .unwrap();
-        let mut lamp = DeviceState::new("hue.a", "Hall lamp", "plugin.hue");
-        lamp.area = Some("hall".into());
-        store.upsert_device(&lamp).await.unwrap();
-
-        store
-            .rename_device("hue_a", "hue.a")
-            .await
-            .unwrap()
-            .unwrap();
-        let kept = store.get_device("hue.a").await.unwrap().unwrap();
-        assert_eq!(
-            (
-                kept.name.as_str(),
-                kept.area.as_deref(),
-                kept.plugin_id.as_str()
-            ),
-            ("Hall lamp", Some("hall"), "plugin.hue")
-        );
-        assert!(store.get_device("hue_a").await.unwrap().is_none());
-    }
 }
 
 #[cfg(test)]
 mod history_pool_tests {
     use super::*;
 
-    /// History waiting on SQLite — a long rename move, a slow disk — must
+    /// History waiting on SQLite — a long write, a slow disk — must
     /// not hold up device writes, which use the same blocking pool.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)] // holding SQLite is the point

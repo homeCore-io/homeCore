@@ -358,8 +358,6 @@ impl Publisher {
                 (device.device_id.as_str(), ALL)
             }
             Event::DeviceRemoved { device_id, .. } => (device_id.as_str(), ALL),
-            // TRANSITION(core-ids): the old id had no topics of its own.
-            Event::DeviceRenamed { to, .. } => (to.as_str(), ALL),
             _ => return,
         };
         if is_core_device(id) {

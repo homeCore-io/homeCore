@@ -5955,42 +5955,6 @@ paths:
           description: Replaced and applied
         "400":
           description: homeCore ships no profile of its name
-  /devices/renamed:
-    get:
-      operationId: listRenamedDevices
-      summary: Devices that moved to a new id
-      description: |
-        homeCore's own devices moved once, at the first start of this version,
-        from bare ids to `core.<id>` (`mode_night` → `core.mode_night`), as did
-        earlier plugin devices to `<instance>.<local id>`. homeCore moves its
-        automations, history, scenes and the rest itself; this list is for
-        clients that keep device ids of their own (saved pages and cards,
-        scripts) to follow them. A device moved twice lists each earlier id
-        with its latest. TRANSITION(core-ids): removed the release after. Needs
-        `devices:read`.
-      tags: [devices]
-      security:
-        - bearerAuth: []
-      responses:
-        "200":
-          description: Renamed devices
-          content:
-            application/json:
-              schema:
-                type: array
-                items:
-                  type: object
-                  required: [from, to, renamed_at]
-                  properties:
-                    from:
-                      type: string
-                      description: The id it had.
-                    to:
-                      type: string
-                      description: The id it has now.
-                    renamed_at:
-                      type: string
-                      format: date-time
   /devices/removed:
     get:
       operationId: listRemovedDevices
@@ -11050,7 +11014,7 @@ components:
             entry's id (empty for the whole file); the message names the fix
             ("Use core.mode_away."). A warning, sent to `[alerts]
             notify_channel` like the other built-in kinds; it clears when a
-            load no longer leaves the entry out. Added with the core-ids move.
+            load no longer leaves the entry out. Added in homeCore 0.3.5.
         device_id:
           type: string
         rule_id:
