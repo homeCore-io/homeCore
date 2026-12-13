@@ -2,7 +2,7 @@ openapi: "3.1.0"
 
 info:
   title: homeCore API
-  version: "0.3.5"
+  version: "0.3.6"
   description: |
     homeCore home automation platform REST + WebSocket API.
     All endpoints are under `/api/v1/`.
@@ -5955,42 +5955,6 @@ paths:
           description: Replaced and applied
         "400":
           description: homeCore ships no profile of its name
-  /devices/renamed:
-    get:
-      operationId: listRenamedDevices
-      summary: Devices that moved to a new id
-      description: |
-        homeCore's own devices moved once, at the first start of this version,
-        from bare ids to `core.<id>` (`mode_night` → `core.mode_night`), as did
-        earlier plugin devices to `<instance>.<local id>`. homeCore moves its
-        automations, history, scenes and the rest itself; this list is for
-        clients that keep device ids of their own (saved pages and cards,
-        scripts) to follow them. A device moved twice lists each earlier id
-        with its latest. TRANSITION(core-ids): removed the release after. Needs
-        `devices:read`.
-      tags: [devices]
-      security:
-        - bearerAuth: []
-      responses:
-        "200":
-          description: Renamed devices
-          content:
-            application/json:
-              schema:
-                type: array
-                items:
-                  type: object
-                  required: [from, to, renamed_at]
-                  properties:
-                    from:
-                      type: string
-                      description: The id it had.
-                    to:
-                      type: string
-                      description: The id it has now.
-                    renamed_at:
-                      type: string
-                      format: date-time
   /devices/removed:
     get:
       operationId: listRemovedDevices
@@ -8029,7 +7993,7 @@ paths:
         | type | attributes (`config` keys used) |
         |---|---|
         | `switch` | `on` = false |
-        | `timer` | `state` = "idle", `duration_secs` = 0, `remaining_secs` = 0, `repeat` = false |
+        | `timer` | `state` = "idle", `duration_secs` and `default_secs` (`duration_secs`, default 0), `remaining_secs` = 0, `repeat` (`repeat`, default false) |
         | `counter` | `count` = 0, `step` (default 1), optional `min`, `max` |
         | `number` | `value` (0.0), `min` (0.0), `max` (100.0), `step` (1.0), optional `unit` |
         | `select` | `options` (default `[]`), `selected` = first option or `""` |
@@ -11050,7 +11014,7 @@ components:
             entry's id (empty for the whole file); the message names the fix
             ("Use core.mode_away."). A warning, sent to `[alerts]
             notify_channel` like the other built-in kinds; it clears when a
-            load no longer leaves the entry out. Added with the core-ids move.
+            load no longer leaves the entry out. Added in homeCore 0.3.5.
         device_id:
           type: string
         rule_id:
@@ -11706,6 +11670,29 @@ components:
                 round, not for random. `missing` are choices its device no
                 longer offers, skipped until it does again.
               properties:
+                names:
+                  type: array
+                  items: { type: string }
+                  description: |
+                    Each choice by name, in the rotation's order, as its
+                    device lists it (a WLED preset's name, not its number);
+                    the choice's label or command words where it has none
+                    (homeCore 0.3.6)
+                upcoming:
+                  type: [array, "null"]
+                  items: { type: integer }
+                  description: |
+                    What plays after now, in order: in turn, one lap from
+                    the next; shuffled, the rest of this round (then it
+                    shuffles again); null for random, and for a shuffle
+                    between rounds (the next play shuffles a new one). A
+                    choice skipped to by hand comes first. Missing choices
+                    are left out; choices not for now stay in (homeCore
+                    0.3.6)
+                upcoming_names:
+                  type: [array, "null"]
+                  items: { type: string }
+                  description: "`upcoming` by name (homeCore 0.3.6)"
                 current: { type: [integer, "null"] }
                 current_name: { type: [string, "null"] }
                 next: { type: [integer, "null"] }

@@ -193,25 +193,6 @@ fn make_kept(paths: &BackupPaths, kept: &KeptBackups) -> anyhow::Result<(String,
     Ok((name, bytes))
 }
 
-/// Make one backup into the kept folder now, with the house as it is (see
-/// [`flush_for_backup`]): before a change homeCore makes to the house's own
-/// data on its own (TRANSITION(core-ids): the move of core's device ids).
-/// The file's name.
-pub async fn make_kept_now(
-    store: &hc_state::StateStore,
-    paths: &BackupPaths,
-) -> anyhow::Result<String> {
-    let kept = paths
-        .kept
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("no folder for kept backups is configured"))?;
-    flush_for_backup(store).await;
-    let p = paths.clone();
-    let (name, bytes) = tokio::task::spawn_blocking(move || make_kept(&p, &kept)).await??;
-    info!(file = %name, bytes, "Backup made");
-    Ok(name)
-}
-
 /// Make backups on the `[backup]` schedule, for as long as homeCore runs.
 /// The first comes one interval after the newest one already kept, so a
 /// restart doesn't make an extra.

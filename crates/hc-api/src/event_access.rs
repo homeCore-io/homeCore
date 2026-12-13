@@ -75,8 +75,6 @@ pub fn audience(event: &Event) -> Audience {
         | Event::DeviceNameChanged { .. }
         | Event::DeviceAdded { .. }
         | Event::DeviceRemoved { .. }
-        // TRANSITION(core-ids)
-        | Event::DeviceRenamed { .. }
         | Event::DeviceMetadataChanged { .. }
         | Event::DeviceSchemaChanged { .. }
         | Event::DeviceBatteryLow { .. }

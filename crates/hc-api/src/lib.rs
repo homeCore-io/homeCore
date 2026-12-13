@@ -32,8 +32,6 @@ pub mod broker_handlers;
 pub mod change_audit;
 mod config_secrets;
 pub mod config_writer;
-// TRANSITION(core-ids): the one-time move of core's device ids.
-pub mod core_ids;
 pub mod diagnostics;
 pub mod display_handlers;
 pub mod event_access;
@@ -1441,8 +1439,6 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
         )
         .route("/broker/deny/{id}", delete(broker_handlers::remove_deny))
         .route("/devices/removed", get(handlers::list_removed_devices))
-        // TRANSITION(core-ids)
-        .route("/devices/renamed", get(handlers::list_renamed_devices))
         .route("/devices/removed/{id}", delete(handlers::bring_back_device))
         .route(
             "/devices/{id}",

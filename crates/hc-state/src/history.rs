@@ -50,11 +50,6 @@ pub struct HistoryEntry {
 
 pub struct HistoryStore {
     conn: Arc<Mutex<Connection>>,
-    /// TRANSITION(core-ids): ids renamed while running, each to the
-    /// device's newest id. A report taken in before a rename can be written
-    /// after its history moved: written under the old id, it would be left
-    /// where nothing reads it. See [`note_rename`](Self::note_rename).
-    renamed: Mutex<HashMap<String, String>>,
 }
 
 /// Reduce a series to at most `target` points, keeping its shape.
@@ -213,7 +208,7 @@ enum WriterJob {
 ///
 /// **Not a blocking-pool task per report.** Each report used to be its own
 /// `spawn_blocking`, waiting on the one SQLite connection. While SQLite was
-/// held — a renamed device's history moving, a slow disk — reports kept
+/// held — a long query, a slow disk — reports kept
 /// arriving, each holding a pool thread; past tokio's 512 the pool was full
 /// and every other blocking task queued behind them, redb's device writes
 /// included. One thread, in arrival order, and whatever has queued up is
@@ -332,62 +327,13 @@ impl HistoryStore {
         compact_if_mostly_empty(&conn, COMPACT_MIN_FREE_BYTES);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
-            renamed: Mutex::new(HashMap::new()),
         })
     }
 
-    /// TRANSITION(core-ids): from now on, history written for `from`
-    /// is written for `to`. Called when the device is renamed, before its
-    /// history is moved ([`rename_device`](Self::rename_device)).
-    pub fn note_rename(&self, from: &str, to: &str) {
-        let mut renamed = self.renamed.lock().unwrap();
-        // `to` is a device again, not an old name of one.
-        renamed.remove(to);
-        for newest in renamed.values_mut() {
-            if newest == from {
-                *newest = to.to_string();
-            }
-        }
-        renamed.insert(from.to_string(), to.to_string());
-    }
-
-    /// Test hook: hold the connection, as a long move or a slow disk does.
+    /// Test hook: hold the connection, as a long query or a slow disk does.
     #[cfg(test)]
     pub(crate) fn hold(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap()
-    }
-
-    /// TRANSITION(core-ids): `device_id` is a device again (added
-    /// anew after it was renamed away), and its history is its own.
-    pub fn forget_rename(&self, device_id: &str) {
-        self.renamed.lock().unwrap().remove(device_id);
-    }
-
-    /// The id history for `device_id` is written under: its newest, if it
-    /// was renamed while running.
-    fn current_id(&self, device_id: &str) -> String {
-        self.renamed
-            .lock()
-            .unwrap()
-            .get(device_id)
-            .cloned()
-            .unwrap_or_else(|| device_id.to_string())
-    }
-
-    /// TRANSITION(core-ids): the history of `from`, renamed with
-    /// [`note_rename`](Self::note_rename), moved to the device's newest id —
-    /// where it went then, or after: the moves run as tasks of their own and
-    /// a later one can run first. Returns the rows moved.
-    pub fn move_renamed(&self, from: &str) -> Result<usize> {
-        let conn = self.conn.lock().unwrap();
-        // Not renamed any more: moved back, and its history with it.
-        let Some(newest) = self.renamed.lock().unwrap().get(from).cloned() else {
-            return Ok(0);
-        };
-        Ok(conn.execute(
-            "UPDATE state_history SET device_id = ?2 WHERE device_id = ?1",
-            params![from, newest],
-        )?)
     }
 
     /// Append a single attribute update, recorded now.
@@ -448,9 +394,6 @@ impl HistoryStore {
         at: DateTime<Utc>,
     ) -> Result<()> {
         let at = at.to_rfc3339();
-        // Looked up holding the connection, so a rename's move either ran
-        // before this (and the id is the new one) or runs after it.
-        let device_id = self.current_id(device_id);
         let mut stmt = tx.prepare_cached(
             "INSERT INTO state_history (device_id, attribute, value, recorded_at) VALUES (?1, ?2, ?3, ?4)",
         )?;
@@ -704,46 +647,6 @@ mod tests {
                 .len(),
             3
         );
-    }
-
-    fn ids(store: &HistoryStore) -> Vec<String> {
-        let conn = store.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare("SELECT DISTINCT device_id FROM state_history ORDER BY device_id")
-            .unwrap();
-        let ids = stmt.query_map([], |r| r.get(0)).unwrap();
-        ids.map(Result::unwrap).collect()
-    }
-
-    /// Renames' moves run as tasks of their own and can run in either order.
-    /// `a` → `b` → `c` ends with everything at `c` whichever moves first, and
-    /// a device moved back (`a` → `b` → `a`) ends where it started.
-    #[test]
-    fn renamed_history_ends_at_the_newest_id_whatever_order_the_moves_run() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = HistoryStore::open(dir.path().join("h.db").to_str().unwrap()).unwrap();
-        let on = [("on".to_string(), json!(true))];
-        store.append_batch("a", &on, Utc::now()).unwrap();
-        store.note_rename("a", "b");
-        store.append_batch("b", &on, Utc::now()).unwrap();
-        store.note_rename("b", "c");
-        store.move_renamed("b").unwrap();
-        store.move_renamed("a").unwrap();
-        assert_eq!(ids(&store), ["c"]);
-        // Late writes for either old id go to the newest.
-        store.append_batch("a", &on, Utc::now()).unwrap();
-        assert_eq!(ids(&store), ["c"]);
-
-        store.note_rename("c", "a");
-        store.move_renamed("c").unwrap();
-        store.append_batch("c", &on, Utc::now()).unwrap();
-        store.append_batch("a", &on, Utc::now()).unwrap();
-        assert_eq!(ids(&store), ["a"], "moved back, a is itself again");
-
-        // A device added again under an old id keeps its own history.
-        store.forget_rename("c");
-        store.append_batch("c", &on, Utc::now()).unwrap();
-        assert_eq!(ids(&store), ["a", "c"]);
     }
 
     fn store_with(old: usize, recent: usize) -> (tempfile::TempDir, HistoryStore) {

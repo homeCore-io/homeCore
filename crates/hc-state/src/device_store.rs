@@ -11,9 +11,8 @@ const DEVICES: TableDefinition<&str, &str> = TableDefinition::new("devices");
 /// Plugin devices a person removed: kept out when their plugin reports them
 /// again, until brought back.
 const FORGOTTEN: TableDefinition<&str, &str> = TableDefinition::new("forgotten_devices");
-/// TRANSITION(core-ids): devices moved to a new id, old id → record,
-/// for what keeps ids outside homeCore (the web app's pages and cards) to
-/// follow them, even if it wasn't listening when the rename happened.
+/// Where homeCore 0.3.5 kept the one-time move of its own devices to
+/// `core.<id>`. Nothing reads it now; dropped at start where it is left.
 const RENAMED: TableDefinition<&str, &str> = TableDefinition::new("renamed_devices");
 
 /// A plugin device a person removed, and when.
@@ -29,14 +28,6 @@ pub struct ForgottenDevice {
     /// and brought back when the plugin is installed again.
     #[serde(default)]
     pub uninstalled: bool,
-}
-
-/// TRANSITION(core-ids): a device that moved to a new id, and when.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct RenamedDevice {
-    pub from: String,
-    pub to: String,
-    pub renamed_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// What a [`DeviceStore::upsert`] did.
@@ -78,24 +69,12 @@ fn keep_newer_seen(state: &mut DeviceState, previous: &DeviceState) {
     }
 }
 
-/// A record with nothing of its own: named by its id, in no room, nothing
-/// chosen for it — what a report for an unknown id makes.
-fn is_bare(d: &DeviceState) -> bool {
-    d.name == d.device_id
-        && d.name_override.is_none()
-        && d.area.is_none()
-        && d.area_override.is_none()
-        && d.ui_hint.is_none()
-        && d.security.is_none()
-        && d.status_icon.is_none()
-}
-
 impl DeviceStore {
     pub fn new(db: Arc<Database>) -> Result<Self> {
         let write_txn = db.begin_write()?;
         write_txn.open_table(DEVICES)?;
         write_txn.open_table(FORGOTTEN)?;
-        write_txn.open_table(RENAMED)?;
+        write_txn.delete_table(RENAMED)?;
         write_txn.commit()?;
         let cache = RwLock::new(Self::load(&db)?);
         Ok(Self {
@@ -342,13 +321,6 @@ impl DeviceStore {
                 None => DeviceWrite::Added,
             };
             table.insert(state.device_id.as_str(), json.as_str())?;
-            if kind == DeviceWrite::Added {
-                // TRANSITION(core-ids): an id renamed away and now a
-                // device again is not an old id any more.
-                write_txn
-                    .open_table(RENAMED)?
-                    .remove(state.device_id.as_str())?;
-            }
             kind
         };
         write_txn.commit()?;
@@ -358,35 +330,6 @@ impl DeviceStore {
         // this marks its device again, and the next flush writes it.
         self.dirty.lock().unwrap().remove(&state.device_id);
         Ok(kind)
-    }
-
-    /// Change device `device_id` as it stands now — `edit` says whether it
-    /// changed anything — and write it. Whether it did.
-    ///
-    /// For a change to one part of a record made from elsewhere, such as a
-    /// rename repointing a child: an [`upsert`](Self::upsert) of a copy read
-    /// earlier would put back what the device reported since. The edit is
-    /// made in memory under the cache lock, where reports land, and what is
-    /// then in memory is written.
-    pub fn modify(
-        &self,
-        device_id: &str,
-        edit: impl FnOnce(&mut DeviceState) -> bool,
-    ) -> Result<bool> {
-        let _writing = self.writing.lock().unwrap();
-        {
-            let mut cache = self.cache.write().unwrap();
-            let Some(cached) = cache.get_mut(device_id) else {
-                return Ok(false);
-            };
-            let mut state = DeviceState::clone(cached);
-            if !edit(&mut state) {
-                return Ok(false);
-            }
-            *cached = Arc::new(state);
-        }
-        self.persist(vec![device_id.to_string()])?;
-        Ok(true)
     }
 
     /// Every device, each an owned copy. Readers that only look should use
@@ -448,117 +391,6 @@ impl DeviceStore {
         Ok(out)
     }
 
-    // ---- renamed devices (TRANSITION(core-ids)) ----
-
-    /// Remember that `from` is now `to`. A device renamed again (`a` → `b` →
-    /// `c`) leaves every earlier id pointing at the latest.
-    pub fn record_rename(&self, r: &RenamedDevice) -> Result<()> {
-        let write_txn = self.db.begin_write()?;
-        Self::note_rename(&mut write_txn.open_table(RENAMED)?, r)?;
-        write_txn.commit()?;
-        Ok(())
-    }
-
-    /// [`record_rename`](Self::record_rename) in the caller's transaction.
-    fn note_rename(table: &mut redb::Table<&str, &str>, r: &RenamedDevice) -> Result<()> {
-        let mut earlier = Vec::new();
-        for row in table.iter()? {
-            let (k, v) = row?;
-            if let Ok(mut old) = serde_json::from_str::<RenamedDevice>(v.value()) {
-                if old.to == r.from {
-                    old.to = r.to.clone();
-                    earlier.push((k.value().to_string(), old));
-                }
-            }
-        }
-        for (k, old) in earlier {
-            // Moved back to where it once was: no longer a rename.
-            if old.from == old.to {
-                table.remove(k.as_str())?;
-            } else {
-                table.insert(k.as_str(), serde_json::to_string(&old)?.as_str())?;
-            }
-        }
-        // `to` is a device now, whatever it once was renamed to (`a` → `b`,
-        // then `c` → `a`): not an old id any more.
-        table.remove(r.to.as_str())?;
-        table.insert(r.from.as_str(), serde_json::to_string(r)?.as_str())?;
-        Ok(())
-    }
-
-    /// TRANSITION(core-ids): move device `from` to `to` in one commit
-    /// — the record at its new id, none at the old, `to` no longer removed
-    /// ([`forget`](Self::forget)), and the rename recorded. The record moved
-    /// is `from` as it stands now, so a report taken in meanwhile goes with
-    /// it. `None` when there is no device `from`.
-    ///
-    /// When `to` exists already, `from`'s record wins — it carries what the
-    /// house set by hand — unless it is bare and `to` isn't ([`is_bare`]): an
-    /// old id brought back by a stray report (a retained message still on
-    /// the broker) mustn't wipe the device's name and room.
-    pub fn rename(
-        &self,
-        from: &str,
-        to: &str,
-        renamed_at: DateTime<Utc>,
-    ) -> Result<Option<DeviceState>> {
-        let _writing = self.writing.lock().unwrap();
-        let (old, existing) = {
-            let cache = self.cache.read().unwrap();
-            (cache.get(from).cloned(), cache.get(to).cloned())
-        };
-        let Some(old) = old else {
-            return Ok(None);
-        };
-        let moved = match existing {
-            Some(existing) if is_bare(&old) && !is_bare(&existing) => DeviceState::clone(&existing),
-            _ => {
-                let mut moved = DeviceState::clone(&old);
-                moved.device_id = to.to_string();
-                moved
-            }
-        };
-        let json = serde_json::to_string(&moved).context("device state serialisation failed")?;
-        let write_txn = self.db.begin_write()?;
-        {
-            let mut devices = write_txn.open_table(DEVICES)?;
-            devices.insert(to, json.as_str())?;
-            devices.remove(from)?;
-            write_txn.open_table(FORGOTTEN)?.remove(to)?;
-            Self::note_rename(
-                &mut write_txn.open_table(RENAMED)?,
-                &RenamedDevice {
-                    from: from.to_string(),
-                    to: to.to_string(),
-                    renamed_at,
-                },
-            )?;
-        }
-        write_txn.commit()?;
-        let mut cache = self.cache.write().unwrap();
-        cache.remove(from);
-        self.cache_insert(&mut cache, &moved);
-        let mut dirty = self.dirty.lock().unwrap();
-        dirty.remove(from);
-        dirty.remove(to);
-        self.seen.lock().unwrap().remove(from);
-        Ok(Some(moved))
-    }
-
-    /// Every rename, oldest id first.
-    pub fn list_renamed(&self) -> Result<Vec<RenamedDevice>> {
-        let read_txn = self.db.begin_read()?;
-        let table = read_txn.open_table(RENAMED)?;
-        let mut out = Vec::new();
-        for row in table.iter()? {
-            let (_, v) = row?;
-            if let Ok(r) = serde_json::from_str(v.value()) {
-                out.push(r);
-            }
-        }
-        Ok(out)
-    }
-
     /// Whether there was such a record.
     pub fn unforget(&self, device_id: &str) -> Result<bool> {
         let write_txn = self.db.begin_write()?;
@@ -594,6 +426,26 @@ mod forgotten_tests {
         assert_eq!(store.list_forgotten().unwrap(), vec![f]);
         assert!(store.unforget("hue_lamp").unwrap());
         assert!(!store.is_forgotten("hue_lamp").unwrap());
+    }
+
+    /// 0.3.5's list of moved devices is dropped at start, and a store
+    /// without it opens as well.
+    #[test]
+    fn the_old_renamed_devices_table_is_dropped() {
+        use redb::ReadableDatabase;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::create(dir.path().join("d.redb")).unwrap());
+        let w = db.begin_write().unwrap();
+        w.open_table(RENAMED)
+            .unwrap()
+            .insert("mode_night", r#"{"to":"core.mode_night"}"#)
+            .unwrap();
+        w.commit().unwrap();
+        DeviceStore::new(Arc::clone(&db)).unwrap();
+        let r = db.begin_read().unwrap();
+        assert!(r.open_table(RENAMED).is_err(), "the table is gone");
+        drop(r);
+        DeviceStore::new(db).unwrap();
     }
 }
 
