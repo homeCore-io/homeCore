@@ -711,6 +711,12 @@ point — not the SDKs, which pass slots through.
   its name, and `[package.metadata.homecore]` holds `name` (as people see it)
   and `category` (Lighting, Climate, Media, Hubs, Weather, Tools, or a new
   one), which the Catalog groups by.
+- **The oldest homeCore it runs on**: `min_core = "0.3.7"` in
+  `[package.metadata.homecore]` (Rust), `[tool.homecore]` (Python) or
+  `"homecore"` in `package.json` (Node). The Catalog then tells an older
+  homeCore to update first instead of offering it. Raise it when the plugin
+  relies on something core only just started doing. A Python build refuses a
+  value that isn't `X.Y.Z`.
 - **What is signed.** The registry's `index.json` is signed with ed25519, and
   homeCore checks that signature against `[registry] public_key`. Each entry
   pins its artifact by `sha256`, which homeCore checks after downloading.
