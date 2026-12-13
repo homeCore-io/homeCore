@@ -11714,6 +11714,18 @@ components:
                     device lists it (a WLED preset's name, not its number);
                     the choice's label or command words where it has none
                     (homeCore 0.3.6)
+                upcoming:
+                  type: [array, "null"]
+                  items: { type: integer }
+                  description: |
+                    What plays after now, in order: in turn, one lap from
+                    the next; shuffled, the rest of this round (then it
+                    shuffles again); null for random. Missing choices are
+                    left out; choices not for now stay in (homeCore 0.3.6)
+                upcoming_names:
+                  type: [array, "null"]
+                  items: { type: string }
+                  description: "`upcoming` by name (homeCore 0.3.6)"
                 current: { type: [integer, "null"] }
                 current_name: { type: [string, "null"] }
                 next: { type: [integer, "null"] }
