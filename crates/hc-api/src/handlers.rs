@@ -6389,7 +6389,8 @@ pub async fn get_plugin_stream_sse(
     State(s): State<AppState>,
     Path((plugin_id, request_id)): Path<(String, String)>,
     Query(query): Query<PluginStreamQuery>,
-    axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    marker: crate::auth_middleware::MarkerExt,
+    addr: crate::auth_middleware::AddrExt,
     headers: HeaderMap,
 ) -> axum::response::Response {
     use axum::response::sse::{Event as SseEvent, KeepAlive};
@@ -6406,30 +6407,28 @@ pub async fn get_plugin_stream_sse(
         .and_then(|v| v.to_str().ok())
         .and_then(|h| h.strip_prefix("Bearer "))
         .map(str::to_string);
-    let claims = {
-        let remote_ip = match addr.ip() {
-            std::net::IpAddr::V6(v6) => v6
-                .to_ipv4_mapped()
-                .map(std::net::IpAddr::V4)
-                .unwrap_or(std::net::IpAddr::V6(v6)),
-            v4 => v4,
-        };
-        let whitelisted =
-            !s.whitelist.is_empty() && s.whitelist.iter().any(|net| net.contains(&remote_ip));
-        // A token, when one is sent, is judged as itself (as in REST and on
-        // /events/stream), not replaced by the whitelist's admin.
-        let token = bearer.as_deref().or(query.token.as_deref()).unwrap_or("");
-        if token.is_empty() && whitelisted {
-            crate::auth_middleware::whitelist_claims()
-        } else {
-            // The same dispatch as everywhere else: an API key against the
-            // api_keys store, anything else as a JWT. This route accepted a
-            // key in its header fallback and not in its query parameter, which
-            // is the kind of difference nobody documents and everybody trips
-            // over.
-            match crate::auth_middleware::validate_query_token(&s, token, remote_ip).await {
-                Ok(c) => c,
-                Err(resp) => return *resp,
+    let claims = match crate::auth_middleware::peer(&s, marker, addr) {
+        Err(resp) => return *resp,
+        // The admin socket: an admin, as everywhere else on it.
+        Ok(crate::auth_middleware::Peer::LocalAdmin(c)) => c,
+        Ok(crate::auth_middleware::Peer::Remote(remote_ip)) => {
+            let whitelisted =
+                !s.whitelist.is_empty() && s.whitelist.iter().any(|net| net.contains(&remote_ip));
+            // A token, when one is sent, is judged as itself (as in REST and on
+            // /events/stream), not replaced by the whitelist's admin.
+            let token = bearer.as_deref().or(query.token.as_deref()).unwrap_or("");
+            if token.is_empty() && whitelisted {
+                crate::auth_middleware::whitelist_claims()
+            } else {
+                // The same dispatch as everywhere else: an API key against the
+                // api_keys store, anything else as a JWT. This route accepted a
+                // key in its header fallback and not in its query parameter, which
+                // is the kind of difference nobody documents and everybody trips
+                // over.
+                match crate::auth_middleware::validate_query_token(&s, token, remote_ip).await {
+                    Ok(c) => c,
+                    Err(resp) => return *resp,
+                }
             }
         }
     };

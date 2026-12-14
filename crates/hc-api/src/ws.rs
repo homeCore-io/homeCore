@@ -60,7 +60,7 @@ use crate::AppState;
 use axum::{
     extract::{
         ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade},
-        ConnectInfo, Query, State,
+        Query, State,
     },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -71,7 +71,7 @@ use hc_types::event::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -232,14 +232,24 @@ pub async fn ws_events_handler(
     ws: WebSocketUpgrade,
     Query(query): Query<EventStreamQuery>,
     State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    marker: crate::auth_middleware::MarkerExt,
+    addr: crate::auth_middleware::AddrExt,
     headers: HeaderMap,
 ) -> Response {
     // Validate before accepting the upgrade. A session a password change or a
-    // sign-out ended is refused there too (`validate_query_token`).
-    let claims = match authenticate_ws(&query, &state, addr.ip()).await {
-        Ok(c) => c,
+    // sign-out ended is refused there too (`validate_query_token`). The admin
+    // socket is an admin, and shows in the connection list as this machine.
+    let (claims, ip) = match crate::auth_middleware::peer(&state, marker, addr) {
         Err(resp) => return *resp,
+        Ok(crate::auth_middleware::Peer::LocalAdmin(c)) => {
+            (c, IpAddr::from(std::net::Ipv4Addr::LOCALHOST))
+        }
+        Ok(crate::auth_middleware::Peer::Remote(ip)) => {
+            match authenticate_ws(&query, &state, ip).await {
+                Ok(c) => (c, ip),
+                Err(resp) => return *resp,
+            }
+        }
     };
     if let Some(bad) = crate::handlers::not_device_ids(query.device_id.iter()) {
         return bad.into_response();
@@ -250,7 +260,7 @@ pub async fn ws_events_handler(
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
 
-    ws.on_upgrade(move |socket| handle_socket(socket, state, query, claims, addr.ip(), user_agent))
+    ws.on_upgrade(move |socket| handle_socket(socket, state, query, claims, ip, user_agent))
 }
 
 /// Authenticate a WebSocket upgrade request.

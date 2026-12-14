@@ -98,3 +98,108 @@ pub fn warn_if_mode_too_loose(path: &Path) {
         );
     }
 }
+
+#[cfg(test)]
+mod route_tests {
+    //! Requests as the admin socket sends them: its marker, and no client
+    //! address. The routes that judge their caller themselves took a
+    //! `ConnectInfo` and answered every such request with a 500.
+    use super::LocalAdminMarker;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    const ME: u32 = 4242;
+
+    async fn app() -> axum::Router {
+        let base = std::env::temp_dir().join(format!("hc_api_uds_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let store = hc_state::StateStore::open(
+            &base.join("state.redb").to_string_lossy(),
+            &base.join("history.sqlite").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let jwt = hc_auth::JwtService::new_hs256(b"unit-test-secret-32-bytes-minimum!", 24);
+        let state = crate::AppState::new(crate::AppStateParams::new(
+            store,
+            hc_core::EventBus::new(16),
+            jwt,
+        ))
+        .with_uds_allowed_uids(std::collections::HashSet::from([ME]));
+        crate::router(state, None)
+    }
+
+    async fn on_socket(
+        app: &axum::Router,
+        uid: u32,
+        method: &str,
+        uri: &str,
+        body: &str,
+    ) -> StatusCode {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        req.extensions_mut().insert(LocalAdminMarker {
+            peer_uid: Some(uid),
+        });
+        app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn the_routes_that_judge_their_caller_work_on_the_socket() {
+        let app = app().await;
+        // A plugin command's progress: judged as an admin and opened.
+        let s = on_socket(
+            &app,
+            ME,
+            "GET",
+            "/api/v1/plugins/plugin.x/command/r1/stream",
+            "",
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        // Metrics: the socket may always read them.
+        assert_eq!(
+            on_socket(&app, ME, "GET", "/api/v1/metrics", "").await,
+            StatusCode::OK
+        );
+        // Sign-in: rate-limited in a bucket of its own, then judged (wrong
+        // password), not a 500.
+        let s = on_socket(
+            &app,
+            ME,
+            "POST",
+            "/api/v1/auth/login",
+            r#"{"username":"nobody","password":"x"}"#,
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        // The WebSockets refuse a plain GET for not being an upgrade, after
+        // the caller is judged: not a 500 for a missing address.
+        for uri in ["/api/v1/events/stream", "/api/v1/logs/stream"] {
+            let s = on_socket(&app, ME, "GET", uri, "").await;
+            assert_ne!(s, StatusCode::INTERNAL_SERVER_ERROR, "{uri}");
+            assert_ne!(s, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_socket_user_not_allowed_is_refused_there_too() {
+        let app = app().await;
+        for uri in [
+            "/api/v1/plugins/plugin.x/command/r1/stream",
+            "/api/v1/metrics",
+        ] {
+            assert_eq!(
+                on_socket(&app, ME + 1, "GET", uri, "").await,
+                StatusCode::FORBIDDEN,
+                "{uri}"
+            );
+        }
+    }
+}

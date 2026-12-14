@@ -45,6 +45,68 @@ pub struct LocalAdminMarker {
     pub peer_uid: Option<u32>,
 }
 
+/// How a request reached homeCore, for the handlers outside [`require_auth`]
+/// that judge their caller themselves: the event, log and plugin-command
+/// streams, metrics, login's rate limit and a runtime's hello.
+///
+/// The admin socket carries no client address. Those handlers took one with
+/// `ConnectInfo`, which every request on the socket failed with a 500 (a
+/// missing extension), so `hc-cli` and tooling on the socket couldn't follow
+/// a plugin action's progress or the logs. They take [`MarkerExt`] and
+/// [`AddrExt`] instead, and ask [`peer`].
+pub(crate) enum Peer {
+    /// The admin socket, from a permitted user: an admin, as in
+    /// [`require_auth`].
+    LocalAdmin(Claims),
+    /// Over the network, from this address (an IPv4-mapped IPv6 address as
+    /// its IPv4 one).
+    Remote(IpAddr),
+}
+
+/// The admin socket's marker, as a handler extracts it: there only on the
+/// socket.
+pub(crate) type MarkerExt = Option<axum::Extension<LocalAdminMarker>>;
+/// The network client's address, as a handler extracts it: there on TCP
+/// only.
+pub(crate) type AddrExt = Option<axum::Extension<ConnectInfo<SocketAddr>>>;
+
+/// Sort a request by how it came: the admin socket (a peer whose UID isn't
+/// permitted is refused, as in [`require_auth`]) or the network.
+pub(crate) fn peer(
+    state: &AppState,
+    marker: MarkerExt,
+    addr: AddrExt,
+) -> Result<Peer, Box<Response>> {
+    if let Some(axum::Extension(marker)) = marker {
+        if !state.uds_uid_allowed(marker.peer_uid) {
+            tracing::warn!(
+                peer_uid = ?marker.peer_uid,
+                "UDS admin connection rejected — peer UID not in allowed_uids"
+            );
+            return Err(Box::new(
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "UDS peer UID not permitted" })),
+                )
+                    .into_response(),
+            ));
+        }
+        return Ok(Peer::LocalAdmin(local_admin_claims(marker.peer_uid)));
+    }
+    match addr {
+        Some(axum::Extension(ConnectInfo(a))) => Ok(Peer::Remote(canonical_ip(a.ip()))),
+        // Every listener sets one or the other; a router served some other
+        // way would land here, and must not be treated as a network address.
+        None => Err(Box::new(
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "the connection carries no client address" })),
+            )
+                .into_response(),
+        )),
+    }
+}
+
 /// Middleware that enforces authentication on protected routes.
 ///
 /// **UDS admin bypass:** if a `LocalAdminMarker` was inserted by the UDS

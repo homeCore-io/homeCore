@@ -8,7 +8,7 @@
 //! See `docs/pluginRuntimesPlan.md`.
 
 use axum::{
-    extract::{ConnectInfo, Path, Query, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
     Json,
@@ -20,7 +20,6 @@ use hc_api_types::plugin_runtimes::{
 };
 use hc_state::plugin_runtime_store::{PlacedInterpreter, RuntimeRecord};
 use serde_json::{json, Value};
-use std::net::SocketAddr;
 
 use crate::auth_middleware::PluginsWrite;
 use crate::plugin_runtimes as svc;
@@ -554,10 +553,17 @@ pub async fn open_broker(
 pub async fn hello(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    marker: crate::auth_middleware::MarkerExt,
+    addr: crate::auth_middleware::AddrExt,
     headers: axum::http::HeaderMap,
     Json(req): Json<HelloRequest>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    // Where it says hello from, as the runtime's page shows it.
+    let source = match crate::auth_middleware::peer(&state, marker, addr) {
+        Err(resp) => return *resp,
+        Ok(crate::auth_middleware::Peer::LocalAdmin(_)) => "admin socket".to_string(),
+        Ok(crate::auth_middleware::Peer::Remote(ip)) => ip.to_string(),
+    };
     if !feature_enabled(&state) {
         return err(
             StatusCode::NOT_FOUND,
@@ -610,7 +616,7 @@ pub async fn hello(
     rec.host_version = Some(req.host_version);
     rec.hostname = Some(req.hostname);
     rec.network_mode = Some(req.network_mode);
-    rec.source_ip = Some(addr.ip().to_string());
+    rec.source_ip = Some(source);
     rec.page_port = req.page_port;
     rec.page_url = req
         .page_url

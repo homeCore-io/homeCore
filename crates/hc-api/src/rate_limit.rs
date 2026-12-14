@@ -21,7 +21,7 @@ use axum::{
 };
 use serde_json::json;
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -64,16 +64,23 @@ fn record(ip: IpAddr, now: Instant) -> Result<(), u64> {
     record_in(login_buckets(), ip, now)
 }
 
+/// The bucket for sign-ins over the admin socket.
+const UDS_BUCKET: IpAddr = IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED);
+
 pub async fn login_rate_limit(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    addr: crate::auth_middleware::AddrExt,
     request: Request,
     next: Next,
 ) -> Response {
-    match record(addr.ip(), Instant::now()) {
+    // The admin socket has no client address: its sign-ins share one bucket
+    // of their own (an address no network client has), so they are limited
+    // too, and never alongside a real client's.
+    let ip = addr.map_or(UDS_BUCKET, |axum::Extension(ConnectInfo(a))| a.ip());
+    match record(ip, Instant::now()) {
         Ok(()) => next.run(request).await,
         Err(retry_after) => {
             tracing::warn!(
-                ip = %addr.ip(),
+                %ip,
                 retry_after_seconds = retry_after,
                 "login rate limit exceeded"
             );
