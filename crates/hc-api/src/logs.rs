@@ -13,7 +13,7 @@ use crate::AppState;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        ConnectInfo, Query, State,
+        Query, State,
     },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -23,7 +23,7 @@ use hc_types::LogLine;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::VecDeque;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 use tracing::debug;
@@ -63,22 +63,13 @@ fn default_history() -> usize {
     50
 }
 
-pub async fn log_stream_handler(
-    ws: WebSocketUpgrade,
-    Query(params): Query<LogStreamQuery>,
-    State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-) -> Response {
-    // Authenticate — same pattern as /events/stream.
-    let ip = match addr.ip() {
-        std::net::IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map(std::net::IpAddr::V4)
-            .unwrap_or(std::net::IpAddr::V6(v6)),
-        v4 => v4,
-    };
-
+/// A network caller of `/logs/stream`: its claims, and the name it has in the
+/// connection list.
+async fn authenticate(
+    state: &AppState,
+    params: &LogStreamQuery,
+    ip: IpAddr,
+) -> Result<(hc_auth::Claims, String), Box<Response>> {
     let is_whitelisted =
         !state.whitelist.is_empty() && state.whitelist.iter().any(|net| net.contains(&ip));
 
@@ -96,24 +87,52 @@ pub async fn log_stream_handler(
         // against the api_keys store, anything else as a JWT. A key that
         // opened the event stream and not this one would be a credential with
         // an undocumented hole in it.
-        match crate::auth_middleware::validate_query_token(&state, token, ip).await {
+        match crate::auth_middleware::validate_query_token(state, token, ip).await {
             // Logs say everything about the house — hosts, ids, errors with
             // their context. Admins only, like backups.
             Ok(claims) if !claims.is_admin() => {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({ "error": "admin role required" })),
-                )
-                    .into_response()
+                return Err(Box::new(
+                    (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "error": "admin role required" })),
+                    )
+                        .into_response(),
+                ))
             }
             Ok(claims) => claims,
-            Err(resp) => return *resp,
+            Err(resp) => return Err(resp),
         }
     };
     let user = if token.is_empty() && is_whitelisted {
         "whitelist".to_string()
     } else {
         claims.sub.clone()
+    };
+    Ok((claims, user))
+}
+
+pub async fn log_stream_handler(
+    ws: WebSocketUpgrade,
+    Query(params): Query<LogStreamQuery>,
+    State(state): State<AppState>,
+    marker: crate::auth_middleware::MarkerExt,
+    addr: crate::auth_middleware::AddrExt,
+    headers: HeaderMap,
+) -> Response {
+    // Authenticate — same pattern as /events/stream. The admin socket is an
+    // admin, and shows in the connection list as this machine.
+    let (claims, ip, user) = match crate::auth_middleware::peer(&state, marker, addr) {
+        Err(resp) => return *resp,
+        Ok(crate::auth_middleware::Peer::LocalAdmin(c)) => {
+            let user = c.sub.clone();
+            (c, IpAddr::from(std::net::Ipv4Addr::LOCALHOST), user)
+        }
+        Ok(crate::auth_middleware::Peer::Remote(ip)) => {
+            match authenticate(&state, &params, ip).await {
+                Ok((c, user)) => (c, ip, user),
+                Err(resp) => return *resp,
+            }
+        }
     };
 
     // Check that the log stream feature is enabled.

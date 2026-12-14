@@ -17,13 +17,9 @@
 //! so they are isolated from any other crate that might use prometheus.
 
 use anyhow::Result;
-use axum::{
-    extract::{ConnectInfo, State},
-    http::StatusCode,
-    response::IntoResponse,
-};
+use axum::{extract::State, http::StatusCode, response::IntoResponse};
 use prometheus::{Encoder, IntCounter, IntCounterVec, IntGauge, Opts, Registry, TextEncoder};
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use crate::AppState;
@@ -202,24 +198,24 @@ impl MetricsCollector {
 /// "access denied" and a `debug!` line nobody sees. Both now name the config
 /// key and the exact IP to add.
 pub async fn metrics_handler(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    marker: crate::auth_middleware::MarkerExt,
+    addr: crate::auth_middleware::AddrExt,
     State(state): State<AppState>,
-) -> impl IntoResponse {
-    // Canonicalize IPv4-mapped IPv6 (::ffff:x.x.x.x → x.x.x.x) so an IPv4
-    // entry in the whitelist still matches a client connecting through a
-    // dual-stack listener. Mirrors auth_middleware.rs.
-    let remote_ip = match addr.ip() {
-        IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map(IpAddr::V4)
-            .unwrap_or(IpAddr::V6(v6)),
-        v4 => v4,
+) -> axum::response::Response {
+    // The admin socket may always read them. Over the network, the address
+    // is canonical (::ffff:x.x.x.x → x.x.x.x) so an IPv4 entry in the
+    // whitelist still matches a client on a dual-stack listener.
+    let remote_ip = match crate::auth_middleware::peer(&state, marker, addr) {
+        Err(resp) => return *resp,
+        Ok(crate::auth_middleware::Peer::LocalAdmin(_)) => None,
+        Ok(crate::auth_middleware::Peer::Remote(ip)) => Some(ip),
     };
 
-    let allowed = state
-        .metrics_whitelist
-        .iter()
-        .any(|net| net.contains(&remote_ip));
+    let allowed = match remote_ip {
+        None => true,
+        Some(ip) => state.metrics_whitelist.iter().any(|net| net.contains(&ip)),
+    };
+    let remote_ip = remote_ip.unwrap_or(IpAddr::from(std::net::Ipv4Addr::LOCALHOST));
     if !allowed {
         // Distinguish "closed because nobody configured it" from "configured,
         // and you are not on the list" — the fix is different for each, and the
