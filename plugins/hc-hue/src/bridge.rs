@@ -532,6 +532,8 @@ impl Bridge {
 
     /// A bridge was unpaired: forget what was said about it.
     fn forget_bridge(&mut self, bridge_id: &str) {
+        // Its command task was stopped with whatever it held: none answers.
+        self.commands_pending.remove(bridge_id);
         self.reachability.remove(bridge_id);
         self.last_good_refresh.remove(bridge_id);
         self.stream_down_since.remove(bridge_id);

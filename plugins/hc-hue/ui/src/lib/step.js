@@ -35,8 +35,8 @@ const fading = (ms) => (ms === undefined ? '' : ms ? `, fading over ${fadeWords(
 
 /** The step as a sentence, `{devices}` where the devices' names go.
  * `sceneName(rid)` names a scene recalled through a light or room. */
-export function sentence(v, sceneName = () => undefined) {
-	switch (kindOf(v)) {
+export function sentence(v, sceneName = () => undefined, type) {
+	switch (kindOf(v, type)) {
 		case 'scene': {
 			const named = v.scene_id ? sceneName(v.scene_id) : undefined;
 			const what =
@@ -101,12 +101,14 @@ export const sceneNamer = (devices, label) => (id) => {
 	return s ? label(s) : undefined;
 };
 
-/** The kinds of flash to offer, in order: a light's own `signal_values` when
- * it reports them, else every kind (a room or zone reports none). */
+/** The kinds of flash to offer, in order: a light's own `signal_values`
+ * (none when it reports none: it cannot flash), every kind for a room or
+ * zone, which reports none of its own. */
 export const SIGNAL_KINDS = ['on_off', 'on_off_color', 'alternating'];
 export function flashKinds(device) {
 	const own = device?.device_type === 'light' ? device.attributes?.signal_values : undefined;
-	return Array.isArray(own) ? SIGNAL_KINDS.filter((k) => own.includes(k)) : SIGNAL_KINDS;
+	if (device?.device_type !== 'light') return SIGNAL_KINDS;
+	return Array.isArray(own) ? SIGNAL_KINDS.filter((k) => own.includes(k)) : [];
 }
 
 /** The step as homeCore keeps it: one SetDeviceState, or a Parallel of

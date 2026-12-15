@@ -540,7 +540,12 @@ pub async fn refresh_bridge_state(
         // once a run; compacted facets publish only partials, which never
         // remove a key.
         for device_id in aux_published_attrs.keys() {
-            if registry.is_primary_device_id(device_id) || !registry.first_retirement(device_id) {
+            // Not while it is offline (any state puts it back online): it is
+            // cleared when it is back.
+            if registry.is_primary_device_id(device_id)
+                || registry.is_unreachable(device_id)
+                || !registry.first_retirement(device_id)
+            {
                 continue;
             }
             publisher
@@ -1096,6 +1101,17 @@ async fn apply_event_item(
         // A rename, or anything else about what a resource is called or is:
         // its registration says that, and a refresh is one request.
         if item.get("metadata").is_some() {
+            alerts_stale = true;
+        }
+
+        // Switched back on while it was said offline (everything it has was
+        // off): its events are not said until a read says it is there, so
+        // read now rather than at the next resync.
+        if item.get("enabled").and_then(|v| v.as_bool()) == Some(true)
+            && registry
+                .find_aux_device_id(bridge_id, resource_type, rid)
+                .is_some_and(|id| registry.is_unreachable(&id))
+        {
             alerts_stale = true;
         }
 

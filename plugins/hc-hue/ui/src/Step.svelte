@@ -14,7 +14,9 @@
 				}
 				/** The step in words, for the automation's sentence. */
 				static describe(h, ids, value) {
-					return sentence(value, sceneNamer(h.devices.list(), (s) => h.devices.label(s)));
+					const list = h.devices.list();
+					const type = list.find((d) => d.device_id === ids?.[0])?.device_type;
+					return sentence(value, sceneNamer(list, (s) => h.devices.label(s)), type);
 				}
 			}
 	}}
@@ -97,7 +99,7 @@
 	}
 
 	const said = $derived.by(() => {
-		const s = sentence(v, sceneNamer(devices, (sc) => hc.devices.label(sc)));
+		const s = sentence(v, sceneNamer(devices, (sc) => hc.devices.label(sc)), type);
 		const names = deviceIds.map((id) => devices.find((d) => d.device_id === id)).filter(Boolean).map((d) => hc.devices.label(d));
 		const who = names.length <= 2 ? names.join(' and ') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`;
 		return s ? s.replace('{devices}', who || 'them').replace(/^./, (c) => c.toUpperCase()) : '';

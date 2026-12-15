@@ -67,8 +67,11 @@
 	// A scene tapped that the bridge refused, said the same way, until the
 	// next try or another scene comes on.
 	let sceneFailed = $state('');
+	// By id: the device itself is a new object at every update of any Hue
+	// device, which cleared the message within a second or two.
+	const runningId = $derived(running?.device_id);
 	$effect(() => {
-		void running?.device_id;
+		void runningId;
 		sceneFailed = '';
 	});
 	// The card reused for another device says nothing of the last one's.

@@ -103,9 +103,17 @@ describe('the flashes a step offers', () => {
 		expect(flashKinds(light(['no_signal']))).toEqual([]);
 	});
 
-	it('are all of them for a light that does not say, and for a room', () => {
-		expect(flashKinds(light(undefined))).toEqual(SIGNAL_KINDS);
+	it('are none for a light that says none, all of them for a room', () => {
+		expect(flashKinds(light(undefined))).toEqual([]);
 		expect(flashKinds({ device_type: 'group', attributes: { signal_values: ['on_off'] } })).toEqual(SIGNAL_KINDS);
 		expect(flashKinds(undefined)).toEqual(SIGNAL_KINDS);
+	});
+});
+
+describe('the sentence of a scene device’s step', () => {
+	it('says the scene, not "off", for a fade alone', () => {
+		const s = sentence({ transition_ms: 2000 }, () => undefined, 'scene');
+		expect(s).not.toMatch(/off/);
+		expect(s).toMatch(/2 s/);
 	});
 });

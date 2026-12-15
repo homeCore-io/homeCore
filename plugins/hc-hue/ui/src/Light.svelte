@@ -62,7 +62,7 @@
 	// `to` is the light a change was started for: a send that waited out a
 	// debounce goes there, and says nothing once the panel shows another.
 	async function send(body, to = deviceId) {
-		error = '';
+		if (to === deviceId) error = '';
 		const r = await hc.command(to, body);
 		if (!r.ok && to === deviceId) error = r.error;
 	}
@@ -70,15 +70,19 @@
 
 	let kHeld = $state(null);
 	const kelvin = $derived(kHeld ?? num(a.color_temp) ?? 2700);
-	let kTimer;
+	// A change waiting out its debounce, sent at once when the panel moves
+	// to another light (the next light's change would cancel it).
+	let kTimer, kFlush;
 	function white(k) {
 		kHeld = k;
 		clearTimeout(kTimer);
 		const to = deviceId;
-		kTimer = setTimeout(async () => {
+		kFlush = async () => {
+			kFlush = null;
 			await send({ on: true, color_temp: k, transition_ms: 400 }, to);
 			if (to === deviceId) kHeld = null;
-		}, 150);
+		};
+		kTimer = setTimeout(() => kFlush?.(), 150);
 	}
 	const WHITES = [
 		['Candlelight', 2200],
@@ -110,25 +114,31 @@
 	const running = $derived(effect !== 'no_effect');
 	let speedHeld = $state(null);
 	const speed = $derived(speedHeld ?? Math.round((num(a.dynamic_speed) ?? 0.5) * 100));
-	let sTimer;
+	let sTimer, sFlush;
 	function setSpeed(v) {
 		speedHeld = v;
 		clearTimeout(sTimer);
 		const to = deviceId;
-		sTimer = setTimeout(async () => {
+		sFlush = async () => {
+			sFlush = null;
 			await send({ dynamic_speed: v / 100 }, to);
 			if (to === deviceId) speedHeld = null;
-		}, 200);
+		};
+		sTimer = setTimeout(() => sFlush?.(), 200);
 	}
 
 	// The app reuses this panel for another light: what was held, chosen or
-	// said for the last one goes. A change still waiting goes to the light it
-	// was made on (above); one waiting when the panel closes is dropped.
+	// said for the last one goes. A change still waiting is sent to the light
+	// it was made on now; one waiting when the panel closes is dropped.
 	let shown;
 	$effect.pre(() => {
 		const id = deviceId;
 		untrack(() => {
 			if (shown !== undefined && id !== shown) {
+				clearTimeout(kTimer);
+				clearTimeout(sTimer);
+				kFlush?.();
+				sFlush?.();
 				error = '';
 				kHeld = null;
 				speedHeld = null;
