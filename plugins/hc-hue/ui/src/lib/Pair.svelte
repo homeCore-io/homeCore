@@ -9,6 +9,7 @@
 	let address = $state('');
 	let status = $state({ state: 'idle' });
 	let error = $state('');
+	let lost = $state('');
 
 	async function look() {
 		looking = true;
@@ -23,29 +24,55 @@
 		void look();
 	});
 
+	// Each round of asking has its number (`round`); starting, cancelling or
+	// closing moves it on, so an answer still on its way from an earlier round
+	// neither says anything nor asks again.
 	let timer;
-	async function poll() {
+	let round = 0;
+	const running = (s) => ['looking', 'waiting'].includes(s?.state);
+	async function poll(mine = round, opening = false) {
 		const r = await hc.query('pair_status');
-		if (r.ok) status = r.data;
-		else error = `Could not ask how pairing is going: ${r.error}`;
-		if (['looking', 'waiting'].includes(status.state)) timer = setTimeout(poll, 1000);
+		if (mine !== round) return;
+		// Opened: only a pairing still going is worth showing.
+		if (opening && !(r.ok && running(r.data))) return;
+		// A failed query says so until one gets through again.
+		if (r.ok) {
+			status = r.data;
+			lost = '';
+		} else lost = `Could not ask how pairing is going: ${r.error}`;
+		if (running(status)) timer = setTimeout(() => poll(mine), 1000);
 	}
-	$effect(() => () => clearTimeout(timer));
+	$effect(() => {
+		void poll(round, true);
+		return () => {
+			round++;
+			clearTimeout(timer);
+		};
+	});
 
 	async function start(params) {
 		error = '';
+		lost = '';
+		const mine = ++round;
+		clearTimeout(timer);
 		const r = await hc.action('pair_start', params);
+		if (mine !== round) return;
 		if (!r.ok) return (error = r.error);
 		if (r.data.status === 'error') return (error = String(r.data.error));
 		status = r.data;
-		clearTimeout(timer);
-		timer = setTimeout(poll, 1000);
+		timer = setTimeout(() => poll(mine), 1000);
 	}
+	// A key already being saved can't be stopped: the plugin answers that it
+	// is still going (as it stands after a failed cancel too), so the asking
+	// goes on, in a round of its own, until it says Added.
 	async function cancel() {
+		const mine = ++round;
 		clearTimeout(timer);
 		const r = await hc.action('pair_cancel');
+		if (mine !== round) return;
 		if (r.ok) status = r.data;
 		else error = `Could not stop pairing: ${r.error}`;
+		if (running(status)) timer = setTimeout(() => poll(mine), 1000);
 	}
 
 	const step = $derived(
@@ -63,7 +90,7 @@
 			<li class:now={step === 3} class:done={step > 3}><span>3</span>Press its button</li>
 			<li class:done={step === 4}><span>4</span>Its lights, rooms and scenes arrive</li>
 		</ol>
-		{#if error}<p class="err" role="alert">{error}</p>{/if}
+		{#if error || lost}<p class="err" role="alert">{error || lost}</p>{/if}
 
 		{#if status.state === 'waiting' || status.state === 'looking'}
 			<p>
@@ -75,21 +102,24 @@
 			{/if}
 			<span class="hc-row"><button class="hc-pill" onclick={cancel}>Cancel</button></span>
 		{:else if status.state === 'paired'}
-			<p class="ok">Added. <b>{status.name}</b> is live — its lights, rooms and scenes are arriving now.</p>
+			<p class="ok">Added. <b>{status.name}</b> is live, and its lights, rooms and scenes are arriving now.</p>
 			<span class="hc-row"><button class="hc-pill go" onclick={() => ondone?.()}>Done</button></span>
 		{:else}
 			{#if status.state === 'failed'}<p class="err">{status.error}</p>{/if}
 			{#if status.state === 'canceled'}<p class="hc-quiet">Stopped.</p>{/if}
 			{#if looking}
 				<p class="hc-quiet">Looking…</p>
-			{:else if found}
-				<span class="hc-quiet">Found {found.length}{found.some((b) => b.paired) ? ` · ${found.filter((b) => b.paired).length} already added` : ''}</span>
-				{#each found as b (b.bridge_id)}
-					<button class="br" disabled={b.paired} onclick={() => start({ bridge_id: b.bridge_id, name: b.name })}>
-						<span><b>{b.name}</b><br /><span class="hc-quiet hc-num">{b.host} · {b.bridge_id}</span></span>
-						<span class="add">{b.paired ? 'Already added' : 'Add'}</span>
-					</button>
-				{/each}
+			{:else}
+				{#if found}
+					<span class="hc-quiet">Found {found.length}{found.some((b) => b.paired) ? ` · ${found.filter((b) => b.paired).length} already added` : ''}</span>
+					{#each found as b (b.bridge_id)}
+						<button class="br" disabled={b.paired} onclick={() => start({ bridge_id: b.bridge_id, name: b.name })}>
+							<span><b>{b.name}</b><br /><span class="hc-quiet hc-num">{b.host} · {b.bridge_id}</span></span>
+							<span class="add">{b.paired ? 'Already added' : 'Add'}</span>
+						</button>
+					{/each}
+				{/if}
+				<!-- After a failed look too, when nothing was found. -->
 				<button class="hc-pill" onclick={look}>Look again</button>
 			{/if}
 			<details>

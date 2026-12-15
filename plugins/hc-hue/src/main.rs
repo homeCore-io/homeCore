@@ -21,6 +21,11 @@ use config::HuePluginConfig;
 const MAX_ATTEMPTS: u32 = 3;
 const RETRY_DELAY_SECS: u64 = 60;
 
+/// Set when the plugin is told to stop, before homeCore is told its devices
+/// are offline: what runs on (startup, a pairing) says nothing after it.
+pub(crate) static STOPPING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[tokio::main]
 async fn main() {
     let config_path = std::env::args()
@@ -233,14 +238,25 @@ async fn start(
     let quick_handle = pairing_handle.clone();
     // SIGTERM: the runtime goes quiet before the SDK marks devices offline
     // (a read finishing after would mark one online again). It has 1 s.
+    // The runtime goes quiet when it is free to; one busy reading a slow
+    // bridge is stopped where it is, or the read finishing after the SDK
+    // said "offline" said its devices online again.
     let (stop_tx, stop_rx) = mpsc::channel::<tokio::sync::oneshot::Sender<()>>(1);
+    let runtime_task: std::sync::Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>> =
+        Default::default();
+    let stop_runtime = runtime_task.clone();
     let mgmt = mgmt
         .with_stop_handler(move || {
             let tx = stop_tx.clone();
+            let runtime = stop_runtime.clone();
             async move {
+                STOPPING.store(true, std::sync::atomic::Ordering::SeqCst);
                 let (ack, done) = tokio::sync::oneshot::channel();
                 if tx.send(ack).await.is_ok() {
-                    let _ = tokio::time::timeout(std::time::Duration::from_millis(800), done).await;
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(300), done).await;
+                }
+                if let Some(task) = runtime.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    task.abort();
                 }
             }
         })
@@ -361,6 +377,9 @@ async fn start(
         register_bridge_device(&publisher, bridge).await;
     }
 
+    if STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+        return std::future::pending().await;
+    }
     if let Err(e) = publisher.publish_plugin_status("active").await {
         error!(error = %e, "Failed to publish plugin status");
     }
@@ -370,6 +389,10 @@ async fn start(
         "Hue bridges registered with homeCore"
     );
 
+    // Stopped while starting (no runtime yet to abort): say nothing more.
+    if STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+        return std::future::pending().await;
+    }
     let bridge_runtime = Bridge::new(
         cfg.clone(),
         bridges,
@@ -379,9 +402,32 @@ async fn start(
         client_notices,
         new_bridge_tx,
     );
-    bridge_runtime
-        .run(cmd_rx, refresh_rx, new_bridge_rx, unpair_rx, stop_rx)
-        .await
+    let runtime =
+        tokio::spawn(bridge_runtime.run(cmd_rx, refresh_rx, new_bridge_rx, unpair_rx, stop_rx));
+    *runtime_task.lock().unwrap_or_else(|p| p.into_inner()) = Some(runtime.abort_handle());
+    match runtime.await {
+        Ok(ended) => ended,
+        // Stopped on SIGTERM: the SDK ends the process once it has said
+        // every device offline; returning first would end it sooner.
+        Err(e) if e.is_cancelled() => std::future::pending().await,
+        Err(e) => Err(anyhow::anyhow!("the Hue runtime failed: {e}")),
+    }
+}
+
+/// A bridge's name in homeCore: its own name ("Hue Bridge Hue Bridge" it
+/// was); one left at Hue's "Hue Bridge", or nameless, says its address too,
+/// so two of them can be told apart.
+pub(crate) fn bridge_label(bridge: &hue::models::BridgeTarget) -> String {
+    let name = bridge.name.trim();
+    // Its id is no name either (a bridge known only from learned state).
+    let generic = name.is_empty()
+        || name.eq_ignore_ascii_case("hue bridge")
+        || name.eq_ignore_ascii_case(&bridge.bridge_id);
+    match (generic, bridge.host.is_empty()) {
+        (false, _) => name.to_string(),
+        (true, false) => format!("Hue Bridge ({})", bridge.host),
+        (true, true) => "Hue Bridge".to_string(),
+    }
 }
 
 /// A bridge's own device: registered, listening for commands, described.
@@ -391,11 +437,14 @@ pub(crate) async fn register_bridge_device(
     publisher: &plugin_sdk_rs::DevicePublisher,
     bridge: &hue::models::BridgeTarget,
 ) {
+    if STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
     let bridge_device_id = bridge.device_id();
     if let Err(e) = publisher
         .register_device_full(
             &bridge_device_id,
-            &format!("Hue Bridge {}", bridge.name),
+            &bridge_label(bridge),
             Some("bridge"),
             None,
             None,
@@ -427,6 +476,10 @@ pub(crate) async fn register_bridge_device(
         .await
     {
         warn!(device_id = %bridge_device_id, error = %e, "Failed to publish bridge schema");
+    }
+    // Checked again: the SDK may have said it offline while this ran.
+    if STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
     }
     if let Err(e) = publisher
         .publish_availability(&bridge_device_id, true)

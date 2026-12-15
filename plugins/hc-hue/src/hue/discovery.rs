@@ -29,7 +29,9 @@ pub async fn discover_bridges(cfg: &HueConfig) -> Result<Vec<DiscoveredBridge>> 
         }
     }
 
-    if cfg.discovery_cloud_fallback {
+    // Philips' endpoint only when the network found nothing, as its setting
+    // says: asked every time, it cost up to the timeout again.
+    if cfg.discovery_cloud_fallback && results.is_empty() {
         match discover_via_nupnp(cfg.discovery_timeout_secs).await {
             Ok(list) => merge_results(list, &mut results, &mut seen),
             Err(e) => {

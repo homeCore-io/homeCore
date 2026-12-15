@@ -8,16 +8,20 @@
 <!-- A Hue light's panel: brightness; white, colour or its gradient; Hue's
      effects; its room's scenes; and what it is. -->
 <script>
+	import { untrack } from 'svelte';
 	import Wheel from './lib/Wheel.svelte';
 	import Scenes from './lib/SceneTiles.svelte';
 	import {
 		adopt,
+		colourName,
 		effectName,
+		gradientPoints,
 		glowOf,
 		hexToXy,
 		isWhite,
 		kelvinToHex,
 		num,
+		whiteNow,
 		scenesOf,
 		swatchOf,
 		xyToHex
@@ -57,23 +61,35 @@
 	});
 
 	let error = $state('');
-	async function send(body) {
-		error = '';
-		const r = await hc.command(deviceId, body);
-		if (!r.ok) error = r.error;
+	// `to` is the light a change was started for: a send that waited out a
+	// debounce goes there, and says nothing once the panel shows another.
+	async function send(body, to = deviceId) {
+		if (to === deviceId) error = '';
+		const r = await hc.command(to, body);
+		if (!r.ok && to === deviceId) error = r.error;
 	}
 	const power = () => send({ on: !a.on });
+	// A scene the bridge refused, said only while the panel still shows the
+	// light it was tapped on.
+	const sceneError = (to) => (e) => {
+		if (to === deviceId) error = e;
+	};
 
 	let kHeld = $state(null);
 	const kelvin = $derived(kHeld ?? num(a.color_temp) ?? 2700);
-	let kTimer;
+	// A change waiting out its debounce, sent at once when the panel moves
+	// to another light (the next light's change would cancel it).
+	let kTimer, kFlush;
 	function white(k) {
 		kHeld = k;
 		clearTimeout(kTimer);
-		kTimer = setTimeout(async () => {
-			await send({ on: true, color_temp: k, transition_ms: 400 });
-			kHeld = null;
-		}, 150);
+		const to = deviceId;
+		kFlush = async () => {
+			kFlush = null;
+			await send({ on: true, color_temp: k, transition_ms: 400 }, to);
+			if (to === deviceId) kHeld = null;
+		};
+		kTimer = setTimeout(() => kFlush?.(), 150);
 	}
 	const WHITES = [
 		['Candlelight', 2200],
@@ -89,12 +105,9 @@
 
 	// A gradient's points: the light's own, padded to what it can show.
 	let point = $state(0);
-	const gradient = $derived.by(() => {
-		const have = Array.isArray(a.gradient_points) ? a.gradient_points.map((p) => xyToHex(p.x, p.y)) : [];
-		const n = Math.max(2, Math.min(points || 3, 5));
-		const base = have.length ? have : [colourNow];
-		return Array.from({ length: Math.max(have.length, Math.min(n, 3)) }, (_, i) => base[i] ?? base[base.length - 1]);
-	});
+	const gradient = $derived(
+		gradientPoints(Array.isArray(a.gradient_points) ? a.gradient_points.map((p) => xyToHex(p.x, p.y)) : [], points, colourNow)
+	);
 	function gradientColour(hex) {
 		const next = gradient.slice();
 		next[point] = hex;
@@ -105,15 +118,48 @@
 	const running = $derived(effect !== 'no_effect');
 	let speedHeld = $state(null);
 	const speed = $derived(speedHeld ?? Math.round((num(a.dynamic_speed) ?? 0.5) * 100));
-	let sTimer;
+	let sTimer, sFlush;
 	function setSpeed(v) {
 		speedHeld = v;
 		clearTimeout(sTimer);
-		sTimer = setTimeout(async () => {
-			await send({ dynamic_speed: v / 100 });
-			speedHeld = null;
-		}, 200);
+		const to = deviceId;
+		// With the running effect: a newer lamp takes an effect's speed only
+		// with the effect itself, and alone it did nothing.
+		const body = running ? { effect, dynamic_speed: v / 100 } : { dynamic_speed: v / 100 };
+		sFlush = async () => {
+			sFlush = null;
+			await send(body, to);
+			if (to === deviceId) speedHeld = null;
+		};
+		sTimer = setTimeout(() => sFlush?.(), 200);
 	}
+
+	// The app reuses this panel for another light: what was held, chosen or
+	// said for the last one goes. A change still waiting is sent to the light
+	// it was made on now; one waiting when the panel closes is dropped.
+	let shown;
+	$effect.pre(() => {
+		const id = deviceId;
+		untrack(() => {
+			if (shown !== undefined && id !== shown) {
+				clearTimeout(kTimer);
+				clearTimeout(sTimer);
+				kFlush?.();
+				sFlush?.();
+				error = '';
+				kHeld = null;
+				speedHeld = null;
+				point = 0;
+				chosen = null;
+				seen = null;
+			}
+			shown = id;
+		});
+	});
+	$effect(() => () => {
+		clearTimeout(kTimer);
+		clearTimeout(sTimer);
+	});
 
 	const scenes = $derived(scenesOf(devices, a.room_rid));
 	const bridge = $derived(devices.find((d) => d.device_type === 'bridge' && d.attributes.bridge_id === a.bridge_id));
@@ -125,7 +171,9 @@
 		if (!light.available) return 'Not answering the bridge';
 		// Off is said by the app's panel above; saying it again here stood alone.
 		if (!a.on) return '';
-		const what = running ? effectName(effect) : tab === 'white' ? `${Math.round(num(a.color_temp) ?? 0)} K` : tab === 'gradient' ? 'gradient' : 'colour';
+		// What the light shows, not the tab a person has open; a white the
+		// light has not reported in Kelvin is just "white".
+		const what = running ? effectName(effect) : showing === 'white' ? whiteNow(a) : showing;
 		return `On · ${bri}% · ${what}`;
 	});
 </script>
@@ -149,18 +197,18 @@
 							<h3>Light</h3>
 							{#if canColour}
 								<span class="seg" role="group" aria-label="Kind of light">
-									{#if canWhite}<button class:on={tab === 'white'} onclick={() => (chosen = 'white')}>White</button>{/if}
-									<button class:on={tab === 'colour'} onclick={() => (chosen = 'colour')}>Colour</button>
-									{#if points > 1}<button class:on={tab === 'gradient'} onclick={() => (chosen = 'gradient')}>Gradient</button>{/if}
+									{#if canWhite}<button class:on={tab === 'white'} aria-pressed={tab === 'white'} onclick={() => (chosen = 'white')}>White</button>{/if}
+									<button class:on={tab === 'colour'} aria-pressed={tab === 'colour'} onclick={() => (chosen = 'colour')}>Colour</button>
+									{#if points > 1}<button class:on={tab === 'gradient'} aria-pressed={tab === 'gradient'} onclick={() => (chosen = 'gradient')}>Gradient</button>{/if}
 								</span>
 							{/if}
 						</div>
 
 						{#if tab === 'white' && canWhite}
-							<span class="hc-quiet">From {kMin} K, warm, to {kMax} K, cool — or one of these:</span>
+							<span class="hc-quiet">From {kMin} K, warm, to {kMax} K, cool, or one of these:</span>
 							<span class="hc-row">
 								{#each whites as [label, k] (k)}
-									<button class="hc-pill" class:go={Math.abs(kelvin - k) < 150} onclick={() => white(Math.min(kMax, Math.max(kMin, k)))}
+									<button class="hc-pill" class:go={Math.abs(kelvin - k) < 150} aria-pressed={Math.abs(kelvin - k) < 150} onclick={() => white(Math.min(kMax, Math.max(kMin, k)))}
 										><span class="dot" style:background={kelvinToHex(k)}></span>{label}</button
 									>
 								{/each}
@@ -172,7 +220,7 @@
 									<span class="hc-label">From its room's scenes</span>
 									<span class="grid">
 										{#each [...new Set(scenes.flatMap((s) => s.attributes.palette ?? []))].slice(0, 12) as hex (hex)}
-											<button class="sw" style:background={hex} aria-label={`Colour ${hex}`} onclick={() => colour(hex)}></button>
+											<button class="sw" style:background={hex} aria-label={`Colour ${colourName(hex)}`} onclick={() => colour(hex)}></button>
 										{/each}
 									</span>
 								</div>
@@ -181,7 +229,7 @@
 							<div class="strip" style:background={`linear-gradient(90deg, ${gradient.join(', ')})`}></div>
 							<span class="points">
 								{#each gradient as hex, i (i)}
-									<button class="point" class:on={point === i} onclick={() => (point = i)}>
+									<button class="point" class:on={point === i} aria-pressed={point === i} onclick={() => (point = i)}>
 										<span style:background={hex}></span>
 										<span class="hc-quiet">Point {i + 1}</span>
 									</button>
@@ -197,9 +245,9 @@
 					<section class="hc-card">
 						<div class="hc-head"><h3>Effects</h3></div>
 						<span class="hc-row">
-							<button class="hc-pill" class:go={!running} onclick={() => send({ effect: 'no_effect' })}>None</button>
+							<button class="hc-pill" class:go={!running} aria-pressed={!running} onclick={() => send({ effect: 'no_effect' })}>None</button>
 							{#each effects as e (e)}
-								<button class="hc-pill" class:go={effect === e} onclick={() => send({ on: true, effect: e })}>{effectName(e)}</button>
+								<button class="hc-pill" class:go={effect === e} aria-pressed={effect === e} onclick={() => send({ on: true, effect: e })}>{effectName(e)}</button>
 							{/each}
 						</span>
 						{#if running}
@@ -214,7 +262,7 @@
 				{#if scenes.length}
 					<section class="hc-card">
 						<div class="hc-head"><h3>{a.room_name ?? 'Its room'}'s scenes</h3></div>
-						<Scenes {hc} {scenes} />
+						<Scenes {hc} {scenes} onstart={() => (error = '')} onerror={sceneError(deviceId)} />
 					</section>
 				{/if}
 				<section class="hc-card">
@@ -222,7 +270,7 @@
 					<dl>
 						{#if a.product_name}<dt>Model</dt><dd>{a.product_name}{a.model_id ? ` · ${a.model_id}` : ''}</dd>{/if}
 						{#if bridge}<dt>Bridge</dt><dd>{hc.devices.label(bridge)}</dd>{/if}
-						<dt>Signal</dt><dd>{light.available ? 'Connected' : 'Not answering — switched off at the wall?'}</dd>
+						<dt>Signal</dt><dd>{light.available ? 'Connected' : 'Not answering. Switched off at the wall?'}</dd>
 						{#if a.sw_version}<dt>Software</dt><dd>{a.sw_version}{update ? ` · ${update}` : ''}</dd>{/if}
 					</dl>
 				</section>

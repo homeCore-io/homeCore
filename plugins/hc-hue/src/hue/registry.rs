@@ -34,6 +34,8 @@ pub struct RegisteredGroup {
     pub group_rid: String,
     /// The room or zone it is the grouped light of.
     pub owner_rid: Option<String>,
+    /// `room`, `zone`, or the bridge's whole home.
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +48,8 @@ pub struct RegisteredScene {
     /// rather than declaring a state row that never fills in.
     pub reports_status: bool,
     pub smart: bool,
+    /// The room or zone the scene is of.
+    pub group_rid: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +71,13 @@ pub struct AuxUpsertResult {
 #[derive(Debug, Default)]
 pub struct HueRegistry {
     by_device_id: HashMap<String, BridgeSnapshot>,
+    /// Lamps and sensors their bridge cannot reach, by published id.
+    unreachable: HashSet<String>,
+    /// Reads that failed in a row, by bridge id.
+    failed_reads: HashMap<String, u32>,
+    /// What else of each light its schema says (dimming, colour, flashes,
+    /// speed, gradient size), so a change to any of it says the schema again.
+    light_schema_said: HashMap<String, String>,
     lights_by_device_id: HashMap<String, RegisteredLight>,
     groups_by_device_id: HashMap<String, RegisteredGroup>,
     scenes_by_device_id: HashMap<String, RegisteredScene>,
@@ -241,9 +252,37 @@ impl HueRegistry {
         self.by_device_id.insert(device_id, snapshot);
     }
 
+    /// Note whether the bridge can reach a lamp or sensor.
+    pub fn set_reachable(&mut self, device_id: &str, reachable: bool) {
+        if reachable {
+            self.unreachable.remove(device_id);
+        } else {
+            self.unreachable.insert(device_id.to_string());
+        }
+    }
+
+    /// A good read of a bridge says again which of its devices are there.
+    pub fn forget_reachability(&mut self, bridge_device_id: &str) {
+        self.unreachable
+            .retain(|id| !crate::hue::ids::belongs_to_bridge(id, bridge_device_id));
+    }
+
+    /// Whether the bridge last said it cannot reach this lamp or sensor.
+    pub fn is_unreachable(&self, device_id: &str) -> bool {
+        self.unreachable.contains(device_id)
+    }
+
     /// Whether a bridge is marked as not answering.
     pub fn bridge_is_offline(&self, device_id: &str) -> bool {
         self.by_device_id.get(device_id).is_some_and(|s| !s.online)
+    }
+
+    /// Something said of the bridge put it back online in homeCore: its next
+    /// failure is news again.
+    pub fn forget_bridge_offline(&mut self, device_id: &str) {
+        if let Some(s) = self.by_device_id.get_mut(device_id) {
+            s.online = true;
+        }
     }
 
     /// Mark a bridge as not answering. True when that is news: it was
@@ -301,8 +340,20 @@ impl HueRegistry {
                 mirek_range: RegisteredLight::mirek_range_of(light),
             },
         );
+        let said = format!(
+            "{}|{}|{:?}|{}|{}",
+            light.supports_dimming,
+            light.supports_color_xy,
+            light.signal_values,
+            light.dynamic_status.is_some() || light.dynamic_speed.is_some(),
+            light.gradient_points_capable,
+        );
+        let schema_changed = self
+            .light_schema_said
+            .insert(light.device_id.clone(), said.clone())
+            .is_some_and(|before| before != said);
         let now = &self.lights_by_device_id[&light.device_id];
-        self.republishing || before.as_ref() != Some(now)
+        self.republishing || schema_changed || before.as_ref() != Some(now)
     }
 
     pub fn get_light_binding(&self, device_id: &str) -> Option<&RegisteredLight> {
@@ -333,6 +384,7 @@ impl HueRegistry {
                 bridge_id: group.bridge_id.clone(),
                 group_rid: group.resource_id.clone(),
                 owner_rid: group.owner_rid.clone(),
+                kind: group.group_kind.clone(),
             },
         );
         !existed || self.republishing
@@ -359,8 +411,13 @@ impl HueRegistry {
     }
 
     pub fn ensure_scene(&mut self, scene: &HueScene) -> bool {
-        if !self.republishing && self.scenes_by_device_id.contains_key(&scene.device_id) {
-            return false;
+        if !self.republishing {
+            if let Some(known) = self.scenes_by_device_id.get_mut(&scene.device_id) {
+                // Moved to another room, or made smart: what commands check.
+                known.group_rid = scene.group_rid.clone();
+                known.smart = scene.smart;
+                return false;
+            }
         }
         self.scenes_by_device_id.insert(
             scene.device_id.clone(),
@@ -369,6 +426,7 @@ impl HueRegistry {
                 scene_rid: scene.resource_id.clone(),
                 reports_status: scene.active.is_some(),
                 smart: scene.smart,
+                group_rid: scene.group_rid.clone(),
             },
         );
         true
@@ -400,6 +458,26 @@ impl HueRegistry {
         self.scenes_by_device_id
             .get(device_id)
             .map(|b| b.scene_rid.clone())
+    }
+
+    /// One of this bridge's scenes, by its homeCore device id or its Hue id.
+    pub fn scene_on_bridge(&self, bridge_id: &str, id: &str) -> Option<RegisteredScene> {
+        self.scenes_by_device_id
+            .get(id)
+            .or_else(|| {
+                self.scenes_by_device_id
+                    .values()
+                    .find(|s| s.scene_rid == id)
+            })
+            .filter(|s| s.bridge_id.eq_ignore_ascii_case(bridge_id))
+            .cloned()
+    }
+
+    /// Whether another bridge has a scene by this id.
+    pub fn scene_known_elsewhere(&self, bridge_id: &str, id: &str) -> bool {
+        self.scenes_by_device_id.iter().any(|(d, s)| {
+            (d == id || s.scene_rid == id) && !s.bridge_id.eq_ignore_ascii_case(bridge_id)
+        })
     }
 
     pub fn scene_count(&self) -> usize {
@@ -569,6 +647,25 @@ impl HueRegistry {
     /// that failed) makes the next read say them all again.
     pub fn read_under_way(&mut self, bridge_id: &str) {
         self.republish.insert(bridge_id.to_ascii_lowercase());
+        self.failed_reads.remove(&bridge_id.to_ascii_lowercase());
+    }
+
+    /// How many reads of a bridge have failed in a row.
+    pub fn failed_read_count(&self, bridge_id: &str) -> u32 {
+        self.failed_reads
+            .get(&bridge_id.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// A read failed: how many have now, in a row.
+    pub fn read_failed(&mut self, bridge_id: &str) -> u32 {
+        let n = self
+            .failed_reads
+            .entry(bridge_id.to_ascii_lowercase())
+            .or_default();
+        *n += 1;
+        *n
     }
 
     /// Every device of `bridge_id` has been said.
@@ -805,6 +902,15 @@ impl HueRegistry {
         for id in &removed {
             self.forget_said(id);
         }
+        // What was said of them goes too: a re-paired bridge's lamps got the
+        // last command's fields back, and its devices started "offline".
+        let theirs = |id: &str| {
+            removed.contains(id) || crate::hue::ids::belongs_to_bridge(id, bridge_device_id)
+        };
+        self.command_results.retain(|id, _| !theirs(id));
+        self.unreachable.retain(|id| !theirs(id));
+        self.light_schema_said.retain(|id, _| !theirs(id));
+        self.failed_reads.remove(&bridge_id.to_ascii_lowercase());
         self.rooms.retain(|b, _| !matches(b));
         self.button_labels.retain(|b, _| !matches(b));
 

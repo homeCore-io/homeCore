@@ -201,6 +201,9 @@ pub fn parse_homecore_command(payload: Value) -> PluginCommand {
         }
         if action == "brightness_step" {
             return match payload.get("brightness_step").and_then(Value::as_f64) {
+                Some(0.0) => {
+                    PluginCommand::Invalid("a brightness step of 0 changes nothing".to_string())
+                }
                 Some(step) => PluginCommand::SetLightState(LightCommand {
                     brightness_step: Some(step.clamp(-100.0, 100.0)),
                     transition_ms: transition_ms(&payload),
@@ -360,7 +363,11 @@ pub fn parse_homecore_command(payload: Value) -> PluginCommand {
         found_light_field = true;
     }
 
-    if let Some(step) = payload.get("brightness_step").and_then(Value::as_f64) {
+    if let Some(step) = payload
+        .get("brightness_step")
+        .and_then(Value::as_f64)
+        .filter(|s| *s != 0.0)
+    {
         light.brightness_step = Some(step.clamp(-100.0, 100.0));
         found_light_field = true;
     }
@@ -415,6 +422,16 @@ pub fn parse_homecore_command(payload: Value) -> PluginCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_brightness_step_of_nothing_says_so() {
+        let cmd =
+            parse_homecore_command(json!({ "action": "brightness_step", "brightness_step": 0 }));
+        assert!(
+            matches!(cmd, PluginCommand::Invalid(ref why) if why.contains("changes nothing")),
+            "{cmd:?}"
+        );
+    }
     use serde_json::json;
 
     #[test]

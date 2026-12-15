@@ -81,18 +81,54 @@ fn is_own_with(publisher: &DevicePublisher, device_id: &str) -> bool {
         .is_some_and(|id| id == device_id)
 }
 
-/// Whether a device id is a bridge's, or one of its resources' (the bridge
-/// given by its own device id).
-pub fn belongs_to_bridge(device_id: &str, bridge_device_id: &str) -> bool {
+/// Bridges this plugin knows, by device id: a device belongs to the one
+/// whose id is the longest that fits it.
+static KNOWN_BRIDGES: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+/// Note a bridge, so a device of another whose id starts with this one's
+/// (`hue_lan` beside `hue`, ids made from an address) is not taken for its.
+pub fn know_bridge(bridge_device_id: &str) {
+    if bridge_device_id.is_empty() {
+        return;
+    }
+    let mut known = KNOWN_BRIDGES.write().unwrap_or_else(|p| p.into_inner());
+    if !known.iter().any(|b| b == bridge_device_id) {
+        known.push(bridge_device_id.to_string());
+    }
+}
+
+fn fits(device_id: &str, bridge_device_id: &str) -> bool {
     !bridge_device_id.is_empty()
         && device_id
             .strip_prefix(bridge_device_id)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
 }
 
+/// Whether a device id is a bridge's, or one of its resources' (the bridge
+/// given by its own device id), and not a known bridge's with a longer id.
+pub fn belongs_to_bridge(device_id: &str, bridge_device_id: &str) -> bool {
+    fits(device_id, bridge_device_id)
+        && !KNOWN_BRIDGES
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|b| b.len() > bridge_device_id.len() && fits(device_id, b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bridge without an id gets one from its address; one at `hue` and
+    /// one at `hue.lan` (`hue_lan`) must not take each other's devices.
+    #[test]
+    fn a_device_is_its_longest_matching_bridges() {
+        know_bridge("hue.hue");
+        know_bridge("hue.hue_lan");
+        assert!(belongs_to_bridge("hue.hue_lan_l1", "hue.hue_lan"));
+        assert!(!belongs_to_bridge("hue.hue_lan_l1", "hue.hue"));
+        assert!(belongs_to_bridge("hue.hue_l1", "hue.hue"));
+    }
 
     const BRIDGE: &str = "001788fffe6841b3";
 

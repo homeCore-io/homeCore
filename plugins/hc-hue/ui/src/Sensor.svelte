@@ -9,7 +9,7 @@
      a remote's buttons and how each was last pressed, a door sensor. -->
 <script>
 	import { untrack } from 'svelte';
-	import { adopt, ago, batteryLow, motionToday, num } from './lib/hue.js';
+	import { adopt, ago, batteryLow, lastPresses, motionToday, num } from './lib/hue.js';
 	import { follow, temperature } from './lib/units.svelte.js';
 
 	let { host: hc, deviceId } = $props();
@@ -30,20 +30,29 @@
 	let live = $state([]);
 	let wasMoving;
 	let presses = $state([]);
+	let livePresses = $state([]);
+	let pressSeen;
 	$effect(() => {
 		if (!hc || !deviceId) return;
+		// The panel reused for another device: nothing of the last one's stays,
+		// and a reply about it that comes late is dropped.
+		const id = deviceId;
 		live = [];
+		fetched = [];
+		presses = [];
+		livePresses = [];
 		wasMoving = undefined;
+		pressSeen = undefined;
 		const midnight = new Date();
 		midnight.setHours(0, 0, 0, 0);
 		if (kind === 'motion_sensor')
-			void hc.devices
-				.history(deviceId, 'motion', { from: midnight.toISOString(), limit: 2000 })
-				.then((r) => (fetched = r.ok ? r.data.filter((p) => p.value === true) : []));
+			void hc.devices.history(id, 'motion', { from: midnight.toISOString(), limit: 2000 }).then((r) => {
+				if (id === deviceId) fetched = r.ok ? r.data.filter((p) => p.value === true) : [];
+			});
 		if (kind === 'button')
-			void hc.devices
-				.history(deviceId, 'last_press', { from: new Date(Date.now() - 7 * 86400_000).toISOString(), limit: 500 })
-				.then((r) => (presses = r.ok ? r.data : []));
+			void hc.devices.history(id, 'last_press', { from: new Date(Date.now() - 7 * 86400_000).toISOString(), limit: 500 }).then((r) => {
+				if (id === deviceId) presses = r.ok ? r.data : [];
+			});
 	});
 	// Motion since the panel opened, from its live state: each time it
 	// starts, without reading history again.
@@ -52,6 +61,17 @@
 		if (wasMoving === false && moving) live = [...untrack(() => live), { at: new Date().toISOString(), value: true }];
 		wasMoving = moving;
 	});
+	// A remote's presses since the panel opened, the same way: each new
+	// `last_press` (or the same press again, a new `button_event` or time).
+	// Only the latest press is in its state, so a button pressed and then
+	// another kept only the second, and the first's row stayed as history
+	// had it until the panel was opened again.
+	$effect(() => {
+		const key = a.last_press ? `${a.last_press}|${a.button_event ?? ''}|${a.last_pressed_at ?? ''}` : '';
+		if (pressSeen !== undefined && key && key !== pressSeen)
+			livePresses = [...untrack(() => livePresses), { at: a.last_pressed_at ?? new Date().toISOString(), value: a.last_press }];
+		pressSeen = key;
+	});
 	// A clock for "… ago" and the day's line, which move on with nothing new.
 	let now = $state(new Date());
 	$effect(() => {
@@ -59,30 +79,33 @@
 		return () => clearInterval(t);
 	});
 	const motions = $derived(motionToday(fetched, live, now));
+	const times = $derived(motions.length === 1 ? '1 time' : `${motions.length} times`);
 	const dayFraction = (iso) => {
 		const d = new Date(iso);
 		return (d.getHours() * 60 + d.getMinutes()) / 1440;
 	};
 
 	const buttons = $derived(Array.isArray(a.buttons) ? a.buttons : []);
-	/** Each button's last press, newest first: from history, and now. */
-	const lastOf = $derived.by(() => {
-		const out = {};
-		const all = [...presses, ...(a.last_press ? [{ at: a.last_pressed_at ?? dev?.last_seen, value: a.last_press }] : [])];
-		for (const p of all) {
-			const v = String(p.value ?? '');
-			const b = buttons.find((name) => v.startsWith(`${name} `));
-			if (!b || v.endsWith(' down')) continue;
-			if (!out[b] || Date.parse(p.at) > Date.parse(out[b].at)) out[b] = { at: p.at, how: v.slice(b.length + 1) };
-		}
-		return out;
-	});
+	/** Each button's last press: from history, those seen since, and now. */
+	const lastOf = $derived(
+		lastPresses(buttons, presses, livePresses, a.last_press ? [{ at: a.last_pressed_at ?? dev?.last_seen, value: a.last_press }] : [])
+	);
 
 	let error = $state('');
+	// Another device's panel says nothing of the last one's failure.
+	let shown;
+	$effect.pre(() => {
+		const id = deviceId;
+		untrack(() => {
+			if (shown !== undefined && id !== shown) error = '';
+			shown = id;
+		});
+	});
 	async function send(body) {
+		const sensor = deviceId;
 		error = '';
-		const r = await hc.command(deviceId, body);
-		if (!r.ok) error = r.error;
+		const r = await hc.command(sensor, body);
+		if (deviceId === sensor && !r.ok) error = r.error;
 	}
 
 	const battery = $derived(num(a.battery_pct));
@@ -103,7 +126,7 @@
 	<div class="panel">
 		<header class="titles">
 			<span class="hc-quiet"
-				>{[dev.room, battery !== undefined ? `battery ${Math.round(battery)} %${low ? ' — replace soon' : ''}` : '', dev.available ? '' : 'not answering']
+				>{[dev.room, battery !== undefined ? `battery ${Math.round(battery)} %${low ? ', replace soon' : ''}` : '', dev.available ? '' : 'not answering']
 					.filter(Boolean)
 					.join(' · ')}</span
 			>
@@ -116,7 +139,7 @@
 					<div class="tile" class:now={a.motion === true}>
 						<span class="hc-label">Motion</span>
 						<b class="hc-num">{a.motion === true ? 'Now' : 'None'}</b>
-						<span class="hc-quiet">{a.motion === true ? 'right now' : `last ${ago(motions.at(-1)?.at) || 'not today'}`}</span>
+						<span class="hc-quiet">{a.motion === true ? 'right now' : motions.length ? `last ${ago(motions.at(-1).at, now)}` : 'none since midnight'}</span>
 					</div>
 					{#if temp}
 						<div class="tile">
@@ -133,8 +156,8 @@
 						</div>
 					{/if}
 				</div>
-				<div class="hc-head"><span class="hc-label">Motion today</span><span class="hc-num">{motions.length} times</span></div>
-				<div class="day" aria-label={`Motion ${motions.length} times today`}>
+				<div class="hc-head"><span class="hc-label">Motion today</span><span class="hc-num">{times}</span></div>
+				<div class="day" aria-label={`Motion ${times} today`}>
 					{#each motions as m, i (i)}<span style:left={`${dayFraction(m.at) * 100}%`}></span>{/each}
 					<i style:left={`${dayFraction(now.toISOString()) * 100}%`}></i>
 				</div>
@@ -147,27 +170,27 @@
 					<div class="hc-head">
 						<span>Sensitivity</span>
 						<span class="hc-row"
-							>{#each sens as label, i (i)}<button class="hc-pill" class:go={a.motion_sensitivity === i} onclick={() => send({ motion_sensitivity: i })}>{label}</button>{/each}</span
+							>{#each sens as label, i (i)}<button class="hc-pill" class:go={a.motion_sensitivity === i} aria-pressed={a.motion_sensitivity === i} onclick={() => send({ motion_sensitivity: i })}>{label}</button>{/each}</span
 						>
 					</div>
 				{/if}
 				<div class="hc-head">
 					<span>Motion sensing</span>
 					<span class="hc-row">
-						<button class="hc-pill" class:go={a.enabled !== false} onclick={() => send({ enabled: true })}>On</button>
-						<button class="hc-pill" class:go={a.enabled === false} onclick={() => send({ enabled: false })}>Paused</button>
+						<button class="hc-pill" class:go={a.enabled !== false} aria-pressed={a.enabled !== false} onclick={() => send({ enabled: true })}>On</button>
+						<button class="hc-pill" class:go={a.enabled === false} aria-pressed={a.enabled === false} onclick={() => send({ enabled: false })}>Paused</button>
 					</span>
 				</div>
 				<p class="hc-quiet">Pausing stops its motion, temperature and light level together, as the Hue app does.</p>
 			</section>
 		{:else if kind === 'button'}
 			<section class="hc-card">
-				<div class="hc-head"><h3>Its buttons</h3><span class="hc-quiet">{a.last_pressed_at ? `last pressed ${ago(a.last_pressed_at)}` : ''}</span></div>
+				<div class="hc-head"><h3>Its buttons</h3><span class="hc-quiet">{a.last_pressed_at ? `last pressed ${ago(a.last_pressed_at, now)}` : ''}</span></div>
 				<div class="buttons">
 					{#each buttons as b (b)}
 						<div class="btn" class:last={a.last_button === b}>
 							<b>{b}</b>
-							<span class="hc-quiet">{lastOf[b] ? `${lastOf[b].how} · ${ago(lastOf[b].at)}` : '—'}</span>
+							<span class="hc-quiet">{lastOf[b] ? `${lastOf[b].how} · ${ago(lastOf[b].at, now)}` : '—'}</span>
 						</div>
 					{/each}
 				</div>

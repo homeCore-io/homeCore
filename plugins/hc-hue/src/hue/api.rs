@@ -357,6 +357,10 @@ pub struct HueApiClient {
 
 impl HueApiClient {
     pub fn new(target: BridgeTarget) -> Self {
+        // A probe (no id yet) is no bridge to know.
+        if !target.bridge_id.is_empty() {
+            super::ids::know_bridge(&target.device_id());
+        }
         let app_key = Arc::new(RwLock::new(target.app_key.clone()));
         let client = Client::builder()
             .timeout(Duration::from_secs(8))
@@ -423,13 +427,21 @@ impl HueApiClient {
         self.current_app_key().is_some()
     }
 
-    fn current_app_key(&self) -> Option<String> {
+    pub(crate) fn current_app_key(&self) -> Option<String> {
         self.app_key.read().ok().and_then(|v| v.clone())
     }
 
     /// Adopt a newly-learned app key. The key lives behind a lock precisely so
     /// a running client can be authorized in place — pairing a bridge that was
     /// already discovered (unpaired) must take effect now, not on next restart.
+    /// The same bridge at another address: its key, pacing and what its
+    /// lights take are shared with this one.
+    pub(crate) fn moved_to(&self, host: &str) -> Self {
+        let mut moved = self.clone();
+        moved.target.host = host.to_string();
+        moved
+    }
+
     pub(crate) fn set_app_key(&self, app_key: String) {
         if let Ok(mut slot) = self.app_key.write() {
             *slot = Some(app_key);
@@ -792,10 +804,17 @@ impl HueApiClient {
                     .and_then(|d| d.get("status"))
                     .and_then(|v| v.as_str())
                     .map(str::to_string),
+                // A running effect's own speed where the bridge says it
+                // (effects_v2), else the older dynamics' one: a lamp in a
+                // candle read 0 whatever speed it was set to.
                 dynamic_speed: item
-                    .get("dynamics")
-                    .and_then(|d| d.get("speed"))
-                    .and_then(|v| v.as_f64()),
+                    .pointer("/effects_v2/status/parameters/speed")
+                    .and_then(|v| v.as_f64())
+                    .or_else(|| {
+                        item.get("dynamics")
+                            .and_then(|d| d.get("speed"))
+                            .and_then(|v| v.as_f64())
+                    }),
                 gradient_points: gradient
                     .and_then(|g| g.get("points"))
                     .and_then(|v| v.as_array())
@@ -1213,6 +1232,7 @@ impl HueApiClient {
                         s.get("group").and_then(|g| g.get("rid")).and_then(|v| v.as_str()) == Some(rid)
                     }).count(),
                     "device_id": grouped.map(|g| self.target.resource_device_id(g)),
+                    "grouped_light_id": grouped,
                 }));
             }
         }
@@ -1420,16 +1440,23 @@ impl HueApiClient {
             let Some(app_key) = self.current_app_key() else {
                 bail!("cannot start eventstream without app_key configured");
             };
-            let connected = match client
-                .get(&url)
-                .header("hue-application-key", &app_key)
-                .header("Accept", "text/event-stream")
-                .send()
-                .await
+            // Its answer's headers within a while: a bridge that takes the
+            // connection and then says nothing left this waiting for good,
+            // with no "down" said and no retry.
+            let connected = match tokio::time::timeout(
+                Duration::from_secs(15),
+                client
+                    .get(&url)
+                    .header("hue-application-key", &app_key)
+                    .header("Accept", "text/event-stream")
+                    .send(),
+            )
+            .await
             {
-                Ok(r) if r.status().is_success() => Ok(r),
-                Ok(r) => Err(format!("the bridge answered {}", r.status())),
-                Err(e) => Err(format!("{:#}", anyhow::Error::from(e))),
+                Ok(Ok(r)) if r.status().is_success() => Ok(r),
+                Ok(Ok(r)) => Err(format!("the bridge answered {}", r.status())),
+                Ok(Err(e)) => Err(format!("{:#}", anyhow::Error::from(e))),
+                Err(_) => Err("the bridge did not answer within 15 s".to_string()),
             };
             let response = match connected {
                 Ok(r) => r,
@@ -1546,11 +1573,7 @@ impl HueApiClient {
 
         match resource_type {
             "motion" | "grouped_motion" => {
-                if let Some(v) = item
-                    .get("motion")
-                    .and_then(|m| m.get("motion"))
-                    .and_then(|v| v.as_bool())
-                {
+                if let Some(v) = motion_seen(item) {
                     out.insert("motion".to_string(), json!(v));
                 }
                 if let Some(v) = motion_valid(item) {
@@ -1699,11 +1722,12 @@ impl HueApiClient {
                 {
                     out.insert("entertainment_active".to_string(), json!(v));
                 }
-                if let Some(v) = item
-                    .get("status")
-                    .and_then(|s| s.get("status"))
-                    .and_then(|v| v.as_str())
-                {
+                // CLIP v2 says `status: "active" | "inactive"`; older shapes
+                // nested it.
+                if let Some(v) = item.get("status").and_then(|s| {
+                    s.as_str()
+                        .or_else(|| s.get("status").and_then(|v| v.as_str()))
+                }) {
                     out.insert("entertainment_status".to_string(), json!(v));
                 }
                 if let Some(v) = item.get("configuration_type").and_then(|v| v.as_str()) {
@@ -1752,8 +1776,25 @@ impl HueApiClient {
             _ => {}
         }
 
-        if out.is_empty() {
-            // Fallback to raw payload for forward compatibility if the shape differs.
+        // A kind it knows says only what it read (a button never pressed has
+        // nothing yet; its raw owner, metadata and ids were published as
+        // readings). An unknown kind keeps the raw payload.
+        let known = matches!(
+            resource_type,
+            "motion"
+                | "grouped_motion"
+                | "temperature"
+                | "light_level"
+                | "grouped_light_level"
+                | "contact"
+                | "device_power"
+                | "zigbee_connectivity"
+                | "button"
+                | "relative_rotary"
+                | "entertainment_configuration"
+                | "bridge_home"
+        );
+        if out.is_empty() && !known {
             if let Some(obj) = item.as_object() {
                 return serde_json::Value::Object(obj.clone());
             }
@@ -1811,7 +1852,13 @@ async fn bridge_accepted(response: reqwest::Response, prefix: &str) -> Result<()
         Err(e) => format!("(unreadable: {e})"),
     };
     if !status.is_success() {
-        bail!("{prefix}status={status} body={text}");
+        // Its own words, not its JSON: this is what a person reads. The whole
+        // answer goes to the debug log.
+        debug!(%status, body = %text, "The Hue bridge refused a write");
+        match refusal_in(&text) {
+            Some(why) => bail!("{prefix}the bridge refused it: {why}"),
+            None => bail!("{prefix}the bridge answered {status}"),
+        }
     }
     if let Some(why) = refusal_in(&text) {
         bail!("{prefix}the bridge answered {status} but reported: {why}");
@@ -1930,6 +1977,11 @@ fn extract_temperature_c(item: &serde_json::Value) -> Option<f64> {
             item.get("temperature")
                 .and_then(|obj| obj.get("temperature"))
                 .and_then(|v| v.as_f64())
+        })
+        // The newer report, for firmware that sends only it.
+        .or_else(|| {
+            item.pointer("/temperature/temperature_report/temperature")
+                .and_then(|v| v.as_f64())
         })?;
 
     // Hue payloads may report centi-degrees (e.g. 2150 == 21.50 C).
@@ -1954,6 +2006,20 @@ fn extract_light_level_raw(item: &serde_json::Value) -> Option<f64> {
             item.get("light")
                 .and_then(|obj| obj.get("light_level"))
                 .and_then(|v| v.as_f64())
+        })
+        .or_else(|| {
+            item.pointer("/light/light_level_report/light_level")
+                .and_then(|v| v.as_f64())
+        })
+}
+
+/// Whether a motion sensor sees motion: the older field, else the report.
+pub(crate) fn motion_seen(item: &serde_json::Value) -> Option<bool> {
+    item.pointer("/motion/motion")
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            item.pointer("/motion/motion_report/motion")
+                .and_then(|v| v.as_bool())
         })
 }
 
@@ -2910,6 +2976,21 @@ mod tests {
         // A room never takes an effect.
         let group = Value::Object(light_body(&candle, None));
         assert!(group.get("effects").is_none() && group.get("effects_v2").is_none());
+    }
+
+    /// A lamp running an effect reports the effect's own speed, not the
+    /// older dynamics' 0.
+    #[test]
+    fn a_running_effects_speed_is_read() {
+        let client = test_client();
+        let r = Resources::from_body(&json!({ "errors": [], "data": [
+            { "id": "c1", "type": "light", "on": { "on": true },
+              "dynamics": { "speed": 0.0, "status": "none" },
+              "effects_v2": { "action": { "effect_values": ["no_effect", "candle"] },
+                              "status": { "effect": "candle", "parameters": { "speed": 0.9 } } } }
+        ]}));
+        let lights = client.lights(&r);
+        assert_eq!(lights[0].dynamic_speed, Some(0.9));
     }
 
     /// Reading the lights keeps what each takes on the client and its clones.

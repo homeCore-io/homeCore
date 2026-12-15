@@ -271,13 +271,20 @@ pub fn light_state(light: &HueLight) -> Value {
     if !light.effect_values.is_empty() {
         state["effect_values"] = json!(light.effect_values);
     }
+    // The flashes it can do, beside its effects: the step editor offers
+    // only these (the signal action declares the same).
+    if !light.signal_values.is_empty() {
+        state["signal_values"] = json!(light.signal_values);
+    }
     if let Some(status) = &light.dynamic_status {
         state["dynamic_status"] = json!(status);
     }
     if let Some(speed) = light.dynamic_speed {
         state["dynamic_speed"] = json!(speed);
     }
-    if !light.gradient_points.is_empty() {
+    // Fewer than a gradient takes is no gradient: the event path removes it,
+    // so the read must not put it back.
+    if light.gradient_points.len() >= crate::hue::api::MIN_GRADIENT_POINTS {
         let points = light
             .gradient_points
             .iter()
@@ -367,7 +374,8 @@ pub fn light_schema(light: &HueLight) -> DeviceSchema {
                 writable: true,
                 display_name: Some("Brightness".into()),
                 unit: Some("%".into()),
-                min: Some(1.0),
+                // 0 is off, as the capabilities and the command say.
+                min: Some(0.0),
                 max: Some(100.0),
                 step: Some(1.0),
                 ..Default::default()
@@ -745,6 +753,11 @@ pub fn light_capabilities(light: &HueLight) -> Value {
             json!({ "type": "number", "minimum": -100.0, "maximum": 100.0 }),
         );
     }
+    // How long a change takes, as rooms say it.
+    caps.insert(
+        "transition_ms".to_string(),
+        json!({ "type": "integer", "minimum": 0 }),
+    );
 
     if light.supports_color_temp {
         let max_k = kelvin_from_mirek(light.mirek_min.filter(|m| *m > 0).unwrap_or(153));
@@ -799,7 +812,11 @@ pub fn light_capabilities(light: &HueLight) -> Value {
     }
 
     if light.supports_identify {
-        caps.insert("identify".to_string(), json!({ "type": "boolean" }));
+        // A blink to find it: only `true` does anything.
+        caps.insert(
+            "identify".to_string(),
+            json!({ "type": "boolean", "enum": [true] }),
+        );
     }
 
     Value::Object(caps)
@@ -1206,11 +1223,11 @@ pub fn aux_capabilities(aux: &HueAuxDevice) -> Value {
             "enabled": { "type": "boolean" },
             "motion_sensitivity": { "type": "integer", "minimum": 0, "maximum": sensitivity_max }
         })),
+        // A room's: what its sensors report together. It takes no settings
+        // (the bridge refuses them), so it declares none.
         "grouped_motion" => Some(json!({
             "motion": { "type": "boolean" },
             "motion_valid": { "type": "boolean" },
-            "enabled": { "type": "boolean" },
-            "motion_sensitivity": { "type": "integer", "minimum": 0, "maximum": sensitivity_max },
             "temperature": { "type": "number", "unit": "°C" },
             "temperature_valid": { "type": "boolean" },
             "illuminance": { "type": "number", "minimum": 0.0, "unit": "lux" },
@@ -1221,10 +1238,14 @@ pub fn aux_capabilities(aux: &HueAuxDevice) -> Value {
             "temperature_valid": { "type": "boolean" },
             "enabled": { "type": "boolean" }
         })),
-        "light_level" | "grouped_light_level" => Some(json!({
+        "light_level" => Some(json!({
             "illuminance": { "type": "number", "minimum": 0.0, "unit": "lux" },
             "illuminance_valid": { "type": "boolean" },
             "enabled": { "type": "boolean" }
+        })),
+        "grouped_light_level" => Some(json!({
+            "illuminance": { "type": "number", "minimum": 0.0, "unit": "lux" },
+            "illuminance_valid": { "type": "boolean" }
         })),
         "contact" => Some(json!({
             "open": { "type": "boolean" },
@@ -1251,7 +1272,7 @@ pub fn aux_capabilities(aux: &HueAuxDevice) -> Value {
         })),
         "entertainment_configuration" => Some(json!({
             "entertainment_active": { "type": "boolean" },
-            "entertainment_status": { "type": "string", "enum": ["idle", "streaming", "interrupted", "unavailable"] },
+            "entertainment_status": { "type": "string", "enum": ["active", "inactive"] },
             "entertainment_type": { "type": "string" },
             "entertainment_name": { "type": "string" },
             "entertainment_owner": { "type": "string" },

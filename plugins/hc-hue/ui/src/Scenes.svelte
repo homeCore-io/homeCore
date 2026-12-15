@@ -9,7 +9,7 @@
      tap, and all their lights off. Set up in its settings. -->
 <script>
 	import Scenes from './lib/SceneTiles.svelte';
-	import { adopt, groupsOf, offTargets, pickedScenes, runningIn, scenesOf } from './lib/hue.js';
+	import { adopt, cardRooms, groupsOf, offTargets, pickedScenes, runningIn, scenesOf } from './lib/hue.js';
 
 	let { host: hc, form = 'large', config = {} } = $props();
 	const me = $host();
@@ -19,10 +19,14 @@
 	$effect(() => hc?.devices.subscribe((list) => (devices = list)));
 
 	const groups = $derived(groupsOf(devices));
-	const chosen = $derived(
-		Array.isArray(config?.rooms) && config.rooms.length ? groups.filter((g) => config.rooms.includes(g.rid)) : groups.slice(0, 1)
-	);
+	const chosen = $derived(cardRooms(config, groups));
 	let only = $state(null);
+	// A room picked here that the card's settings no longer have (or the
+	// only one left, or a smaller card, where no chips show) is let go, so
+	// the card can't stick on no scenes.
+	$effect(() => {
+		if (only !== null && (form !== 'large' || chosen.length < 2 || !chosen.some((g) => g.rid === only))) only = null;
+	});
 	const showing = $derived(only ? chosen.filter((g) => g.rid === only) : chosen);
 	const picked = $derived(pickedScenes(config));
 	const scenes = $derived(
@@ -67,18 +71,18 @@
 		{#if chosen.length > 1 && form === 'large'}
 			<span class="hc-row">
 				{#each chosen as g (g.rid)}
-					<button class="hc-pill chip" class:go={only === g.rid} onclick={() => (only = only === g.rid ? null : g.rid)}>{g.name}</button>
+					<button class="hc-pill chip" class:go={only === g.rid} aria-pressed={only === g.rid} onclick={() => (only = only === g.rid ? null : g.rid)}>{g.name}</button>
 				{/each}
 			</span>
 		{/if}
 	</div>
 	{#if scenes.length}
-		<Scenes {hc} scenes={form === 'large' ? scenes.slice(0, 12) : scenes.slice(0, 4)} columns={cols} compact={form !== 'large'} where={chosen.length > 1 && !only} onerror={(e) => (error = e)} />
+		<Scenes {hc} scenes={form === 'large' ? scenes.slice(0, 12) : scenes.slice(0, 4)} columns={cols} compact={form !== 'large'} where={chosen.length > 1 && !only} onstart={() => (error = '')} onerror={(e) => (error = e)} />
 	{:else}
 		{#if picked && !picked.length}
-			<p class="hc-quiet">No scenes chosen — tick some in this card's settings.</p>
+			<p class="hc-quiet">No scenes chosen. Tick some in this card's settings.</p>
 		{:else}
-			<p class="hc-quiet">No scenes yet — choose rooms in this card's settings.</p>
+			<p class="hc-quiet">No scenes yet. Choose rooms in this card's settings.</p>
 		{/if}
 	{/if}
 	{#if error}<p class="err" role="alert">{error}</p>{/if}

@@ -182,7 +182,7 @@ pub fn schema_for_state(state: &Map<String, Value>) -> DeviceSchema {
             .iter()
             .filter_map(Value::as_str)
             .flat_map(|b| {
-                ["pressed", "held", "released", "double-pressed"]
+                ["down", "pressed", "held", "released", "double-pressed"]
                     .map(|w| AttributeOption::new(format!("{b} {w}")))
             })
             .collect();

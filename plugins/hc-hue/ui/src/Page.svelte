@@ -5,7 +5,7 @@
      settings. -->
 <script>
 	import Pair from './lib/Pair.svelte';
-	import { adopt, batteryLow, num, refreshProblem, runStreaming } from './lib/hue.js';
+	import { adopt, batteryLow, configuredBridge, num, refreshProblem, roomsRead, roomSwitch, runStreaming } from './lib/hue.js';
 
 	let { host: hc } = $props();
 	const me = $host();
@@ -29,42 +29,80 @@
 	// Rooms and zones, published as devices or not, from the plugin.
 	let rooms = $state([]);
 	let config = $state(null);
-	async function load() {
-		const r = await hc.query('rooms');
-		if (r.ok) rooms = r.data.rooms ?? [];
-		else error = `Could not read the rooms: ${r.error}`;
+	const wait = (ms) => new Promise((go) => setTimeout(go, ms));
+	// `restarted`: the plugin was just restarted, and until its first sync it
+	// may not answer or list no rooms. Then the rooms are asked again a few
+	// times, and the old list kept meanwhile rather than blanked.
+	async function load(restarted = false) {
+		for (let tries = 0; ; tries++) {
+			const r = await hc.query('rooms');
+			const list = r.ok ? (r.data.rooms ?? []) : [];
+			// Each bridge lists its rooms once it has synced: a list missing a
+			// bridge the old one had is not finished yet.
+			const bridgesOf = (l) => new Set(l.map((x) => String(x.bridge_id ?? '').toLowerCase()));
+			const now = bridgesOf(list);
+			const partial = [...bridgesOf(rooms)].some((b) => !now.has(b));
+			if (restarted && tries < 5 && (!r.ok || partial)) {
+				await wait(2000);
+				continue;
+			}
+			// Still nothing at the last try: the old list stays, and nothing is
+			// said, since the plugin answered (`roomsRead`).
+			const read = roomsRead(r, rooms, restarted);
+			rooms = read.rooms;
+			if (read.error) error = read.error;
+			break;
+		}
 		if (admin) {
 			const c = await hc.config.get();
 			if (c.ok) config = c.data;
 			else error = `Could not read the settings: ${c.error}`;
 		}
 	}
+	// Read again once the person turns out to be an admin: the settings
+	// are read only for one, and switches built on none wiped the lists.
 	$effect(() => {
-		if (hc) void load();
+		if (hc && (admin || !admin)) void load();
 	});
 	const hue = $derived(config?.hue ?? {});
-	const slug = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
-	const selector = (r) => `${r.kind}:${slug(r.name)}`;
 	const published = (r) => r.device_id !== null && r.device_id !== undefined;
+	// The bridge a room is on, by the name homeCore gives it.
+	const bridgeLabel = (r) => {
+		const b = bridges.find((b) => b.attributes.bridge_id?.toLowerCase() === r.bridge_id?.toLowerCase());
+		return b ? hc.devices.label(b) : '';
+	};
 
+	// A switch being saved; every switch waits until the plugin has restarted
+	// and the page has read it again. A second flip before then built on the
+	// settings as they were and undid the first.
 	let saving = $state('');
 	let error = $state('');
 	async function setting(values, what) {
 		saving = what;
 		error = '';
-		const r = await hc.config.patch('hue', values);
-		if (r.ok) {
+		try {
+			const r = await hc.config.patch('hue', values);
+			if (!r.ok) {
+				error = r.error;
+				await load();
+				return;
+			}
+			// Saved: the page's copy says so at once, whatever the reload finds.
+			if (config) config = { ...config, hue: { ...(config.hue ?? {}), ...values } };
 			const back = await hc.config.restartPlugin();
 			if (!back.ok) error = back.error;
-		} else error = r.error;
-		saving = '';
-		setTimeout(load, 4000);
+			await wait(4000);
+			await load(true);
+		} catch (e) {
+			error = String(e?.message ?? e);
+		} finally {
+			saving = '';
+		}
 	}
 	function toggleRoom(r) {
-		const now = Array.isArray(hue.publish_grouped_lights_for) ? hue.publish_grouped_lights_for : [];
-		const sel = selector(r);
-		const next = published(r) ? now.filter((s) => s !== sel && slug(s.replace(/^(room|zone):/, '')) !== slug(r.name)) : [...now, sel];
-		setting({ publish_grouped_lights_for: next }, r.id);
+		const values = roomSwitch(hue, r, !published(r));
+		if (Object.keys(values).length) void setting(values, r.id);
+		else error = `Nothing in the plugin's settings names ${r.name} in a way this page can change. Look at publish_grouped_lights_for and skip_grouped_lights_for.`;
 	}
 
 	let refreshing = $state(false);
@@ -80,27 +118,67 @@
 		void load();
 	}
 
-	// One bridge read again; a bridge that did not answer says so here.
-	let refreshingBridge = $state('');
+	// One bridge read again; a bridge that did not answer says so in its own
+	// row. Each bridge refreshes and fails on its own: another starting
+	// neither wipes its message nor frees its button.
+	let refreshingBridges = $state({});
+	let bridgeErrors = $state({});
 	async function refreshBridge(b) {
-		refreshingBridge = b.device_id;
-		error = '';
-		const r = await hc.command(b.device_id, { action: 'refresh' });
-		if (!r.ok) error = `Could not refresh ${hc.devices.label(b)}: ${r.error}`;
-		refreshingBridge = '';
+		const id = b.device_id;
+		refreshingBridges[id] = true;
+		delete bridgeErrors[id];
+		const r = await hc.command(id, { action: 'refresh' });
+		if (!r.ok) bridgeErrors[id] = `Could not refresh ${hc.devices.label(b)}: ${r.error}`;
+		delete refreshingBridges[id];
 	}
 
+	// A bridge being removed: its button says so and takes no second click
+	// (a second run found the bridge already gone and said it failed).
+	let removing = $state({});
 	async function remove(b) {
-		const ok = await hc.ui.confirm({
-			title: `Remove ${hc.devices.label(b)}?`,
-			body: 'Its lights, rooms, scenes and sensors leave homeCore. Automations that use them stop working. You can add the bridge again later.',
-			go: 'Remove',
-			danger: true
-		});
-		if (!ok) return;
-		error = '';
-		const r = await runStreaming(hc, 'unpair_bridge', { bridge_id: b.attributes.bridge_id });
-		if (!r.ok) error = `Could not remove ${hc.devices.label(b)}: ${r.error}`;
+		const id = b.device_id;
+		if (removing[id]) return;
+		removing[id] = true;
+		try {
+			const ok = await hc.ui.confirm({
+				title: `Remove ${hc.devices.label(b)}?`,
+				body: 'Its lights, rooms, scenes and sensors leave homeCore. Automations that use them stop working. You can add the bridge again later.',
+				go: 'Remove',
+				danger: true
+			});
+			if (!ok) return;
+			error = '';
+			const name = hc.devices.label(b);
+			const r = await runStreaming(hc, 'unpair_bridge', { bridge_id: b.attributes.bridge_id });
+			if (!r.ok) {
+				error = `Could not remove ${name}: ${r.error}`;
+				return;
+			}
+			// The plugin forgets the bridge and its key; the settings are
+			// homeCore's, and a bridge listed in them is connected to again at
+			// the next start. An app with `host.config.replaceTables` takes the
+			// row out of `[[bridges]]`: the others go back exactly as read, so
+			// their keys (kept hidden as `__redacted__`) stay. An older app, or
+			// one that fails, says where to take it out.
+			if (configuredBridge(config?.bridges, b.attributes) >= 0) {
+				const listed = `${name} is removed, but it is still listed under Static bridges in the plugin's settings, and comes back when the plugin restarts. Take it out there.`;
+				if (typeof hc.config.replaceTables !== 'function') error = listed;
+				else {
+					// The rows as homeCore has them now, not as the page last read them.
+					const now = await hc.config.get();
+					const list = now.ok ? now.data?.bridges : $state.snapshot(config?.bridges);
+					const at = configuredBridge(list, b.attributes);
+					if (at >= 0) {
+						const w = await hc.config.replaceTables('bridges', list.filter((_, i) => i !== at));
+						if (!w.ok)
+							error = `${name} is removed, but homeCore could not take it out of Static bridges in the plugin's settings (${w.error}), so it comes back when the plugin restarts. Take it out there.`;
+					}
+				}
+			}
+			await load();
+		} finally {
+			delete removing[id];
+		}
 	}
 
 	// A new address: the plugin checks it answers as the same bridge, keeps
@@ -127,7 +205,7 @@
 			.filter((d) => d.device_type !== 'bridge' && d.device_type !== 'scene')
 			.flatMap((d) => {
 				const out = [];
-				if (!d.available && d.device_type === 'light') out.push({ d, why: 'not answering — switched off at the wall?' });
+				if (!d.available && d.device_type === 'light') out.push({ d, why: 'not answering. Switched off at the wall?' });
 				const bat = num(d.attributes.battery_pct);
 				if (batteryLow(d, alerts)) out.push({ d, why: bat === undefined ? 'battery low' : `battery ${Math.round(bat)} %` });
 				if (d.attributes.update_state === 'ready_to_install') out.push({ d, why: 'an update is ready in the Hue app' });
@@ -203,12 +281,17 @@
 										: ''}</td
 								>
 								<td class="actions">
-									<button class="hc-pill" disabled={refreshingBridge === b.device_id} onclick={() => refreshBridge(b)}
-										>{refreshingBridge === b.device_id ? 'Refreshing…' : 'Refresh'}</button
+									<button class="hc-pill" disabled={!!refreshingBridges[b.device_id]} onclick={() => refreshBridge(b)}
+										>{refreshingBridges[b.device_id] ? 'Refreshing…' : 'Refresh'}</button
 									>
-									{#if admin}<button class="hc-pill danger" onclick={() => remove(b)}>Remove</button>{/if}
+									{#if admin}<button class="hc-pill danger" disabled={!!removing[b.device_id]} onclick={() => remove(b)}
+										>{removing[b.device_id] ? 'Removing…' : 'Remove'}</button
+									>{/if}
 								</td>
 							</tr>
+							{#if bridgeErrors[b.device_id]}
+								<tr><td colspan="5"><p class="err" role="alert">{bridgeErrors[b.device_id]}</p></td></tr>
+							{/if}
 						{/each}
 					</tbody>
 				</table>
@@ -233,7 +316,7 @@
 							<td
 								>{#if published(r)}<button class="link" onclick={() => hc.ui.openDevice(r.device_id)}>{r.name}</button>{:else}{r.name}{/if}
 								{#if r.kind === 'zone'}<span class="hc-quiet">zone</span>{/if}
-								{#if bridges.length > 1}<span class="hc-quiet">· {bridges.find((b) => b.attributes.bridge_id?.toLowerCase() === r.bridge_id?.toLowerCase())?.name ?? ''}</span>{/if}
+								{#if bridges.length > 1}<span class="hc-quiet">· {bridgeLabel(r)}</span>{/if}
 							</td>
 							<td class="hc-num">{r.lights} · {r.scenes}</td>
 							<td>
@@ -243,7 +326,7 @@
 									role="switch"
 									aria-checked={published(r)}
 									aria-label={`${r.name} as a device`}
-									disabled={!admin || saving !== ''}
+									disabled={!admin || saving !== '' || !config}
 									onclick={() => toggleRoom(r)}
 								></button>
 							</td>
@@ -258,7 +341,7 @@
 				<h2>Needs a look</h2>
 				{#each attention as x (`${x.d.device_id}:${x.why}`)}
 					<button class="warn" onclick={() => hc.ui.openDevice(x.d.device_id)}
-						><span class="hc-dot bad"></span><span><b>{hc.devices.label(x.d)}</b> — {x.why}</span></button
+						><span class="hc-dot bad"></span><span><b>{hc.devices.label(x.d)}</b>: {x.why}</span></button
 					>
 				{:else}
 					<p class="hc-quiet">Nothing. Every light answers, and no battery is low.</p>
@@ -293,7 +376,7 @@
 							role="switch"
 							aria-checked={!!hue.publish_entertainment_configurations}
 							aria-label="Show entertainment areas"
-							disabled={saving !== ''}
+							disabled={saving !== '' || !config}
 							onclick={() => setting({ publish_entertainment_configurations: !hue.publish_entertainment_configurations }, 'ent')}
 						></button>{hue.publish_entertainment_configurations ? 'shown as devices' : 'not shown'}</span
 					></span
@@ -307,7 +390,7 @@
 							role="switch"
 							aria-checked={hue.eventstream_enabled !== false}
 							aria-label="Live updates from the bridge"
-							disabled={saving !== ''}
+							disabled={saving !== '' || !config}
 							onclick={() => setting({ eventstream_enabled: hue.eventstream_enabled === false }, 'live')}
 						></button>{hue.eventstream_enabled === false ? `checked every ${hue.resync_interval_secs ?? 60} s` : 'on'}</span
 					></span

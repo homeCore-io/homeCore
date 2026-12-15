@@ -41,27 +41,56 @@
 	const onCount = $derived(members.filter((l) => l.attributes.on).length);
 	const lit = $derived(kind === 'motion_sensor' ? a.motion === true : !!a.on);
 	const bri = $derived(Math.round(num(a.brightness_pct) ?? 0));
+	// That scene by the name homeCore gives it: `scene` is its device, and
+	// `scene_name` only Hue's name, for a scene homeCore has not listed.
+	const showingScene = $derived.by(() => {
+		const s = a.scene ? devices.find((d) => d.device_id === a.scene) : undefined;
+		return s ? hc.devices.label(s) : (a.scene_name ?? '');
+	});
 
 	const stateLine = $derived.by(() => {
 		if (!dev) return '';
 		if (!dev.available) return 'Offline';
 		if (failed) return `Not switched: ${failed}`;
+		if (sceneFailed) return `Scene not applied: ${sceneFailed}`;
 		if (kind === 'motion_sensor') return a.motion ? 'Motion now' : 'No motion';
 		if (kind === 'group')
 			return onCount === 0 ? 'All off' : `${onCount} of ${members.length} on${running ? ` · ${hc.devices.label(running)}` : ''}`;
 		if (!a.on) return 'Off';
-		// The scene this light shows (the plugin's `scene_name`), not its room's:
-		// a light changed since its room's scene came on shows none.
-		return `${bri}%${form === 'large' && a.scene_name ? ` · ${a.scene_name}` : ''}`;
+		// The scene this light shows, not its room's: a light changed since its
+		// room's scene came on shows none.
+		return `${bri}%${form === 'large' && showingScene ? ` · ${showingScene}` : ''}`;
 	});
 
 	const open = () => dev && hc.ui.openDevice(dev.device_id);
 	// A switch that did not switch says so on the card, until the next try.
 	let failed = $state('');
+	// An answer for a device the card no longer shows says nothing on it.
 	async function toggle() {
-		const r = await hc.command(deviceId, { on: !a.on });
-		failed = r.ok ? '' : r.error || 'did not switch';
+		const to = deviceId;
+		sceneFailed = '';
+		const r = await hc.command(to, { on: !a.on });
+		if (to === deviceId) failed = r.ok ? '' : r.error || 'did not switch';
 	}
+	const sceneError = (to) => (e) => {
+		if (to === deviceId) sceneFailed = e || 'the bridge refused it';
+	};
+	// A scene tapped that the bridge refused, said the same way, until the
+	// next try or another scene comes on.
+	let sceneFailed = $state('');
+	// By id: the device itself is a new object at every update of any Hue
+	// device, which cleared the message within a second or two.
+	const runningId = $derived(running?.device_id);
+	$effect(() => {
+		void runningId;
+		sceneFailed = '';
+	});
+	// The card reused for another device says nothing of the last one's.
+	$effect(() => {
+		void deviceId;
+		failed = '';
+		sceneFailed = '';
+	});
 </script>
 
 {#snippet icon()}
@@ -111,7 +140,7 @@
 				<span class="bar"><span style:width={`${a.on ? bri : 0}%`} style:background={swatchOf(a)}></span></span>
 			{/if}
 			{#if form === 'large' && scenes.length && kind !== 'motion_sensor'}
-				<span class="scenes"><Scenes {hc} {scenes} columns={4} compact /></span>
+				<span class="scenes"><Scenes {hc} {scenes} columns={4} compact onstart={() => (sceneFailed = '')} onerror={sceneError(deviceId)} /></span>
 			{/if}
 		{/if}
 	</div>

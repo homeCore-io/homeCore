@@ -22,6 +22,8 @@ use plugin_sdk_rs::{DevicePublisher, PluginNotices};
 /// A refresh the event stream asks for waits at least this long after the
 /// last one; one asked for meanwhile runs when it is up, not never.
 const FALLBACK_REFRESH_COOLDOWN_SECS: u64 = 3;
+/// A command still waiting this long for its bridge is not sent.
+const COMMAND_TOO_LATE: Duration = Duration::from_secs(30);
 
 /// How long after start learned state may still be on its way. Until then,
 /// the devices of a bridge that is not running are kept: they may be a
@@ -136,7 +138,58 @@ struct EventstreamMetrics {
     last_fallback_by_bridge: HashMap<String, Instant>,
 }
 
+impl EventstreamMetrics {
+    /// A removed bridge's counts go with it.
+    fn forget_bridge(&mut self, bridge_id: &str) {
+        for c in [
+            &mut self.refresh_signal,
+            &mut self.incremental_applied,
+            &mut self.fallback_refresh,
+            &mut self.refresh_ignored,
+            &mut self.fallback_refresh_skipped,
+        ] {
+            c.by_bridge.remove(bridge_id);
+            c.recent_by_bridge.remove(bridge_id);
+        }
+    }
+}
+
 /// The device a command is for.
+/// A command's request to the bridge, run by its bridge's command task.
+type CommandCall = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>;
+
+/// What a command says once the bridge has answered, besides its result.
+enum AfterCommand {
+    Nothing,
+    GroupAction {
+        group_rid: String,
+    },
+    SceneActivated {
+        scene_rid: String,
+        source: &'static str,
+    },
+    Entertainment {
+        config: String,
+        active: bool,
+    },
+}
+
+/// A command handed to a bridge's command task.
+struct SentCommand {
+    device_id: String,
+    bridge_id: String,
+    operation: &'static str,
+    started: Instant,
+    after: AfterCommand,
+    /// Read the bridge after it, when its event stream is down.
+    read_after: bool,
+}
+
+struct CommandJob {
+    sent: SentCommand,
+    call: CommandCall,
+}
+
 enum Target {
     Bridge,
     Light(RegisteredLight),
@@ -171,6 +224,15 @@ pub struct Bridge {
     /// Bridges whose event stream asked for a refresh while one was too
     /// recent: they are read once the cooldown is up.
     refresh_owed: std::collections::HashSet<String>,
+    /// Devices with a command waiting in a bridge's task, by bridge id: what
+    /// is answered when the task is stopped with them in it.
+    commands_waiting: HashMap<String, Vec<String>>,
+    /// Pairings on a bridge device, by lower-case bridge id.
+    pairing_tasks: HashMap<String, tokio::task::JoinHandle<()>>,
+    /// Bridges removed, by lower-case bridge id, with the key they had: one
+    /// coming back with that key (settings arriving late) stays removed; a
+    /// new pairing brings a new key.
+    removed_bridges: HashMap<String, (Option<String>, Instant)>,
     /// Bridge id → the error from its last refresh, or `None` when it
     /// answered. Decides whether an unreachable bridge is a warning (another
     /// still answers) or an error (none does).
@@ -184,9 +246,57 @@ pub struct Bridge {
     diagnostics: plugin_sdk_rs::PluginDiagnostics,
     /// Bridge id → the task following its event stream.
     streams: HashMap<String, tokio::task::JoinHandle<()>>,
+    /// Each bridge's command task (see [`Bridge::queue_command`]).
+    command_tasks: HashMap<
+        String,
+        (
+            mpsc::UnboundedSender<CommandJob>,
+            tokio::task::JoinHandle<()>,
+        ),
+    >,
+    /// Where the command tasks answer; the runtime takes the other end.
+    command_done_tx: mpsc::UnboundedSender<(SentCommand, Result<()>)>,
+    command_done_rx: Option<mpsc::UnboundedReceiver<(SentCommand, Result<()>)>>,
+    /// Commands handed to each bridge's task and not answered yet.
+    commands_pending: HashMap<String, usize>,
     /// When the runtime started: learned state that has not come by
     /// [`LEARNED_STATE_GRACE`] after it is taken to be none.
     started: Instant,
+}
+
+/// Aborted on a stop (busy with a read past the stop's wait), the runtime is
+/// dropped: its tasks are not, unless stopped here. A bridge's command task
+/// went on to send what was queued, changing a light after the stop, and no
+/// one answered the commands still waiting.
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        for (_, (_, task)) in self.command_tasks.drain() {
+            task.abort();
+        }
+        for (_, task) in self.streams.drain() {
+            task.abort();
+        }
+        for (_, task) in self.pairing_tasks.drain() {
+            task.abort();
+        }
+        let waiting: Vec<String> = self.commands_waiting.drain().flat_map(|(_, d)| d).collect();
+        if waiting.is_empty() {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let publisher = self.publisher.clone();
+        rt.spawn(async move {
+            let result = plugin_sdk_rs::CommandResult::failed(
+                "unavailable",
+                "The Hue plugin is stopping; the command was not sent.",
+            );
+            for device_id in waiting {
+                let _ = publisher.publish_command_result(&device_id, &result).await;
+            }
+        });
+    }
 }
 
 impl Bridge {
@@ -200,6 +310,7 @@ impl Bridge {
         new_bridge_tx: mpsc::Sender<BridgeTarget>,
     ) -> Self {
         let apis = bridges.into_iter().map(HueApiClient::new).collect();
+        let (command_done_tx, command_done_rx) = mpsc::unbounded_channel();
         let diagnostics = publisher.diagnostics();
         let sync_cfg = SyncConfig {
             compact_motion_facets: cfg.hue.compact_motion_facets,
@@ -223,11 +334,18 @@ impl Bridge {
             live: HashMap::new(),
             new_bridge_tx,
             refresh_owed: Default::default(),
+            commands_waiting: Default::default(),
+            pairing_tasks: Default::default(),
+            removed_bridges: Default::default(),
             reachability: HashMap::new(),
             last_good_refresh: HashMap::new(),
             stream_down_since: HashMap::new(),
             diagnostics,
             streams: HashMap::new(),
+            command_tasks: HashMap::new(),
+            command_done_tx,
+            command_done_rx: Some(command_done_rx),
+            commands_pending: HashMap::new(),
             started: Instant::now(),
         }
     }
@@ -235,9 +353,11 @@ impl Bridge {
     /// Follow a bridge's event stream, on a task of its own.
     fn start_eventstream(&mut self, api: &HueApiClient, tx: &mpsc::Sender<EventstreamSignal>) {
         let bridge_id = api.target().bridge_id.clone();
-        // Down until it says it is up.
+        // Down until it says it is up: the old stream's "up" is not this
+        // one's, and one that never connects never says "down".
         self.stream_down_since
             .insert(bridge_id.clone(), Instant::now());
+        self.live.remove(&bridge_id);
         let api = api.clone();
         let tx = tx.clone();
         let reconnect_secs = self.cfg.hue.eventstream_reconnect_secs;
@@ -279,8 +399,9 @@ impl Bridge {
         // it so it stops syncing.
         let idx = self.apis.iter().position(|a| {
             let t = a.target();
-            crate::config::same_bridge(&t.bridge_id, &t.host, requested, "")
+            crate::config::same_bridge(&t.bridge_id, &t.host, requested, requested)
         });
+        let old_key = idx.and_then(|i| self.apis[i].current_app_key());
         let target = match idx {
             Some(i) => self.apis.remove(i).target().clone(),
             // Not running (config-only, or already gone). Build a target from
@@ -296,12 +417,36 @@ impl Bridge {
             },
         };
         let bridge_device_id = target.device_id();
+        crate::ui_actions::cancel_pairing_of(&target.bridge_id);
+        self.removed_bridges.insert(
+            target.bridge_id.to_ascii_lowercase(),
+            (old_key.or_else(|| target.app_key.clone()), Instant::now()),
+        );
         let removed = self
             .registry
             .remove_all_for_bridge(&target.bridge_id, &bridge_device_id);
         let devices_removed = removed.len();
         self.stop_eventstream(&target.bridge_id);
+        // Commands still waiting for it are for devices now gone: answered
+        // here, before what is known of the bridge goes. One the task had
+        // already sent, its answer still queued, is skipped there (its bridge
+        // is gone), so each gets one answer.
+        if let Some((_, task)) = self.command_tasks.remove(&target.bridge_id) {
+            task.abort();
+        }
+        let waiting = self
+            .commands_waiting
+            .remove(&target.bridge_id)
+            .unwrap_or_default();
+        self.answer_dropped(
+            &waiting,
+            "The Hue bridge was removed; the command was not sent.",
+        )
+        .await;
         self.forget_bridge(&target.bridge_id);
+        // The page's rooms list too: its rooms stayed listed, each with a
+        // working switch, until the plugin restarted.
+        crate::ui_actions::set_rooms(self.registry.rooms());
         info!(
             bridge_id = %target.bridge_id,
             matched = idx.is_some(),
@@ -473,11 +618,18 @@ impl Bridge {
 
     /// A bridge was unpaired: forget what was said about it.
     fn forget_bridge(&mut self, bridge_id: &str) {
+        // Its command task was stopped with whatever it held: none answers.
+        self.commands_pending.remove(bridge_id);
         self.reachability.remove(bridge_id);
         self.last_good_refresh.remove(bridge_id);
         self.stream_down_since.remove(bridge_id);
         self.refresh_owed.remove(bridge_id);
         self.metrics.last_fallback_by_bridge.remove(bridge_id);
+        self.commands_waiting.remove(bridge_id);
+        if let Some(task) = self.pairing_tasks.remove(&bridge_id.to_ascii_lowercase()) {
+            task.abort();
+        }
+        self.metrics.forget_bridge(bridge_id);
         self.notices
             .clear(&Self::unreachable_notice_code(bridge_id));
         self.notices.clear(&Self::stream_notice_code(bridge_id));
@@ -548,6 +700,9 @@ impl Bridge {
                     .map(|id| ids::device_id(id, None)),
             );
         }
+        for b in &kept {
+            ids::know_bridge(b);
+        }
         if let Some(f) = forgotten {
             kept.retain(|b| !b.eq_ignore_ascii_case(f));
         }
@@ -592,6 +747,17 @@ impl Bridge {
     /// bridge — and both clear when it answers again, on whatever refresh
     /// that is: startup, the periodic resync, or one a person asked for.
     async fn refresh(&mut self, api: &HueApiClient) -> Result<()> {
+        // A pairing on its bridge device publishes its progress there, which
+        // homeCore takes as a sign of life: while one runs (and once after
+        // it ends), a failed read must say "offline" again, not find it said.
+        let paired_on = api.target().bridge_id.to_ascii_lowercase();
+        if let Some(task) = self.pairing_tasks.get(&paired_on) {
+            if task.is_finished() {
+                self.pairing_tasks.remove(&paired_on);
+            }
+            self.registry
+                .forget_bridge_offline(&api.target().device_id());
+        }
         // Borrow individual fields to avoid borrowing all of `self` — callers
         // often hold an `api` reference from `self.apis` at the same time.
         let live = self
@@ -607,19 +773,38 @@ impl Bridge {
             live,
         )
         .await;
+        // Failed once with its stream up: sync said nothing of it either.
+        // (Set below, after the read.)
+        let tolerated =
+            result.is_err() && live && self.registry.failed_read_count(&api.target().bridge_id) < 2;
         let target = api.target();
         match &result {
             Ok(()) => {
                 // The refresh says the bridge's whole state; whether its event
                 // stream is up is the runtime's to add.
-                let live = self.live.get(&target.bridge_id).copied().unwrap_or(false);
-                self.publish_live(&target.device_id(), live).await;
+                // Its full state said `live` already: no second write. What
+                // was owed is read now.
+                self.refresh_owed.remove(&target.bridge_id);
                 self.reachability.insert(target.bridge_id.clone(), None);
                 self.last_good_refresh
                     .insert(target.bridge_id.clone(), chrono::Utc::now());
             }
+            Err(e) if tolerated => {
+                // One failed read with the event stream up: retried at once,
+                // and nothing said of it (no notice, no alert) unless the
+                // retry fails too.
+                warn!(bridge = %target.bridge_id, error = %format!("{e:#}"), "Hue bridge refresh failed; reading again");
+                self.refresh_owed.insert(target.bridge_id.clone());
+            }
             Err(e) => {
                 warn!(bridge = %target.bridge_id, error = %format!("{e:#}"), "Hue bridge refresh failed");
+                // Its event stream still up, the bridge is there: one read
+                // failed (a 503 in a burst, a slow answer). Read again soon,
+                // not at the next resync; its devices stay as they were
+                // unless that one fails too.
+                if live {
+                    self.refresh_owed.insert(target.bridge_id.clone());
+                }
                 self.reachability
                     .insert(target.bridge_id.clone(), Some(format!("{e:#}")));
             }
@@ -637,7 +822,11 @@ impl Bridge {
                 .set_alerts_if_changed(
                     &self.publisher,
                     &target.device_id(),
-                    crate::alerts::for_bridge(result.is_ok(), &target.host, update.as_deref()),
+                    crate::alerts::for_bridge(
+                        result.is_ok() || tolerated,
+                        &target.host,
+                        update.as_deref(),
+                    ),
                 )
                 .await;
         }
@@ -653,6 +842,11 @@ impl Bridge {
         mut unpair_rx: mpsc::Receiver<UnpairRequest>,
         mut stop_rx: mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<()> {
+        // Told to stop before the runtime could be aborted: read nothing,
+        // say nothing; the stop handler ends the process.
+        if crate::STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+            return std::future::pending().await;
+        }
         info!(bridges = self.apis.len(), "Hue bridge runtime started");
 
         let (event_tx, mut event_rx) = mpsc::channel::<EventstreamSignal>(128);
@@ -679,6 +873,7 @@ impl Bridge {
 
         // First tick one period from now: the startup read above was the
         // first, and an interval's immediate tick read every bridge again.
+        let mut command_done_rx = self.command_done_rx.take().expect("the runtime runs once");
         let resync_every = Duration::from_secs(self.cfg.hue.resync_interval_secs.max(5));
         let mut resync_tick =
             tokio::time::interval_at(tokio::time::Instant::now() + resync_every, resync_every);
@@ -696,9 +891,20 @@ impl Bridge {
                     for (_, task) in self.streams.drain() {
                         task.abort();
                     }
+                    for (_, (_, task)) in self.command_tasks.drain() {
+                        task.abort();
+                    }
+                    for (_, task) in self.pairing_tasks.drain() {
+                        task.abort();
+                    }
+                    let waiting: Vec<String> = self.commands_waiting.drain().flat_map(|(_, d)| d).collect();
+                    self.answer_dropped(&waiting, "The Hue plugin is stopping; the command was not sent.").await;
                     info!("Stopping: no more reads or events from the Hue bridges");
                     let _ = ack.send(());
                     return std::future::pending().await;
+                }
+                Some((sent, result)) = command_done_rx.recv() => {
+                    self.command_done(sent, result).await;
                 }
                 msg = hc_rx.recv() => {
                     let Some((device_id, payload)) = msg else {
@@ -812,7 +1018,11 @@ impl Bridge {
                 }
                 new = new_bridge_rx.recv() => {
                     match new {
+                        Some(target) if self.came_back_removed(&target) => {
+                            info!(bridge_id = %target.bridge_id, "A removed Hue bridge came back with its old key; kept removed");
+                        }
                         Some(target) => {
+                            self.removed_bridges.remove(&target.bridge_id.to_ascii_lowercase());
                             // Dedup: re-pairing an already-running bridge (possibly
                             // with a different-case bridge_id, or targeted by host)
                             // must not add a second runtime bridge / device.
@@ -833,10 +1043,27 @@ impl Bridge {
                                 // the bridge unauthorized with no devices until the
                                 // plugin was restarted, which looked like pairing had
                                 // silently failed.
-                                let api = self.apis[idx].clone();
-                                let was_authorized = api.has_app_key();
+                                let mut api = self.apis[idx].clone();
+                                // A new key (re-paired after the old one was
+                                // taken away) is as good as a first one: read
+                                // now and restart its stream with it.
+                                let was_authorized = api.has_app_key()
+                                    && (target.app_key.is_none()
+                                        || target.app_key == api.current_app_key());
                                 if let Some(app_key) = target.app_key.clone() {
                                     api.set_app_key(app_key);
+                                }
+                                // Paired at another address: it moved (a new DHCP
+                                // lease). Reads, commands and its event stream go
+                                // there from now, not after a restart.
+                                let moved = !target.host.is_empty() && target.host != api.target().host;
+                                if moved {
+                                    info!(bridge_id = %target.bridge_id, from = %api.target().host, to = %target.host, "The Hue bridge is at a new address");
+                                    api = api.moved_to(&target.host);
+                                    self.apis[idx] = api.clone();
+                                    if self.cfg.hue.eventstream_enabled && api.has_app_key() {
+                                        self.start_eventstream(&api, &event_tx);
+                                    }
                                 }
                                 info!(
                                     bridge_id = %target.bridge_id,
@@ -848,8 +1075,8 @@ impl Bridge {
                                 // bridge becomes usable: start its eventstream and pull
                                 // its devices now rather than waiting for the next
                                 // resync tick.
-                                if !was_authorized && api.has_app_key() {
-                                    if self.cfg.hue.eventstream_enabled {
+                                if (!was_authorized || moved) && api.has_app_key() {
+                                    if self.cfg.hue.eventstream_enabled && !moved {
                                         self.start_eventstream(&api, &event_tx);
                                     }
                                     if let Err(e) = self.refresh(&api).await {
@@ -1101,18 +1328,54 @@ impl Bridge {
             return Ok(());
         };
         let bridge_id = api.target().bridge_id.clone();
+        // Not answering: the command would wait its turn and its timeout
+        // only to fail, and a burst of them made minutes of queue.
+        // Its event stream up says it is there, whatever one failed read said.
+        let bridge_down = self.registry.bridge_is_offline(&api.target().device_id())
+            && !self
+                .live
+                .get(&api.target().bridge_id)
+                .copied()
+                .unwrap_or(false);
+        let down = || Err(anyhow::anyhow!("the Hue bridge is not answering"));
 
         // Commands every kind of device takes.
         match &cmd {
             PluginCommand::Raw(raw) => {
-                let r = api.execute_raw_command(raw).await;
-                return self.finish(device_id, "raw", r, None).await;
+                if bridge_down {
+                    return self.finish(device_id, "raw", down(), None).await;
+                }
+                let (raw, api) = (raw.clone(), api.clone());
+                let call: CommandCall =
+                    Box::pin(async move { api.execute_raw_command(&raw).await });
+                self.queue_command(
+                    device_id,
+                    &bridge_id,
+                    "raw",
+                    call,
+                    AfterCommand::Nothing,
+                    false,
+                );
+                return Ok(());
             }
             PluginCommand::Invalid(why) => {
                 let r = Err(anyhow::anyhow!("{why}"));
                 return self.finish(device_id, "command", r, None).await;
             }
             PluginCommand::SetAvailability(online) => {
+                // Online by hand while its bridge is down would stick: the
+                // failed reads after it have nothing new to say.
+                // Down by its reads too, its stream still up.
+                if *online
+                    && (bridge_down || self.registry.bridge_is_offline(&api.target().device_id()))
+                {
+                    return self
+                        .finish(device_id, "set_availability", down(), None)
+                        .await;
+                }
+                // Kept, so the command's result (a state patch, which homeCore
+                // takes as a sign of life) does not undo an "offline".
+                self.registry.set_reachable(device_id, *online);
                 let r = self
                     .publisher
                     .publish_availability(device_id, *online)
@@ -1127,63 +1390,143 @@ impl Bridge {
             _ => {}
         }
 
-        let (operation, result) = match (&target, cmd) {
+        // What the bridge is asked: checked and worked out here, sent by the
+        // bridge's own command task (see [`Bridge::queue_command`]).
+        let (operation, call, after): (&'static str, CommandCall, AfterCommand) = match (
+            &target, cmd,
+        ) {
             (Target::Bridge, PluginCommand::PairBridge) => {
+                // Pairing says how it goes on the bridge device, which would
+                // put a bridge that is not answering back online. A bridge
+                // that answers but refuses the key (taken away in the Hue
+                // app) is the one pairing is for.
+                let key_refused = self
+                    .reachability
+                    .get(&bridge_id)
+                    .and_then(|r| r.as_deref())
+                    .is_some_and(|e| e.contains("401") || e.contains("403"));
+                if bridge_down && !key_refused {
+                    return self.finish(device_id, "pair_bridge", down(), None).await;
+                }
+                // Pairing says how it goes on the bridge, which homeCore takes
+                // as a sign of life: its next failed read must say "offline"
+                // again, not find it already said.
+                // Any bridge said offline, not only one refusing its key: with
+                // its stream up, Pair reaches one whose reads failed too.
+                if self.registry.bridge_is_offline(&api.target().device_id()) {
+                    self.registry
+                        .forget_bridge_offline(&api.target().device_id());
+                }
                 self.spawn_device_pairing(device_id, &api).await;
+                // Answered now: the button can take 30 s, past homeCore's wait.
+                // How it goes is in the bridge's pairing state.
+                let started = plugin_sdk_rs::CommandResult::ok();
+                if let Err(e) = self
+                    .publisher
+                    .publish_command_result(device_id, &started)
+                    .await
+                {
+                    warn!(device_id, error = %e, "Failed to publish command result");
+                }
                 return Ok(());
             }
-            (Target::Light(binding), PluginCommand::SetLightState(c)) => (
-                "set_light_state",
-                match Self::validate_light_command(binding, &c) {
-                    Ok(c) => api.execute_light_command(&binding.light_rid, &c).await,
-                    Err(e) => Err(e),
-                },
-            ),
-            (Target::Group(binding), PluginCommand::SetLightState(c)) => {
-                let r = match Self::validate_grouped_light_command(&c) {
-                    Ok(()) => {
-                        api.execute_grouped_light_command(&binding.group_rid, &c)
+            (Target::Light(binding), PluginCommand::SetLightState(c)) => {
+                let c = match Self::validate_light_command(binding, &c) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return self
+                            .finish(device_id, "set_light_state", Err(e), None)
                             .await
                     }
-                    Err(e) => Err(e),
                 };
-                if r.is_ok() {
-                    self.emit_group_action_event(
-                        device_id,
-                        &binding.group_rid,
-                        "group_device_command",
-                    )
-                    .await;
+                let rid = binding.light_rid.clone();
+                (
+                    "set_light_state",
+                    Box::pin(async move { api.execute_light_command(&rid, &c).await }),
+                    AfterCommand::Nothing,
+                )
+            }
+            (Target::Group(binding), PluginCommand::SetLightState(c)) => {
+                if let Err(e) = Self::validate_grouped_light_command(&c) {
+                    return self
+                        .finish(device_id, "set_group_state", Err(e), None)
+                        .await;
                 }
-                ("set_group_state", r)
+                let rid = binding.group_rid.clone();
+                let group_rid = rid.clone();
+                (
+                    "set_group_state",
+                    Box::pin(async move { api.execute_grouped_light_command(&rid, &c).await }),
+                    AfterCommand::GroupAction { group_rid },
+                )
             }
             (
                 Target::Light(_) | Target::Group(_) | Target::Scene(_),
                 PluginCommand::ActivateScene { scene_id, recall },
             ) => {
-                let scene_rid = match (&target, scene_id) {
-                    // The Hue scene's own id, or its homeCore device id.
-                    (_, Some(id)) => self.registry.scene_rid_for(&id).unwrap_or(id),
-                    (Target::Scene(b), None) => b.scene_rid.clone(),
+                // The scene named, on this bridge: smart or not is the scene's
+                // (a room showing "Natural light" sent it as a plain scene),
+                // and a room shows only its own (another room's lit that one).
+                let named = match (&target, scene_id) {
+                    (_, Some(id)) => match self.registry.scene_on_bridge(&bridge_id, &id) {
+                        Some(s) => Some(s),
+                        // Not read yet (just made in the Hue app): its own id
+                        // goes to the bridge, which says if it has it.
+                        None if !self.registry.scene_known_elsewhere(&bridge_id, &id) => {
+                            Some(crate::hue::registry::RegisteredScene {
+                                bridge_id: bridge_id.clone(),
+                                scene_rid: id,
+                                reports_status: false,
+                                smart: false,
+                                group_rid: None,
+                            })
+                        }
+                        None => {
+                            let r = Err(anyhow::anyhow!("that is not one of this bridge's scenes"));
+                            return self.finish(device_id, "activate_scene", r, None).await;
+                        }
+                    },
+                    (Target::Scene(_), None) => None,
                     _ => {
                         let r = Err(anyhow::anyhow!("missing scene_id"));
                         return self.finish(device_id, "activate_scene", r, None).await;
                     }
                 };
-                let r = match &target {
-                    Target::Scene(b) if b.smart => api.activate_smart_scene(&scene_rid, true).await,
-                    _ => api.activate_scene(&scene_rid, &recall).await,
-                };
-                if r.is_ok() {
-                    let source = match target {
-                        Target::Scene(_) => "scene_device_command",
-                        Target::Group(_) => "group_device_command",
-                        _ => "light_device_command",
-                    };
-                    self.emit_scene_activated_event(device_id, &scene_rid, source)
-                        .await;
+                if let (Target::Group(g), Some(s)) = (&target, &named) {
+                    let room_or_zone = matches!(g.kind.as_deref(), Some("room" | "zone"));
+                    if let (true, Some(room), Some(of)) = (room_or_zone, &g.owner_rid, &s.group_rid)
+                    {
+                        if room != of {
+                            let r = Err(anyhow::anyhow!("that scene is another room's"));
+                            return self.finish(device_id, "activate_scene", r, None).await;
+                        }
+                    }
                 }
-                ("activate_scene", r)
+                let (scene_rid, smart) = match (&target, &named) {
+                    (_, Some(s)) => (s.scene_rid.clone(), s.smart),
+                    (Target::Scene(b), None) => (b.scene_rid.clone(), b.smart),
+                    _ => {
+                        let r = Err(anyhow::anyhow!("missing scene_id"));
+                        return self.finish(device_id, "activate_scene", r, None).await;
+                    }
+                };
+                let source = match target {
+                    Target::Scene(_) => "scene_device_command",
+                    Target::Group(_) => "group_device_command",
+                    _ => "light_device_command",
+                };
+                let rid = scene_rid.clone();
+                (
+                    "activate_scene",
+                    Box::pin(async move {
+                        if smart {
+                            api.activate_smart_scene(&rid, true).await
+                        } else {
+                            api.activate_scene(&rid, &recall).await
+                        }
+                    }),
+                    AfterCommand::SceneActivated { scene_rid, source },
+                )
             }
             (
                 Target::Light(binding),
@@ -1192,87 +1535,101 @@ impl Bridge {
                     transition_ms,
                 },
             ) => {
-                let r = match scene_id {
+                let command = match scene_id {
                     None => Err(anyhow::anyhow!("missing scene_id")),
                     Some(id) => {
                         // The Hue scene's own id, or its homeCore device id.
                         let scene_rid = self.registry.scene_rid_for(&id).unwrap_or(id);
-                        let part = self
-                            .registry
+                        self.registry
                             .scene_matcher(&binding.bridge_id)
                             .ok_or_else(|| anyhow::anyhow!("this bridge's scenes are not read yet"))
                             .and_then(|m| {
                                 m.part_of(&scene_rid, &binding.light_rid)
                                     .map(|p| p.command(transition_ms))
                                     .map_err(anyhow::Error::msg)
-                            });
-                        match part.and_then(|c| Self::validate_light_command(binding, &c)) {
-                            Ok(c) => api.execute_light_command(&binding.light_rid, &c).await,
-                            Err(e) => Err(e),
-                        }
+                            })
+                            .and_then(|c| Self::validate_light_command(binding, &c))
                     }
                 };
-                ("apply_scene", r)
+                let c = match command {
+                    Ok(c) => c,
+                    Err(e) => return self.finish(device_id, "apply_scene", Err(e), None).await,
+                };
+                let rid = binding.light_rid.clone();
+                (
+                    "apply_scene",
+                    Box::pin(async move { api.execute_light_command(&rid, &c).await }),
+                    AfterCommand::Nothing,
+                )
             }
-            (Target::Aux(binding), PluginCommand::SetAccessoryState(c)) => (
-                "set_accessory_state",
-                match Self::validate_accessory_command(&binding.resource_type, &c) {
-                    Ok(()) => {
-                        let c = Self::fit_accessory_command(binding, c);
-                        api.execute_accessory_command(
-                            &binding.resource_type,
-                            &binding.resource_rid,
-                            &c,
-                        )
-                        .await
-                    }
-                    Err(e) => Err(e),
-                },
-            ),
+            (Target::Aux(binding), PluginCommand::SetAccessoryState(c)) => {
+                if let Err(e) = Self::validate_accessory_command(&binding.resource_type, &c) {
+                    return self
+                        .finish(device_id, "set_accessory_state", Err(e), None)
+                        .await;
+                }
+                let c = Self::fit_accessory_command(binding, c);
+                let (kind, rid) = (binding.resource_type.clone(), binding.resource_rid.clone());
+                (
+                    "set_accessory_state",
+                    Box::pin(async move { api.execute_accessory_command(&kind, &rid, &c).await }),
+                    AfterCommand::Nothing,
+                )
+            }
             (Target::Aux(binding), PluginCommand::SetEntertainmentActive { config_id, active }) => {
                 let config = config_id
                     .clone()
                     .unwrap_or_else(|| binding.resource_rid.clone());
-                let r = match Self::validate_entertainment_target(&binding.resource_type)
+                if let Err(e) = Self::validate_entertainment_target(&binding.resource_type)
                     .and_then(|()| Self::validate_entertainment_command(config_id.as_deref()))
                 {
-                    Ok(()) => api.execute_entertainment_command(&config, active).await,
-                    Err(e) => Err(e),
-                };
-                let err = r.as_ref().err().map(|e| e.to_string());
-                self.publish_entertainment_command_context(
-                    device_id,
-                    &config,
-                    active,
-                    r.is_ok(),
-                    err.as_deref(),
-                )
-                .await;
-                if r.is_ok() {
-                    self.emit_entertainment_action_event(
+                    self.publish_entertainment_command_context(
                         device_id,
                         &config,
                         active,
-                        "entertainment_device_command",
+                        false,
+                        Some(&e.to_string()),
                     )
                     .await;
+                    return self
+                        .finish(device_id, "set_entertainment_active", Err(e), None)
+                        .await;
                 }
-                ("set_entertainment_active", r)
+                let rid = config.clone();
+                (
+                    "set_entertainment_active",
+                    Box::pin(async move { api.execute_entertainment_command(&rid, active).await }),
+                    AfterCommand::Entertainment { config, active },
+                )
             }
             (Target::Group(b), PluginCommand::SaveScene { name }) => {
-                let r = match &b.owner_rid {
-                    Some(owner) => api.save_scene(owner, &name).await,
-                    None => Err(anyhow::anyhow!(
+                let Some(owner) = b.owner_rid.clone() else {
+                    let r = Err(anyhow::anyhow!(
                         "this group has no room or zone to save a scene in"
-                    )),
+                    ));
+                    return self.finish(device_id, "save_scene", r, None).await;
                 };
-                ("save_scene", r)
+                (
+                    "save_scene",
+                    Box::pin(async move { api.save_scene(&owner, &name).await }),
+                    AfterCommand::Nothing,
+                )
             }
             (Target::Scene(b), PluginCommand::RenameScene { name }) if !b.smart => {
-                ("rename_scene", api.rename_scene(&b.scene_rid, &name).await)
+                let rid = b.scene_rid.clone();
+                (
+                    "rename_scene",
+                    Box::pin(async move { api.rename_scene(&rid, &name).await }),
+                    AfterCommand::Nothing,
+                )
             }
             (Target::Scene(b), PluginCommand::DeleteScene) if !b.smart => {
-                ("delete_scene", api.delete_scene(&b.scene_rid).await)
+                let rid = b.scene_rid.clone();
+                (
+                    "delete_scene",
+                    Box::pin(async move { api.delete_scene(&rid).await }),
+                    AfterCommand::Nothing,
+                )
             }
             (_, other) => {
                 warn!(device_id, command = ?other, "Command not supported by this kind of Hue device");
@@ -1293,8 +1650,179 @@ impl Bridge {
             }
         };
 
-        self.finish(device_id, operation, result, Some(&bridge_id))
-            .await
+        if bridge_down {
+            return self.finish(device_id, operation, down(), None).await;
+        }
+        self.queue_command(device_id, &bridge_id, operation, call, after, true);
+        Ok(())
+    }
+
+    /// Hand a command to its bridge's command task, started on first use.
+    ///
+    /// The bridge takes about ten light and one room command a second, and
+    /// the client waits its turn. Waited for here, a burst of room commands
+    /// held everything else: other bridges' commands, event-stream changes,
+    /// reads. One task per bridge waits instead, sending in the order asked
+    /// (the second of "on, then off" is never sent first), and answers on
+    /// `command_done`, where the runtime reports how it went.
+    fn queue_command(
+        &mut self,
+        device_id: &str,
+        bridge_id: &str,
+        operation: &'static str,
+        call: CommandCall,
+        after: AfterCommand,
+        read_after: bool,
+    ) {
+        let job = CommandJob {
+            sent: SentCommand {
+                device_id: device_id.to_string(),
+                bridge_id: bridge_id.to_string(),
+                operation,
+                started: self.command_started_at.unwrap_or_else(Instant::now),
+                after,
+                read_after,
+            },
+            call,
+        };
+        let tx = match self.command_tasks.get(bridge_id) {
+            Some((tx, _)) if !tx.is_closed() => tx.clone(),
+            _ => {
+                let (tx, mut rx) = mpsc::unbounded_channel::<CommandJob>();
+                let done = self.command_done_tx.clone();
+                let task = tokio::spawn(async move {
+                    while let Some(CommandJob { sent, call }) = rx.recv().await {
+                        // Waited too long (the bridge was slow or away): sent
+                        // now, a light would answer a motion long gone.
+                        let result = if sent.started.elapsed() > COMMAND_TOO_LATE {
+                            Err(anyhow::anyhow!(
+                                "not sent: the Hue bridge took too long to get to it"
+                            ))
+                        } else {
+                            call.await
+                        };
+                        if done.send((sent, result)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                self.command_tasks
+                    .insert(bridge_id.to_string(), (tx.clone(), task));
+                tx
+            }
+        };
+        *self
+            .commands_pending
+            .entry(bridge_id.to_string())
+            .or_default() += 1;
+        self.commands_waiting
+            .entry(bridge_id.to_string())
+            .or_default()
+            .push(device_id.to_string());
+        if let Err(mpsc::error::SendError(job)) = tx.send(job) {
+            if let Some(n) = self.commands_pending.get_mut(bridge_id) {
+                *n = n.saturating_sub(1);
+            }
+            warn!(
+                bridge = bridge_id,
+                operation = job.sent.operation,
+                "The bridge's command task has stopped"
+            );
+            if let Some(waiting) = self.commands_waiting.get_mut(bridge_id) {
+                if let Some(i) = waiting.iter().rposition(|d| *d == job.sent.device_id) {
+                    waiting.remove(i);
+                }
+            }
+            let result = plugin_sdk_rs::CommandResult::failed(
+                "unavailable",
+                "The Hue bridge's command queue has stopped; the command was not sent.",
+            );
+            let publisher = self.publisher.clone();
+            let device_id = job.sent.device_id.clone();
+            tokio::spawn(async move {
+                if let Err(e) = publisher.publish_command_result(&device_id, &result).await {
+                    warn!(device_id, error = %e, "Failed to publish command result");
+                }
+            });
+        }
+    }
+
+    /// A command the bridge's task sent: say how it went, and what follows.
+    async fn command_done(&mut self, sent: SentCommand, result: Result<()>) {
+        if let Some(n) = self.commands_pending.get_mut(&sent.bridge_id) {
+            *n = n.saturating_sub(1);
+        }
+        // Its bridge removed meanwhile: answered by the Remove already.
+        if !self
+            .apis
+            .iter()
+            .any(|a| a.target().bridge_id == sent.bridge_id)
+        {
+            return;
+        }
+        if let Some(waiting) = self.commands_waiting.get_mut(&sent.bridge_id) {
+            if let Some(i) = waiting.iter().position(|d| *d == sent.device_id) {
+                waiting.remove(i);
+            }
+        }
+        // Its device went meanwhile (the light deleted in the Hue app): its
+        // command still gets an answer, or homeCore says nobody answered.
+        if self.target_of(&sent.device_id).is_none() {
+            debug!(device_id = %sent.device_id, operation = sent.operation, "A command answered for a device that is gone");
+            let gone = plugin_sdk_rs::CommandResult::failed(
+                "not_found",
+                "That Hue device is gone from its bridge.",
+            );
+            if let Err(e) = self
+                .publisher
+                .publish_command_result(&sent.device_id, &gone)
+                .await
+            {
+                warn!(device_id = %sent.device_id, error = %e, "Failed to publish command result");
+            }
+            return;
+        }
+        self.command_started_at = Some(sent.started);
+        let device_id = sent.device_id.as_str();
+        match &sent.after {
+            AfterCommand::Nothing => {}
+            AfterCommand::GroupAction { group_rid } => {
+                if result.is_ok() {
+                    self.emit_group_action_event(device_id, group_rid, "group_device_command")
+                        .await;
+                }
+            }
+            AfterCommand::SceneActivated { scene_rid, source } => {
+                if result.is_ok() {
+                    self.emit_scene_activated_event(device_id, scene_rid, source)
+                        .await;
+                }
+            }
+            AfterCommand::Entertainment { config, active } => {
+                let err = result.as_ref().err().map(|e| e.to_string());
+                self.publish_entertainment_command_context(
+                    device_id,
+                    config,
+                    *active,
+                    result.is_ok(),
+                    err.as_deref(),
+                )
+                .await;
+                if result.is_ok() {
+                    self.emit_entertainment_action_event(
+                        device_id,
+                        config,
+                        *active,
+                        "entertainment_device_command",
+                    )
+                    .await;
+                }
+            }
+        }
+        let changed = sent.read_after.then_some(sent.bridge_id.as_str());
+        let _ = self
+            .finish(device_id, sent.operation, result, changed)
+            .await;
     }
 
     /// Report a command's outcome and, after a change, catch up with the
@@ -1312,7 +1840,15 @@ impl Bridge {
         let ok = result.is_ok();
         self.observe(device_id, operation, &result).await;
         if let (true, Some(bridge_id)) = (ok, changed_bridge) {
-            if !self.live.get(bridge_id).copied().unwrap_or(false) {
+            // One read after a burst, not one per command: with more of the
+            // bridge's commands still waiting, the last one reads (or the
+            // owed read does, if the last one fails).
+            let waiting = self.commands_pending.get(bridge_id).copied().unwrap_or(0) > 0;
+            if !self.live.get(bridge_id).copied().unwrap_or(false) && waiting {
+                self.refresh_owed.insert(bridge_id.to_string());
+            } else if !self.live.get(bridge_id).copied().unwrap_or(false) {
+                // This read covers what the burst's earlier commands owed.
+                self.refresh_owed.remove(bridge_id);
                 if let Some(api) = self
                     .apis
                     .iter()
@@ -1320,8 +1856,11 @@ impl Bridge {
                     .cloned()
                 {
                     if let Err(e) = self.refresh(&api).await {
-                        self.observe(device_id, "refresh_after_command", &Err(e))
-                            .await;
+                        // What the burst owed is still owed.
+                        self.refresh_owed.insert(bridge_id.to_string());
+                        // Not recorded as the device's last command: that
+                        // succeeded, and the next read said it had failed.
+                        warn!(device_id, error = %format!("{e:#}"), "The read after a command failed");
                     }
                 }
             }
@@ -1368,7 +1907,7 @@ impl Bridge {
     /// Pairing asked of the bridge device. It waits up to half a minute for
     /// the link button, so it runs on its own: the runtime used to sleep in
     /// here, and every light stopped answering until somebody pressed it.
-    async fn spawn_device_pairing(&self, device_id: &str, api: &HueApiClient) {
+    async fn spawn_device_pairing(&mut self, device_id: &str, api: &HueApiClient) {
         info!(device_id, bridge_id = %api.target().bridge_id, "Hue bridge pairing requested");
         self.publish_bridge_pairing_progress(
             device_id,
@@ -1384,7 +1923,13 @@ impl Bridge {
         let learned = self.learned_state.clone();
         let writer = self.state_writer.clone();
         let new_bridge_tx = self.new_bridge_tx.clone();
-        tokio::spawn(async move {
+        let settings_host = crate::config::settings_host(
+            &self.cfg.bridges,
+            &api.target().bridge_id,
+            &api.target().host,
+        );
+        let bridge_id = api.target().bridge_id.to_ascii_lowercase();
+        let task = tokio::spawn(async move {
             let mut outcome = Err("Nobody pressed the link button in time.".to_string());
             for _ in 0..15 {
                 match api.pair_bridge("homecore#hc_hue").await {
@@ -1393,6 +1938,9 @@ impl Bridge {
                         break;
                     }
                     Err(e) if Self::is_link_button_not_pressed_error(&e.to_string()) => {
+                        if crate::STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+                            return;
+                        }
                         if let Err(e) = publisher
                             .publish_state_partial(
                                 &device_id,
@@ -1412,8 +1960,17 @@ impl Bridge {
             }
             let patch = match outcome {
                 Ok(app_key) => {
+                    crate::pairing::learned_known(&learned).await;
+                    // One write at a time, held to its persist: two built from the
+                    // same document each dropped the other's change.
+                    let _one_at_a_time = crate::pairing::LEARNED_WRITES.lock().await;
                     let delta = crate::pairing::learned_write(&learned, |current| {
-                        crate::config::build_bridge_state_delta(current, api.target(), &app_key)
+                        crate::config::build_bridge_state_delta(
+                            current,
+                            api.target(),
+                            &app_key,
+                            &settings_host,
+                        )
                     });
                     if let Err(e) = writer.persist(&delta).await {
                         warn!(error = %e, "Failed to persist bridge app_key; re-pairing will be needed after restart");
@@ -1436,10 +1993,46 @@ impl Bridge {
                             "pairing_last_error": e })
                 }
             };
+            if crate::STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
             if let Err(e) = publisher.publish_state_partial(&device_id, &patch).await {
                 warn!(device_id, error = %e, "Could not publish how pairing ended");
             }
         });
+        // One per bridge; a Remove stops it (it re-added the bridge when the
+        // button was pressed after).
+        if let Some(older) = self.pairing_tasks.insert(bridge_id, task) {
+            older.abort();
+        }
+    }
+
+    /// A bridge removed here, offered again with the key it had (settings
+    /// arriving late re-offer every bridge they name): not a new pairing.
+    fn came_back_removed(&self, target: &crate::hue::models::BridgeTarget) -> bool {
+        self.removed_bridges
+            .get(&target.bridge_id.to_ascii_lowercase())
+            .is_some_and(|(key, when)| {
+                // A pairing that finished just as the Remove came (its new
+                // key already on the way) is the bridge coming back too.
+                target.app_key.is_none()
+                    || target.app_key == *key
+                    || when.elapsed() < Duration::from_secs(10)
+            })
+    }
+
+    /// Commands dropped with their bridge's task: each still answered.
+    async fn answer_dropped(&self, device_ids: &[String], why: &str) {
+        let result = plugin_sdk_rs::CommandResult::failed("unavailable", why);
+        for device_id in device_ids {
+            if let Err(e) = self
+                .publisher
+                .publish_command_result(device_id, &result)
+                .await
+            {
+                warn!(device_id, error = %e, "Failed to publish command result");
+            }
+        }
     }
 
     /// A command for a device with our prefix but no binding.
@@ -1687,7 +2280,14 @@ impl Bridge {
         );
         // Kept, so the next full read says it too and does not wipe it.
         self.registry.set_command_result(device_id, &patch);
-        if let Err(e) = self
+        // Not for a device that is offline: homeCore takes any state as a
+        // sign of life, and a command to a light on a bridge that stopped
+        // answering put it back online when it failed. Its `cmd/result`
+        // below still says how it went.
+        let offline =
+            self.registry.is_unreachable(device_id) || self.registry.bridge_is_offline(device_id);
+        if offline {
+        } else if let Err(e) = self
             .publisher
             .publish_state_partial(device_id, &patch)
             .await
@@ -1749,6 +2349,23 @@ impl Bridge {
     fn classify_command_error(error: Option<&str>) -> Option<&'static str> {
         let err = error?.to_ascii_lowercase();
 
+        // Told apart, so a rule or a screen can say "bridge away" rather
+        // than "bad request".
+        if err.contains("is not answering") {
+            return Some("unavailable");
+        }
+        if err.contains("took too long") {
+            return Some("timeout");
+        }
+        if err.contains("not one of this bridge's scenes")
+            || err.contains("scene is another room's")
+            || err.contains("scenes are not read yet")
+        {
+            return Some("not_found");
+        }
+        if err.contains("a gradient takes") || err.contains("unknown signal kind") {
+            return Some("invalid_field_value");
+        }
         if err.contains("unknown device_id") {
             return Some("unknown_device");
         }
@@ -1785,7 +2402,7 @@ impl Bridge {
         if err.contains("link button") {
             return Some("pairing_button_required");
         }
-        if err.contains("failed") || err.contains("request") {
+        if err.contains("failed") || err.contains("request") || err.contains("refused it") {
             return Some("execution_failed");
         }
 
@@ -1857,6 +2474,10 @@ impl Bridge {
         success: bool,
         error: Option<&str>,
     ) {
+        // Not for a device said offline: any state puts it back online.
+        if self.registry.is_unreachable(device_id) || self.registry.bridge_is_offline(device_id) {
+            return;
+        }
         let action = if active { "start" } else { "stop" };
         let mut patch = json!({
             "last_entertainment_command_config_id": config_id,
@@ -2044,6 +2665,56 @@ mod tests {
             .expect("ends once commands stop")
             .unwrap();
         assert!(ended.is_ok());
+    }
+
+    /// A bridge's commands wait their turn in its own task, not in the
+    /// runtime: queuing returns at once, and they reach the bridge and
+    /// answer in the order they were asked.
+    #[tokio::test]
+    async fn a_bridges_commands_go_in_order_without_holding_the_runtime() {
+        let (mut bridge, _notices) = bridge_with(vec![unreachable_target("b1")]);
+        let mut done = bridge.command_done_rx.take().unwrap();
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let call = |n: u8, wait_ms: u64| -> CommandCall {
+            let sent = sent.clone();
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                sent.lock().unwrap().push(n);
+                Ok(())
+            })
+        };
+        let asked = Instant::now();
+        bridge.queue_command(
+            "hue.b1_l",
+            "b1",
+            "first",
+            call(1, 200),
+            AfterCommand::Nothing,
+            false,
+        );
+        bridge.queue_command(
+            "hue.b1_l",
+            "b1",
+            "second",
+            call(2, 0),
+            AfterCommand::Nothing,
+            false,
+        );
+        assert!(
+            asked.elapsed() < Duration::from_millis(100),
+            "queuing waits for nothing"
+        );
+
+        let a = tokio::time::timeout(Duration::from_secs(5), done.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let b = tokio::time::timeout(Duration::from_secs(5), done.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((a.0.operation, b.0.operation), ("first", "second"));
+        assert_eq!(*sent.lock().unwrap(), vec![1, 2], "sent in the order asked");
     }
 
     /// Asked to stop, the runtime answers and goes quiet, but does not end:
@@ -2307,6 +2978,20 @@ mod tests {
                 "motion_sensitivity is only supported for motion resources"
             )),
             Some("unsupported_field_for_resource")
+        );
+        assert_eq!(
+            Bridge::classify_command_error(Some("the Hue bridge is not answering")),
+            Some("unavailable")
+        );
+        assert_eq!(
+            Bridge::classify_command_error(Some(
+                "not sent: the Hue bridge took too long to get to it"
+            )),
+            Some("timeout")
+        );
+        assert_eq!(
+            Bridge::classify_command_error(Some("that is not one of this bridge's scenes")),
+            Some("not_found")
         );
         assert_eq!(
             Bridge::classify_command_error(Some("empty light command")),

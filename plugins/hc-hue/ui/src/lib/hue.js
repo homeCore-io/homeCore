@@ -77,6 +77,57 @@ export function hexToHs(hex) {
 	return { h: (h * 60 + 360) % 360, s: max ? d / max : 0 };
 }
 
+/** A colour in a word or two, for a screen reader: "orange", "pale blue",
+ * "white". */
+const HUE_WORDS = [
+	[15, 'red'],
+	[45, 'orange'],
+	[70, 'yellow'],
+	[160, 'green'],
+	[200, 'cyan'],
+	[255, 'blue'],
+	[290, 'purple'],
+	[335, 'pink'],
+	[360, 'red']
+];
+export function colourName(hex) {
+	const { h, s } = hexToHs(hex);
+	if (s < 0.1) return 'white';
+	const word = HUE_WORDS.find(([max]) => h < max)[1];
+	return s < 0.4 ? `pale ${word}` : word;
+}
+
+/** The wheel's keys: ←/→ turn the hue, ↑/↓ the saturation (Shift for big
+ * steps, Page Up and Down too), Home and End the hue's ends. `null` for a
+ * key it leaves alone. */
+export const WHEEL_STEP = { h: 5, s: 0.05, bigH: 30, bigS: 0.2 };
+export function wheelKey(hs, key, big = false) {
+	const dh = big ? WHEEL_STEP.bigH : WHEEL_STEP.h;
+	const ds = big ? WHEEL_STEP.bigS : WHEEL_STEP.s;
+	const turn = (d) => ({ h: (((hs.h + d) % 360) + 360) % 360, s: hs.s });
+	const reach = (d) => ({ h: hs.h, s: Math.round(clamp(hs.s + d, 0, 1) * 100) / 100 });
+	switch (key) {
+		case 'ArrowRight':
+			return turn(dh);
+		case 'ArrowLeft':
+			return turn(-dh);
+		case 'ArrowUp':
+			return reach(ds);
+		case 'ArrowDown':
+			return reach(-ds);
+		case 'PageUp':
+			return reach(WHEEL_STEP.bigS);
+		case 'PageDown':
+			return reach(-WHEEL_STEP.bigS);
+		case 'Home':
+			return { h: 0, s: hs.s };
+		case 'End':
+			return { h: 360 - WHEEL_STEP.h, s: hs.s };
+		default:
+			return null;
+	}
+}
+
 /** A white of `kelvin` as a screen draws it. */
 export function kelvinToHex(kelvin) {
 	const t = clamp(kelvin, 1000, 40000) / 100;
@@ -90,6 +141,13 @@ export function kelvinToHex(kelvin) {
  * says which (`color_mode`). */
 export const isWhite = (a) =>
 	a?.color_mode ? a.color_mode === 'color_temp' : !a?.supports_color_xy || !a?.color_xy;
+
+/** A white light's white in words: "2700 K", or "white" when it has not
+ * said which (never "0 K"). */
+export function whiteNow(a) {
+	const k = num(a?.color_temp);
+	return k && k > 0 ? `${Math.round(k)} K` : 'white';
+}
 
 /** A light's swatch: its gradient, colour or white. */
 export function swatchOf(a) {
@@ -149,11 +207,12 @@ export const paletteOf = (scene) => {
 	return Array.isArray(p) && p.length ? p : ['#ffd8a3'];
 };
 
-/** "3 min ago", from an ISO time. */
-export function ago(iso) {
+/** "3 min ago", from an ISO time, as of `now` (a screen's own clock, so
+ * the words move on with it). */
+export function ago(iso, now = new Date()) {
 	const t = Date.parse(iso ?? '');
 	if (!Number.isFinite(t)) return '';
-	const s = Math.max(0, (Date.now() - t) / 1000);
+	const s = Math.max(0, (now.getTime() - t) / 1000);
 	if (s < 60) return 'just now';
 	if (s < 3600) return `${Math.round(s / 60)} min ago`;
 	if (s < 86400) return `${Math.round(s / 3600)} h ago`;
@@ -196,7 +255,7 @@ export async function runStreaming(host, action, params = {}) {
 		case 'complete':
 			return { ok: true, data: end.data ?? {}, items: list };
 		case 'busy':
-			return { ok: false, error: 'Already running — try again when it has finished.', items: list };
+			return { ok: false, error: 'Already running. Try again when it has finished.', items: list };
 		case 'timeout':
 			return { ok: false, error: 'The plugin did not finish in time.', items: list };
 		case 'canceled':
@@ -252,6 +311,36 @@ export function offTargets(devices, rids, rooms = []) {
 }
 
 /**
+ * The rooms and zones a "Hue scenes" card shows, of `groups` (`groupsOf`):
+ * the ones its settings chose, else the first, so a new card shows
+ * something. Its settings start from the same, so they say what it shows.
+ */
+export const cardRooms = (config, groups) =>
+	Array.isArray(config?.rooms) && config.rooms.length ? groups.filter((g) => config.rooms.includes(g.rid)) : groups.slice(0, 1);
+
+/**
+ * Where bridge `b` (its device's attributes) is in the plugin's settings'
+ * `bridges` list, or -1: by its id, whatever the case (Hue says it in
+ * capitals, the settings often in small letters), else by its address.
+ */
+export function configuredBridge(list, b) {
+	if (!Array.isArray(list)) return -1;
+	const id = String(b?.bridge_id ?? '').toLowerCase();
+	// A host as written may carry a scheme, a port or capitals.
+	const plain = (h) =>
+		String(h ?? '')
+			.trim()
+			.toLowerCase()
+			.replace(/^https?:\/\//, '')
+			.replace(/\/$/, '')
+			.replace(/:\d+$/, '');
+	const host = plain(b?.host);
+	const byId = id ? list.findIndex((e) => String(e?.bridge_id ?? '').toLowerCase() === id) : -1;
+	if (byId >= 0) return byId;
+	return host ? list.findIndex((e) => plain(e?.host) === host) : -1;
+}
+
+/**
  * The scenes a "Hue scenes" card shows, from its settings: `null` for all
  * of its rooms' scenes, else the ones ticked — none at all included. A
  * list counts only with `pick` set; without it an empty list means all, as
@@ -275,11 +364,160 @@ export function toggleScene(config, offered, id) {
 /**
  * Today's motion: the history read when the panel opened, and the motion
  * seen live since, newer than the history's last; from midnight of `now`.
+ * Motion that began while the history was being read is in both: the
+ * history's time is homeCore's, the live one the browser's, a moment later.
+ * A live start within `SAME_MOTION_MS` of the history's last is that one —
+ * a Hue sensor holds its motion for about ten seconds, so it can't be a
+ * new one.
  */
+export const SAME_MOTION_MS = 10_000;
 export function motionToday(history, live, now = new Date()) {
 	const midnight = new Date(now);
 	midnight.setHours(0, 0, 0, 0);
 	const from = midnight.getTime();
 	const last = history.length ? Date.parse(history[history.length - 1].at) : -Infinity;
-	return [...history, ...live.filter((m) => Date.parse(m.at) > last)].filter((m) => Date.parse(m.at) >= from);
+	return [...history, ...live.filter((m) => Date.parse(m.at) > last + SAME_MOTION_MS)].filter((m) => Date.parse(m.at) >= from);
 }
+
+/**
+ * Each of a remote's `buttons`' last press, `{ at, how }` by its name: from
+ * the presses history gave when the panel opened and those seen live since
+ * (`{ at, value }`, the value as `last_press` says it: "Brighter held"). A
+ * button's "down" only starts a press, so it is not one.
+ */
+export function lastPresses(buttons, ...lists) {
+	const out = {};
+	for (const p of lists.flat()) {
+		const v = String(p?.value ?? '');
+		const b = buttons.find((name) => v.startsWith(`${name} `));
+		if (!b || v.endsWith(' down')) continue;
+		if (!out[b] || Date.parse(p.at) > Date.parse(out[b].at)) out[b] = { at: p.at, how: v.slice(b.length + 1) };
+	}
+	return out;
+}
+
+/**
+ * A room selector as the plugin compares it: small letters, each run of
+ * anything but letters and digits one `_`, none at the ends. "Mom & Dad"
+ * and a saved `mom___dad` are then the same room.
+ */
+export const squeeze = (s) =>
+	String(s ?? '')
+		.toLowerCase()
+		.replace(/[^a-z0-9]+/g, '_')
+		.replace(/^_+|_+$/g, '');
+
+/** The selector the page writes for a room or zone (`rooms` query row). */
+// Its grouped light's id where the plugin says it: one room, whatever
+// another bridge's room or a zone is called.
+export const roomSelector = (r) =>
+	typeof r.grouped_light_id === 'string' && r.grouped_light_id ? r.grouped_light_id : `${r.kind}:${squeeze(r.name)}`;
+
+/**
+ * Whether `selector`, from the plugin's settings, names room `r` (a `rooms`
+ * query row) in any form the plugin takes: its grouped light's resource id
+ * (the end of its device id, known while it is published), its name, or
+ * `room:`/`zone:` and its name.
+ */
+export function roomMatches(selector, r) {
+	const s = String(selector ?? '')
+		.trim()
+		.toLowerCase();
+	if (!s || !r) return false;
+	// Its grouped light's id: said by the plugin (also for a room that is
+	// not a device), else read off its device id.
+	const id = typeof r.device_id === 'string' ? r.device_id : '';
+	const rid =
+		typeof r.grouped_light_id === 'string'
+			? r.grouped_light_id.toLowerCase()
+			: id.includes('_')
+				? id.slice(id.lastIndexOf('_') + 1).toLowerCase()
+				: '';
+	if (rid && s === rid) return true;
+	// The plugin's own rule: `room:`/`zone:` must be its kind, the rest its
+	// name squeezed; a bare selector is its name squeezed.
+	const kinded = /^([^:]*):(.*)$/.exec(s);
+	if (kinded) return kinded[1] === r.kind && !!squeeze(kinded[2]) && squeeze(kinded[2]) === squeeze(r.name);
+	return !!squeeze(s) && squeeze(s) === squeeze(r.name);
+}
+
+/**
+ * The settings to patch (only the keys that change) so room `r` is, or is
+ * not, a device of its own. The plugin publishes a room when
+ * `publish_grouped_lights` (every room) is on or `publish_grouped_lights_for`
+ * names it, unless `skip_grouped_lights_for` names it: a skip always wins.
+ * So on takes it out of the skips, and names it unless every room is
+ * published already; off takes out each name of it, and skips it when every
+ * room is published.
+ */
+export function roomSwitch(hue, r, on) {
+	const list = (k) => (Array.isArray(hue?.[k]) ? hue[k] : []);
+	const every = hue?.publish_grouped_lights === true;
+	const pub = list('publish_grouped_lights_for');
+	const skip = list('skip_grouped_lights_for');
+	const mine = (s) => roomMatches(s, r);
+	const out = {};
+	if (on) {
+		if (skip.some(mine)) out.skip_grouped_lights_for = skip.filter((s) => !mine(s));
+		if (!every && !pub.some(mine)) out.publish_grouped_lights_for = [...pub, roomSelector(r)];
+	} else {
+		if (pub.some(mine)) out.publish_grouped_lights_for = pub.filter((s) => !mine(s));
+		if (every && !skip.some(mine)) out.skip_grouped_lights_for = [...skip, roomSelector(r)];
+	}
+	return out;
+}
+
+/**
+ * A gradient's points to offer: the light's own (`have`, as colours), padded
+ * with the last to as many as it can show (`gradient_points_capable`), at
+ * least two; three when it has not said. Capped at three, a lamp of five
+ * offered three while its text said five.
+ */
+export function gradientPoints(have, capable, fallback) {
+	// Hue takes at most five.
+	const n = capable > 1 ? Math.min(capable, 5) : 3;
+	const base = have.length ? have : [fallback];
+	return Array.from({ length: Math.max(have.length, n) }, (_, i) => base[i] ?? base[base.length - 1]);
+}
+
+/**
+ * A "Hue scenes" card's rooms with `rid` ticked or unticked. The last one
+ * stays: with none chosen the card falls back to its first room, so
+ * unticking the only one changed nothing anyone could see.
+ */
+export function toggleCardRoom(rooms, rid) {
+	if (!rooms.includes(rid)) return [...rooms, rid];
+	return rooms.length > 1 ? rooms.filter((r) => r !== rid) : rooms;
+}
+
+/**
+ * The page's rooms after the plugin's last answer to `rooms`, and what to
+ * say. Just after a restart an answer that lists nothing means the plugin
+ * has not synced yet, so the old list stays and nothing is said; with no
+ * old list there is nothing to keep, and none is what it has.
+ */
+export function roomsRead(r, old, restarted = false) {
+	if (!r.ok) return { rooms: old, error: `Could not read the rooms: ${r.error}` };
+	const list = r.data?.rooms ?? [];
+	if (restarted && !list.length && old.length) return { rooms: old, error: '' };
+	return { rooms: list, error: '' };
+}
+
+// A value as text with its keys in order, so two configs with the same
+// settings read the same however they were built.
+const settled = (v) =>
+	Array.isArray(v)
+		? `[${v.map(settled).join(',')}]`
+		: v && typeof v === 'object'
+			? `{${Object.keys(v)
+					.sort()
+					.map((k) => `${JSON.stringify(k)}:${settled(v[k])}`)
+					.join(',')}}`
+			: JSON.stringify(v ?? null);
+
+/**
+ * Whether the config handed to a card's settings is one of those they
+ * saved (`sent`), coming back. Anything else is another card's, or changed
+ * from elsewhere, and the settings' working copy must go.
+ */
+export const isEcho = (sent, config) => sent.some((s) => settled(s) === settled(config ?? {}));

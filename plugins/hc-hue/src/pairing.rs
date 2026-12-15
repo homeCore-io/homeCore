@@ -91,8 +91,25 @@ impl PairingHandle {
 
     /// Save a bridge's new address in core's learned state.
     pub(crate) async fn set_address(&self, bridge_id: &str, address: &str) -> anyhow::Result<()> {
+        learned_known(&self.learned_state).await;
+        // One write at a time, held to its persist: two built from the
+        // same document each dropped the other's change.
+        let _one_at_a_time = crate::pairing::LEARNED_WRITES.lock().await;
+        // Where it was until now, by what was learned of it: an entry listed
+        // by address alone is found by that.
+        let was_at = self
+            .learned()
+            .get("bridges")
+            .and_then(|b| b.as_object())
+            .and_then(|b| b.iter().find(|(id, _)| id.eq_ignore_ascii_case(bridge_id)))
+            .and_then(|(_, r)| r.get("address").or_else(|| r.get("host")))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let settings_host =
+            crate::config::settings_host(&self.plugin_cfg.lock().await.bridges, bridge_id, &was_at);
         let delta = learned_write(&self.learned_state, |current| {
-            crate::config::build_bridge_address_delta(current, bridge_id, address)
+            crate::config::build_bridge_address_delta(current, bridge_id, address, &settings_host)
         });
         self.state_writer
             .persist(&delta)
@@ -243,6 +260,10 @@ async fn unpair_bridge(ctx: StreamContext, params: Value, handle: UnpairHandle) 
 /// [`persist_app_key`]: mutate the shared cell + persist to core so a follow-up
 /// read sees the removal before core echoes the retained doc back.
 async fn persist_bridge_removal(handle: &UnpairHandle, bridge_id: &str) -> Result<()> {
+    learned_known(&handle.learned_state).await;
+    // One write at a time, held to its persist: two built from the
+    // same document each dropped the other's change.
+    let _one_at_a_time = crate::pairing::LEARNED_WRITES.lock().await;
     let delta = learned_write(&handle.learned_state, |current| {
         crate::config::build_bridge_state_removal(current, bridge_id)
     });
@@ -509,12 +530,7 @@ pub(crate) async fn resolve_target(
     // No host given — discover and pick a bridge that isn't already
     // listed in config (no point re-pairing one we already have keys for).
     let cfg_snapshot = handle.plugin_cfg.lock().await.clone();
-    let learned = handle
-        .learned_state
-        .lock()
-        .unwrap()
-        .clone()
-        .unwrap_or_else(|| json!({}));
+    let learned = handle.learned();
     let discovered = discovery::discover_bridges(&cfg_snapshot.hue)
         .await
         .context("discovery failed")?;
@@ -690,8 +706,17 @@ pub(crate) async fn persist_app_key(
     target: &BridgeTarget,
     app_key: &str,
 ) -> Result<()> {
+    learned_known(&handle.learned_state).await;
+    // One write at a time, held to its persist: two built from the
+    // same document each dropped the other's change.
+    let _one_at_a_time = crate::pairing::LEARNED_WRITES.lock().await;
+    let settings_host = crate::config::settings_host(
+        &handle.plugin_cfg.lock().await.bridges,
+        &target.bridge_id,
+        &target.host,
+    );
     let delta = learned_write(&handle.learned_state, |current| {
-        crate::config::build_bridge_state_delta(current, target, app_key)
+        crate::config::build_bridge_state_delta(current, target, app_key, &settings_host)
     });
     handle
         .state_writer
@@ -699,6 +724,24 @@ pub(crate) async fn persist_app_key(
         .await
         .context("persisting app_key to core learned state")
 }
+
+/// Wait a little for core's learned-state document before writing to it.
+/// Its `bridges` is written whole (core merges only the top level), so a
+/// write built before the document came held only the new bridge, and the
+/// others' keys were lost. Core sends it as the plugin connects, so this
+/// is a moment at most; a plugin that never wrote any gets none, and after
+/// the wait there is nothing to lose.
+pub(crate) async fn learned_known(cell: &LearnedState) {
+    for _ in 0..50 {
+        if cell.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+/// Held from building a learned-state write to persisting it.
+pub(crate) static LEARNED_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The learned-state write `build` makes from what is known of the document,
 /// kept in `cell` too so a follow-up read sees it before core echoes it back.

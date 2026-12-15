@@ -11,7 +11,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::hue::api::HueApiClient;
 use crate::hue::discovery;
@@ -38,6 +38,19 @@ struct Pairing {
 }
 
 static PAIRING: LazyLock<Mutex<Pairing>> = LazyLock::new(|| Mutex::new(Pairing::new()));
+
+/// A bridge was removed: a pairing of it from the plugin page stops too
+/// (pressed after, its key brought the bridge back). Too late once its key
+/// is being saved.
+pub(crate) fn cancel_pairing_of(bridge_id: &str) {
+    let mut p = PAIRING.lock().unwrap_or_else(|e| e.into_inner());
+    if p.target
+        .as_ref()
+        .is_some_and(|t| t.bridge_id.eq_ignore_ascii_case(bridge_id))
+    {
+        p.cancel();
+    }
+}
 
 impl Pairing {
     const fn new() -> Self {
@@ -118,8 +131,15 @@ pub async fn run(
     })
 }
 
+/// Said when the page looks for bridges with looking turned off: an empty
+/// list read as "none here".
+const LOOKING_OFF: &str = "Looking for bridges is turned off in the plugin's settings (discovery_enabled). Add the bridge by its address instead.";
+
 async fn find_bridges(handle: &PairingHandle) -> Value {
     let cfg = handle.config().await;
+    if !cfg.hue.discovery_enabled {
+        return json!({ "status": "error", "error": LOOKING_OFF });
+    }
     match discovery::discover_bridges(&cfg.hue).await {
         Ok(found) => {
             let learned = handle.learned();
@@ -198,6 +218,9 @@ async fn pair(
         }
         (None, Some(id)) => {
             let cfg = handle.config().await;
+            if !cfg.hue.discovery_enabled {
+                return Err(LOOKING_OFF.into());
+            }
             let found = discovery::discover_bridges(&cfg.hue)
                 .await
                 .map_err(|e| format!("Could not look for bridges: {e}"))?;
@@ -242,6 +265,11 @@ async fn pair(
         match api.pair_bridge("homecore#hc_hue").await {
             Ok(key) => break key,
             Err(e) if e.to_string().contains("link button not pressed") => {}
+            // A request that got no answer (a dropped packet, a busy bridge)
+            // is asked again until the window ends, not taken as a no.
+            Err(e) if e.to_string().contains("request failed") => {
+                debug!(error = %e, "A pairing request got no answer; asking again");
+            }
             Err(e) => return Err(format!("The bridge said no: {e}")),
         }
         if Instant::now() >= deadline {
@@ -259,10 +287,16 @@ async fn pair(
 
     let mut paired = target.clone();
     paired.app_key = Some(app_key.clone());
-    if let Err(e) = crate::pairing::persist_app_key(handle, &target, &app_key).await {
-        warn!(error = %e, "Paired, but could not save the key; it will need pairing again after a restart");
-    }
+    let saved = crate::pairing::persist_app_key(handle, &target, &app_key).await;
+    // Used now either way; a key not saved is said, not shown as "paired":
+    // the bridge came back unpaired after a restart with nothing to say why.
     handle.add_bridge(paired).await;
+    if let Err(e) = saved {
+        warn!(error = %e, "Paired, but could not save the key; it will need pairing again after a restart");
+        return Err(format!(
+            "Paired, but homeCore could not save the bridge's key ({e:#}), so it needs pairing again after the plugin restarts."
+        ));
+    }
     Ok(())
 }
 
@@ -289,7 +323,12 @@ async fn set_address(params: &Value, handle: &PairingHandle) -> Value {
         verify_tls: false,
         allow_self_signed: true,
     });
-    let answered = match probe.fetch_bridge_summary().await {
+    // Within the page's wait: an address where nothing answers (nor refuses)
+    // took two 8 s tries, and the page gave up before it heard why.
+    let answered = match tokio::time::timeout(Duration::from_secs(6), probe.fetch_bridge_summary())
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer")))
+    {
         Ok(summary) => summary
             .get("bridge_config")
             .and_then(|c| c.get("bridgeid"))

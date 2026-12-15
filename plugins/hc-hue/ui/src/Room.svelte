@@ -8,6 +8,7 @@
 <!-- A Hue room or zone's panel: its scenes, the whole room at once, and
      each of its lights. -->
 <script>
+	import { untrack } from 'svelte';
 	import Wheel from './lib/Wheel.svelte';
 	import Scenes from './lib/SceneTiles.svelte';
 	import { adopt, FADES, fadeWords, hexToXy, kelvinToHex, num, runningIn, scenesOf, swatchOf } from './lib/hue.js';
@@ -44,13 +45,20 @@
 	let saving = $state(false);
 	let newName = $state('');
 	let editing = $state(false);
+	// A scene being saved: Save takes no second click or Enter until the
+	// bridge answers, which made the same scene twice.
+	let storing = $state(false);
 	async function saveScene() {
 		const name = newName.trim();
-		if (!name) return;
-		await send(deviceId, { action: 'save_scene', name });
-		if (!error) {
-			newName = '';
-			saving = false;
+		if (!name || storing) return;
+		storing = true;
+		try {
+			if (await send(deviceId, { action: 'save_scene', name })) {
+				newName = '';
+				saving = false;
+			}
+		} finally {
+			storing = false;
 		}
 	}
 	async function rename(s, name) {
@@ -71,14 +79,42 @@
 	let fade = $state(400);
 
 	let error = $state('');
+	// An answer for a room no longer shown says nothing on this one.
 	async function send(id, body) {
+		const room = deviceId;
 		error = '';
 		const r = await hc.command(id, body);
+		if (deviceId !== room) return false;
 		if (!r.ok) error = r.error;
+		return r.ok;
 	}
-	const all = (body) => send(deviceId, { ...body, transition_ms: fade });
+	// The whole room at once, with a short fade of its own: the fade picked
+	// is the scenes', and a 30 min one made All off take 30 min.
+	const all = (body) => send(deviceId, { ...body, transition_ms: 400 });
+	// A scene the bridge refused, said only while the panel still shows the
+	// room it was tapped in.
+	const sceneError = (room) => (e) => {
+		if (room === deviceId) error = e;
+	};
 
 	let picking = $state(false);
+
+	// The app reuses this panel for another room: what was being typed,
+	// edited or said for the last one goes.
+	let shown;
+	$effect.pre(() => {
+		const id = deviceId;
+		untrack(() => {
+			if (shown !== undefined && id !== shown) {
+				error = '';
+				saving = false;
+				newName = '';
+				editing = false;
+				picking = false;
+			}
+			shown = id;
+		});
+	});
 	const kind = $derived(a.group_kind === 'zone' ? 'Hue zone' : 'Hue room');
 </script>
 
@@ -111,7 +147,7 @@
 							}}
 						>
 							<input class="name-in" bind:value={newName} placeholder="Its name" aria-label="Name of the new scene" />
-							<button class="hc-pill go" type="submit">Save how it is now</button>
+							<button class="hc-pill go" type="submit" disabled={storing}>{storing ? 'Saving…' : 'Save how it is now'}</button>
 						</form>
 					{/if}
 					{#if !scenes.length}
@@ -121,7 +157,7 @@
 							{#each scenes as s (s.device_id)}
 								<li>
 									{#if s.attributes.smart}
-										<b>{hc.devices.label(s)}</b><span class="hc-quiet">a smart scene — change it in the Hue app</span>
+										<b>{hc.devices.label(s)}</b><span class="hc-quiet">a smart scene: change it in the Hue app</span>
 									{:else}
 										<input
 											class="name-in"
@@ -135,7 +171,7 @@
 							{/each}
 						</ul>
 					{:else}
-						<Scenes {hc} {scenes} columns={4} options={{ dynamic, transition_ms: fade }} onerror={(e) => (error = e)} />
+						<Scenes {hc} {scenes} columns={4} options={{ dynamic, transition_ms: fade }} onstart={() => (error = '')} onerror={sceneError(deviceId)} />
 					{/if}
 					{#if scenes.length}
 						<span class="hc-row">
