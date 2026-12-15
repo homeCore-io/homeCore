@@ -45,12 +45,20 @@
 	let saving = $state(false);
 	let newName = $state('');
 	let editing = $state(false);
+	// A scene being saved: Save takes no second click or Enter until the
+	// bridge answers, which made the same scene twice.
+	let storing = $state(false);
 	async function saveScene() {
 		const name = newName.trim();
-		if (!name) return;
-		if (await send(deviceId, { action: 'save_scene', name })) {
-			newName = '';
-			saving = false;
+		if (!name || storing) return;
+		storing = true;
+		try {
+			if (await send(deviceId, { action: 'save_scene', name })) {
+				newName = '';
+				saving = false;
+			}
+		} finally {
+			storing = false;
 		}
 	}
 	async function rename(s, name) {
@@ -80,7 +88,14 @@
 		if (!r.ok) error = r.error;
 		return r.ok;
 	}
-	const all = (body) => send(deviceId, { ...body, transition_ms: fade });
+	// The whole room at once, with a short fade of its own: the fade picked
+	// is the scenes', and a 30 min one made All off take 30 min.
+	const all = (body) => send(deviceId, { ...body, transition_ms: 400 });
+	// A scene the bridge refused, said only while the panel still shows the
+	// room it was tapped in.
+	const sceneError = (room) => (e) => {
+		if (room === deviceId) error = e;
+	};
 
 	let picking = $state(false);
 
@@ -132,7 +147,7 @@
 							}}
 						>
 							<input class="name-in" bind:value={newName} placeholder="Its name" aria-label="Name of the new scene" />
-							<button class="hc-pill go" type="submit">Save how it is now</button>
+							<button class="hc-pill go" type="submit" disabled={storing}>{storing ? 'Saving…' : 'Save how it is now'}</button>
 						</form>
 					{/if}
 					{#if !scenes.length}
@@ -156,7 +171,7 @@
 							{/each}
 						</ul>
 					{:else}
-						<Scenes {hc} {scenes} columns={4} options={{ dynamic, transition_ms: fade }} onerror={(e) => (error = e)} />
+						<Scenes {hc} {scenes} columns={4} options={{ dynamic, transition_ms: fade }} onerror={sceneError(deviceId)} />
 					{/if}
 					{#if scenes.length}
 						<span class="hc-row">

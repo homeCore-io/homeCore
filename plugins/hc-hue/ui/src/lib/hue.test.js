@@ -1,5 +1,19 @@
 import { describe, expect, it } from 'vitest';
-import { batteryLow, colourName, configuredBridge, refreshProblem, runStreaming, stepScenes, wheelKey } from './hue.js';
+import {
+	batteryLow,
+	colourName,
+	configuredBridge,
+	gradientPoints,
+	refreshProblem,
+	roomMatches,
+	roomSelector,
+	roomSwitch,
+	runStreaming,
+	squeeze,
+	stepScenes,
+	toggleCardRoom,
+	wheelKey
+} from './hue.js';
 
 describe('a streaming action', () => {
 	const streaming = (end, events = []) => ({
@@ -116,5 +130,69 @@ describe('a bridge in the plugin’s settings', () => {
 		expect(configuredBridge(list, { bridge_id: '001788fffe000000', host: '10.0.0.6' })).toBe(-1);
 		expect(configuredBridge(undefined, { bridge_id: 'ecb5fafffe0a1b2c' })).toBe(-1);
 		expect(configuredBridge([{ bridge_id: '', host: '' }], { bridge_id: '', host: '' })).toBe(-1);
+	});
+});
+
+describe('a room as a device', () => {
+	const mom = { id: 'r1', kind: 'room', name: 'Mom & Dad', device_id: 'hue.001788fffe6841b3_3f2a-11' };
+	const unpublished = { ...mom, device_id: null };
+
+	it('squeezes a selector as the plugin does', () => {
+		expect(squeeze('Mom & Dad')).toBe('mom_dad');
+		expect(squeeze('  mom___dad_ ')).toBe('mom_dad');
+		expect(roomSelector(mom)).toBe('room:mom_dad');
+	});
+
+	it('knows the room by any name the plugin takes', () => {
+		for (const s of ['room:mom___dad', 'room:Mom & Dad', 'Mom & Dad', 'mom_dad', '3F2A-11']) expect(roomMatches(s, mom)).toBe(true);
+		expect(roomMatches('zone:mom_dad', mom)).toBe(false);
+		expect(roomMatches('room:kitchen', mom)).toBe(false);
+		expect(roomMatches('9c1d-22', { kind: 'room', name: 'Den', device_id: null, grouped_light_id: '9C1D-22' })).toBe(true);
+		expect(roomMatches('', mom)).toBe(false);
+		// Unpublished, its grouped light's id is not known.
+		expect(roomMatches('3f2a-11', unpublished)).toBe(false);
+	});
+
+	it('turns a room on past a skip, naming it only when not every room is', () => {
+		expect(roomSwitch({ skip_grouped_lights_for: ['room:mom___dad', 'room:garage'] }, unpublished, true)).toEqual({
+			skip_grouped_lights_for: ['room:garage'],
+			publish_grouped_lights_for: ['room:mom_dad']
+		});
+		expect(roomSwitch({ publish_grouped_lights: true, skip_grouped_lights_for: ['Mom & Dad'] }, unpublished, true)).toEqual({
+			skip_grouped_lights_for: []
+		});
+		expect(roomSwitch({ publish_grouped_lights_for: ['room:mom___dad'] }, unpublished, true)).toEqual({});
+	});
+
+	it('turns a room off in every form, skipping it when every room is published', () => {
+		expect(roomSwitch({ publish_grouped_lights_for: ['room:mom___dad', '3f2a-11', 'Kitchen'] }, mom, false)).toEqual({
+			publish_grouped_lights_for: ['Kitchen']
+		});
+		expect(roomSwitch({ publish_grouped_lights: true, publish_grouped_lights_for: ['mom_dad'] }, mom, false)).toEqual({
+			publish_grouped_lights_for: [],
+			skip_grouped_lights_for: ['room:mom_dad']
+		});
+	});
+});
+
+describe('a gradient', () => {
+	it('offers as many points as the lamp shows', () => {
+		expect(gradientPoints(['#111111', '#222222', '#333333'], 5, '#ff8a3d')).toEqual([
+			'#111111',
+			'#222222',
+			'#333333',
+			'#333333',
+			'#333333'
+		]);
+		expect(gradientPoints([], 0, '#ff8a3d')).toHaveLength(3);
+		expect(gradientPoints(['#111111', '#222222'], 2, '#ff8a3d')).toEqual(['#111111', '#222222']);
+	});
+});
+
+describe('a scenes card', () => {
+	it('keeps its last room ticked', () => {
+		expect(toggleCardRoom(['a'], 'a')).toEqual(['a']);
+		expect(toggleCardRoom(['a', 'b'], 'a')).toEqual(['b']);
+		expect(toggleCardRoom(['a'], 'b')).toEqual(['a', 'b']);
 	});
 });

@@ -22,6 +22,16 @@ export function kindOf(v, type) {
 	return 'look';
 }
 
+/** The kind the editor shows: what the step reads as, else a scene on a
+ * scene device and a look elsewhere. A look left with no colour or
+ * brightness (`{on: true, transition_ms}`) reads as on or off; while the
+ * person is in the look they `picked`, it stays a look, so the tab does not
+ * jump away under them. */
+export function shownKind(v, type, picked) {
+	const k = kindOf(v, type) ?? (type === 'scene' ? 'scene' : 'look');
+	return picked === 'look' && k === 'power' ? 'look' : k;
+}
+
 const WHITE_WORDS = [
 	[2400, 'candlelight'],
 	[3200, 'warm white'],

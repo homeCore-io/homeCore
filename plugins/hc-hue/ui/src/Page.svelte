@@ -5,7 +5,7 @@
      settings. -->
 <script>
 	import Pair from './lib/Pair.svelte';
-	import { adopt, batteryLow, configuredBridge, num, refreshProblem, runStreaming } from './lib/hue.js';
+	import { adopt, batteryLow, configuredBridge, num, refreshProblem, roomSwitch, runStreaming } from './lib/hue.js';
 
 	let { host: hc } = $props();
 	const me = $host();
@@ -29,10 +29,22 @@
 	// Rooms and zones, published as devices or not, from the plugin.
 	let rooms = $state([]);
 	let config = $state(null);
-	async function load() {
-		const r = await hc.query('rooms');
-		if (r.ok) rooms = r.data.rooms ?? [];
-		else error = `Could not read the rooms: ${r.error}`;
+	const wait = (ms) => new Promise((go) => setTimeout(go, ms));
+	// `restarted`: the plugin was just restarted, and until its first sync it
+	// may not answer or list no rooms. Then the rooms are asked again a few
+	// times, and the old list kept meanwhile rather than blanked.
+	async function load(restarted = false) {
+		for (let tries = 0; ; tries++) {
+			const r = await hc.query('rooms');
+			const list = r.ok ? (r.data.rooms ?? []) : [];
+			if (restarted && tries < 5 && (!r.ok || (!list.length && rooms.length))) {
+				await wait(2000);
+				continue;
+			}
+			if (r.ok) rooms = list;
+			else error = `Could not read the rooms: ${r.error}`;
+			break;
+		}
 		if (admin) {
 			const c = await hc.config.get();
 			if (c.ok) config = c.data;
@@ -43,28 +55,41 @@
 		if (hc) void load();
 	});
 	const hue = $derived(config?.hue ?? {});
-	const slug = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
-	const selector = (r) => `${r.kind}:${slug(r.name)}`;
 	const published = (r) => r.device_id !== null && r.device_id !== undefined;
+	// The bridge a room is on, by the name homeCore gives it.
+	const bridgeLabel = (r) => {
+		const b = bridges.find((b) => b.attributes.bridge_id?.toLowerCase() === r.bridge_id?.toLowerCase());
+		return b ? hc.devices.label(b) : '';
+	};
 
+	// A switch being saved; every switch waits until the plugin has restarted
+	// and the page has read it again. A second flip before then built on the
+	// settings as they were and undid the first.
 	let saving = $state('');
 	let error = $state('');
 	async function setting(values, what) {
 		saving = what;
 		error = '';
-		const r = await hc.config.patch('hue', values);
-		if (r.ok) {
+		try {
+			const r = await hc.config.patch('hue', values);
+			if (!r.ok) {
+				error = r.error;
+				await load();
+				return;
+			}
+			// Saved: the page's copy says so at once, whatever the reload finds.
+			if (config) config = { ...config, hue: { ...(config.hue ?? {}), ...values } };
 			const back = await hc.config.restartPlugin();
 			if (!back.ok) error = back.error;
-		} else error = r.error;
-		saving = '';
-		setTimeout(load, 4000);
+			await wait(4000);
+			await load(true);
+		} finally {
+			saving = '';
+		}
 	}
 	function toggleRoom(r) {
-		const now = Array.isArray(hue.publish_grouped_lights_for) ? hue.publish_grouped_lights_for : [];
-		const sel = selector(r);
-		const next = published(r) ? now.filter((s) => s !== sel && slug(s.replace(/^(room|zone):/, '')) !== slug(r.name)) : [...now, sel];
-		setting({ publish_grouped_lights_for: next }, r.id);
+		const values = roomSwitch(hue, r, !published(r));
+		if (Object.keys(values).length) void setting(values, r.id);
 	}
 
 	let refreshing = $state(false);
@@ -118,12 +143,26 @@
 			}
 			// The plugin forgets the bridge and its key; the settings are
 			// homeCore's, and a bridge listed in them is connected to again at
-			// the next start. The page can write a section's fields
-			// (`host.config.patch`) but not the `[[bridges]]` list, so it says
-			// where to take it out.
-			if (configuredBridge(config?.bridges, b.attributes) >= 0)
-				error = `${name} is removed, but it is still listed under Static bridges in the plugin's settings, and comes back when the plugin restarts. Take it out there.`;
-			void load();
+			// the next start. An app with `host.config.replaceTables` takes the
+			// row out of `[[bridges]]`: the others go back exactly as read, so
+			// their keys (kept hidden as `__redacted__`) stay. An older app, or
+			// one that fails, says where to take it out.
+			if (configuredBridge(config?.bridges, b.attributes) >= 0) {
+				const listed = `${name} is removed, but it is still listed under Static bridges in the plugin's settings, and comes back when the plugin restarts. Take it out there.`;
+				if (typeof hc.config.replaceTables !== 'function') error = listed;
+				else {
+					// The rows as homeCore has them now, not as the page last read them.
+					const now = await hc.config.get();
+					const list = now.ok ? now.data?.bridges : $state.snapshot(config?.bridges);
+					const at = configuredBridge(list, b.attributes);
+					if (at >= 0) {
+						const w = await hc.config.replaceTables('bridges', list.filter((_, i) => i !== at));
+						if (!w.ok)
+							error = `${name} is removed, but homeCore could not take it out of Static bridges in the plugin's settings (${w.error}), so it comes back when the plugin restarts. Take it out there.`;
+					}
+				}
+			}
+			await load();
 		} finally {
 			delete removing[id];
 		}
@@ -264,7 +303,7 @@
 							<td
 								>{#if published(r)}<button class="link" onclick={() => hc.ui.openDevice(r.device_id)}>{r.name}</button>{:else}{r.name}{/if}
 								{#if r.kind === 'zone'}<span class="hc-quiet">zone</span>{/if}
-								{#if bridges.length > 1}<span class="hc-quiet">· {bridges.find((b) => b.attributes.bridge_id?.toLowerCase() === r.bridge_id?.toLowerCase())?.name ?? ''}</span>{/if}
+								{#if bridges.length > 1}<span class="hc-quiet">· {bridgeLabel(r)}</span>{/if}
 							</td>
 							<td class="hc-num">{r.lights} · {r.scenes}</td>
 							<td>

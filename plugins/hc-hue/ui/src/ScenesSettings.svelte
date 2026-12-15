@@ -8,7 +8,7 @@
 <!-- "Hue scenes" settings: what it is called, which rooms, which of their
      scenes, and whether it has an All off. -->
 <script>
-	import { adopt, cardRooms, groupsOf, paletteOf, pickedScenes, scenesOf, toggleScene } from './lib/hue.js';
+	import { adopt, cardRooms, groupsOf, paletteOf, pickedScenes, scenesOf, toggleCardRoom, toggleScene } from './lib/hue.js';
 
 	let { host: hc, config = {} } = $props();
 	const me = $host();
@@ -29,8 +29,12 @@
 	// The rooms the card shows: with none chosen yet, the one it falls back
 	// to, so the settings start from what is on the card.
 	const rooms = $derived(cardRooms(cfg, groups).map((g) => g.rid));
-	const toggleRoom = (rid) =>
-		save({ ...cfg, rooms: rooms.includes(rid) ? rooms.filter((r) => r !== rid) : [...rooms, rid] });
+	// The last one ticked stays ticked (`toggleCardRoom`).
+	const toggleRoom = (rid) => {
+		const next = toggleCardRoom(rooms, rid);
+		if (next !== rooms) save({ ...cfg, rooms: next });
+	};
+	const isLast = (rid) => rooms.length === 1 && rooms[0] === rid;
 	const offered = $derived(rooms.flatMap((rid) => scenesOf(devices, rid)));
 	// null: all of them; a list, empty too: the ones ticked.
 	const picked = $derived(pickedScenes(cfg));
@@ -46,7 +50,13 @@
 	<span class="hc-label">Rooms and zones</span>
 	<span class="hc-row">
 		{#each groups as g (g.rid)}
-			<button class="hc-pill" class:go={rooms.includes(g.rid)} aria-pressed={rooms.includes(g.rid)} onclick={() => toggleRoom(g.rid)}
+			<button
+				class="hc-pill"
+				class:go={rooms.includes(g.rid)}
+				aria-pressed={rooms.includes(g.rid)}
+				aria-disabled={isLast(g.rid)}
+				title={isLast(g.rid) ? 'A card shows at least one room. Tick another to change it.' : undefined}
+				onclick={() => toggleRoom(g.rid)}
 				>{g.name}{g.kind === 'zone' ? ' (zone)' : ''}</button
 			>
 		{/each}

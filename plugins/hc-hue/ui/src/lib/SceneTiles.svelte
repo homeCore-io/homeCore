@@ -6,11 +6,14 @@
 	let { hc, scenes, columns = 2, compact = false, where = false, options = {}, onerror } = $props();
 	let busy = $state('');
 
+	// The error goes to the `onerror` of the tap: a panel moved on to another
+	// device hands a new one, which must not hear of the last device's scene.
 	async function apply(scene) {
+		const tell = onerror;
 		busy = scene.device_id;
 		const r = await hc.command(scene.device_id, { action: 'activate', ...options });
 		busy = '';
-		if (!r.ok) onerror?.(r.error);
+		if (!r.ok) tell?.(r.error);
 	}
 </script>
 

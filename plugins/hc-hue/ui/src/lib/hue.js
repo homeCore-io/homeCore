@@ -387,3 +387,91 @@ export function lastPresses(buttons, ...lists) {
 	}
 	return out;
 }
+
+/**
+ * A room selector as the plugin compares it: small letters, each run of
+ * anything but letters and digits one `_`, none at the ends. "Mom & Dad"
+ * and a saved `mom___dad` are then the same room.
+ */
+export const squeeze = (s) =>
+	String(s ?? '')
+		.toLowerCase()
+		.replace(/[^a-z0-9]+/g, '_')
+		.replace(/^_+|_+$/g, '');
+
+/** The selector the page writes for a room or zone (`rooms` query row). */
+export const roomSelector = (r) => `${r.kind}:${squeeze(r.name)}`;
+
+/**
+ * Whether `selector`, from the plugin's settings, names room `r` (a `rooms`
+ * query row) in any form the plugin takes: its grouped light's resource id
+ * (the end of its device id, known while it is published), its name, or
+ * `room:`/`zone:` and its name.
+ */
+export function roomMatches(selector, r) {
+	const s = String(selector ?? '')
+		.trim()
+		.toLowerCase();
+	if (!s || !r) return false;
+	// Its grouped light's id: said by the plugin (also for a room that is
+	// not a device), else read off its device id.
+	const id = typeof r.device_id === 'string' ? r.device_id : '';
+	const rid =
+		typeof r.grouped_light_id === 'string'
+			? r.grouped_light_id.toLowerCase()
+			: id.includes('_')
+				? id.slice(id.lastIndexOf('_') + 1).toLowerCase()
+				: '';
+	if (rid && s === rid) return true;
+	const kinded = /^(room|zone):(.*)$/.exec(s);
+	if (kinded) return kinded[1] === r.kind && squeeze(kinded[2]) === squeeze(r.name);
+	return squeeze(s) === squeeze(r.name);
+}
+
+/**
+ * The settings to patch (only the keys that change) so room `r` is, or is
+ * not, a device of its own. The plugin publishes a room when
+ * `publish_grouped_lights` (every room) is on or `publish_grouped_lights_for`
+ * names it, unless `skip_grouped_lights_for` names it: a skip always wins.
+ * So on takes it out of the skips, and names it unless every room is
+ * published already; off takes out each name of it, and skips it when every
+ * room is published.
+ */
+export function roomSwitch(hue, r, on) {
+	const list = (k) => (Array.isArray(hue?.[k]) ? hue[k] : []);
+	const every = hue?.publish_grouped_lights === true;
+	const pub = list('publish_grouped_lights_for');
+	const skip = list('skip_grouped_lights_for');
+	const mine = (s) => roomMatches(s, r);
+	const out = {};
+	if (on) {
+		if (skip.some(mine)) out.skip_grouped_lights_for = skip.filter((s) => !mine(s));
+		if (!every && !pub.some(mine)) out.publish_grouped_lights_for = [...pub, roomSelector(r)];
+	} else {
+		if (pub.some(mine)) out.publish_grouped_lights_for = pub.filter((s) => !mine(s));
+		if (every && !skip.some(mine)) out.skip_grouped_lights_for = [...skip, roomSelector(r)];
+	}
+	return out;
+}
+
+/**
+ * A gradient's points to offer: the light's own (`have`, as colours), padded
+ * with the last to as many as it can show (`gradient_points_capable`), at
+ * least two; three when it has not said. Capped at three, a lamp of five
+ * offered three while its text said five.
+ */
+export function gradientPoints(have, capable, fallback) {
+	const n = capable > 1 ? capable : 3;
+	const base = have.length ? have : [fallback];
+	return Array.from({ length: Math.max(have.length, n) }, (_, i) => base[i] ?? base[base.length - 1]);
+}
+
+/**
+ * A "Hue scenes" card's rooms with `rid` ticked or unticked. The last one
+ * stays: with none chosen the card falls back to its first room, so
+ * unticking the only one changed nothing anyone could see.
+ */
+export function toggleCardRoom(rooms, rid) {
+	if (!rooms.includes(rid)) return [...rooms, rid];
+	return rooms.length > 1 ? rooms.filter((r) => r !== rid) : rooms;
+}

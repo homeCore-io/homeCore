@@ -13,7 +13,9 @@
 	import Scenes from './lib/SceneTiles.svelte';
 	import {
 		adopt,
+		colourName,
 		effectName,
+		gradientPoints,
 		glowOf,
 		hexToXy,
 		isWhite,
@@ -67,6 +69,11 @@
 		if (!r.ok && to === deviceId) error = r.error;
 	}
 	const power = () => send({ on: !a.on });
+	// A scene the bridge refused, said only while the panel still shows the
+	// light it was tapped on.
+	const sceneError = (to) => (e) => {
+		if (to === deviceId) error = e;
+	};
 
 	let kHeld = $state(null);
 	const kelvin = $derived(kHeld ?? num(a.color_temp) ?? 2700);
@@ -98,12 +105,9 @@
 
 	// A gradient's points: the light's own, padded to what it can show.
 	let point = $state(0);
-	const gradient = $derived.by(() => {
-		const have = Array.isArray(a.gradient_points) ? a.gradient_points.map((p) => xyToHex(p.x, p.y)) : [];
-		const n = Math.max(2, Math.min(points || 3, 5));
-		const base = have.length ? have : [colourNow];
-		return Array.from({ length: Math.max(have.length, Math.min(n, 3)) }, (_, i) => base[i] ?? base[base.length - 1]);
-	});
+	const gradient = $derived(
+		gradientPoints(Array.isArray(a.gradient_points) ? a.gradient_points.map((p) => xyToHex(p.x, p.y)) : [], points, colourNow)
+	);
 	function gradientColour(hex) {
 		const next = gradient.slice();
 		next[point] = hex;
@@ -190,9 +194,9 @@
 							<h3>Light</h3>
 							{#if canColour}
 								<span class="seg" role="group" aria-label="Kind of light">
-									{#if canWhite}<button class:on={tab === 'white'} onclick={() => (chosen = 'white')}>White</button>{/if}
-									<button class:on={tab === 'colour'} onclick={() => (chosen = 'colour')}>Colour</button>
-									{#if points > 1}<button class:on={tab === 'gradient'} onclick={() => (chosen = 'gradient')}>Gradient</button>{/if}
+									{#if canWhite}<button class:on={tab === 'white'} aria-pressed={tab === 'white'} onclick={() => (chosen = 'white')}>White</button>{/if}
+									<button class:on={tab === 'colour'} aria-pressed={tab === 'colour'} onclick={() => (chosen = 'colour')}>Colour</button>
+									{#if points > 1}<button class:on={tab === 'gradient'} aria-pressed={tab === 'gradient'} onclick={() => (chosen = 'gradient')}>Gradient</button>{/if}
 								</span>
 							{/if}
 						</div>
@@ -213,7 +217,7 @@
 									<span class="hc-label">From its room's scenes</span>
 									<span class="grid">
 										{#each [...new Set(scenes.flatMap((s) => s.attributes.palette ?? []))].slice(0, 12) as hex (hex)}
-											<button class="sw" style:background={hex} aria-label={`Colour ${hex}`} onclick={() => colour(hex)}></button>
+											<button class="sw" style:background={hex} aria-label={`Colour ${colourName(hex)}`} onclick={() => colour(hex)}></button>
 										{/each}
 									</span>
 								</div>
@@ -222,7 +226,7 @@
 							<div class="strip" style:background={`linear-gradient(90deg, ${gradient.join(', ')})`}></div>
 							<span class="points">
 								{#each gradient as hex, i (i)}
-									<button class="point" class:on={point === i} onclick={() => (point = i)}>
+									<button class="point" class:on={point === i} aria-pressed={point === i} onclick={() => (point = i)}>
 										<span style:background={hex}></span>
 										<span class="hc-quiet">Point {i + 1}</span>
 									</button>
@@ -238,9 +242,9 @@
 					<section class="hc-card">
 						<div class="hc-head"><h3>Effects</h3></div>
 						<span class="hc-row">
-							<button class="hc-pill" class:go={!running} onclick={() => send({ effect: 'no_effect' })}>None</button>
+							<button class="hc-pill" class:go={!running} aria-pressed={!running} onclick={() => send({ effect: 'no_effect' })}>None</button>
 							{#each effects as e (e)}
-								<button class="hc-pill" class:go={effect === e} onclick={() => send({ on: true, effect: e })}>{effectName(e)}</button>
+								<button class="hc-pill" class:go={effect === e} aria-pressed={effect === e} onclick={() => send({ on: true, effect: e })}>{effectName(e)}</button>
 							{/each}
 						</span>
 						{#if running}
@@ -255,7 +259,7 @@
 				{#if scenes.length}
 					<section class="hc-card">
 						<div class="hc-head"><h3>{a.room_name ?? 'Its room'}'s scenes</h3></div>
-						<Scenes {hc} {scenes} onerror={(e) => (error = e)} />
+						<Scenes {hc} {scenes} onerror={sceneError(deviceId)} />
 					</section>
 				{/if}
 				<section class="hc-card">

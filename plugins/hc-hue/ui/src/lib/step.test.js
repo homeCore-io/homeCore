@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { build, firstLook, fitStep, flashKinds, isScene, kindOf, looksOf, sceneNamer, sentence, SIGNAL_KINDS } from './step.js';
+import { build, firstLook, fitStep, flashKinds, isScene, kindOf, looksOf, sceneNamer, sentence, shownKind, SIGNAL_KINDS } from './step.js';
 
 describe('the Hue step', () => {
 	it('knows what it can say, and leaves the rest', () => {
@@ -148,5 +148,16 @@ describe('the looks a step offers', () => {
 		expect(colour.color_xy).toEqual({ x: expect.any(Number), y: expect.any(Number) });
 		expect(kindOf(colour)).toBe('look');
 		expect(firstLook({ white: false, colour: false })).toEqual({ on: true, brightness_pct: 100, transition_ms: 2000 });
+	});
+});
+
+describe('the kind the editor shows', () => {
+	it('stays a look when its colour is left, while the look was picked', () => {
+		const left = { on: true, transition_ms: 2000 };
+		expect(shownKind(left, 'light', 'look')).toBe('look');
+		expect(shownKind(left, 'light', null)).toBe('power');
+		expect(shownKind(left, 'light', 'power')).toBe('power');
+		expect(shownKind({ action: 'signal', kind: 'on_off' }, 'light', 'look')).toBe('flash');
+		expect(shownKind({}, 'scene', null)).toBe('scene');
 	});
 });

@@ -26,14 +26,14 @@
      scene, set a look, flash them and put them back, or on and off — each
      with a fade. -->
 <script module>
-	import { build, firstLook, fitStep, flashKinds, isScene, kindOf, looksOf, sceneNamer, sentence } from './lib/step.js';
+	import { build, firstLook, fitStep, flashKinds, isScene, kindOf, looksOf, sceneNamer, sentence, shownKind } from './lib/step.js';
 </script>
 
 <script>
 	import { untrack } from 'svelte';
 	import Wheel from './lib/Wheel.svelte';
 	import Scenes from './lib/SceneTiles.svelte';
-	import { adopt, effectName, FADES, fadeWords, hexToXy, kelvinToHex, paletteOf, scenesOf, stepScenes, xyToHex } from './lib/hue.js';
+	import { adopt, colourName, effectName, FADES, fadeWords, hexToXy, kelvinToHex, paletteOf, scenesOf, stepScenes, xyToHex } from './lib/hue.js';
 
 	let { host: hc, deviceIds = [], value = {} } = $props();
 	const me = $host();
@@ -65,6 +65,9 @@
 	// (`value` the same as last sent, to the same devices) keeps the draft.
 	let draft = $state(null);
 	let sent = null;
+	// The kind the person is in, so a look emptied to `{on: true}` stays a
+	// look on screen (`shownKind`); it goes with the draft.
+	let picked = $state(null);
 	$effect.pre(() => {
 		const now = JSON.stringify(value ?? {});
 		const ids = JSON.stringify(deviceIds ?? []);
@@ -72,11 +75,13 @@
 			if (sent && sent.value === now && sent.ids === ids) return;
 			sent = null;
 			draft = null;
+			picked = null;
 		});
 	});
 	const v = $derived(draft ?? value ?? {});
-	const kind = $derived(kindOf(v, type) ?? (type === 'scene' ? 'scene' : 'look'));
+	const kind = $derived(shownKind(v, type, picked));
 	function set(next) {
+		picked = kind;
 		// A scene step in the action its device takes (a scene device's fade
 		// alone is still `activate`).
 		next = fitStep(next, type);
@@ -100,6 +105,7 @@
 			else flash(how, 5);
 		}
 		else if (k === 'power') set({ on: false });
+		picked = k;
 	}
 
 	const said = $derived.by(() => {
@@ -128,10 +134,10 @@
 
 	{#if type !== 'scene'}
 		<span class="seg" role="group" aria-label="What to do">
-			{#if scenes.length}<button class:on={kind === 'scene'} onclick={() => mode('scene')}>Apply a scene</button>{/if}
-			<button class:on={kind === 'look'} onclick={() => mode('look')}>Set a look</button>
-			<button class:on={kind === 'flash' || kind === 'pulse'} onclick={() => mode('flash')}>Flash them</button>
-			<button class:on={kind === 'power'} onclick={() => mode('power')}>On or off</button>
+			{#if scenes.length}<button class:on={kind === 'scene'} aria-pressed={kind === 'scene'} onclick={() => mode('scene')}>Apply a scene</button>{/if}
+			<button class:on={kind === 'look'} aria-pressed={kind === 'look'} onclick={() => mode('look')}>Set a look</button>
+			<button class:on={kind === 'flash' || kind === 'pulse'} aria-pressed={kind === 'flash' || kind === 'pulse'} onclick={() => mode('flash')}>Flash them</button>
+			<button class:on={kind === 'power'} aria-pressed={kind === 'power'} onclick={() => mode('power')}>On or off</button>
 		</span>
 	{/if}
 
@@ -194,7 +200,7 @@
 			<div class="hc-row">
 				<Wheel value={lookColour ?? '#ff8a3d'} size={180} onpick={(hex) => set(clean({ ...v, on: true, color_xy: hexToXy(hex), color_temp: undefined, effect: undefined }))} />
 				<span class="swatches">
-					{#each COLOURS as c (c)}<button class="sw" style:background={c} aria-label={c} onclick={() => set(clean({ ...v, on: true, color_xy: hexToXy(c), color_temp: undefined, effect: undefined }))}></button>{/each}
+					{#each COLOURS as c (c)}<button class="sw" style:background={c} aria-label={`Colour ${colourName(c)}`} onclick={() => set(clean({ ...v, on: true, color_xy: hexToXy(c), color_temp: undefined, effect: undefined }))}></button>{/each}
 				</span>
 			</div>
 		{/if}
@@ -202,7 +208,7 @@
 			<span class="hc-label">Or an effect</span>
 			<span class="hc-row">
 				{#each effects as e (e)}
-					<button class="hc-pill" class:go={v.effect === e} onclick={() => set(clean({ ...v, on: true, effect: e, color_temp: undefined, color_xy: undefined }))}>{effectName(e)}</button>
+					<button class="hc-pill" class:go={v.effect === e} aria-pressed={v.effect === e} onclick={() => set(clean({ ...v, on: true, effect: e, color_temp: undefined, color_xy: undefined }))}>{effectName(e)}</button>
 				{/each}
 			</span>
 		{/if}
@@ -250,7 +256,8 @@
 								class="sw small"
 								class:on={xyToHex(c.x, c.y) === xyToHex(hexToXy(hex).x, hexToXy(hex).y)}
 								style:background={hex}
-								aria-label={`Colour ${i + 1}: ${hex}`}
+								aria-label={`Colour ${i + 1}: ${colourName(hex)}`}
+								aria-pressed={xyToHex(c.x, c.y) === xyToHex(hexToXy(hex).x, hexToXy(hex).y)}
 								onclick={() => set({ ...v, colors: v.colors.map((x, j) => (j === i ? hexToXy(hex) : x)) })}
 							></button>
 						{/each}
