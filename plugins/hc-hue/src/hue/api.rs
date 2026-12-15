@@ -305,12 +305,54 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
         .min(RETRY_AFTER_MAX)
 }
 
+/// What one light takes, from the last read of the bridge: how an effect is
+/// written to it, how many gradient points it shows, which flashes it does.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct LightCaps {
+    /// It has `effects_v2`, so an effect is written there (with its colour
+    /// and speed), not to the older `effects`.
+    effects_v2: bool,
+    /// `gradient.points_capable`, for a gradient lamp.
+    gradient_points_capable: Option<usize>,
+    signal_values: Vec<String>,
+}
+
+impl LightCaps {
+    /// A command this light would refuse, said in words before it is sent.
+    fn refusal(&self, command: &LightCommand) -> Option<String> {
+        if let (Some(points), Some(most)) = (&command.gradient_points, self.gradient_points_capable)
+        {
+            if !(MIN_GRADIENT_POINTS..=most).contains(&points.len()) {
+                return Some(format!(
+                    "this light shows {MIN_GRADIENT_POINTS} to {most} gradient points, not {}",
+                    points.len()
+                ));
+            }
+        }
+        if let Some(signal) = &command.signal {
+            if !self.signal_values.is_empty() && !self.signal_values.contains(&signal.kind) {
+                return Some(format!(
+                    "this light does not do the '{}' signal (it does {})",
+                    signal.kind,
+                    self.signal_values.join(", ")
+                ));
+            }
+        }
+        None
+    }
+}
+
+/// The fewest points a Hue gradient takes.
+pub const MIN_GRADIENT_POINTS: usize = 2;
+
 #[derive(Debug, Clone)]
 pub struct HueApiClient {
     target: BridgeTarget,
     app_key: Arc<RwLock<Option<String>>>,
     client: Client,
     pacer: Arc<std::sync::Mutex<Pacer>>,
+    /// Light rid → what it takes, refreshed by [`HueApiClient::lights`].
+    light_caps: Arc<RwLock<HashMap<String, LightCaps>>>,
 }
 
 impl HueApiClient {
@@ -327,6 +369,7 @@ impl HueApiClient {
             app_key,
             client,
             pacer: Arc::default(),
+            light_caps: Arc::default(),
         }
     }
 
@@ -622,7 +665,36 @@ impl HueApiClient {
         })
     }
 
+    /// The bridge's lights. What each can be told is also kept on the
+    /// client (every clone), so a command to one is written the way it takes.
     pub fn lights(&self, r: &Resources) -> Vec<HueLight> {
+        let lights = self.read_lights(r);
+        let caps = lights
+            .iter()
+            .map(|l| {
+                let item = r.get(&l.resource_id);
+                let caps = LightCaps {
+                    effects_v2: item.is_some_and(|i| i.get("effects_v2").is_some()),
+                    gradient_points_capable: l
+                        .supports_gradient
+                        .then_some(usize::from(l.gradient_points_capable))
+                        .filter(|n| *n > 0),
+                    signal_values: l.signal_values.clone(),
+                };
+                (l.resource_id.clone(), caps)
+            })
+            .collect();
+        if let Ok(mut slot) = self.light_caps.write() {
+            *slot = caps;
+        }
+        lights
+    }
+
+    fn light_caps_of(&self, light_rid: &str) -> Option<LightCaps> {
+        self.light_caps.read().ok()?.get(light_rid).cloned()
+    }
+
+    fn read_lights(&self, r: &Resources) -> Vec<HueLight> {
         let rooms = r.rooms_by_device();
         let mut lights = Vec::new();
         for item in r.of("light") {
@@ -1152,7 +1224,11 @@ impl HueApiClient {
         light_rid: &str,
         command: &LightCommand,
     ) -> Result<()> {
-        let body = light_body(command, true);
+        let caps = self.light_caps_of(light_rid).unwrap_or_default();
+        if let Some(why) = caps.refusal(command) {
+            bail!("{why}");
+        }
+        let body = light_body(command, Some(&caps));
         if body.is_empty() {
             bail!("no writable fields for light command");
         }
@@ -1169,7 +1245,7 @@ impl HueApiClient {
         group_rid: &str,
         command: &LightCommand,
     ) -> Result<()> {
-        let body = light_body(command, false);
+        let body = light_body(command, None);
         if body.is_empty() {
             bail!("no writable fields for grouped_light command");
         }
@@ -1892,10 +1968,47 @@ fn extract_light_level_valid(item: &serde_json::Value) -> Option<bool> {
 }
 
 /// The body of a light or grouped_light `PUT` for a command. A grouped light
-/// takes the same fields bar the ones only a single lamp has.
-fn light_body(command: &LightCommand, single: bool) -> serde_json::Map<String, serde_json::Value> {
+/// (`light: None`) takes the same fields bar the ones only a single lamp has.
+///
+/// An effect goes to `effects_v2` when the light has it, else to the older
+/// `effects`. Through `effects_v2`, a colour, a white or a speed sent with a
+/// real effect is the effect's own (`parameters`): a red candle, a slow
+/// fire.
+fn light_body(
+    command: &LightCommand,
+    light: Option<&LightCaps>,
+) -> serde_json::Map<String, serde_json::Value> {
     let mut body = serde_json::Map::new();
     let xy = |(x, y): (f64, f64)| json!({ "xy": { "x": x, "y": y } });
+    let single = light.is_some();
+    let effect_v2 = command
+        .effect
+        .as_deref()
+        .filter(|_| light.is_some_and(|l| l.effects_v2));
+    let mut command = command.clone();
+    if let Some(effect) = effect_v2 {
+        let mut action = serde_json::Map::new();
+        action.insert("effect".into(), json!(effect));
+        if effect != "no_effect" {
+            let mut parameters = serde_json::Map::new();
+            // One of white or colour; white wins, as it does in a scene.
+            if let Some(mirek) = command.color_temp_mirek.take() {
+                parameters.insert("color_temperature".into(), json!({ "mirek": mirek }));
+                command.color_xy = None;
+            } else if let Some(c) = command.color_xy.take() {
+                parameters.insert("color".into(), xy(c));
+            }
+            if let Some(speed) = command.dynamic_speed.take() {
+                parameters.insert("speed".into(), json!(speed.clamp(0.0, 1.0)));
+            }
+            if !parameters.is_empty() {
+                action.insert("parameters".into(), serde_json::Value::Object(parameters));
+            }
+        }
+        body.insert("effects_v2".into(), json!({ "action": action }));
+        command.effect = None;
+    }
+    let command = &command;
     if let Some(on) = command.on {
         body.insert("on".into(), json!({ "on": on }));
     }
@@ -2744,5 +2857,114 @@ mod tests {
         assert_eq!(with("0.5"), Duration::from_millis(500));
         assert_eq!(with("3600"), RETRY_AFTER_MAX);
         assert_eq!(with("soon"), RETRY_AFTER_DEFAULT);
+    }
+
+    fn caps(effects_v2: bool) -> LightCaps {
+        LightCaps {
+            effects_v2,
+            ..Default::default()
+        }
+    }
+
+    /// An effect goes to effects_v2 when the light has it, with the colour
+    /// and speed sent beside it as its parameters; else to the old field.
+    #[test]
+    fn an_effect_is_written_the_way_the_light_takes_it() {
+        let candle = LightCommand {
+            effect: Some("candle".into()),
+            color_xy: Some((0.6, 0.35)),
+            dynamic_speed: Some(0.25),
+            brightness_pct: Some(50.0),
+            ..Default::default()
+        };
+        let v2 = Value::Object(light_body(&candle, Some(&caps(true))));
+        assert_eq!(
+            v2["effects_v2"],
+            json!({ "action": { "effect": "candle", "parameters": {
+                "color": { "xy": { "x": 0.6, "y": 0.35 } }, "speed": 0.25 } } })
+        );
+        assert!(v2.get("effects").is_none());
+        assert!(v2.get("color").is_none());
+        assert!(v2.get("dynamics").is_none());
+        assert_eq!(v2["dimming"], json!({ "brightness": 50.0 }));
+
+        let v1 = Value::Object(light_body(&candle, Some(&caps(false))));
+        assert_eq!(v1["effects"], json!({ "effect": "candle" }));
+        assert!(v1.get("effects_v2").is_none());
+        assert_eq!(v1["color"], json!({ "xy": { "x": 0.6, "y": 0.35 } }));
+        assert_eq!(v1["dynamics"], json!({ "speed": 0.25 }));
+
+        // Stopping an effect takes no parameters.
+        let stop = LightCommand {
+            effect: Some("no_effect".into()),
+            dynamic_speed: Some(0.0),
+            ..Default::default()
+        };
+        let v2 = Value::Object(light_body(&stop, Some(&caps(true))));
+        assert_eq!(
+            v2["effects_v2"],
+            json!({ "action": { "effect": "no_effect" } })
+        );
+        assert_eq!(v2["dynamics"], json!({ "speed": 0.0 }));
+
+        // A room never takes an effect.
+        let group = Value::Object(light_body(&candle, None));
+        assert!(group.get("effects").is_none() && group.get("effects_v2").is_none());
+    }
+
+    /// Reading the lights keeps what each takes on the client and its clones.
+    #[test]
+    fn reading_the_lights_keeps_what_each_takes() {
+        let client = test_client();
+        let clone = client.clone();
+        let r = Resources::from_body(&json!({ "errors": [], "data": [
+            { "id": "g1", "type": "light", "on": { "on": true },
+              "effects_v2": { "action": { "effect_values": ["no_effect", "candle"] },
+                              "status": { "effect": "no_effect" } },
+              "gradient": { "points": [], "points_capable": 5 },
+              "signaling": { "signal_values": ["no_signal", "on_off"] } },
+            { "id": "w1", "type": "light", "on": { "on": true },
+              "effects": { "effect_values": ["no_effect", "candle"], "status": "no_effect" } }
+        ]}));
+        client.lights(&r);
+        let g = clone.light_caps_of("g1").expect("g1 is known");
+        assert!(g.effects_v2);
+        assert_eq!(g.gradient_points_capable, Some(5));
+        assert_eq!(g.signal_values, ["no_signal", "on_off"]);
+        let w = clone.light_caps_of("w1").expect("w1 is known");
+        assert!(!w.effects_v2);
+        assert_eq!(w.gradient_points_capable, None);
+    }
+
+    /// A gradient of the wrong size, or a flash the light does not do, is
+    /// refused in words before it is sent.
+    #[test]
+    fn a_light_refuses_what_it_cannot_show() {
+        let light = LightCaps {
+            gradient_points_capable: Some(5),
+            signal_values: vec!["no_signal".into(), "on_off".into()],
+            ..Default::default()
+        };
+        let gradient = |n: usize| LightCommand {
+            gradient_points: Some(vec![(0.3, 0.3); n]),
+            ..Default::default()
+        };
+        assert_eq!(light.refusal(&gradient(2)), None);
+        assert_eq!(light.refusal(&gradient(5)), None);
+        assert!(light.refusal(&gradient(1)).unwrap().contains("2 to 5"));
+        assert!(light.refusal(&gradient(6)).unwrap().contains("not 6"));
+
+        let signal = |kind: &str| LightCommand {
+            signal: Some(crate::hue::models::Signal {
+                kind: kind.into(),
+                duration_ms: 1000,
+                colors: vec![],
+            }),
+            ..Default::default()
+        };
+        assert_eq!(light.refusal(&signal("on_off")), None);
+        assert!(light.refusal(&signal("alternating")).is_some());
+        // Nothing known about a light, nothing refused here.
+        assert_eq!(LightCaps::default().refusal(&gradient(9)), None);
     }
 }

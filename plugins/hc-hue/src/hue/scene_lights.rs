@@ -34,8 +34,37 @@ pub struct SceneLight {
     /// Gradient points, for a gradient lamp; empty otherwise.
     pub gradient: Vec<(f64, f64)>,
     pub effect: Option<String>,
+    /// An `effects_v2` effect's own settings (`parameters`): its colour or
+    /// white, and its speed.
+    pub effect_params: EffectParams,
     /// `dynamics.duration`: how long the scene takes to fade in.
     pub transition_ms: Option<u32>,
+}
+
+/// `effects_v2.action.parameters`: what colour or white an effect runs in,
+/// and how fast.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct EffectParams {
+    pub xy: Option<(f64, f64)>,
+    pub mirek: Option<u16>,
+    pub speed: Option<f64>,
+}
+
+impl EffectParams {
+    fn of(parameters: Option<&Value>) -> Self {
+        let Some(p) = parameters else {
+            return Self::default();
+        };
+        EffectParams {
+            xy: p.get("color").and_then(|c| c.get("xy")).and_then(xy_of),
+            mirek: p
+                .get("color_temperature")
+                .and_then(|c| c.get("mirek"))
+                .and_then(Value::as_u64)
+                .map(|m| m.min(u64::from(u16::MAX)) as u16),
+            speed: p.get("speed").and_then(Value::as_f64),
+        }
+    }
 }
 
 fn xy_of(v: &Value) -> Option<(f64, f64)> {
@@ -63,13 +92,13 @@ pub fn parse_actions(scene: &Value, device_id_of: impl Fn(&str) -> String) -> Ve
         let Some(action) = a.get("action") else {
             continue;
         };
-        let effect = action
-            .get("effects_v2")
-            .and_then(|e| e.get("action"))
+        let effect_v2 = action.get("effects_v2").and_then(|e| e.get("action"));
+        let effect = effect_v2
             .and_then(|e| e.get("effect"))
             .or_else(|| action.get("effects").and_then(|e| e.get("effect")))
             .and_then(Value::as_str)
             .map(str::to_string);
+        let effect_params = EffectParams::of(effect_v2.and_then(|e| e.get("parameters")));
         out.push(SceneLight {
             light_rid: rid.to_string(),
             device_id: device_id_of(rid),
@@ -101,6 +130,7 @@ pub fn parse_actions(scene: &Value, device_id_of: impl Fn(&str) -> String) -> Ve
                 })
                 .unwrap_or_default(),
             effect,
+            effect_params,
             transition_ms: action
                 .get("dynamics")
                 .and_then(|d| d.get("duration"))
@@ -125,7 +155,7 @@ impl SceneLight {
             };
         }
         let gradient = (self.gradient.len() > 1).then(|| self.gradient.clone());
-        LightCommand {
+        let mut command = LightCommand {
             on: Some(true),
             brightness_pct: self.brightness_pct,
             color_temp_mirek: self.mirek,
@@ -138,7 +168,22 @@ impl SceneLight {
             effect: self.effect.clone(),
             transition_ms,
             ..Default::default()
+        };
+        // An effects_v2 effect's own colour, white and speed. They go with
+        // the effect as its parameters (see `light_body`), and take the
+        // place of the scene's plain colour or white.
+        let p = self.effect_params;
+        if self.effect.as_deref().is_some_and(|e| e != "no_effect") {
+            if p.mirek.is_some() {
+                command.color_temp_mirek = p.mirek;
+                command.color_xy = None;
+            } else if p.xy.is_some() {
+                command.color_xy = p.xy;
+                command.color_temp_mirek = None;
+            }
+            command.dynamic_speed = p.speed.map(|s| s.clamp(0.0, 1.0));
         }
+        command
     }
 
     /// Whether a light showing `now` is showing this.
@@ -933,5 +978,48 @@ mod tests {
         let mut m = SceneMatcher::new(&[s], &[lamp("l1", true, 56.0, 447)]);
         assert_eq!(m.light_showing("l1"), None);
         assert_eq!(m.group_showing("r1"), None);
+    }
+
+    /// An effects_v2 effect in a scene keeps its own colour and speed when
+    /// the scene is given to one light.
+    #[test]
+    fn an_effect_keeps_its_colour_and_speed() {
+        let scene = json!({ "actions": [
+            { "target": { "rid": "l1", "rtype": "light" },
+              "action": { "on": { "on": true }, "dimming": { "brightness": 60.0 },
+                          "effects_v2": { "action": { "effect": "candle",
+                              "parameters": { "color": { "xy": { "x": 0.6, "y": 0.35 } },
+                                              "speed": 0.25 } } } } },
+            { "target": { "rid": "l2", "rtype": "light" },
+              "action": { "on": { "on": true },
+                          "effects_v2": { "action": { "effect": "fire",
+                              "parameters": { "color_temperature": { "mirek": 400 } } } } } },
+            { "target": { "rid": "l3", "rtype": "light" },
+              "action": { "on": { "on": true }, "effects": { "effect": "sparkle" } } }
+        ]});
+        let lights = parse_actions(&scene, device_id);
+        assert_eq!(
+            lights[0].effect_params,
+            EffectParams {
+                xy: Some((0.6, 0.35)),
+                mirek: None,
+                speed: Some(0.25)
+            }
+        );
+        let c = lights[0].command(None);
+        assert_eq!(c.effect.as_deref(), Some("candle"));
+        assert_eq!(c.color_xy, Some((0.6, 0.35)));
+        assert_eq!(c.dynamic_speed, Some(0.25));
+        assert_eq!(c.brightness_pct, Some(60.0));
+
+        let c = lights[1].command(None);
+        assert_eq!(c.effect.as_deref(), Some("fire"));
+        assert_eq!(c.color_temp_mirek, Some(400));
+        assert_eq!(c.color_xy, None);
+
+        let c = lights[2].command(None);
+        assert_eq!(c.effect.as_deref(), Some("sparkle"));
+        assert_eq!(lights[2].effect_params, EffectParams::default());
+        assert_eq!(c.dynamic_speed, None);
     }
 }
