@@ -97,14 +97,27 @@
 		if (hc) void readHouse();
 	});
 
-	// When each vibration sensor last shook (again when one shakes).
+	// When each vibration sensor last shook: read once each, and again only
+	// for the one that changes. Any one shaking used to read every sensor's
+	// history again.
 	let shook = $state({});
 	const shakeKey = $derived(devices.filter(isVibration).map((d) => `${d.device_id}:${d.attributes.vibration}`).join(','));
+	const shakeRead = new Map();
 	$effect(() => {
 		if (!hc || !shakeKey) return;
-		for (const d of untrack(() => devices.filter(isVibration))) {
+		const changed = untrack(() => devices.filter(isVibration)).filter((d) => {
+			const v = d.attributes.vibration;
+			if (shakeRead.has(d.device_id) && shakeRead.get(d.device_id) === v) return false;
+			shakeRead.set(d.device_id, v);
+			return true;
+		});
+		for (const d of changed) {
 			void hc.devices.history(d.device_id, 'vibration', { limit: 500 }).then((r) => {
-				if (!r.ok) return;
+				if (!r.ok) {
+					// Read again at its next change.
+					shakeRead.delete(d.device_id);
+					return;
+				}
 				const last = [...r.data].reverse().find((p) => p.value === true);
 				shook = { ...shook, [d.device_id]: last?.at ?? null };
 			});

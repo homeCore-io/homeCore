@@ -44,7 +44,8 @@ Install it from the web UI — **Plugins → Add** — then on its **Settings** 
   a refused token (401, `000103`, `010104`, …) is renewed once and the call
   sent again. Calls time out (5 s connect, 15 s total). A busy radio
   (`000201`) is retried after 1 s and 2 s; a throttle (`020104`, `010301`)
-  after 10 s and 20 s.
+  after 10 s and 20 s. A device the hub already could not reach is tried
+  once in each check, not three times, until it answers again.
 - **The hub's echoes** of API calls: a read (`<Type>.getState`) is ignored,
   and so is a write (`.setState`, `.setAttributes`) within a minute of
   homeCore's own command to that device. Any other write is a change from
@@ -59,8 +60,10 @@ Install it from the web UI — **Plugins → Add** — then on its **Settings** 
   page (`not_bridged`), not dropped silently.
 - **Tasks.** Reports, commands, the hourly check and the silence watcher run
   separately; a 28-device check never holds up a leak report or a lock
-  command. Commands go through a queue; when it is full the command fails and
-  says so.
+  command, and runs beside a rescan or a newly paired device's list read.
+  Each device has its own command queue: its commands run in order, and up
+  to four devices are commanded at once, so a plug never waits on a slow
+  lock. When a device's queue is full the command fails and says so.
 - **Startup.** The SDK connection and the event feed are made once; only
   signing in and reading the device list are retried (3 times, a minute
   apart). Leftover devices from an earlier run are cleared at the first

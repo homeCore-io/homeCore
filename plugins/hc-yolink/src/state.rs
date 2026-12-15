@@ -94,6 +94,9 @@ pub struct Dev {
     pub left_open: Option<DateTime<Utc>>,
     pub faults: Vec<&'static str>,
     pub last_command_at: Option<DateTime<Utc>>,
+    /// The hub could not reach it at the last try: a check tries it once,
+    /// not three times, until it answers again.
+    pub unreached: bool,
     /// Missing from the hub's device list this many times running.
     pub missing: u8,
     /// The schema last published, to publish it only when it changes.
@@ -146,6 +149,7 @@ impl Dev {
             left_open: None,
             faults: Vec::new(),
             last_command_at: None,
+            unreached: false,
             missing: 0,
             schema_sent: None,
             hardware_sent: None,
@@ -166,6 +170,7 @@ impl Dev {
     ) -> Effects {
         let mut fx = Effects::default();
         let mut a = r.attrs;
+        self.unreached = false;
 
         // ---- when it last spoke, and whether it is there ----
         let spoke = match src {
@@ -367,6 +372,7 @@ impl Dev {
     /// The hub could not reach it after retrying: offline.
     pub fn unreachable(&mut self) -> Effects {
         let mut fx = Effects::default();
+        self.unreached = true;
         if self.online != Some(false) {
             self.online = Some(false);
             fx.availability = Some(false);
@@ -429,6 +435,22 @@ mod tests {
     }
     fn reading(d: &Dev, data: Value) -> Reading {
         read(&d.kind, &d.caps, &data).unwrap()
+    }
+
+    /// One the hub could not reach is remembered (so a check tries it once),
+    /// until anything is heard from it.
+    #[test]
+    fn unreached_is_remembered_until_it_answers() {
+        let mut d = dev(DeviceKind::LeakSensor, Some("YS7903-UC"));
+        assert!(!d.unreached);
+        let fx = d.unreachable();
+        assert!(d.unreached);
+        assert_eq!(fx.availability, Some(false));
+        let now = t("2026-10-21T10:05:00Z");
+        let poll = json!({ "online": true, "state": { "state": "normal", "battery": "4" }, "reportAt": "2026-10-21T10:00:00.000Z" });
+        let fx = d.apply(Source::Poll, reading(&d, poll), now, after());
+        assert!(!d.unreached);
+        assert_eq!(fx.availability, Some(true));
     }
 
     /// A leak that a poll reads stays wet (fix 1, through the state too), and

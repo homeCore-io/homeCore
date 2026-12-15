@@ -8,7 +8,8 @@
 //!   leak, a door, a lock. Handled at once; it never waits on the hub's HTTP
 //!   API. (A poll of 28 devices takes 28 s or more, and used to run inline
 //!   here, holding up every leak alert and lock command behind it.)
-//! - **commands** ([`command_worker`]): one at a time, each answered — a
+//! - **commands** ([`command_worker`]): in order for each device, several
+//!   devices at once (a plug never waits on a slow lock), each answered — a
 //!   failure is said on the device (`last_command_error`) and as a
 //!   `plugin_command_result` event. A full queue is said too, never dropped.
 //! - **polling** ([`poll_loop`]): the hourly true-up, the device inventory,
@@ -33,7 +34,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, Notify, Semaphore};
 use tracing::{debug, info, trace, warn};
 
 use crate::config::Mode;
@@ -243,7 +244,11 @@ impl Shared {
         let (hc_id, fx, learnt) = {
             let mut reg = self.registry();
             let Some(dev) = reg.devices.get_mut(yl_id) else {
-                if reg.not_bridged.contains(yl_id) {
+                if !matches!(src, Source::Event { .. }) {
+                    // A check or command answered for one removed while it
+                    // ran (a check runs beside the list reads now): gone.
+                    debug!(device_id = %yl_id, "An answer for a device no longer in the list");
+                } else if reg.not_bridged.contains(yl_id) {
                     trace!(device_id = %yl_id, "Report from a device this plugin does not bridge");
                 } else if !reg.strangers.insert(yl_id.to_string()) {
                     // Already asked for; the list did not have it. Asked
@@ -574,6 +579,7 @@ impl Shared {
         {
             let mut p = lock(&self.polling);
             if *p {
+                debug!(why, "A check is already running; not starting another");
                 return;
             }
             *p = true;
@@ -598,15 +604,28 @@ impl Shared {
     }
 
     async fn poll_one(&self, id: &str, info: &DeviceInfo) {
-        match self.api.get_device_state(info).await {
+        // One the hub could not reach last time is tried once: three tries,
+        // each waiting on the hub's radio, made a check minutes longer for
+        // a few flat sensors, only to say "offline" again.
+        let unreached = self.registry().devices.get(id).is_some_and(|d| d.unreached);
+        let got = if unreached {
+            self.api.get_device_state_once(info).await
+        } else {
+            self.api.get_device_state(info).await
+        };
+        match got {
             Ok(data) => {
                 trace!(device_id = %id, data = %data, "getState");
                 self.take(id, Source::Poll, &data, None).await;
             }
             Err(e) if is_device_unreachable(&e) => {
                 // Still unreachable after the retries: what flat batteries
-                // look like from here.
-                warn!(device = %info.name, error = %e, "Device unreachable after retries; offline");
+                // look like from here. Said once, not at every check.
+                if unreached {
+                    debug!(device = %info.name, error = %e, "Device still unreachable");
+                } else {
+                    warn!(device = %info.name, error = %e, "Device unreachable after retries; offline");
+                }
                 let fx = {
                     let mut reg = self.registry();
                     reg.devices
@@ -1004,16 +1023,64 @@ pub async fn feed_loop(s: Arc<Shared>, mut rx: mpsc::Receiver<FeedEvent>) {
     }
 }
 
+/// Commands to different devices at once, this many at most.
+const COMMANDS_AT_ONCE: usize = 4;
+/// Commands waiting for one device before more are refused.
+const LANE_DEPTH: usize = 16;
+
+/// Hands each command to its device's own queue. One device's commands run
+/// in order; different devices' run side by side (up to
+/// [`COMMANDS_AT_ONCE`]). A single queue made a plug wait on a lock: a lock
+/// takes seconds to answer, and one out of range about 50 s of retries.
 pub async fn command_worker(s: Arc<Shared>, mut rx: mpsc::Receiver<(String, Value)>) {
+    let gate = Arc::new(Semaphore::new(COMMANDS_AT_ONCE));
+    let mut lanes: HashMap<String, mpsc::Sender<Value>> = HashMap::new();
     while let Some((hc_id, cmd)) = rx.recv().await {
+        let tx = lanes.entry(hc_id.clone()).or_insert_with(|| {
+            let (tx, rx) = mpsc::channel(LANE_DEPTH);
+            tokio::spawn(lane(s.clone(), hc_id.clone(), rx, gate.clone()));
+            tx
+        });
+        if let Err(e) = tx.try_send(cmd) {
+            let cmd = match e {
+                mpsc::error::TrySendError::Full(c) | mpsc::error::TrySendError::Closed(c) => c,
+            };
+            let s = s.clone();
+            tokio::spawn(async move {
+                report(
+                    &s,
+                    &hc_id,
+                    &operation_of(&cmd),
+                    Err("Too many commands waiting for this device; this one was not sent".into()),
+                )
+                .await;
+            });
+        }
+    }
+}
+
+/// One device's commands, in order.
+async fn lane(s: Arc<Shared>, hc_id: String, mut rx: mpsc::Receiver<Value>, gate: Arc<Semaphore>) {
+    while let Some(cmd) = rx.recv().await {
+        // The gate is never closed.
+        let _turn = gate.acquire().await;
         s.run_command(&hc_id, &cmd).await;
     }
+}
+
+/// A full check on its own task, so the loop keeps answering rescans, a
+/// just-paired device and the sweep: a check of 28 devices a second apart
+/// takes half a minute, minutes with some unreachable, and all of them used
+/// to wait for it. `poll_all` itself refuses a second check while one runs.
+fn check_all(s: &Arc<Shared>, why: &'static str) {
+    let s = s.clone();
+    tokio::spawn(async move { s.poll_all(why).await });
 }
 
 pub async fn poll_loop(s: Arc<Shared>) {
     if !s.opts.initial_fetch_delay.is_zero() {
         tokio::time::sleep(s.opts.initial_fetch_delay).await;
-        s.poll_all("startup").await;
+        check_all(&s, "startup");
     }
     let mut poll = tokio::time::interval(s.opts.poll_interval);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1050,14 +1117,14 @@ pub async fn poll_loop(s: Arc<Shared>) {
                     warn!(error = %e, "Reading the hub's device list for a new device failed");
                 }
             }
-            _ = poll.tick() => s.poll_all("hourly").await,
+            _ = poll.tick() => check_all(&s, "hourly"),
             _ = inv.tick() => {
                 s.registry().strangers.clear();
                 if let Err(e) = s.sync_inventory(false).await {
                     warn!(error = %e, "Reading the hub's device list failed");
                 }
             }
-            _ = s.poll_now.notified() => s.poll_all("asked").await,
+            _ = s.poll_now.notified() => check_all(&s, "asked"),
             _ = s.rescan.notified() => {
                 s.registry().strangers.clear();
                 if let Err(e) = s.sync_inventory(true).await {
@@ -1074,7 +1141,7 @@ pub async fn poll_loop(s: Arc<Shared>) {
             _ = due(sweep_at), if sweep_at.is_some() => {
                 sweep_at = None;
                 last_sweep = Some(Instant::now());
-                s.poll_all("the event feed reconnected").await;
+                check_all(&s, "the event feed reconnected");
             }
         }
     }
