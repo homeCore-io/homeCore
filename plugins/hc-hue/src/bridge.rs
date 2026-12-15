@@ -651,6 +651,7 @@ impl Bridge {
         mut refresh_rx: mpsc::Receiver<RefreshRequest>,
         mut new_bridge_rx: mpsc::Receiver<crate::hue::models::BridgeTarget>,
         mut unpair_rx: mpsc::Receiver<UnpairRequest>,
+        mut stop_rx: mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<()> {
         info!(bridges = self.apis.len(), "Hue bridge runtime started");
 
@@ -676,9 +677,11 @@ impl Bridge {
         // homeCore than wiping devices that were only offline for a while.
         self.reconcile_published_ids(&unanswered).await;
 
-        let mut resync_tick = tokio::time::interval(Duration::from_secs(
-            self.cfg.hue.resync_interval_secs.max(5),
-        ));
+        // First tick one period from now: the startup read above was the
+        // first, and an interval's immediate tick read every bridge again.
+        let resync_every = Duration::from_secs(self.cfg.hue.resync_interval_secs.max(5));
+        let mut resync_tick =
+            tokio::time::interval_at(tokio::time::Instant::now() + resync_every, resync_every);
         let mut heartbeat_tick =
             tokio::time::interval(Duration::from_secs(self.cfg.hue.heartbeat_secs.max(5)));
         let mut owed_tick =
@@ -686,6 +689,17 @@ impl Bridge {
 
         loop {
             tokio::select! {
+                Some(ack) = stop_rx.recv() => {
+                    // The plugin is stopping: the SDK marks every device
+                    // offline next. Go quiet first, so no read or event
+                    // after that marks one online again.
+                    for (_, task) in self.streams.drain() {
+                        task.abort();
+                    }
+                    info!("Stopping: no more reads or events from the Hue bridges");
+                    let _ = ack.send(());
+                    return std::future::pending().await;
+                }
                 msg = hc_rx.recv() => {
                     let Some((device_id, payload)) = msg else {
                         info!("homeCore command channel closed; stopping hc-hue runtime");
@@ -719,7 +733,13 @@ impl Bridge {
                             if req.force_republish {
                                 // A person asked, so say everything again —
                                 // see `forget_publications`.
-                                self.registry.forget_publications();
+                                let ids: Vec<String> = self
+                                    .apis
+                                    .iter()
+                                    .map(|a| a.target().bridge_id.clone())
+                                    .collect();
+                                self.registry
+                                    .forget_publications(ids.iter().map(String::as_str));
                             }
                             let mut ok_count = 0usize;
                             let mut failed_count = 0usize;
@@ -993,19 +1013,27 @@ impl Bridge {
                 }
             }
             EventstreamSignal::Live { bridge_id, live } => {
-                let was = self.live.insert(bridge_id.clone(), live).unwrap_or(false);
-                self.note_stream(&bridge_id, live, Instant::now());
+                // Only for a bridge still here: one queued before an unpair
+                // stopped its stream put `live` back for a bridge with none.
                 if let Some(api) = self
                     .apis
                     .iter()
                     .find(|a| a.target().bridge_id == bridge_id)
                     .cloned()
                 {
+                    let was = self.live.insert(bridge_id.clone(), live);
+                    self.note_stream(&bridge_id, live, Instant::now());
                     let device_id = api.target().device_id();
                     self.publish_live(&device_id, live).await;
-                    // Back after a gap: whatever changed meanwhile
-                    // was said to nobody, so read it.
-                    if live && !was {
+                    // Back after a gap: whatever changed meanwhile was said
+                    // to nobody, so read it. Its first connection needs no
+                    // read when the bridge was just read: the startup read
+                    // covers it.
+                    let just_read = self
+                        .last_good_refresh
+                        .get(&bridge_id)
+                        .is_some_and(|t| (chrono::Utc::now() - *t).num_seconds() < 10);
+                    if live && was != Some(true) && !(was.is_none() && just_read) {
                         if let Err(e) = self.refresh(&api).await {
                             warn!(bridge = %bridge_id, error = %e, "Refresh after the event stream came back failed");
                         }
@@ -1384,19 +1412,9 @@ impl Bridge {
             }
             let patch = match outcome {
                 Ok(app_key) => {
-                    let delta = {
-                        // A poisoned lock still holds the learned state; a
-                        // pairing must not be lost to an earlier panic.
-                        let mut cell = learned.lock().unwrap_or_else(|p| p.into_inner());
-                        let current = cell.clone().unwrap_or_else(|| json!({}));
-                        let delta = crate::config::build_bridge_state_delta(
-                            &current,
-                            api.target(),
-                            &app_key,
-                        );
-                        *cell = Some(delta.clone());
-                        delta
-                    };
+                    let delta = crate::pairing::learned_write(&learned, |current| {
+                        crate::config::build_bridge_state_delta(current, api.target(), &app_key)
+                    });
                     if let Err(e) = writer.persist(&delta).await {
                         warn!(error = %e, "Failed to persist bridge app_key; re-pairing will be needed after restart");
                     }
@@ -2003,7 +2021,8 @@ mod tests {
         let (refresh_tx, refresh_rx) = mpsc::channel(4);
         let (_new_tx, new_rx) = mpsc::channel(1);
         let (_unpair_tx, unpair_rx) = mpsc::channel(1);
-        let run = tokio::spawn(bridge.run(hc_rx, refresh_rx, new_rx, unpair_rx));
+        let (_stop_tx, stop_rx) = mpsc::channel(1);
+        let run = tokio::spawn(bridge.run(hc_rx, refresh_rx, new_rx, unpair_rx, stop_rx));
 
         // Startup refresh, resync and heartbeat ticks have all fired and
         // failed by the time the first manual refresh is answered.
@@ -2025,6 +2044,28 @@ mod tests {
             .expect("ends once commands stop")
             .unwrap();
         assert!(ended.is_ok());
+    }
+
+    /// Asked to stop, the runtime answers and goes quiet, but does not end:
+    /// ending would end the process before the SDK marks devices offline.
+    #[tokio::test]
+    async fn stopping_goes_quiet_and_answers() {
+        let (bridge, _notices) = bridge_with(vec![unreachable_target("b1")]);
+        let (_hc_tx, hc_rx) = mpsc::channel(4);
+        let (_refresh_tx, refresh_rx) = mpsc::channel(4);
+        let (_new_tx, new_rx) = mpsc::channel(1);
+        let (_unpair_tx, unpair_rx) = mpsc::channel(1);
+        let (stop_tx, stop_rx) = mpsc::channel(1);
+        let run = tokio::spawn(bridge.run(hc_rx, refresh_rx, new_rx, unpair_rx, stop_rx));
+        let (ack, done) = tokio::sync::oneshot::channel();
+        stop_tx.send(ack).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), done)
+            .await
+            .expect("answers")
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!run.is_finished(), "quiet, not ended");
+        run.abort();
     }
 
     /// Removing a bridge stops following its event stream. The task used to

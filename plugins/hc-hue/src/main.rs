@@ -231,7 +231,19 @@ async fn start(
     // custom handler is synchronous; pairing itself runs on this runtime.
     let rt = tokio::runtime::Handle::current();
     let quick_handle = pairing_handle.clone();
+    // SIGTERM: the runtime goes quiet before the SDK marks devices offline
+    // (a read finishing after would mark one online again). It has 1 s.
+    let (stop_tx, stop_rx) = mpsc::channel::<tokio::sync::oneshot::Sender<()>>(1);
     let mgmt = mgmt
+        .with_stop_handler(move || {
+            let tx = stop_tx.clone();
+            async move {
+                let (ack, done) = tokio::sync::oneshot::channel();
+                if tx.send(ack).await.is_ok() {
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(800), done).await;
+                }
+            }
+        })
         .with_alert_kinds(alerts::kinds())
         .with_custom_handler(move |cmd| {
             let action = cmd["action"].as_str()?.to_string();
@@ -368,7 +380,7 @@ async fn start(
         new_bridge_tx,
     );
     bridge_runtime
-        .run(cmd_rx, refresh_rx, new_bridge_rx, unpair_rx)
+        .run(cmd_rx, refresh_rx, new_bridge_rx, unpair_rx, stop_rx)
         .await
 }
 

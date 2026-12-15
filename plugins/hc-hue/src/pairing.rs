@@ -91,13 +91,9 @@ impl PairingHandle {
 
     /// Save a bridge's new address in core's learned state.
     pub(crate) async fn set_address(&self, bridge_id: &str, address: &str) -> anyhow::Result<()> {
-        let delta = {
-            let mut cell = self.learned_state.lock().unwrap();
-            let current = cell.clone().unwrap_or_else(|| json!({}));
-            let delta = crate::config::build_bridge_address_delta(&current, bridge_id, address);
-            *cell = Some(delta.clone());
-            delta
-        };
+        let delta = learned_write(&self.learned_state, |current| {
+            crate::config::build_bridge_address_delta(current, bridge_id, address)
+        });
         self.state_writer
             .persist(&delta)
             .await
@@ -247,13 +243,9 @@ async fn unpair_bridge(ctx: StreamContext, params: Value, handle: UnpairHandle) 
 /// [`persist_app_key`]: mutate the shared cell + persist to core so a follow-up
 /// read sees the removal before core echoes the retained doc back.
 async fn persist_bridge_removal(handle: &UnpairHandle, bridge_id: &str) -> Result<()> {
-    let delta = {
-        let mut cell = handle.learned_state.lock().unwrap();
-        let current = cell.clone().unwrap_or_else(|| json!({}));
-        let delta = crate::config::build_bridge_state_removal(&current, bridge_id);
-        *cell = Some(delta.clone());
-        delta
-    };
+    let delta = learned_write(&handle.learned_state, |current| {
+        crate::config::build_bridge_state_removal(current, bridge_id)
+    });
     handle
         .state_writer
         .persist(&delta)
@@ -698,15 +690,9 @@ pub(crate) async fn persist_app_key(
     target: &BridgeTarget,
     app_key: &str,
 ) -> Result<()> {
-    let delta = {
-        let mut cell = handle.learned_state.lock().unwrap();
-        let current = cell.clone().unwrap_or_else(|| json!({}));
-        let delta = crate::config::build_bridge_state_delta(&current, target, app_key);
-        // Keep the local view in sync so a follow-up read (or the next pairing)
-        // sees this bridge before core echoes the retained doc back.
-        *cell = Some(delta.clone());
-        delta
-    };
+    let delta = learned_write(&handle.learned_state, |current| {
+        crate::config::build_bridge_state_delta(current, target, app_key)
+    });
     handle
         .state_writer
         .persist(&delta)
@@ -714,9 +700,42 @@ pub(crate) async fn persist_app_key(
         .context("persisting app_key to core learned state")
 }
 
+/// The learned-state write `build` makes from what is known of the document,
+/// kept in `cell` too so a follow-up read sees it before core echoes it back.
+/// Kept only when core's document is already here: before it is, the write is
+/// built from nothing, and keeping it made it look like the whole document
+/// (a startup wait taking it for core's, cleanup deciding learned bridges
+/// were known when they were not).
+pub(crate) fn learned_write(cell: &LearnedState, build: impl FnOnce(&Value) -> Value) -> Value {
+    let mut cell = cell.lock().unwrap_or_else(|p| p.into_inner());
+    let current = cell.clone().unwrap_or_else(|| json!({}));
+    let delta = build(&current);
+    if cell.is_some() {
+        *cell = Some(delta.clone());
+    }
+    delta
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A write made before core's document arrives is sent, but not taken
+    /// for the document; once it is here, the write is kept beside it.
+    #[test]
+    fn a_learned_write_before_cores_document_is_not_the_document() {
+        let cell: LearnedState = Arc::new(std::sync::Mutex::new(None));
+        let delta = learned_write(&cell, |_| json!({ "bridges": { "b": {} } }));
+        assert_eq!(delta["bridges"]["b"], json!({}));
+        assert!(cell.lock().unwrap().is_none());
+
+        *cell.lock().unwrap() = Some(json!({ "bridges": {} }));
+        learned_write(&cell, |_| json!({ "bridges": { "b": {} } }));
+        assert_eq!(
+            cell.lock().unwrap().clone().unwrap()["bridges"]["b"],
+            json!({})
+        );
+    }
 
     fn handle() -> PairingHandle {
         PairingHandle::new(

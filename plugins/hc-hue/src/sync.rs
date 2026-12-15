@@ -54,8 +54,14 @@ pub async fn refresh_bridge_state(
 
     // Not paired yet: there is nothing to read but the bridge's public
     // config, which says it is there and waiting for its button.
+    registry.begin_read(&target.bridge_id);
     if !api.has_app_key() {
         let summary = api.fetch_bridge_summary().await?;
+        // Its public config did not answer either: it is not there.
+        if summary["integration_state"] == "unreachable" {
+            say_unreachable(publisher, registry, &device_id).await?;
+            anyhow::bail!("the Hue bridge at {} does not answer", target.host);
+        }
         let mut state = translator::bridge_state(target, true, summary.clone());
         // Whether its event stream is up is the runtime's, said here too
         // so the full state does not drop it until the runtime says it again.
@@ -76,22 +82,11 @@ pub async fn refresh_bridge_state(
     let resources = match api.fetch_all().await {
         Ok(r) => r,
         Err(e) => {
-            // Once, when it stops answering, and the state before the
-            // "offline": homeCore takes any state as a sign of life, so
-            // the other way round left the bridge showing online, and said
-            // every resync it cost two writes and two availability changes.
-            if registry.mark_bridge_offline(&device_id) {
-                publisher
-                    .publish_state_partial(
-                        &device_id,
-                        &json!({ "online": false, "integration_state": "unreachable" }),
-                    )
-                    .await?;
-                publisher.publish_availability(&device_id, false).await?;
-            }
+            say_unreachable(publisher, registry, &device_id).await?;
             return Err(e);
         }
     };
+    registry.read_under_way(&target.bridge_id);
 
     {
         let summary = api.summary_from(&resources);
@@ -386,6 +381,9 @@ pub async fn refresh_bridge_state(
             let upsert = registry.upsert_aux(&aux, &publish_device_id);
             let binding_changed = upsert.previous_publish_device_id.is_some();
             if let Some(previous_publish_device_id) = upsert.previous_publish_device_id {
+                // What was said for it is no longer true of anything: should
+                // it come back, its schema and name must go out again.
+                registry.forget_said(&previous_publish_device_id);
                 stale_publish_ids.insert(previous_publish_device_id);
             }
 
@@ -464,10 +462,12 @@ pub async fn refresh_bridge_state(
             if compacted {
                 strip_aux_metadata(&mut state);
                 if let Some(obj) = state.as_object() {
-                    compacted_partial_patches
-                        .entry(publish_device_id.clone())
-                        .or_default()
-                        .extend(obj.clone());
+                    merge_facet(
+                        compacted_partial_patches
+                            .entry(publish_device_id.clone())
+                            .or_default(),
+                        obj,
+                    );
                 }
             } else if full_state_published_ids.insert(publish_device_id.clone()) {
                 full_states.push((publish_device_id.clone(), state));
@@ -480,7 +480,7 @@ pub async fn refresh_bridge_state(
                         .find(|(id, _)| *id == publish_device_id),
                 ) {
                     if let Some(full) = full.as_object_mut() {
-                        full.extend(obj.clone());
+                        merge_facet(full, obj);
                     }
                 }
             }
@@ -501,7 +501,7 @@ pub async fn refresh_bridge_state(
             let available = availability.remove(&device_id).unwrap_or(true);
             if available {
                 if let (Some(obj), Some(patch)) = (state.as_object_mut(), patch) {
-                    obj.extend(patch);
+                    merge_facet(obj, &patch);
                 }
                 let state = registry.with_command_result(&device_id, state);
                 publisher.publish_state(&device_id, &state).await?;
@@ -578,6 +578,65 @@ pub async fn refresh_bridge_state(
         }
     }
 
+    registry.finish_read(&target.bridge_id);
+    Ok(())
+}
+
+/// What a button reports of its last press, by the button: of a remote's
+/// several buttons compacted onto one device, only the latest press counts.
+const BUTTON_PRESS_KEYS: [&str; 3] = [
+    "button_event",
+    "button_updated",
+    "button_repeat_interval_ms",
+];
+
+/// Add one facet's attributes to a device's. A remote's buttons each say
+/// their own last press; merged in resource order, the last button's (often
+/// an old press) won, so after every resync the remote showed a press that
+/// was not its latest. The latest `button_updated` wins instead.
+fn merge_facet(into: &mut serde_json::Map<String, Value>, from: &serde_json::Map<String, Value>) {
+    let when = |m: &serde_json::Map<String, Value>| {
+        m.get("button_updated")
+            .and_then(Value::as_str)
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+    };
+    let older_press = match (when(into), when(from)) {
+        (Some(have), Some(new)) => new < have,
+        (Some(_), None) => from.contains_key("button_event"),
+        _ => false,
+    };
+    for (k, v) in from {
+        if older_press && BUTTON_PRESS_KEYS.contains(&k.as_str()) {
+            continue;
+        }
+        into.insert(k.clone(), v.clone());
+    }
+}
+
+/// A bridge stopped answering: said once, when it does, for the bridge and
+/// every device of it, state before "offline" (homeCore takes any state as
+/// a sign of life; the other way round left the bridge showing online, and
+/// said every resync it cost two writes and two availability changes). Its
+/// lights, rooms, scenes and sensors used to stay "online" while it was
+/// gone; its next good read says each of them again.
+async fn say_unreachable(
+    publisher: &DevicePublisher,
+    registry: &mut HueRegistry,
+    device_id: &str,
+) -> Result<()> {
+    if !registry.mark_bridge_offline(device_id) {
+        return Ok(());
+    }
+    publisher
+        .publish_state_partial(
+            device_id,
+            &json!({ "online": false, "integration_state": "unreachable" }),
+        )
+        .await?;
+    publisher.publish_availability(device_id, false).await?;
+    for id in registry.published_ids_of_bridge(device_id) {
+        publisher.publish_availability(&id, false).await?;
+    }
     Ok(())
 }
 
@@ -806,8 +865,15 @@ fn light_event_patch(item: &Value) -> serde_json::Map<String, Value> {
             // last one stayed in the state beside the new
             // colour, and anything reading `color_temp` saw a
             // temperature the lamp no longer has; a full
-            // read already leaves it out.
-            patch.insert("color_temp".to_string(), Value::Null);
+            // read already leaves it out. Removed, not nulled: a null
+            // stays in homeCore as a key the next full read then drops,
+            // one more write each time.
+            patch.extend(
+                plugin_sdk_rs::removal_patch(["color_temp"])
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+            );
             if item.get("color").is_some() {
                 patch.insert("color_mode".to_string(), json!("color"));
             }
@@ -1444,6 +1510,11 @@ async fn apply_event_item(
         Ok(EventApplyOutcome::NeedsRefresh {
             reason: "alerts".to_string(),
         })
+    } else if let (true, Some(reason)) = (applied, unknown_resource_type.clone()) {
+        // Something it can't patch came with what it could (a lamp moved
+        // to another room along with its new state): read the bridge, or
+        // the move waits for the next resync.
+        Ok(EventApplyOutcome::NeedsRefresh { reason })
     } else if applied {
         Ok(EventApplyOutcome::Applied)
     } else if saw_known_type {
@@ -1471,7 +1542,13 @@ fn insert_motion_patch(attrs: &mut serde_json::Map<String, Value>, item: &Value)
     {
         attrs.insert("motion".to_string(), json!(v));
     }
-    if let Some(v) = item.get("motion_valid").and_then(|v| v.as_bool()) {
+    // CLIP v2 nests it beside `motion`; older firmware put it on top.
+    if let Some(v) = item
+        .get("motion")
+        .and_then(|m| m.get("motion_valid"))
+        .or_else(|| item.get("motion_valid"))
+        .and_then(|v| v.as_bool())
+    {
         attrs.insert("motion_valid".to_string(), json!(v));
     }
     if let Some(v) = item.get("enabled").and_then(|v| v.as_bool()) {
@@ -1937,6 +2014,28 @@ mod tests {
     /// A sensor out of the bridge's reach is offline; one with no status
     /// said, or connected, is there.
     #[test]
+    fn a_remote_shows_its_latest_press_whatever_the_button_order() {
+        let on =
+            json!({ "button_event": "short_release", "button_updated": "2026-12-15T10:05:00Z" });
+        let off = json!({ "button_event": "long_press", "button_updated": "2026-12-14T08:00:00Z", "battery_pct": 70 });
+        let mut device = on.as_object().unwrap().clone();
+        merge_facet(&mut device, off.as_object().unwrap());
+        assert_eq!(
+            device["button_event"], "short_release",
+            "the older press loses"
+        );
+        assert_eq!(device["button_updated"], "2026-12-15T10:05:00Z");
+        assert_eq!(device["battery_pct"], 70, "the rest still merges");
+
+        let mut device = off.as_object().unwrap().clone();
+        merge_facet(&mut device, on.as_object().unwrap());
+        assert_eq!(
+            device["button_event"], "short_release",
+            "the newer press wins"
+        );
+    }
+
+    #[test]
     fn a_sensors_connectivity_is_its_availability() {
         let link = |attributes: Value| HueAuxDevice {
             bridge_id: "bridge-1".to_string(),
@@ -2247,7 +2346,8 @@ mod tests {
             "color": { "xy": { "x": 0.6, "y": 0.3 } },
             "color_temperature": { "mirek": 366, "mirek_valid": false }
         }));
-        assert_eq!(to_colour.get("color_temp"), Some(&Value::Null));
+        assert!(to_colour.get("color_temp").is_none());
+        assert_eq!(to_colour["_hc"]["remove"], json!(["color_temp"]));
         assert_eq!(to_colour["color_mode"], json!("color"));
 
         let to_white = light_event_patch(&json!({
