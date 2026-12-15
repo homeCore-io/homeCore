@@ -545,6 +545,13 @@ pub async fn press_alert(
     body["action"] = json!(action.id);
     match action.target {
         AlertActionTarget::Device => {
+            // An alert's button runs a device action as its presser: one
+            // kept for admins (installing firmware) needs an admin.
+            if let Err(no) =
+                crate::device_action_roles::may_command(&s, &claims, &alert.device_id, &body).await
+            {
+                return no.into_response();
+            }
             let change = hc_types::device::DeviceChange::homecore("alert")
                 .with_actor(Some(claims.uid), Some(claims.sub))
                 .with_correlation_id(Some(Uuid::new_v4().to_string()));

@@ -343,6 +343,72 @@ fn visit_action(action: &mut Action, f: &mut Visit<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Every device command a rule can send, as (device id, command): its
+/// set-state steps and per-mode states, wherever they sit among its actions.
+/// Core reads them to check that whoever saves a rule may send each one: a
+/// device action a plugin declares `requires_role: admin` is an admin's to
+/// put in an automation. Take them from the compiled rule, whose device ids
+/// are resolved.
+pub fn device_commands(rule: &Rule) -> Vec<(&str, &serde_json::Value)> {
+    let mut out = Vec::new();
+    for step in &rule.actions {
+        collect_commands(&step.action, &mut out);
+    }
+    out
+}
+
+fn collect_commands<'a>(action: &'a Action, out: &mut Vec<(&'a str, &'a serde_json::Value)>) {
+    let all = |actions: &'a [Action], out: &mut Vec<(&'a str, &'a serde_json::Value)>| {
+        for a in actions {
+            collect_commands(a, out);
+        }
+    };
+    match action {
+        Action::SetDeviceState {
+            device_id, state, ..
+        } => out.push((device_id, state)),
+        Action::SetDeviceStatePerMode {
+            device_id,
+            modes,
+            default_state,
+        } => {
+            for entry in modes {
+                out.push((device_id, &entry.state));
+            }
+            if let Some(state) = default_state {
+                out.push((device_id, state));
+            }
+        }
+        Action::Parallel { actions }
+        | Action::RepeatUntil { actions, .. }
+        | Action::RepeatWhile { actions, .. }
+        | Action::RepeatCount { actions, .. }
+        | Action::ForEachAlert { actions, .. } => all(actions, out),
+        Action::WaitAlertCleared { otherwise, .. } => all(otherwise, out),
+        Action::Conditional {
+            then_actions,
+            else_if,
+            else_actions,
+            ..
+        } => {
+            all(then_actions, out);
+            for branch in else_if {
+                all(&branch.actions, out);
+            }
+            all(else_actions, out);
+        }
+        Action::PingHost {
+            then_actions,
+            else_actions,
+            ..
+        } => {
+            all(then_actions, out);
+            all(else_actions, out);
+        }
+        _ => {}
+    }
+}
+
 pub fn compile_rule(rule: &Rule, devices: &[DeviceState]) -> Result<Rule> {
     // Kept after the time rule it started from was deleted: held off until
     // it is given another trigger.

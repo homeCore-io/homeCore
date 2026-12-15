@@ -179,6 +179,10 @@ pub struct DeviceAction {
     /// Prompt shown before running it — unlocking a door, opening a garage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm: Option<String>,
+    /// `admin` keeps the action for admins: core refuses it to anyone else
+    /// who sends it (a device command, a scene, an alert's button) and to
+    /// anyone else saving a rule or scene that holds it. Every other level
+    /// asks only for what commanding the device always has.
     #[serde(default)]
     pub requires_role: crate::plugin_capabilities::RequiresRole,
 }
