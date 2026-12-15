@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
-use reqwest::{Client, Method};
+use reqwest::{Client, Method, StatusCode};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -223,11 +223,94 @@ where
     }
 }
 
+/// Hue's guidance for commands: about ten a second to `light`, one a second
+/// to `grouped_light`. A bridge sent more drops some or answers 429.
+pub const LIGHT_COMMAND_GAP: Duration = Duration::from_millis(100);
+pub const GROUP_COMMAND_GAP: Duration = Duration::from_secs(1);
+
+/// How long to wait before the one retry of a write answered 429, when the
+/// bridge does not say (`Retry-After`), and the most it may ask for.
+const RETRY_AFTER_DEFAULT: Duration = Duration::from_secs(1);
+const RETRY_AFTER_MAX: Duration = Duration::from_secs(10);
+
+/// Which of Hue's command limits a write counts against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    Light,
+    Group,
+}
+
+impl Lane {
+    fn gap(self) -> Duration {
+        match self {
+            Lane::Light => LIGHT_COMMAND_GAP,
+            Lane::Group => GROUP_COMMAND_GAP,
+        }
+    }
+
+    /// The lane for a write to a bridge path: CLIP v2's
+    /// `…/resource/light/{id}` and `…/resource/grouped_light/{id}` (or the
+    /// same relative, `light/{id}`), and the v1 API's `…/lights/…` and
+    /// `…/groups/…`. Anything else is not paced.
+    fn of_path(path: &str) -> Option<Lane> {
+        let path = path.split('?').next().unwrap_or(path);
+        let path = path.trim_start_matches('/');
+        let after_resource = path.split_once("resource/").map_or(path, |(_, rest)| rest);
+        let first = after_resource.split('/').next().unwrap_or("");
+        match first {
+            "light" => return Some(Lane::Light),
+            "grouped_light" => return Some(Lane::Group),
+            _ => {}
+        }
+        // v1: /api/{key}/lights/{id}/state, /api/{key}/groups/{id}/action
+        let segments: Vec<&str> = path.split('/').collect();
+        match segments.as_slice() {
+            ["api", _, "lights", ..] => Some(Lane::Light),
+            ["api", _, "groups", ..] => Some(Lane::Group),
+            _ => None,
+        }
+    }
+}
+
+/// When the next command on each lane may go. Shared by every clone of a
+/// bridge's client, so bursts from anywhere in the plugin are spaced.
+#[derive(Debug, Default)]
+struct Pacer {
+    light: Option<tokio::time::Instant>,
+    group: Option<tokio::time::Instant>,
+}
+
+impl Pacer {
+    /// Take the next free slot on `lane` at or after `now`; how long until it.
+    fn reserve(&mut self, lane: Lane, now: tokio::time::Instant) -> Duration {
+        let slot = match lane {
+            Lane::Light => &mut self.light,
+            Lane::Group => &mut self.group,
+        };
+        let at = slot.map_or(now, |next| next.max(now));
+        *slot = Some(at + lane.gap());
+        at - now
+    }
+}
+
+/// How long a 429 asks to wait: its `Retry-After` in seconds, else
+/// [`RETRY_AFTER_DEFAULT`]; never more than [`RETRY_AFTER_MAX`].
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .map_or(RETRY_AFTER_DEFAULT, Duration::from_secs_f64)
+        .min(RETRY_AFTER_MAX)
+}
+
 #[derive(Debug, Clone)]
 pub struct HueApiClient {
     target: BridgeTarget,
     app_key: Arc<RwLock<Option<String>>>,
     client: Client,
+    pacer: Arc<std::sync::Mutex<Pacer>>,
 }
 
 impl HueApiClient {
@@ -243,7 +326,50 @@ impl HueApiClient {
             target,
             app_key,
             client,
+            pacer: Arc::default(),
         }
+    }
+
+    /// Wait for this write's turn on its lane, if it has one.
+    async fn pace(&self, lane: Option<Lane>) {
+        let Some(lane) = lane else { return };
+        let wait = match self.pacer.lock() {
+            Ok(mut p) => p.reserve(lane, tokio::time::Instant::now()),
+            Err(_) => return,
+        };
+        if !wait.is_zero() {
+            debug!(
+                ?lane,
+                wait_ms = wait.as_millis() as u64,
+                "Pacing a Hue command"
+            );
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// Send a write, paced on `lane`; a 429 is waited out and the write sent
+    /// once more. Reads do not come through here.
+    async fn send_write(
+        &self,
+        lane: Option<Lane>,
+        req: reqwest::RequestBuilder,
+    ) -> reqwest::Result<reqwest::Response> {
+        let again = req.try_clone();
+        self.pace(lane).await;
+        let response = req.send().await?;
+        let Some(again) = again.filter(|_| response.status() == StatusCode::TOO_MANY_REQUESTS)
+        else {
+            return Ok(response);
+        };
+        let wait = retry_after(response.headers());
+        warn!(
+            bridge_id = %self.target.bridge_id,
+            wait_ms = wait.as_millis() as u64,
+            "The Hue bridge is busy (429); sending the command once more"
+        );
+        tokio::time::sleep(wait).await;
+        self.pace(lane).await;
+        again.send().await
     }
 
     pub fn target(&self) -> &BridgeTarget {
@@ -434,6 +560,15 @@ impl HueApiClient {
             format!("https://{}{}", self.target.host, path)
         };
 
+        // A read goes straight away; a write to a light or a room waits its
+        // turn like any other.
+        let lane = if method == Method::GET {
+            None
+        } else {
+            reqwest::Url::parse(&url)
+                .ok()
+                .and_then(|u| Lane::of_path(u.path()))
+        };
         let client = self.http_client();
         let mut req = client.request(method, &url);
 
@@ -445,7 +580,10 @@ impl HueApiClient {
             req = req.json(body);
         }
 
-        let response = req.send().await.context("raw command request failed")?;
+        let response = self
+            .send_write(lane, req)
+            .await
+            .context("raw command request failed")?;
         bridge_accepted(response, "raw command failed: ").await
     }
 
@@ -882,7 +1020,10 @@ impl HueApiClient {
         if let Some(b) = body {
             req = req.json(&b);
         }
-        let response = req.send().await.context("request failed")?;
+        let response = self
+            .send_write(Lane::of_path(path), req)
+            .await
+            .context("request failed")?;
         bridge_accepted(response, "").await
     }
 
@@ -1043,19 +1184,7 @@ impl HueApiClient {
     /// `PUT /clip/v2/resource/{path}`; anything but 2xx is an error carrying
     /// what the bridge said.
     async fn put(&self, path: &str, body: serde_json::Value) -> Result<()> {
-        let Some(app_key) = self.current_app_key() else {
-            bail!("cannot control the Hue bridge without app_key configured");
-        };
-        let url = format!("https://{}/clip/v2/resource/{path}", self.target.host);
-        let response = self
-            .http_client()
-            .put(url)
-            .header("hue-application-key", &app_key)
-            .json(&body)
-            .send()
-            .await
-            .context("request failed")?;
-        bridge_accepted(response, "").await
+        self.send_clip(Method::PUT, path, Some(body)).await
     }
 
     pub async fn execute_accessory_command(
@@ -1107,11 +1236,12 @@ impl HueApiClient {
             "https://{}/clip/v2/resource/{resource_type}/{resource_rid}",
             self.target.host
         );
-        let response = client
+        let req = client
             .put(url)
             .header("hue-application-key", &app_key)
-            .json(&serde_json::Value::Object(body))
-            .send()
+            .json(&serde_json::Value::Object(body));
+        let response = self
+            .send_write(None, req)
             .await
             .context("Hue accessory command request failed")?;
         bridge_accepted(response, "Hue accessory command failed: ").await
@@ -1132,11 +1262,12 @@ impl HueApiClient {
             "https://{}/clip/v2/resource/entertainment_configuration/{config_rid}",
             self.target.host
         );
-        let response = client
+        let req = client
             .put(url)
             .header("hue-application-key", &app_key)
-            .json(&json!({ "action": action }))
-            .send()
+            .json(&json!({ "action": action }));
+        let response = self
+            .send_write(None, req)
             .await
             .context("Hue entertainment command request failed")?;
         bridge_accepted(response, "Hue entertainment command failed: ").await
@@ -2551,5 +2682,67 @@ mod tests {
             tampered_from_reports(&json!({ "tamper_reports": [] })),
             None
         );
+    }
+
+    /// A burst is spaced, not dropped: each command on a lane takes the next
+    /// slot, ten a second for lights and one a second for rooms, and the two
+    /// lanes do not wait for each other.
+    #[test]
+    fn commands_are_spaced_to_hues_limits() {
+        let t0 = tokio::time::Instant::now();
+        let mut p = Pacer::default();
+        let waits: Vec<_> = (0..4).map(|_| p.reserve(Lane::Light, t0)).collect();
+        assert_eq!(
+            waits,
+            [0, 100, 200, 300].map(Duration::from_millis).to_vec()
+        );
+        assert_eq!(p.reserve(Lane::Group, t0), Duration::ZERO);
+        assert_eq!(p.reserve(Lane::Group, t0), Duration::from_secs(1));
+        // Time passing frees the lane again.
+        let later = t0 + Duration::from_secs(5);
+        assert_eq!(p.reserve(Lane::Light, later), Duration::ZERO);
+        assert_eq!(p.reserve(Lane::Group, later), Duration::ZERO);
+    }
+
+    /// Every clone of a bridge's client shares one pacer.
+    #[test]
+    fn clones_share_the_pacer() {
+        let a = test_client();
+        let b = a.clone();
+        assert!(Arc::ptr_eq(&a.pacer, &b.pacer));
+        assert!(!Arc::ptr_eq(&a.pacer, &test_client().pacer));
+    }
+
+    #[test]
+    fn writes_are_paced_by_what_they_address() {
+        for (path, lane) in [
+            ("light/abc", Some(Lane::Light)),
+            ("grouped_light/abc", Some(Lane::Group)),
+            ("/clip/v2/resource/light/abc", Some(Lane::Light)),
+            ("/clip/v2/resource/grouped_light/abc", Some(Lane::Group)),
+            ("/api/key/lights/3/state", Some(Lane::Light)),
+            ("/api/key/groups/1/action", Some(Lane::Group)),
+            ("scene/abc", None),
+            ("/clip/v2/resource/motion/abc", None),
+            ("/clip/v2/resource/light_level/abc", None),
+            ("/api/key/sensors/3", None),
+        ] {
+            assert_eq!(Lane::of_path(path), lane, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_busy_bridge_says_how_long_to_wait() {
+        use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+        let with = |v: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(RETRY_AFTER, HeaderValue::from_str(v).unwrap());
+            retry_after(&h)
+        };
+        assert_eq!(retry_after(&HeaderMap::new()), RETRY_AFTER_DEFAULT);
+        assert_eq!(with("2"), Duration::from_secs(2));
+        assert_eq!(with("0.5"), Duration::from_millis(500));
+        assert_eq!(with("3600"), RETRY_AFTER_MAX);
+        assert_eq!(with("soon"), RETRY_AFTER_DEFAULT);
     }
 }
