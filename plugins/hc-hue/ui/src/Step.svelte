@@ -57,7 +57,7 @@
 	// Whites and colours, only where one of its devices takes them: a white
 	// offered to a colour-only light, or "A colour…" to a white one, saved a
 	// step the light refuses.
-	const looks = $derived(looksOf(deviceIds.map((id) => devices.find((d) => d.device_id === id))));
+	const looks = $derived(looksOf((deviceIds ?? []).map((id) => devices.find((d) => d.device_id === id))));
 
 	// The step being edited, kept here so quick changes build on each other.
 	// The app reuses this element and assigns another step or other devices;
@@ -173,14 +173,15 @@
 	{:else if kind === 'look'}
 		<span class="hc-label">Look</span>
 		<span class="hc-row">
-			{#if looks.white}
+			<!-- A step saved with one still shows it, to be seen and changed. -->
+			{#if looks.white || v.color_temp != null}
 				{#each WHITES as k (k)}
 					<button class="hc-pill" class:go={v.color_temp === k} onclick={() => set(clean({ ...v, on: true, color_temp: k, color_xy: undefined, effect: undefined }))}
 						><span class="dot" style:background={kelvinToHex(k)}></span>{k} K</button
 					>
 				{/each}
 			{/if}
-			{#if looks.colour}
+			{#if looks.colour || v.color_xy}
 				<button class="hc-pill" class:go={!!v.color_xy} onclick={() => (wheel = !wheel)}
 					><span class="dot" style:background={lookColour ?? 'conic-gradient(#f00,#ff0,#0f0,#0ff,#00f,#f0f,#f00)'}></span>A colour…</button
 				>
@@ -189,7 +190,7 @@
 				>Leave the colour</button
 			>
 		</span>
-		{#if wheel && looks.colour}
+		{#if wheel && (looks.colour || v.color_xy)}
 			<div class="hc-row">
 				<Wheel value={lookColour ?? '#ff8a3d'} size={180} onpick={(hex) => set(clean({ ...v, on: true, color_xy: hexToXy(hex), color_temp: undefined, effect: undefined }))} />
 				<span class="swatches">

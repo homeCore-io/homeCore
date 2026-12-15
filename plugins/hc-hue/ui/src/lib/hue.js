@@ -122,7 +122,7 @@ export function wheelKey(hs, key, big = false) {
 		case 'Home':
 			return { h: 0, s: hs.s };
 		case 'End':
-			return { h: 360 - dh, s: hs.s };
+			return { h: 360 - WHEEL_STEP.h, s: hs.s };
 		default:
 			return null;
 	}

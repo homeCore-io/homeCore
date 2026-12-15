@@ -102,9 +102,10 @@
 		});
 	});
 	async function send(body) {
+		const sensor = deviceId;
 		error = '';
-		const r = await hc.command(deviceId, body);
-		if (!r.ok) error = r.error;
+		const r = await hc.command(sensor, body);
+		if (deviceId === sensor && !r.ok) error = r.error;
 	}
 
 	const battery = $derived(num(a.battery_pct));

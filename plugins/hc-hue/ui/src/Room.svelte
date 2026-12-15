@@ -48,8 +48,7 @@
 	async function saveScene() {
 		const name = newName.trim();
 		if (!name) return;
-		await send(deviceId, { action: 'save_scene', name });
-		if (!error) {
+		if (await send(deviceId, { action: 'save_scene', name })) {
 			newName = '';
 			saving = false;
 		}
@@ -72,10 +71,14 @@
 	let fade = $state(400);
 
 	let error = $state('');
+	// An answer for a room no longer shown says nothing on this one.
 	async function send(id, body) {
+		const room = deviceId;
 		error = '';
 		const r = await hc.command(id, body);
+		if (deviceId !== room) return false;
 		if (!r.ok) error = r.error;
+		return r.ok;
 	}
 	const all = (body) => send(deviceId, { ...body, transition_ms: fade });
 

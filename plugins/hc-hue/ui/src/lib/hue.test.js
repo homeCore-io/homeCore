@@ -84,6 +84,7 @@ describe('the colour wheel by keyboard', () => {
 	it('goes to the hue’s ends with Home and End, and leaves other keys', () => {
 		expect(wheelKey({ h: 200, s: 0.7 }, 'Home')).toEqual({ h: 0, s: 0.7 });
 		expect(wheelKey({ h: 200, s: 0.7 }, 'End')).toEqual({ h: 355, s: 0.7 });
+		expect(wheelKey({ h: 200, s: 0.7 }, 'End', true)).toEqual({ h: 355, s: 0.7 });
 		expect(wheelKey({ h: 200, s: 0.7 }, 'Tab')).toBe(null);
 		expect(wheelKey({ h: 200, s: 0.7 }, 'Enter')).toBe(null);
 	});

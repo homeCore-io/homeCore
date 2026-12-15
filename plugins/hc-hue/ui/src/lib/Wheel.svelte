@@ -4,12 +4,17 @@
 <script>
 	import { colourName, hexToHs, hsToHex, wheelKey } from './hue.js';
 
-	let { value = '#ff8a3d', onpick, size = 220 } = $props();
+	let { value, onpick, size = 220 } = $props();
 	let dragging = $state(null);
 	// Where the keys have it: kept as hue and saturation, since a white
 	// (no saturation) has no hue to keep in its hex.
 	let keyed = $state(null);
-	const shown = $derived(dragging ?? value);
+	// Given no colour (a room's lights differ), it shows what it last sent:
+	// otherwise each key step started again from orange.
+	let sent = $state(null);
+	// Where a keyboard change started: letting go sends only a change.
+	let keyFrom = null;
+	const shown = $derived(dragging ?? value ?? sent ?? '#ff8a3d');
 	const at = $derived.by(() => {
 		const { h, s } = hexToHs(shown);
 		const r = (s * size) / 2;
@@ -27,19 +32,31 @@
 	}
 	// What was chosen goes, once: on letting go of the pointer or the key.
 	function send() {
-		if (dragging) onpick?.(dragging);
+		if (dragging && !(keyed && dragging === keyFrom)) {
+			onpick?.(dragging);
+			sent = dragging;
+		}
 		dragging = null;
 		keyed = null;
+		keyFrom = null;
 	}
 	// A drag the browser took over (a scroll, the pointer lost) sends nothing.
 	function drop() {
 		dragging = null;
 		keyed = null;
+		keyFrom = null;
 	}
 	function key(e) {
+		if (e.ctrlKey || e.altKey || e.metaKey) return;
+		if (e.key === 'Escape' && keyed) {
+			e.preventDefault();
+			drop();
+			return;
+		}
 		const next = wheelKey(keyed ?? hexToHs(shown), e.key, e.shiftKey);
 		if (!next) return;
 		e.preventDefault();
+		if (!keyed) keyFrom = shown;
 		keyed = next;
 		dragging = hsToHex(next.h, next.s);
 	}
