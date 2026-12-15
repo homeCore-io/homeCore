@@ -137,6 +137,41 @@ struct EventstreamMetrics {
 }
 
 /// The device a command is for.
+/// A command's request to the bridge, run by its bridge's command task.
+type CommandCall = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>;
+
+/// What a command says once the bridge has answered, besides its result.
+enum AfterCommand {
+    Nothing,
+    GroupAction {
+        group_rid: String,
+    },
+    SceneActivated {
+        scene_rid: String,
+        source: &'static str,
+    },
+    Entertainment {
+        config: String,
+        active: bool,
+    },
+}
+
+/// A command handed to a bridge's command task.
+struct SentCommand {
+    device_id: String,
+    bridge_id: String,
+    operation: &'static str,
+    started: Instant,
+    after: AfterCommand,
+    /// Read the bridge after it, when its event stream is down.
+    read_after: bool,
+}
+
+struct CommandJob {
+    sent: SentCommand,
+    call: CommandCall,
+}
+
 enum Target {
     Bridge,
     Light(RegisteredLight),
@@ -184,6 +219,17 @@ pub struct Bridge {
     diagnostics: plugin_sdk_rs::PluginDiagnostics,
     /// Bridge id → the task following its event stream.
     streams: HashMap<String, tokio::task::JoinHandle<()>>,
+    /// Each bridge's command task (see [`Bridge::queue_command`]).
+    command_tasks: HashMap<
+        String,
+        (
+            mpsc::UnboundedSender<CommandJob>,
+            tokio::task::JoinHandle<()>,
+        ),
+    >,
+    /// Where the command tasks answer; the runtime takes the other end.
+    command_done_tx: mpsc::UnboundedSender<(SentCommand, Result<()>)>,
+    command_done_rx: Option<mpsc::UnboundedReceiver<(SentCommand, Result<()>)>>,
     /// When the runtime started: learned state that has not come by
     /// [`LEARNED_STATE_GRACE`] after it is taken to be none.
     started: Instant,
@@ -200,6 +246,7 @@ impl Bridge {
         new_bridge_tx: mpsc::Sender<BridgeTarget>,
     ) -> Self {
         let apis = bridges.into_iter().map(HueApiClient::new).collect();
+        let (command_done_tx, command_done_rx) = mpsc::unbounded_channel();
         let diagnostics = publisher.diagnostics();
         let sync_cfg = SyncConfig {
             compact_motion_facets: cfg.hue.compact_motion_facets,
@@ -228,6 +275,9 @@ impl Bridge {
             stream_down_since: HashMap::new(),
             diagnostics,
             streams: HashMap::new(),
+            command_tasks: HashMap::new(),
+            command_done_tx,
+            command_done_rx: Some(command_done_rx),
             started: Instant::now(),
         }
     }
@@ -302,6 +352,10 @@ impl Bridge {
         let devices_removed = removed.len();
         self.stop_eventstream(&target.bridge_id);
         self.forget_bridge(&target.bridge_id);
+        // Commands still waiting for it are for devices now gone.
+        if let Some((_, task)) = self.command_tasks.remove(&target.bridge_id) {
+            task.abort();
+        }
         info!(
             bridge_id = %target.bridge_id,
             matched = idx.is_some(),
@@ -679,6 +733,7 @@ impl Bridge {
 
         // First tick one period from now: the startup read above was the
         // first, and an interval's immediate tick read every bridge again.
+        let mut command_done_rx = self.command_done_rx.take().expect("the runtime runs once");
         let resync_every = Duration::from_secs(self.cfg.hue.resync_interval_secs.max(5));
         let mut resync_tick =
             tokio::time::interval_at(tokio::time::Instant::now() + resync_every, resync_every);
@@ -696,9 +751,15 @@ impl Bridge {
                     for (_, task) in self.streams.drain() {
                         task.abort();
                     }
+                    for (_, (_, task)) in self.command_tasks.drain() {
+                        task.abort();
+                    }
                     info!("Stopping: no more reads or events from the Hue bridges");
                     let _ = ack.send(());
                     return std::future::pending().await;
+                }
+                Some((sent, result)) = command_done_rx.recv() => {
+                    self.command_done(sent, result).await;
                 }
                 msg = hc_rx.recv() => {
                     let Some((device_id, payload)) = msg else {
@@ -1105,8 +1166,18 @@ impl Bridge {
         // Commands every kind of device takes.
         match &cmd {
             PluginCommand::Raw(raw) => {
-                let r = api.execute_raw_command(raw).await;
-                return self.finish(device_id, "raw", r, None).await;
+                let (raw, api) = (raw.clone(), api.clone());
+                let call: CommandCall =
+                    Box::pin(async move { api.execute_raw_command(&raw).await });
+                self.queue_command(
+                    device_id,
+                    &bridge_id,
+                    "raw",
+                    call,
+                    AfterCommand::Nothing,
+                    false,
+                );
+                return Ok(());
             }
             PluginCommand::Invalid(why) => {
                 let r = Err(anyhow::anyhow!("{why}"));
@@ -1127,35 +1198,44 @@ impl Bridge {
             _ => {}
         }
 
-        let (operation, result) = match (&target, cmd) {
+        // What the bridge is asked: checked and worked out here, sent by the
+        // bridge's own command task (see [`Bridge::queue_command`]).
+        let (operation, call, after): (&'static str, CommandCall, AfterCommand) = match (
+            &target, cmd,
+        ) {
             (Target::Bridge, PluginCommand::PairBridge) => {
                 self.spawn_device_pairing(device_id, &api).await;
                 return Ok(());
             }
-            (Target::Light(binding), PluginCommand::SetLightState(c)) => (
-                "set_light_state",
-                match Self::validate_light_command(binding, &c) {
-                    Ok(c) => api.execute_light_command(&binding.light_rid, &c).await,
-                    Err(e) => Err(e),
-                },
-            ),
-            (Target::Group(binding), PluginCommand::SetLightState(c)) => {
-                let r = match Self::validate_grouped_light_command(&c) {
-                    Ok(()) => {
-                        api.execute_grouped_light_command(&binding.group_rid, &c)
+            (Target::Light(binding), PluginCommand::SetLightState(c)) => {
+                let c = match Self::validate_light_command(binding, &c) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return self
+                            .finish(device_id, "set_light_state", Err(e), None)
                             .await
                     }
-                    Err(e) => Err(e),
                 };
-                if r.is_ok() {
-                    self.emit_group_action_event(
-                        device_id,
-                        &binding.group_rid,
-                        "group_device_command",
-                    )
-                    .await;
+                let rid = binding.light_rid.clone();
+                (
+                    "set_light_state",
+                    Box::pin(async move { api.execute_light_command(&rid, &c).await }),
+                    AfterCommand::Nothing,
+                )
+            }
+            (Target::Group(binding), PluginCommand::SetLightState(c)) => {
+                if let Err(e) = Self::validate_grouped_light_command(&c) {
+                    return self
+                        .finish(device_id, "set_group_state", Err(e), None)
+                        .await;
                 }
-                ("set_group_state", r)
+                let rid = binding.group_rid.clone();
+                let group_rid = rid.clone();
+                (
+                    "set_group_state",
+                    Box::pin(async move { api.execute_grouped_light_command(&rid, &c).await }),
+                    AfterCommand::GroupAction { group_rid },
+                )
             }
             (
                 Target::Light(_) | Target::Group(_) | Target::Scene(_),
@@ -1170,20 +1250,24 @@ impl Bridge {
                         return self.finish(device_id, "activate_scene", r, None).await;
                     }
                 };
-                let r = match &target {
-                    Target::Scene(b) if b.smart => api.activate_smart_scene(&scene_rid, true).await,
-                    _ => api.activate_scene(&scene_rid, &recall).await,
+                let source = match target {
+                    Target::Scene(_) => "scene_device_command",
+                    Target::Group(_) => "group_device_command",
+                    _ => "light_device_command",
                 };
-                if r.is_ok() {
-                    let source = match target {
-                        Target::Scene(_) => "scene_device_command",
-                        Target::Group(_) => "group_device_command",
-                        _ => "light_device_command",
-                    };
-                    self.emit_scene_activated_event(device_id, &scene_rid, source)
-                        .await;
-                }
-                ("activate_scene", r)
+                let smart = matches!(&target, Target::Scene(b) if b.smart);
+                let rid = scene_rid.clone();
+                (
+                    "activate_scene",
+                    Box::pin(async move {
+                        if smart {
+                            api.activate_smart_scene(&rid, true).await
+                        } else {
+                            api.activate_scene(&rid, &recall).await
+                        }
+                    }),
+                    AfterCommand::SceneActivated { scene_rid, source },
+                )
             }
             (
                 Target::Light(binding),
@@ -1192,87 +1276,101 @@ impl Bridge {
                     transition_ms,
                 },
             ) => {
-                let r = match scene_id {
+                let command = match scene_id {
                     None => Err(anyhow::anyhow!("missing scene_id")),
                     Some(id) => {
                         // The Hue scene's own id, or its homeCore device id.
                         let scene_rid = self.registry.scene_rid_for(&id).unwrap_or(id);
-                        let part = self
-                            .registry
+                        self.registry
                             .scene_matcher(&binding.bridge_id)
                             .ok_or_else(|| anyhow::anyhow!("this bridge's scenes are not read yet"))
                             .and_then(|m| {
                                 m.part_of(&scene_rid, &binding.light_rid)
                                     .map(|p| p.command(transition_ms))
                                     .map_err(anyhow::Error::msg)
-                            });
-                        match part.and_then(|c| Self::validate_light_command(binding, &c)) {
-                            Ok(c) => api.execute_light_command(&binding.light_rid, &c).await,
-                            Err(e) => Err(e),
-                        }
+                            })
+                            .and_then(|c| Self::validate_light_command(binding, &c))
                     }
                 };
-                ("apply_scene", r)
+                let c = match command {
+                    Ok(c) => c,
+                    Err(e) => return self.finish(device_id, "apply_scene", Err(e), None).await,
+                };
+                let rid = binding.light_rid.clone();
+                (
+                    "apply_scene",
+                    Box::pin(async move { api.execute_light_command(&rid, &c).await }),
+                    AfterCommand::Nothing,
+                )
             }
-            (Target::Aux(binding), PluginCommand::SetAccessoryState(c)) => (
-                "set_accessory_state",
-                match Self::validate_accessory_command(&binding.resource_type, &c) {
-                    Ok(()) => {
-                        let c = Self::fit_accessory_command(binding, c);
-                        api.execute_accessory_command(
-                            &binding.resource_type,
-                            &binding.resource_rid,
-                            &c,
-                        )
-                        .await
-                    }
-                    Err(e) => Err(e),
-                },
-            ),
+            (Target::Aux(binding), PluginCommand::SetAccessoryState(c)) => {
+                if let Err(e) = Self::validate_accessory_command(&binding.resource_type, &c) {
+                    return self
+                        .finish(device_id, "set_accessory_state", Err(e), None)
+                        .await;
+                }
+                let c = Self::fit_accessory_command(binding, c);
+                let (kind, rid) = (binding.resource_type.clone(), binding.resource_rid.clone());
+                (
+                    "set_accessory_state",
+                    Box::pin(async move { api.execute_accessory_command(&kind, &rid, &c).await }),
+                    AfterCommand::Nothing,
+                )
+            }
             (Target::Aux(binding), PluginCommand::SetEntertainmentActive { config_id, active }) => {
                 let config = config_id
                     .clone()
                     .unwrap_or_else(|| binding.resource_rid.clone());
-                let r = match Self::validate_entertainment_target(&binding.resource_type)
+                if let Err(e) = Self::validate_entertainment_target(&binding.resource_type)
                     .and_then(|()| Self::validate_entertainment_command(config_id.as_deref()))
                 {
-                    Ok(()) => api.execute_entertainment_command(&config, active).await,
-                    Err(e) => Err(e),
-                };
-                let err = r.as_ref().err().map(|e| e.to_string());
-                self.publish_entertainment_command_context(
-                    device_id,
-                    &config,
-                    active,
-                    r.is_ok(),
-                    err.as_deref(),
-                )
-                .await;
-                if r.is_ok() {
-                    self.emit_entertainment_action_event(
+                    self.publish_entertainment_command_context(
                         device_id,
                         &config,
                         active,
-                        "entertainment_device_command",
+                        false,
+                        Some(&e.to_string()),
                     )
                     .await;
+                    return self
+                        .finish(device_id, "set_entertainment_active", Err(e), None)
+                        .await;
                 }
-                ("set_entertainment_active", r)
+                let rid = config.clone();
+                (
+                    "set_entertainment_active",
+                    Box::pin(async move { api.execute_entertainment_command(&rid, active).await }),
+                    AfterCommand::Entertainment { config, active },
+                )
             }
             (Target::Group(b), PluginCommand::SaveScene { name }) => {
-                let r = match &b.owner_rid {
-                    Some(owner) => api.save_scene(owner, &name).await,
-                    None => Err(anyhow::anyhow!(
+                let Some(owner) = b.owner_rid.clone() else {
+                    let r = Err(anyhow::anyhow!(
                         "this group has no room or zone to save a scene in"
-                    )),
+                    ));
+                    return self.finish(device_id, "save_scene", r, None).await;
                 };
-                ("save_scene", r)
+                (
+                    "save_scene",
+                    Box::pin(async move { api.save_scene(&owner, &name).await }),
+                    AfterCommand::Nothing,
+                )
             }
             (Target::Scene(b), PluginCommand::RenameScene { name }) if !b.smart => {
-                ("rename_scene", api.rename_scene(&b.scene_rid, &name).await)
+                let rid = b.scene_rid.clone();
+                (
+                    "rename_scene",
+                    Box::pin(async move { api.rename_scene(&rid, &name).await }),
+                    AfterCommand::Nothing,
+                )
             }
             (Target::Scene(b), PluginCommand::DeleteScene) if !b.smart => {
-                ("delete_scene", api.delete_scene(&b.scene_rid).await)
+                let rid = b.scene_rid.clone();
+                (
+                    "delete_scene",
+                    Box::pin(async move { api.delete_scene(&rid).await }),
+                    AfterCommand::Nothing,
+                )
             }
             (_, other) => {
                 warn!(device_id, command = ?other, "Command not supported by this kind of Hue device");
@@ -1293,8 +1391,108 @@ impl Bridge {
             }
         };
 
-        self.finish(device_id, operation, result, Some(&bridge_id))
-            .await
+        self.queue_command(device_id, &bridge_id, operation, call, after, true);
+        Ok(())
+    }
+
+    /// Hand a command to its bridge's command task, started on first use.
+    ///
+    /// The bridge takes about ten light and one room command a second, and
+    /// the client waits its turn. Waited for here, a burst of room commands
+    /// held everything else: other bridges' commands, event-stream changes,
+    /// reads. One task per bridge waits instead, sending in the order asked
+    /// (the second of "on, then off" is never sent first), and answers on
+    /// `command_done`, where the runtime reports how it went.
+    fn queue_command(
+        &mut self,
+        device_id: &str,
+        bridge_id: &str,
+        operation: &'static str,
+        call: CommandCall,
+        after: AfterCommand,
+        read_after: bool,
+    ) {
+        let job = CommandJob {
+            sent: SentCommand {
+                device_id: device_id.to_string(),
+                bridge_id: bridge_id.to_string(),
+                operation,
+                started: self.command_started_at.unwrap_or_else(Instant::now),
+                after,
+                read_after,
+            },
+            call,
+        };
+        let tx = match self.command_tasks.get(bridge_id) {
+            Some((tx, _)) if !tx.is_closed() => tx.clone(),
+            _ => {
+                let (tx, mut rx) = mpsc::unbounded_channel::<CommandJob>();
+                let done = self.command_done_tx.clone();
+                let task = tokio::spawn(async move {
+                    while let Some(CommandJob { sent, call }) = rx.recv().await {
+                        let result = call.await;
+                        if done.send((sent, result)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                self.command_tasks
+                    .insert(bridge_id.to_string(), (tx.clone(), task));
+                tx
+            }
+        };
+        if let Err(mpsc::error::SendError(job)) = tx.send(job) {
+            warn!(
+                bridge = bridge_id,
+                operation = job.sent.operation,
+                "The bridge's command task has stopped"
+            );
+        }
+    }
+
+    /// A command the bridge's task sent: say how it went, and what follows.
+    async fn command_done(&mut self, sent: SentCommand, result: Result<()>) {
+        self.command_started_at = Some(sent.started);
+        let device_id = sent.device_id.as_str();
+        match &sent.after {
+            AfterCommand::Nothing => {}
+            AfterCommand::GroupAction { group_rid } => {
+                if result.is_ok() {
+                    self.emit_group_action_event(device_id, group_rid, "group_device_command")
+                        .await;
+                }
+            }
+            AfterCommand::SceneActivated { scene_rid, source } => {
+                if result.is_ok() {
+                    self.emit_scene_activated_event(device_id, scene_rid, source)
+                        .await;
+                }
+            }
+            AfterCommand::Entertainment { config, active } => {
+                let err = result.as_ref().err().map(|e| e.to_string());
+                self.publish_entertainment_command_context(
+                    device_id,
+                    config,
+                    *active,
+                    result.is_ok(),
+                    err.as_deref(),
+                )
+                .await;
+                if result.is_ok() {
+                    self.emit_entertainment_action_event(
+                        device_id,
+                        config,
+                        *active,
+                        "entertainment_device_command",
+                    )
+                    .await;
+                }
+            }
+        }
+        let changed = sent.read_after.then_some(sent.bridge_id.as_str());
+        let _ = self
+            .finish(device_id, sent.operation, result, changed)
+            .await;
     }
 
     /// Report a command's outcome and, after a change, catch up with the
@@ -2044,6 +2242,56 @@ mod tests {
             .expect("ends once commands stop")
             .unwrap();
         assert!(ended.is_ok());
+    }
+
+    /// A bridge's commands wait their turn in its own task, not in the
+    /// runtime: queuing returns at once, and they reach the bridge and
+    /// answer in the order they were asked.
+    #[tokio::test]
+    async fn a_bridges_commands_go_in_order_without_holding_the_runtime() {
+        let (mut bridge, _notices) = bridge_with(vec![unreachable_target("b1")]);
+        let mut done = bridge.command_done_rx.take().unwrap();
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let call = |n: u8, wait_ms: u64| -> CommandCall {
+            let sent = sent.clone();
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                sent.lock().unwrap().push(n);
+                Ok(())
+            })
+        };
+        let asked = Instant::now();
+        bridge.queue_command(
+            "hue.b1_l",
+            "b1",
+            "first",
+            call(1, 200),
+            AfterCommand::Nothing,
+            false,
+        );
+        bridge.queue_command(
+            "hue.b1_l",
+            "b1",
+            "second",
+            call(2, 0),
+            AfterCommand::Nothing,
+            false,
+        );
+        assert!(
+            asked.elapsed() < Duration::from_millis(100),
+            "queuing waits for nothing"
+        );
+
+        let a = tokio::time::timeout(Duration::from_secs(5), done.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let b = tokio::time::timeout(Duration::from_secs(5), done.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((a.0.operation, b.0.operation), ("first", "second"));
+        assert_eq!(*sent.lock().unwrap(), vec![1, 2], "sent in the order asked");
     }
 
     /// Asked to stop, the runtime answers and goes quiet, but does not end:
