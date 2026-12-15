@@ -233,14 +233,24 @@ async fn start(
     let quick_handle = pairing_handle.clone();
     // SIGTERM: the runtime goes quiet before the SDK marks devices offline
     // (a read finishing after would mark one online again). It has 1 s.
+    // The runtime goes quiet when it is free to; one busy reading a slow
+    // bridge is stopped where it is, or the read finishing after the SDK
+    // said "offline" said its devices online again.
     let (stop_tx, stop_rx) = mpsc::channel::<tokio::sync::oneshot::Sender<()>>(1);
+    let runtime_task: std::sync::Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>> =
+        Default::default();
+    let stop_runtime = runtime_task.clone();
     let mgmt = mgmt
         .with_stop_handler(move || {
             let tx = stop_tx.clone();
+            let runtime = stop_runtime.clone();
             async move {
                 let (ack, done) = tokio::sync::oneshot::channel();
                 if tx.send(ack).await.is_ok() {
-                    let _ = tokio::time::timeout(std::time::Duration::from_millis(800), done).await;
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(300), done).await;
+                }
+                if let Some(task) = runtime.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    task.abort();
                 }
             }
         })
@@ -379,9 +389,16 @@ async fn start(
         client_notices,
         new_bridge_tx,
     );
-    bridge_runtime
-        .run(cmd_rx, refresh_rx, new_bridge_rx, unpair_rx, stop_rx)
-        .await
+    let runtime =
+        tokio::spawn(bridge_runtime.run(cmd_rx, refresh_rx, new_bridge_rx, unpair_rx, stop_rx));
+    *runtime_task.lock().unwrap_or_else(|p| p.into_inner()) = Some(runtime.abort_handle());
+    match runtime.await {
+        Ok(ended) => ended,
+        // Stopped on SIGTERM: the SDK ends the process once it has said
+        // every device offline; returning first would end it sooner.
+        Err(e) if e.is_cancelled() => std::future::pending().await,
+        Err(e) => Err(anyhow::anyhow!("the Hue runtime failed: {e}")),
+    }
 }
 
 /// A bridge's own device: registered, listening for commands, described.

@@ -495,14 +495,29 @@ pub fn build_bridge_state_delta(
         .get("bridges")
         .and_then(|b| b.as_object().cloned())
         .unwrap_or_default();
-    bridges.insert(
-        target.bridge_id.clone(),
-        serde_json::json!({
-            "app_key": app_key,
-            "host": target.host,
-            "name": target.name,
-        }),
-    );
+    // The bridge's record under any spelling of its id: Hue's own is upper
+    // case, settings are often lower. Kept as one record, under the id this
+    // pairing used; written beside it, a restart could take the old key.
+    let same: Vec<String> = bridges
+        .keys()
+        .filter(|id| id.eq_ignore_ascii_case(&target.bridge_id))
+        .cloned()
+        .collect();
+    let mut record = serde_json::Map::new();
+    for id in same {
+        if let Some(serde_json::Value::Object(old)) = bridges.remove(&id) {
+            record.extend(old);
+        }
+    }
+    // What else it said stays (an address set on the plugin's page). Paired
+    // here, this is where the bridge is: that address follows.
+    record.insert("app_key".into(), serde_json::json!(app_key));
+    record.insert("host".into(), serde_json::json!(target.host));
+    record.insert("name".into(), serde_json::json!(target.name));
+    if record.contains_key("address") {
+        record.insert("address".into(), serde_json::json!(target.host));
+    }
+    bridges.insert(target.bridge_id.clone(), serde_json::Value::Object(record));
     serde_json::json!({ "bridges": bridges })
 }
 
@@ -963,6 +978,32 @@ mod tests {
         assert_eq!(delta["bridges"]["b1"]["app_key"], "K1");
         assert_eq!(delta["bridges"]["b2"]["app_key"], "K2");
         assert_eq!(delta["bridges"]["b2"]["host"], "10.0.0.20");
+    }
+
+    /// Re-paired: one record for the bridge whatever the case of its id,
+    /// with what else it said kept, and an address set on the page following
+    /// where it was paired.
+    #[test]
+    fn a_re_pair_keeps_one_whole_record() {
+        use crate::hue::models::BridgeTarget;
+        let current = serde_json::json!({ "bridges": {
+            "001788FFFE6841B3": { "app_key": "K1", "host": "10.0.0.10", "address": "10.0.0.50", "note": 1 }
+        }});
+        let target = BridgeTarget {
+            name: "main".into(),
+            bridge_id: "001788fffe6841b3".into(),
+            host: "10.0.0.60".into(),
+            app_key: None,
+            verify_tls: true,
+            allow_self_signed: true,
+        };
+        let delta = build_bridge_state_delta(&current, &target, "K2");
+        let bridges = delta["bridges"].as_object().unwrap();
+        assert_eq!(bridges.len(), 1);
+        let record = &bridges["001788fffe6841b3"];
+        assert_eq!(record["app_key"], "K2");
+        assert_eq!(record["address"], "10.0.0.60");
+        assert_eq!(record["note"], 1);
     }
 
     #[cfg(feature = "schema")]

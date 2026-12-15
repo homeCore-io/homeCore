@@ -22,6 +22,8 @@ use plugin_sdk_rs::{DevicePublisher, PluginNotices};
 /// A refresh the event stream asks for waits at least this long after the
 /// last one; one asked for meanwhile runs when it is up, not never.
 const FALLBACK_REFRESH_COOLDOWN_SECS: u64 = 3;
+/// A command still waiting this long for its bridge is not sent.
+const COMMAND_TOO_LATE: Duration = Duration::from_secs(30);
 
 /// How long after start learned state may still be on its way. Until then,
 /// the devices of a bridge that is not running are kept: they may be a
@@ -230,6 +232,8 @@ pub struct Bridge {
     /// Where the command tasks answer; the runtime takes the other end.
     command_done_tx: mpsc::UnboundedSender<(SentCommand, Result<()>)>,
     command_done_rx: Option<mpsc::UnboundedReceiver<(SentCommand, Result<()>)>>,
+    /// Commands handed to each bridge's task and not answered yet.
+    commands_pending: HashMap<String, usize>,
     /// When the runtime started: learned state that has not come by
     /// [`LEARNED_STATE_GRACE`] after it is taken to be none.
     started: Instant,
@@ -278,6 +282,7 @@ impl Bridge {
             command_tasks: HashMap::new(),
             command_done_tx,
             command_done_rx: Some(command_done_rx),
+            commands_pending: HashMap::new(),
             started: Instant::now(),
         }
     }
@@ -894,10 +899,22 @@ impl Bridge {
                                 // the bridge unauthorized with no devices until the
                                 // plugin was restarted, which looked like pairing had
                                 // silently failed.
-                                let api = self.apis[idx].clone();
+                                let mut api = self.apis[idx].clone();
                                 let was_authorized = api.has_app_key();
                                 if let Some(app_key) = target.app_key.clone() {
                                     api.set_app_key(app_key);
+                                }
+                                // Paired at another address: it moved (a new DHCP
+                                // lease). Reads, commands and its event stream go
+                                // there from now, not after a restart.
+                                let moved = !target.host.is_empty() && target.host != api.target().host;
+                                if moved {
+                                    info!(bridge_id = %target.bridge_id, from = %api.target().host, to = %target.host, "The Hue bridge is at a new address");
+                                    api = api.moved_to(&target.host);
+                                    self.apis[idx] = api.clone();
+                                    if self.cfg.hue.eventstream_enabled && api.has_app_key() {
+                                        self.start_eventstream(&api, &event_tx);
+                                    }
                                 }
                                 info!(
                                     bridge_id = %target.bridge_id,
@@ -909,8 +926,8 @@ impl Bridge {
                                 // bridge becomes usable: start its eventstream and pull
                                 // its devices now rather than waiting for the next
                                 // resync tick.
-                                if !was_authorized && api.has_app_key() {
-                                    if self.cfg.hue.eventstream_enabled {
+                                if (!was_authorized || moved) && api.has_app_key() {
+                                    if self.cfg.hue.eventstream_enabled && !moved {
                                         self.start_eventstream(&api, &event_tx);
                                     }
                                     if let Err(e) = self.refresh(&api).await {
@@ -1162,10 +1179,17 @@ impl Bridge {
             return Ok(());
         };
         let bridge_id = api.target().bridge_id.clone();
+        // Not answering: the command would wait its turn and its timeout
+        // only to fail, and a burst of them made minutes of queue.
+        let bridge_down = self.registry.bridge_is_offline(&api.target().device_id());
+        let down = || Err(anyhow::anyhow!("the Hue bridge is not answering"));
 
         // Commands every kind of device takes.
         match &cmd {
             PluginCommand::Raw(raw) => {
+                if bridge_down {
+                    return self.finish(device_id, "raw", down(), None).await;
+                }
                 let (raw, api) = (raw.clone(), api.clone());
                 let call: CommandCall =
                     Box::pin(async move { api.execute_raw_command(&raw).await });
@@ -1391,6 +1415,9 @@ impl Bridge {
             }
         };
 
+        if bridge_down {
+            return self.finish(device_id, operation, down(), None).await;
+        }
         self.queue_command(device_id, &bridge_id, operation, call, after, true);
         Ok(())
     }
@@ -1430,7 +1457,15 @@ impl Bridge {
                 let done = self.command_done_tx.clone();
                 let task = tokio::spawn(async move {
                     while let Some(CommandJob { sent, call }) = rx.recv().await {
-                        let result = call.await;
+                        // Waited too long (the bridge was slow or away): sent
+                        // now, a light would answer a motion long gone.
+                        let result = if sent.started.elapsed() > COMMAND_TOO_LATE {
+                            Err(anyhow::anyhow!(
+                                "not sent: the Hue bridge took too long to get to it"
+                            ))
+                        } else {
+                            call.await
+                        };
                         if done.send((sent, result)).is_err() {
                             break;
                         }
@@ -1441,7 +1476,14 @@ impl Bridge {
                 tx
             }
         };
+        *self
+            .commands_pending
+            .entry(bridge_id.to_string())
+            .or_default() += 1;
         if let Err(mpsc::error::SendError(job)) = tx.send(job) {
+            if let Some(n) = self.commands_pending.get_mut(bridge_id) {
+                *n = n.saturating_sub(1);
+            }
             warn!(
                 bridge = bridge_id,
                 operation = job.sent.operation,
@@ -1452,6 +1494,15 @@ impl Bridge {
 
     /// A command the bridge's task sent: say how it went, and what follows.
     async fn command_done(&mut self, sent: SentCommand, result: Result<()>) {
+        if let Some(n) = self.commands_pending.get_mut(&sent.bridge_id) {
+            *n = n.saturating_sub(1);
+        }
+        // Its device went meanwhile (its bridge removed, the light deleted
+        // in the Hue app): there is no one left to tell.
+        if self.target_of(&sent.device_id).is_none() {
+            debug!(device_id = %sent.device_id, operation = sent.operation, "A command answered for a device that is gone");
+            return;
+        }
         self.command_started_at = Some(sent.started);
         let device_id = sent.device_id.as_str();
         match &sent.after {
@@ -1510,7 +1561,13 @@ impl Bridge {
         let ok = result.is_ok();
         self.observe(device_id, operation, &result).await;
         if let (true, Some(bridge_id)) = (ok, changed_bridge) {
-            if !self.live.get(bridge_id).copied().unwrap_or(false) {
+            // One read after a burst, not one per command: with more of the
+            // bridge's commands still waiting, the last one reads (or the
+            // owed read does, if the last one fails).
+            let waiting = self.commands_pending.get(bridge_id).copied().unwrap_or(0) > 0;
+            if !self.live.get(bridge_id).copied().unwrap_or(false) && waiting {
+                self.refresh_owed.insert(bridge_id.to_string());
+            } else if !self.live.get(bridge_id).copied().unwrap_or(false) {
                 if let Some(api) = self
                     .apis
                     .iter()
@@ -1610,6 +1667,7 @@ impl Bridge {
             }
             let patch = match outcome {
                 Ok(app_key) => {
+                    crate::pairing::learned_known(&learned).await;
                     let delta = crate::pairing::learned_write(&learned, |current| {
                         crate::config::build_bridge_state_delta(current, api.target(), &app_key)
                     });
@@ -1885,7 +1943,14 @@ impl Bridge {
         );
         // Kept, so the next full read says it too and does not wipe it.
         self.registry.set_command_result(device_id, &patch);
-        if let Err(e) = self
+        // Not for a device that is offline: homeCore takes any state as a
+        // sign of life, and a command to a light on a bridge that stopped
+        // answering put it back online when it failed. Its `cmd/result`
+        // below still says how it went.
+        let offline =
+            self.registry.is_unreachable(device_id) || self.registry.bridge_is_offline(device_id);
+        if offline {
+        } else if let Err(e) = self
             .publisher
             .publish_state_partial(device_id, &patch)
             .await

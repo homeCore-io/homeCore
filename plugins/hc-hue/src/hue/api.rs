@@ -430,6 +430,14 @@ impl HueApiClient {
     /// Adopt a newly-learned app key. The key lives behind a lock precisely so
     /// a running client can be authorized in place — pairing a bridge that was
     /// already discovered (unpaired) must take effect now, not on next restart.
+    /// The same bridge at another address: its key, pacing and what its
+    /// lights take are shared with this one.
+    pub(crate) fn moved_to(&self, host: &str) -> Self {
+        let mut moved = self.clone();
+        moved.target.host = host.to_string();
+        moved
+    }
+
     pub(crate) fn set_app_key(&self, app_key: String) {
         if let Ok(mut slot) = self.app_key.write() {
             *slot = Some(app_key);

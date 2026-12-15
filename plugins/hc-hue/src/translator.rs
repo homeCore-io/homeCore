@@ -271,6 +271,11 @@ pub fn light_state(light: &HueLight) -> Value {
     if !light.effect_values.is_empty() {
         state["effect_values"] = json!(light.effect_values);
     }
+    // The flashes it can do, beside its effects: the step editor offers
+    // only these (the signal action declares the same).
+    if !light.signal_values.is_empty() {
+        state["signal_values"] = json!(light.signal_values);
+    }
     if let Some(status) = &light.dynamic_status {
         state["dynamic_status"] = json!(status);
     }
@@ -1206,11 +1211,11 @@ pub fn aux_capabilities(aux: &HueAuxDevice) -> Value {
             "enabled": { "type": "boolean" },
             "motion_sensitivity": { "type": "integer", "minimum": 0, "maximum": sensitivity_max }
         })),
+        // A room's: what its sensors report together. It takes no settings
+        // (the bridge refuses them), so it declares none.
         "grouped_motion" => Some(json!({
             "motion": { "type": "boolean" },
             "motion_valid": { "type": "boolean" },
-            "enabled": { "type": "boolean" },
-            "motion_sensitivity": { "type": "integer", "minimum": 0, "maximum": sensitivity_max },
             "temperature": { "type": "number", "unit": "°C" },
             "temperature_valid": { "type": "boolean" },
             "illuminance": { "type": "number", "minimum": 0.0, "unit": "lux" },
@@ -1221,10 +1226,14 @@ pub fn aux_capabilities(aux: &HueAuxDevice) -> Value {
             "temperature_valid": { "type": "boolean" },
             "enabled": { "type": "boolean" }
         })),
-        "light_level" | "grouped_light_level" => Some(json!({
+        "light_level" => Some(json!({
             "illuminance": { "type": "number", "minimum": 0.0, "unit": "lux" },
             "illuminance_valid": { "type": "boolean" },
             "enabled": { "type": "boolean" }
+        })),
+        "grouped_light_level" => Some(json!({
+            "illuminance": { "type": "number", "minimum": 0.0, "unit": "lux" },
+            "illuminance_valid": { "type": "boolean" }
         })),
         "contact" => Some(json!({
             "open": { "type": "boolean" },

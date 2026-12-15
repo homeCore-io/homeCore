@@ -92,6 +92,7 @@ pub async fn refresh_bridge_state(
         }
     };
     registry.read_under_way(&target.bridge_id);
+    registry.forget_reachability(&device_id);
 
     {
         let summary = api.summary_from(&resources);
@@ -361,7 +362,7 @@ pub async fn refresh_bridge_state(
         let mut enabled_writable: HashSet<String> = HashSet::new();
         let mut full_state_published_ids: HashSet<String> = HashSet::new();
         let mut full_states: Vec<(String, Value)> = Vec::new();
-        let mut availability: HashMap<String, bool> = HashMap::new();
+        let mut availability: HashMap<String, Presence> = HashMap::new();
         let mut compacted_partial_patches: HashMap<String, serde_json::Map<String, Value>> =
             HashMap::new();
         let mut active_aux_raw_ids: HashSet<String> = HashSet::new();
@@ -447,11 +448,10 @@ pub async fn refresh_bridge_state(
             // One availability per device, from all its parts: said per
             // part, a battery's "true" after a disabled motion's "false"
             // flipped it within one pass.
-            let available = aux_is_available(&aux);
             availability
                 .entry(publish_device_id.clone())
-                .and_modify(|a| *a &= available)
-                .or_insert(available);
+                .or_default()
+                .add(&aux);
 
             let mut state = translator::aux_state(&aux);
 
@@ -510,7 +510,10 @@ pub async fn refresh_bridge_state(
         // changes every resync, and the other way round left it online.
         for (device_id, mut state) in full_states {
             let patch = compacted_partial_patches.remove(&device_id);
-            let available = availability.remove(&device_id).unwrap_or(true);
+            let available = availability
+                .remove(&device_id)
+                .is_none_or(|p| p.available());
+            registry.set_reachable(&device_id, available);
             if available {
                 if let (Some(obj), Some(patch)) = (state.as_object_mut(), patch) {
                     merge_facet(obj, &patch);
@@ -522,9 +525,11 @@ pub async fn refresh_bridge_state(
                 .publish_availability(&device_id, available)
                 .await?;
         }
-        // Compacted onto a device this loop does not say in full (a light).
+        // Compacted onto a device this loop does not say in full (a light),
+        // unless it is offline: a battery lamp out of reach got its "offline"
+        // above and then its battery reading, which put it back online.
         for (device_id, patch) in compacted_partial_patches {
-            if !patch.is_empty() {
+            if !patch.is_empty() && !registry.is_unreachable(&device_id) {
                 publisher
                     .publish_state_partial(&device_id, &Value::Object(patch))
                     .await?;
@@ -562,8 +567,10 @@ pub async fn refresh_bridge_state(
             }
             let mut schema = crate::aux_schema::schema_for_state(attrs);
             if !enabled_writable.contains(device_id) {
-                if let Some(a) = schema.attributes.get_mut("enabled") {
-                    a.writable = false;
+                for name in ["enabled", "motion_sensitivity"] {
+                    if let Some(a) = schema.attributes.get_mut(name) {
+                        a.writable = false;
+                    }
                 }
             }
             if let Err(e) = publisher.register_device_schema(device_id, &schema).await {
@@ -651,7 +658,20 @@ async fn say_unreachable(
         )
         .await?;
     publisher.publish_availability(device_id, false).await?;
-    for id in registry.published_ids_of_bridge(device_id) {
+    // With what earlier runs registered: started while the bridge is down,
+    // this run has read none of its devices, and they kept their "online".
+    let mut ids: std::collections::BTreeSet<String> = registry
+        .published_ids_of_bridge(device_id)
+        .into_iter()
+        .collect();
+    ids.extend(
+        publisher
+            .known_devices()
+            .into_iter()
+            .filter(|id| id != device_id && crate::hue::ids::belongs_to_bridge(id, device_id)),
+    );
+    for id in ids {
+        registry.set_reachable(&id, false);
         publisher.publish_availability(&id, false).await?;
     }
     Ok(())
@@ -728,32 +748,54 @@ fn aux_device_type(resource_type: &str) -> &str {
     }
 }
 
-/// Determines the availability to publish for an auxiliary device.
+/// Whether a sensor is there, from all its parts.
 ///
-/// Motion, contact, temperature, and light_level resources expose an `enabled`
-/// field that reflects whether the sensor is active and reachable over Zigbee.
-/// When `enabled = false` the sensor is either disabled by the user or has lost
-/// connectivity (dead battery, out of range). All other resource types do not
-/// expose connectivity state and are published as available unconditionally.
-fn aux_is_available(aux: &HueAuxDevice) -> bool {
-    match aux.resource_type.as_str() {
-        "motion"
-        | "grouped_motion"
-        | "temperature"
-        | "light_level"
-        | "grouped_light_level"
-        | "contact" => aux
-            .attributes
-            .get("enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true),
-        // A sensor out of the bridge's reach is not there.
-        "zigbee_connectivity" => aux
-            .attributes
-            .get("connectivity_status")
-            .and_then(|v| v.as_str())
-            .is_none_or(|s| s == "connected"),
-        _ => true,
+/// It is not when the bridge cannot reach it (`zigbee_connectivity`), or when
+/// every part that can be switched off is (the whole sensor switched off in
+/// the Hue app). One part switched off is not the sensor gone: with motion
+/// off, its temperature and light level still report, and calling it offline
+/// for that had each of their events bring it back between reads.
+#[derive(Debug, Default, Clone, Copy)]
+struct Presence {
+    cut_off: bool,
+    switchable: bool,
+    some_enabled: bool,
+}
+
+impl Presence {
+    fn add(&mut self, aux: &HueAuxDevice) {
+        match aux.resource_type.as_str() {
+            "motion"
+            | "grouped_motion"
+            | "temperature"
+            | "light_level"
+            | "grouped_light_level"
+            | "contact" => {
+                self.switchable = true;
+                if aux
+                    .attributes
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true)
+                {
+                    self.some_enabled = true;
+                }
+            }
+            "zigbee_connectivity"
+                if aux
+                    .attributes
+                    .get("connectivity_status")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s != "connected") =>
+            {
+                self.cut_off = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn available(&self) -> bool {
+        !self.cut_off && (!self.switchable || self.some_enabled)
     }
 }
 
@@ -884,12 +926,7 @@ fn light_event_patch(item: &Value) -> serde_json::Map<String, Value> {
             // read already leaves it out. Removed, not nulled: a null
             // stays in homeCore as a key the next full read then drops,
             // one more write each time.
-            patch.extend(
-                plugin_sdk_rs::removal_patch(["color_temp"])
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default(),
-            );
+            remove_key(&mut patch, "color_temp");
             if item.get("color").is_some() {
                 patch.insert("color_mode".to_string(), json!("color"));
             }
@@ -949,11 +986,50 @@ fn light_event_patch(item: &Value) -> serde_json::Map<String, Value> {
                 Some(json!({ "x": x, "y": y }))
             })
             .collect::<Vec<_>>();
-        if !gradient_points.is_empty() {
+        if gradient_points.len() >= crate::hue::api::MIN_GRADIENT_POINTS {
             patch.insert("gradient_points".to_string(), Value::Array(gradient_points));
+        } else {
+            // No gradient any more (a plain colour set on a strip): what it
+            // was stayed beside the new colour, still called a gradient,
+            // until the next read; a full read leaves it out.
+            remove_key(&mut patch, "gradient_points");
+            if item.get("color").is_some() && !patch.contains_key("color_mode") {
+                patch.insert("color_mode".to_string(), json!("color"));
+            }
         }
     }
     patch
+}
+
+/// Add `key` to what a partial removes. Two removals in one partial share
+/// its one `_hc.remove` list; merged as separate patches, the second
+/// replaced the first.
+fn remove_key(patch: &mut serde_json::Map<String, Value>, key: &str) {
+    let hc = patch.entry("_hc".to_string()).or_insert_with(|| json!({}));
+    if let Some(hc) = hc.as_object_mut() {
+        let list = hc.entry("remove".to_string()).or_insert_with(|| json!([]));
+        if let Some(list) = list.as_array_mut() {
+            if !list.iter().any(|k| k == key) {
+                list.push(json!(key));
+            }
+        }
+    }
+}
+
+/// A partial state from an event, unless the device is offline: homeCore
+/// takes any state as a sign of life, so one for a lamp out of reach, a
+/// sensor switched off or a bridge that stopped answering put it back online
+/// until the next read. What changed meanwhile is read when it is back.
+async fn say_partial(
+    publisher: &DevicePublisher,
+    registry: &HueRegistry,
+    device_id: &str,
+    state: &Value,
+) -> Result<()> {
+    if registry.is_unreachable(device_id) {
+        return Ok(());
+    }
+    publisher.publish_state_partial(device_id, state).await
 }
 
 async fn apply_event_item(
@@ -1037,9 +1113,7 @@ async fn apply_event_item(
                     applied = true;
                     let patch = light_event_patch(item);
                     if !patch.is_empty() {
-                        publisher
-                            .publish_state_partial(&device_id, &Value::Object(patch))
-                            .await?;
+                        say_partial(publisher, registry, &device_id, &Value::Object(patch)).await?;
                         applied = true;
                     }
                     // Whether it still shows the scene it did.
@@ -1047,9 +1121,7 @@ async fn apply_event_item(
                         .scene_matcher_mut(bridge_id)
                         .and_then(|m| m.on_light_event(rid, item))
                     {
-                        publisher
-                            .publish_state_partial(&device_id, &showing)
-                            .await?;
+                        say_partial(publisher, registry, &device_id, &showing).await?;
                     }
                 }
             }
@@ -1077,9 +1149,7 @@ async fn apply_event_item(
                     }
 
                     if !patch.is_empty() {
-                        publisher
-                            .publish_state_partial(&device_id, &Value::Object(patch))
-                            .await?;
+                        say_partial(publisher, registry, &device_id, &Value::Object(patch)).await?;
                         applied = true;
                     }
                 }
@@ -1099,12 +1169,13 @@ async fn apply_event_item(
                         .and_then(|s| s.get("active"))
                         .and_then(|v| v.as_str())
                     {
-                        publisher
-                            .publish_state_partial(
-                                &device_id,
-                                &json!({ "active": status != "inactive", "status": status }),
-                            )
-                            .await?;
+                        say_partial(
+                            publisher,
+                            registry,
+                            &device_id,
+                            &json!({ "active": status != "inactive", "status": status }),
+                        )
+                        .await?;
                         applied = true;
                     }
                     // Which scene its lights and its room show now. An edit
@@ -1117,22 +1188,22 @@ async fn apply_event_item(
                         .unwrap_or_default();
                     if let Some(actions) = &changes.actions {
                         let lights = translator::scene_light_entries(actions);
-                        publisher
-                            .publish_state_partial(&device_id, &json!({ "lights": lights }))
-                            .await?;
+                        say_partial(
+                            publisher,
+                            registry,
+                            &device_id,
+                            &json!({ "lights": lights }),
+                        )
+                        .await?;
                     }
                     for (light_device_id, showing) in &changes.lights {
-                        publisher
-                            .publish_state_partial(light_device_id, showing)
-                            .await?;
+                        say_partial(publisher, registry, light_device_id, showing).await?;
                     }
                     for (owner_rid, showing) in &changes.groups {
                         if let Some(group_device_id) =
                             registry.find_group_device_id_by_owner(bridge_id, owner_rid)
                         {
-                            publisher
-                                .publish_state_partial(&group_device_id, showing)
-                                .await?;
+                            say_partial(publisher, registry, &group_device_id, showing).await?;
                         }
                     }
                 }
@@ -1142,12 +1213,13 @@ async fn apply_event_item(
                 if let Some(device_id) = registry.find_scene_device_id(bridge_id, rid) {
                     applied = true;
                     if let Some(state) = item.get("state").and_then(|v| v.as_str()) {
-                        publisher
-                            .publish_state_partial(
-                                &device_id,
-                                &json!({ "active": state == "active", "status": state }),
-                            )
-                            .await?;
+                        say_partial(
+                            publisher,
+                            registry,
+                            &device_id,
+                            &json!({ "active": state == "active", "status": state }),
+                        )
+                        .await?;
                     }
                 }
             }
@@ -1163,9 +1235,7 @@ async fn apply_event_item(
                         insert_light_level_patch(&mut patch, item);
                     }
                     if !patch.is_empty() {
-                        publisher
-                            .publish_state_partial(&device_id, &Value::Object(patch))
-                            .await?;
+                        say_partial(publisher, registry, &device_id, &Value::Object(patch)).await?;
                         applied = true;
                     }
                 }
@@ -1178,9 +1248,7 @@ async fn apply_event_item(
                     let mut patch = serde_json::Map::new();
                     insert_temperature_patch(&mut patch, item);
                     if !patch.is_empty() {
-                        publisher
-                            .publish_state_partial(&device_id, &Value::Object(patch))
-                            .await?;
+                        say_partial(publisher, registry, &device_id, &Value::Object(patch)).await?;
                         applied = true;
                     }
                 }
@@ -1193,9 +1261,7 @@ async fn apply_event_item(
                     let mut patch = serde_json::Map::new();
                     insert_light_level_patch(&mut patch, item);
                     if !patch.is_empty() {
-                        publisher
-                            .publish_state_partial(&device_id, &Value::Object(patch))
-                            .await?;
+                        say_partial(publisher, registry, &device_id, &Value::Object(patch)).await?;
                         applied = true;
                     }
                 }
@@ -1217,9 +1283,7 @@ async fn apply_event_item(
                         patch.insert("enabled".to_string(), json!(v));
                     }
                     if !patch.is_empty() {
-                        publisher
-                            .publish_state_partial(&device_id, &Value::Object(patch))
-                            .await?;
+                        say_partial(publisher, registry, &device_id, &Value::Object(patch)).await?;
                         applied = true;
                     }
                 }
@@ -1253,9 +1317,7 @@ async fn apply_event_item(
                         patch.insert("battery_state".to_string(), json!(v));
                     }
                     if !patch.is_empty() {
-                        publisher
-                            .publish_state_partial(&device_id, &Value::Object(patch))
-                            .await?;
+                        say_partial(publisher, registry, &device_id, &Value::Object(patch)).await?;
                         applied = true;
                     }
                 }
@@ -1278,16 +1340,21 @@ async fn apply_event_item(
                 {
                     applied = true;
                     if let Some(status) = item.get("status").and_then(|v| v.as_str()) {
+                        // Back: no longer offline, so its status is said.
+                        if status == "connected" {
+                            registry.set_reachable(&device_id, true);
+                        }
                         // A sensor's status first: homeCore takes any state
                         // as a sign of life, so said after the "offline" it
                         // brought the sensor straight back online.
                         if !registry.is_primary_device_id(&device_id) {
-                            publisher
-                                .publish_state_partial(
-                                    &device_id,
-                                    &json!({"connectivity_status": status}),
-                                )
-                                .await?;
+                            say_partial(
+                                publisher,
+                                registry,
+                                &device_id,
+                                &json!({"connectivity_status": status}),
+                            )
+                            .await?;
                         }
                         registry.set_reachable(&device_id, status == "connected");
                         // A lamp or sensor the bridge cannot reach is not there.
@@ -1339,9 +1406,7 @@ async fn apply_event_item(
                     }
 
                     if !patch.is_empty() {
-                        publisher
-                            .publish_state_partial(&device_id, &Value::Object(patch))
-                            .await?;
+                        say_partial(publisher, registry, &device_id, &Value::Object(patch)).await?;
                         applied = true;
                     }
 
@@ -1398,9 +1463,7 @@ async fn apply_event_item(
                     }
 
                     if !patch.is_empty() {
-                        publisher
-                            .publish_state_partial(&device_id, &Value::Object(patch))
-                            .await?;
+                        say_partial(publisher, registry, &device_id, &Value::Object(patch)).await?;
                         applied = true;
                     }
 
@@ -1479,9 +1542,7 @@ async fn apply_event_item(
                         patch.insert("entertainment_type".to_string(), json!(v));
                     }
                     if !patch.is_empty() {
-                        publisher
-                            .publish_state_partial(&device_id, &Value::Object(patch))
-                            .await?;
+                        say_partial(publisher, registry, &device_id, &Value::Object(patch)).await?;
                         if active_value.is_some() || status_value.is_some() || type_value.is_some()
                         {
                             let payload = translator::entertainment_status_changed_event(
@@ -1518,9 +1579,7 @@ async fn apply_event_item(
                         patch.insert("id_v1".to_string(), json!(v));
                     }
                     if !patch.is_empty() {
-                        publisher
-                            .publish_state_partial(&device_id, &Value::Object(patch))
-                            .await?;
+                        say_partial(publisher, registry, &device_id, &Value::Object(patch)).await?;
                         applied = true;
                     }
                 }
@@ -1537,10 +1596,10 @@ async fn apply_event_item(
         Ok(EventApplyOutcome::NeedsRefresh {
             reason: "alerts".to_string(),
         })
-    } else if let (true, Some(reason)) = (applied, unknown_resource_type.clone()) {
-        // Something it can't patch came with what it could (a lamp moved
-        // to another room along with its new state): read the bridge, or
-        // the move waits for the next resync.
+    } else if let Some(reason) = unknown_resource_type {
+        // Something it can't patch, whatever came with it (a lamp moved to
+        // another room beside its new state, or beside an automation's
+        // tick): read the bridge, or the move waits for the next resync.
         Ok(EventApplyOutcome::NeedsRefresh { reason })
     } else if applied {
         Ok(EventApplyOutcome::Applied)
@@ -1552,8 +1611,6 @@ async fn apply_event_item(
         Ok(EventApplyOutcome::Ignored {
             reason: "missing_event_identity".to_string(),
         })
-    } else if let Some(reason) = unknown_resource_type {
-        Ok(EventApplyOutcome::NeedsRefresh { reason })
     } else {
         Ok(EventApplyOutcome::Ignored {
             reason: "empty_event_data".to_string(),
@@ -2057,24 +2114,36 @@ mod tests {
     }
 
     #[test]
-    fn a_sensors_connectivity_is_its_availability() {
-        let link = |attributes: Value| HueAuxDevice {
+    fn a_sensor_is_there_unless_cut_off_or_wholly_switched_off() {
+        let part = |kind: &str, attributes: Value| HueAuxDevice {
             bridge_id: "bridge-1".to_string(),
             area: None,
             owner_rid: "owner-1".to_string(),
-            resource_type: "zigbee_connectivity".to_string(),
-            resource_id: "rid-zb".to_string(),
-            device_id: "zb-dev".to_string(),
+            resource_type: kind.to_string(),
+            resource_id: format!("rid-{kind}"),
+            device_id: "dev".to_string(),
             name: "Sensor".to_string(),
             attributes,
         };
-        assert!(aux_is_available(&link(
-            json!({ "connectivity_status": "connected" })
-        )));
-        assert!(aux_is_available(&link(json!({}))));
-        assert!(!aux_is_available(&link(
-            json!({ "connectivity_status": "connectivity_issue" })
-        )));
+        let of = |parts: &[HueAuxDevice]| {
+            let mut p = Presence::default();
+            parts.iter().for_each(|a| p.add(a));
+            p.available()
+        };
+        let link = |s: &str| part("zigbee_connectivity", json!({ "connectivity_status": s }));
+        let motion = |on: bool| part("motion", json!({ "enabled": on }));
+        let temp = |on: bool| part("temperature", json!({ "enabled": on }));
+        assert!(of(&[link("connected"), motion(true), temp(true)]));
+        assert!(
+            !of(&[link("connectivity_issue"), motion(true)]),
+            "out of reach"
+        );
+        assert!(
+            of(&[link("connected"), motion(false), temp(true)]),
+            "motion off only"
+        );
+        assert!(!of(&[motion(false), temp(false)]), "the whole sensor off");
+        assert!(of(&[part("device_power", json!({ "battery_pct": 40 }))]));
     }
 
     /// A Hue automation's tick, a geofence or Matter chatter reads nothing
@@ -2508,6 +2577,65 @@ mod tests {
         assert!(
             !registry.renamed(&light.device_id, &light.name, light.area.as_deref()),
             "the light's own name is left as it was"
+        );
+    }
+
+    /// A plain colour on a gradient strip ends the gradient: its points go,
+    /// in the same removal as a white that went.
+    #[test]
+    fn a_plain_colour_ends_a_gradient() {
+        let patch = light_event_patch(&json!({
+            "type": "light", "id": "l1",
+            "color": { "xy": { "x": 0.3, "y": 0.3 } },
+            "color_temperature": { "mirek": null, "mirek_valid": false },
+            "gradient": { "points": [] }
+        }));
+        assert_eq!(
+            patch["_hc"]["remove"],
+            json!(["color_temp", "gradient_points"])
+        );
+        assert_eq!(patch["color_mode"], "color");
+        assert!(!patch.contains_key("gradient_points"));
+    }
+
+    /// A type it can't patch asks for a read even beside ones it ignores.
+    #[tokio::test]
+    async fn something_unknown_beside_ignored_types_still_reads() {
+        let publisher = dummy_publisher();
+        let mut registry = HueRegistry::default();
+        let payload = json!({ "data": [
+            { "type": "behavior_instance", "id": "b1" },
+            { "type": "mystery_resource", "id": "m1" }
+        ] });
+        let outcome = apply_eventstream_update(&publisher, &mut registry, "b1", &payload)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, EventApplyOutcome::NeedsRefresh { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    /// An event for a device said offline is not said: any state would put
+    /// it back online. The test publisher has no broker, so saying it would
+    /// fail.
+    #[tokio::test]
+    async fn nothing_is_said_for_a_device_said_offline() {
+        let publisher = dummy_publisher();
+        let mut registry = HueRegistry::default();
+        registry.set_reachable("hue.b1_l", false);
+        assert!(say_partial(
+            &publisher,
+            &registry,
+            "hue.b1_l",
+            &json!({ "temperature": 20 })
+        )
+        .await
+        .is_ok());
+        registry.forget_reachability("hue.b1");
+        assert!(
+            !registry.is_unreachable("hue.b1_l"),
+            "a good read starts again"
         );
     }
 

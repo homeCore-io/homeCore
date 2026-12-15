@@ -91,6 +91,7 @@ impl PairingHandle {
 
     /// Save a bridge's new address in core's learned state.
     pub(crate) async fn set_address(&self, bridge_id: &str, address: &str) -> anyhow::Result<()> {
+        learned_known(&self.learned_state).await;
         let delta = learned_write(&self.learned_state, |current| {
             crate::config::build_bridge_address_delta(current, bridge_id, address)
         });
@@ -243,6 +244,7 @@ async fn unpair_bridge(ctx: StreamContext, params: Value, handle: UnpairHandle) 
 /// [`persist_app_key`]: mutate the shared cell + persist to core so a follow-up
 /// read sees the removal before core echoes the retained doc back.
 async fn persist_bridge_removal(handle: &UnpairHandle, bridge_id: &str) -> Result<()> {
+    learned_known(&handle.learned_state).await;
     let delta = learned_write(&handle.learned_state, |current| {
         crate::config::build_bridge_state_removal(current, bridge_id)
     });
@@ -690,6 +692,7 @@ pub(crate) async fn persist_app_key(
     target: &BridgeTarget,
     app_key: &str,
 ) -> Result<()> {
+    learned_known(&handle.learned_state).await;
     let delta = learned_write(&handle.learned_state, |current| {
         crate::config::build_bridge_state_delta(current, target, app_key)
     });
@@ -698,6 +701,21 @@ pub(crate) async fn persist_app_key(
         .persist(&delta)
         .await
         .context("persisting app_key to core learned state")
+}
+
+/// Wait a little for core's learned-state document before writing to it.
+/// Its `bridges` is written whole (core merges only the top level), so a
+/// write built before the document came held only the new bridge, and the
+/// others' keys were lost. Core sends it as the plugin connects, so this
+/// is a moment at most; a plugin that never wrote any gets none, and after
+/// the wait there is nothing to lose.
+pub(crate) async fn learned_known(cell: &LearnedState) {
+    for _ in 0..50 {
+        if cell.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
 }
 
 /// The learned-state write `build` makes from what is known of the document,

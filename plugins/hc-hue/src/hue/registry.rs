@@ -252,6 +252,12 @@ impl HueRegistry {
         }
     }
 
+    /// A good read of a bridge says again which of its devices are there.
+    pub fn forget_reachability(&mut self, bridge_device_id: &str) {
+        self.unreachable
+            .retain(|id| !crate::hue::ids::belongs_to_bridge(id, bridge_device_id));
+    }
+
     /// Whether the bridge last said it cannot reach this lamp or sensor.
     pub fn is_unreachable(&self, device_id: &str) -> bool {
         self.unreachable.contains(device_id)
