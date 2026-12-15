@@ -4,6 +4,10 @@ import {
 	batteryLow,
 	batteryShort,
 	becameTrue,
+	failed,
+	hubFailures,
+	isProbe,
+	limitOf,
 	cardLine,
 	historyFrom,
 	hubLine,
@@ -124,5 +128,33 @@ describe('units', () => {
 		const s = { configured: true, mode: 'local', hub: { model: 'YS1606-UC' }, feed: { connected: true }, last_event_at: '2026-10-21T17:58:00Z' };
 		expect(hubLine(s, NOW)).toBe('Local hub YS1606 · live events · last event 2 min ago');
 		expect(hubLine({ ...s, feed: { connected: false } }, NOW)).toMatch(/live events are down/);
+	});
+});
+
+describe('bug hunt 2026-12-15', () => {
+	it('a null humidity is a probe, not 0 %', () => {
+		const d = { device_type: 'temperature_sensor', attributes: { temperature: -11.2, humidity: null } };
+		expect(isProbe(d)).toBe(true);
+		expect(isProbe({ device_type: 'temperature_sensor', attributes: { temperature: 20, humidity: 53.8 } })).toBe(false);
+	});
+	it("YoLink's no limit is no limit", () => {
+		expect(limitOf(-1000)).toBeUndefined();
+		expect(limitOf(1000)).toBeUndefined();
+		expect(limitOf(null)).toBeUndefined();
+		expect(limitOf(18)).toBe(18);
+		expect(limitOf(1.1)).toBe(1.1);
+	});
+	it('an error with no words still fails', () => {
+		expect(failed({ ok: false })).toBe('It failed');
+		expect(failed({ ok: true, data: {} })).toBe('');
+	});
+	it('the same hub failure twice is shown twice', () => {
+		const hub = hubFailures();
+		expect(hub.seen({ last_command_error: 'busy', last_command_failed_at: 't1' })).toBe('');
+		hub.sent();
+		expect(hub.seen({ last_command_error: 'busy', last_command_failed_at: 't2' })).toBe('busy');
+		hub.sent();
+		expect(hub.seen({ last_command_error: 'busy', last_command_failed_at: 't3' })).toBe('busy');
+		expect(hub.seen({ last_command_error: 'busy', last_command_failed_at: 't3' })).toBe('');
 	});
 });

@@ -25,7 +25,7 @@
 </script>
 
 <script>
-	import { adopt, batteryLow, cardLine, lockState, temp } from './lib/yolink.js';
+	import { adopt, batteryLow, cardLine, failed, hubFailures, lockState, temp } from './lib/yolink.js';
 	import { cardWords, readRules, rulesFor } from './lib/tell.js';
 
 	let { host: hc, deviceId, form = 'standard' } = $props();
@@ -56,6 +56,11 @@
 
 	let error = $state('');
 	let busy = $state(false);
+	const hub = hubFailures();
+	$effect(() => {
+		const said = hub.seen(a);
+		if (said) error = said;
+	});
 	async function toggle() {
 		error = '';
 		if (locked) {
@@ -63,9 +68,10 @@
 			if (!ok) return;
 		}
 		busy = true;
+		hub.sent();
 		const r = await hc.command(deviceId, { locked: !locked });
 		busy = false;
-		if (!r.ok) error = r.error;
+		error = failed(r);
 	}
 	const open = () => dev && hc.ui.openDevice(dev.device_id);
 	const line = $derived([cardLine(dev), batteryLow(dev, alerts) ? 'battery low' : ''].filter(Boolean).join(' · '));
@@ -96,6 +102,7 @@
 				</span>
 				<button class="act ghost" disabled={!canRun || busy} onclick={toggle}>{locked ? 'Unlock…' : 'Lock'}</button>
 			</span>
+			{#if error}<span class="err" role="alert">{error}</span>{/if}
 		{:else}
 			<span class="row">
 				{@render icon(22)}

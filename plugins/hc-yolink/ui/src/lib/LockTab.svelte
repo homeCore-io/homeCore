@@ -1,8 +1,8 @@
 <!-- A YoLink lock: locked or not, and how it last changed; Lock / Unlock
      (unlocking asks first); the door, the battery, the last problem; and the
-     lock's own settings — lock again after, beep volume. -->
+     lock's own settings: lock again after, beep volume. -->
 <script>
-	import { autoChoices, batteryLow, BATTERY_WORDS, lastLine, lastProblem, lockState, num, quarters, SOUND } from './yolink.js';
+	import { autoChoices, batteryLow, BATTERY_WORDS, failed, hubFailures, lastLine, lastProblem, lockState, num, quarters, SOUND } from './yolink.js';
 
 	let { hc, dev, canRun = false } = $props();
 	let alerts = $state();
@@ -21,23 +21,30 @@
 
 	let error = $state('');
 	let busy = $state(false);
-	// A command homeCore took can still fail at the hub; the plugin says why
-	// on the device (`last_command_error`).
-	let sentAt = $state(0);
-	let lastSaid = $state(undefined);
+	// A command homeCore took can still fail at the hub; the plugin says
+	// why on the device, every time (see `hubFailures`).
+	const hub = hubFailures();
 	$effect(() => {
-		const said = a.last_command_error ?? null;
-		if (lastSaid !== undefined && said && said !== lastSaid && Date.now() - sentAt < 45000) error = said;
-		lastSaid = said;
+		const said = hub.seen(a);
+		if (said) error = said;
 	});
 
 	async function send(body) {
 		error = '';
-		sentAt = Date.now();
+		hub.sent();
 		busy = true;
 		const r = await hc.command(dev.device_id, body);
 		busy = false;
-		if (!r.ok) error = r.error;
+		const why = failed(r);
+		if (why) error = why;
+		return !why;
+	}
+	// A setting the hub refused goes back to what the lock has: the select's
+	// value is one way, and used to keep showing the refused choice.
+	async function setting(e, key, have) {
+		const el = e.currentTarget;
+		const ok = await send({ [key]: Number(el.value) });
+		if (!ok) el.value = String(have);
 	}
 	async function toggle() {
 		if (a.locked === true) {
@@ -81,14 +88,14 @@
 			<span class="t">The lock’s own settings</span>
 			{#if auto !== undefined}
 				<label class="row"
-					><span>Lock again after</span><select value={String(auto)} disabled={!canRun || busy || off} onchange={(e) => send({ auto_lock_secs: Number(e.currentTarget.value) })}>
+					><span>Lock again after</span><select value={String(auto)} disabled={!canRun || busy || off} onchange={(e) => setting(e, 'auto_lock_secs', auto)}>
 						{#each autoChoices(auto) as [secs, words] (secs)}<option value={String(secs)}>{words}</option>{/each}
 					</select></label
 				>
 			{/if}
 			{#if sound !== undefined}
 				<label class="row"
-					><span>Beep volume</span><select value={String(sound)} disabled={!canRun || busy || off} onchange={(e) => send({ sound_level: Number(e.currentTarget.value) })}>
+					><span>Beep volume</span><select value={String(sound)} disabled={!canRun || busy || off} onchange={(e) => setting(e, 'sound_level', sound)}>
 						{#each SOUND as [level, words] (level)}<option value={String(level)}>{words}</option>{/each}
 					</select></label
 				>

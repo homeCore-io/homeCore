@@ -12,7 +12,9 @@
 use anyhow::Result;
 use plugin_sdk_rs::types::PluginNotice;
 use plugin_sdk_rs::PluginNotices;
-use rumqttc::{AsyncClient, ConnectReturnCode, Event, MqttOptions, Packet, QoS};
+use rumqttc::{
+    AsyncClient, ConnectReturnCode, Event, MqttOptions, Packet, QoS, SubscribeReasonCode,
+};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +29,7 @@ use crate::config::Mode;
 /// What the feed tells the bridge.
 #[derive(Debug, Clone)]
 pub enum FeedEvent {
-    /// The broker accepted us and the subscription is in place.
+    /// The broker accepted us and took the subscription.
     Up,
     /// The feed dropped; it is reconnecting.
     Down(String),
@@ -148,6 +150,20 @@ impl YolinkMqtt {
                         anyhow::bail!("the broker refused the connection ({:?})", ack.code);
                     }
                     client.subscribe(&topic, QoS::AtLeastOnce).await?;
+                }
+                // Up once the broker has taken the subscription. A refused
+                // one used to pass as "connected" with nothing ever arriving.
+                Event::Incoming(Packet::SubAck(ack)) => {
+                    if ack
+                        .return_codes
+                        .iter()
+                        .any(|c| matches!(c, SubscribeReasonCode::Failure))
+                    {
+                        anyhow::bail!(
+                            "the broker refused the subscription to the device reports \
+                             (check the Network ID)"
+                        );
+                    }
                     info!(host = %self.host, port = self.port, "YoLink event feed connected");
                     self.notices.clear("stream_disconnected");
                     if tx.send(FeedEvent::Up).await.is_err() {
@@ -257,12 +273,12 @@ fn stream_disconnected_notice(host: &str, port: u16, e: &dyn std::fmt::Display) 
     PluginNotice::warning(
         "stream_disconnected",
         format!(
-            "The YoLink event stream at {host}:{port} is down — {e}. Device states will not \
+            "The YoLink event stream at {host}:{port} is down ({e}). Device states will not \
              update until it reconnects."
         ),
     )
     .with_remedy(
-        "If this persists, check the Client ID and Secret under Configuration — a rejected \
+        "If this persists, check the Client ID and Secret under Configuration: a rejected \
          credential looks like a dropped connection here. Cloud mode also needs outbound \
          internet.",
     )

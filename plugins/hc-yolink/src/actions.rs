@@ -36,7 +36,7 @@ pub fn manifest() -> Capabilities {
                 "Status",
                 "The hub, the live event feed (connected, since, last event), and every \
                  device: when it last reported, its battery (0–4), its signal, whether it \
-                 is reporting. From memory — it asks the hub nothing.",
+                 is reporting. From memory: it asks the hub nothing.",
                 RequiresRole::ReadOnly,
             ),
             action(
@@ -67,7 +67,7 @@ pub fn alert_kinds() -> Vec<PluginAlertKind> {
             topic: "lock_failed".into(),
             label: "Lock didn't lock or unlock".into(),
             description: Some(
-                "The lock tried and failed — the bolt jammed or the door was in the way. \
+                "The lock tried and failed: the bolt jammed or the door was in the way. \
                  Clears the next time it locks or unlocks."
                     .into(),
             ),

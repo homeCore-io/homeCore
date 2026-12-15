@@ -34,14 +34,30 @@
 		void leakKey;
 		untrack(() => readAll());
 	});
+	// A read again in a moment, cleared when the card goes.
+	const timers = new Set();
+	$effect(() => () => timers.forEach(clearTimeout));
+	let readError = $state('');
+	const failedTo = (what) => (e) => (readError = `${what} couldn’t be read (${e?.message || e || 'it failed'})`);
 	function readAll() {
+		readError = '';
+		// Only the ones wet now: a sensor that has dried no longer says
+		// "since" (it used to keep an old leak's time for the card).
+		const wetIds = new Set(w.wet.map((d) => d.device_id));
+		since = Object.fromEntries(Object.entries(since).filter(([id]) => wetIds.has(id)));
 		const wetSince = (d, again) =>
 			void hc.devices.history(d.device_id, 'water_detected', { limit: 50 }).then((r) => {
-				if (!r.ok) return;
-				// Homecore may not have kept the newest point yet: a history
+				if (!r.ok) return failedTo('When it got wet')(r.error);
+				// homeCore may not have kept the newest point yet: a history
 				// that ends dry is read again in a moment.
 				if (r.data.at(-1)?.value !== true) {
-					if (again) setTimeout(() => wetSince(d, false), 3000);
+					if (again) {
+						const t = setTimeout(() => {
+							timers.delete(t);
+							wetSince(d, false);
+						}, 3000);
+						timers.add(t);
+					}
 					return;
 				}
 				const last = [...r.data].reverse().find((p, i, all) => p.value === true && all[i + 1]?.value !== true);
@@ -50,18 +66,33 @@
 		for (const d of w.wet) wetSince(d, true);
 		void hc
 			.fetch('/automations')
-			.then((r) => (r.ok ? r.json() : []))
+			.then(okJson)
 			.then((b) => (autos = leakAutomations(Array.isArray(b) ? b : (b.rules ?? []), devices.filter(isLeak).map((d) => d.device_id))))
-			.catch(() => (autos = []));
+			.catch((e) => {
+				autos = [];
+				failedTo('The automations')(e);
+			});
 		if (w.wet.length)
 			void hc
 				.fetch('/events?type=rule_fired&limit=200')
-				.then((r) => (r.ok ? r.json() : []))
+				.then(okJson)
 				.then((rows) => (fired = Array.isArray(rows) ? rows.map((x) => x.event ?? x) : []))
-				.catch(() => (fired = []));
+				.catch((e) => {
+					fired = [];
+					failedTo('What ran')(e);
+				});
 	}
+	const okJson = (r) => {
+		if (!r.ok) throw new Error(`HTTP ${r.status}`);
+		return r.json();
+	};
 	let fired = $state([]);
-	const firstWet = $derived(Object.values(since).sort()[0]);
+	const firstWet = $derived(
+		w.wet
+			.map((d) => since[d.device_id])
+			.filter(Boolean)
+			.sort()[0]
+	);
 	// The leak automations that ran since it got wet.
 	const ran = $derived.by(() => {
 		if (!firstWet) return [];
@@ -93,6 +124,7 @@
 				: `Checked in within the last hour: ${w.checkedIn.length === w.total ? `all ${w.total}` : `${w.checkedIn.length} of ${w.total}`}`}</span
 		>
 	{/if}
+	{#if readError}<span class="foot bad" role="alert">{readError}</span>{/if}
 </div>
 
 <style>

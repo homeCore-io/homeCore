@@ -294,6 +294,10 @@ pub fn schema_for(kind: &DeviceKind, caps: &Caps) -> Option<DeviceSchema> {
             "last_command_error".into(),
             diagnostic(ro(AttributeKind::String, "Last command error")),
         );
+        a.insert(
+            "last_command_failed_at".into(),
+            diagnostic(ro(AttributeKind::String, "Last command failed at")),
+        );
     }
 
     // Every attribute gets the shared lexicon's category where it has one.
@@ -504,6 +508,7 @@ mod tests {
             "power_w",
             "last_seen",
             "last_command_error",
+            "last_command_failed_at",
             "last_alert",
             "last_alert_at",
             "last_alert_source",

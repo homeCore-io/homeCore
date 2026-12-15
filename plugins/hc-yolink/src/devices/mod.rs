@@ -391,11 +391,12 @@ pub fn read(kind: &DeviceKind, caps: &Caps, data: &Value) -> Option<Reading> {
             }
             // The sensor's own limits and alarms, set in the YoLink app:
             // shown, not changed.
-            if let Some(lo) = num(&b["tempLimit"]["min"]) {
-                a.insert("temp_limit_low".into(), json!(round1(lo)));
-            }
-            if let Some(hi) = num(&b["tempLimit"]["max"]) {
-                a.insert("temp_limit_high".into(), json!(round1(hi)));
+            // YoLink says "no limit" as -1000 and 1000: no limit is null,
+            // never a limit of -1000 °C.
+            for (key, name) in [("min", "temp_limit_low"), ("max", "temp_limit_high")] {
+                if let Some(v) = num(&b["tempLimit"][key]) {
+                    a.insert(name.into(), limit(v));
+                }
             }
             if let Some(cold) = b["alarm"]["lowTemp"].as_bool() {
                 a.insert("too_cold".into(), json!(cold));
@@ -462,6 +463,19 @@ fn lock_alert(b: &Value) -> Option<LockAlert> {
             .map(str::to_string),
     })
 }
+
+/// A sensor's own temperature limit, or null when it is YoLink's "none"
+/// (±1000).
+fn limit(v: f64) -> Value {
+    if v.abs() >= NO_LIMIT {
+        Value::Null
+    } else {
+        json!(round1(v))
+    }
+}
+
+/// What YoLink sends for a limit that is not set: -1000 and 1000.
+const NO_LIMIT: f64 = 999.0;
 
 /// YoLink uses "open" for on and "closed"/"close" for off in relays.
 fn relay_is_on(state_str: &str) -> bool {
@@ -981,6 +995,23 @@ mod tests {
         )
         .unwrap();
         assert!(zero.attrs.get("humidity").is_none());
+    }
+
+    /// The house's own: -1000 and 1000 are "no limit", 18 and 35 are limits.
+    #[test]
+    fn no_limit_is_null_not_minus_a_thousand() {
+        let a = attrs(
+            DeviceKind::THSensor,
+            json!({ "state": { "temperature": 20.7, "humidity": 53.8, "tempLimit": { "min": -1000, "max": 1000 } } }),
+        );
+        assert_eq!(a["temp_limit_low"], Value::Null);
+        assert_eq!(a["temp_limit_high"], Value::Null);
+        let a = attrs(
+            DeviceKind::THSensor,
+            json!({ "state": { "temperature": 22.6, "tempLimit": { "min": 18, "max": 35 } } }),
+        );
+        assert_eq!(a["temp_limit_low"], json!(18.0));
+        assert_eq!(a["temp_limit_high"], json!(35.0));
     }
 
     #[test]

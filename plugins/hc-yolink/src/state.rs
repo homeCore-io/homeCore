@@ -242,14 +242,13 @@ impl Dev {
         }
 
         // ---- only what changed ----
+        // A null is kept as said, not as "never said": core keeps the value
+        // from before a restart, so the first null after one must go out.
+        // (Treating the two alike left a lock's "How" on `button` after an
+        // unlock with no method.)
         for (k, v) in a {
-            let before = self.published.get(&k).cloned().unwrap_or(Value::Null);
-            if before != v {
-                if v.is_null() {
-                    self.published.remove(&k);
-                } else {
-                    self.published.insert(k.clone(), v.clone());
-                }
+            if self.published.get(&k) != Some(&v) {
+                self.published.insert(k.clone(), v.clone());
                 fx.patch.insert(k, v);
             }
         }
@@ -522,7 +521,7 @@ mod tests {
             Value::Null,
             "an old invented 0 is removed"
         );
-        assert!(!plain.published.contains_key("power_w"));
+        assert_eq!(plain.published.get("power_w"), Some(&Value::Null));
         // An unknown model that reports power is a meter from then on.
         let mut unknown = dev(DeviceKind::Outlet, None);
         let fx = unknown.apply(
@@ -640,6 +639,43 @@ mod tests {
         assert_eq!(fx.alerts, Some(vec![]), "the empty list is said once");
         let fx = d.apply(ev, reading(&d, json!({ "state": "normal" })), at, after());
         assert_eq!(fx.alerts, None, "and not again while nothing changes");
+    }
+
+    /// core keeps every value from before a restart. The first null after
+    /// one must still go out, or the old value stays: the Garage Exterior
+    /// Lock kept "How: button" after an unlock with no method.
+    #[test]
+    fn the_first_null_after_a_restart_is_said() {
+        let mut d = dev(DeviceKind::LockV2, Some("YS7607-UC"));
+        let at = t("2026-12-15T17:05:08Z");
+        let poll = json!({ "state": { "lock": "locked", "door": "closed" } });
+        d.apply(Source::Poll, reading(&d, poll), at, after());
+        let ev = json!({ "state": { "lock": "unlocked", "door": "closed" } });
+        let fx = d.apply(
+            Source::Event {
+                name: "LockV2.Report",
+                at,
+            },
+            reading(&d, ev),
+            at,
+            after(),
+        );
+        assert_eq!(fx.patch["last_lock_action"], json!("unlocked"));
+        assert_eq!(fx.patch.get("last_lock_method"), Some(&Value::Null));
+        // And not again while it stays null.
+        let ev = json!({ "state": { "lock": "locked", "door": "closed" } });
+        let at = t("2026-12-15T17:10:00Z");
+        let fx = d.apply(
+            Source::Event {
+                name: "LockV2.Report",
+                at,
+            },
+            reading(&d, ev),
+            at,
+            after(),
+        );
+        assert_eq!(fx.patch["last_lock_action"], json!("locked"));
+        assert!(fx.patch.get("last_lock_method").is_none());
     }
 
     #[test]

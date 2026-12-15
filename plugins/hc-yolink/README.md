@@ -45,8 +45,18 @@ Install it from the web UI — **Plugins → Add** — then on its **Settings** 
   sent again. Calls time out (5 s connect, 15 s total). A busy radio
   (`000201`) is retried after 1 s and 2 s; a throttle (`020104`, `010301`)
   after 10 s and 20 s.
-- **The hub's echoes** of API calls (`<Type>.getState`, `.setState`, …) are
-  ignored: the poll or command that made them already said it.
+- **The hub's echoes** of API calls: a read (`<Type>.getState`) is ignored,
+  and so is a write (`.setState`, `.setAttributes`) within a minute of
+  homeCore's own command to that device. Any other write is a change from
+  outside (the YoLink app, a YoLink automation) and is taken as one.
+- **The live feed** counts as up once the broker accepts its subscription. A
+  feed that stays connected with nothing arriving for three hours (or three
+  full refreshes) raises a `feed_quiet` warning: on a local hub that is
+  usually a wrong Network ID.
+- **No limit is null.** A sensor's own limits of -1000 and 1000 (YoLink's
+  "none") are published as null.
+- **Devices it can't bridge yet** are logged once and listed on the status
+  page (`not_bridged`), not dropped silently.
 - **Tasks.** Reports, commands, the hourly check and the silence watcher run
   separately; a 28-device check never holds up a leak report or a lock
   command. Commands go through a queue; when it is full the command fails and
@@ -91,8 +101,9 @@ Names and units follow homeCore's shared device vocabulary.
 Commands: `{"on": bool}`, `{"locked": bool}` (LockV2 `setState` with
 `{"state": {"lock": …}}`; v1 `{"state": "lock"|"unlock"}`),
 `{"auto_lock_secs": 0-3600}` and `{"sound_level": 0-3}` (LockV2
-`setAttributes`). Failures: `last_command_error` on the device and a
-`plugin_command_result` event.
+`setAttributes`). Failures: `last_command_error` and `last_command_failed_at`
+(new for every failure, so the same error twice is still seen twice) on the
+device, `cmd/result`, and a `plugin_command_result` event.
 
 ## Actions
 

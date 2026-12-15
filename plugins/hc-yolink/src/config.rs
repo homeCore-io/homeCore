@@ -29,7 +29,7 @@ pub fn config_descriptor() -> serde_json::Value {
                     "YoLink hubs come in two flavours. Cloud works with every hub \
                      but routes through YoLink's servers, so it needs internet. \
                      Local talks straight to a YS1606 on your LAN and keeps \
-                     working when the internet does not — it is the better choice \
+                     working when the internet does not, so it is the better choice \
                      if you have that hub.",
                 )
                 .field(
@@ -52,7 +52,7 @@ pub fn config_descriptor() -> serde_json::Value {
                     Field::text("yolink.cloud.uaid")
                         .label("UAID")
                         .required_when(Cond::eq("yolink.mode", "cloud"))
-                        .help("The User Access Credential ID — not your account email."),
+                        .help("The User Access Credential ID, not your account email."),
                 )
                 .field(
                     Field::secret("yolink.cloud.secret_key")
@@ -89,7 +89,7 @@ pub fn config_descriptor() -> serde_json::Value {
                         .placeholder("192.168.1.60")
                         .required_when(Cond::eq("yolink.mode", "local"))
                         .help(
-                            "Give the hub a static DHCP lease — if its address \
+                            "Give the hub a static DHCP lease: if its address \
                              moves, the plugin cannot find it.",
                         ),
                 )
@@ -125,7 +125,7 @@ pub fn config_descriptor() -> serde_json::Value {
                 .help(
                     "Devices push their state over MQTT as it changes. Polling is \
                      only a safety net for reports that went missing, so these \
-                     intervals are deliberately slow — polling hard mostly \
+                     intervals are deliberately slow: polling hard mostly \
                      re-reads what you already know and irritates the hub.",
                 )
                 .field(
@@ -156,7 +156,7 @@ pub fn config_descriptor() -> serde_json::Value {
                         .min(0)
                         .help(
                             "Paced on purpose. Polling a hub too fast returns \
-                             `000201 Cannot connect to device` — that is rate \
+                             `000201 Cannot connect to device`: that is rate \
                              limiting, not a broken device.",
                         ),
                 )
@@ -192,8 +192,8 @@ pub fn config_descriptor() -> serde_json::Value {
                     .render("list")
                     .key_by("device_id")
                     .help(
-                        "Everything paired to the hub. Names arrive from YoLink \
-                             — edit one here to override what this house calls it, \
+                        "Everything paired to the hub. Names arrive from YoLink. \
+                             Edit one here to override what this house calls it, \
                              and assign it a room.",
                     )
                     .source(

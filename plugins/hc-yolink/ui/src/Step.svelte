@@ -29,7 +29,7 @@
 
 <script>
 	import { build, stateOf, stored } from './lib/step.js';
-	import { adopt, AUTO_LOCK, num, SOUND } from './lib/yolink.js';
+	import { adopt, autoChoices, num, SOUND } from './lib/yolink.js';
 
 	let { host: hc, deviceIds = [], value = {} } = $props();
 	const me = $host();
@@ -98,7 +98,7 @@
 		<label class="hc-field"
 			><span class="hc-label">Lock again after</span>
 			<select value={String(opts.secs)} onchange={(e) => set(ids, 'auto', { ...opts, secs: Number(e.currentTarget.value) })}>
-				{#each AUTO_LOCK as [s, words] (s)}<option value={String(s)}>{words}</option>{/each}
+				{#each autoChoices(opts.secs) as [s, words] (s)}<option value={String(s)}>{words}</option>{/each}
 			</select>
 			<span class="hc-quiet small">E.g. a longer delay while the garden is being worked on, back to 10 s at night.</span></label
 		>
