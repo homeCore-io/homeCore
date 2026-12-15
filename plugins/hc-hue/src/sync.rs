@@ -84,6 +84,13 @@ pub async fn refresh_bridge_state(
     let resources = match api.fetch_all().await {
         Ok(r) => r,
         Err(e) => {
+            // Its event stream up, the bridge is there: one failed read (a
+            // 503 in a burst) is retried at once, not said as every device
+            // of it going offline and back. Two in a row are.
+            let failures = registry.read_failed(&target.bridge_id);
+            if live && failures < 2 {
+                return Err(e);
+            }
             // The read's error is the one to report, whatever saying so did.
             if let Err(said) = say_unreachable(publisher, registry, &device_id).await {
                 warn!(error = %said, "Could not say the Hue bridge is offline");
@@ -491,6 +498,12 @@ pub async fn refresh_bridge_state(
             let compacted = cfg.compact_motion_facets && publish_device_id != aux.device_id;
             if compacted {
                 strip_aux_metadata(&mut state);
+                // `enabled` is the main part's (what a write to it changes):
+                // a temperature or light level part's said last won, and a
+                // motion turned off read back as on.
+                if let Some(obj) = state.as_object_mut() {
+                    obj.remove("enabled");
+                }
                 if let Some(obj) = state.as_object() {
                     merge_facet(
                         compacted_partial_patches
@@ -644,6 +657,22 @@ const BUTTON_PRESS_KEYS: [&str; 3] = [
 /// their own last press; merged in resource order, the last button's (often
 /// an old press) won, so after every resync the remote showed a press that
 /// was not its latest. The latest `button_updated` wins instead.
+/// A part's `enabled` said on a device whose main part is another: dropped,
+/// as the full read drops it.
+fn drop_borrowed_enabled(
+    registry: &HueRegistry,
+    device_id: &str,
+    resource_type: &str,
+    patch: &mut serde_json::Map<String, Value>,
+) {
+    if registry
+        .get_aux_binding(device_id)
+        .is_some_and(|b| b.resource_type != resource_type)
+    {
+        patch.remove("enabled");
+    }
+}
+
 fn merge_facet(into: &mut serde_json::Map<String, Value>, from: &serde_json::Map<String, Value>) {
     let when = |m: &serde_json::Map<String, Value>| {
         m.get("button_updated")
@@ -777,7 +806,7 @@ fn aux_device_type(resource_type: &str) -> &str {
 /// Whether the bridge still hears a sensor with this connectivity status.
 /// `unidirectional_incoming` is heard but cannot be sent to: a sensor only
 /// sends, so its readings still come and it is there.
-fn sensor_heard(status: &str) -> bool {
+pub(crate) fn sensor_heard(status: &str) -> bool {
     matches!(status, "connected" | "unidirectional_incoming")
 }
 
@@ -1291,6 +1320,7 @@ async fn apply_event_item(
                     applied = true;
                     let mut patch = serde_json::Map::new();
                     insert_temperature_patch(&mut patch, item);
+                    drop_borrowed_enabled(registry, &device_id, resource_type, &mut patch);
                     if !patch.is_empty() {
                         say_partial(publisher, registry, &device_id, &Value::Object(patch)).await?;
                         applied = true;
@@ -1304,6 +1334,7 @@ async fn apply_event_item(
                     applied = true;
                     let mut patch = serde_json::Map::new();
                     insert_light_level_patch(&mut patch, item);
+                    drop_borrowed_enabled(registry, &device_id, resource_type, &mut patch);
                     if !patch.is_empty() {
                         say_partial(publisher, registry, &device_id, &Value::Object(patch)).await?;
                         applied = true;
@@ -1553,11 +1584,10 @@ async fn apply_event_item(
                         active_value = Some(v);
                         patch.insert("entertainment_active".to_string(), json!(v));
                     }
-                    if let Some(v) = item
-                        .get("status")
-                        .and_then(|s| s.get("status"))
-                        .and_then(|v| v.as_str())
-                    {
+                    if let Some(v) = item.get("status").and_then(|s| {
+                        s.as_str()
+                            .or_else(|| s.get("status").and_then(|v| v.as_str()))
+                    }) {
                         status_value = Some(v.to_string());
                         patch.insert("entertainment_status".to_string(), json!(v));
                     }
@@ -1668,11 +1698,7 @@ async fn apply_event_item(
 }
 
 fn insert_motion_patch(attrs: &mut serde_json::Map<String, Value>, item: &Value) {
-    if let Some(v) = item
-        .get("motion")
-        .and_then(|m| m.get("motion"))
-        .and_then(|v| v.as_bool())
-    {
+    if let Some(v) = crate::hue::api::motion_seen(item) {
         attrs.insert("motion".to_string(), json!(v));
     }
     if let Some(v) = crate::hue::api::motion_valid(item) {
@@ -1894,6 +1920,20 @@ fn normalize_group_selector(value: &str) -> String {
         .collect()
 }
 
+/// Lower case, each run of anything but letters and digits one `_`, none at
+/// the ends.
+fn squeeze_selector(value: &str) -> String {
+    let mut out = String::new();
+    for c in value.trim().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    out.trim_end_matches('_').to_string()
+}
+
 fn grouped_light_matches_selector(group: &HueGroupedLight, selector: &str) -> bool {
     let selector = selector.trim().to_ascii_lowercase();
     if selector.is_empty() {
@@ -1915,6 +1955,23 @@ fn grouped_light_matches_selector(group: &HueGroupedLight, selector: &str) -> bo
         if selector == *area_slug {
             return true;
         }
+    }
+
+    // Squeezed both sides (each run of other characters one `_`): the
+    // plugin page writes "Mom & Dad" as `mom_dad`, this wrote `mom___dad`;
+    // either spelling, saved before or after, names the same room.
+    let squeezed = squeeze_selector(&selector);
+    let mut forms = vec![squeeze_selector(&group.name)];
+    if let Some(area) = group.area.as_deref() {
+        forms.push(squeeze_selector(area));
+    }
+    if let Some(kind) = group.group_kind.as_deref() {
+        for form in forms.clone() {
+            forms.push(squeeze_selector(&format!("{kind}:{form}")));
+        }
+    }
+    if !squeezed.is_empty() && forms.contains(&squeezed) {
+        return true;
     }
 
     if let Some(kind) = group.group_kind.as_deref() {
@@ -2657,6 +2714,19 @@ mod tests {
             !registry.renamed(&light.device_id, &light.name, light.area.as_deref()),
             "the light's own name is left as it was"
         );
+    }
+
+    /// A room is the same room by either spelling of its name.
+    #[test]
+    fn a_room_selector_matches_squeezed_or_not() {
+        let mut group = HueGroupedLight::sample();
+        group.name = "Mom & Dad".to_string();
+        group.group_kind = Some("room".to_string());
+        for s in ["room:mom_dad", "room:mom___dad", "mom_dad", "Mom & Dad"] {
+            assert!(grouped_light_matches_selector(&group, s), "{s}");
+        }
+        assert!(!grouped_light_matches_selector(&group, "room:mom"));
+        assert!(!grouped_light_matches_selector(&group, "zone:mom_dad"));
     }
 
     /// A sensor the bridge hears but cannot send to still sends its readings.

@@ -282,7 +282,9 @@ pub fn light_state(light: &HueLight) -> Value {
     if let Some(speed) = light.dynamic_speed {
         state["dynamic_speed"] = json!(speed);
     }
-    if !light.gradient_points.is_empty() {
+    // Fewer than a gradient takes is no gradient: the event path removes it,
+    // so the read must not put it back.
+    if light.gradient_points.len() >= crate::hue::api::MIN_GRADIENT_POINTS {
         let points = light
             .gradient_points
             .iter()
@@ -372,7 +374,8 @@ pub fn light_schema(light: &HueLight) -> DeviceSchema {
                 writable: true,
                 display_name: Some("Brightness".into()),
                 unit: Some("%".into()),
-                min: Some(1.0),
+                // 0 is off, as the capabilities and the command say.
+                min: Some(0.0),
                 max: Some(100.0),
                 step: Some(1.0),
                 ..Default::default()
@@ -750,6 +753,11 @@ pub fn light_capabilities(light: &HueLight) -> Value {
             json!({ "type": "number", "minimum": -100.0, "maximum": 100.0 }),
         );
     }
+    // How long a change takes, as rooms say it.
+    caps.insert(
+        "transition_ms".to_string(),
+        json!({ "type": "integer", "minimum": 0 }),
+    );
 
     if light.supports_color_temp {
         let max_k = kelvin_from_mirek(light.mirek_min.filter(|m| *m > 0).unwrap_or(153));
@@ -1264,7 +1272,7 @@ pub fn aux_capabilities(aux: &HueAuxDevice) -> Value {
         })),
         "entertainment_configuration" => Some(json!({
             "entertainment_active": { "type": "boolean" },
-            "entertainment_status": { "type": "string", "enum": ["idle", "streaming", "interrupted", "unavailable"] },
+            "entertainment_status": { "type": "string", "enum": ["active", "inactive"] },
             "entertainment_type": { "type": "string" },
             "entertainment_name": { "type": "string" },
             "entertainment_owner": { "type": "string" },

@@ -73,6 +73,8 @@ pub struct HueRegistry {
     by_device_id: HashMap<String, BridgeSnapshot>,
     /// Lamps and sensors their bridge cannot reach, by published id.
     unreachable: HashSet<String>,
+    /// Reads that failed in a row, by bridge id.
+    failed_reads: HashMap<String, u32>,
     /// What else of each light its schema says (dimming, colour, flashes,
     /// speed, gradient size), so a change to any of it says the schema again.
     light_schema_said: HashMap<String, String>,
@@ -273,6 +275,14 @@ impl HueRegistry {
     /// Whether a bridge is marked as not answering.
     pub fn bridge_is_offline(&self, device_id: &str) -> bool {
         self.by_device_id.get(device_id).is_some_and(|s| !s.online)
+    }
+
+    /// Something said of the bridge put it back online in homeCore: its next
+    /// failure is news again.
+    pub fn forget_bridge_offline(&mut self, device_id: &str) {
+        if let Some(s) = self.by_device_id.get_mut(device_id) {
+            s.online = true;
+        }
     }
 
     /// Mark a bridge as not answering. True when that is news: it was
@@ -637,6 +647,17 @@ impl HueRegistry {
     /// that failed) makes the next read say them all again.
     pub fn read_under_way(&mut self, bridge_id: &str) {
         self.republish.insert(bridge_id.to_ascii_lowercase());
+        self.failed_reads.remove(&bridge_id.to_ascii_lowercase());
+    }
+
+    /// A read failed: how many have now, in a row.
+    pub fn read_failed(&mut self, bridge_id: &str) -> u32 {
+        let n = self
+            .failed_reads
+            .entry(bridge_id.to_ascii_lowercase())
+            .or_default();
+        *n += 1;
+        *n
     }
 
     /// Every device of `bridge_id` has been said.
@@ -873,6 +894,15 @@ impl HueRegistry {
         for id in &removed {
             self.forget_said(id);
         }
+        // What was said of them goes too: a re-paired bridge's lamps got the
+        // last command's fields back, and its devices started "offline".
+        let theirs = |id: &str| {
+            removed.contains(id) || crate::hue::ids::belongs_to_bridge(id, bridge_device_id)
+        };
+        self.command_results.retain(|id, _| !theirs(id));
+        self.unreachable.retain(|id| !theirs(id));
+        self.light_schema_said.retain(|id, _| !theirs(id));
+        self.failed_reads.remove(&bridge_id.to_ascii_lowercase());
         self.rooms.retain(|b, _| !matches(b));
         self.button_labels.retain(|b, _| !matches(b));
 

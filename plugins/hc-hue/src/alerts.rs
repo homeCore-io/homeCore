@@ -70,7 +70,8 @@ pub fn for_accessory(attrs: &Map<String, Value>) -> Vec<PluginAlert> {
     if attrs
         .get("connectivity_status")
         .and_then(Value::as_str)
-        .is_some_and(|s| s != "connected")
+        // Heard one way, it still reports: online, so no alert either.
+        .is_some_and(|s| !crate::sync::sensor_heard(s))
     {
         out.push(PluginAlert::new(
             "light_unreachable",

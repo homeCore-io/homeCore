@@ -427,7 +427,7 @@ impl HueApiClient {
         self.current_app_key().is_some()
     }
 
-    fn current_app_key(&self) -> Option<String> {
+    pub(crate) fn current_app_key(&self) -> Option<String> {
         self.app_key.read().ok().and_then(|v| v.clone())
     }
 
@@ -1225,6 +1225,7 @@ impl HueApiClient {
                         s.get("group").and_then(|g| g.get("rid")).and_then(|v| v.as_str()) == Some(rid)
                     }).count(),
                     "device_id": grouped.map(|g| self.target.resource_device_id(g)),
+                    "grouped_light_id": grouped,
                 }));
             }
         }
@@ -1558,11 +1559,7 @@ impl HueApiClient {
 
         match resource_type {
             "motion" | "grouped_motion" => {
-                if let Some(v) = item
-                    .get("motion")
-                    .and_then(|m| m.get("motion"))
-                    .and_then(|v| v.as_bool())
-                {
+                if let Some(v) = motion_seen(item) {
                     out.insert("motion".to_string(), json!(v));
                 }
                 if let Some(v) = motion_valid(item) {
@@ -1711,11 +1708,12 @@ impl HueApiClient {
                 {
                     out.insert("entertainment_active".to_string(), json!(v));
                 }
-                if let Some(v) = item
-                    .get("status")
-                    .and_then(|s| s.get("status"))
-                    .and_then(|v| v.as_str())
-                {
+                // CLIP v2 says `status: "active" | "inactive"`; older shapes
+                // nested it.
+                if let Some(v) = item.get("status").and_then(|s| {
+                    s.as_str()
+                        .or_else(|| s.get("status").and_then(|v| v.as_str()))
+                }) {
                     out.insert("entertainment_status".to_string(), json!(v));
                 }
                 if let Some(v) = item.get("configuration_type").and_then(|v| v.as_str()) {
@@ -1764,8 +1762,25 @@ impl HueApiClient {
             _ => {}
         }
 
-        if out.is_empty() {
-            // Fallback to raw payload for forward compatibility if the shape differs.
+        // A kind it knows says only what it read (a button never pressed has
+        // nothing yet; its raw owner, metadata and ids were published as
+        // readings). An unknown kind keeps the raw payload.
+        let known = matches!(
+            resource_type,
+            "motion"
+                | "grouped_motion"
+                | "temperature"
+                | "light_level"
+                | "grouped_light_level"
+                | "contact"
+                | "device_power"
+                | "zigbee_connectivity"
+                | "button"
+                | "relative_rotary"
+                | "entertainment_configuration"
+                | "bridge_home"
+        );
+        if out.is_empty() && !known {
             if let Some(obj) = item.as_object() {
                 return serde_json::Value::Object(obj.clone());
             }
@@ -1948,6 +1963,11 @@ fn extract_temperature_c(item: &serde_json::Value) -> Option<f64> {
             item.get("temperature")
                 .and_then(|obj| obj.get("temperature"))
                 .and_then(|v| v.as_f64())
+        })
+        // The newer report, for firmware that sends only it.
+        .or_else(|| {
+            item.pointer("/temperature/temperature_report/temperature")
+                .and_then(|v| v.as_f64())
         })?;
 
     // Hue payloads may report centi-degrees (e.g. 2150 == 21.50 C).
@@ -1972,6 +1992,20 @@ fn extract_light_level_raw(item: &serde_json::Value) -> Option<f64> {
             item.get("light")
                 .and_then(|obj| obj.get("light_level"))
                 .and_then(|v| v.as_f64())
+        })
+        .or_else(|| {
+            item.pointer("/light/light_level_report/light_level")
+                .and_then(|v| v.as_f64())
+        })
+}
+
+/// Whether a motion sensor sees motion: the older field, else the report.
+pub(crate) fn motion_seen(item: &serde_json::Value) -> Option<bool> {
+    item.pointer("/motion/motion")
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            item.pointer("/motion/motion_report/motion")
+                .and_then(|v| v.as_bool())
         })
 }
 

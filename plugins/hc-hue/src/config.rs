@@ -399,17 +399,27 @@ pub fn apply_learned_bridges(targets: &mut Vec<BridgeTarget>, learned: &serde_js
     // (uppercase from the API vs lowercase in config.toml), so match
     // case-insensitively — same as `pairing::is_already_configured`.
     for t in targets.iter_mut() {
-        // An address changed on the plugin's page wins over the settings
-        // file's: it is the newer word, and the page cannot edit the file's
-        // list of bridges.
-        if let Some(address) = bridges
+        // An address learned at pairing or set on the plugin's page wins
+        // over the settings file's: it is the newer word. Unless the file
+        // changed since (its host is not the one the address was learned
+        // against): then the file is the newer word. A record from before
+        // this was kept says nothing, and keeps its address.
+        let record = bridges
             .iter()
             .find(|(id, _)| id.eq_ignore_ascii_case(&t.bridge_id))
-            .and_then(|(_, r)| r.get("address"))
+            .map(|(_, r)| r);
+        if let Some(address) = record
+            .and_then(|r| r.get("address"))
             .and_then(|v| v.as_str())
             .filter(|a| !a.is_empty())
         {
-            t.host = address.to_string();
+            let learned_against = record
+                .and_then(|r| r.get("settings_host"))
+                .and_then(|v| v.as_str());
+            let file_changed = learned_against.is_some_and(|h| !t.host.is_empty() && h != t.host);
+            if !file_changed {
+                t.host = address.to_string();
+            }
         }
         if let Some(key) = bridges
             .iter()
@@ -490,6 +500,7 @@ pub fn build_bridge_state_delta(
     current: &serde_json::Value,
     target: &BridgeTarget,
     app_key: &str,
+    settings_host: &str,
 ) -> serde_json::Value {
     let mut bridges = current
         .get("bridges")
@@ -517,16 +528,29 @@ pub fn build_bridge_state_delta(
     record.insert("host".into(), serde_json::json!(target.host));
     record.insert("name".into(), serde_json::json!(target.name));
     record.insert("address".into(), serde_json::json!(target.host));
+    // What the settings file said then: changed there later, the file wins.
+    record.insert("settings_host".into(), serde_json::json!(settings_host));
     bridges.insert(target.bridge_id.clone(), serde_json::Value::Object(record));
     serde_json::json!({ "bridges": bridges })
 }
 
 /// The learned-state write that moves a bridge to a new address, keeping
 /// everything else it has (its key, its name).
+/// The host the settings file gives a bridge (by its id), or "" when it is
+/// not listed there.
+pub fn settings_host(bridges: &[BridgeConfig], bridge_id: &str) -> String {
+    bridges
+        .iter()
+        .find(|b| !b.bridge_id.is_empty() && b.bridge_id.eq_ignore_ascii_case(bridge_id))
+        .map(|b| b.host.clone())
+        .unwrap_or_default()
+}
+
 pub fn build_bridge_address_delta(
     current: &serde_json::Value,
     bridge_id: &str,
     address: &str,
+    settings_host: &str,
 ) -> serde_json::Value {
     let mut bridges = current
         .get("bridges")
@@ -542,6 +566,7 @@ pub fn build_bridge_address_delta(
         .and_then(|r| r.as_object().cloned())
         .unwrap_or_default();
     rec.insert("address".into(), serde_json::json!(address));
+    rec.insert("settings_host".into(), serde_json::json!(settings_host));
     bridges.insert(key, serde_json::Value::Object(rec));
     serde_json::json!({ "bridges": bridges })
 }
@@ -973,7 +998,7 @@ mod tests {
             verify_tls: true,
             allow_self_signed: true,
         };
-        let delta = build_bridge_state_delta(&current, &target, "K2");
+        let delta = build_bridge_state_delta(&current, &target, "K2", "");
         // Full bridges map (core merges shallow) — b1 kept, b2 added.
         assert_eq!(delta["bridges"]["b1"]["app_key"], "K1");
         assert_eq!(delta["bridges"]["b2"]["app_key"], "K2");
@@ -997,7 +1022,7 @@ mod tests {
             verify_tls: true,
             allow_self_signed: true,
         };
-        let delta = build_bridge_state_delta(&current, &target, "K2");
+        let delta = build_bridge_state_delta(&current, &target, "K2", "");
         let bridges = delta["bridges"].as_object().unwrap();
         assert_eq!(bridges.len(), 1);
         let record = &bridges["001788fffe6841b3"];
@@ -1070,11 +1095,30 @@ mod address_tests {
     #[test]
     fn a_new_address_keeps_the_key_and_wins_over_the_file() {
         let learned = json!({"bridges": {"001788FFFE6A14C2": {"app_key": "k", "host": "10.0.0.5", "name": "Upstairs"}}});
-        let moved = build_bridge_address_delta(&learned, "001788fffe6a14c2", "10.0.0.9");
+        let moved =
+            build_bridge_address_delta(&learned, "001788fffe6a14c2", "10.0.0.9", "10.0.0.5");
         assert_eq!(moved["bridges"]["001788FFFE6A14C2"]["app_key"], "k");
         let mut targets = vec![target("001788fffe6a14c2", "10.0.0.5")];
         apply_learned_bridges(&mut targets, &moved);
         assert_eq!(targets[0].host, "10.0.0.9");
         assert_eq!(targets[0].app_key.as_deref(), Some("k"));
+    }
+
+    /// The settings file's host changed after the address was learned: the
+    /// file is the newer word. A record from before kept no host: its
+    /// address still wins.
+    #[test]
+    fn a_settings_host_changed_later_wins_over_the_learned_address() {
+        let learned = json!({"bridges": {"001788FFFE6A14C2": {"app_key": "k"}}});
+        let moved =
+            build_bridge_address_delta(&learned, "001788fffe6a14c2", "10.0.0.9", "10.0.0.5");
+        let mut targets = vec![target("001788fffe6a14c2", "10.0.0.7")];
+        apply_learned_bridges(&mut targets, &moved);
+        assert_eq!(targets[0].host, "10.0.0.7");
+
+        let old = json!({"bridges": {"001788FFFE6A14C2": {"app_key": "k", "address": "10.0.0.9"}}});
+        let mut targets = vec![target("001788fffe6a14c2", "10.0.0.7")];
+        apply_learned_bridges(&mut targets, &old);
+        assert_eq!(targets[0].host, "10.0.0.9");
     }
 }

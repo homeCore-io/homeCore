@@ -411,6 +411,19 @@ async fn start(
     }
 }
 
+/// A bridge's name in homeCore: its own name ("Hue Bridge Hue Bridge" it
+/// was); one left at Hue's "Hue Bridge", or nameless, says its address too,
+/// so two of them can be told apart.
+pub(crate) fn bridge_label(bridge: &hue::models::BridgeTarget) -> String {
+    let name = bridge.name.trim();
+    let generic = name.is_empty() || name.eq_ignore_ascii_case("hue bridge");
+    match (generic, bridge.host.is_empty()) {
+        (false, _) => name.to_string(),
+        (true, false) => format!("Hue Bridge ({})", bridge.host),
+        (true, true) => "Hue Bridge".to_string(),
+    }
+}
+
 /// A bridge's own device: registered, listening for commands, described.
 /// At startup for every configured bridge, and by the runtime for one paired
 /// while the plugin runs.
@@ -425,7 +438,7 @@ pub(crate) async fn register_bridge_device(
     if let Err(e) = publisher
         .register_device_full(
             &bridge_device_id,
-            &format!("Hue Bridge {}", bridge.name),
+            &bridge_label(bridge),
             Some("bridge"),
             None,
             None,

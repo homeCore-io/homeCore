@@ -138,6 +138,22 @@ struct EventstreamMetrics {
     last_fallback_by_bridge: HashMap<String, Instant>,
 }
 
+impl EventstreamMetrics {
+    /// A removed bridge's counts go with it.
+    fn forget_bridge(&mut self, bridge_id: &str) {
+        for c in [
+            &mut self.refresh_signal,
+            &mut self.incremental_applied,
+            &mut self.fallback_refresh,
+            &mut self.refresh_ignored,
+            &mut self.fallback_refresh_skipped,
+        ] {
+            c.by_bridge.remove(bridge_id);
+            c.recent_by_bridge.remove(bridge_id);
+        }
+    }
+}
+
 /// The device a command is for.
 /// A command's request to the bridge, run by its bridge's command task.
 type CommandCall = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>;
@@ -208,6 +224,15 @@ pub struct Bridge {
     /// Bridges whose event stream asked for a refresh while one was too
     /// recent: they are read once the cooldown is up.
     refresh_owed: std::collections::HashSet<String>,
+    /// Devices with a command waiting in a bridge's task, by bridge id: what
+    /// is answered when the task is stopped with them in it.
+    commands_waiting: HashMap<String, Vec<String>>,
+    /// Pairings on a bridge device, by lower-case bridge id.
+    pairing_tasks: HashMap<String, tokio::task::JoinHandle<()>>,
+    /// Bridges removed, by lower-case bridge id, with the key they had: one
+    /// coming back with that key (settings arriving late) stays removed; a
+    /// new pairing brings a new key.
+    removed_bridges: HashMap<String, Option<String>>,
     /// Bridge id → the error from its last refresh, or `None` when it
     /// answered. Decides whether an unreachable bridge is a warning (another
     /// still answers) or an error (none does).
@@ -274,6 +299,9 @@ impl Bridge {
             live: HashMap::new(),
             new_bridge_tx,
             refresh_owed: Default::default(),
+            commands_waiting: Default::default(),
+            pairing_tasks: Default::default(),
+            removed_bridges: Default::default(),
             reachability: HashMap::new(),
             last_good_refresh: HashMap::new(),
             stream_down_since: HashMap::new(),
@@ -290,9 +318,11 @@ impl Bridge {
     /// Follow a bridge's event stream, on a task of its own.
     fn start_eventstream(&mut self, api: &HueApiClient, tx: &mpsc::Sender<EventstreamSignal>) {
         let bridge_id = api.target().bridge_id.clone();
-        // Down until it says it is up.
+        // Down until it says it is up: the old stream's "up" is not this
+        // one's, and one that never connects never says "down".
         self.stream_down_since
             .insert(bridge_id.clone(), Instant::now());
+        self.live.remove(&bridge_id);
         let api = api.clone();
         let tx = tx.clone();
         let reconnect_secs = self.cfg.hue.eventstream_reconnect_secs;
@@ -334,8 +364,9 @@ impl Bridge {
         // it so it stops syncing.
         let idx = self.apis.iter().position(|a| {
             let t = a.target();
-            crate::config::same_bridge(&t.bridge_id, &t.host, requested, "")
+            crate::config::same_bridge(&t.bridge_id, &t.host, requested, requested)
         });
+        let old_key = idx.and_then(|i| self.apis[i].current_app_key());
         let target = match idx {
             Some(i) => self.apis.remove(i).target().clone(),
             // Not running (config-only, or already gone). Build a target from
@@ -351,6 +382,10 @@ impl Bridge {
             },
         };
         let bridge_device_id = target.device_id();
+        self.removed_bridges.insert(
+            target.bridge_id.to_ascii_lowercase(),
+            old_key.or_else(|| target.app_key.clone()),
+        );
         let removed = self
             .registry
             .remove_all_for_bridge(&target.bridge_id, &bridge_device_id);
@@ -360,6 +395,15 @@ impl Bridge {
         // Commands still waiting for it are for devices now gone.
         if let Some((_, task)) = self.command_tasks.remove(&target.bridge_id) {
             task.abort();
+            let waiting = self
+                .commands_waiting
+                .remove(&target.bridge_id)
+                .unwrap_or_default();
+            self.answer_dropped(
+                &waiting,
+                "The Hue bridge was removed; the command was not sent.",
+            )
+            .await;
         }
         // The page's rooms list too: its rooms stayed listed, each with a
         // working switch, until the plugin restarted.
@@ -542,6 +586,11 @@ impl Bridge {
         self.stream_down_since.remove(bridge_id);
         self.refresh_owed.remove(bridge_id);
         self.metrics.last_fallback_by_bridge.remove(bridge_id);
+        self.commands_waiting.remove(bridge_id);
+        if let Some(task) = self.pairing_tasks.remove(&bridge_id.to_ascii_lowercase()) {
+            task.abort();
+        }
+        self.metrics.forget_bridge(bridge_id);
         self.notices
             .clear(&Self::unreachable_notice_code(bridge_id));
         self.notices.clear(&Self::stream_notice_code(bridge_id));
@@ -689,8 +738,8 @@ impl Bridge {
                 warn!(bridge = %target.bridge_id, error = %format!("{e:#}"), "Hue bridge refresh failed");
                 // Its event stream still up, the bridge is there: one read
                 // failed (a 503 in a burst, a slow answer). Read again soon,
-                // not at the next resync; until then its devices are said
-                // offline.
+                // not at the next resync; its devices stay as they were
+                // unless that one fails too.
                 if live {
                     self.refresh_owed.insert(target.bridge_id.clone());
                 }
@@ -779,6 +828,11 @@ impl Bridge {
                     for (_, (_, task)) in self.command_tasks.drain() {
                         task.abort();
                     }
+                    for (_, task) in self.pairing_tasks.drain() {
+                        task.abort();
+                    }
+                    let waiting: Vec<String> = self.commands_waiting.drain().flat_map(|(_, d)| d).collect();
+                    self.answer_dropped(&waiting, "The Hue plugin is stopping; the command was not sent.").await;
                     info!("Stopping: no more reads or events from the Hue bridges");
                     let _ = ack.send(());
                     return std::future::pending().await;
@@ -898,7 +952,11 @@ impl Bridge {
                 }
                 new = new_bridge_rx.recv() => {
                     match new {
+                        Some(target) if self.came_back_removed(&target) => {
+                            info!(bridge_id = %target.bridge_id, "A removed Hue bridge came back with its old key; kept removed");
+                        }
                         Some(target) => {
+                            self.removed_bridges.remove(&target.bridge_id.to_ascii_lowercase());
                             // Dedup: re-pairing an already-running bridge (possibly
                             // with a different-case bridge_id, or targeted by host)
                             // must not add a second runtime bridge / device.
@@ -920,7 +978,12 @@ impl Bridge {
                                 // plugin was restarted, which looked like pairing had
                                 // silently failed.
                                 let mut api = self.apis[idx].clone();
-                                let was_authorized = api.has_app_key();
+                                // A new key (re-paired after the old one was
+                                // taken away) is as good as a first one: read
+                                // now and restart its stream with it.
+                                let was_authorized = api.has_app_key()
+                                    && (target.app_key.is_none()
+                                        || target.app_key == api.current_app_key());
                                 if let Some(app_key) = target.app_key.clone() {
                                     api.set_app_key(app_key);
                                 }
@@ -1234,6 +1297,16 @@ impl Bridge {
                 return self.finish(device_id, "command", r, None).await;
             }
             PluginCommand::SetAvailability(online) => {
+                // Online by hand while its bridge is down would stick: the
+                // failed reads after it have nothing new to say.
+                if *online && bridge_down {
+                    return self
+                        .finish(device_id, "set_availability", down(), None)
+                        .await;
+                }
+                // Kept, so the command's result (a state patch, which homeCore
+                // takes as a sign of life) does not undo an "offline".
+                self.registry.set_reachable(device_id, *online);
                 let r = self
                     .publisher
                     .publish_availability(device_id, *online)
@@ -1266,7 +1339,24 @@ impl Bridge {
                 if bridge_down && !key_refused {
                     return self.finish(device_id, "pair_bridge", down(), None).await;
                 }
+                // Pairing says how it goes on the bridge, which homeCore takes
+                // as a sign of life: its next failed read must say "offline"
+                // again, not find it already said.
+                if key_refused {
+                    self.registry
+                        .forget_bridge_offline(&api.target().device_id());
+                }
                 self.spawn_device_pairing(device_id, &api).await;
+                // Answered now: the button can take 30 s, past homeCore's wait.
+                // How it goes is in the bridge's pairing state.
+                let started = plugin_sdk_rs::CommandResult::ok();
+                if let Err(e) = self
+                    .publisher
+                    .publish_command_result(device_id, &started)
+                    .await
+                {
+                    warn!(device_id, error = %e, "Failed to publish command result");
+                }
                 return Ok(());
             }
             (Target::Light(binding), PluginCommand::SetLightState(c)) => {
@@ -1554,6 +1644,10 @@ impl Bridge {
             .commands_pending
             .entry(bridge_id.to_string())
             .or_default() += 1;
+        self.commands_waiting
+            .entry(bridge_id.to_string())
+            .or_default()
+            .push(device_id.to_string());
         if let Err(mpsc::error::SendError(job)) = tx.send(job) {
             if let Some(n) = self.commands_pending.get_mut(bridge_id) {
                 *n = n.saturating_sub(1);
@@ -1571,10 +1665,26 @@ impl Bridge {
         if let Some(n) = self.commands_pending.get_mut(&sent.bridge_id) {
             *n = n.saturating_sub(1);
         }
-        // Its device went meanwhile (its bridge removed, the light deleted
-        // in the Hue app): there is no one left to tell.
+        if let Some(waiting) = self.commands_waiting.get_mut(&sent.bridge_id) {
+            if let Some(i) = waiting.iter().position(|d| *d == sent.device_id) {
+                waiting.remove(i);
+            }
+        }
+        // Its device went meanwhile (the light deleted in the Hue app): its
+        // command still gets an answer, or homeCore says nobody answered.
         if self.target_of(&sent.device_id).is_none() {
             debug!(device_id = %sent.device_id, operation = sent.operation, "A command answered for a device that is gone");
+            let gone = plugin_sdk_rs::CommandResult::failed(
+                "not_found",
+                "That Hue device is gone from its bridge.",
+            );
+            if let Err(e) = self
+                .publisher
+                .publish_command_result(&sent.device_id, &gone)
+                .await
+            {
+                warn!(device_id = %sent.device_id, error = %e, "Failed to publish command result");
+            }
             return;
         }
         self.command_started_at = Some(sent.started);
@@ -1701,7 +1811,7 @@ impl Bridge {
     /// Pairing asked of the bridge device. It waits up to half a minute for
     /// the link button, so it runs on its own: the runtime used to sleep in
     /// here, and every light stopped answering until somebody pressed it.
-    async fn spawn_device_pairing(&self, device_id: &str, api: &HueApiClient) {
+    async fn spawn_device_pairing(&mut self, device_id: &str, api: &HueApiClient) {
         info!(device_id, bridge_id = %api.target().bridge_id, "Hue bridge pairing requested");
         self.publish_bridge_pairing_progress(
             device_id,
@@ -1717,7 +1827,10 @@ impl Bridge {
         let learned = self.learned_state.clone();
         let writer = self.state_writer.clone();
         let new_bridge_tx = self.new_bridge_tx.clone();
-        tokio::spawn(async move {
+        let settings_host =
+            crate::config::settings_host(&self.cfg.bridges, &api.target().bridge_id);
+        let bridge_id = api.target().bridge_id.to_ascii_lowercase();
+        let task = tokio::spawn(async move {
             let mut outcome = Err("Nobody pressed the link button in time.".to_string());
             for _ in 0..15 {
                 match api.pair_bridge("homecore#hc_hue").await {
@@ -1749,8 +1862,16 @@ impl Bridge {
             let patch = match outcome {
                 Ok(app_key) => {
                     crate::pairing::learned_known(&learned).await;
+                    // One write at a time, held to its persist: two built from the
+                    // same document each dropped the other's change.
+                    let _one_at_a_time = crate::pairing::LEARNED_WRITES.lock().await;
                     let delta = crate::pairing::learned_write(&learned, |current| {
-                        crate::config::build_bridge_state_delta(current, api.target(), &app_key)
+                        crate::config::build_bridge_state_delta(
+                            current,
+                            api.target(),
+                            &app_key,
+                            &settings_host,
+                        )
                     });
                     if let Err(e) = writer.persist(&delta).await {
                         warn!(error = %e, "Failed to persist bridge app_key; re-pairing will be needed after restart");
@@ -1780,6 +1901,33 @@ impl Bridge {
                 warn!(device_id, error = %e, "Could not publish how pairing ended");
             }
         });
+        // One per bridge; a Remove stops it (it re-added the bridge when the
+        // button was pressed after).
+        if let Some(older) = self.pairing_tasks.insert(bridge_id, task) {
+            older.abort();
+        }
+    }
+
+    /// A bridge removed here, offered again with the key it had (settings
+    /// arriving late re-offer every bridge they name): not a new pairing.
+    fn came_back_removed(&self, target: &crate::hue::models::BridgeTarget) -> bool {
+        self.removed_bridges
+            .get(&target.bridge_id.to_ascii_lowercase())
+            .is_some_and(|key| target.app_key.is_none() || target.app_key == *key)
+    }
+
+    /// Commands dropped with their bridge's task: each still answered.
+    async fn answer_dropped(&self, device_ids: &[String], why: &str) {
+        let result = plugin_sdk_rs::CommandResult::failed("unavailable", why);
+        for device_id in device_ids {
+            if let Err(e) = self
+                .publisher
+                .publish_command_result(device_id, &result)
+                .await
+            {
+                warn!(device_id, error = %e, "Failed to publish command result");
+            }
+        }
     }
 
     /// A command for a device with our prefix but no binding.
@@ -2096,6 +2244,23 @@ impl Bridge {
     fn classify_command_error(error: Option<&str>) -> Option<&'static str> {
         let err = error?.to_ascii_lowercase();
 
+        // Told apart, so a rule or a screen can say "bridge away" rather
+        // than "bad request".
+        if err.contains("is not answering") {
+            return Some("unavailable");
+        }
+        if err.contains("took too long") {
+            return Some("timeout");
+        }
+        if err.contains("not one of this bridge's scenes")
+            || err.contains("scene is another room's")
+            || err.contains("scenes are not read yet")
+        {
+            return Some("not_found");
+        }
+        if err.contains("a gradient takes") || err.contains("unknown signal kind") {
+            return Some("invalid_field_value");
+        }
         if err.contains("unknown device_id") {
             return Some("unknown_device");
         }
@@ -2708,6 +2873,20 @@ mod tests {
                 "motion_sensitivity is only supported for motion resources"
             )),
             Some("unsupported_field_for_resource")
+        );
+        assert_eq!(
+            Bridge::classify_command_error(Some("the Hue bridge is not answering")),
+            Some("unavailable")
+        );
+        assert_eq!(
+            Bridge::classify_command_error(Some(
+                "not sent: the Hue bridge took too long to get to it"
+            )),
+            Some("timeout")
+        );
+        assert_eq!(
+            Bridge::classify_command_error(Some("that is not one of this bridge's scenes")),
+            Some("not_found")
         );
         assert_eq!(
             Bridge::classify_command_error(Some("empty light command")),
