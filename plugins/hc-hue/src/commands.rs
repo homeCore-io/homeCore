@@ -87,17 +87,65 @@ fn scene_of(payload: &Value) -> Option<String> {
 
 fn xy_list(v: Option<&Value>) -> Vec<(f64, f64)> {
     v.and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|p| {
-                    Some((
-                        p.get("x")?.as_f64()?.clamp(0.0, 1.0),
-                        p.get("y")?.as_f64()?.clamp(0.0, 1.0),
-                    ))
-                })
-                .collect()
-        })
+        .map(|a| a.iter().filter_map(|p| xy_of(Some(p))).collect())
         .unwrap_or_default()
+}
+
+fn xy_of(v: Option<&Value>) -> Option<(f64, f64)> {
+    let v = v?;
+    Some((
+        v.get("x")?.as_f64()?.clamp(0.0, 1.0),
+        v.get("y")?.as_f64()?.clamp(0.0, 1.0),
+    ))
+}
+
+/// A `signal` as asked: its kind, how long, and the colours a colour kind
+/// needs — `colors` as a list of `{x, y}`, or `color` and `second_color` as
+/// declared. Hue refuses `on_off_color` without exactly one colour and
+/// `alternating` without exactly two, so those are refused here, in words.
+fn signal_of(payload: &Value) -> Result<Signal, String> {
+    let kind = payload
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("on_off")
+        .to_string();
+    let mut colors = xy_list(payload.get("colors"));
+    if colors.is_empty() {
+        colors = [payload.get("color"), payload.get("second_color")]
+            .into_iter()
+            .filter_map(xy_of)
+            .collect();
+    }
+    let wanted = match kind.as_str() {
+        "on_off" | "no_signal" => 0,
+        "on_off_color" => 1,
+        "alternating" => 2,
+        other => {
+            return Err(format!(
+                "unknown signal kind '{other}': on_off, on_off_color or alternating"
+            ))
+        }
+    };
+    match (wanted, colors.len()) {
+        // A plain blink has no colour to use; any given is dropped.
+        (0, _) => colors.clear(),
+        (1, 0) => return Err("on_off_color needs a colour (color)".to_string()),
+        // `color` and `second_color` both given for a one-colour blink:
+        // the first is the one.
+        (1, _) if payload.get("colors").is_none() => colors.truncate(1),
+        (1, 1) | (2, 2) => {}
+        (1, n) => return Err(format!("on_off_color takes one colour, not {n}")),
+        (_, n) => {
+            return Err(format!(
+                "alternating takes two colours (color and second_color), not {n}"
+            ))
+        }
+    }
+    Ok(Signal {
+        duration_ms: signal_ms(payload).unwrap_or(5_000),
+        colors,
+        kind,
+    })
 }
 
 pub fn parse_homecore_command(payload: Value) -> PluginCommand {
@@ -152,19 +200,13 @@ pub fn parse_homecore_command(payload: Value) -> PluginCommand {
             });
         }
         if action == "signal" {
-            let kind = payload
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("on_off")
-                .to_string();
-            return PluginCommand::SetLightState(LightCommand {
-                signal: Some(Signal {
-                    duration_ms: signal_ms(&payload).unwrap_or(5_000),
-                    colors: xy_list(payload.get("colors")),
-                    kind,
+            return match signal_of(&payload) {
+                Ok(signal) => PluginCommand::SetLightState(LightCommand {
+                    signal: Some(signal),
+                    ..Default::default()
                 }),
-                ..Default::default()
-            });
+                Err(why) => PluginCommand::Invalid(why),
+            };
         }
         if action == "identify" {
             let light = LightCommand {
@@ -622,6 +664,47 @@ mod tests {
             3_000
         );
         assert_eq!(secs(json!({ "action": "signal" })), 5_000);
+    }
+
+    /// A colour flash goes out with its colours, and one Hue would refuse
+    /// for the wrong number of them is refused here, in words.
+    #[test]
+    fn a_colour_signal_carries_the_colours_it_needs() {
+        let colors = |p: Value| match parse_homecore_command(p) {
+            PluginCommand::SetLightState(LightCommand {
+                signal: Some(s), ..
+            }) => Ok(s.colors),
+            PluginCommand::Invalid(why) => Err(why),
+            other => panic!("expected a signal, got {other:?}"),
+        };
+        let red = json!({ "x": 0.7, "y": 0.3 });
+        let blue = json!({ "x": 0.15, "y": 0.06 });
+        assert_eq!(
+            colors(json!({ "action": "signal", "kind": "on_off_color", "color": red })),
+            Ok(vec![(0.7, 0.3)])
+        );
+        assert_eq!(
+            colors(json!({ "action": "signal", "kind": "alternating",
+                           "color": red, "second_color": blue })),
+            Ok(vec![(0.7, 0.3), (0.15, 0.06)])
+        );
+        assert_eq!(
+            colors(json!({ "action": "signal", "kind": "alternating", "colors": [red, blue] })),
+            Ok(vec![(0.7, 0.3), (0.15, 0.06)])
+        );
+        // A plain blink sends no colour even if one came with it.
+        assert_eq!(
+            colors(json!({ "action": "signal", "kind": "on_off", "color": red })),
+            Ok(vec![])
+        );
+        for bad in [
+            json!({ "action": "signal", "kind": "on_off_color" }),
+            json!({ "action": "signal", "kind": "on_off_color", "colors": [red, blue] }),
+            json!({ "action": "signal", "kind": "alternating", "color": red }),
+            json!({ "action": "signal", "kind": "strobe" }),
+        ] {
+            assert!(colors(bad.clone()).is_err(), "{bad}");
+        }
     }
 
     /// A command this plugin does not understand — an action it does not
