@@ -721,6 +721,10 @@ pub async fn command_device(
             )
         }
     };
+    // A device action its plugin keeps for admins (installing firmware).
+    if let Err(no) = crate::device_action_roles::may_command(&s, &claims, &id, &body).await {
+        return no;
+    }
     // The id the command, the state change it causes and anything that
     // follows from it carry in the event log, so a caller can follow it.
     let correlation_id = Uuid::new_v4().to_string();
@@ -3202,7 +3206,7 @@ pub(crate) async fn announce_rules(s: &AppState, ids: &[Uuid]) {
 
 pub async fn create_automation(
     State(s): State<AppState>,
-    _: AutomationsWrite,
+    AutomationsWrite(claims): AutomationsWrite,
     Json(mut body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
     // Server is always authoritative on ID for new rules.  Inject a fresh
@@ -3247,6 +3251,9 @@ pub async fn create_automation(
                 .into_response();
         }
     };
+    if let Err(no) = crate::device_action_roles::may_save_rule(&s, &claims, &compiled_rule).await {
+        return no.into_response();
+    }
 
     // Write file first — if this fails the in-memory state is unchanged.
     if let Some(fs) = &s.rule_file_store {
@@ -3432,7 +3439,7 @@ pub async fn get_automation_ron(
 
 pub async fn update_automation(
     State(s): State<AppState>,
-    _: AutomationsWrite,
+    AutomationsWrite(claims): AutomationsWrite,
     RuleId(id): RuleId,
     Json(mut body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
@@ -3506,6 +3513,9 @@ pub async fn update_automation(
                 .into_response();
         }
     };
+    if let Err(no) = crate::device_action_roles::may_save_rule(&s, &claims, &compiled_rule).await {
+        return no.into_response();
+    }
 
     let Some(source_rh) = &s.source_rules_handle else {
         return (
@@ -3678,7 +3688,7 @@ pub async fn list_scenes(State(s): State<AppState>, _: ScenesRead) -> impl IntoR
 
 pub async fn create_scene(
     State(s): State<AppState>,
-    _: ScenesWrite,
+    ScenesWrite(claims): ScenesWrite,
     Json(body): Json<SceneUpsertBody>,
 ) -> impl IntoResponse {
     if let Some(bad) = not_device_ids(body.states.keys()) {
@@ -3689,6 +3699,9 @@ pub async fn create_scene(
         name: body.name,
         states: body.states,
     };
+    if let Err(no) = crate::device_action_roles::may_save_scene(&s, &claims, &scene).await {
+        return no;
+    }
     match s.store.upsert_scene(&scene).await {
         Ok(_) => (StatusCode::CREATED, Json(json!(scene))),
         Err(e) => (
@@ -3720,7 +3733,7 @@ pub async fn get_scene(
 
 pub async fn update_scene(
     State(s): State<AppState>,
-    _: ScenesWrite,
+    ScenesWrite(claims): ScenesWrite,
     Path(id): Path<Uuid>,
     Json(body): Json<SceneUpsertBody>,
 ) -> impl IntoResponse {
@@ -3732,6 +3745,9 @@ pub async fn update_scene(
         name: body.name,
         states: body.states,
     };
+    if let Err(no) = crate::device_action_roles::may_save_scene(&s, &claims, &scene).await {
+        return no.into_response();
+    }
 
     match s.store.upsert_scene(&scene).await {
         Ok(_) => (StatusCode::OK, Json(json!(scene))).into_response(),
@@ -3765,7 +3781,7 @@ pub async fn delete_scene(
 
 pub async fn activate_scene(
     State(s): State<AppState>,
-    crate::auth_middleware::ScenesRun(_claims): crate::auth_middleware::ScenesRun,
+    crate::auth_middleware::ScenesRun(claims): crate::auth_middleware::ScenesRun,
     Path(id): Path<Uuid>,
 ) -> impl IntoResponse {
     let scene = match s.store.get_scene(id).await {
@@ -3783,6 +3799,10 @@ pub async fn activate_scene(
             );
         }
     };
+    // A scene saved before its device's action was kept for admins.
+    if let Err(no) = crate::device_action_roles::may_activate_scene(&s, &claims, &scene).await {
+        return no;
+    }
 
     if let Some(ph) = &s.publish {
         if let Err(e) = ph.wait_connected().await {
@@ -3837,9 +3857,15 @@ pub async fn export_scenes(State(s): State<AppState>, _: ScenesRead) -> impl Int
 /// Returns `{ imported: N }`.
 pub async fn import_scenes(
     State(s): State<AppState>,
-    _: ScenesWrite,
+    ScenesWrite(claims): ScenesWrite,
     Json(scenes): Json<Vec<hc_types::rule::Scene>>,
 ) -> impl IntoResponse {
+    // All or none: judged before any is stored.
+    for scene in &scenes {
+        if let Err(no) = crate::device_action_roles::may_save_scene(&s, &claims, scene).await {
+            return no.into_response();
+        }
+    }
     let mut count = 0usize;
     for mut scene in scenes {
         scene.id = Uuid::new_v4();
@@ -4709,7 +4735,7 @@ pub async fn export_automations(
 /// Accepts a JSON array of rules; assigns fresh UUIDs and writes each as a RON file.
 pub async fn import_automations(
     State(s): State<AppState>,
-    _: AutomationsWrite,
+    AutomationsWrite(claims): AutomationsWrite,
     Json(rules): Json<Vec<Rule>>,
 ) -> impl IntoResponse {
     if s.source_rules_handle.is_none() {
@@ -4771,6 +4797,13 @@ pub async fn import_automations(
                 "imported": 0,
             })),
         );
+    }
+
+    // Nothing imported that its importer may not save.
+    for (_, compiled) in &prepared {
+        if let Err(no) = crate::device_action_roles::may_save_rule(&s, &claims, compiled).await {
+            return no;
+        }
     }
 
     // ── Phase 2: commit to disk, rolling back on failure ─────────────────
@@ -8090,7 +8123,7 @@ pub async fn automation_history(
 /// Returns `201 Created` with the new rule body.
 pub async fn clone_automation(
     State(s): State<AppState>,
-    _: AutomationsWrite,
+    AutomationsWrite(claims): AutomationsWrite,
     RuleId(id): RuleId,
 ) -> impl IntoResponse {
     let Some(source_rh) = &s.source_rules_handle else {
@@ -8120,6 +8153,12 @@ pub async fn clone_automation(
     cloned.name = format!("Copy of {}", original.name);
     cloned.enabled = false; // disabled until operator reviews
     cloned.error = None;
+    // A copy is the copier's to enable: they must be one who may save it.
+    if let Ok(compiled) = rule_resolver::compile_rule_for_store(&s.store, &cloned).await {
+        if let Err(no) = crate::device_action_roles::may_save_rule(&s, &claims, &compiled).await {
+            return no.into_response();
+        }
+    }
 
     if let Some(fs) = &s.rule_file_store {
         if let Err(e) = fs.write_rule(&cloned) {

@@ -32,6 +32,7 @@ pub mod broker_handlers;
 pub mod change_audit;
 mod config_secrets;
 pub mod config_writer;
+mod device_action_roles;
 pub mod diagnostics;
 pub mod display_handlers;
 pub mod event_access;

@@ -846,6 +846,8 @@ paths:
               on: true
               brightness_pct: 70
       responses:
+        "403":
+          $ref: "#/components/responses/DeviceActionForAdmins"
         "400":
           $ref: "#/components/responses/InvalidDeviceId"
         "202":
@@ -1168,6 +1170,8 @@ paths:
             schema:
               $ref: "#/components/schemas/RuleCreate"
       responses:
+        "403":
+          $ref: "#/components/responses/DeviceActionForAdmins"
         "201":
           description: Created rule with server-assigned UUID
           content:
@@ -1312,6 +1316,8 @@ paths:
               items:
                 $ref: "#/components/schemas/Rule"
       responses:
+        "403":
+          $ref: "#/components/responses/DeviceActionForAdmins"
         "201":
           description: All rules imported
           content:
@@ -1438,6 +1444,8 @@ paths:
             schema:
               $ref: "#/components/schemas/RuleCreate"
       responses:
+        "403":
+          $ref: "#/components/responses/DeviceActionForAdmins"
         "200":
           description: Updated rule
           content:
@@ -1795,6 +1803,8 @@ paths:
             schema:
               $ref: "#/components/schemas/SceneCreate"
       responses:
+        "403":
+          $ref: "#/components/responses/DeviceActionForAdmins"
         "400":
           description: "A key of `states` is not a device id (`<instance>.<local id>`); `invalid_device_ids` lists them"
         "201":
@@ -1837,6 +1847,8 @@ paths:
             schema:
               $ref: "#/components/schemas/SceneCreate"
       responses:
+        "403":
+          $ref: "#/components/responses/DeviceActionForAdmins"
         "400":
           description: "A key of `states` is not a device id (`<instance>.<local id>`); `invalid_device_ids` lists them"
         "200":
@@ -1874,6 +1886,8 @@ paths:
       parameters:
         - $ref: "#/components/parameters/SceneId"
       responses:
+        "403":
+          $ref: "#/components/responses/DeviceActionForAdmins"
         "200":
           description: Scene activated
           content:
@@ -2595,7 +2609,7 @@ paths:
         "200":
           description: The plugin action's reply, as `POST /plugins/{id}/command` gives it
         "403":
-          description: A plugin action, and no `plugins:write`
+          $ref: "#/components/responses/DeviceActionForAdmins"
         "404":
           description: No such alert is active — it may have cleared
         "409":
@@ -4802,7 +4816,7 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
-          $ref: "#/components/responses/Forbidden"
+          $ref: "#/components/responses/DeviceActionForAdmins"
         "400":
           $ref: "#/components/responses/InvalidAutomationId"
         "404":
@@ -5285,7 +5299,7 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
-          $ref: "#/components/responses/Forbidden"
+          $ref: "#/components/responses/DeviceActionForAdmins"
         "422":
           description: Body is not a valid array of scenes
           content:
@@ -10492,6 +10506,26 @@ components:
       description: Plugin identifier (e.g. `plugin.zigbee`)
 
   responses:
+    DeviceActionForAdmins:
+      description: |
+        Refused. The caller lacks the scope the operation needs; or the
+        request would run a device action whose plugin declares
+        `requires_role: admin` (installing firmware), and the caller is not an
+        admin. That covers sending it now (a device command, a scene, an
+        alert's button, where the alert's own button may also be a plugin
+        action needing `plugins:write`) and saving a rule or scene that holds
+        one. `requires_role` is then `admin`. Added in core 0.3.9.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error:
+                type: string
+              requires_role:
+                type: string
+                enum: [admin]
     Unauthorized:
       description: Missing or invalid Bearer token
       content:
