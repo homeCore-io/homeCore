@@ -931,6 +931,18 @@ impl HueApiClient {
                 });
 
                 let mut attributes = self.extract_aux_attributes(resource_type, item);
+                if resource_type == "contact" {
+                    // A contact sensor's tamper switch is its own resource,
+                    // a service of the same device.
+                    if let (Some(v), Some(obj)) = (
+                        owner
+                            .and_then(|o| r.service_of(o, "tamper"))
+                            .and_then(tampered_from_reports),
+                        attributes.as_object_mut(),
+                    ) {
+                        obj.insert("tampered".to_string(), json!(v));
+                    }
+                }
                 if resource_type == "button" {
                     if let (Some(owner), Some(obj)) =
                         (buttons.get(owner_rid), attributes.as_object_mut())
@@ -1334,7 +1346,7 @@ impl HueApiClient {
                 {
                     out.insert("motion".to_string(), json!(v));
                 }
-                if let Some(v) = item.get("motion_valid").and_then(|v| v.as_bool()) {
+                if let Some(v) = motion_valid(item) {
                     out.insert("motion_valid".to_string(), json!(v));
                 }
                 if let Some(v) = item.get("enabled").and_then(|v| v.as_bool()) {
@@ -1373,9 +1385,8 @@ impl HueApiClient {
                 {
                     out.insert("open".to_string(), json!(open_from_contact_report(v)));
                 }
-                if let Some(v) = item.get("tampered").and_then(|v| v.as_bool()) {
-                    out.insert("tampered".to_string(), json!(v));
-                }
+                // `tampered` is not here: CLIP v2 reports it on the device's
+                // `tamper` service, which `aux_devices` folds in.
                 if let Some(v) = item.get("enabled").and_then(|v| v.as_bool()) {
                     out.insert("enabled".to_string(), json!(v));
                 }
@@ -1632,6 +1643,28 @@ fn refusal_in(body: &str) -> Option<String> {
 /// halves touch (closed) and `no_contact` when they part (open).
 pub(crate) fn open_from_contact_report(state: &str) -> bool {
     state != "contact"
+}
+
+/// Whether a motion reading can be trusted. CLIP v2 has it inside the
+/// `motion` object (`motion.motion_valid`); the top-level spelling is taken
+/// if that is all there is.
+pub(crate) fn motion_valid(item: &serde_json::Value) -> Option<bool> {
+    item.get("motion")
+        .and_then(|m| m.get("motion_valid"))
+        .or_else(|| item.get("motion_valid"))
+        .and_then(|v| v.as_bool())
+}
+
+/// Whether a `tamper` resource says its device is tampered with: one of its
+/// `tamper_reports[]` (one per source, e.g. the battery door) reads
+/// `tampered`. `None` when it reports nothing.
+pub(crate) fn tampered_from_reports(tamper: &serde_json::Value) -> Option<bool> {
+    let reports = tamper.get("tamper_reports")?.as_array()?;
+    let states: Vec<&str> = reports
+        .iter()
+        .filter_map(|r| r.get("state")?.as_str())
+        .collect();
+    (!states.is_empty()).then(|| states.contains(&"tampered"))
 }
 
 /// A temperature sensor's reading as published: `temperature` in °C — Hue
@@ -2460,5 +2493,63 @@ mod tests {
         assert_eq!(l.light_rid, "L-1");
         assert_eq!(l.mirek, Some(400));
         assert_eq!(scenes[0].active, Some(true));
+    }
+
+    /// CLIP v2 nests `motion_valid` in `motion`; the top-level spelling is
+    /// a fallback.
+    #[test]
+    fn motion_valid_is_read_where_v2_puts_it() {
+        let client = test_client();
+        let nested = json!({ "motion": { "motion": true, "motion_valid": false } });
+        let out = client.extract_aux_attributes("motion", &nested);
+        assert_eq!(
+            out.get("motion_valid").and_then(Value::as_bool),
+            Some(false)
+        );
+        let top = json!({ "motion": { "motion": true }, "motion_valid": true });
+        let out = client.extract_aux_attributes("motion", &top);
+        assert_eq!(out.get("motion_valid").and_then(Value::as_bool), Some(true));
+        let both = json!({ "motion": { "motion_valid": true }, "motion_valid": false });
+        assert_eq!(motion_valid(&both), Some(true));
+    }
+
+    /// A contact sensor's tamper switch is the device's `tamper` service.
+    #[test]
+    fn a_contact_sensor_reads_tamper_from_its_tamper_resource() {
+        let client = test_client();
+        let body = |state: &str| {
+            json!({ "errors": [], "data": [
+                { "id": "d1", "type": "device", "metadata": { "name": "Door" },
+                  "services": [ { "rid": "c1", "rtype": "contact" },
+                                { "rid": "t1", "rtype": "tamper" } ] },
+                { "id": "c1", "type": "contact", "owner": { "rid": "d1", "rtype": "device" },
+                  "enabled": true,
+                  "contact_report": { "state": "contact", "changed": "2026-01-01T00:00:00Z" } },
+                { "id": "t1", "type": "tamper", "owner": { "rid": "d1", "rtype": "device" },
+                  "tamper_reports": [ { "source": "battery_door", "state": state,
+                                        "changed": "2026-01-01T00:00:00Z" } ] }
+            ]})
+        };
+        for (state, want) in [("tampered", true), ("not_tampered", false)] {
+            let r = Resources::from_body(&body(state));
+            let contact = client
+                .aux_devices(&r)
+                .into_iter()
+                .find(|a| a.resource_type == "contact")
+                .expect("the contact sensor");
+            assert_eq!(contact.attributes["tampered"], json!(want), "{state}");
+            assert_eq!(contact.attributes["open"], json!(false));
+        }
+        // No tamper resource, no attribute; the contact's own field is not v2.
+        let r = Resources::from_body(&json!({ "errors": [], "data": [
+            { "id": "c1", "type": "contact", "tampered": true,
+              "contact_report": { "state": "no_contact" } }
+        ]}));
+        let contact = &client.aux_devices(&r)[0];
+        assert!(contact.attributes.get("tampered").is_none());
+        assert_eq!(
+            tampered_from_reports(&json!({ "tamper_reports": [] })),
+            None
+        );
     }
 }
