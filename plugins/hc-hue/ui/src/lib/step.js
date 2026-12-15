@@ -1,6 +1,6 @@
 // The automation step on Hue devices, in words and as homeCore keeps it.
 // Pure, so the editor's sentence and the form agree, and tests can say so.
-import { effectName, fadeWords } from './hue.js';
+import { effectName, fadeWords, hexToXy } from './hue.js';
 
 const LOOK_KEYS = new Set(['on', 'brightness_pct', 'brightness_step', 'color_temp', 'color_xy', 'effect', 'transition_ms']);
 
@@ -109,6 +109,28 @@ export function flashKinds(device) {
 	const own = device?.device_type === 'light' ? device.attributes?.signal_values : undefined;
 	if (device?.device_type !== 'light') return SIGNAL_KINDS;
 	return Array.isArray(own) ? SIGNAL_KINDS.filter((k) => own.includes(k)) : [];
+}
+
+/** What a look can set on `targets` (the step's devices): `white` when one
+ * of them takes a colour temperature (`supports_color_temp`), `colour` when
+ * one takes a colour (`supports_color_xy`); a room or zone says the same of
+ * its lights. Before the devices are known, both, so a step is not shown
+ * shorter than it is. */
+export function looksOf(targets) {
+	const known = (targets ?? []).filter(Boolean);
+	if (!known.length) return { white: true, colour: true };
+	return {
+		white: known.some((d) => d.attributes?.supports_color_temp === true),
+		colour: known.some((d) => d.attributes?.supports_color_xy === true)
+	};
+}
+
+/** A new look for devices that can take `looks`: a warm white, else the
+ * wheel's orange, else on at a brightness. */
+export function firstLook(looks) {
+	if (looks.white) return { on: true, color_temp: 2700, transition_ms: 2000 };
+	if (looks.colour) return { on: true, color_xy: hexToXy('#ff8a3d'), transition_ms: 2000 };
+	return { on: true, brightness_pct: 100, transition_ms: 2000 };
 }
 
 /** The step as homeCore keeps it: one SetDeviceState, or a Parallel of

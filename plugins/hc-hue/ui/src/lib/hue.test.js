@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { batteryLow, refreshProblem, runStreaming, stepScenes } from './hue.js';
+import { batteryLow, colourName, configuredBridge, refreshProblem, runStreaming, stepScenes, wheelKey } from './hue.js';
 
 describe('a streaming action', () => {
 	const streaming = (end, events = []) => ({
@@ -64,5 +64,56 @@ describe('the scenes a step offers', () => {
 	});
 	it('gives a room every plain scene, never a smart one', () => {
 		expect(stepScenes(all, 'group', 'room')).toEqual([relax, read]);
+	});
+});
+
+describe('the colour wheel by keyboard', () => {
+	it('turns the hue with ←/→, round the circle', () => {
+		expect(wheelKey({ h: 0, s: 0.5 }, 'ArrowRight')).toEqual({ h: 5, s: 0.5 });
+		expect(wheelKey({ h: 0, s: 0.5 }, 'ArrowLeft')).toEqual({ h: 355, s: 0.5 });
+		expect(wheelKey({ h: 350, s: 0.5 }, 'ArrowRight', true)).toEqual({ h: 20, s: 0.5 });
+	});
+
+	it('moves the saturation with ↑/↓, within 0 and 1', () => {
+		expect(wheelKey({ h: 90, s: 0.5 }, 'ArrowUp')).toEqual({ h: 90, s: 0.55 });
+		expect(wheelKey({ h: 90, s: 0.98 }, 'ArrowUp')).toEqual({ h: 90, s: 1 });
+		expect(wheelKey({ h: 90, s: 0.02 }, 'ArrowDown')).toEqual({ h: 90, s: 0 });
+		expect(wheelKey({ h: 90, s: 0.5 }, 'PageDown')).toEqual({ h: 90, s: 0.3 });
+	});
+
+	it('goes to the hue’s ends with Home and End, and leaves other keys', () => {
+		expect(wheelKey({ h: 200, s: 0.7 }, 'Home')).toEqual({ h: 0, s: 0.7 });
+		expect(wheelKey({ h: 200, s: 0.7 }, 'End')).toEqual({ h: 355, s: 0.7 });
+		expect(wheelKey({ h: 200, s: 0.7 }, 'Tab')).toBe(null);
+		expect(wheelKey({ h: 200, s: 0.7 }, 'Enter')).toBe(null);
+	});
+
+	it('names a colour for a screen reader', () => {
+		expect(colourName('#ff0000')).toBe('red');
+		expect(colourName('#ff8a3d')).toBe('orange');
+		expect(colourName('#3e7bfa')).toBe('blue');
+		expect(colourName('#ffffff')).toBe('white');
+		expect(colourName('#ffd0d0')).toBe('pale red');
+	});
+});
+
+describe('a bridge in the plugin’s settings', () => {
+	const list = [
+		{ name: 'Up', bridge_id: 'ecb5fafffe0a1b2c', host: '10.0.0.5' },
+		{ name: 'Far', bridge_id: '', host: '192.168.7.2' }
+	];
+
+	it('is found by its id, whatever the case', () => {
+		expect(configuredBridge(list, { bridge_id: 'ECB5FAFFFE0A1B2C', host: '10.0.0.99' })).toBe(0);
+	});
+
+	it('else by its address', () => {
+		expect(configuredBridge(list, { bridge_id: '001788fffe000000', host: '192.168.7.2' })).toBe(1);
+	});
+
+	it('is not found when neither matches, or there is no list', () => {
+		expect(configuredBridge(list, { bridge_id: '001788fffe000000', host: '10.0.0.6' })).toBe(-1);
+		expect(configuredBridge(undefined, { bridge_id: 'ecb5fafffe0a1b2c' })).toBe(-1);
+		expect(configuredBridge([{ bridge_id: '', host: '' }], { bridge_id: '', host: '' })).toBe(-1);
 	});
 });

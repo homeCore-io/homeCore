@@ -9,7 +9,7 @@
      tap, and all their lights off. Set up in its settings. -->
 <script>
 	import Scenes from './lib/SceneTiles.svelte';
-	import { adopt, groupsOf, offTargets, pickedScenes, runningIn, scenesOf } from './lib/hue.js';
+	import { adopt, cardRooms, groupsOf, offTargets, pickedScenes, runningIn, scenesOf } from './lib/hue.js';
 
 	let { host: hc, form = 'large', config = {} } = $props();
 	const me = $host();
@@ -19,9 +19,7 @@
 	$effect(() => hc?.devices.subscribe((list) => (devices = list)));
 
 	const groups = $derived(groupsOf(devices));
-	const chosen = $derived(
-		Array.isArray(config?.rooms) && config.rooms.length ? groups.filter((g) => config.rooms.includes(g.rid)) : groups.slice(0, 1)
-	);
+	const chosen = $derived(cardRooms(config, groups));
 	let only = $state(null);
 	// A room picked here that the card's settings no longer have (or the
 	// only one left, or a smaller card, where no chips show) is let go, so

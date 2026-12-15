@@ -5,7 +5,7 @@
      settings. -->
 <script>
 	import Pair from './lib/Pair.svelte';
-	import { adopt, batteryLow, num, refreshProblem, runStreaming } from './lib/hue.js';
+	import { adopt, batteryLow, configuredBridge, num, refreshProblem, runStreaming } from './lib/hue.js';
 
 	let { host: hc } = $props();
 	const me = $host();
@@ -94,17 +94,39 @@
 		delete refreshingBridges[id];
 	}
 
+	// A bridge being removed: its button says so and takes no second click
+	// (a second run found the bridge already gone and said it failed).
+	let removing = $state({});
 	async function remove(b) {
-		const ok = await hc.ui.confirm({
-			title: `Remove ${hc.devices.label(b)}?`,
-			body: 'Its lights, rooms, scenes and sensors leave homeCore. Automations that use them stop working. You can add the bridge again later.',
-			go: 'Remove',
-			danger: true
-		});
-		if (!ok) return;
-		error = '';
-		const r = await runStreaming(hc, 'unpair_bridge', { bridge_id: b.attributes.bridge_id });
-		if (!r.ok) error = `Could not remove ${hc.devices.label(b)}: ${r.error}`;
+		const id = b.device_id;
+		if (removing[id]) return;
+		removing[id] = true;
+		try {
+			const ok = await hc.ui.confirm({
+				title: `Remove ${hc.devices.label(b)}?`,
+				body: 'Its lights, rooms, scenes and sensors leave homeCore. Automations that use them stop working. You can add the bridge again later.',
+				go: 'Remove',
+				danger: true
+			});
+			if (!ok) return;
+			error = '';
+			const name = hc.devices.label(b);
+			const r = await runStreaming(hc, 'unpair_bridge', { bridge_id: b.attributes.bridge_id });
+			if (!r.ok) {
+				error = `Could not remove ${name}: ${r.error}`;
+				return;
+			}
+			// The plugin forgets the bridge and its key; the settings are
+			// homeCore's, and a bridge listed in them is connected to again at
+			// the next start. The page can write a section's fields
+			// (`host.config.patch`) but not the `[[bridges]]` list, so it says
+			// where to take it out.
+			if (configuredBridge(config?.bridges, b.attributes) >= 0)
+				error = `${name} is removed, but it is still listed under Static bridges in the plugin's settings, and comes back when the plugin restarts. Take it out there.`;
+			void load();
+		} finally {
+			delete removing[id];
+		}
 	}
 
 	// A new address: the plugin checks it answers as the same bridge, keeps
@@ -210,7 +232,9 @@
 									<button class="hc-pill" disabled={!!refreshingBridges[b.device_id]} onclick={() => refreshBridge(b)}
 										>{refreshingBridges[b.device_id] ? 'Refreshing…' : 'Refresh'}</button
 									>
-									{#if admin}<button class="hc-pill danger" onclick={() => remove(b)}>Remove</button>{/if}
+									{#if admin}<button class="hc-pill danger" disabled={!!removing[b.device_id]} onclick={() => remove(b)}
+										>{removing[b.device_id] ? 'Removing…' : 'Remove'}</button
+									>{/if}
 								</td>
 							</tr>
 							{#if bridgeErrors[b.device_id]}

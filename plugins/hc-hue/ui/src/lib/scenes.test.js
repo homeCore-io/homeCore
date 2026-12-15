@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ago, motionToday, offTargets, pickedScenes, toggleScene, whiteNow } from './hue.js';
+import { ago, cardRooms, lastPresses, motionToday, offTargets, pickedScenes, toggleScene, whiteNow } from './hue.js';
 
 const light = (id, room_rid, on = true) => ({ device_id: id, device_type: 'light', attributes: { room_rid, on } });
 
@@ -102,5 +102,50 @@ describe('a white light’s state', () => {
 		expect(whiteNow({ color_temp: 0 })).toBe('white');
 		expect(whiteNow({})).toBe('white');
 		expect(whiteNow(undefined)).toBe('white');
+	});
+});
+
+describe('the rooms a scenes card shows', () => {
+	const groups = [
+		{ rid: 'kitchen', name: 'Kitchen', kind: 'room' },
+		{ rid: 'lounge', name: 'Lounge', kind: 'room' }
+	];
+
+	it('are the ones its settings chose', () => {
+		expect(cardRooms({ rooms: ['lounge'] }, groups).map((g) => g.rid)).toEqual(['lounge']);
+	});
+
+	it('are the first when none is chosen, for the card and its settings alike', () => {
+		expect(cardRooms({ rooms: [] }, groups).map((g) => g.rid)).toEqual(['kitchen']);
+		expect(cardRooms({}, groups).map((g) => g.rid)).toEqual(['kitchen']);
+		expect(cardRooms(undefined, [])).toEqual([]);
+	});
+});
+
+describe('a remote’s last presses', () => {
+	const buttons = ['On', 'Brighter', 'Dimmer', 'Off'];
+
+	it('takes each button’s newest press from history and live', () => {
+		const history = [
+			{ at: '2026-12-15T08:00:00Z', value: 'On pressed' },
+			{ at: '2026-12-15T08:05:00Z', value: 'Brighter held' }
+		];
+		const live = [
+			{ at: '2026-12-15T09:00:00Z', value: 'On long pressed' },
+			{ at: '2026-12-15T09:01:00Z', value: 'Dimmer pressed' }
+		];
+		expect(lastPresses(buttons, history, live)).toEqual({
+			On: { at: '2026-12-15T09:00:00Z', how: 'long pressed' },
+			Brighter: { at: '2026-12-15T08:05:00Z', how: 'held' },
+			Dimmer: { at: '2026-12-15T09:01:00Z', how: 'pressed' }
+		});
+	});
+
+	it('does not count a down, or a press of no button it has', () => {
+		const live = [
+			{ at: '2026-12-15T09:00:00Z', value: 'Off down' },
+			{ at: '2026-12-15T09:00:01Z', value: 'Button 9 pressed' }
+		];
+		expect(lastPresses(buttons, [], live)).toEqual({});
 	});
 });

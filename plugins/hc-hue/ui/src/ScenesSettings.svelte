@@ -8,7 +8,7 @@
 <!-- "Hue scenes" settings: what it is called, which rooms, which of their
      scenes, and whether it has an All off. -->
 <script>
-	import { adopt, groupsOf, paletteOf, pickedScenes, scenesOf, toggleScene } from './lib/hue.js';
+	import { adopt, cardRooms, groupsOf, paletteOf, pickedScenes, scenesOf, toggleScene } from './lib/hue.js';
 
 	let { host: hc, config = {} } = $props();
 	const me = $host();
@@ -26,7 +26,9 @@
 		draft = next;
 		me.dispatchEvent(new CustomEvent('change', { detail: { config: next } }));
 	}
-	const rooms = $derived(cfg.rooms ?? []);
+	// The rooms the card shows: with none chosen yet, the one it falls back
+	// to, so the settings start from what is on the card.
+	const rooms = $derived(cardRooms(cfg, groups).map((g) => g.rid));
 	const toggleRoom = (rid) =>
 		save({ ...cfg, rooms: rooms.includes(rid) ? rooms.filter((r) => r !== rid) : [...rooms, rid] });
 	const offered = $derived(rooms.flatMap((rid) => scenesOf(devices, rid)));

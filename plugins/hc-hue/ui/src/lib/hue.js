@@ -77,6 +77,57 @@ export function hexToHs(hex) {
 	return { h: (h * 60 + 360) % 360, s: max ? d / max : 0 };
 }
 
+/** A colour in a word or two, for a screen reader: "orange", "pale blue",
+ * "white". */
+const HUE_WORDS = [
+	[15, 'red'],
+	[45, 'orange'],
+	[70, 'yellow'],
+	[160, 'green'],
+	[200, 'cyan'],
+	[255, 'blue'],
+	[290, 'purple'],
+	[335, 'pink'],
+	[360, 'red']
+];
+export function colourName(hex) {
+	const { h, s } = hexToHs(hex);
+	if (s < 0.1) return 'white';
+	const word = HUE_WORDS.find(([max]) => h < max)[1];
+	return s < 0.4 ? `pale ${word}` : word;
+}
+
+/** The wheel's keys: ←/→ turn the hue, ↑/↓ the saturation (Shift for big
+ * steps, Page Up and Down too), Home and End the hue's ends. `null` for a
+ * key it leaves alone. */
+export const WHEEL_STEP = { h: 5, s: 0.05, bigH: 30, bigS: 0.2 };
+export function wheelKey(hs, key, big = false) {
+	const dh = big ? WHEEL_STEP.bigH : WHEEL_STEP.h;
+	const ds = big ? WHEEL_STEP.bigS : WHEEL_STEP.s;
+	const turn = (d) => ({ h: (((hs.h + d) % 360) + 360) % 360, s: hs.s });
+	const reach = (d) => ({ h: hs.h, s: Math.round(clamp(hs.s + d, 0, 1) * 100) / 100 });
+	switch (key) {
+		case 'ArrowRight':
+			return turn(dh);
+		case 'ArrowLeft':
+			return turn(-dh);
+		case 'ArrowUp':
+			return reach(ds);
+		case 'ArrowDown':
+			return reach(-ds);
+		case 'PageUp':
+			return reach(WHEEL_STEP.bigS);
+		case 'PageDown':
+			return reach(-WHEEL_STEP.bigS);
+		case 'Home':
+			return { h: 0, s: hs.s };
+		case 'End':
+			return { h: 360 - dh, s: hs.s };
+		default:
+			return null;
+	}
+}
+
 /** A white of `kelvin` as a screen draws it. */
 export function kelvinToHex(kelvin) {
 	const t = clamp(kelvin, 1000, 40000) / 100;
@@ -260,6 +311,28 @@ export function offTargets(devices, rids, rooms = []) {
 }
 
 /**
+ * The rooms and zones a "Hue scenes" card shows, of `groups` (`groupsOf`):
+ * the ones its settings chose, else the first, so a new card shows
+ * something. Its settings start from the same, so they say what it shows.
+ */
+export const cardRooms = (config, groups) =>
+	Array.isArray(config?.rooms) && config.rooms.length ? groups.filter((g) => config.rooms.includes(g.rid)) : groups.slice(0, 1);
+
+/**
+ * Where bridge `b` (its device's attributes) is in the plugin's settings'
+ * `bridges` list, or -1: by its id, whatever the case (Hue says it in
+ * capitals, the settings often in small letters), else by its address.
+ */
+export function configuredBridge(list, b) {
+	if (!Array.isArray(list)) return -1;
+	const id = String(b?.bridge_id ?? '').toLowerCase();
+	const host = String(b?.host ?? '').trim();
+	const byId = id ? list.findIndex((e) => String(e?.bridge_id ?? '').toLowerCase() === id) : -1;
+	if (byId >= 0) return byId;
+	return host ? list.findIndex((e) => String(e?.host ?? '').trim() === host) : -1;
+}
+
+/**
  * The scenes a "Hue scenes" card shows, from its settings: `null` for all
  * of its rooms' scenes, else the ones ticked — none at all included. A
  * list counts only with `pick` set; without it an empty list means all, as
@@ -296,4 +369,21 @@ export function motionToday(history, live, now = new Date()) {
 	const from = midnight.getTime();
 	const last = history.length ? Date.parse(history[history.length - 1].at) : -Infinity;
 	return [...history, ...live.filter((m) => Date.parse(m.at) > last + SAME_MOTION_MS)].filter((m) => Date.parse(m.at) >= from);
+}
+
+/**
+ * Each of a remote's `buttons`' last press, `{ at, how }` by its name: from
+ * the presses history gave when the panel opened and those seen live since
+ * (`{ at, value }`, the value as `last_press` says it: "Brighter held"). A
+ * button's "down" only starts a press, so it is not one.
+ */
+export function lastPresses(buttons, ...lists) {
+	const out = {};
+	for (const p of lists.flat()) {
+		const v = String(p?.value ?? '');
+		const b = buttons.find((name) => v.startsWith(`${name} `));
+		if (!b || v.endsWith(' down')) continue;
+		if (!out[b] || Date.parse(p.at) > Date.parse(out[b].at)) out[b] = { at: p.at, how: v.slice(b.length + 1) };
+	}
+	return out;
 }

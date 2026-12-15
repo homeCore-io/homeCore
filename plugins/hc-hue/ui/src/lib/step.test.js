@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { build, fitStep, flashKinds, isScene, kindOf, sceneNamer, sentence, SIGNAL_KINDS } from './step.js';
+import { build, firstLook, fitStep, flashKinds, isScene, kindOf, looksOf, sceneNamer, sentence, SIGNAL_KINDS } from './step.js';
 
 describe('the Hue step', () => {
 	it('knows what it can say, and leaves the rest', () => {
@@ -115,5 +115,38 @@ describe('the sentence of a scene device’s step', () => {
 		const s = sentence({ transition_ms: 2000 }, () => undefined, 'scene');
 		expect(s).not.toMatch(/off/);
 		expect(s).toMatch(/2 s/);
+	});
+});
+
+describe('the looks a step offers', () => {
+	const dev = (supports_color_temp, supports_color_xy, device_type = 'light') => ({
+		device_type,
+		attributes: { supports_color_temp, supports_color_xy }
+	});
+
+	it('offers whites and colours only to devices that take them', () => {
+		expect(looksOf([dev(true, true)])).toEqual({ white: true, colour: true });
+		expect(looksOf([dev(true, false)])).toEqual({ white: true, colour: false });
+		expect(looksOf([dev(false, true)])).toEqual({ white: false, colour: true });
+		expect(looksOf([dev(false, false)])).toEqual({ white: false, colour: false });
+	});
+
+	it('takes a room’s word for its lights, and any of several devices', () => {
+		expect(looksOf([dev(true, false, 'group')])).toEqual({ white: true, colour: false });
+		expect(looksOf([dev(false, false), dev(false, true)])).toEqual({ white: false, colour: true });
+	});
+
+	it('offers both before the devices are known', () => {
+		expect(looksOf([])).toEqual({ white: true, colour: true });
+		expect(looksOf([undefined])).toEqual({ white: true, colour: true });
+	});
+
+	it('starts a look the devices can take', () => {
+		expect(firstLook({ white: true, colour: true })).toEqual({ on: true, color_temp: 2700, transition_ms: 2000 });
+		const colour = firstLook({ white: false, colour: true });
+		expect(colour.color_temp).toBeUndefined();
+		expect(colour.color_xy).toEqual({ x: expect.any(Number), y: expect.any(Number) });
+		expect(kindOf(colour)).toBe('look');
+		expect(firstLook({ white: false, colour: false })).toEqual({ on: true, brightness_pct: 100, transition_ms: 2000 });
 	});
 });

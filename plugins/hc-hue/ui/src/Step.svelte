@@ -26,7 +26,7 @@
      scene, set a look, flash them and put them back, or on and off — each
      with a fade. -->
 <script module>
-	import { build, fitStep, flashKinds, isScene, kindOf, sceneNamer, sentence } from './lib/step.js';
+	import { build, firstLook, fitStep, flashKinds, isScene, kindOf, looksOf, sceneNamer, sentence } from './lib/step.js';
 </script>
 
 <script>
@@ -54,6 +54,10 @@
 
 	// What a light can flash; a room or zone reports none, so takes them all.
 	const flashes = $derived(flashKinds(first));
+	// Whites and colours, only where one of its devices takes them: a white
+	// offered to a colour-only light, or "A colour…" to a white one, saved a
+	// step the light refuses.
+	const looks = $derived(looksOf(deviceIds.map((id) => devices.find((d) => d.device_id === id))));
 
 	// The step being edited, kept here so quick changes build on each other.
 	// The app reuses this element and assigns another step or other devices;
@@ -88,7 +92,7 @@
 	function mode(k) {
 		if (k === kind) return;
 		if (k === 'scene') set(clean({ action: sceneAction, scene_id: type === 'scene' ? undefined : scenes[0]?.attributes.resource_id }));
-		else if (k === 'look') set({ on: true, color_temp: 2700, transition_ms: 2000 });
+		else if (k === 'look') set(firstLook(looks));
 		else if (k === 'flash') {
 			const how = flashes[0];
 			if (!how) set({ action: 'breathe' });
@@ -169,19 +173,23 @@
 	{:else if kind === 'look'}
 		<span class="hc-label">Look</span>
 		<span class="hc-row">
-			{#each WHITES as k (k)}
-				<button class="hc-pill" class:go={v.color_temp === k} onclick={() => set(clean({ ...v, on: true, color_temp: k, color_xy: undefined, effect: undefined }))}
-					><span class="dot" style:background={kelvinToHex(k)}></span>{k} K</button
+			{#if looks.white}
+				{#each WHITES as k (k)}
+					<button class="hc-pill" class:go={v.color_temp === k} onclick={() => set(clean({ ...v, on: true, color_temp: k, color_xy: undefined, effect: undefined }))}
+						><span class="dot" style:background={kelvinToHex(k)}></span>{k} K</button
+					>
+				{/each}
+			{/if}
+			{#if looks.colour}
+				<button class="hc-pill" class:go={!!v.color_xy} onclick={() => (wheel = !wheel)}
+					><span class="dot" style:background={lookColour ?? 'conic-gradient(#f00,#ff0,#0f0,#0ff,#00f,#f0f,#f00)'}></span>A colour…</button
 				>
-			{/each}
-			<button class="hc-pill" class:go={!!v.color_xy} onclick={() => (wheel = !wheel)}
-				><span class="dot" style:background={lookColour ?? 'conic-gradient(#f00,#ff0,#0f0,#0ff,#00f,#f0f,#f00)'}></span>A colour…</button
-			>
+			{/if}
 			<button class="hc-pill" class:go={!v.color_temp && !v.color_xy && !v.effect} onclick={() => set(clean({ ...v, color_temp: undefined, color_xy: undefined, effect: undefined }))}
 				>Leave the colour</button
 			>
 		</span>
-		{#if wheel}
+		{#if wheel && looks.colour}
 			<div class="hc-row">
 				<Wheel value={lookColour ?? '#ff8a3d'} size={180} onpick={(hex) => set(clean({ ...v, on: true, color_xy: hexToXy(hex), color_temp: undefined, effect: undefined }))} />
 				<span class="swatches">

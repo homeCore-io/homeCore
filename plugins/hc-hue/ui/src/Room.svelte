@@ -8,6 +8,7 @@
 <!-- A Hue room or zone's panel: its scenes, the whole room at once, and
      each of its lights. -->
 <script>
+	import { untrack } from 'svelte';
 	import Wheel from './lib/Wheel.svelte';
 	import Scenes from './lib/SceneTiles.svelte';
 	import { adopt, FADES, fadeWords, hexToXy, kelvinToHex, num, runningIn, scenesOf, swatchOf } from './lib/hue.js';
@@ -79,6 +80,23 @@
 	const all = (body) => send(deviceId, { ...body, transition_ms: fade });
 
 	let picking = $state(false);
+
+	// The app reuses this panel for another room: what was being typed,
+	// edited or said for the last one goes.
+	let shown;
+	$effect.pre(() => {
+		const id = deviceId;
+		untrack(() => {
+			if (shown !== undefined && id !== shown) {
+				error = '';
+				saving = false;
+				newName = '';
+				editing = false;
+				picking = false;
+			}
+			shown = id;
+		});
+	});
 	const kind = $derived(a.group_kind === 'zone' ? 'Hue zone' : 'Hue room');
 </script>
 
