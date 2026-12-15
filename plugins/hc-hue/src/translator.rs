@@ -60,20 +60,6 @@ pub fn command_result_patch(
     patch
 }
 
-pub fn command_result_patch_with_metrics(
-    operation: &str,
-    success: bool,
-    error: Option<&str>,
-    error_code: Option<&str>,
-    latency_ms: u128,
-    retry_count: u32,
-) -> Value {
-    let mut patch = command_result_patch(operation, success, error, error_code);
-    patch["last_command_latency_ms"] = json!(latency_ms);
-    patch["last_command_retry_count"] = json!(retry_count);
-    patch
-}
-
 /// All fields needed to build a `plugin_command_result` event payload.
 pub struct CommandResult<'a> {
     pub plugin_id: &'a str,

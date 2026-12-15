@@ -1,3 +1,4 @@
+use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 
 use super::models::{BridgeSnapshot, HueAuxDevice, HueGroupedLight, HueLight, HueScene};
@@ -68,6 +69,64 @@ pub struct AuxUpsertResult {
     pub previous_publish_device_id: Option<String>,
 }
 
+/// Reads of a bridge between two sends of everything, unchanged or not.
+const RESEND_EVERY_READS: u32 = 10;
+
+/// Merge partial `patch` into `into`, as homeCore would apply one after the
+/// other: a later value wins, and `_hc.remove` lists are kept in step (a key
+/// set after a removal is no longer removed, a key removed after being set
+/// is dropped from the values).
+pub fn merge_partial(into: &mut Map<String, Value>, patch: &Value) {
+    let Some(patch) = patch.as_object() else {
+        return;
+    };
+    let removing: Vec<String> = patch
+        .get("_hc")
+        .and_then(|h| h.get("remove"))
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    for (k, v) in patch {
+        if k == "_hc" {
+            continue;
+        }
+        into.insert(k.clone(), v.clone());
+        if let Some(list) = into
+            .get_mut("_hc")
+            .and_then(|h| h.get_mut("remove"))
+            .and_then(Value::as_array_mut)
+        {
+            list.retain(|r| r.as_str() != Some(k));
+        }
+    }
+    if removing.is_empty() {
+        return;
+    }
+    for k in &removing {
+        into.remove(k);
+    }
+    let hc = into
+        .entry("_hc")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Some(hc) = hc.as_object_mut() {
+        let list = hc
+            .entry("remove")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(list) = list.as_array_mut() {
+            for k in removing {
+                if !list.iter().any(|r| r.as_str() == Some(&k)) {
+                    list.push(Value::String(k));
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct HueRegistry {
     by_device_id: HashMap<String, BridgeSnapshot>,
@@ -78,6 +137,17 @@ pub struct HueRegistry {
     /// What else of each light its schema says (dimming, colour, flashes,
     /// speed, gradient size), so a change to any of it says the schema again.
     light_schema_said: HashMap<String, String>,
+    /// Each device's whole state as last published (hashed), and whether
+    /// it was last said online: a read that finds them the same sends
+    /// nothing. Any partial in between forgets the state, so the next full
+    /// state still goes out (homeCore replaces a state with a full one).
+    sent_state: HashMap<String, u64>,
+    sent_online: HashMap<String, bool>,
+    /// Reads of each bridge since everything of it was last sent in full.
+    reads_since_resend: HashMap<String, u32>,
+    /// The partials of one event message, by device: sent together at its
+    /// end, one message per device instead of one per item.
+    batch: Option<std::collections::BTreeMap<String, Map<String, Value>>>,
     lights_by_device_id: HashMap<String, RegisteredLight>,
     groups_by_device_id: HashMap<String, RegisteredGroup>,
     scenes_by_device_id: HashMap<String, RegisteredScene>,
@@ -220,6 +290,8 @@ impl HueRegistry {
     /// them again. Forgetting is always safe: the worst it costs is saying
     /// something once more.
     pub fn forget_said(&mut self, device_id: &str) {
+        self.sent_state.remove(device_id);
+        self.sent_online.remove(device_id);
         self.aux_schema_attrs.remove(device_id);
         self.alerts_said.remove(device_id);
         self.registered_as.remove(device_id);
@@ -598,6 +670,13 @@ impl HueRegistry {
         self.retired_cleared.insert(device_id.to_string())
     }
 
+    /// Whether `patch` is the command result last kept for `device_id`.
+    pub fn command_result_is(&self, device_id: &str, patch: &serde_json::Value) -> bool {
+        patch
+            .as_object()
+            .is_some_and(|p| self.command_results.get(device_id) == Some(p))
+    }
+
     /// Remember what a command published for `device_id` (see
     /// `command_results`).
     pub fn set_command_result(&mut self, device_id: &str, patch: &serde_json::Value) {
@@ -632,6 +711,8 @@ impl HueRegistry {
         self.aux_schema_attrs.clear();
         self.alerts_said.clear();
         self.retired_cleared.clear();
+        self.sent_state.clear();
+        self.sent_online.clear();
         self.republish
             .extend(bridge_ids.into_iter().map(str::to_ascii_lowercase));
     }
@@ -639,7 +720,81 @@ impl HueRegistry {
     /// A read of `bridge_id` starts: it republishes if asked to, or if the
     /// last one stopped partway.
     pub fn begin_read(&mut self, bridge_id: &str) {
-        self.republishing = self.republish.contains(&bridge_id.to_ascii_lowercase());
+        let key = bridge_id.to_ascii_lowercase();
+        self.republishing = self.republish.contains(&key);
+        // Every so often everything is sent again whatever was sent before:
+        // a safety net for a message lost on the way, at one read in ten.
+        let reads = self.reads_since_resend.entry(key).or_insert(0);
+        *reads += 1;
+        if *reads >= RESEND_EVERY_READS || self.republishing {
+            *reads = 0;
+            let bridge_device_id = crate::hue::ids::device_id(bridge_id, None);
+            let theirs = |id: &str| crate::hue::ids::belongs_to_bridge(id, &bridge_device_id);
+            self.sent_state.retain(|id, _| !theirs(id));
+            self.sent_online.retain(|id, _| !theirs(id));
+        }
+    }
+
+    /// Whether `state` is what was last published of `device_id`; if not,
+    /// it is noted as published now.
+    pub fn state_unchanged(&mut self, device_id: &str, state: &Value) -> bool {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        state.to_string().hash(&mut h);
+        let hash = h.finish();
+        if self.sent_state.get(device_id) == Some(&hash) {
+            return true;
+        }
+        self.sent_state.insert(device_id.to_string(), hash);
+        false
+    }
+
+    /// Something other than its whole state was published for `device_id`
+    /// (a partial), or a publish failed: its next full state goes out.
+    pub fn state_touched(&mut self, device_id: &str) {
+        self.sent_state.remove(device_id);
+    }
+
+    /// Whether `online` is what was last said of `device_id`; if not, it is
+    /// noted as said now.
+    pub fn online_unchanged(&mut self, device_id: &str, online: bool) -> bool {
+        if self.sent_online.get(device_id) == Some(&online) {
+            return true;
+        }
+        self.sent_online.insert(device_id.to_string(), online);
+        false
+    }
+
+    /// Forget whether `device_id` was said online (a publish failed).
+    pub fn online_touched(&mut self, device_id: &str) {
+        self.sent_online.remove(device_id);
+    }
+
+    /// Gather partials from here on, until [`take_batch`](Self::take_batch).
+    pub fn begin_batch(&mut self) {
+        self.batch = Some(Default::default());
+    }
+
+    /// Add `patch` to the gathered partials of `device_id`; false when no
+    /// batch is open (publish it now instead).
+    pub fn add_to_batch(&mut self, device_id: &str, patch: &Value) -> bool {
+        let Some(batch) = self.batch.as_mut() else {
+            return false;
+        };
+        let into = batch.entry(device_id.to_string()).or_default();
+        merge_partial(into, patch);
+        true
+    }
+
+    /// The gathered partials of one device, taken out to publish now (its
+    /// availability is about to be said, which they must come before).
+    pub fn take_batched(&mut self, device_id: &str) -> Option<Map<String, Value>> {
+        self.batch.as_mut().and_then(|b| b.remove(device_id))
+    }
+
+    /// Close the batch, and the partials gathered in it.
+    pub fn take_batch(&mut self) -> std::collections::BTreeMap<String, Map<String, Value>> {
+        self.batch.take().unwrap_or_default()
     }
 
     /// The bridge answered and its devices are being said: until
@@ -910,6 +1065,10 @@ impl HueRegistry {
         self.command_results.retain(|id, _| !theirs(id));
         self.unreachable.retain(|id| !theirs(id));
         self.light_schema_said.retain(|id, _| !theirs(id));
+        self.sent_state.retain(|id, _| !theirs(id));
+        self.sent_online.retain(|id, _| !theirs(id));
+        self.reads_since_resend
+            .remove(&bridge_id.to_ascii_lowercase());
         self.failed_reads.remove(&bridge_id.to_ascii_lowercase());
         self.rooms.retain(|b, _| !matches(b));
         self.button_labels.retain(|b, _| !matches(b));
@@ -1207,5 +1366,60 @@ mod tests {
             registry.find_aux_device_id("ddeeff", "grouped_motion", "rid-aux-b"),
             Some("pub-b".to_string())
         );
+    }
+
+    /// Partials of one message merge as homeCore would apply them in turn.
+    #[test]
+    fn partials_merge_in_order() {
+        let mut m = Map::new();
+        merge_partial(
+            &mut m,
+            &serde_json::json!({"on": true, "brightness_pct": 10}),
+        );
+        merge_partial(
+            &mut m,
+            &serde_json::json!({"brightness_pct": 40, "_hc": {"remove": ["scene"]}}),
+        );
+        merge_partial(
+            &mut m,
+            &serde_json::json!({"scene": "s1", "_hc": {"remove": ["on"]}}),
+        );
+        assert_eq!(
+            Value::Object(m),
+            serde_json::json!({"brightness_pct": 40, "scene": "s1", "_hc": {"remove": ["on"]}})
+        );
+    }
+
+    /// The same state twice is sent once; a partial between, a failed
+    /// publish or every tenth read sends it again.
+    #[test]
+    fn an_unchanged_state_is_sent_once() {
+        let mut r = HueRegistry::default();
+        let state = serde_json::json!({"on": true});
+        assert!(!r.state_unchanged("hue.b1_l", &state));
+        assert!(r.state_unchanged("hue.b1_l", &state));
+        r.state_touched("hue.b1_l");
+        assert!(!r.state_unchanged("hue.b1_l", &state));
+        assert!(!r.online_unchanged("hue.b1_l", true));
+        assert!(r.online_unchanged("hue.b1_l", true));
+        assert!(!r.online_unchanged("hue.b1_l", false));
+        for _ in 0..RESEND_EVERY_READS - 1 {
+            r.begin_read("b1");
+            assert!(r.state_unchanged("hue.b1_l", &state));
+        }
+        r.begin_read("b1");
+        assert!(!r.state_unchanged("hue.b1_l", &state));
+        assert!(!r.online_unchanged("hue.b1_l", false));
+    }
+
+    /// The same command result again changes nothing.
+    #[test]
+    fn a_repeated_command_result_is_known() {
+        let mut r = HueRegistry::default();
+        let ok =
+            serde_json::json!({"last_command": "set_light_state", "last_command_success": true});
+        assert!(!r.command_result_is("hue.b1_l", &ok));
+        r.set_command_result("hue.b1_l", &ok);
+        assert!(r.command_result_is("hue.b1_l", &ok));
     }
 }

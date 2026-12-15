@@ -10,6 +10,7 @@ use crate::hue::api::{
 };
 use crate::hue::models::{BridgeSnapshot, HueAuxDevice, HueGroupedLight};
 use crate::hue::registry::HueRegistry;
+use crate::hue::resources::Resources;
 use crate::hue::scene_lights;
 use crate::translator;
 use plugin_sdk_rs::DevicePublisher;
@@ -42,12 +43,31 @@ fn said_schema(device_id: &str, said: anyhow::Result<()>) {
     }
 }
 
-pub async fn refresh_bridge_state(
+/// What one read of a bridge brought back: its whole state, or (not paired
+/// yet) its public config. Fetched apart from applying it, so the fetch can
+/// run while the runtime goes on with commands.
+pub enum Fetched {
+    Summary(Result<Value>),
+    All(Result<Resources>),
+}
+
+/// Ask the bridge for what a read applies.
+pub async fn fetch_bridge_state(api: &HueApiClient) -> Fetched {
+    if api.has_app_key() {
+        Fetched::All(api.fetch_all().await)
+    } else {
+        Fetched::Summary(api.fetch_bridge_summary().await)
+    }
+}
+
+/// Publish what [`fetch_bridge_state`] brought back.
+pub async fn apply_bridge_state(
     publisher: &DevicePublisher,
     registry: &mut HueRegistry,
     api: &HueApiClient,
     cfg: &SyncConfig,
     live: bool,
+    fetched: Fetched,
 ) -> Result<()> {
     let target = api.target();
     let device_id = target.device_id();
@@ -55,33 +75,36 @@ pub async fn refresh_bridge_state(
     // Not paired yet: there is nothing to read but the bridge's public
     // config, which says it is there and waiting for its button.
     registry.begin_read(&target.bridge_id);
-    if !api.has_app_key() {
-        let summary = api.fetch_bridge_summary().await?;
-        // Its public config did not answer either: it is not there.
-        if summary["integration_state"] == "unreachable" {
-            if let Err(e) = say_unreachable(publisher, registry, &device_id).await {
-                warn!(error = %e, "Could not say the Hue bridge is offline");
+    let resources = match fetched {
+        Fetched::All(r) => r,
+        Fetched::Summary(summary) => {
+            let summary = summary?;
+            // Its public config did not answer either: it is not there.
+            if summary["integration_state"] == "unreachable" {
+                if let Err(e) = say_unreachable(publisher, registry, &device_id).await {
+                    warn!(error = %e, "Could not say the Hue bridge is offline");
+                }
+                anyhow::bail!("the Hue bridge at {} does not answer", target.host);
             }
-            anyhow::bail!("the Hue bridge at {} does not answer", target.host);
+            let mut state = translator::bridge_state(target, true, summary.clone());
+            // Whether its event stream is up is the runtime's, said here too
+            // so the full state does not drop it until the runtime says it again.
+            state["live"] = json!(live);
+            let state = registry.with_command_result(&device_id, state);
+            say_state(publisher, registry, &device_id, &state).await?;
+            say_online(publisher, registry, &device_id, true).await?;
+            registry.upsert_bridge(
+                device_id,
+                BridgeSnapshot {
+                    online: true,
+                    summary,
+                },
+            );
+            return Ok(());
         }
-        let mut state = translator::bridge_state(target, true, summary.clone());
-        // Whether its event stream is up is the runtime's, said here too
-        // so the full state does not drop it until the runtime says it again.
-        state["live"] = json!(live);
-        let state = registry.with_command_result(&device_id, state);
-        publisher.publish_state(&device_id, &state).await?;
-        publisher.publish_availability(&device_id, true).await?;
-        registry.upsert_bridge(
-            device_id,
-            BridgeSnapshot {
-                online: true,
-                summary,
-            },
-        );
-        return Ok(());
-    }
+    };
 
-    let resources = match api.fetch_all().await {
+    let resources = match resources {
         Ok(r) => r,
         Err(e) => {
             // Its event stream up, the bridge is there: one failed read (a
@@ -139,8 +162,8 @@ pub async fn refresh_bridge_state(
         }
         state["live"] = json!(live);
         let state = registry.with_command_result(&device_id, state);
-        publisher.publish_state(&device_id, &state).await?;
-        publisher.publish_availability(&device_id, true).await?;
+        say_state(publisher, registry, &device_id, &state).await?;
+        say_online(publisher, registry, &device_id, true).await?;
         registry.upsert_bridge(
             device_id.clone(),
             BridgeSnapshot {
@@ -235,8 +258,9 @@ pub async fn refresh_bridge_state(
                 {
                     obj.extend(extra.clone());
                 }
-                publisher.publish_state(&light.device_id, &state).await?;
+                say_state(publisher, registry, &light.device_id, &state).await?;
                 if registry.first_retirement(&light.device_id) {
+                    registry.state_touched(&light.device_id);
                     publisher
                         .publish_state_partial(
                             &light.device_id,
@@ -245,9 +269,7 @@ pub async fn refresh_bridge_state(
                         .await?;
                 }
             }
-            publisher
-                .publish_availability(&light.device_id, reachable)
-                .await?;
+            say_online(publisher, registry, &light.device_id, reachable).await?;
             registry
                 .set_alerts_if_changed(publisher, &light.device_id, crate::alerts::for_light(light))
                 .await;
@@ -295,12 +317,9 @@ pub async fn refresh_bridge_state(
                     debug!(device_id = %group.device_id, name = %group.name, "Registered Hue grouped-light device");
                 }
 
-                publisher
-                    .publish_availability(&group.device_id, true)
-                    .await?;
-                publisher
-                    .publish_state(&group.device_id, &group_with_showing(registry, &group))
-                    .await?;
+                say_online(publisher, registry, &group.device_id, true).await?;
+                let state = group_with_showing(registry, &group);
+                say_state(publisher, registry, &group.device_id, &state).await?;
             }
             for stale_group_id in
                 registry.prune_groups_not_in(&target.bridge_id, &published_group_ids)
@@ -350,16 +369,10 @@ pub async fn refresh_bridge_state(
                 said_schema(&scene.device_id, said);
             }
 
-            publisher
-                .publish_availability(&scene.device_id, true)
-                .await?;
-            publisher
-                .publish_state(
-                    &scene.device_id,
-                    &registry
-                        .with_command_result(&scene.device_id, translator::scene_state(&scene)),
-                )
-                .await?;
+            say_online(publisher, registry, &scene.device_id, true).await?;
+            let state =
+                registry.with_command_result(&scene.device_id, translator::scene_state(&scene));
+            say_state(publisher, registry, &scene.device_id, &state).await?;
         }
         for stale_scene_id in registry.prune_scenes_not_in(&target.bridge_id, &published_scene_ids)
         {
@@ -550,11 +563,9 @@ pub async fn refresh_bridge_state(
                     merge_facet(obj, &patch);
                 }
                 let state = registry.with_command_result(&device_id, state);
-                publisher.publish_state(&device_id, &state).await?;
+                say_state(publisher, registry, &device_id, &state).await?;
             }
-            publisher
-                .publish_availability(&device_id, available)
-                .await?;
+            say_online(publisher, registry, &device_id, available).await?;
         }
         // Compacted onto a device this loop does not say in full (a light),
         // unless it is offline: a battery lamp out of reach got its "offline"
@@ -564,6 +575,7 @@ pub async fn refresh_bridge_state(
                 && !registry.is_unreachable(&device_id)
                 && !lamp_facets.contains_key(&device_id)
             {
+                registry.state_touched(&device_id);
                 publisher
                     .publish_state_partial(&device_id, &Value::Object(patch))
                     .await?;
@@ -582,6 +594,7 @@ pub async fn refresh_bridge_state(
             {
                 continue;
             }
+            registry.state_touched(device_id);
             publisher
                 .publish_state_partial(
                     device_id,
@@ -706,13 +719,16 @@ async fn say_unreachable(
     if !registry.mark_bridge_offline(device_id) {
         return Ok(());
     }
+    registry.state_touched(device_id);
     publisher
         .publish_state_partial(
             device_id,
             &json!({ "online": false, "integration_state": "unreachable" }),
         )
         .await?;
-    publisher.publish_availability(device_id, false).await?;
+    // Said whatever was said before: this is news (marked just above).
+    registry.online_touched(device_id);
+    say_online(publisher, registry, device_id, false).await?;
     // With what earlier runs registered: started while the bridge is down,
     // this run has read none of its devices, and they kept their "online".
     let mut ids: std::collections::BTreeSet<String> = registry
@@ -727,7 +743,9 @@ async fn say_unreachable(
     );
     for id in ids {
         registry.set_reachable(&id, false);
-        publisher.publish_availability(&id, false).await?;
+        // Earlier runs' devices were never said by this one.
+        registry.online_touched(&id);
+        say_online(publisher, registry, &id, false).await?;
     }
     Ok(())
 }
@@ -886,6 +904,23 @@ const IGNORED_EVENT_TYPES: &[&str] = &[
 ];
 
 pub async fn apply_eventstream_update(
+    publisher: &DevicePublisher,
+    registry: &mut HueRegistry,
+    bridge_id: &str,
+    payload: &Value,
+) -> Result<EventApplyOutcome> {
+    // One message often carries several items for one device (a lamp's on
+    // and dimming, a sensor's motion and light level compacted together):
+    // gathered, and sent as one partial each at the end.
+    registry.begin_batch();
+    let outcome = apply_events(publisher, registry, bridge_id, payload).await;
+    let flushed = flush_batch(publisher, registry).await;
+    let outcome = outcome?;
+    flushed?;
+    Ok(outcome)
+}
+
+async fn apply_events(
     publisher: &DevicePublisher,
     registry: &mut HueRegistry,
     bridge_id: &str,
@@ -1089,14 +1124,79 @@ fn remove_key(patch: &mut serde_json::Map<String, Value>, key: &str) {
 /// until the next read. What changed meanwhile is read when it is back.
 async fn say_partial(
     publisher: &DevicePublisher,
-    registry: &HueRegistry,
+    registry: &mut HueRegistry,
     device_id: &str,
     state: &Value,
 ) -> Result<()> {
     if registry.is_unreachable(device_id) {
         return Ok(());
     }
+    registry.state_touched(device_id);
+    // Within one event message: gathered, and sent once per device at its end.
+    if registry.add_to_batch(device_id, state) {
+        return Ok(());
+    }
     publisher.publish_state_partial(device_id, state).await
+}
+
+/// A device's whole state, unless it is what was last published of it.
+async fn say_state(
+    publisher: &DevicePublisher,
+    registry: &mut HueRegistry,
+    device_id: &str,
+    state: &Value,
+) -> Result<()> {
+    if registry.state_unchanged(device_id, state) {
+        return Ok(());
+    }
+    let sent = publisher.publish_state(device_id, state).await;
+    if sent.is_err() {
+        registry.state_touched(device_id);
+    }
+    sent
+}
+
+/// Whether a device is online, unless that is what was last said of it.
+/// Its partials gathered so far go first: said after an "offline", any state
+/// put it straight back online.
+async fn say_online(
+    publisher: &DevicePublisher,
+    registry: &mut HueRegistry,
+    device_id: &str,
+    online: bool,
+) -> Result<()> {
+    if let Some(patch) = registry.take_batched(device_id) {
+        publisher
+            .publish_state_partial(device_id, &Value::Object(patch))
+            .await?;
+    }
+    if registry.online_unchanged(device_id, online) {
+        return Ok(());
+    }
+    let sent = publisher.publish_availability(device_id, online).await;
+    if sent.is_err() {
+        registry.online_touched(device_id);
+    }
+    sent
+}
+
+/// Send the partials gathered while one event message was applied.
+async fn flush_batch(publisher: &DevicePublisher, registry: &mut HueRegistry) -> Result<()> {
+    let mut first_error = None;
+    for (device_id, patch) in registry.take_batch() {
+        // Said offline later in the same message: not sent (any state would
+        // bring it back online).
+        if registry.is_unreachable(&device_id) || patch.is_empty() {
+            continue;
+        }
+        if let Err(e) = publisher
+            .publish_state_partial(&device_id, &Value::Object(patch))
+            .await
+        {
+            first_error.get_or_insert(e);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 async fn apply_event_item(
@@ -1401,12 +1501,27 @@ async fn apply_event_item(
                         applied = true;
                     }
                 }
-                // Its alert follows from the whole device; read it again.
-                alerts_stale = true;
+                // No alert follows from a battery: the patch is all of it.
+                // (Read again here, every battery step read the bridge.)
             }
             "device_software_update" => {
                 saw_known_type = true;
-                alerts_stale = true;
+                // Only where it settles: ready to install, or done. A
+                // rollout reports its transfer over and over in between,
+                // each of which read the whole bridge.
+                let state = item.get("state").and_then(Value::as_str);
+                if !matches!(state, Some("transferring" | "installing")) {
+                    alerts_stale = true;
+                }
+            }
+            // What a device is: its parts (a lamp moved, a sensor added)
+            // need a read; an identify blink or a name (metadata, above)
+            // are covered without one.
+            "device" => {
+                saw_known_type = true;
+                if item.get("services").is_some() || item.get("product_data").is_some() {
+                    alerts_stale = true;
+                }
             }
             // A contact sensor's `tampered` comes from its device's `tamper`
             // resource, which a read puts together; they are rare.
@@ -1423,13 +1538,25 @@ async fn apply_event_item(
                         let lamp = registry.is_primary_device_id(&device_id);
                         let bridge_down = registry
                             .bridge_is_offline(&crate::hue::ids::device_id(bridge_id, None));
+                        let was_there = !registry.is_unreachable(&device_id);
                         if lamp {
                             // A lamp the bridge cannot send to cannot be
                             // commanded: it is there only when connected.
                             let there = status == "connected" && !bridge_down;
-                            registry.set_reachable(&device_id, there);
-                            publisher.publish_availability(&device_id, there).await?;
-                        } else if !sensor_heard(status) {
+                            // The bridge repeats "connected": said and read
+                            // only when it changes.
+                            if there != was_there {
+                                registry.set_reachable(&device_id, there);
+                                say_online(publisher, registry, &device_id, there).await?;
+                                alerts_stale = true;
+                            }
+                        } else if sensor_heard(status) {
+                            // Heard again: the read knows whether it is
+                            // switched off, and says it there.
+                            if !was_there {
+                                alerts_stale = true;
+                            }
+                        } else if was_there {
                             // A sensor the bridge no longer hears: its status
                             // first (said after the "offline", any state put
                             // it straight back online), then "offline".
@@ -1441,14 +1568,20 @@ async fn apply_event_item(
                             )
                             .await?;
                             registry.set_reachable(&device_id, false);
-                            publisher.publish_availability(&device_id, false).await?;
+                            say_online(publisher, registry, &device_id, false).await?;
+                            // Its "not answering" alert comes with the read.
+                            alerts_stale = true;
                         }
-                        // A sensor heard again is left to the read this event
-                        // asks for: it knows whether the sensor is switched
+                        // A sensor heard again is left to the read asked
+                        // for above: it knows whether the sensor is switched
                         // off, and "online" said here flipped one that was.
+                    } else {
+                        alerts_stale = true;
                     }
+                } else {
+                    // Not one of its devices yet: the read registers it.
+                    alerts_stale = true;
                 }
-                alerts_stale = true;
             }
             "button" => {
                 saw_known_type = true;
@@ -2833,7 +2966,7 @@ mod tests {
         registry.set_reachable("hue.b1_l", false);
         assert!(say_partial(
             &publisher,
-            &registry,
+            &mut registry,
             "hue.b1_l",
             &json!({ "temperature": 20 })
         )

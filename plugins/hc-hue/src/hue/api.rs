@@ -259,7 +259,10 @@ impl Lane {
         let first = after_resource.split('/').next().unwrap_or("");
         match first {
             "light" => return Some(Lane::Light),
-            "grouped_light" => return Some(Lane::Group),
+            // A scene recalled loads the bridge as a room command does
+            // (it sets every light of it at once), and unpaced a burst of
+            // them across rooms got "too busy" back.
+            "grouped_light" | "scene" | "smart_scene" => return Some(Lane::Group),
             _ => {}
         }
         // v1: /api/{key}/lights/{id}/state, /api/{key}/groups/{id}/action
@@ -2901,7 +2904,8 @@ mod tests {
             ("/clip/v2/resource/grouped_light/abc", Some(Lane::Group)),
             ("/api/key/lights/3/state", Some(Lane::Light)),
             ("/api/key/groups/1/action", Some(Lane::Group)),
-            ("scene/abc", None),
+            ("scene/abc", Some(Lane::Group)),
+            ("/clip/v2/resource/smart_scene/abc", Some(Lane::Group)),
             ("/clip/v2/resource/motion/abc", None),
             ("/clip/v2/resource/light_level/abc", None),
             ("/api/key/sensors/3", None),

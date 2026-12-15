@@ -1,7 +1,7 @@
 use anyhow::Result;
 use serde_json::json;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -229,6 +229,21 @@ pub struct Bridge {
     commands_waiting: HashMap<String, Vec<String>>,
     /// Pairings on a bridge device, by lower-case bridge id.
     pairing_tasks: HashMap<String, tokio::task::JoinHandle<()>>,
+    /// Reads running in the background, by bridge id (see
+    /// [`Bridge::start_background_read`]).
+    background_reads: HashMap<String, BackgroundRead>,
+    /// Numbers each background read, so a result that was overtaken (its
+    /// read cancelled for one done at once) is known and dropped.
+    read_seq: u64,
+    read_done_tx: mpsc::UnboundedSender<(String, u64, sync::Fetched)>,
+    read_done_rx: Option<mpsc::UnboundedReceiver<(String, u64, sync::Fetched)>>,
+    /// The bridges a resync round is still reading, and those of them that
+    /// did not answer: the round's clean-up runs when the last is in.
+    resync_pending: HashSet<String>,
+    resync_unanswered: Vec<BridgeTarget>,
+    /// Held events being applied just before a read done at once: a read
+    /// they ask for is that one.
+    read_follows: bool,
     /// Bridges removed, by lower-case bridge id, with the key they had: one
     /// coming back with that key (settings arriving late) stays removed; a
     /// new pairing brings a new key.
@@ -246,9 +261,10 @@ pub struct Bridge {
     diagnostics: plugin_sdk_rs::PluginDiagnostics,
     /// Bridge id → the task following its event stream.
     streams: HashMap<String, tokio::task::JoinHandle<()>>,
-    /// Each bridge's command task (see [`Bridge::queue_command`]).
+    /// Each bridge's command tasks, by bridge and lane: one for lights,
+    /// one for rooms and scenes (see [`Bridge::queue_command`]).
     command_tasks: HashMap<
-        String,
+        (String, CommandLane),
         (
             mpsc::UnboundedSender<CommandJob>,
             tokio::task::JoinHandle<()>,
@@ -262,6 +278,28 @@ pub struct Bridge {
     /// When the runtime started: learned state that has not come by
     /// [`LEARNED_STATE_GRACE`] after it is taken to be none.
     started: Instant,
+}
+
+/// A read of a bridge running in the background.
+struct BackgroundRead {
+    seq: u64,
+    task: tokio::task::JoinHandle<()>,
+    /// The bridge's events that came while it ran: applied after its
+    /// snapshot, so the snapshot (taken before some of them) does not
+    /// undo them.
+    held: Vec<Value>,
+    /// More came than are held: a read follows to catch up.
+    overflowed: bool,
+}
+
+/// Events of one bridge held while its read runs, at most.
+const MAX_HELD_EVENTS: usize = 2000;
+
+/// Which of a bridge's two command queues a device's commands wait in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CommandLane {
+    Lights,
+    Rooms,
 }
 
 /// Aborted on a stop (busy with a read past the stop's wait), the runtime is
@@ -278,6 +316,9 @@ impl Drop for Bridge {
         }
         for (_, task) in self.pairing_tasks.drain() {
             task.abort();
+        }
+        for (_, read) in self.background_reads.drain() {
+            read.task.abort();
         }
         let waiting: Vec<String> = self.commands_waiting.drain().flat_map(|(_, d)| d).collect();
         if waiting.is_empty() {
@@ -311,6 +352,7 @@ impl Bridge {
     ) -> Self {
         let apis = bridges.into_iter().map(HueApiClient::new).collect();
         let (command_done_tx, command_done_rx) = mpsc::unbounded_channel();
+        let (read_done_tx, read_done_rx) = mpsc::unbounded_channel();
         let diagnostics = publisher.diagnostics();
         let sync_cfg = SyncConfig {
             compact_motion_facets: cfg.hue.compact_motion_facets,
@@ -336,6 +378,13 @@ impl Bridge {
             refresh_owed: Default::default(),
             commands_waiting: Default::default(),
             pairing_tasks: Default::default(),
+            background_reads: HashMap::new(),
+            read_seq: 0,
+            read_done_tx,
+            read_done_rx: Some(read_done_rx),
+            resync_pending: HashSet::new(),
+            resync_unanswered: Vec::new(),
+            read_follows: false,
             removed_bridges: Default::default(),
             reachability: HashMap::new(),
             last_good_refresh: HashMap::new(),
@@ -431,8 +480,10 @@ impl Bridge {
         // here, before what is known of the bridge goes. One the task had
         // already sent, its answer still queued, is skipped there (its bridge
         // is gone), so each gets one answer.
-        if let Some((_, task)) = self.command_tasks.remove(&target.bridge_id) {
-            task.abort();
+        for lane in [CommandLane::Lights, CommandLane::Rooms] {
+            if let Some((_, task)) = self.command_tasks.remove(&(target.bridge_id.clone(), lane)) {
+                task.abort();
+            }
         }
         let waiting = self
             .commands_waiting
@@ -552,13 +603,14 @@ impl Bridge {
 
     /// The bridge device's `live`: whether its event stream is up, which the
     /// plugin page shows as "Live" or "Checked every … s".
-    async fn publish_live(&self, device_id: &str, live: bool) {
+    async fn publish_live(&mut self, device_id: &str, live: bool) {
         // A bridge that is not answering is said offline once; a state now
         // would bring it back online in homeCore. Its next good read says
         // `live` with the rest.
         if self.registry.bridge_is_offline(device_id) {
             return;
         }
+        self.registry.state_touched(device_id);
         if let Err(e) = self
             .publisher
             .publish_state_partial(device_id, &json!({ "live": live }))
@@ -629,6 +681,11 @@ impl Bridge {
         if let Some(task) = self.pairing_tasks.remove(&bridge_id.to_ascii_lowercase()) {
             task.abort();
         }
+        if let Some(read) = self.background_reads.remove(bridge_id) {
+            read.task.abort();
+        }
+        self.resync_pending.remove(bridge_id);
+        self.resync_unanswered.retain(|t| t.bridge_id != bridge_id);
         self.metrics.forget_bridge(bridge_id);
         self.notices
             .clear(&Self::unreachable_notice_code(bridge_id));
@@ -747,6 +804,97 @@ impl Bridge {
     /// bridge — and both clear when it answers again, on whatever refresh
     /// that is: startup, the periodic resync, or one a person asked for.
     async fn refresh(&mut self, api: &HueApiClient) -> Result<()> {
+        // A read of it running in the background is overtaken by this one;
+        // the events it held are older than this read, so they go first.
+        self.settle_background_read(&api.target().bridge_id).await;
+        let fetched = sync::fetch_bridge_state(api).await;
+        self.apply_read(api, fetched).await
+    }
+
+    /// Read `api`'s bridge in the background: the runtime goes on with
+    /// commands, and other bridges, while it waits for the answer (a read of
+    /// a slow or absent bridge held them for up to its 8 s timeout). The
+    /// bridge's events meanwhile are held and applied after the snapshot.
+    /// A read already running for it is the one.
+    fn start_background_read(&mut self, api: &HueApiClient) {
+        let bridge_id = api.target().bridge_id.clone();
+        if self.background_reads.contains_key(&bridge_id) {
+            return;
+        }
+        self.read_seq += 1;
+        let seq = self.read_seq;
+        let done = self.read_done_tx.clone();
+        let api = api.clone();
+        let id = bridge_id.clone();
+        let task = tokio::spawn(async move {
+            let fetched = sync::fetch_bridge_state(&api).await;
+            let _ = done.send((id, seq, fetched));
+        });
+        self.background_reads.insert(
+            bridge_id,
+            BackgroundRead {
+                seq,
+                task,
+                held: Vec::new(),
+                overflowed: false,
+            },
+        );
+    }
+
+    /// A background read came back: its snapshot is applied, then the
+    /// events held while it ran.
+    async fn finish_background_read(
+        &mut self,
+        bridge_id: String,
+        seq: u64,
+        fetched: sync::Fetched,
+    ) {
+        if self
+            .background_reads
+            .get(&bridge_id)
+            .is_none_or(|r| r.seq != seq)
+        {
+            // Overtaken by a read done at once, or the bridge removed.
+            return;
+        }
+        let Some(read) = self.background_reads.remove(&bridge_id) else {
+            return;
+        };
+        let Some(api) = self
+            .apis
+            .iter()
+            .find(|a| a.target().bridge_id == bridge_id)
+            .cloned()
+        else {
+            return;
+        };
+        if let Err(e) = self.apply_read(&api, fetched).await {
+            debug!(bridge = %bridge_id, error = %format!("{e:#}"), "Background read of the Hue bridge failed");
+        }
+        for payload in read.held {
+            self.apply_data(bridge_id.clone(), payload).await;
+        }
+        if read.overflowed {
+            self.refresh_owed.insert(bridge_id);
+        }
+    }
+
+    /// Cancel a background read of `bridge_id` for one done now, applying
+    /// the events it held first: they came before the read now done.
+    async fn settle_background_read(&mut self, bridge_id: &str) {
+        let Some(read) = self.background_reads.remove(bridge_id) else {
+            return;
+        };
+        read.task.abort();
+        self.read_follows = true;
+        for payload in read.held {
+            self.apply_data(bridge_id.to_string(), payload).await;
+        }
+        self.read_follows = false;
+    }
+
+    /// Publish what a read of `api`'s bridge brought back.
+    async fn apply_read(&mut self, api: &HueApiClient, fetched: sync::Fetched) -> Result<()> {
         // A pairing on its bridge device publishes its progress there, which
         // homeCore takes as a sign of life: while one runs (and once after
         // it ends), a failed read must say "offline" again, not find it said.
@@ -757,6 +905,9 @@ impl Bridge {
             }
             self.registry
                 .forget_bridge_offline(&api.target().device_id());
+            // Its progress partials change the bridge's state: its next
+            // full state goes out.
+            self.registry.state_touched(&api.target().device_id());
         }
         // Borrow individual fields to avoid borrowing all of `self` — callers
         // often hold an `api` reference from `self.apis` at the same time.
@@ -765,12 +916,13 @@ impl Bridge {
             .get(&api.target().bridge_id)
             .copied()
             .unwrap_or(false);
-        let result = sync::refresh_bridge_state(
+        let result = sync::apply_bridge_state(
             &self.publisher,
             &mut self.registry,
             api,
             &self.sync_cfg,
             live,
+            fetched,
         )
         .await;
         // Failed once with its stream up: sync said nothing of it either.
@@ -831,6 +983,16 @@ impl Bridge {
                 .await;
         }
         crate::ui_actions::set_rooms(self.registry.rooms());
+        // The last bridge of a resync round in: its clean-up runs now.
+        if self.resync_pending.remove(&target.bridge_id) {
+            if result.is_err() {
+                self.resync_unanswered.push(target.clone());
+            }
+            if self.resync_pending.is_empty() {
+                let unanswered = std::mem::take(&mut self.resync_unanswered);
+                self.reconcile_published_ids(&unanswered).await;
+            }
+        }
         result
     }
 
@@ -874,6 +1036,7 @@ impl Bridge {
         // First tick one period from now: the startup read above was the
         // first, and an interval's immediate tick read every bridge again.
         let mut command_done_rx = self.command_done_rx.take().expect("the runtime runs once");
+        let mut read_done_rx = self.read_done_rx.take().expect("the runtime runs once");
         let resync_every = Duration::from_secs(self.cfg.hue.resync_interval_secs.max(5));
         let mut resync_tick =
             tokio::time::interval_at(tokio::time::Instant::now() + resync_every, resync_every);
@@ -881,6 +1044,11 @@ impl Bridge {
             tokio::time::interval(Duration::from_secs(self.cfg.hue.heartbeat_secs.max(5)));
         let mut owed_tick =
             tokio::time::interval(Duration::from_secs(FALLBACK_REFRESH_COOLDOWN_SECS));
+        // Missed ticks (the loop busy, or the owed tick switched off while
+        // nothing was owed) are not made up all at once on return.
+        for tick in [&mut resync_tick, &mut heartbeat_tick, &mut owed_tick] {
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        }
 
         loop {
             tokio::select! {
@@ -896,6 +1064,9 @@ impl Bridge {
                     }
                     for (_, task) in self.pairing_tasks.drain() {
                         task.abort();
+                    }
+                    for (_, read) in self.background_reads.drain() {
+                        read.task.abort();
                     }
                     let waiting: Vec<String> = self.commands_waiting.drain().flat_map(|(_, d)| d).collect();
                     self.answer_dropped(&waiting, "The Hue plugin is stopping; the command was not sent.").await;
@@ -921,15 +1092,21 @@ impl Bridge {
                     };
                     self.handle_signal(signal).await;
                 }
-                _ = resync_tick.tick() => {
-                    let mut unanswered = Vec::new();
-                    for api in self.apis.clone() {
-                        if let Err(e) = self.refresh(&api).await {
-                            warn!(bridge = %api.target().bridge_id, error = %e, "Resync refresh failed");
-                            unanswered.push(api.target().clone());
-                        }
+                // Each bridge read in the background; the round's clean-up
+                // runs when the last is in (see `apply_read`). A round still
+                // out (a slow bridge) is not started over.
+                _ = resync_tick.tick(), if self.resync_pending.is_empty() => {
+                    if self.apis.is_empty() {
+                        self.reconcile_published_ids(&[]).await;
                     }
-                    self.reconcile_published_ids(&unanswered).await;
+                    self.resync_unanswered.clear();
+                    for api in self.apis.clone() {
+                        self.resync_pending.insert(api.target().bridge_id.clone());
+                        self.start_background_read(&api);
+                    }
+                }
+                Some((bridge_id, seq, fetched)) = read_done_rx.recv() => {
+                    self.finish_background_read(bridge_id, seq, fetched).await;
                 }
                 sig = refresh_rx.recv() => {
                     match sig {
@@ -1268,51 +1445,65 @@ impl Bridge {
                 }
             }
             EventstreamSignal::Data { bridge_id, payload } => {
-                if let Some(api) = self
-                    .apis
-                    .iter()
-                    .find(|a| a.target().bridge_id == bridge_id)
-                    .cloned()
-                {
-                    let outcome = match sync::apply_eventstream_update(
-                        &self.publisher,
-                        &mut self.registry,
-                        &bridge_id,
-                        &payload,
-                    )
-                    .await
-                    {
-                        Ok(outcome) => outcome,
-                        Err(e) => {
-                            // One event that could not be applied is not a reason to
-                            // stop the plugin: read the bridge instead.
-                            warn!(bridge = %bridge_id, error = %format!("{e:#}"), "Could not apply a Hue event; refreshing the bridge");
-                            EventApplyOutcome::NeedsRefresh {
-                                reason: "apply_failed".into(),
-                            }
-                        }
-                    };
-                    match outcome {
-                        EventApplyOutcome::Applied => {
-                            self.metrics
-                                .incremental_applied
-                                .record(&bridge_id, "applied");
-                        }
-                        EventApplyOutcome::Ignored { reason } => {
-                            self.metrics.refresh_ignored.record("", &reason);
-                        }
-                        EventApplyOutcome::NeedsRefresh { reason } => {
-                            if self.should_run_fallback_refresh(&bridge_id) {
-                                self.metrics.fallback_refresh.record(&bridge_id, &reason);
-                                self.refresh_bridge_with_reason(&bridge_id, &reason, &api)
-                                    .await;
-                            } else {
-                                self.metrics
-                                    .fallback_refresh_skipped
-                                    .record(&bridge_id, &reason);
-                                self.refresh_owed.insert(bridge_id.clone());
-                            }
-                        }
+                // Its read is running: held, and applied after its snapshot.
+                if let Some(read) = self.background_reads.get_mut(&bridge_id) {
+                    if read.held.len() < MAX_HELD_EVENTS {
+                        read.held.push(payload);
+                    } else {
+                        read.overflowed = true;
+                    }
+                    return;
+                }
+                self.apply_data(bridge_id, payload).await;
+            }
+        }
+    }
+
+    /// Apply one event-stream message of `bridge_id`.
+    async fn apply_data(&mut self, bridge_id: String, payload: Value) {
+        if let Some(api) = self
+            .apis
+            .iter()
+            .find(|a| a.target().bridge_id == bridge_id)
+            .cloned()
+        {
+            let outcome = match sync::apply_eventstream_update(
+                &self.publisher,
+                &mut self.registry,
+                &bridge_id,
+                &payload,
+            )
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    // One event that could not be applied is not a reason to
+                    // stop the plugin: read the bridge instead.
+                    warn!(bridge = %bridge_id, error = %format!("{e:#}"), "Could not apply a Hue event; refreshing the bridge");
+                    EventApplyOutcome::NeedsRefresh {
+                        reason: "apply_failed".into(),
+                    }
+                }
+            };
+            match outcome {
+                EventApplyOutcome::Applied => {
+                    self.metrics
+                        .incremental_applied
+                        .record(&bridge_id, "applied");
+                }
+                EventApplyOutcome::Ignored { reason } => {
+                    self.metrics.refresh_ignored.record("", &reason);
+                }
+                EventApplyOutcome::NeedsRefresh { reason } => {
+                    if self.should_run_fallback_refresh(&bridge_id) {
+                        self.metrics.fallback_refresh.record(&bridge_id, &reason);
+                        self.refresh_bridge_with_reason(&bridge_id, &reason, &api)
+                            .await;
+                    } else {
+                        self.metrics
+                            .fallback_refresh_skipped
+                            .record(&bridge_id, &reason);
+                        self.refresh_owed.insert(bridge_id.clone());
                     }
                 }
             }
@@ -1376,6 +1567,9 @@ impl Bridge {
                 // Kept, so the command's result (a state patch, which homeCore
                 // takes as a sign of life) does not undo an "offline".
                 self.registry.set_reachable(device_id, *online);
+                // Noted as said, so a read that finds the same says nothing.
+                self.registry.online_touched(device_id);
+                self.registry.online_unchanged(device_id, *online);
                 let r = self
                     .publisher
                     .publish_availability(device_id, *online)
@@ -1685,7 +1879,20 @@ impl Bridge {
             },
             call,
         };
-        let tx = match self.command_tasks.get(bridge_id) {
+        // Rooms and scenes wait their turn (one a second) apart from lights
+        // (ten a second): in one queue, a light tapped after "all off" in
+        // eight rooms waited up to seven seconds behind them. A device is
+        // always in the same lane, so its own commands keep their order.
+        let lane = if self.registry.get_group_binding(device_id).is_some()
+            || self.registry.get_scene_binding(device_id).is_some()
+            || device_id.eq_ignore_ascii_case(&crate::hue::ids::device_id(bridge_id, None))
+        {
+            CommandLane::Rooms
+        } else {
+            CommandLane::Lights
+        };
+        let key = (bridge_id.to_string(), lane);
+        let tx = match self.command_tasks.get(&key) {
             Some((tx, _)) if !tx.is_closed() => tx.clone(),
             _ => {
                 let (tx, mut rx) = mpsc::unbounded_channel::<CommandJob>();
@@ -1706,8 +1913,7 @@ impl Bridge {
                         }
                     }
                 });
-                self.command_tasks
-                    .insert(bridge_id.to_string(), (tx.clone(), task));
+                self.command_tasks.insert(key, (tx.clone(), task));
                 tx
             }
         };
@@ -2242,9 +2448,7 @@ impl Bridge {
         api: &HueApiClient,
     ) {
         debug!(bridge_id, reason, "Refreshing Hue bridge state");
-        if let Err(e) = self.refresh(api).await {
-            debug!(bridge_id, reason, error = %format!("{e:#}"), "Refresh asked for by the event stream failed");
-        }
+        self.start_background_read(api);
     }
 
     fn fallback_ratio_pct(incremental_applied_total: u64, fallback_refresh_total: u64) -> f64 {
@@ -2270,14 +2474,13 @@ impl Bridge {
             .map(|t| t.elapsed().as_millis())
             .unwrap_or(0);
         let retry_count = 0;
-        let patch = translator::command_result_patch_with_metrics(
-            operation,
-            success,
-            error,
-            error_code,
-            latency_ms,
-            retry_count,
-        );
+        // How long it took stays in the event below, not in the device's
+        // state: different every time, it made every command a change that
+        // homeCore wrote to history.
+        let patch = translator::command_result_patch(operation, success, error, error_code);
+        // The same result as the last command's (a light switched on and on
+        // again): nothing in its state changes, so nothing is sent.
+        let same = self.registry.command_result_is(device_id, &patch);
         // Kept, so the next full read says it too and does not wipe it.
         self.registry.set_command_result(device_id, &patch);
         // Not for a device that is offline: homeCore takes any state as a
@@ -2286,7 +2489,10 @@ impl Bridge {
         // below still says how it went.
         let offline =
             self.registry.is_unreachable(device_id) || self.registry.bridge_is_offline(device_id);
-        if offline {
+        if !same {
+            self.registry.state_touched(device_id);
+        }
+        if offline || same {
         } else if let Err(e) = self
             .publisher
             .publish_state_partial(device_id, &patch)
@@ -2467,7 +2673,7 @@ impl Bridge {
     }
 
     async fn publish_entertainment_command_context(
-        &self,
+        &mut self,
         device_id: &str,
         config_id: &str,
         active: bool,
@@ -2491,6 +2697,7 @@ impl Bridge {
             patch["last_entertainment_command_error"] = Value::Null;
         }
 
+        self.registry.state_touched(device_id);
         if let Err(e) = self
             .publisher
             .publish_state_partial(device_id, &patch)
@@ -2501,7 +2708,7 @@ impl Bridge {
     }
 
     async fn publish_bridge_pairing_progress(
-        &self,
+        &mut self,
         device_id: &str,
         bridge_id: &str,
         phase: &str,
@@ -2529,6 +2736,7 @@ impl Bridge {
             patch["pairing_last_error"] = Value::Null;
         }
 
+        self.registry.state_touched(device_id);
         if let Err(e) = self
             .publisher
             .publish_state_partial(device_id, &patch)
@@ -2776,6 +2984,16 @@ mod tests {
                 reason: "test".into(),
             })
             .await;
+        // The read runs in the background; its answer is applied when it
+        // comes back.
+        let (id, seq, fetched) = bridge
+            .read_done_rx
+            .as_mut()
+            .expect("the runtime has not taken it")
+            .recv()
+            .await
+            .expect("the read answers");
+        bridge.finish_background_read(id, seq, fetched).await;
         assert!(notices
             .current()
             .iter()
