@@ -301,7 +301,8 @@ impl Bridge {
         );
         // Reconcile so the SDK unregisters the now-absent devices from
         // homeCore and persists the smaller published set.
-        self.reconcile_published_ids(&[]).await;
+        self.reconcile_published_ids_and(&[], Some(&bridge_device_id))
+            .await;
         UnpairOutcome {
             matched: idx.is_some(),
             devices_removed,
@@ -478,22 +479,77 @@ impl Bridge {
     /// This used to be all or nothing: one bridge that never answered (say,
     /// unplugged for good) stopped stale devices on every other bridge from
     /// ever being cleaned up.
+    ///
+    /// Only a bridge that was read with its key says which devices it has.
+    /// One without a key yet (its key still on its way from core's learned
+    /// state at startup) answers with its public summary alone, and one known
+    /// only from learned state is not running at all: both keep their
+    /// devices. Until learned state has arrived, devices of no running bridge
+    /// are kept too, as they may be a learned bridge's. These once wiped
+    /// every Hue device after a restart where core was slow to answer.
     async fn reconcile_published_ids(&self, unanswered: &[BridgeTarget]) {
+        self.reconcile_published_ids_and(unanswered, None).await;
+    }
+
+    /// [`reconcile_published_ids`](Self::reconcile_published_ids), and
+    /// always clean up `forgotten` (a bridge just unpaired, whose learned
+    /// record may outlive it).
+    async fn reconcile_published_ids_and(
+        &self,
+        unanswered: &[BridgeTarget],
+        forgotten: Option<&str>,
+    ) {
         // Every id this plugin publishes for a bridge is the bridge's own or
         // starts with it (`hue.<bridge>_<rid>`).
-        let kept: Vec<String> = unanswered.iter().map(|t| t.device_id()).collect();
-        if !kept.is_empty() {
+        if !unanswered.is_empty() {
             let bridges: Vec<&str> = unanswered.iter().map(|t| t.bridge_id.as_str()).collect();
             info!(
                 ?bridges,
                 "Keeping the devices of bridges that didn't answer; reconciling the rest"
             );
         }
+        let mut kept: Vec<String> = unanswered.iter().map(|t| t.device_id()).collect();
+        kept.extend(
+            self.apis
+                .iter()
+                .filter(|a| !a.has_app_key())
+                .map(|a| a.target().device_id()),
+        );
+        let learned = self.learned_state.lock().unwrap().clone();
+        if let Some(bridges) = learned
+            .as_ref()
+            .and_then(|l| l.get("bridges"))
+            .and_then(|b| b.as_object())
+        {
+            kept.extend(
+                bridges
+                    .keys()
+                    .filter(|id| {
+                        !self
+                            .apis
+                            .iter()
+                            .any(|a| a.target().bridge_id.eq_ignore_ascii_case(id))
+                    })
+                    .map(|id| ids::device_id(id, None)),
+            );
+        }
+        if let Some(f) = forgotten {
+            kept.retain(|b| !b.eq_ignore_ascii_case(f));
+        }
+        let running: Vec<String> = self.apis.iter().map(|a| a.target().device_id()).collect();
+        let learned_seen = learned.is_some();
+        let forgotten = forgotten.unwrap_or("").to_string();
         let live = self.registry.all_device_ids();
         match self
             .publisher
             .reconcile_devices_in_scope(live, |id| {
-                !kept.iter().any(|b| ids::belongs_to_bridge(id, b))
+                if ids::belongs_to_bridge(id, &forgotten) {
+                    return true;
+                }
+                if kept.iter().any(|b| ids::belongs_to_bridge(id, b)) {
+                    return false;
+                }
+                learned_seen || running.iter().any(|b| ids::belongs_to_bridge(id, b))
             })
             .await
         {
@@ -519,9 +575,19 @@ impl Bridge {
     async fn refresh(&mut self, api: &HueApiClient) -> Result<()> {
         // Borrow individual fields to avoid borrowing all of `self` — callers
         // often hold an `api` reference from `self.apis` at the same time.
-        let result =
-            sync::refresh_bridge_state(&self.publisher, &mut self.registry, api, &self.sync_cfg)
-                .await;
+        let live = self
+            .live
+            .get(&api.target().bridge_id)
+            .copied()
+            .unwrap_or(false);
+        let result = sync::refresh_bridge_state(
+            &self.publisher,
+            &mut self.registry,
+            api,
+            &self.sync_cfg,
+            live,
+        )
+        .await;
         let target = api.target();
         match &result {
             Ok(()) => {
@@ -1216,7 +1282,7 @@ impl Bridge {
         Ok(())
     }
 
-    async fn observe(&self, device_id: &str, operation: &str, result: &Result<()>) {
+    async fn observe(&mut self, device_id: &str, operation: &str, result: &Result<()>) {
         let err = result.as_ref().err().map(|e| format!("{e:#}"));
         self.observe_command_result(device_id, operation, result.is_ok(), err.as_deref())
             .await;
@@ -1561,7 +1627,7 @@ impl Bridge {
     }
 
     async fn observe_command_result(
-        &self,
+        &mut self,
         device_id: &str,
         operation: &str,
         success: bool,
@@ -1582,6 +1648,8 @@ impl Bridge {
             latency_ms,
             retry_count,
         );
+        // Kept, so the next full read says it too and does not wipe it.
+        self.registry.set_command_result(device_id, &patch);
         if let Err(e) = self
             .publisher
             .publish_state_partial(device_id, &patch)

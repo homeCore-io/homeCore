@@ -91,6 +91,10 @@ pub struct HueRegistry {
     retired_cleared: HashSet<String>,
     /// bridge id → its scenes and lights, for which scene each shows.
     scene_matchers: HashMap<String, SceneMatcher>,
+    /// device id → the `last_command*` keys its last command published.
+    /// A full read says them again, so it does not wipe them from homeCore
+    /// and put them back at the next command: a write each way.
+    command_results: HashMap<String, serde_json::Map<String, serde_json::Value>>,
 }
 
 impl HueRegistry {
@@ -480,6 +484,31 @@ impl HueRegistry {
         self.retired_cleared.insert(device_id.to_string())
     }
 
+    /// Remember what a command published for `device_id` (see
+    /// `command_results`).
+    pub fn set_command_result(&mut self, device_id: &str, patch: &serde_json::Value) {
+        if let Some(obj) = patch.as_object() {
+            self.command_results
+                .insert(device_id.to_string(), obj.clone());
+        }
+    }
+
+    /// `state` with the last command result for `device_id` added, if any.
+    pub fn with_command_result(
+        &self,
+        device_id: &str,
+        mut state: serde_json::Value,
+    ) -> serde_json::Value {
+        if let (Some(obj), Some(said)) =
+            (state.as_object_mut(), self.command_results.get(device_id))
+        {
+            for (k, v) in said {
+                obj.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        state
+    }
+
     pub fn forget_publications(&mut self) {
         self.registered_as.clear();
         self.lights_by_device_id.clear();
@@ -707,6 +736,28 @@ mod tests {
     use crate::hue::models::{HueAuxDevice, HueScene};
     use serde_json::json;
     use std::collections::HashSet;
+
+    /// A full read carries the last command's result, so it doesn't wipe it
+    /// from homeCore; what the read itself says wins.
+    #[test]
+    fn a_full_state_keeps_the_last_command_result() {
+        let mut r = HueRegistry::default();
+        let state = json!({ "on": true });
+        assert_eq!(r.with_command_result("hue.b_l1", state.clone()), state);
+        r.set_command_result(
+            "hue.b_l1",
+            &json!({ "last_command": "set_light_state", "last_command_success": true, "on": false }),
+        );
+        let said = r.with_command_result("hue.b_l1", state);
+        assert_eq!(said["last_command"], "set_light_state");
+        assert_eq!(said["last_command_success"], true);
+        assert_eq!(said["on"], true, "the read's own value wins");
+        assert_eq!(
+            r.with_command_result("hue.b_l2", json!({})),
+            json!({}),
+            "another light has none"
+        );
+    }
 
     fn scene(device_id: &str, active: Option<bool>) -> HueScene {
         HueScene {

@@ -76,7 +76,7 @@
 		const r = await hc.command(id, body);
 		if (!r.ok) error = r.error;
 	}
-	const all = (body) => send(deviceId, { ...body, transition_ms: fade || undefined });
+	const all = (body) => send(deviceId, { ...body, transition_ms: fade });
 
 	let picking = $state(false);
 	const kind = $derived(a.group_kind === 'zone' ? 'Hue zone' : 'Hue room');
@@ -132,7 +132,7 @@
 								{/each}
 							</ul>
 						{:else}
-							<Scenes {hc} {scenes} columns={4} options={{ dynamic, transition_ms: fade || undefined }} onerror={(e) => (error = e)} />
+							<Scenes {hc} {scenes} columns={4} options={{ dynamic, transition_ms: fade }} onerror={(e) => (error = e)} />
 						{/if}
 						<span class="hc-row">
 							<label class="check"><input type="checkbox" bind:checked={dynamic} />Keep their colours moving</label>

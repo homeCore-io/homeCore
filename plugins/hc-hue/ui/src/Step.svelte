@@ -44,6 +44,9 @@
 	$effect(() => hc?.devices.subscribe((list) => (devices = list)));
 	const first = $derived(devices.find((d) => d.device_id === deviceIds[0]));
 	const type = $derived(first?.device_type);
+	// A scene on one light sets that light as the scene would; `activate` would
+	// recall it for the whole room.
+	const sceneAction = $derived(type === 'light' ? 'apply_scene' : 'activate');
 	const roomRid = $derived(type === 'group' ? first?.attributes.group_rid : first?.attributes.room_rid);
 	const scenes = $derived(scenesOf(devices, roomRid));
 	const effects = $derived(
@@ -59,10 +62,13 @@
 		me.dispatchEvent(new CustomEvent('change', { detail: { action: build(deviceIds, next) } }));
 	}
 	const clean = (o) => Object.fromEntries(Object.entries(o).filter(([, x]) => x !== undefined && x !== '' && x !== false));
+	// A fade chosen: "" leaves it to the scene or the bridge, 0 is instantly.
+	// It was `|| undefined`, which made "instantly" the bridge's own fade.
+	const fade = (v, raw) => ({ ...v, transition_ms: raw === '' ? undefined : +raw });
 
 	function mode(k) {
 		if (k === kind) return;
-		if (k === 'scene') set(clean({ action: 'activate', scene_id: type === 'scene' ? undefined : scenes[0]?.attributes.resource_id }));
+		if (k === 'scene') set(clean({ action: sceneAction, scene_id: type === 'scene' ? undefined : scenes[0]?.attributes.resource_id }));
 		else if (k === 'look') set({ on: true, color_temp: 2700, transition_ms: 2000 });
 		else if (k === 'flash') set({ action: 'signal', kind: 'on_off', duration_secs: 5 });
 		else if (k === 'power') set({ on: false });
@@ -102,7 +108,7 @@
 			<span class="hc-label">Scene</span>
 			<div class="pick">
 				{#each scenes as s (s.device_id)}
-					<button class="scene" class:on={scenePicked(s)} onclick={() => set({ ...v, action: 'activate', scene_id: s.attributes.resource_id })}>
+					<button class="scene" class:on={scenePicked(s)} onclick={() => set({ ...v, action: sceneAction, scene_id: s.attributes.resource_id })}>
 						<span class="pal">{#each paletteOf(s) as c, i (i)}<span style:background={c}></span>{/each}</span>
 						<b>{hc.devices.label(s)}</b>
 					</button>
@@ -112,21 +118,25 @@
 		<span class="hc-row opts">
 			<label
 				>Fade in over
-				<select value={v.transition_ms ?? 0} onchange={(e) => set(clean({ ...v, transition_ms: +e.currentTarget.value || undefined }))}>
+				<select value={v.transition_ms ?? ''} onchange={(e) => set(fade(v, e.currentTarget.value))}>
+					<option value="">{kind === 'scene' ? 'as the scene has it' : 'as the bridge usually does'}</option>
 					{#each FADES as ms (ms)}<option value={ms}>{fadeWords(ms)}</option>{/each}
 				</select></label
 			>
-			<label
-				>Brightness
-				<select value={v.brightness_pct ?? 0} onchange={(e) => set(clean({ ...v, brightness_pct: +e.currentTarget.value || undefined }))}>
-					<option value={0}>as the scene has it</option>
-					{#each [10, 25, 50, 75, 100] as b (b)}<option value={b}>{b} %</option>{/each}
-				</select></label
-			>
-			<label class="check"
-				><input type="checkbox" checked={!!v.dynamic} onchange={(e) => set(clean({ ...v, dynamic: e.currentTarget.checked }))} />Keep its colours
-				moving</label
-			>
+			<!-- A light's part of a scene takes a fade only. -->
+			{#if v.action !== 'apply_scene'}
+				<label
+					>Brightness
+					<select value={v.brightness_pct ?? 0} onchange={(e) => set(clean({ ...v, brightness_pct: +e.currentTarget.value || undefined }))}>
+						<option value={0}>as the scene has it</option>
+						{#each [10, 25, 50, 75, 100] as b (b)}<option value={b}>{b} %</option>{/each}
+					</select></label
+				>
+				<label class="check"
+					><input type="checkbox" checked={!!v.dynamic} onchange={(e) => set(clean({ ...v, dynamic: e.currentTarget.checked }))} />Keep its colours
+					moving</label
+				>
+			{/if}
 		</span>
 	{:else if kind === 'look'}
 		<span class="hc-label">Look</span>
@@ -178,7 +188,8 @@
 			>
 			<label
 				>Fade over
-				<select value={v.transition_ms ?? 0} onchange={(e) => set(clean({ ...v, transition_ms: +e.currentTarget.value || undefined }))}>
+				<select value={v.transition_ms ?? ''} onchange={(e) => set(fade(v, e.currentTarget.value))}>
+					<option value="">{kind === 'scene' ? 'as the scene has it' : 'as the bridge usually does'}</option>
 					{#each FADES as ms (ms)}<option value={ms}>{fadeWords(ms)}</option>{/each}
 				</select></label
 			>
@@ -222,7 +233,8 @@
 			<button class="hc-pill" class:go={v.on === false} onclick={() => set({ ...v, on: false })}>Off</button>
 			<label class="opts"
 				>Fade over
-				<select value={v.transition_ms ?? 0} onchange={(e) => set(clean({ ...v, transition_ms: +e.currentTarget.value || undefined }))}>
+				<select value={v.transition_ms ?? ''} onchange={(e) => set(fade(v, e.currentTarget.value))}>
+					<option value="">{kind === 'scene' ? 'as the scene has it' : 'as the bridge usually does'}</option>
 					{#each FADES as ms (ms)}<option value={ms}>{fadeWords(ms)}</option>{/each}
 				</select></label
 			>

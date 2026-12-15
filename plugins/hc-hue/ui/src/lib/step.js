@@ -8,7 +8,7 @@ const LOOK_KEYS = new Set(['on', 'brightness_pct', 'brightness_step', 'color_tem
  * for something this form cannot say (left to the generic form). */
 export function kindOf(v) {
 	if (!v || typeof v !== 'object') return null;
-	if (v.action === 'activate' || v.action === 'activate_scene') return 'scene';
+	if (v.action === 'activate' || v.action === 'activate_scene' || v.action === 'apply_scene') return 'scene';
 	if (v.action === 'signal') return 'flash';
 	if (v.action === 'breathe') return 'pulse';
 	if (v.action !== undefined) return null;
@@ -28,7 +28,7 @@ const WHITE_WORDS = [
 ];
 export const whiteWord = (k) => WHITE_WORDS.find(([max]) => k <= max)[1];
 
-const fading = (ms) => (ms ? `, fading over ${fadeWords(ms)}` : '');
+const fading = (ms) => (ms === undefined ? '' : ms ? `, fading over ${fadeWords(ms)}` : ', instantly');
 
 /** The step as a sentence, `{devices}` where the devices' names go.
  * `sceneName(rid)` names a scene recalled through a light or room. */
@@ -36,7 +36,12 @@ export function sentence(v, sceneName = () => undefined) {
 	switch (kindOf(v)) {
 		case 'scene': {
 			const named = v.scene_id ? sceneName(v.scene_id) : undefined;
-			const what = v.scene_id ? `apply “${named ?? 'a scene'}” in {devices}` : 'apply {devices}';
+			const what =
+				v.action === 'apply_scene'
+					? `set {devices} as in “${named ?? 'a scene'}”`
+					: v.scene_id
+						? `apply “${named ?? 'a scene'}” in {devices}`
+						: 'apply {devices}';
 			const how = [v.dynamic ? 'its colours moving' : '', v.brightness_pct ? `at ${v.brightness_pct} %` : '']
 				.filter(Boolean)
 				.join(', ');

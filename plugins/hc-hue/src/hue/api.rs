@@ -337,10 +337,12 @@ impl HueApiClient {
             "generateclientkey": true,
         });
 
-        let urls = [
-            format!("https://{}/api", self.target.host),
-            format!("http://{}/api", self.target.host),
-        ];
+        // HTTPS only: the answer is the bridge's app key and client key. A
+        // plain-HTTP try after a failed HTTPS one used to hand both over in
+        // the clear on the LAN, and with strict certificate checks the HTTPS
+        // try always failed first. Every bridge that speaks CLIP v2 takes
+        // HTTPS.
+        let urls = [format!("https://{}/api", self.target.host)];
 
         let mut last_err: Option<String> = None;
 
@@ -1547,7 +1549,7 @@ impl HueApiClient {
     }
 }
 
-/// Whether a full URL is the bridge at `bridge_host` (`10.0.0.5`, or with a
+/// Whether a full URL is the bridge at `bridge_host`, over HTTPS (`10.0.0.5`, or with a
 /// port `10.0.0.5:8443`).
 fn is_bridge_url(url: &str, bridge_host: &str) -> bool {
     let (Ok(url), Ok(bridge)) = (
@@ -1560,7 +1562,11 @@ fn is_bridge_url(url: &str, bridge_host: &str) -> bool {
         (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
         _ => false,
     };
-    same_host && (bridge.port().is_none() || url.port() == bridge.port())
+    // The key goes with the request: never in the clear, and only to the
+    // bridge's own port (443 unless the address names one).
+    url.scheme() == "https"
+        && same_host
+        && url.port_or_known_default() == bridge.port_or_known_default()
 }
 
 /// Whether a bridge's certificate is taken without checking it: a bridge's
@@ -2151,7 +2157,10 @@ mod tests {
             "https://10.0.0.5/clip/v2/resource",
             "10.0.0.5"
         ));
-        assert!(is_bridge_url("http://10.0.0.5/api/config", "10.0.0.5"));
+        assert!(is_bridge_url("https://10.0.0.5:443/x", "10.0.0.5"));
+        // Never the key in the clear, nor to another port of the bridge.
+        assert!(!is_bridge_url("http://10.0.0.5/api/config", "10.0.0.5"));
+        assert!(!is_bridge_url("https://10.0.0.5:8080/x", "10.0.0.5"));
         assert!(is_bridge_url("https://10.0.0.5:8443/x", "10.0.0.5:8443"));
         assert!(!is_bridge_url("https://10.0.0.5:9/x", "10.0.0.5:8443"));
         assert!(!is_bridge_url("https://10.0.0.50/x", "10.0.0.5"));

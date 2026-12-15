@@ -47,6 +47,7 @@ pub async fn refresh_bridge_state(
     registry: &mut HueRegistry,
     api: &HueApiClient,
     cfg: &SyncConfig,
+    live: bool,
 ) -> Result<()> {
     let target = api.target();
     let device_id = target.device_id();
@@ -55,7 +56,11 @@ pub async fn refresh_bridge_state(
     // config, which says it is there and waiting for its button.
     if !api.has_app_key() {
         let summary = api.fetch_bridge_summary().await?;
-        let state = translator::bridge_state(target, true, summary.clone());
+        let mut state = translator::bridge_state(target, true, summary.clone());
+        // Whether its event stream is up is the runtime's, said here too
+        // so the full state does not drop it until the runtime says it again.
+        state["live"] = json!(live);
+        let state = registry.with_command_result(&device_id, state);
         publisher.publish_state(&device_id, &state).await?;
         publisher.publish_availability(&device_id, true).await?;
         registry.upsert_bridge(
@@ -118,6 +123,8 @@ pub async fn refresh_bridge_state(
                 }
             }
         }
+        state["live"] = json!(live);
+        let state = registry.with_command_result(&device_id, state);
         publisher.publish_state(&device_id, &state).await?;
         publisher.publish_availability(&device_id, true).await?;
         registry.upsert_bridge(
@@ -309,7 +316,11 @@ pub async fn refresh_bridge_state(
                 .publish_availability(&scene.device_id, true)
                 .await?;
             publisher
-                .publish_state(&scene.device_id, &translator::scene_state(&scene))
+                .publish_state(
+                    &scene.device_id,
+                    &registry
+                        .with_command_result(&scene.device_id, translator::scene_state(&scene)),
+                )
                 .await?;
         }
         for stale_scene_id in registry.prune_scenes_not_in(&target.bridge_id, &published_scene_ids)
@@ -334,6 +345,7 @@ pub async fn refresh_bridge_state(
             HashMap::new();
         let mut registered_publish_ids: HashSet<String> = HashSet::new();
         let mut full_state_published_ids: HashSet<String> = HashSet::new();
+        let mut full_states: Vec<(String, Value)> = Vec::new();
         let mut compacted_partial_patches: HashMap<String, serde_json::Map<String, Value>> =
             HashMap::new();
         let mut active_aux_raw_ids: HashSet<String> = HashSet::new();
@@ -437,15 +449,38 @@ pub async fn refresh_bridge_state(
                         .extend(obj.clone());
                 }
             } else if full_state_published_ids.insert(publish_device_id.clone()) {
-                publisher.publish_state(&publish_device_id, &state).await?;
+                full_states.push((publish_device_id.clone(), state));
             } else {
                 strip_aux_metadata(&mut state);
-                publisher
-                    .publish_state_partial(&publish_device_id, &state)
-                    .await?;
+                if let (Some(obj), Some((_, full))) = (
+                    state.as_object(),
+                    full_states
+                        .iter_mut()
+                        .find(|(id, _)| *id == publish_device_id),
+                ) {
+                    if let Some(full) = full.as_object_mut() {
+                        full.extend(obj.clone());
+                    }
+                }
             }
         }
 
+        // One full state per device, with everything compacted onto it in
+        // it. Said first alone, the main facet's full state removed the
+        // others' readings (temperature, light level, battery) from homeCore
+        // and their partials put them back: two writes, two change events
+        // and two history rows per sensor at every resync.
+        for (device_id, mut state) in full_states {
+            if let (Some(obj), Some(patch)) = (
+                state.as_object_mut(),
+                compacted_partial_patches.remove(&device_id),
+            ) {
+                obj.extend(patch);
+            }
+            let state = registry.with_command_result(&device_id, state);
+            publisher.publish_state(&device_id, &state).await?;
+        }
+        // Compacted onto a device this loop does not say in full (a light).
         for (device_id, patch) in compacted_partial_patches {
             if !patch.is_empty() {
                 publisher
@@ -547,10 +582,11 @@ fn with_showing(registry: &mut HueRegistry, light: &crate::hue::models::HueLight
             m.light_showing(&light.resource_id).as_ref(),
         ));
     }
-    state
+    registry.with_command_result(&light.device_id, state)
 }
 
-/// A room's or zone's full state with the scene the bridge says it shows.
+/// A room's or zone's full state with the scene the bridge says it shows,
+/// and its last command's result.
 fn group_with_showing(registry: &mut HueRegistry, group: &HueGroupedLight) -> Value {
     let mut state = translator::grouped_light_state(group);
     if let (Some(obj), Some(owner), Some(m)) = (
@@ -560,7 +596,7 @@ fn group_with_showing(registry: &mut HueRegistry, group: &HueGroupedLight) -> Va
     ) {
         obj.extend(scene_lights::showing_attrs(m.group_showing(owner).as_ref()));
     }
-    state
+    registry.with_command_result(&group.device_id, state)
 }
 
 /// Map a Hue auxiliary resource type to the canonical homeCore device

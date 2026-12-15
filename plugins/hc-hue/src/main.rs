@@ -309,9 +309,34 @@ async fn start(
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    if let Some(learned) = learned_state.lock().unwrap().clone() {
+    let learned_now = learned_state.lock().unwrap().clone();
+    if let Some(learned) = learned_now {
         config::apply_learned_bridges(&mut bridges, &learned);
         info!("Applied core learned-state to bridge targets");
+    } else {
+        // Late is not never: once it comes, hand its keys and bridges to the
+        // runtime as if just paired, which adopts a key for a running bridge
+        // and starts one it doesn't have. Without this, a bridge whose key is
+        // only in learned state stayed unpaired until the next restart.
+        let ls = learned_state.clone();
+        let tx = new_bridge_tx.clone();
+        let known = bridges.clone();
+        tokio::spawn(async move {
+            let learned = loop {
+                if let Some(l) = ls.lock().unwrap().clone() {
+                    break l;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            };
+            let mut targets = known;
+            config::apply_learned_bridges(&mut targets, &learned);
+            info!("Core learned-state arrived late; applying it to the running bridges");
+            for t in targets.into_iter().filter(|t| t.app_key.is_some()) {
+                if tx.send(t).await.is_err() {
+                    break;
+                }
+            }
+        });
     }
 
     // Register bridge devices via DevicePublisher (PluginClient is consumed).
