@@ -305,6 +305,18 @@ impl LightNow {
                 .iter()
                 .filter_map(|p| xy_of(p.get("color")?.get("xy")?))
                 .collect();
+        } else {
+            // A plain colour or a white with no gradient beside it means the
+            // light has left its gradient; the old points would still match
+            // a gradient scene.
+            let white = item.get("color_temperature").is_some_and(|ct| {
+                ct.get("mirek_valid").and_then(Value::as_bool) != Some(false)
+                    && ct.get("mirek").is_some()
+            });
+            let colour = item.get("color").and_then(|c| c.get("xy")).is_some();
+            if white || colour {
+                self.gradient.clear();
+            }
         }
         if let Some(e) = item
             .get("effects_v2")
@@ -800,6 +812,52 @@ mod tests {
         assert_eq!(now.mirek, Some(250));
         now.apply_event(&json!({ "on": { "on": false } }));
         assert!(!now.on);
+    }
+
+    /// A gradient lamp told one colour or a white has left its gradient, so
+    /// it no longer shows a gradient scene.
+    #[test]
+    fn a_plain_colour_or_white_ends_the_gradient() {
+        let points = json!({ "points": [
+            { "color": { "xy": { "x": 0.6, "y": 0.3 } } },
+            { "color": { "xy": { "x": 0.2, "y": 0.1 } } }
+        ]});
+        let scene = SceneLight {
+            on: Some(true),
+            gradient: vec![(0.6, 0.3), (0.2, 0.1)],
+            ..Default::default()
+        };
+        let showing = || {
+            let mut now = LightNow {
+                on: true,
+                ..Default::default()
+            };
+            now.apply_event(&json!({ "gradient": points }));
+            assert!(scene.matches(&now));
+            now
+        };
+
+        let mut now = showing();
+        // Brightness alone leaves the gradient where it is.
+        now.apply_event(&json!({ "dimming": { "brightness": 30.0 } }));
+        assert!(scene.matches(&now));
+        // So does a colour that comes with the gradient.
+        now.apply_event(&json!({ "color": { "xy": { "x": 0.6, "y": 0.3 } }, "gradient": points }));
+        assert!(scene.matches(&now));
+
+        let mut now = showing();
+        now.apply_event(&json!({ "color": { "xy": { "x": 0.6, "y": 0.3 } } }));
+        assert!(now.gradient.is_empty());
+        assert!(!scene.matches(&now));
+
+        let mut now = showing();
+        now.apply_event(&json!({ "color_temperature": { "mirek": 300, "mirek_valid": true } }));
+        assert!(now.gradient.is_empty());
+
+        // A white that stopped being valid says nothing about the gradient.
+        let mut now = showing();
+        now.apply_event(&json!({ "color_temperature": { "mirek": null, "mirek_valid": false } }));
+        assert!(scene.matches(&now));
     }
 
     fn scene(rid: &str, name: &str, active: bool, actions: Value) -> HueScene {

@@ -328,6 +328,15 @@ pub fn parse_homecore_command(payload: Value) -> PluginCommand {
                 Some((x, y))
             })
             .collect::<Vec<_>>();
+        // Hue shows a gradient of two points at least; the most a light
+        // takes is its own, checked where that is known (the API client).
+        let least = crate::hue::api::MIN_GRADIENT_POINTS;
+        if (1..least).contains(&parsed.len()) {
+            return PluginCommand::Invalid(format!(
+                "a gradient takes at least {least} points, not {}",
+                parsed.len()
+            ));
+        }
         if !parsed.is_empty() {
             light.gradient_points = Some(parsed);
             found_light_field = true;
@@ -570,6 +579,19 @@ mod tests {
             PluginCommand::SetLightState(l) => l,
             other => panic!("expected SetLightState for {payload}, got {other:?}"),
         }
+    }
+
+    /// One point is not a gradient: refused in words rather than sent for
+    /// the bridge to refuse.
+    #[test]
+    fn a_gradient_needs_two_points() {
+        let p = json!({ "x": 0.3, "y": 0.3 });
+        match parse_homecore_command(json!({ "gradient_points": [p] })) {
+            PluginCommand::Invalid(why) => assert!(why.contains("at least 2"), "{why}"),
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+        let l = light(json!({ "gradient_points": [p, p] }));
+        assert_eq!(l.gradient_points.map(|g| g.len()), Some(2));
     }
 
     /// 0 % is off — Hue would read a brightness of 0 as its dimmest step.
