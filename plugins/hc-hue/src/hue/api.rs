@@ -34,16 +34,27 @@ pub enum EventstreamSignal {
 }
 
 /// An event stream that has carried nothing at all, not even a comment, for
-/// this long is taken for dead and reconnected.
+/// this long is reconnected.
 ///
 /// Hue's documentation promises no heartbeat: the bridge sends `: hi` when
-/// the stream opens and then only events. A house with sensors hears from
-/// them every few minutes at most (light level, temperature, connectivity),
-/// but a quiet house can go longer — so this is a bound on how long a dead
-/// connection goes unnoticed, not a claim about the bridge. Two minutes keeps
-/// that short, and a healthy quiet stream reconnected this often costs one
-/// request and a read, about what the 60 s resync already does.
-pub const EVENTSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// the stream opens and then only events, and a quiet house can go many
+/// minutes without one. A connection that died without a word (the bridge
+/// rebooted, a router dropped the session) is caught by TCP keepalive
+/// ([`EVENTSTREAM_KEEPALIVE`]) within about a minute, so this is only the
+/// backstop for a connection the bridge still answers but no longer feeds.
+/// It used to be two minutes, which reconnected a healthy quiet stream, and
+/// read the whole bridge again, up to thirty times an hour.
+pub const EVENTSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// TCP keepalive on the event stream: the first probe after this much
+/// silence, then [`EVENTSTREAM_KEEPALIVE_INTERVAL`] apart, and the
+/// connection is dropped after [`EVENTSTREAM_KEEPALIVE_RETRIES`] go
+/// unanswered. A bridge that rebooted answers the first probe with a reset,
+/// so the stream ends at once; one that vanished is given up on after about
+/// a minute.
+pub const EVENTSTREAM_KEEPALIVE: Duration = Duration::from_secs(30);
+pub const EVENTSTREAM_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+pub const EVENTSTREAM_KEEPALIVE_RETRIES: u32 = 3;
 
 /// One event-stream line longer than this, with no end in sight, is dropped
 /// and the stream reconnected. Hue's events are a few kilobytes; a scene
@@ -1173,6 +1184,9 @@ impl HueApiClient {
         // used to be the fallback when this one could not be built).
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(8))
+            .tcp_keepalive(EVENTSTREAM_KEEPALIVE)
+            .tcp_keepalive_interval(EVENTSTREAM_KEEPALIVE_INTERVAL)
+            .tcp_keepalive_retries(EVENTSTREAM_KEEPALIVE_RETRIES)
             .danger_accept_invalid_certs(accepts_any_certificate(&self.target))
             .build()
             .context("cannot build the HTTP client for the Hue event stream")?;
@@ -1266,13 +1280,12 @@ impl HueApiClient {
             match pumped.end {
                 StreamEnd::ReceiverGone => return Ok(()),
                 StreamEnd::Idle => {
-                    // The bridge has sent nothing at all for this long. A
-                    // quiet house can do that, but so can a connection that
-                    // died without a word (the bridge rebooted, a router
-                    // dropped the session), and a dead one never ends by
-                    // itself. Reconnecting costs one request and the read
-                    // that follows; a stream left dead costs every change.
-                    info!(
+                    // Keepalive says the connection is up, yet the bridge
+                    // has sent nothing at all for half an hour. A quiet
+                    // house can do that, but so can a bridge whose stream
+                    // has stalled, so reconnect and read it again. Logged
+                    // quietly, since it is normally nothing.
+                    debug!(
                         bridge = %bridge_id,
                         idle_secs = EVENTSTREAM_IDLE_TIMEOUT.as_secs(),
                         "Nothing from the Hue event stream for a while; reconnecting to make sure it is alive"
