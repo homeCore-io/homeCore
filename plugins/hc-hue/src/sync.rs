@@ -59,7 +59,9 @@ pub async fn refresh_bridge_state(
         let summary = api.fetch_bridge_summary().await?;
         // Its public config did not answer either: it is not there.
         if summary["integration_state"] == "unreachable" {
-            say_unreachable(publisher, registry, &device_id).await?;
+            if let Err(e) = say_unreachable(publisher, registry, &device_id).await {
+                warn!(error = %e, "Could not say the Hue bridge is offline");
+            }
             anyhow::bail!("the Hue bridge at {} does not answer", target.host);
         }
         let mut state = translator::bridge_state(target, true, summary.clone());
@@ -82,7 +84,10 @@ pub async fn refresh_bridge_state(
     let resources = match api.fetch_all().await {
         Ok(r) => r,
         Err(e) => {
-            say_unreachable(publisher, registry, &device_id).await?;
+            // The read's error is the one to report, whatever saying so did.
+            if let Err(said) = say_unreachable(publisher, registry, &device_id).await {
+                warn!(error = %said, "Could not say the Hue bridge is offline");
+            }
             return Err(e);
         }
     };
@@ -200,6 +205,7 @@ pub async fn refresh_bridge_state(
             // gets its "offline" alone; state then "offline" cost two writes
             // and two availability changes for it every resync.
             let reachable = light.reachable.unwrap_or(true);
+            registry.set_reachable(&light.device_id, reachable);
             if reachable {
                 publisher
                     .publish_state(&light.device_id, &with_showing(registry, light))
@@ -1021,6 +1027,13 @@ async fn apply_event_item(
             "light" => {
                 saw_known_type = true;
                 if let Some(device_id) = registry.find_light_device_id(bridge_id, rid) {
+                    // The bridge reports a lamp it cannot reach when its room is
+                    // commanded, as if it had obeyed. homeCore takes any state
+                    // as a sign of life, so said, it put the lamp back online
+                    // until the next read. It is read again when it is back.
+                    if registry.is_unreachable(&device_id) {
+                        continue;
+                    }
                     applied = true;
                     let patch = light_event_patch(item);
                     if !patch.is_empty() {
@@ -1276,6 +1289,7 @@ async fn apply_event_item(
                                 )
                                 .await?;
                         }
+                        registry.set_reachable(&device_id, status == "connected");
                         // A lamp or sensor the bridge cannot reach is not there.
                         publisher
                             .publish_availability(&device_id, status == "connected")
@@ -2495,6 +2509,33 @@ mod tests {
             !registry.renamed(&light.device_id, &light.name, light.area.as_deref()),
             "the light's own name is left as it was"
         );
+    }
+
+    /// A lamp the bridge cannot reach still gets light events when its room
+    /// is commanded. Said, they put it back online; they are left unsaid
+    /// until it is back.
+    #[tokio::test]
+    async fn an_unreachable_lamps_light_events_are_not_said() {
+        let publisher = dummy_publisher();
+        let mut registry = HueRegistry::default();
+        let light = crate::hue::models::HueLight::sample();
+        registry.ensure_light(&light);
+        let payload = json!({ "data": [ { "type": "light", "id": "l1", "on": { "on": true } } ] });
+
+        registry.set_reachable(&light.device_id, false);
+        let outcome = apply_eventstream_update(&publisher, &mut registry, "b1", &payload)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, EventApplyOutcome::Ignored { .. }),
+            "{outcome:?}"
+        );
+
+        // Back, it is said again (the test publisher has no broker, so
+        // saying it is what fails).
+        registry.set_reachable(&light.device_id, true);
+        let said = apply_eventstream_update(&publisher, &mut registry, "b1", &payload).await;
+        assert!(said.is_err(), "it tried to say it");
     }
 
     /// The bridge sends several events in one message. A lamp deleted (or a

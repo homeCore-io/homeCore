@@ -67,6 +67,8 @@ pub struct AuxUpsertResult {
 #[derive(Debug, Default)]
 pub struct HueRegistry {
     by_device_id: HashMap<String, BridgeSnapshot>,
+    /// Lamps and sensors their bridge cannot reach, by published id.
+    unreachable: HashSet<String>,
     lights_by_device_id: HashMap<String, RegisteredLight>,
     groups_by_device_id: HashMap<String, RegisteredGroup>,
     scenes_by_device_id: HashMap<String, RegisteredScene>,
@@ -239,6 +241,20 @@ impl HueRegistry {
 
     pub fn upsert_bridge(&mut self, device_id: String, snapshot: BridgeSnapshot) {
         self.by_device_id.insert(device_id, snapshot);
+    }
+
+    /// Note whether the bridge can reach a lamp or sensor.
+    pub fn set_reachable(&mut self, device_id: &str, reachable: bool) {
+        if reachable {
+            self.unreachable.remove(device_id);
+        } else {
+            self.unreachable.insert(device_id.to_string());
+        }
+    }
+
+    /// Whether the bridge last said it cannot reach this lamp or sensor.
+    pub fn is_unreachable(&self, device_id: &str) -> bool {
+        self.unreachable.contains(device_id)
     }
 
     /// Whether a bridge is marked as not answering.
