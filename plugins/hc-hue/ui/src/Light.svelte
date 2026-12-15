@@ -8,6 +8,7 @@
 <!-- A Hue light's panel: brightness; white, colour or its gradient; Hue's
      effects; its room's scenes; and what it is. -->
 <script>
+	import { untrack } from 'svelte';
 	import Wheel from './lib/Wheel.svelte';
 	import Scenes from './lib/SceneTiles.svelte';
 	import {
@@ -18,6 +19,7 @@
 		isWhite,
 		kelvinToHex,
 		num,
+		whiteNow,
 		scenesOf,
 		swatchOf,
 		xyToHex
@@ -57,10 +59,12 @@
 	});
 
 	let error = $state('');
-	async function send(body) {
+	// `to` is the light a change was started for: a send that waited out a
+	// debounce goes there, and says nothing once the panel shows another.
+	async function send(body, to = deviceId) {
 		error = '';
-		const r = await hc.command(deviceId, body);
-		if (!r.ok) error = r.error;
+		const r = await hc.command(to, body);
+		if (!r.ok && to === deviceId) error = r.error;
 	}
 	const power = () => send({ on: !a.on });
 
@@ -70,9 +74,10 @@
 	function white(k) {
 		kHeld = k;
 		clearTimeout(kTimer);
+		const to = deviceId;
 		kTimer = setTimeout(async () => {
-			await send({ on: true, color_temp: k, transition_ms: 400 });
-			kHeld = null;
+			await send({ on: true, color_temp: k, transition_ms: 400 }, to);
+			if (to === deviceId) kHeld = null;
 		}, 150);
 	}
 	const WHITES = [
@@ -109,11 +114,35 @@
 	function setSpeed(v) {
 		speedHeld = v;
 		clearTimeout(sTimer);
+		const to = deviceId;
 		sTimer = setTimeout(async () => {
-			await send({ dynamic_speed: v / 100 });
-			speedHeld = null;
+			await send({ dynamic_speed: v / 100 }, to);
+			if (to === deviceId) speedHeld = null;
 		}, 200);
 	}
+
+	// The app reuses this panel for another light: what was held, chosen or
+	// said for the last one goes. A change still waiting goes to the light it
+	// was made on (above); one waiting when the panel closes is dropped.
+	let shown;
+	$effect.pre(() => {
+		const id = deviceId;
+		untrack(() => {
+			if (shown !== undefined && id !== shown) {
+				error = '';
+				kHeld = null;
+				speedHeld = null;
+				point = 0;
+				chosen = null;
+				seen = null;
+			}
+			shown = id;
+		});
+	});
+	$effect(() => () => {
+		clearTimeout(kTimer);
+		clearTimeout(sTimer);
+	});
 
 	const scenes = $derived(scenesOf(devices, a.room_rid));
 	const bridge = $derived(devices.find((d) => d.device_type === 'bridge' && d.attributes.bridge_id === a.bridge_id));
@@ -125,7 +154,9 @@
 		if (!light.available) return 'Not answering the bridge';
 		// Off is said by the app's panel above; saying it again here stood alone.
 		if (!a.on) return '';
-		const what = running ? effectName(effect) : tab === 'white' ? `${Math.round(num(a.color_temp) ?? 0)} K` : tab === 'gradient' ? 'gradient' : 'colour';
+		// What the light shows, not the tab a person has open; a white the
+		// light has not reported in Kelvin is just "white".
+		const what = running ? effectName(effect) : showing === 'white' ? whiteNow(a) : showing;
 		return `On · ${bri}% · ${what}`;
 	});
 </script>
@@ -214,7 +245,7 @@
 				{#if scenes.length}
 					<section class="hc-card">
 						<div class="hc-head"><h3>{a.room_name ?? 'Its room'}'s scenes</h3></div>
-						<Scenes {hc} {scenes} />
+						<Scenes {hc} {scenes} onerror={(e) => (error = e)} />
 					</section>
 				{/if}
 				<section class="hc-card">

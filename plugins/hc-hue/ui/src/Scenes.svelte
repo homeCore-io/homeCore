@@ -23,6 +23,12 @@
 		Array.isArray(config?.rooms) && config.rooms.length ? groups.filter((g) => config.rooms.includes(g.rid)) : groups.slice(0, 1)
 	);
 	let only = $state(null);
+	// A room picked here that the card's settings no longer have (or the
+	// only one left, or a smaller card, where no chips show) is let go, so
+	// the card can't stick on no scenes.
+	$effect(() => {
+		if (only !== null && (form !== 'large' || chosen.length < 2 || !chosen.some((g) => g.rid === only))) only = null;
+	});
 	const showing = $derived(only ? chosen.filter((g) => g.rid === only) : chosen);
 	const picked = $derived(pickedScenes(config));
 	const scenes = $derived(

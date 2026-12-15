@@ -14,11 +14,7 @@
 				}
 				/** The step in words, for the automation's sentence. */
 				static describe(h, ids, value) {
-					const name = (rid) => {
-						const s = h.devices.list().find((d) => d.device_type === 'scene' && d.attributes.resource_id === rid);
-						return s ? h.devices.label(s) : undefined;
-					};
-					return sentence(value, name);
+					return sentence(value, sceneNamer(h.devices.list(), (s) => h.devices.label(s)));
 				}
 			}
 	}}
@@ -28,10 +24,11 @@
      scene, set a look, flash them and put them back, or on and off — each
      with a fade. -->
 <script module>
-	import { build, kindOf, sentence } from './lib/step.js';
+	import { build, fitStep, flashKinds, isScene, kindOf, sceneNamer, sentence } from './lib/step.js';
 </script>
 
 <script>
+	import { untrack } from 'svelte';
 	import Wheel from './lib/Wheel.svelte';
 	import Scenes from './lib/SceneTiles.svelte';
 	import { adopt, effectName, FADES, fadeWords, hexToXy, kelvinToHex, paletteOf, scenesOf, stepScenes, xyToHex } from './lib/hue.js';
@@ -53,12 +50,32 @@
 		(Array.isArray(first?.attributes.effect_values) ? first.attributes.effect_values : []).filter((e) => e !== 'no_effect')
 	);
 
+	// What a light can flash; a room or zone reports none, so takes them all.
+	const flashes = $derived(flashKinds(first));
+
 	// The step being edited, kept here so quick changes build on each other.
+	// The app reuses this element and assigns another step or other devices;
+	// then the draft gives way to them. What it hands back of our own `set`
+	// (`value` the same as last sent, to the same devices) keeps the draft.
 	let draft = $state(null);
+	let sent = null;
+	$effect.pre(() => {
+		const now = JSON.stringify(value ?? {});
+		const ids = JSON.stringify(deviceIds ?? []);
+		untrack(() => {
+			if (sent && sent.value === now && sent.ids === ids) return;
+			sent = null;
+			draft = null;
+		});
+	});
 	const v = $derived(draft ?? value ?? {});
-	const kind = $derived(kindOf(v) ?? (type === 'scene' ? 'scene' : 'look'));
+	const kind = $derived(kindOf(v, type) ?? (type === 'scene' ? 'scene' : 'look'));
 	function set(next) {
+		// A scene step in the action its device takes (a scene device's fade
+		// alone is still `activate`).
+		next = fitStep(next, type);
 		draft = next;
+		sent = { value: JSON.stringify(next), ids: JSON.stringify(deviceIds ?? []) };
 		me.dispatchEvent(new CustomEvent('change', { detail: { action: build(deviceIds, next) } }));
 	}
 	const clean = (o) => Object.fromEntries(Object.entries(o).filter(([, x]) => x !== undefined && x !== '' && x !== false));
@@ -70,15 +87,17 @@
 		if (k === kind) return;
 		if (k === 'scene') set(clean({ action: sceneAction, scene_id: type === 'scene' ? undefined : scenes[0]?.attributes.resource_id }));
 		else if (k === 'look') set({ on: true, color_temp: 2700, transition_ms: 2000 });
-		else if (k === 'flash') set({ action: 'signal', kind: 'on_off', duration_secs: 5 });
+		else if (k === 'flash') {
+			const how = flashes[0];
+			if (!how) set({ action: 'breathe' });
+			else if (how === 'on_off') set({ action: 'signal', kind: 'on_off', duration_secs: 5 });
+			else flash(how, 5);
+		}
 		else if (k === 'power') set({ on: false });
 	}
 
 	const said = $derived.by(() => {
-		const s = sentence(v, (rid) => {
-			const sc = devices.find((d) => d.device_type === 'scene' && d.attributes.resource_id === rid);
-			return sc ? hc.devices.label(sc) : undefined;
-		});
+		const s = sentence(v, sceneNamer(devices, (sc) => hc.devices.label(sc)));
 		const names = deviceIds.map((id) => devices.find((d) => d.device_id === id)).filter(Boolean).map((d) => hc.devices.label(d));
 		const who = names.length <= 2 ? names.join(' and ') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`;
 		return s ? s.replace('{devices}', who || 'them').replace(/^./, (c) => c.toUpperCase()) : '';
@@ -88,7 +107,14 @@
 	const COLOURS = ['#ff3b30', '#ff8a3d', '#ffcc00', '#4cd964', '#2bb3c0', '#3e7bfa', '#7b5cff', '#e8457a'];
 	let wheel = $state(false);
 	const lookColour = $derived(v.color_xy ? xyToHex(v.color_xy.x, v.color_xy.y) : null);
-	const scenePicked = (s) => (type === 'scene' ? true : v.scene_id === s.attributes.resource_id);
+	const scenePicked = (s) => (type === 'scene' ? true : isScene(s, v.scene_id));
+	// A flash of `how`, with the colours its kind takes.
+	const FLASH_WORDS = { on_off: 'Blink', on_off_color: 'Blink in a colour', alternating: 'Alternate two colours' };
+	const FLASH_COLOURS ={ on_off: [], on_off_color: ['#ff3b30'], alternating: ['#ff3b30', '#3e7bfa'] };
+	function flash(how, secs) {
+		const colors = FLASH_COLOURS[how].map(hexToXy);
+		set({ action: 'signal', kind: how, duration_secs: secs, ...(colors.length ? { colors } : {}) });
+	}
 </script>
 
 <div class="step">
@@ -198,9 +224,10 @@
 		<span class="hc-label">How</span>
 		<span class="hc-row">
 			<button class="hc-pill" class:go={kind === 'pulse'} onclick={() => set({ action: 'breathe' })}>Pulse once</button>
-			<button class="hc-pill" class:go={v.kind === 'on_off'} onclick={() => set({ action: 'signal', kind: 'on_off', duration_secs: v.duration_secs ?? 5 })}>Blink</button>
-			<button class="hc-pill" class:go={v.kind === 'on_off_color'} onclick={() => set({ action: 'signal', kind: 'on_off_color', duration_secs: v.duration_secs ?? 5, colors: [hexToXy('#ff3b30')] })}>Blink in a colour</button>
-			<button class="hc-pill" class:go={v.kind === 'alternating'} onclick={() => set({ action: 'signal', kind: 'alternating', duration_secs: v.duration_secs ?? 5, colors: [hexToXy('#ff3b30'), hexToXy('#3e7bfa')] })}>Alternate two colours</button>
+			<!-- Only the kinds the light says it can flash (`signal_values`). -->
+			{#each flashes as how (how)}
+				<button class="hc-pill" class:go={v.kind === how} onclick={() => flash(how, v.duration_secs ?? 5)}>{FLASH_WORDS[how]}</button>
+			{/each}
 		</span>
 		{#if kind === 'flash'}
 			{#if v.colors?.length}

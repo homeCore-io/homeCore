@@ -46,6 +46,7 @@
 		if (!dev) return '';
 		if (!dev.available) return 'Offline';
 		if (failed) return `Not switched: ${failed}`;
+		if (sceneFailed) return `Scene not applied: ${sceneFailed}`;
 		if (kind === 'motion_sensor') return a.motion ? 'Motion now' : 'No motion';
 		if (kind === 'group')
 			return onCount === 0 ? 'All off' : `${onCount} of ${members.length} on${running ? ` · ${hc.devices.label(running)}` : ''}`;
@@ -59,9 +60,23 @@
 	// A switch that did not switch says so on the card, until the next try.
 	let failed = $state('');
 	async function toggle() {
+		sceneFailed = '';
 		const r = await hc.command(deviceId, { on: !a.on });
 		failed = r.ok ? '' : r.error || 'did not switch';
 	}
+	// A scene tapped that the bridge refused, said the same way, until the
+	// next try or another scene comes on.
+	let sceneFailed = $state('');
+	$effect(() => {
+		void running?.device_id;
+		sceneFailed = '';
+	});
+	// The card reused for another device says nothing of the last one's.
+	$effect(() => {
+		void deviceId;
+		failed = '';
+		sceneFailed = '';
+	});
 </script>
 
 {#snippet icon()}
@@ -111,7 +126,7 @@
 				<span class="bar"><span style:width={`${a.on ? bri : 0}%`} style:background={swatchOf(a)}></span></span>
 			{/if}
 			{#if form === 'large' && scenes.length && kind !== 'motion_sensor'}
-				<span class="scenes"><Scenes {hc} {scenes} columns={4} compact /></span>
+				<span class="scenes"><Scenes {hc} {scenes} columns={4} compact onerror={(e) => (sceneFailed = e || 'the bridge refused it')} /></span>
 			{/if}
 		{/if}
 	</div>

@@ -23,25 +23,42 @@
 		void look();
 	});
 
+	// Each round of asking has its number (`round`); starting, cancelling or
+	// closing moves it on, so an answer still on its way from an earlier round
+	// neither says anything nor asks again.
 	let timer;
-	async function poll() {
+	let round = 0;
+	const running = (s) => ['looking', 'waiting'].includes(s?.state);
+	async function poll(mine = round, opening = false) {
 		const r = await hc.query('pair_status');
+		if (mine !== round) return;
+		// Opened: only a pairing still going is worth showing.
+		if (opening && !(r.ok && running(r.data))) return;
 		if (r.ok) status = r.data;
 		else error = `Could not ask how pairing is going: ${r.error}`;
-		if (['looking', 'waiting'].includes(status.state)) timer = setTimeout(poll, 1000);
+		if (running(status)) timer = setTimeout(() => poll(mine), 1000);
 	}
-	$effect(() => () => clearTimeout(timer));
+	$effect(() => {
+		void poll(round, true);
+		return () => {
+			round++;
+			clearTimeout(timer);
+		};
+	});
 
 	async function start(params) {
 		error = '';
+		const mine = ++round;
+		clearTimeout(timer);
 		const r = await hc.action('pair_start', params);
+		if (mine !== round) return;
 		if (!r.ok) return (error = r.error);
 		if (r.data.status === 'error') return (error = String(r.data.error));
 		status = r.data;
-		clearTimeout(timer);
-		timer = setTimeout(poll, 1000);
+		timer = setTimeout(() => poll(mine), 1000);
 	}
 	async function cancel() {
+		round++;
 		clearTimeout(timer);
 		const r = await hc.action('pair_cancel');
 		if (r.ok) status = r.data;

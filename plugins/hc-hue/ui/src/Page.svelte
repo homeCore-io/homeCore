@@ -80,14 +80,18 @@
 		void load();
 	}
 
-	// One bridge read again; a bridge that did not answer says so here.
-	let refreshingBridge = $state('');
+	// One bridge read again; a bridge that did not answer says so in its own
+	// row. Each bridge refreshes and fails on its own: another starting
+	// neither wipes its message nor frees its button.
+	let refreshingBridges = $state({});
+	let bridgeErrors = $state({});
 	async function refreshBridge(b) {
-		refreshingBridge = b.device_id;
-		error = '';
-		const r = await hc.command(b.device_id, { action: 'refresh' });
-		if (!r.ok) error = `Could not refresh ${hc.devices.label(b)}: ${r.error}`;
-		refreshingBridge = '';
+		const id = b.device_id;
+		refreshingBridges[id] = true;
+		delete bridgeErrors[id];
+		const r = await hc.command(id, { action: 'refresh' });
+		if (!r.ok) bridgeErrors[id] = `Could not refresh ${hc.devices.label(b)}: ${r.error}`;
+		delete refreshingBridges[id];
 	}
 
 	async function remove(b) {
@@ -203,12 +207,15 @@
 										: ''}</td
 								>
 								<td class="actions">
-									<button class="hc-pill" disabled={refreshingBridge === b.device_id} onclick={() => refreshBridge(b)}
-										>{refreshingBridge === b.device_id ? 'Refreshing…' : 'Refresh'}</button
+									<button class="hc-pill" disabled={!!refreshingBridges[b.device_id]} onclick={() => refreshBridge(b)}
+										>{refreshingBridges[b.device_id] ? 'Refreshing…' : 'Refresh'}</button
 									>
 									{#if admin}<button class="hc-pill danger" onclick={() => remove(b)}>Remove</button>{/if}
 								</td>
 							</tr>
+							{#if bridgeErrors[b.device_id]}
+								<tr><td colspan="5"><p class="err" role="alert">{bridgeErrors[b.device_id]}</p></td></tr>
+							{/if}
 						{/each}
 					</tbody>
 				</table>

@@ -91,6 +91,13 @@ export function kelvinToHex(kelvin) {
 export const isWhite = (a) =>
 	a?.color_mode ? a.color_mode === 'color_temp' : !a?.supports_color_xy || !a?.color_xy;
 
+/** A white light's white in words: "2700 K", or "white" when it has not
+ * said which (never "0 K"). */
+export function whiteNow(a) {
+	const k = num(a?.color_temp);
+	return k && k > 0 ? `${Math.round(k)} K` : 'white';
+}
+
 /** A light's swatch: its gradient, colour or white. */
 export function swatchOf(a) {
 	if (!a?.on) return 'var(--track-off, #cfc8ba)';
@@ -149,11 +156,12 @@ export const paletteOf = (scene) => {
 	return Array.isArray(p) && p.length ? p : ['#ffd8a3'];
 };
 
-/** "3 min ago", from an ISO time. */
-export function ago(iso) {
+/** "3 min ago", from an ISO time, as of `now` (a screen's own clock, so
+ * the words move on with it). */
+export function ago(iso, now = new Date()) {
 	const t = Date.parse(iso ?? '');
 	if (!Number.isFinite(t)) return '';
-	const s = Math.max(0, (Date.now() - t) / 1000);
+	const s = Math.max(0, (now.getTime() - t) / 1000);
 	if (s < 60) return 'just now';
 	if (s < 3600) return `${Math.round(s / 60)} min ago`;
 	if (s < 86400) return `${Math.round(s / 3600)} h ago`;
@@ -275,11 +283,17 @@ export function toggleScene(config, offered, id) {
 /**
  * Today's motion: the history read when the panel opened, and the motion
  * seen live since, newer than the history's last; from midnight of `now`.
+ * Motion that began while the history was being read is in both: the
+ * history's time is homeCore's, the live one the browser's, a moment later.
+ * A live start within `SAME_MOTION_MS` of the history's last is that one —
+ * a Hue sensor holds its motion for about ten seconds, so it can't be a
+ * new one.
  */
+export const SAME_MOTION_MS = 10_000;
 export function motionToday(history, live, now = new Date()) {
 	const midnight = new Date(now);
 	midnight.setHours(0, 0, 0, 0);
 	const from = midnight.getTime();
 	const last = history.length ? Date.parse(history[history.length - 1].at) : -Infinity;
-	return [...history, ...live.filter((m) => Date.parse(m.at) > last)].filter((m) => Date.parse(m.at) >= from);
+	return [...history, ...live.filter((m) => Date.parse(m.at) > last + SAME_MOTION_MS)].filter((m) => Date.parse(m.at) >= from);
 }

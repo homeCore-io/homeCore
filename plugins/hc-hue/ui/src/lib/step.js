@@ -5,9 +5,12 @@ import { effectName, fadeWords } from './hue.js';
 const LOOK_KEYS = new Set(['on', 'brightness_pct', 'brightness_step', 'color_temp', 'color_xy', 'effect', 'transition_ms']);
 
 /** What a step does: `scene`, `look`, `flash`, `pulse`, `power` — or null
- * for something this form cannot say (left to the generic form). */
-export function kindOf(v) {
+ * for something this form cannot say (left to the generic form). On a scene
+ * device (`type` 'scene') a step without an action is the scene, its fade
+ * or brightness: a scene has no look of its own to set. */
+export function kindOf(v, type) {
 	if (!v || typeof v !== 'object') return null;
+	if (type === 'scene' && v.action === undefined) return 'scene';
 	if (v.action === 'activate' || v.action === 'activate_scene' || v.action === 'apply_scene') return 'scene';
 	if (v.action === 'signal') return 'flash';
 	if (v.action === 'breathe') return 'pulse';
@@ -69,6 +72,41 @@ export function sentence(v, sceneName = () => undefined) {
 		default:
 			return undefined;
 	}
+}
+
+/** A scene step as the device it sets takes it: a light its part of the
+ * scene (`apply_scene`), a room or zone the whole scene (`activate`), a scene
+ * device itself (`activate`, naming no other scene). Without this a fade
+ * chosen on a scene device saved a bare `{transition_ms}`, and a light's
+ * step kept for a room asked the room for `apply_scene`, which it refuses. */
+export function fitStep(state, type) {
+	if (kindOf(state, type) !== 'scene') return state;
+	if (type === 'scene') {
+		const { scene_id: _, ...rest } = state;
+		return { ...rest, action: state.action === 'activate_scene' ? 'activate_scene' : 'activate' };
+	}
+	if (type === 'light') return { ...state, action: 'apply_scene' };
+	if (type === 'group') return { ...state, action: 'activate' };
+	return state;
+}
+
+/** Whether `d` is the scene a step names: `scene_id` is the Hue scene's id
+ * (`resource_id`) or, as the generic form saves it, its homeCore device id. */
+export const isScene = (d, id) =>
+	!!id && d?.device_type === 'scene' && (d.attributes?.resource_id === id || d.device_id === id);
+
+/** `sentence`'s scene namer over `devices`, `label` naming one. */
+export const sceneNamer = (devices, label) => (id) => {
+	const s = devices.find((d) => isScene(d, id));
+	return s ? label(s) : undefined;
+};
+
+/** The kinds of flash to offer, in order: a light's own `signal_values` when
+ * it reports them, else every kind (a room or zone reports none). */
+export const SIGNAL_KINDS = ['on_off', 'on_off_color', 'alternating'];
+export function flashKinds(device) {
+	const own = device?.device_type === 'light' ? device.attributes?.signal_values : undefined;
+	return Array.isArray(own) ? SIGNAL_KINDS.filter((k) => own.includes(k)) : SIGNAL_KINDS;
 }
 
 /** The step as homeCore keeps it: one SetDeviceState, or a Parallel of

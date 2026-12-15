@@ -32,18 +32,23 @@
 	let presses = $state([]);
 	$effect(() => {
 		if (!hc || !deviceId) return;
+		// The panel reused for another device: nothing of the last one's stays,
+		// and a reply about it that comes late is dropped.
+		const id = deviceId;
 		live = [];
+		fetched = [];
+		presses = [];
 		wasMoving = undefined;
 		const midnight = new Date();
 		midnight.setHours(0, 0, 0, 0);
 		if (kind === 'motion_sensor')
-			void hc.devices
-				.history(deviceId, 'motion', { from: midnight.toISOString(), limit: 2000 })
-				.then((r) => (fetched = r.ok ? r.data.filter((p) => p.value === true) : []));
+			void hc.devices.history(id, 'motion', { from: midnight.toISOString(), limit: 2000 }).then((r) => {
+				if (id === deviceId) fetched = r.ok ? r.data.filter((p) => p.value === true) : [];
+			});
 		if (kind === 'button')
-			void hc.devices
-				.history(deviceId, 'last_press', { from: new Date(Date.now() - 7 * 86400_000).toISOString(), limit: 500 })
-				.then((r) => (presses = r.ok ? r.data : []));
+			void hc.devices.history(id, 'last_press', { from: new Date(Date.now() - 7 * 86400_000).toISOString(), limit: 500 }).then((r) => {
+				if (id === deviceId) presses = r.ok ? r.data : [];
+			});
 	});
 	// Motion since the panel opened, from its live state: each time it
 	// starts, without reading history again.
@@ -116,7 +121,7 @@
 					<div class="tile" class:now={a.motion === true}>
 						<span class="hc-label">Motion</span>
 						<b class="hc-num">{a.motion === true ? 'Now' : 'None'}</b>
-						<span class="hc-quiet">{a.motion === true ? 'right now' : `last ${ago(motions.at(-1)?.at) || 'not today'}`}</span>
+						<span class="hc-quiet">{a.motion === true ? 'right now' : `last ${ago(motions.at(-1)?.at, now) || 'not today'}`}</span>
 					</div>
 					{#if temp}
 						<div class="tile">
@@ -162,12 +167,12 @@
 			</section>
 		{:else if kind === 'button'}
 			<section class="hc-card">
-				<div class="hc-head"><h3>Its buttons</h3><span class="hc-quiet">{a.last_pressed_at ? `last pressed ${ago(a.last_pressed_at)}` : ''}</span></div>
+				<div class="hc-head"><h3>Its buttons</h3><span class="hc-quiet">{a.last_pressed_at ? `last pressed ${ago(a.last_pressed_at, now)}` : ''}</span></div>
 				<div class="buttons">
 					{#each buttons as b (b)}
 						<div class="btn" class:last={a.last_button === b}>
 							<b>{b}</b>
-							<span class="hc-quiet">{lastOf[b] ? `${lastOf[b].how} · ${ago(lastOf[b].at)}` : '—'}</span>
+							<span class="hc-quiet">{lastOf[b] ? `${lastOf[b].how} · ${ago(lastOf[b].at, now)}` : '—'}</span>
 						</div>
 					{/each}
 				</div>
