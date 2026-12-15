@@ -8,7 +8,7 @@
 <!-- "Hue scenes" settings: what it is called, which rooms, which of their
      scenes, and whether it has an All off. -->
 <script>
-	import { adopt, groupsOf, paletteOf, scenesOf } from './lib/hue.js';
+	import { adopt, groupsOf, paletteOf, pickedScenes, scenesOf, toggleScene } from './lib/hue.js';
 
 	let { host: hc, config = {} } = $props();
 	const me = $host();
@@ -30,13 +30,10 @@
 	const toggleRoom = (rid) =>
 		save({ ...cfg, rooms: rooms.includes(rid) ? rooms.filter((r) => r !== rid) : [...rooms, rid] });
 	const offered = $derived(rooms.flatMap((rid) => scenesOf(devices, rid)));
-	const picked = $derived(cfg.scenes ?? []);
-	function toggleScene(id) {
-		const all = picked.length ? picked : offered.map((s) => s.device_id);
-		const next = all.includes(id) ? all.filter((x) => x !== id) : [...all, id];
-		save({ ...cfg, scenes: next.length === offered.length ? [] : next });
-	}
-	const isPicked = (id) => !picked.length || picked.includes(id);
+	// null: all of them; a list, empty too: the ones ticked.
+	const picked = $derived(pickedScenes(cfg));
+	const tick = (id) => save(toggleScene(cfg, offered, id));
+	const isPicked = (id) => !picked || picked.includes(id);
 </script>
 
 <div class="settings">
@@ -57,12 +54,13 @@
 		<div class="list">
 			{#each offered as s (s.device_id)}
 				<label class="check">
-					<input type="checkbox" checked={isPicked(s.device_id)} onchange={() => toggleScene(s.device_id)} />
+					<input type="checkbox" checked={isPicked(s.device_id)} onchange={() => tick(s.device_id)} />
 					<span class="pal">{#each paletteOf(s) as c, i (i)}<span style:background={c}></span>{/each}</span>
 					{hc.devices.label(s)}{rooms.length > 1 ? ` · ${s.attributes.group_name}` : ''}
 				</label>
 			{/each}
 		</div>
+		{#if picked && !picked.length}<p class="hc-quiet">None ticked: the card shows no scenes.</p>{/if}
 	{/if}
 	<label class="check"
 		><input type="checkbox" checked={cfg.alloff !== false} onchange={(e) => save({ ...cfg, alloff: e.currentTarget.checked })} />Show an “All off” button</label

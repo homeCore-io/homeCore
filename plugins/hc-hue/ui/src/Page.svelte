@@ -80,6 +80,16 @@
 		void load();
 	}
 
+	// One bridge read again; a bridge that did not answer says so here.
+	let refreshingBridge = $state('');
+	async function refreshBridge(b) {
+		refreshingBridge = b.device_id;
+		error = '';
+		const r = await hc.command(b.device_id, { action: 'refresh' });
+		if (!r.ok) error = `Could not refresh ${hc.devices.label(b)}: ${r.error}`;
+		refreshingBridge = '';
+	}
+
 	async function remove(b) {
 		const ok = await hc.ui.confirm({
 			title: `Remove ${hc.devices.label(b)}?`,
@@ -193,7 +203,9 @@
 										: ''}</td
 								>
 								<td class="actions">
-									<button class="hc-pill" onclick={() => hc.command(b.device_id, { action: 'refresh' })}>Refresh</button>
+									<button class="hc-pill" disabled={refreshingBridge === b.device_id} onclick={() => refreshBridge(b)}
+										>{refreshingBridge === b.device_id ? 'Refreshing…' : 'Refresh'}</button
+									>
 									{#if admin}<button class="hc-pill danger" onclick={() => remove(b)}>Remove</button>{/if}
 								</td>
 							</tr>

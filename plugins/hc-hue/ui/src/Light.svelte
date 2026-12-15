@@ -48,6 +48,13 @@
 	let chosen = $state(null);
 	const showing = $derived(a.color_mode === 'gradient' ? 'gradient' : isWhite(a) ? 'white' : 'colour');
 	const tab = $derived(chosen ?? showing);
+	// Once the light reports another kind (a colour picked, a scene set it
+	// white), the tab follows the light again.
+	let seen = null;
+	$effect(() => {
+		if (seen !== null && showing !== seen) chosen = null;
+		seen = showing;
+	});
 
 	let error = $state('');
 	async function send(body) {
