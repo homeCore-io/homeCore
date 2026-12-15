@@ -416,7 +416,10 @@ pub fn apply_learned_bridges(targets: &mut Vec<BridgeTarget>, learned: &serde_js
             let learned_against = record
                 .and_then(|r| r.get("settings_host"))
                 .and_then(|v| v.as_str());
-            let file_changed = learned_against.is_some_and(|h| !t.host.is_empty() && h != t.host);
+            // Learned against no host (not in the file then, or listed by
+            // id alone): the file says nothing to set against it.
+            let file_changed =
+                learned_against.is_some_and(|h| !h.is_empty() && !t.host.is_empty() && h != t.host);
             if !file_changed {
                 t.host = address.to_string();
             }

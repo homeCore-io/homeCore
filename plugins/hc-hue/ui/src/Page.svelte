@@ -37,11 +37,17 @@
 		for (let tries = 0; ; tries++) {
 			const r = await hc.query('rooms');
 			const list = r.ok ? (r.data.rooms ?? []) : [];
-			if (restarted && tries < 5 && (!r.ok || (!list.length && rooms.length))) {
+			// Each bridge lists its rooms once it has synced: a list missing a
+			// bridge the old one had is not finished yet.
+			const bridgesOf = (l) => new Set(l.map((x) => String(x.bridge_id ?? '').toLowerCase()));
+			const now = bridgesOf(list);
+			const partial = [...bridgesOf(rooms)].some((b) => !now.has(b));
+			if (restarted && tries < 5 && (!r.ok || partial)) {
 				await wait(2000);
 				continue;
 			}
-			if (r.ok) rooms = list;
+			// Still nothing at the last try: the old list stays.
+			if (r.ok && !(restarted && partial && !list.length)) rooms = list;
 			else error = `Could not read the rooms: ${r.error}`;
 			break;
 		}
@@ -51,8 +57,10 @@
 			else error = `Could not read the settings: ${c.error}`;
 		}
 	}
+	// Read again once the person turns out to be an admin: the settings
+	// are read only for one, and switches built on none wiped the lists.
 	$effect(() => {
-		if (hc) void load();
+		if (hc && (admin || !admin)) void load();
 	});
 	const hue = $derived(config?.hue ?? {});
 	const published = (r) => r.device_id !== null && r.device_id !== undefined;
@@ -83,6 +91,8 @@
 			if (!back.ok) error = back.error;
 			await wait(4000);
 			await load(true);
+		} catch (e) {
+			error = String(e?.message ?? e);
 		} finally {
 			saving = '';
 		}
@@ -90,6 +100,7 @@
 	function toggleRoom(r) {
 		const values = roomSwitch(hue, r, !published(r));
 		if (Object.keys(values).length) void setting(values, r.id);
+		else error = `Nothing in the plugin's settings names ${r.name} in a way this page can change. Look at publish_grouped_lights_for and skip_grouped_lights_for.`;
 	}
 
 	let refreshing = $state(false);
@@ -313,7 +324,7 @@
 									role="switch"
 									aria-checked={published(r)}
 									aria-label={`${r.name} as a device`}
-									disabled={!admin || saving !== ''}
+									disabled={!admin || saving !== '' || !config}
 									onclick={() => toggleRoom(r)}
 								></button>
 							</td>
@@ -363,7 +374,7 @@
 							role="switch"
 							aria-checked={!!hue.publish_entertainment_configurations}
 							aria-label="Show entertainment areas"
-							disabled={saving !== ''}
+							disabled={saving !== '' || !config}
 							onclick={() => setting({ publish_entertainment_configurations: !hue.publish_entertainment_configurations }, 'ent')}
 						></button>{hue.publish_entertainment_configurations ? 'shown as devices' : 'not shown'}</span
 					></span
@@ -377,7 +388,7 @@
 							role="switch"
 							aria-checked={hue.eventstream_enabled !== false}
 							aria-label="Live updates from the bridge"
-							disabled={saving !== ''}
+							disabled={saving !== '' || !config}
 							onclick={() => setting({ eventstream_enabled: hue.eventstream_enabled === false }, 'live')}
 						></button>{hue.eventstream_enabled === false ? `checked every ${hue.resync_interval_secs ?? 60} s` : 'on'}</span
 					></span

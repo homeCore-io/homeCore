@@ -416,7 +416,10 @@ async fn start(
 /// so two of them can be told apart.
 pub(crate) fn bridge_label(bridge: &hue::models::BridgeTarget) -> String {
     let name = bridge.name.trim();
-    let generic = name.is_empty() || name.eq_ignore_ascii_case("hue bridge");
+    // Its id is no name either (a bridge known only from learned state).
+    let generic = name.is_empty()
+        || name.eq_ignore_ascii_case("hue bridge")
+        || name.eq_ignore_ascii_case(&bridge.bridge_id);
     match (generic, bridge.host.is_empty()) {
         (false, _) => name.to_string(),
         (true, false) => format!("Hue Bridge ({})", bridge.host),

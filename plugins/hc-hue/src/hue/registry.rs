@@ -650,6 +650,14 @@ impl HueRegistry {
         self.failed_reads.remove(&bridge_id.to_ascii_lowercase());
     }
 
+    /// How many reads of a bridge have failed in a row.
+    pub fn failed_read_count(&self, bridge_id: &str) -> u32 {
+        self.failed_reads
+            .get(&bridge_id.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// A read failed: how many have now, in a row.
     pub fn read_failed(&mut self, bridge_id: &str) -> u32 {
         let n = self

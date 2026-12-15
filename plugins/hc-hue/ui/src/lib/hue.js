@@ -326,10 +326,18 @@ export const cardRooms = (config, groups) =>
 export function configuredBridge(list, b) {
 	if (!Array.isArray(list)) return -1;
 	const id = String(b?.bridge_id ?? '').toLowerCase();
-	const host = String(b?.host ?? '').trim();
+	// A host as written may carry a scheme, a port or capitals.
+	const plain = (h) =>
+		String(h ?? '')
+			.trim()
+			.toLowerCase()
+			.replace(/^https?:\/\//, '')
+			.replace(/\/$/, '')
+			.replace(/:\d+$/, '');
+	const host = plain(b?.host);
 	const byId = id ? list.findIndex((e) => String(e?.bridge_id ?? '').toLowerCase() === id) : -1;
 	if (byId >= 0) return byId;
-	return host ? list.findIndex((e) => String(e?.host ?? '').trim() === host) : -1;
+	return host ? list.findIndex((e) => plain(e?.host) === host) : -1;
 }
 
 /**
@@ -400,7 +408,10 @@ export const squeeze = (s) =>
 		.replace(/^_+|_+$/g, '');
 
 /** The selector the page writes for a room or zone (`rooms` query row). */
-export const roomSelector = (r) => `${r.kind}:${squeeze(r.name)}`;
+// Its grouped light's id where the plugin says it: one room, whatever
+// another bridge's room or a zone is called.
+export const roomSelector = (r) =>
+	typeof r.grouped_light_id === 'string' && r.grouped_light_id ? r.grouped_light_id : `${r.kind}:${squeeze(r.name)}`;
 
 /**
  * Whether `selector`, from the plugin's settings, names room `r` (a `rooms`
@@ -423,9 +434,11 @@ export function roomMatches(selector, r) {
 				? id.slice(id.lastIndexOf('_') + 1).toLowerCase()
 				: '';
 	if (rid && s === rid) return true;
-	const kinded = /^(room|zone):(.*)$/.exec(s);
-	if (kinded) return kinded[1] === r.kind && squeeze(kinded[2]) === squeeze(r.name);
-	return squeeze(s) === squeeze(r.name);
+	// The plugin's own rule: `room:`/`zone:` must be its kind, the rest its
+	// name squeezed; a bare selector is its name squeezed.
+	const kinded = /^([^:]*):(.*)$/.exec(s);
+	if (kinded) return kinded[1] === r.kind && !!squeeze(kinded[2]) && squeeze(kinded[2]) === squeeze(r.name);
+	return !!squeeze(s) && squeeze(s) === squeeze(r.name);
 }
 
 /**
@@ -461,7 +474,8 @@ export function roomSwitch(hue, r, on) {
  * offered three while its text said five.
  */
 export function gradientPoints(have, capable, fallback) {
-	const n = capable > 1 ? capable : 3;
+	// Hue takes at most five.
+	const n = capable > 1 ? Math.min(capable, 5) : 3;
 	const base = have.length ? have : [fallback];
 	return Array.from({ length: Math.max(have.length, n) }, (_, i) => base[i] ?? base[base.length - 1]);
 }

@@ -1960,18 +1960,20 @@ fn grouped_light_matches_selector(group: &HueGroupedLight, selector: &str) -> bo
     // Squeezed both sides (each run of other characters one `_`): the
     // plugin page writes "Mom & Dad" as `mom_dad`, this wrote `mom___dad`;
     // either spelling, saved before or after, names the same room.
-    let squeezed = squeeze_selector(&selector);
-    let mut forms = vec![squeeze_selector(&group.name)];
-    if let Some(area) = group.area.as_deref() {
-        forms.push(squeeze_selector(area));
-    }
-    if let Some(kind) = group.group_kind.as_deref() {
-        for form in forms.clone() {
-            forms.push(squeeze_selector(&format!("{kind}:{form}")));
+    // `room:`/`zone:` is the kind, kept apart: `room:kitchen` is no zone
+    // named "Room Kitchen".
+    let names = [Some(group.name.as_str()), group.area.as_deref()];
+    let named = |s: &str| {
+        let s = squeeze_selector(s);
+        !s.is_empty() && names.iter().flatten().any(|n| squeeze_selector(n) == s)
+    };
+    match selector.split_once(':') {
+        Some((kind, name)) if group.group_kind.as_deref() == Some(kind) && named(name) => {
+            return true;
         }
-    }
-    if !squeezed.is_empty() && forms.contains(&squeezed) {
-        return true;
+        Some(_) => {}
+        None if named(&selector) => return true,
+        None => {}
     }
 
     if let Some(kind) = group.group_kind.as_deref() {
@@ -2727,6 +2729,10 @@ mod tests {
         }
         assert!(!grouped_light_matches_selector(&group, "room:mom"));
         assert!(!grouped_light_matches_selector(&group, "zone:mom_dad"));
+        let mut zone = HueGroupedLight::sample();
+        zone.name = "Room Kitchen".to_string();
+        zone.group_kind = Some("zone".to_string());
+        assert!(!grouped_light_matches_selector(&zone, "room:kitchen"));
     }
 
     /// A sensor the bridge hears but cannot send to still sends its readings.

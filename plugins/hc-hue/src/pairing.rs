@@ -731,15 +731,15 @@ pub(crate) async fn learned_known(cell: &LearnedState) {
     }
 }
 
+/// Held from building a learned-state write to persisting it.
+pub(crate) static LEARNED_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The learned-state write `build` makes from what is known of the document,
 /// kept in `cell` too so a follow-up read sees it before core echoes it back.
 /// Kept only when core's document is already here: before it is, the write is
 /// built from nothing, and keeping it made it look like the whole document
 /// (a startup wait taking it for core's, cleanup deciding learned bridges
 /// were known when they were not).
-/// Held from building a learned-state write to persisting it.
-pub(crate) static LEARNED_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 pub(crate) fn learned_write(cell: &LearnedState, build: impl FnOnce(&Value) -> Value) -> Value {
     let mut cell = cell.lock().unwrap_or_else(|p| p.into_inner());
     let current = cell.clone().unwrap_or_else(|| json!({}));

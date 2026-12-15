@@ -129,6 +129,7 @@ describe('a bridge in the plugin’s settings', () => {
 	it('is not found when neither matches, or there is no list', () => {
 		expect(configuredBridge(list, { bridge_id: '001788fffe000000', host: '10.0.0.6' })).toBe(-1);
 		expect(configuredBridge(undefined, { bridge_id: 'ecb5fafffe0a1b2c' })).toBe(-1);
+		expect(configuredBridge([{ host: 'https://10.0.0.6:443/' }], { host: '10.0.0.6' })).toBe(0);
 		expect(configuredBridge([{ bridge_id: '', host: '' }], { bridge_id: '', host: '' })).toBe(-1);
 	});
 });
@@ -148,6 +149,9 @@ describe('a room as a device', () => {
 		expect(roomMatches('zone:mom_dad', mom)).toBe(false);
 		expect(roomMatches('room:kitchen', mom)).toBe(false);
 		expect(roomMatches('9c1d-22', { kind: 'room', name: 'Den', device_id: null, grouped_light_id: '9C1D-22' })).toBe(true);
+		// As the plugin: the kind is kept apart, so these are not Mom & Dad.
+		for (const s of ['room_mom_dad', 'zone:mom_dad']) expect(roomMatches(s, mom)).toBe(false);
+		expect(roomSelector({ kind: 'room', name: 'Den', grouped_light_id: '9c1d-22' })).toBe('9c1d-22');
 		expect(roomMatches('', mom)).toBe(false);
 		// Unpublished, its grouped light's id is not known.
 		expect(roomMatches('3f2a-11', unpublished)).toBe(false);
@@ -185,6 +189,7 @@ describe('a gradient', () => {
 			'#333333'
 		]);
 		expect(gradientPoints([], 0, '#ff8a3d')).toHaveLength(3);
+		expect(gradientPoints([], 7, '#ff8a3d')).toHaveLength(5);
 		expect(gradientPoints(['#111111', '#222222'], 2, '#ff8a3d')).toEqual(['#111111', '#222222']);
 	});
 });
