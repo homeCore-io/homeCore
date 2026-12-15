@@ -322,12 +322,17 @@ async fn start(
         let tx = new_bridge_tx.clone();
         let known = bridges.clone();
         tokio::spawn(async move {
-            let learned = loop {
+            // Core sends none to a plugin that never wrote any (keys all in
+            // the settings), so stop watching after a while.
+            let mut learned = None;
+            for _ in 0..600 {
                 if let Some(l) = ls.lock().unwrap().clone() {
-                    break l;
+                    learned = Some(l);
+                    break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            };
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            let Some(learned) = learned else { return };
             let mut targets = known;
             config::apply_learned_bridges(&mut targets, &learned);
             info!("Core learned-state arrived late; applying it to the running bridges");

@@ -34,7 +34,7 @@
 <script>
 	import Wheel from './lib/Wheel.svelte';
 	import Scenes from './lib/SceneTiles.svelte';
-	import { adopt, effectName, FADES, fadeWords, hexToXy, kelvinToHex, paletteOf, scenesOf, xyToHex } from './lib/hue.js';
+	import { adopt, effectName, FADES, fadeWords, hexToXy, kelvinToHex, paletteOf, scenesOf, stepScenes, xyToHex } from './lib/hue.js';
 
 	let { host: hc, deviceIds = [], value = {} } = $props();
 	const me = $host();
@@ -48,7 +48,7 @@
 	// recall it for the whole room.
 	const sceneAction = $derived(type === 'light' ? 'apply_scene' : 'activate');
 	const roomRid = $derived(type === 'group' ? first?.attributes.group_rid : first?.attributes.room_rid);
-	const scenes = $derived(scenesOf(devices, roomRid));
+	const scenes = $derived(stepScenes(scenesOf(devices, roomRid), type, first?.device_id));
 	const effects = $derived(
 		(Array.isArray(first?.attributes.effect_values) ? first.attributes.effect_values : []).filter((e) => e !== 'no_effect')
 	);

@@ -23,6 +23,11 @@ use plugin_sdk_rs::{DevicePublisher, PluginNotices};
 /// last one; one asked for meanwhile runs when it is up, not never.
 const FALLBACK_REFRESH_COOLDOWN_SECS: u64 = 3;
 
+/// How long after start learned state may still be on its way. Until then,
+/// the devices of a bridge that is not running are kept: they may be a
+/// learned bridge's whose record has not come yet.
+const LEARNED_STATE_GRACE: Duration = Duration::from_secs(45);
+
 /// An event stream down this long, on a bridge that answers requests, raises
 /// a warning.
 const STREAM_DOWN_WARN_AFTER: Duration = Duration::from_secs(5 * 60);
@@ -179,6 +184,9 @@ pub struct Bridge {
     diagnostics: plugin_sdk_rs::PluginDiagnostics,
     /// Bridge id → the task following its event stream.
     streams: HashMap<String, tokio::task::JoinHandle<()>>,
+    /// When the runtime started: learned state that has not come by
+    /// [`LEARNED_STATE_GRACE`] after it is taken to be none.
+    started: Instant,
 }
 
 impl Bridge {
@@ -220,6 +228,7 @@ impl Bridge {
             stream_down_since: HashMap::new(),
             diagnostics,
             streams: HashMap::new(),
+            started: Instant::now(),
         }
     }
 
@@ -537,7 +546,11 @@ impl Bridge {
             kept.retain(|b| !b.eq_ignore_ascii_case(f));
         }
         let running: Vec<String> = self.apis.iter().map(|a| a.target().device_id()).collect();
-        let learned_seen = learned.is_some();
+        // Core sends learned state only once the plugin has written some (a
+        // bridge paired from the page), so an install whose keys are all in
+        // its settings never gets any: after the grace, devices of a bridge
+        // taken out of the settings are cleaned up again.
+        let learned_seen = learned.is_some() || self.started.elapsed() >= LEARNED_STATE_GRACE;
         let forgotten = forgotten.unwrap_or("").to_string();
         let live = self.registry.all_device_ids();
         match self

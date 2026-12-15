@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { batteryLow, refreshProblem, runStreaming } from './hue.js';
+import { batteryLow, refreshProblem, runStreaming, stepScenes } from './hue.js';
 
 describe('a streaming action', () => {
 	const streaming = (end, events = []) => ({
@@ -49,5 +49,20 @@ describe('a low battery', () => {
 		expect(batteryLow(sensor(20), undefined)).toBe(true);
 		expect(batteryLow(sensor(21), undefined)).toBe(false);
 		expect(batteryLow(undefined, undefined)).toBe(false);
+	});
+});
+
+describe('the scenes a step offers', () => {
+	const scene = (id, attrs) => ({ device_id: id, attributes: attrs });
+	const relax = scene('s1', { lights: [{ device_id: 'lamp' }, { device_id: 'desk' }] });
+	const read = scene('s2', { lights: [{ device_id: 'desk' }] });
+	const natural = scene('s3', { smart: true });
+	const all = [relax, read, natural];
+
+	it('gives a light only the scenes that set it, never a smart one', () => {
+		expect(stepScenes(all, 'light', 'lamp')).toEqual([relax]);
+	});
+	it('gives a room every plain scene, never a smart one', () => {
+		expect(stepScenes(all, 'group', 'room')).toEqual([relax, read]);
 	});
 });

@@ -214,3 +214,14 @@ export function refreshProblem(result) {
 	const n = Number(result.data?.failed ?? 0);
 	return n > 0 ? `${n} bridge${n === 1 ? '' : 's'} did not answer.` : '';
 }
+
+/** The scenes an automation step on a `type` device can apply. A smart scene
+ * is recalled only through its own device, so a room or light step can't
+ * take one; a light takes only the scenes that set it (`apply_scene` sets
+ * its part, and a scene without it has none). */
+export function stepScenes(scenes, type, deviceId) {
+	if (type === 'scene') return scenes;
+	const plain = scenes.filter((s) => !s.attributes.smart);
+	if (type !== 'light') return plain;
+	return plain.filter((s) => Array.isArray(s.attributes.lights) && s.attributes.lights.some((e) => e?.device_id === deviceId));
+}
