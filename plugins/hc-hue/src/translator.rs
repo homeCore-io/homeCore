@@ -577,11 +577,34 @@ pub fn light_actions(light: &HueLight) -> Vec<Action> {
             .icon("light")
             .sentence("pulse {device} once"),
     );
+    if light.supports_dimming {
+        out.push(brightness_step_action());
+    }
     if let Some(signal) = signal_action(&light.signal_values) {
         out.push(signal);
     }
     out.push(apply_scene_action());
     out
+}
+
+/// Brighter or dimmer by an amount (`dimming_delta`). An action, not an
+/// attribute: nothing reports a step back, so it has no value to show.
+/// `{"brightness_step": n}` on its own is still taken.
+fn brightness_step_action() -> Action {
+    Action::new("brightness_step")
+        .label("Brighter or dimmer")
+        .category("Light")
+        .icon("light")
+        .description("Changes the brightness by this much; less than zero is dimmer.")
+        .param(
+            Param::float("brightness_step")
+                .label("By")
+                .unit("%")
+                .range(-100.0, 100.0)
+                .step(1.0)
+                .required(),
+        )
+        .sentence("change the brightness of {device} by {brightness_step}")
 }
 
 /// The kinds of flash `signal` can ask for, in the order they are offered.
@@ -716,6 +739,10 @@ pub fn light_capabilities(light: &HueLight) -> Value {
         caps.insert(
             "brightness_pct".to_string(),
             json!({ "type": "number", "minimum": 0.0, "maximum": 100.0 }),
+        );
+        caps.insert(
+            "brightness_step".to_string(),
+            json!({ "type": "number", "minimum": -100.0, "maximum": 100.0 }),
         );
     }
 
@@ -858,6 +885,7 @@ pub fn group_schema(group: &HueGroupedLight) -> Value {
                 .category("Light")
                 .icon("light")
                 .sentence("pulse {device} once"),
+            brightness_step_action(),
             group_signal_action(),
             group_activate_action(),
             Action::new("save_scene")
@@ -873,6 +901,7 @@ pub fn grouped_light_capabilities() -> Value {
     json!({
         "on": { "type": "boolean" },
         "brightness_pct": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+        "brightness_step": { "type": "number", "minimum": -100.0, "maximum": 100.0 },
         "transition_ms": { "type": "integer", "minimum": 0 }
     })
 }
@@ -1786,6 +1815,28 @@ mod group_schema_tests {
         let wire = serde_json::to_string(&group_schema(&HueGroupedLight::sample())).unwrap();
         assert!(!wire.contains("duration_ms"), "{wire}");
         assert!(wire.contains("duration_secs"));
+    }
+
+    /// `brightness_step` is taken, so it is declared: on a dimmable light and
+    /// on a room, and in both capability lists.
+    #[test]
+    fn brightness_step_is_declared_where_it_is_taken() {
+        let has_step =
+            |actions: Vec<Action>| actions.iter().any(|a| a.build()["id"] == "brightness_step");
+        let mut light = HueLight::sample();
+        light.supports_dimming = true;
+        assert!(has_step(light_actions(&light)));
+        assert!(light_capabilities(&light).get("brightness_step").is_some());
+        let full = with_actions(&light_schema(&light), light_actions(&light));
+        plugin_sdk_rs::conformance::check_device_schema_json(&full).assert_ok();
+        light.supports_dimming = false;
+        assert!(!has_step(light_actions(&light)));
+
+        let group = serde_json::to_value(group_schema(&HueGroupedLight::sample())).unwrap();
+        assert!(group.to_string().contains("\"brightness_step\""), "{group}");
+        assert!(grouped_light_capabilities()
+            .get("brightness_step")
+            .is_some());
     }
 
     /// A light is offered only the flashes it says it can do, and a colour

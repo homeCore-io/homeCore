@@ -199,6 +199,18 @@ pub fn parse_homecore_command(payload: Value) -> PluginCommand {
                 ..Default::default()
             });
         }
+        if action == "brightness_step" {
+            return match payload.get("brightness_step").and_then(Value::as_f64) {
+                Some(step) => PluginCommand::SetLightState(LightCommand {
+                    brightness_step: Some(step.clamp(-100.0, 100.0)),
+                    transition_ms: transition_ms(&payload),
+                    ..Default::default()
+                }),
+                None => PluginCommand::Invalid(
+                    "brightness_step needs an amount (brightness_step, -100 to 100)".to_string(),
+                ),
+            };
+        }
         if action == "signal" {
             return match signal_of(&payload) {
                 Ok(signal) => PluginCommand::SetLightState(LightCommand {
@@ -579,6 +591,26 @@ mod tests {
             PluginCommand::SetLightState(l) => l,
             other => panic!("expected SetLightState for {payload}, got {other:?}"),
         }
+    }
+
+    /// The declared `brightness_step` action and the bare field reach the
+    /// same command.
+    #[test]
+    fn brightness_step_is_taken_as_an_action_or_a_field() {
+        for payload in [
+            json!({ "action": "brightness_step", "brightness_step": -20 }),
+            json!({ "brightness_step": -20 }),
+        ] {
+            assert_eq!(light(payload).brightness_step, Some(-20.0));
+        }
+        assert_eq!(
+            light(json!({ "action": "brightness_step", "brightness_step": 400 })).brightness_step,
+            Some(100.0)
+        );
+        assert!(matches!(
+            parse_homecore_command(json!({ "action": "brightness_step" })),
+            PluginCommand::Invalid(_)
+        ));
     }
 
     /// One point is not a gradient: refused in words rather than sent for
