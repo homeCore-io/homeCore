@@ -408,6 +408,12 @@ impl Bridge {
     /// The bridge device's `live`: whether its event stream is up, which the
     /// plugin page shows as "Live" or "Checked every … s".
     async fn publish_live(&self, device_id: &str, live: bool) {
+        // A bridge that is not answering is said offline once; a state now
+        // would bring it back online in homeCore. Its next good read says
+        // `live` with the rest.
+        if self.registry.bridge_is_offline(device_id) {
+            return;
+        }
         if let Err(e) = self
             .publisher
             .publish_state_partial(device_id, &json!({ "live": live }))

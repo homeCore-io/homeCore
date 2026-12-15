@@ -235,6 +235,33 @@ impl HueRegistry {
         self.by_device_id.insert(device_id, snapshot);
     }
 
+    /// Whether a bridge is marked as not answering.
+    pub fn bridge_is_offline(&self, device_id: &str) -> bool {
+        self.by_device_id.get(device_id).is_some_and(|s| !s.online)
+    }
+
+    /// Mark a bridge as not answering. True when that is news: it was
+    /// online, or not known yet.
+    pub fn mark_bridge_offline(&mut self, device_id: &str) -> bool {
+        match self.by_device_id.get_mut(device_id) {
+            Some(s) if !s.online => false,
+            Some(s) => {
+                s.online = false;
+                true
+            }
+            None => {
+                self.by_device_id.insert(
+                    device_id.to_string(),
+                    BridgeSnapshot {
+                        online: false,
+                        summary: serde_json::Value::Null,
+                    },
+                );
+                true
+            }
+        }
+    }
+
     pub fn bridge_count(&self) -> usize {
         self.by_device_id.len()
     }
@@ -736,6 +763,25 @@ mod tests {
     use crate::hue::models::{HueAuxDevice, HueScene};
     use serde_json::json;
     use std::collections::HashSet;
+
+    /// A bridge that stops answering is said offline once, not every
+    /// resync; a good read brings it back.
+    #[test]
+    fn a_bridge_is_said_offline_once() {
+        let mut r = HueRegistry::default();
+        assert!(r.mark_bridge_offline("hue.b"));
+        assert!(r.bridge_is_offline("hue.b"));
+        assert!(!r.mark_bridge_offline("hue.b"));
+        r.upsert_bridge(
+            "hue.b".into(),
+            BridgeSnapshot {
+                online: true,
+                summary: json!({}),
+            },
+        );
+        assert!(!r.bridge_is_offline("hue.b"));
+        assert!(r.mark_bridge_offline("hue.b"));
+    }
 
     /// A full read carries the last command's result, so it doesn't wipe it
     /// from homeCore; what the read itself says wins.
