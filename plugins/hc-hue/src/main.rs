@@ -21,6 +21,11 @@ use config::HuePluginConfig;
 const MAX_ATTEMPTS: u32 = 3;
 const RETRY_DELAY_SECS: u64 = 60;
 
+/// Set when the plugin is told to stop, before homeCore is told its devices
+/// are offline: what runs on (startup, a pairing) says nothing after it.
+pub(crate) static STOPPING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[tokio::main]
 async fn main() {
     let config_path = std::env::args()
@@ -245,6 +250,7 @@ async fn start(
             let tx = stop_tx.clone();
             let runtime = stop_runtime.clone();
             async move {
+                STOPPING.store(true, std::sync::atomic::Ordering::SeqCst);
                 let (ack, done) = tokio::sync::oneshot::channel();
                 if tx.send(ack).await.is_ok() {
                     let _ = tokio::time::timeout(std::time::Duration::from_millis(300), done).await;
@@ -380,6 +386,10 @@ async fn start(
         "Hue bridges registered with homeCore"
     );
 
+    // Stopped while starting (no runtime yet to abort): say nothing more.
+    if STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+        return std::future::pending().await;
+    }
     let bridge_runtime = Bridge::new(
         cfg.clone(),
         bridges,
@@ -408,6 +418,9 @@ pub(crate) async fn register_bridge_device(
     publisher: &plugin_sdk_rs::DevicePublisher,
     bridge: &hue::models::BridgeTarget,
 ) {
+    if STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
     let bridge_device_id = bridge.device_id();
     if let Err(e) = publisher
         .register_device_full(

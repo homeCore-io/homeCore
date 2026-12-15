@@ -509,14 +509,14 @@ pub fn build_bridge_state_delta(
             record.extend(old);
         }
     }
-    // What else it said stays (an address set on the plugin's page). Paired
-    // here, this is where the bridge is: that address follows.
+    // What else it said stays. Paired here, this is where the bridge is: its
+    // address, which wins over the settings file's host at a restart (a
+    // bridge listed there and re-paired after a move went back to the old
+    // address otherwise).
     record.insert("app_key".into(), serde_json::json!(app_key));
     record.insert("host".into(), serde_json::json!(target.host));
     record.insert("name".into(), serde_json::json!(target.name));
-    if record.contains_key("address") {
-        record.insert("address".into(), serde_json::json!(target.host));
-    }
+    record.insert("address".into(), serde_json::json!(target.host));
     bridges.insert(target.bridge_id.clone(), serde_json::Value::Object(record));
     serde_json::json!({ "bridges": bridges })
 }

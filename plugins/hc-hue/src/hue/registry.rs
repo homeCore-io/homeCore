@@ -46,6 +46,8 @@ pub struct RegisteredScene {
     /// rather than declaring a state row that never fills in.
     pub reports_status: bool,
     pub smart: bool,
+    /// The room or zone the scene is of.
+    pub group_rid: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +71,9 @@ pub struct HueRegistry {
     by_device_id: HashMap<String, BridgeSnapshot>,
     /// Lamps and sensors their bridge cannot reach, by published id.
     unreachable: HashSet<String>,
+    /// What else of each light its schema says (dimming, colour, flashes,
+    /// speed, gradient size), so a change to any of it says the schema again.
+    light_schema_said: HashMap<String, String>,
     lights_by_device_id: HashMap<String, RegisteredLight>,
     groups_by_device_id: HashMap<String, RegisteredGroup>,
     scenes_by_device_id: HashMap<String, RegisteredScene>,
@@ -323,8 +328,20 @@ impl HueRegistry {
                 mirek_range: RegisteredLight::mirek_range_of(light),
             },
         );
+        let said = format!(
+            "{}|{}|{:?}|{}|{}",
+            light.supports_dimming,
+            light.supports_color_xy,
+            light.signal_values,
+            light.dynamic_status.is_some() || light.dynamic_speed.is_some(),
+            light.gradient_points_capable,
+        );
+        let schema_changed = self
+            .light_schema_said
+            .insert(light.device_id.clone(), said.clone())
+            .is_some_and(|before| before != said);
         let now = &self.lights_by_device_id[&light.device_id];
-        self.republishing || before.as_ref() != Some(now)
+        self.republishing || schema_changed || before.as_ref() != Some(now)
     }
 
     pub fn get_light_binding(&self, device_id: &str) -> Option<&RegisteredLight> {
@@ -381,8 +398,13 @@ impl HueRegistry {
     }
 
     pub fn ensure_scene(&mut self, scene: &HueScene) -> bool {
-        if !self.republishing && self.scenes_by_device_id.contains_key(&scene.device_id) {
-            return false;
+        if !self.republishing {
+            if let Some(known) = self.scenes_by_device_id.get_mut(&scene.device_id) {
+                // Moved to another room, or made smart: what commands check.
+                known.group_rid = scene.group_rid.clone();
+                known.smart = scene.smart;
+                return false;
+            }
         }
         self.scenes_by_device_id.insert(
             scene.device_id.clone(),
@@ -391,6 +413,7 @@ impl HueRegistry {
                 scene_rid: scene.resource_id.clone(),
                 reports_status: scene.active.is_some(),
                 smart: scene.smart,
+                group_rid: scene.group_rid.clone(),
             },
         );
         true
@@ -422,6 +445,19 @@ impl HueRegistry {
         self.scenes_by_device_id
             .get(device_id)
             .map(|b| b.scene_rid.clone())
+    }
+
+    /// One of this bridge's scenes, by its homeCore device id or its Hue id.
+    pub fn scene_on_bridge(&self, bridge_id: &str, id: &str) -> Option<RegisteredScene> {
+        self.scenes_by_device_id
+            .get(id)
+            .or_else(|| {
+                self.scenes_by_device_id
+                    .values()
+                    .find(|s| s.scene_rid == id)
+            })
+            .filter(|s| s.bridge_id.eq_ignore_ascii_case(bridge_id))
+            .cloned()
     }
 
     pub fn scene_count(&self) -> usize {

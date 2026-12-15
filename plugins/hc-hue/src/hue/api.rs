@@ -357,6 +357,7 @@ pub struct HueApiClient {
 
 impl HueApiClient {
     pub fn new(target: BridgeTarget) -> Self {
+        super::ids::know_bridge(&target.device_id());
         let app_key = Arc::new(RwLock::new(target.app_key.clone()));
         let client = Client::builder()
             .timeout(Duration::from_secs(8))
@@ -1819,7 +1820,13 @@ async fn bridge_accepted(response: reqwest::Response, prefix: &str) -> Result<()
         Err(e) => format!("(unreadable: {e})"),
     };
     if !status.is_success() {
-        bail!("{prefix}status={status} body={text}");
+        // Its own words, not its JSON: this is what a person reads. The whole
+        // answer goes to the log.
+        debug!(%status, body = %text, "The Hue bridge refused a write");
+        match refusal_in(&text) {
+            Some(why) => bail!("{prefix}the bridge refused it: {why}"),
+            None => bail!("{prefix}the bridge answered {status}"),
+        }
     }
     if let Some(why) = refusal_in(&text) {
         bail!("{prefix}the bridge answered {status} but reported: {why}");

@@ -804,7 +804,11 @@ pub fn light_capabilities(light: &HueLight) -> Value {
     }
 
     if light.supports_identify {
-        caps.insert("identify".to_string(), json!({ "type": "boolean" }));
+        // A blink to find it: only `true` does anything.
+        caps.insert(
+            "identify".to_string(),
+            json!({ "type": "boolean", "enum": [true] }),
+        );
     }
 
     Value::Object(caps)
@@ -906,8 +910,7 @@ pub fn grouped_light_capabilities() -> Value {
     json!({
         "on": { "type": "boolean" },
         "brightness_pct": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
-        "brightness_step": { "type": "number", "minimum": -100.0, "maximum": 100.0 },
-        "transition_ms": { "type": "integer", "minimum": 0 }
+        "brightness_step": { "type": "number", "minimum": -100.0, "maximum": 100.0 }
     })
 }
 

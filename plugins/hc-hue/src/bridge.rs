@@ -361,6 +361,9 @@ impl Bridge {
         if let Some((_, task)) = self.command_tasks.remove(&target.bridge_id) {
             task.abort();
         }
+        // The page's rooms list too: its rooms stayed listed, each with a
+        // working switch, until the plugin restarted.
+        crate::ui_actions::set_rooms(self.registry.rooms());
         info!(
             bridge_id = %target.bridge_id,
             matched = idx.is_some(),
@@ -609,6 +612,9 @@ impl Bridge {
                     .map(|id| ids::device_id(id, None)),
             );
         }
+        for b in &kept {
+            ids::know_bridge(b);
+        }
         if let Some(f) = forgotten {
             kept.retain(|b| !b.eq_ignore_ascii_case(f));
         }
@@ -681,6 +687,13 @@ impl Bridge {
             }
             Err(e) => {
                 warn!(bridge = %target.bridge_id, error = %format!("{e:#}"), "Hue bridge refresh failed");
+                // Its event stream still up, the bridge is there: one read
+                // failed (a 503 in a burst, a slow answer). Read again soon,
+                // not at the next resync; until then its devices are said
+                // offline.
+                if live {
+                    self.refresh_owed.insert(target.bridge_id.clone());
+                }
                 self.reachability
                     .insert(target.bridge_id.clone(), Some(format!("{e:#}")));
             }
@@ -1183,7 +1196,13 @@ impl Bridge {
         let bridge_id = api.target().bridge_id.clone();
         // Not answering: the command would wait its turn and its timeout
         // only to fail, and a burst of them made minutes of queue.
-        let bridge_down = self.registry.bridge_is_offline(&api.target().device_id());
+        // Its event stream up says it is there, whatever one failed read said.
+        let bridge_down = self.registry.bridge_is_offline(&api.target().device_id())
+            && !self
+                .live
+                .get(&api.target().bridge_id)
+                .copied()
+                .unwrap_or(false);
         let down = || Err(anyhow::anyhow!("the Hue bridge is not answering"));
 
         // Commands every kind of device takes.
@@ -1230,6 +1249,11 @@ impl Bridge {
             &target, cmd,
         ) {
             (Target::Bridge, PluginCommand::PairBridge) => {
+                // Pairing says how it goes on the bridge device, which would
+                // put a bridge that is not answering back online.
+                if bridge_down {
+                    return self.finish(device_id, "pair_bridge", down(), None).await;
+                }
                 self.spawn_device_pairing(device_id, &api).await;
                 return Ok(());
             }
@@ -1267,10 +1291,34 @@ impl Bridge {
                 Target::Light(_) | Target::Group(_) | Target::Scene(_),
                 PluginCommand::ActivateScene { scene_id, recall },
             ) => {
-                let scene_rid = match (&target, scene_id) {
-                    // The Hue scene's own id, or its homeCore device id.
-                    (_, Some(id)) => self.registry.scene_rid_for(&id).unwrap_or(id),
-                    (Target::Scene(b), None) => b.scene_rid.clone(),
+                // The scene named, on this bridge: smart or not is the scene's
+                // (a room showing "Natural light" sent it as a plain scene),
+                // and a room shows only its own (another room's lit that one).
+                let named = match (&target, scene_id) {
+                    (_, Some(id)) => match self.registry.scene_on_bridge(&bridge_id, &id) {
+                        Some(s) => Some(s),
+                        None => {
+                            let r = Err(anyhow::anyhow!("that is not one of this bridge's scenes"));
+                            return self.finish(device_id, "activate_scene", r, None).await;
+                        }
+                    },
+                    (Target::Scene(_), None) => None,
+                    _ => {
+                        let r = Err(anyhow::anyhow!("missing scene_id"));
+                        return self.finish(device_id, "activate_scene", r, None).await;
+                    }
+                };
+                if let (Target::Group(g), Some(s)) = (&target, &named) {
+                    if let (Some(room), Some(of)) = (&g.owner_rid, &s.group_rid) {
+                        if room != of {
+                            let r = Err(anyhow::anyhow!("that scene is another room's"));
+                            return self.finish(device_id, "activate_scene", r, None).await;
+                        }
+                    }
+                }
+                let (scene_rid, smart) = match (&target, &named) {
+                    (_, Some(s)) => (s.scene_rid.clone(), s.smart),
+                    (Target::Scene(b), None) => (b.scene_rid.clone(), b.smart),
                     _ => {
                         let r = Err(anyhow::anyhow!("missing scene_id"));
                         return self.finish(device_id, "activate_scene", r, None).await;
@@ -1281,7 +1329,6 @@ impl Bridge {
                     Target::Group(_) => "group_device_command",
                     _ => "light_device_command",
                 };
-                let smart = matches!(&target, Target::Scene(b) if b.smart);
                 let rid = scene_rid.clone();
                 (
                     "activate_scene",
@@ -1570,6 +1617,8 @@ impl Bridge {
             if !self.live.get(bridge_id).copied().unwrap_or(false) && waiting {
                 self.refresh_owed.insert(bridge_id.to_string());
             } else if !self.live.get(bridge_id).copied().unwrap_or(false) {
+                // This read covers what the burst's earlier commands owed.
+                self.refresh_owed.remove(bridge_id);
                 if let Some(api) = self
                     .apis
                     .iter()
@@ -1650,6 +1699,9 @@ impl Bridge {
                         break;
                     }
                     Err(e) if Self::is_link_button_not_pressed_error(&e.to_string()) => {
+                        if crate::STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+                            return;
+                        }
                         if let Err(e) = publisher
                             .publish_state_partial(
                                 &device_id,
@@ -1694,6 +1746,9 @@ impl Bridge {
                             "pairing_last_error": e })
                 }
             };
+            if crate::STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
             if let Err(e) = publisher.publish_state_partial(&device_id, &patch).await {
                 warn!(device_id, error = %e, "Could not publish how pairing ended");
             }
@@ -2122,6 +2177,10 @@ impl Bridge {
         success: bool,
         error: Option<&str>,
     ) {
+        // Not for a device said offline: any state puts it back online.
+        if self.registry.is_unreachable(device_id) || self.registry.bridge_is_offline(device_id) {
+            return;
+        }
         let action = if active { "start" } else { "stop" };
         let mut patch = json!({
             "last_entertainment_command_config_id": config_id,

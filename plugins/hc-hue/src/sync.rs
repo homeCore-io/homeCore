@@ -161,6 +161,15 @@ pub async fn refresh_bridge_state(
             scene_lights::SceneMatcher::new(&scenes, &lights),
         );
         let light_owner_to_device = build_light_owner_map(&lights);
+        // A battery lamp's battery, compacted onto the lamp: said in its full
+        // state. Said after it as a partial, the full state first removed it
+        // and the partial put it back, two writes and two history rows per
+        // lamp at every resync.
+        let lamp_facets = if cfg.compact_motion_facets {
+            lamp_facets(&api.aux_devices(&resources), &light_owner_to_device)
+        } else {
+            HashMap::new()
+        };
         let mut published_light_ids: HashSet<String> = HashSet::new();
         for light in &lights {
             published_light_ids.insert(light.device_id.clone());
@@ -208,9 +217,13 @@ pub async fn refresh_bridge_state(
             let reachable = light.reachable.unwrap_or(true);
             registry.set_reachable(&light.device_id, reachable);
             if reachable {
-                publisher
-                    .publish_state(&light.device_id, &with_showing(registry, light))
-                    .await?;
+                let mut state = with_showing(registry, light);
+                if let (Some(obj), Some(extra)) =
+                    (state.as_object_mut(), lamp_facets.get(&light.device_id))
+                {
+                    obj.extend(extra.clone());
+                }
+                publisher.publish_state(&light.device_id, &state).await?;
                 if registry.first_retirement(&light.device_id) {
                     publisher
                         .publish_state_partial(
@@ -529,7 +542,10 @@ pub async fn refresh_bridge_state(
         // unless it is offline: a battery lamp out of reach got its "offline"
         // above and then its battery reading, which put it back online.
         for (device_id, patch) in compacted_partial_patches {
-            if !patch.is_empty() && !registry.is_unreachable(&device_id) {
+            if !patch.is_empty()
+                && !registry.is_unreachable(&device_id)
+                && !lamp_facets.contains_key(&device_id)
+            {
                 publisher
                     .publish_state_partial(&device_id, &Value::Object(patch))
                     .await?;
@@ -753,6 +769,13 @@ fn aux_device_type(resource_type: &str) -> &str {
     }
 }
 
+/// Whether the bridge still hears a sensor with this connectivity status.
+/// `unidirectional_incoming` is heard but cannot be sent to: a sensor only
+/// sends, so its readings still come and it is there.
+fn sensor_heard(status: &str) -> bool {
+    matches!(status, "connected" | "unidirectional_incoming")
+}
+
 /// Whether a sensor is there, from all its parts.
 ///
 /// It is not when the bridge cannot reach it (`zigbee_connectivity`), or when
@@ -791,7 +814,7 @@ impl Presence {
                     .attributes
                     .get("connectivity_status")
                     .and_then(|v| v.as_str())
-                    .is_some_and(|s| s != "connected") =>
+                    .is_some_and(|s| !sensor_heard(s)) =>
             {
                 self.cut_off = true;
             }
@@ -1356,14 +1379,19 @@ async fn apply_event_item(
                 {
                     applied = true;
                     if let Some(status) = item.get("status").and_then(|v| v.as_str()) {
-                        // Back: no longer offline, so its status is said.
-                        if status == "connected" {
-                            registry.set_reachable(&device_id, true);
-                        }
-                        // A sensor's status first: homeCore takes any state
-                        // as a sign of life, so said after the "offline" it
-                        // brought the sensor straight back online.
-                        if !registry.is_primary_device_id(&device_id) {
+                        let lamp = registry.is_primary_device_id(&device_id);
+                        let bridge_down = registry
+                            .bridge_is_offline(&crate::hue::ids::device_id(bridge_id, None));
+                        if lamp {
+                            // A lamp the bridge cannot send to cannot be
+                            // commanded: it is there only when connected.
+                            let there = status == "connected" && !bridge_down;
+                            registry.set_reachable(&device_id, there);
+                            publisher.publish_availability(&device_id, there).await?;
+                        } else if !sensor_heard(status) {
+                            // A sensor the bridge no longer hears: its status
+                            // first (said after the "offline", any state put
+                            // it straight back online), then "offline".
                             say_partial(
                                 publisher,
                                 registry,
@@ -1371,12 +1399,12 @@ async fn apply_event_item(
                                 &json!({"connectivity_status": status}),
                             )
                             .await?;
+                            registry.set_reachable(&device_id, false);
+                            publisher.publish_availability(&device_id, false).await?;
                         }
-                        registry.set_reachable(&device_id, status == "connected");
-                        // A lamp or sensor the bridge cannot reach is not there.
-                        publisher
-                            .publish_availability(&device_id, status == "connected")
-                            .await?;
+                        // A sensor heard again is left to the read this event
+                        // asks for: it knows whether the sensor is switched
+                        // off, and "online" said here flipped one that was.
                     }
                 }
                 alerts_stale = true;
@@ -1729,6 +1757,29 @@ fn should_compact_to_primary_aux(resource_type: &str) -> bool {
             | "device_power"
             | "zigbee_connectivity"
     )
+}
+
+/// What a lamp's own facets (its battery) add to its state, by the lamp's
+/// device id: the attributes a compacted `device_power` would publish.
+fn lamp_facets(
+    aux_devices: &[HueAuxDevice],
+    light_owner_to_device: &HashMap<String, String>,
+) -> HashMap<String, serde_json::Map<String, Value>> {
+    let mut out: HashMap<String, serde_json::Map<String, Value>> = HashMap::new();
+    for aux in aux_devices
+        .iter()
+        .filter(|a| a.resource_type == "device_power")
+    {
+        let Some(lamp) = light_owner_to_device.get(&aux.owner_rid) else {
+            continue;
+        };
+        let mut state = translator::aux_state(aux);
+        strip_aux_metadata(&mut state);
+        if let Some(obj) = state.as_object() {
+            out.entry(lamp.clone()).or_default().extend(obj.clone());
+        }
+    }
+    out
 }
 
 fn compact_publish_device_id(
@@ -2594,6 +2645,35 @@ mod tests {
             !registry.renamed(&light.device_id, &light.name, light.area.as_deref()),
             "the light's own name is left as it was"
         );
+    }
+
+    /// A sensor the bridge hears but cannot send to still sends its readings.
+    #[test]
+    fn a_sensor_heard_one_way_is_there() {
+        assert!(sensor_heard("connected"));
+        assert!(sensor_heard("unidirectional_incoming"));
+        assert!(!sensor_heard("connectivity_issue"));
+        assert!(!sensor_heard("disconnected"));
+    }
+
+    /// A battery lamp's battery goes in its full state, by the lamp's id.
+    #[test]
+    fn a_lamps_battery_is_part_of_its_state() {
+        let power = HueAuxDevice {
+            bridge_id: "b1".to_string(),
+            area: None,
+            owner_rid: "dev-lamp".to_string(),
+            resource_type: "device_power".to_string(),
+            resource_id: "p1".to_string(),
+            device_id: "hue.b1_p1".to_string(),
+            name: "Go".to_string(),
+            attributes: json!({ "battery_pct": 80, "battery_state": "normal" }),
+        };
+        let owners = HashMap::from([("dev-lamp".to_string(), "hue.b1_l1".to_string())]);
+        let facets = lamp_facets(&[power], &owners);
+        let lamp = &facets["hue.b1_l1"];
+        assert_eq!(lamp["battery_pct"], 80);
+        assert!(!lamp.contains_key("resource_type"), "metadata stripped");
     }
 
     /// A plain colour on a gradient strip ends the gradient: its points go,
