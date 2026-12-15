@@ -437,6 +437,23 @@ pub fn apply_learned_bridges(targets: &mut Vec<BridgeTarget>, learned: &serde_js
         if host.is_empty() {
             continue;
         }
+        // The same bridge under another id: a settings entry discovery could
+        // not name gets its address for an id, and its learned record has
+        // the real one. One bridge, so one target, which takes the real id
+        // and the key; added again, it ran twice under two ids.
+        if let Some(t) = targets.iter_mut().find(|t| t.host == host) {
+            if t.bridge_id == host.replace('.', "_") {
+                t.bridge_id = bridge_id.clone();
+            }
+            if t.app_key.is_none() {
+                t.app_key = rec
+                    .get("app_key")
+                    .and_then(|v| v.as_str())
+                    .filter(|k| !k.is_empty())
+                    .map(String::from);
+            }
+            continue;
+        }
         targets.push(BridgeTarget {
             name: rec
                 .get("name")
@@ -554,11 +571,26 @@ impl BridgeConfig {
         let mut bridge_id = self.bridge_id.clone();
 
         if host.is_empty() || bridge_id.is_empty() {
-            if let Some(found) = discovered.iter().find(|d| {
-                (!self.bridge_id.is_empty() && d.bridge_id.eq_ignore_ascii_case(&self.bridge_id))
-                    || (!self.host.is_empty() && d.host == self.host)
-                    || d.name.eq_ignore_ascii_case(&self.name)
-            }) {
+            // By what the entry says, most certain first, and by name only
+            // when it says neither and the name is one bridge's alone: every
+            // Hue bridge is called "Hue Bridge" until renamed, so a name
+            // match took another bridge's id or address.
+            let by_name: Vec<&DiscoveredBridge> = discovered
+                .iter()
+                .filter(|d| d.name.eq_ignore_ascii_case(&self.name))
+                .collect();
+            let found = if !self.bridge_id.is_empty() {
+                discovered
+                    .iter()
+                    .find(|d| d.bridge_id.eq_ignore_ascii_case(&self.bridge_id))
+            } else if !self.host.is_empty() {
+                discovered.iter().find(|d| d.host == self.host)
+            } else if by_name.len() == 1 {
+                Some(by_name[0])
+            } else {
+                None
+            };
+            if let Some(found) = found {
                 if host.is_empty() {
                     host = found.host.clone();
                 }
@@ -832,6 +864,63 @@ mod tests {
         let spare = targets.iter().find(|t| t.bridge_id == "bridge-2").unwrap();
         assert_eq!(spare.host, "10.0.0.20");
         assert_eq!(spare.app_key.as_deref(), Some("K2"));
+    }
+
+    /// A settings entry named by its address only, with its real id and key
+    /// learned: one bridge, not two.
+    #[test]
+    fn a_learned_bridge_at_a_known_address_is_the_same_bridge() {
+        use crate::hue::models::BridgeTarget;
+        let mut targets = vec![BridgeTarget {
+            name: "main".into(),
+            bridge_id: "10_0_0_10".into(),
+            host: "10.0.0.10".into(),
+            app_key: None,
+            verify_tls: true,
+            allow_self_signed: true,
+        }];
+        let learned = serde_json::json!({
+            "bridges": { "001788fffe6841b3": { "app_key": "K1", "host": "10.0.0.10" } }
+        });
+        apply_learned_bridges(&mut targets, &learned);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].bridge_id, "001788fffe6841b3");
+        assert_eq!(targets[0].app_key.as_deref(), Some("K1"));
+    }
+
+    /// Every bridge is "Hue Bridge" until renamed: an entry giving an
+    /// address takes that bridge's id, never another's of the same name, and
+    /// a name alone names nothing when two bridges share it.
+    #[test]
+    fn an_entry_takes_its_own_bridges_id_not_one_of_the_same_name() {
+        let found = vec![
+            DiscoveredBridge {
+                name: "Hue Bridge".into(),
+                bridge_id: "aaaa".into(),
+                host: "10.0.0.5".into(),
+            },
+            DiscoveredBridge {
+                name: "Hue Bridge".into(),
+                bridge_id: "bbbb".into(),
+                host: "10.0.0.6".into(),
+            },
+        ];
+        let entry = |host: &str| BridgeConfig {
+            name: "Hue Bridge".into(),
+            bridge_id: String::new(),
+            host: host.into(),
+            app_key: String::new(),
+            verify_tls: true,
+            allow_self_signed: true,
+        };
+        assert_eq!(
+            entry("10.0.0.6").to_target(&found).unwrap().bridge_id,
+            "bbbb"
+        );
+        assert!(
+            entry("").to_target(&found).is_none(),
+            "which one is unknowable"
+        );
     }
 
     #[test]

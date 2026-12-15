@@ -23,6 +23,11 @@ use plugin_sdk_rs::{DevicePublisher, PluginNotices};
 /// last one; one asked for meanwhile runs when it is up, not never.
 const FALLBACK_REFRESH_COOLDOWN_SECS: u64 = 3;
 
+/// How long after start learned state may still be on its way. Until then,
+/// the devices of a bridge that is not running are kept: they may be a
+/// learned bridge's whose record has not come yet.
+const LEARNED_STATE_GRACE: Duration = Duration::from_secs(45);
+
 /// An event stream down this long, on a bridge that answers requests, raises
 /// a warning.
 const STREAM_DOWN_WARN_AFTER: Duration = Duration::from_secs(5 * 60);
@@ -179,6 +184,9 @@ pub struct Bridge {
     diagnostics: plugin_sdk_rs::PluginDiagnostics,
     /// Bridge id → the task following its event stream.
     streams: HashMap<String, tokio::task::JoinHandle<()>>,
+    /// When the runtime started: learned state that has not come by
+    /// [`LEARNED_STATE_GRACE`] after it is taken to be none.
+    started: Instant,
 }
 
 impl Bridge {
@@ -220,6 +228,7 @@ impl Bridge {
             stream_down_since: HashMap::new(),
             diagnostics,
             streams: HashMap::new(),
+            started: Instant::now(),
         }
     }
 
@@ -301,7 +310,8 @@ impl Bridge {
         );
         // Reconcile so the SDK unregisters the now-absent devices from
         // homeCore and persists the smaller published set.
-        self.reconcile_published_ids(&[]).await;
+        self.reconcile_published_ids_and(&[], Some(&bridge_device_id))
+            .await;
         UnpairOutcome {
             matched: idx.is_some(),
             devices_removed,
@@ -398,6 +408,12 @@ impl Bridge {
     /// The bridge device's `live`: whether its event stream is up, which the
     /// plugin page shows as "Live" or "Checked every … s".
     async fn publish_live(&self, device_id: &str, live: bool) {
+        // A bridge that is not answering is said offline once; a state now
+        // would bring it back online in homeCore. Its next good read says
+        // `live` with the rest.
+        if self.registry.bridge_is_offline(device_id) {
+            return;
+        }
         if let Err(e) = self
             .publisher
             .publish_state_partial(device_id, &json!({ "live": live }))
@@ -478,22 +494,81 @@ impl Bridge {
     /// This used to be all or nothing: one bridge that never answered (say,
     /// unplugged for good) stopped stale devices on every other bridge from
     /// ever being cleaned up.
+    ///
+    /// Only a bridge that was read with its key says which devices it has.
+    /// One without a key yet (its key still on its way from core's learned
+    /// state at startup) answers with its public summary alone, and one known
+    /// only from learned state is not running at all: both keep their
+    /// devices. Until learned state has arrived, devices of no running bridge
+    /// are kept too, as they may be a learned bridge's. These once wiped
+    /// every Hue device after a restart where core was slow to answer.
     async fn reconcile_published_ids(&self, unanswered: &[BridgeTarget]) {
+        self.reconcile_published_ids_and(unanswered, None).await;
+    }
+
+    /// [`reconcile_published_ids`](Self::reconcile_published_ids), and
+    /// always clean up `forgotten` (a bridge just unpaired, whose learned
+    /// record may outlive it).
+    async fn reconcile_published_ids_and(
+        &self,
+        unanswered: &[BridgeTarget],
+        forgotten: Option<&str>,
+    ) {
         // Every id this plugin publishes for a bridge is the bridge's own or
         // starts with it (`hue.<bridge>_<rid>`).
-        let kept: Vec<String> = unanswered.iter().map(|t| t.device_id()).collect();
-        if !kept.is_empty() {
+        if !unanswered.is_empty() {
             let bridges: Vec<&str> = unanswered.iter().map(|t| t.bridge_id.as_str()).collect();
             info!(
                 ?bridges,
                 "Keeping the devices of bridges that didn't answer; reconciling the rest"
             );
         }
+        let mut kept: Vec<String> = unanswered.iter().map(|t| t.device_id()).collect();
+        kept.extend(
+            self.apis
+                .iter()
+                .filter(|a| !a.has_app_key())
+                .map(|a| a.target().device_id()),
+        );
+        let learned = self.learned_state.lock().unwrap().clone();
+        if let Some(bridges) = learned
+            .as_ref()
+            .and_then(|l| l.get("bridges"))
+            .and_then(|b| b.as_object())
+        {
+            kept.extend(
+                bridges
+                    .keys()
+                    .filter(|id| {
+                        !self
+                            .apis
+                            .iter()
+                            .any(|a| a.target().bridge_id.eq_ignore_ascii_case(id))
+                    })
+                    .map(|id| ids::device_id(id, None)),
+            );
+        }
+        if let Some(f) = forgotten {
+            kept.retain(|b| !b.eq_ignore_ascii_case(f));
+        }
+        let running: Vec<String> = self.apis.iter().map(|a| a.target().device_id()).collect();
+        // Core sends learned state only once the plugin has written some (a
+        // bridge paired from the page), so an install whose keys are all in
+        // its settings never gets any: after the grace, devices of a bridge
+        // taken out of the settings are cleaned up again.
+        let learned_seen = learned.is_some() || self.started.elapsed() >= LEARNED_STATE_GRACE;
+        let forgotten = forgotten.unwrap_or("").to_string();
         let live = self.registry.all_device_ids();
         match self
             .publisher
             .reconcile_devices_in_scope(live, |id| {
-                !kept.iter().any(|b| ids::belongs_to_bridge(id, b))
+                if ids::belongs_to_bridge(id, &forgotten) {
+                    return true;
+                }
+                if kept.iter().any(|b| ids::belongs_to_bridge(id, b)) {
+                    return false;
+                }
+                learned_seen || running.iter().any(|b| ids::belongs_to_bridge(id, b))
             })
             .await
         {
@@ -519,9 +594,19 @@ impl Bridge {
     async fn refresh(&mut self, api: &HueApiClient) -> Result<()> {
         // Borrow individual fields to avoid borrowing all of `self` — callers
         // often hold an `api` reference from `self.apis` at the same time.
-        let result =
-            sync::refresh_bridge_state(&self.publisher, &mut self.registry, api, &self.sync_cfg)
-                .await;
+        let live = self
+            .live
+            .get(&api.target().bridge_id)
+            .copied()
+            .unwrap_or(false);
+        let result = sync::refresh_bridge_state(
+            &self.publisher,
+            &mut self.registry,
+            api,
+            &self.sync_cfg,
+            live,
+        )
+        .await;
         let target = api.target();
         match &result {
             Ok(()) => {
@@ -566,6 +651,7 @@ impl Bridge {
         mut refresh_rx: mpsc::Receiver<RefreshRequest>,
         mut new_bridge_rx: mpsc::Receiver<crate::hue::models::BridgeTarget>,
         mut unpair_rx: mpsc::Receiver<UnpairRequest>,
+        mut stop_rx: mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<()> {
         info!(bridges = self.apis.len(), "Hue bridge runtime started");
 
@@ -591,9 +677,11 @@ impl Bridge {
         // homeCore than wiping devices that were only offline for a while.
         self.reconcile_published_ids(&unanswered).await;
 
-        let mut resync_tick = tokio::time::interval(Duration::from_secs(
-            self.cfg.hue.resync_interval_secs.max(5),
-        ));
+        // First tick one period from now: the startup read above was the
+        // first, and an interval's immediate tick read every bridge again.
+        let resync_every = Duration::from_secs(self.cfg.hue.resync_interval_secs.max(5));
+        let mut resync_tick =
+            tokio::time::interval_at(tokio::time::Instant::now() + resync_every, resync_every);
         let mut heartbeat_tick =
             tokio::time::interval(Duration::from_secs(self.cfg.hue.heartbeat_secs.max(5)));
         let mut owed_tick =
@@ -601,6 +689,17 @@ impl Bridge {
 
         loop {
             tokio::select! {
+                Some(ack) = stop_rx.recv() => {
+                    // The plugin is stopping: the SDK marks every device
+                    // offline next. Go quiet first, so no read or event
+                    // after that marks one online again.
+                    for (_, task) in self.streams.drain() {
+                        task.abort();
+                    }
+                    info!("Stopping: no more reads or events from the Hue bridges");
+                    let _ = ack.send(());
+                    return std::future::pending().await;
+                }
                 msg = hc_rx.recv() => {
                     let Some((device_id, payload)) = msg else {
                         info!("homeCore command channel closed; stopping hc-hue runtime");
@@ -634,7 +733,13 @@ impl Bridge {
                             if req.force_republish {
                                 // A person asked, so say everything again —
                                 // see `forget_publications`.
-                                self.registry.forget_publications();
+                                let ids: Vec<String> = self
+                                    .apis
+                                    .iter()
+                                    .map(|a| a.target().bridge_id.clone())
+                                    .collect();
+                                self.registry
+                                    .forget_publications(ids.iter().map(String::as_str));
                             }
                             let mut ok_count = 0usize;
                             let mut failed_count = 0usize;
@@ -908,19 +1013,27 @@ impl Bridge {
                 }
             }
             EventstreamSignal::Live { bridge_id, live } => {
-                let was = self.live.insert(bridge_id.clone(), live).unwrap_or(false);
-                self.note_stream(&bridge_id, live, Instant::now());
+                // Only for a bridge still here: one queued before an unpair
+                // stopped its stream put `live` back for a bridge with none.
                 if let Some(api) = self
                     .apis
                     .iter()
                     .find(|a| a.target().bridge_id == bridge_id)
                     .cloned()
                 {
+                    let was = self.live.insert(bridge_id.clone(), live);
+                    self.note_stream(&bridge_id, live, Instant::now());
                     let device_id = api.target().device_id();
                     self.publish_live(&device_id, live).await;
-                    // Back after a gap: whatever changed meanwhile
-                    // was said to nobody, so read it.
-                    if live && !was {
+                    // Back after a gap: whatever changed meanwhile was said
+                    // to nobody, so read it. Its first connection needs no
+                    // read when the bridge was just read: the startup read
+                    // covers it.
+                    let just_read = self
+                        .last_good_refresh
+                        .get(&bridge_id)
+                        .is_some_and(|t| (chrono::Utc::now() - *t).num_seconds() < 10);
+                    if live && was != Some(true) && !(was.is_none() && just_read) {
                         if let Err(e) = self.refresh(&api).await {
                             warn!(bridge = %bridge_id, error = %e, "Refresh after the event stream came back failed");
                         }
@@ -1216,7 +1329,7 @@ impl Bridge {
         Ok(())
     }
 
-    async fn observe(&self, device_id: &str, operation: &str, result: &Result<()>) {
+    async fn observe(&mut self, device_id: &str, operation: &str, result: &Result<()>) {
         let err = result.as_ref().err().map(|e| format!("{e:#}"));
         self.observe_command_result(device_id, operation, result.is_ok(), err.as_deref())
             .await;
@@ -1299,19 +1412,9 @@ impl Bridge {
             }
             let patch = match outcome {
                 Ok(app_key) => {
-                    let delta = {
-                        // A poisoned lock still holds the learned state; a
-                        // pairing must not be lost to an earlier panic.
-                        let mut cell = learned.lock().unwrap_or_else(|p| p.into_inner());
-                        let current = cell.clone().unwrap_or_else(|| json!({}));
-                        let delta = crate::config::build_bridge_state_delta(
-                            &current,
-                            api.target(),
-                            &app_key,
-                        );
-                        *cell = Some(delta.clone());
-                        delta
-                    };
+                    let delta = crate::pairing::learned_write(&learned, |current| {
+                        crate::config::build_bridge_state_delta(current, api.target(), &app_key)
+                    });
                     if let Err(e) = writer.persist(&delta).await {
                         warn!(error = %e, "Failed to persist bridge app_key; re-pairing will be needed after restart");
                     }
@@ -1561,7 +1664,7 @@ impl Bridge {
     }
 
     async fn observe_command_result(
-        &self,
+        &mut self,
         device_id: &str,
         operation: &str,
         success: bool,
@@ -1582,6 +1685,8 @@ impl Bridge {
             latency_ms,
             retry_count,
         );
+        // Kept, so the next full read says it too and does not wipe it.
+        self.registry.set_command_result(device_id, &patch);
         if let Err(e) = self
             .publisher
             .publish_state_partial(device_id, &patch)
@@ -1916,7 +2021,8 @@ mod tests {
         let (refresh_tx, refresh_rx) = mpsc::channel(4);
         let (_new_tx, new_rx) = mpsc::channel(1);
         let (_unpair_tx, unpair_rx) = mpsc::channel(1);
-        let run = tokio::spawn(bridge.run(hc_rx, refresh_rx, new_rx, unpair_rx));
+        let (_stop_tx, stop_rx) = mpsc::channel(1);
+        let run = tokio::spawn(bridge.run(hc_rx, refresh_rx, new_rx, unpair_rx, stop_rx));
 
         // Startup refresh, resync and heartbeat ticks have all fired and
         // failed by the time the first manual refresh is answered.
@@ -1938,6 +2044,28 @@ mod tests {
             .expect("ends once commands stop")
             .unwrap();
         assert!(ended.is_ok());
+    }
+
+    /// Asked to stop, the runtime answers and goes quiet, but does not end:
+    /// ending would end the process before the SDK marks devices offline.
+    #[tokio::test]
+    async fn stopping_goes_quiet_and_answers() {
+        let (bridge, _notices) = bridge_with(vec![unreachable_target("b1")]);
+        let (_hc_tx, hc_rx) = mpsc::channel(4);
+        let (_refresh_tx, refresh_rx) = mpsc::channel(4);
+        let (_new_tx, new_rx) = mpsc::channel(1);
+        let (_unpair_tx, unpair_rx) = mpsc::channel(1);
+        let (stop_tx, stop_rx) = mpsc::channel(1);
+        let run = tokio::spawn(bridge.run(hc_rx, refresh_rx, new_rx, unpair_rx, stop_rx));
+        let (ack, done) = tokio::sync::oneshot::channel();
+        stop_tx.send(ack).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), done)
+            .await
+            .expect("answers")
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!run.is_finished(), "quiet, not ended");
+        run.abort();
     }
 
     /// Removing a bridge stops following its event stream. The task used to

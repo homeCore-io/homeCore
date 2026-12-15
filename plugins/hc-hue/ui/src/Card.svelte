@@ -50,7 +50,9 @@
 		if (kind === 'group')
 			return onCount === 0 ? 'All off' : `${onCount} of ${members.length} on${running ? ` · ${hc.devices.label(running)}` : ''}`;
 		if (!a.on) return 'Off';
-		return `${bri}%${form === 'large' && running ? ` · ${hc.devices.label(running)}` : ''}`;
+		// The scene this light shows (the plugin's `scene_name`), not its room's:
+		// a light changed since its room's scene came on shows none.
+		return `${bri}%${form === 'large' && a.scene_name ? ` · ${a.scene_name}` : ''}`;
 	});
 
 	const open = () => dev && hc.ui.openDevice(dev.device_id);

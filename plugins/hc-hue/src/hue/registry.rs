@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use super::models::{BridgeSnapshot, HueAuxDevice, HueGroupedLight, HueLight, HueScene};
 use super::scene_lights::SceneMatcher;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RegisteredLight {
     pub bridge_id: String,
     pub light_rid: String,
@@ -91,6 +91,16 @@ pub struct HueRegistry {
     retired_cleared: HashSet<String>,
     /// bridge id → its scenes and lights, for which scene each shows.
     scene_matchers: HashMap<String, SceneMatcher>,
+    /// device id → the `last_command*` keys its last command published.
+    /// A full read says them again, so it does not wipe them from homeCore
+    /// and put them back at the next command: a write each way.
+    command_results: HashMap<String, serde_json::Map<String, serde_json::Value>>,
+    /// Bridges (lowercase id) whose next read registers and says everything
+    /// again: asked for by *Refresh devices*, or left by a read that stopped
+    /// partway (a registration that failed is tried again).
+    republish: HashSet<String>,
+    /// The read under way is such a one.
+    republishing: bool,
 }
 
 impl HueRegistry {
@@ -231,6 +241,33 @@ impl HueRegistry {
         self.by_device_id.insert(device_id, snapshot);
     }
 
+    /// Whether a bridge is marked as not answering.
+    pub fn bridge_is_offline(&self, device_id: &str) -> bool {
+        self.by_device_id.get(device_id).is_some_and(|s| !s.online)
+    }
+
+    /// Mark a bridge as not answering. True when that is news: it was
+    /// online, or not known yet.
+    pub fn mark_bridge_offline(&mut self, device_id: &str) -> bool {
+        match self.by_device_id.get_mut(device_id) {
+            Some(s) if !s.online => false,
+            Some(s) => {
+                s.online = false;
+                true
+            }
+            None => {
+                self.by_device_id.insert(
+                    device_id.to_string(),
+                    BridgeSnapshot {
+                        online: false,
+                        summary: serde_json::Value::Null,
+                    },
+                );
+                true
+            }
+        }
+    }
+
     pub fn bridge_count(&self) -> usize {
         self.by_device_id.len()
     }
@@ -249,9 +286,11 @@ impl HueRegistry {
             .sum()
     }
 
+    /// Record a light; true when it is to be registered: new, its
+    /// capabilities changed (firmware added effects, a white range), or the
+    /// read is republishing.
     pub fn ensure_light(&mut self, light: &HueLight) -> bool {
-        let existed = self.lights_by_device_id.contains_key(&light.device_id);
-        self.lights_by_device_id.insert(
+        let before = self.lights_by_device_id.insert(
             light.device_id.clone(),
             RegisteredLight {
                 bridge_id: light.bridge_id.clone(),
@@ -262,7 +301,8 @@ impl HueRegistry {
                 mirek_range: RegisteredLight::mirek_range_of(light),
             },
         );
-        !existed
+        let now = &self.lights_by_device_id[&light.device_id];
+        self.republishing || before.as_ref() != Some(now)
     }
 
     pub fn get_light_binding(&self, device_id: &str) -> Option<&RegisteredLight> {
@@ -295,7 +335,7 @@ impl HueRegistry {
                 owner_rid: group.owner_rid.clone(),
             },
         );
-        !existed
+        !existed || self.republishing
     }
 
     pub fn get_group_binding(&self, device_id: &str) -> Option<&RegisteredGroup> {
@@ -319,7 +359,7 @@ impl HueRegistry {
     }
 
     pub fn ensure_scene(&mut self, scene: &HueScene) -> bool {
-        if self.scenes_by_device_id.contains_key(&scene.device_id) {
+        if !self.republishing && self.scenes_by_device_id.contains_key(&scene.device_id) {
             return false;
         }
         self.scenes_by_device_id.insert(
@@ -389,7 +429,7 @@ impl HueRegistry {
                         None
                     }
                 });
-        let newly_seen = !self.aux_by_device_id.contains_key(&aux.device_id);
+        let newly_seen = self.republishing || !self.aux_by_device_id.contains_key(&aux.device_id);
         self.aux_by_device_id.insert(
             aux.device_id.clone(),
             RegisteredAux {
@@ -480,13 +520,61 @@ impl HueRegistry {
         self.retired_cleared.insert(device_id.to_string())
     }
 
-    pub fn forget_publications(&mut self) {
+    /// Remember what a command published for `device_id` (see
+    /// `command_results`).
+    pub fn set_command_result(&mut self, device_id: &str, patch: &serde_json::Value) {
+        if let Some(obj) = patch.as_object() {
+            self.command_results
+                .insert(device_id.to_string(), obj.clone());
+        }
+    }
+
+    /// `state` with the last command result for `device_id` added, if any.
+    pub fn with_command_result(
+        &self,
+        device_id: &str,
+        mut state: serde_json::Value,
+    ) -> serde_json::Value {
+        if let (Some(obj), Some(said)) =
+            (state.as_object_mut(), self.command_results.get(device_id))
+        {
+            for (k, v) in said {
+                obj.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        state
+    }
+
+    /// Say everything again for these bridges at their next good read:
+    /// registrations, schemas, alerts. What routes a command to a device is
+    /// kept: clearing it, as this did, left every device of a bridge whose
+    /// read then failed refused as `unmanaged_device` until a later one.
+    pub fn forget_publications<'a>(&mut self, bridge_ids: impl IntoIterator<Item = &'a str>) {
         self.registered_as.clear();
-        self.lights_by_device_id.clear();
-        self.groups_by_device_id.clear();
-        self.scenes_by_device_id.clear();
-        self.aux_by_device_id.clear();
         self.aux_schema_attrs.clear();
+        self.alerts_said.clear();
+        self.retired_cleared.clear();
+        self.republish
+            .extend(bridge_ids.into_iter().map(str::to_ascii_lowercase));
+    }
+
+    /// A read of `bridge_id` starts: it republishes if asked to, or if the
+    /// last one stopped partway.
+    pub fn begin_read(&mut self, bridge_id: &str) {
+        self.republishing = self.republish.contains(&bridge_id.to_ascii_lowercase());
+    }
+
+    /// The bridge answered and its devices are being said: until
+    /// [`finish_read`](Self::finish_read), a stop partway (a registration
+    /// that failed) makes the next read say them all again.
+    pub fn read_under_way(&mut self, bridge_id: &str) {
+        self.republish.insert(bridge_id.to_ascii_lowercase());
+    }
+
+    /// Every device of `bridge_id` has been said.
+    pub fn finish_read(&mut self, bridge_id: &str) {
+        self.republish.remove(&bridge_id.to_ascii_lowercase());
+        self.republishing = false;
     }
 
     pub fn is_primary_device_id(&self, device_id: &str) -> bool {
@@ -612,6 +700,29 @@ impl HueRegistry {
     /// aux devices, and any aux compact-publish targets. Fed into
     /// `DevicePublisher::reconcile_devices` as the authoritative live
     /// set; the SDK handles diff + unregister + persistence.
+    /// The devices this plugin publishes for a bridge (given by its own
+    /// device id), the bridge itself left out: its lights, rooms, scenes and
+    /// the sensors and switches their facets are published as.
+    pub fn published_ids_of_bridge(&self, bridge_device_id: &str) -> Vec<String> {
+        let mut out: HashSet<String> = HashSet::new();
+        out.extend(self.lights_by_device_id.keys().cloned());
+        out.extend(self.groups_by_device_id.keys().cloned());
+        out.extend(self.scenes_by_device_id.keys().cloned());
+        out.extend(
+            self.aux_by_device_id
+                .values()
+                .map(|b| b.publish_device_id.clone()),
+        );
+        let mut ids: Vec<String> = out
+            .into_iter()
+            .filter(|id| {
+                id != bridge_device_id && crate::hue::ids::belongs_to_bridge(id, bridge_device_id)
+            })
+            .collect();
+        ids.sort();
+        ids
+    }
+
     pub fn all_device_ids(&self) -> HashSet<String> {
         let mut out = HashSet::new();
         out.extend(self.by_device_id.keys().cloned());
@@ -708,6 +819,47 @@ mod tests {
     use serde_json::json;
     use std::collections::HashSet;
 
+    /// A bridge that stops answering is said offline once, not every
+    /// resync; a good read brings it back.
+    #[test]
+    fn a_bridge_is_said_offline_once() {
+        let mut r = HueRegistry::default();
+        assert!(r.mark_bridge_offline("hue.b"));
+        assert!(r.bridge_is_offline("hue.b"));
+        assert!(!r.mark_bridge_offline("hue.b"));
+        r.upsert_bridge(
+            "hue.b".into(),
+            BridgeSnapshot {
+                online: true,
+                summary: json!({}),
+            },
+        );
+        assert!(!r.bridge_is_offline("hue.b"));
+        assert!(r.mark_bridge_offline("hue.b"));
+    }
+
+    /// A full read carries the last command's result, so it doesn't wipe it
+    /// from homeCore; what the read itself says wins.
+    #[test]
+    fn a_full_state_keeps_the_last_command_result() {
+        let mut r = HueRegistry::default();
+        let state = json!({ "on": true });
+        assert_eq!(r.with_command_result("hue.b_l1", state.clone()), state);
+        r.set_command_result(
+            "hue.b_l1",
+            &json!({ "last_command": "set_light_state", "last_command_success": true, "on": false }),
+        );
+        let said = r.with_command_result("hue.b_l1", state);
+        assert_eq!(said["last_command"], "set_light_state");
+        assert_eq!(said["last_command_success"], true);
+        assert_eq!(said["on"], true, "the read's own value wins");
+        assert_eq!(
+            r.with_command_result("hue.b_l2", json!({})),
+            json!({}),
+            "another light has none"
+        );
+    }
+
     fn scene(device_id: &str, active: Option<bool>) -> HueScene {
         HueScene {
             bridge_id: "bridge-1".to_string(),
@@ -760,12 +912,16 @@ mod tests {
         assert!(registry.ensure_scene(&s));
         assert!(!registry.ensure_scene(&s), "already published");
 
-        registry.forget_publications();
+        registry.forget_publications(["bridge-1"]);
+        registry.begin_read("bridge-1");
 
         assert!(
             registry.ensure_scene(&s),
             "after forgetting, the next pass republishes"
         );
+        registry.finish_read("bridge-1");
+        registry.begin_read("bridge-1");
+        assert!(!registry.ensure_scene(&s), "said once, not every pass");
     }
 
     /// A freshly registered scene publishes its schema with its registration,

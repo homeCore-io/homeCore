@@ -47,15 +47,26 @@ pub async fn refresh_bridge_state(
     registry: &mut HueRegistry,
     api: &HueApiClient,
     cfg: &SyncConfig,
+    live: bool,
 ) -> Result<()> {
     let target = api.target();
     let device_id = target.device_id();
 
     // Not paired yet: there is nothing to read but the bridge's public
     // config, which says it is there and waiting for its button.
+    registry.begin_read(&target.bridge_id);
     if !api.has_app_key() {
         let summary = api.fetch_bridge_summary().await?;
-        let state = translator::bridge_state(target, true, summary.clone());
+        // Its public config did not answer either: it is not there.
+        if summary["integration_state"] == "unreachable" {
+            say_unreachable(publisher, registry, &device_id).await?;
+            anyhow::bail!("the Hue bridge at {} does not answer", target.host);
+        }
+        let mut state = translator::bridge_state(target, true, summary.clone());
+        // Whether its event stream is up is the runtime's, said here too
+        // so the full state does not drop it until the runtime says it again.
+        state["live"] = json!(live);
+        let state = registry.with_command_result(&device_id, state);
         publisher.publish_state(&device_id, &state).await?;
         publisher.publish_availability(&device_id, true).await?;
         registry.upsert_bridge(
@@ -71,16 +82,11 @@ pub async fn refresh_bridge_state(
     let resources = match api.fetch_all().await {
         Ok(r) => r,
         Err(e) => {
-            publisher.publish_availability(&device_id, false).await?;
-            publisher
-                .publish_state_partial(
-                    &device_id,
-                    &json!({ "online": false, "integration_state": "unreachable" }),
-                )
-                .await?;
+            say_unreachable(publisher, registry, &device_id).await?;
             return Err(e);
         }
     };
+    registry.read_under_way(&target.bridge_id);
 
     {
         let summary = api.summary_from(&resources);
@@ -118,6 +124,8 @@ pub async fn refresh_bridge_state(
                 }
             }
         }
+        state["live"] = json!(live);
+        let state = registry.with_command_result(&device_id, state);
         publisher.publish_state(&device_id, &state).await?;
         publisher.publish_availability(&device_id, true).await?;
         registry.upsert_bridge(
@@ -186,22 +194,27 @@ pub async fn refresh_bridge_state(
                 debug!(device_id = %light.device_id, name = %light.name, "Registered Hue light device");
             }
 
-            publisher
-                .publish_state(&light.device_id, &with_showing(registry, light))
-                .await?;
-            if registry.first_retirement(&light.device_id) {
-                publisher
-                    .publish_state_partial(
-                        &light.device_id,
-                        &translator::retired_state(translator::RetiredKind::Light),
-                    )
-                    .await?;
-            }
             // A light the bridge cannot reach is not there, whatever its
             // last state says: switched off at the wall, or out of range.
-            // After the state, which homeCore takes as a sign of life.
+            // homeCore takes any state as a sign of life, so such a light
+            // gets its "offline" alone; state then "offline" cost two writes
+            // and two availability changes for it every resync.
+            let reachable = light.reachable.unwrap_or(true);
+            if reachable {
+                publisher
+                    .publish_state(&light.device_id, &with_showing(registry, light))
+                    .await?;
+                if registry.first_retirement(&light.device_id) {
+                    publisher
+                        .publish_state_partial(
+                            &light.device_id,
+                            &translator::retired_state(translator::RetiredKind::Light),
+                        )
+                        .await?;
+                }
+            }
             publisher
-                .publish_availability(&light.device_id, light.reachable.unwrap_or(true))
+                .publish_availability(&light.device_id, reachable)
                 .await?;
             registry
                 .set_alerts_if_changed(publisher, &light.device_id, crate::alerts::for_light(light))
@@ -309,7 +322,11 @@ pub async fn refresh_bridge_state(
                 .publish_availability(&scene.device_id, true)
                 .await?;
             publisher
-                .publish_state(&scene.device_id, &translator::scene_state(&scene))
+                .publish_state(
+                    &scene.device_id,
+                    &registry
+                        .with_command_result(&scene.device_id, translator::scene_state(&scene)),
+                )
                 .await?;
         }
         for stale_scene_id in registry.prune_scenes_not_in(&target.bridge_id, &published_scene_ids)
@@ -333,7 +350,12 @@ pub async fn refresh_bridge_state(
         let mut aux_published_attrs: HashMap<String, serde_json::Map<String, Value>> =
             HashMap::new();
         let mut registered_publish_ids: HashSet<String> = HashSet::new();
+        // Devices whose `enabled` comes from a sensor of their own, which takes
+        // it back; a room's grouped motion reports one but refuses the write.
+        let mut enabled_writable: HashSet<String> = HashSet::new();
         let mut full_state_published_ids: HashSet<String> = HashSet::new();
+        let mut full_states: Vec<(String, Value)> = Vec::new();
+        let mut availability: HashMap<String, bool> = HashMap::new();
         let mut compacted_partial_patches: HashMap<String, serde_json::Map<String, Value>> =
             HashMap::new();
         let mut active_aux_raw_ids: HashSet<String> = HashSet::new();
@@ -362,6 +384,9 @@ pub async fn refresh_bridge_state(
             let upsert = registry.upsert_aux(&aux, &publish_device_id);
             let binding_changed = upsert.previous_publish_device_id.is_some();
             if let Some(previous_publish_device_id) = upsert.previous_publish_device_id {
+                // What was said for it is no longer true of anything: should
+                // it come back, its schema and name must go out again.
+                registry.forget_said(&previous_publish_device_id);
                 stale_publish_ids.insert(previous_publish_device_id);
             }
 
@@ -404,20 +429,32 @@ pub async fn refresh_bridge_state(
             // A lamp's connectivity is its own availability, said with the
             // lamp above; publishing "available" for the facet here undid it.
             // Its state is diagnostic noise that would change the lamp on
-            // every resync, so nothing of it is published here.
-            if aux.resource_type == "zigbee_connectivity" && publish_device_id != aux.device_id {
+            // every resync, so nothing of it is published here. A sensor's
+            // is its availability too, and is said with the sensor below.
+            if aux.resource_type == "zigbee_connectivity"
+                && publish_device_id != aux.device_id
+                && registry.is_primary_device_id(&publish_device_id)
+            {
                 continue;
             }
 
-            publisher
-                .publish_availability(&publish_device_id, aux_is_available(&aux))
-                .await?;
+            // One availability per device, from all its parts: said per
+            // part, a battery's "true" after a disabled motion's "false"
+            // flipped it within one pass.
+            let available = aux_is_available(&aux);
+            availability
+                .entry(publish_device_id.clone())
+                .and_modify(|a| *a &= available)
+                .or_insert(available);
 
             let mut state = translator::aux_state(&aux);
 
             // What this device ends up reporting, however many Hue
             // resources compacted onto it — the schema is derived from it
             // once the loop has seen them all.
+            if !aux.resource_type.starts_with("grouped_") && state.get("enabled").is_some() {
+                enabled_writable.insert(publish_device_id.clone());
+            }
             if let Some(obj) = state.as_object() {
                 let entry = aux_published_attrs
                     .entry(publish_device_id.clone())
@@ -431,21 +468,55 @@ pub async fn refresh_bridge_state(
             if compacted {
                 strip_aux_metadata(&mut state);
                 if let Some(obj) = state.as_object() {
-                    compacted_partial_patches
-                        .entry(publish_device_id.clone())
-                        .or_default()
-                        .extend(obj.clone());
+                    merge_facet(
+                        compacted_partial_patches
+                            .entry(publish_device_id.clone())
+                            .or_default(),
+                        obj,
+                    );
                 }
             } else if full_state_published_ids.insert(publish_device_id.clone()) {
-                publisher.publish_state(&publish_device_id, &state).await?;
+                full_states.push((publish_device_id.clone(), state));
             } else {
                 strip_aux_metadata(&mut state);
-                publisher
-                    .publish_state_partial(&publish_device_id, &state)
-                    .await?;
+                if let (Some(obj), Some((_, full))) = (
+                    state.as_object(),
+                    full_states
+                        .iter_mut()
+                        .find(|(id, _)| *id == publish_device_id),
+                ) {
+                    if let Some(full) = full.as_object_mut() {
+                        merge_facet(full, obj);
+                    }
+                }
             }
         }
 
+        // One full state per device, with everything compacted onto it in
+        // it. Said first alone, the main facet's full state removed the
+        // others' readings (temperature, light level, battery) from homeCore
+        // and their partials put them back: two writes, two change events
+        // and two history rows per sensor at every resync.
+        //
+        // homeCore takes any state as a sign of life, so a sensor that is
+        // not there (disabled, out of range) gets its "offline" alone: state
+        // first and "offline" after cost two writes and two availability
+        // changes every resync, and the other way round left it online.
+        for (device_id, mut state) in full_states {
+            let patch = compacted_partial_patches.remove(&device_id);
+            let available = availability.remove(&device_id).unwrap_or(true);
+            if available {
+                if let (Some(obj), Some(patch)) = (state.as_object_mut(), patch) {
+                    merge_facet(obj, &patch);
+                }
+                let state = registry.with_command_result(&device_id, state);
+                publisher.publish_state(&device_id, &state).await?;
+            }
+            publisher
+                .publish_availability(&device_id, available)
+                .await?;
+        }
+        // Compacted onto a device this loop does not say in full (a light).
         for (device_id, patch) in compacted_partial_patches {
             if !patch.is_empty() {
                 publisher
@@ -483,7 +554,12 @@ pub async fn refresh_bridge_state(
             if !registry.aux_schema_changed(device_id, &names) {
                 continue;
             }
-            let schema = crate::aux_schema::schema_for_state(attrs);
+            let mut schema = crate::aux_schema::schema_for_state(attrs);
+            if !enabled_writable.contains(device_id) {
+                if let Some(a) = schema.attributes.get_mut("enabled") {
+                    a.writable = false;
+                }
+            }
             if let Err(e) = publisher.register_device_schema(device_id, &schema).await {
                 warn!(device_id = %device_id, error = %e, "Failed to publish aux schema");
             }
@@ -513,6 +589,65 @@ pub async fn refresh_bridge_state(
         }
     }
 
+    registry.finish_read(&target.bridge_id);
+    Ok(())
+}
+
+/// What a button reports of its last press, by the button: of a remote's
+/// several buttons compacted onto one device, only the latest press counts.
+const BUTTON_PRESS_KEYS: [&str; 3] = [
+    "button_event",
+    "button_updated",
+    "button_repeat_interval_ms",
+];
+
+/// Add one facet's attributes to a device's. A remote's buttons each say
+/// their own last press; merged in resource order, the last button's (often
+/// an old press) won, so after every resync the remote showed a press that
+/// was not its latest. The latest `button_updated` wins instead.
+fn merge_facet(into: &mut serde_json::Map<String, Value>, from: &serde_json::Map<String, Value>) {
+    let when = |m: &serde_json::Map<String, Value>| {
+        m.get("button_updated")
+            .and_then(Value::as_str)
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+    };
+    let older_press = match (when(into), when(from)) {
+        (Some(have), Some(new)) => new < have,
+        (Some(_), None) => from.contains_key("button_event"),
+        _ => false,
+    };
+    for (k, v) in from {
+        if older_press && BUTTON_PRESS_KEYS.contains(&k.as_str()) {
+            continue;
+        }
+        into.insert(k.clone(), v.clone());
+    }
+}
+
+/// A bridge stopped answering: said once, when it does, for the bridge and
+/// every device of it, state before "offline" (homeCore takes any state as
+/// a sign of life; the other way round left the bridge showing online, and
+/// said every resync it cost two writes and two availability changes). Its
+/// lights, rooms, scenes and sensors used to stay "online" while it was
+/// gone; its next good read says each of them again.
+async fn say_unreachable(
+    publisher: &DevicePublisher,
+    registry: &mut HueRegistry,
+    device_id: &str,
+) -> Result<()> {
+    if !registry.mark_bridge_offline(device_id) {
+        return Ok(());
+    }
+    publisher
+        .publish_state_partial(
+            device_id,
+            &json!({ "online": false, "integration_state": "unreachable" }),
+        )
+        .await?;
+    publisher.publish_availability(device_id, false).await?;
+    for id in registry.published_ids_of_bridge(device_id) {
+        publisher.publish_availability(&id, false).await?;
+    }
     Ok(())
 }
 
@@ -547,10 +682,11 @@ fn with_showing(registry: &mut HueRegistry, light: &crate::hue::models::HueLight
             m.light_showing(&light.resource_id).as_ref(),
         ));
     }
-    state
+    registry.with_command_result(&light.device_id, state)
 }
 
-/// A room's or zone's full state with the scene the bridge says it shows.
+/// A room's or zone's full state with the scene the bridge says it shows,
+/// and its last command's result.
 fn group_with_showing(registry: &mut HueRegistry, group: &HueGroupedLight) -> Value {
     let mut state = translator::grouped_light_state(group);
     if let (Some(obj), Some(owner), Some(m)) = (
@@ -560,7 +696,7 @@ fn group_with_showing(registry: &mut HueRegistry, group: &HueGroupedLight) -> Va
     ) {
         obj.extend(scene_lights::showing_attrs(m.group_showing(owner).as_ref()));
     }
-    state
+    registry.with_command_result(&group.device_id, state)
 }
 
 /// Map a Hue auxiliary resource type to the canonical homeCore device
@@ -605,9 +741,39 @@ fn aux_is_available(aux: &HueAuxDevice) -> bool {
             .get("enabled")
             .and_then(|v| v.as_bool())
             .unwrap_or(true),
+        // A sensor out of the bridge's reach is not there.
+        "zigbee_connectivity" => aux
+            .attributes
+            .get("connectivity_status")
+            .and_then(|v| v.as_str())
+            .is_none_or(|s| s == "connected"),
         _ => true,
     }
 }
+
+/// Hue resource types whose events change nothing this plugin publishes:
+/// automations and their scripts, geofencing, HomeKit and Matter, Wi-Fi and
+/// Green Power connectivity, discovery, MotionAware areas, the bridge's own
+/// resource. A room, zone or device event still reads the bridge again (a
+/// lamp moved, a rename).
+const IGNORED_EVENT_TYPES: &[&str] = &[
+    "behavior_instance",
+    "behavior_script",
+    "geofence_client",
+    "geolocation",
+    "homekit",
+    "matter",
+    "matter_fabric",
+    "wifi_connectivity",
+    "zgp_connectivity",
+    "zigbee_device_discovery",
+    "motion_area_configuration",
+    "motion_area_candidate",
+    "convenience_area_motion",
+    "security_area_motion",
+    "camera_motion",
+    "bridge",
+];
 
 pub async fn apply_eventstream_update(
     publisher: &DevicePublisher,
@@ -709,8 +875,15 @@ fn light_event_patch(item: &Value) -> serde_json::Map<String, Value> {
             // last one stayed in the state beside the new
             // colour, and anything reading `color_temp` saw a
             // temperature the lamp no longer has; a full
-            // read already leaves it out.
-            patch.insert("color_temp".to_string(), Value::Null);
+            // read already leaves it out. Removed, not nulled: a null
+            // stays in homeCore as a key the next full read then drops,
+            // one more write each time.
+            patch.extend(
+                plugin_sdk_rs::removal_patch(["color_temp"])
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+            );
             if item.get("color").is_some() {
                 patch.insert("color_mode".to_string(), json!("color"));
             }
@@ -803,6 +976,17 @@ async fn apply_event_item(
     // Something added or removed in the Hue app: a new lamp, a deleted scene.
     // A patch cannot register a device, so read the bridge — one request now.
     if let Some(kind @ ("add" | "delete")) = event.get("type").and_then(|v| v.as_str()) {
+        // …unless all of it is of a kind this plugin publishes nothing of.
+        let ignored = |i: &Value| {
+            i.get("type")
+                .and_then(|v| v.as_str())
+                .is_some_and(|t| IGNORED_EVENT_TYPES.contains(&t))
+        };
+        if data_items.iter().all(ignored) {
+            return Ok(EventApplyOutcome::Ignored {
+                reason: format!("ignored_type_{kind}"),
+            });
+        }
         return Ok(EventApplyOutcome::NeedsRefresh {
             reason: format!("resource_{kind}"),
         });
@@ -817,6 +1001,15 @@ async fn apply_event_item(
             saw_missing_identity = true;
             continue;
         };
+
+        // Nothing this plugin publishes comes from these, so a full read
+        // for one gains nothing: it used to follow every Hue automation's
+        // tick, geofence and Matter chatter, and on a busy bridge that is
+        // one read every few seconds.
+        if IGNORED_EVENT_TYPES.contains(&resource_type) {
+            saw_known_type = true;
+            continue;
+        }
 
         // A rename, or anything else about what a resource is called or is:
         // its registration says that, and a refresh is one request.
@@ -1007,9 +1200,6 @@ async fn apply_event_item(
                     {
                         patch.insert("open".to_string(), json!(open_from_contact_report(v)));
                     }
-                    if let Some(v) = item.get("tampered").and_then(|v| v.as_bool()) {
-                        patch.insert("tampered".to_string(), json!(v));
-                    }
                     if let Some(v) = item.get("enabled").and_then(|v| v.as_bool()) {
                         patch.insert("enabled".to_string(), json!(v));
                     }
@@ -1063,16 +1253,21 @@ async fn apply_event_item(
                 saw_known_type = true;
                 alerts_stale = true;
             }
+            // A contact sensor's `tampered` comes from its device's `tamper`
+            // resource, which a read puts together; they are rare.
+            "tamper" => {
+                saw_known_type = true;
+                alerts_stale = true;
+            }
             "zigbee_connectivity" => {
                 saw_known_type = true;
                 if let Some(device_id) = registry.find_aux_device_id(bridge_id, resource_type, rid)
                 {
                     applied = true;
                     if let Some(status) = item.get("status").and_then(|v| v.as_str()) {
-                        // A lamp the bridge cannot reach is not there.
-                        publisher
-                            .publish_availability(&device_id, status == "connected")
-                            .await?;
+                        // A sensor's status first: homeCore takes any state
+                        // as a sign of life, so said after the "offline" it
+                        // brought the sensor straight back online.
                         if !registry.is_primary_device_id(&device_id) {
                             publisher
                                 .publish_state_partial(
@@ -1081,6 +1276,10 @@ async fn apply_event_item(
                                 )
                                 .await?;
                         }
+                        // A lamp or sensor the bridge cannot reach is not there.
+                        publisher
+                            .publish_availability(&device_id, status == "connected")
+                            .await?;
                     }
                 }
                 alerts_stale = true;
@@ -1324,6 +1523,11 @@ async fn apply_event_item(
         Ok(EventApplyOutcome::NeedsRefresh {
             reason: "alerts".to_string(),
         })
+    } else if let (true, Some(reason)) = (applied, unknown_resource_type.clone()) {
+        // Something it can't patch came with what it could (a lamp moved
+        // to another room along with its new state): read the bridge, or
+        // the move waits for the next resync.
+        Ok(EventApplyOutcome::NeedsRefresh { reason })
     } else if applied {
         Ok(EventApplyOutcome::Applied)
     } else if saw_known_type {
@@ -1351,7 +1555,7 @@ fn insert_motion_patch(attrs: &mut serde_json::Map<String, Value>, item: &Value)
     {
         attrs.insert("motion".to_string(), json!(v));
     }
-    if let Some(v) = item.get("motion_valid").and_then(|v| v.as_bool()) {
+    if let Some(v) = crate::hue::api::motion_valid(item) {
         attrs.insert("motion_valid".to_string(), json!(v));
     }
     if let Some(v) = item.get("enabled").and_then(|v| v.as_bool()) {
@@ -1814,6 +2018,79 @@ mod tests {
         );
     }
 
+    /// A sensor out of the bridge's reach is offline; one with no status
+    /// said, or connected, is there.
+    #[test]
+    fn a_remote_shows_its_latest_press_whatever_the_button_order() {
+        let on =
+            json!({ "button_event": "short_release", "button_updated": "2026-12-15T10:05:00Z" });
+        let off = json!({ "button_event": "long_press", "button_updated": "2026-12-14T08:00:00Z", "battery_pct": 70 });
+        let mut device = on.as_object().unwrap().clone();
+        merge_facet(&mut device, off.as_object().unwrap());
+        assert_eq!(
+            device["button_event"], "short_release",
+            "the older press loses"
+        );
+        assert_eq!(device["button_updated"], "2026-12-15T10:05:00Z");
+        assert_eq!(device["battery_pct"], 70, "the rest still merges");
+
+        let mut device = off.as_object().unwrap().clone();
+        merge_facet(&mut device, on.as_object().unwrap());
+        assert_eq!(
+            device["button_event"], "short_release",
+            "the newer press wins"
+        );
+    }
+
+    #[test]
+    fn a_sensors_connectivity_is_its_availability() {
+        let link = |attributes: Value| HueAuxDevice {
+            bridge_id: "bridge-1".to_string(),
+            area: None,
+            owner_rid: "owner-1".to_string(),
+            resource_type: "zigbee_connectivity".to_string(),
+            resource_id: "rid-zb".to_string(),
+            device_id: "zb-dev".to_string(),
+            name: "Sensor".to_string(),
+            attributes,
+        };
+        assert!(aux_is_available(&link(
+            json!({ "connectivity_status": "connected" })
+        )));
+        assert!(aux_is_available(&link(json!({}))));
+        assert!(!aux_is_available(&link(
+            json!({ "connectivity_status": "connectivity_issue" })
+        )));
+    }
+
+    /// A Hue automation's tick, a geofence or Matter chatter reads nothing
+    /// again, even when added or removed; a room change still does.
+    #[tokio::test]
+    async fn events_of_nothing_published_ask_for_no_read() {
+        let publisher = dummy_publisher();
+        let mut registry = HueRegistry::default();
+        for event in [
+            json!({ "type": "update", "data": [
+                { "type": "behavior_instance", "id": "b1", "metadata": { "name": "Wake up" } },
+                { "type": "geofence_client", "id": "g1" },
+            ]}),
+            json!({ "type": "add", "data": [{ "type": "behavior_instance", "id": "b2" }] }),
+        ] {
+            let outcome = apply_event_item(&publisher, &mut registry, "bridge-1", &event)
+                .await
+                .unwrap();
+            assert!(
+                matches!(outcome, EventApplyOutcome::Ignored { .. }),
+                "{event}: {outcome:?}"
+            );
+        }
+        let room = json!({ "type": "update", "data": [{ "type": "room", "id": "r1" }] });
+        let outcome = apply_event_item(&publisher, &mut registry, "bridge-1", &room)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, EventApplyOutcome::NeedsRefresh { .. }));
+    }
+
     #[test]
     fn compacts_temp_lux_battery_to_motion_device() {
         let motion = HueAuxDevice {
@@ -2076,7 +2353,8 @@ mod tests {
             "color": { "xy": { "x": 0.6, "y": 0.3 } },
             "color_temperature": { "mirek": 366, "mirek_valid": false }
         }));
-        assert_eq!(to_colour.get("color_temp"), Some(&Value::Null));
+        assert!(to_colour.get("color_temp").is_none());
+        assert_eq!(to_colour["_hc"]["remove"], json!(["color_temp"]));
         assert_eq!(to_colour["color_mode"], json!("color"));
 
         let to_white = light_event_patch(&json!({

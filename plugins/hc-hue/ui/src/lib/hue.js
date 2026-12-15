@@ -214,3 +214,72 @@ export function refreshProblem(result) {
 	const n = Number(result.data?.failed ?? 0);
 	return n > 0 ? `${n} bridge${n === 1 ? '' : 's'} did not answer.` : '';
 }
+
+/** The scenes an automation step on a `type` device can apply. A smart scene
+ * is recalled only through its own device, so a room or light step can't
+ * take one; a light takes only the scenes that set it (`apply_scene` sets
+ * its part, and a scene without it has none). */
+export function stepScenes(scenes, type, deviceId) {
+	if (type === 'scene') return scenes;
+	const plain = scenes.filter((s) => !s.attributes.smart);
+	if (type !== 'light') return plain;
+	return plain.filter((s) => Array.isArray(s.attributes.lights) && s.attributes.lights.some((e) => e?.device_id === deviceId));
+}
+
+/**
+ * What "All off" switches off for the rooms and zones `rids`: each one's own
+ * device when it is published as one, else its lights that are on. A zone's
+ * lights carry their room's rid (`room_rid`), so its lights come from the
+ * plugin's `rooms` query (`light_ids`); a room the query did not list falls
+ * back to its lights by `room_rid`.
+ */
+export function offTargets(devices, rids, rooms = []) {
+	const out = new Set();
+	for (const rid of rids) {
+		const group = devices.find((d) => d.device_type === 'group' && d.attributes.group_rid === rid);
+		if (group) {
+			out.add(group.device_id);
+			continue;
+		}
+		const room = rooms.find((r) => r.id === rid);
+		const ids = Array.isArray(room?.light_ids) ? new Set(room.light_ids) : null;
+		for (const d of devices) {
+			if (d.device_type !== 'light' || !d.attributes.on) continue;
+			if (ids ? ids.has(d.device_id) : d.attributes.room_rid === rid) out.add(d.device_id);
+		}
+	}
+	return [...out];
+}
+
+/**
+ * The scenes a "Hue scenes" card shows, from its settings: `null` for all
+ * of its rooms' scenes, else the ones ticked — none at all included. A
+ * list counts only with `pick` set; without it an empty list means all, as
+ * cards saved before `pick` have it.
+ */
+export function pickedScenes(config) {
+	const list = Array.isArray(config?.scenes) ? config.scenes : [];
+	if (config?.pick === true) return list;
+	return list.length ? list : null;
+}
+
+/** A card's settings with one scene of `offered` ticked or unticked. */
+export function toggleScene(config, offered, id) {
+	const picked = pickedScenes(config);
+	const all = picked ?? offered.map((s) => s.device_id);
+	const next = all.includes(id) ? all.filter((x) => x !== id) : [...all, id];
+	const every = offered.every((s) => next.includes(s.device_id));
+	return { ...config, scenes: every ? [] : next, pick: !every };
+}
+
+/**
+ * Today's motion: the history read when the panel opened, and the motion
+ * seen live since, newer than the history's last; from midnight of `now`.
+ */
+export function motionToday(history, live, now = new Date()) {
+	const midnight = new Date(now);
+	midnight.setHours(0, 0, 0, 0);
+	const from = midnight.getTime();
+	const last = history.length ? Date.parse(history[history.length - 1].at) : -Infinity;
+	return [...history, ...live.filter((m) => Date.parse(m.at) > last)].filter((m) => Date.parse(m.at) >= from);
+}

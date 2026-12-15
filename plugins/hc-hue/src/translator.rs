@@ -577,32 +577,88 @@ pub fn light_actions(light: &HueLight) -> Vec<Action> {
             .icon("light")
             .sentence("pulse {device} once"),
     );
-    if !light.signal_values.is_empty() {
-        out.push(signal_action());
+    if light.supports_dimming {
+        out.push(brightness_step_action());
+    }
+    if let Some(signal) = signal_action(&light.signal_values) {
+        out.push(signal);
     }
     out.push(apply_scene_action());
     out
 }
 
-fn signal_action() -> Action {
-    Action::new("signal")
+/// Brighter or dimmer by an amount (`dimming_delta`). An action, not an
+/// attribute: nothing reports a step back, so it has no value to show.
+/// `{"brightness_step": n}` on its own is still taken.
+fn brightness_step_action() -> Action {
+    Action::new("brightness_step")
+        .label("Brighter or dimmer")
+        .category("Light")
+        .icon("light")
+        .description("Changes the brightness by this much; less than zero is dimmer.")
+        .param(
+            Param::float("brightness_step")
+                .label("By")
+                .unit("%")
+                .range(-100.0, 100.0)
+                .step(1.0)
+                .required(),
+        )
+        .sentence("change the brightness of {device} by {brightness_step}")
+}
+
+/// The kinds of flash `signal` can ask for, in the order they are offered.
+const SIGNAL_KINDS: [(&str, &str); 3] = [
+    ("on_off", "Blink"),
+    ("on_off_color", "Blink in a colour"),
+    ("alternating", "Alternate two colours"),
+];
+
+/// `signal`, offering only the kinds in `supported` (a light's own
+/// `signal_values`); `None` when it supports none of them. A colour kind
+/// brings its colours: `color` for both, `second_color` for `alternating`.
+/// The parser also takes them as `colors`, a list of `{x, y}`; the action
+/// schema has no list kind to declare that with.
+fn signal_action<S: AsRef<str>>(supported: &[S]) -> Option<Action> {
+    let kinds: Vec<(&str, &str)> = SIGNAL_KINDS
+        .into_iter()
+        .filter(|(k, _)| supported.iter().any(|s| s.as_ref() == *k))
+        .collect();
+    if kinds.is_empty() {
+        return None;
+    }
+    let has = |k: &str| kinds.iter().any(|(v, _)| *v == k);
+    let colours = has("on_off_color") || has("alternating");
+    let two = has("alternating");
+    let mut action = Action::new("signal")
         .label("Flash, then put it back")
         .category("Light")
         .icon("alert")
         .description("Blinks for a while, then returns to how it was.")
-        .param(Param::enum_("kind").label("How").labelled_options([
-            ("on_off", "Blink"),
-            ("on_off_color", "Blink in a colour"),
-            ("alternating", "Alternate two colours"),
-        ]))
+        .param(
+            Param::enum_("kind")
+                .label("How")
+                .labelled_options(kinds.clone()),
+        )
         .param(
             Param::duration("duration_secs")
                 .label("For")
                 .unit("s")
                 .range(1.0, 65_534.0)
                 .default(5),
-        )
-        .sentence("flash {device}")
+        );
+    if colours {
+        action = action.param(Param::color_xy("color").label("Colour"));
+    }
+    if two {
+        action = action.param(Param::color_xy("second_color").label("Second colour"));
+    }
+    Some(action.sentence("flash {device}"))
+}
+
+/// What a room or zone can flash: it reports no `signal_values` of its own.
+fn group_signal_action() -> Action {
+    signal_action(&SIGNAL_KINDS.map(|(k, _)| k)).expect("every kind is offered")
 }
 
 /// Kelvin from mirek — the reciprocal megakelvin Hue speaks in.
@@ -683,6 +739,10 @@ pub fn light_capabilities(light: &HueLight) -> Value {
         caps.insert(
             "brightness_pct".to_string(),
             json!({ "type": "number", "minimum": 0.0, "maximum": 100.0 }),
+        );
+        caps.insert(
+            "brightness_step".to_string(),
+            json!({ "type": "number", "minimum": -100.0, "maximum": 100.0 }),
         );
     }
 
@@ -825,7 +885,8 @@ pub fn group_schema(group: &HueGroupedLight) -> Value {
                 .category("Light")
                 .icon("light")
                 .sentence("pulse {device} once"),
-            signal_action(),
+            brightness_step_action(),
+            group_signal_action(),
             group_activate_action(),
             Action::new("save_scene")
                 .label("Save how it is now as a scene")
@@ -840,6 +901,7 @@ pub fn grouped_light_capabilities() -> Value {
     json!({
         "on": { "type": "boolean" },
         "brightness_pct": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+        "brightness_step": { "type": "number", "minimum": -100.0, "maximum": 100.0 },
         "transition_ms": { "type": "integer", "minimum": 0 }
     })
 }
@@ -1753,5 +1815,71 @@ mod group_schema_tests {
         let wire = serde_json::to_string(&group_schema(&HueGroupedLight::sample())).unwrap();
         assert!(!wire.contains("duration_ms"), "{wire}");
         assert!(wire.contains("duration_secs"));
+    }
+
+    /// `brightness_step` is taken, so it is declared: on a dimmable light and
+    /// on a room, and in both capability lists.
+    #[test]
+    fn brightness_step_is_declared_where_it_is_taken() {
+        let has_step =
+            |actions: Vec<Action>| actions.iter().any(|a| a.build()["id"] == "brightness_step");
+        let mut light = HueLight::sample();
+        light.supports_dimming = true;
+        assert!(has_step(light_actions(&light)));
+        assert!(light_capabilities(&light).get("brightness_step").is_some());
+        let full = with_actions(&light_schema(&light), light_actions(&light));
+        plugin_sdk_rs::conformance::check_device_schema_json(&full).assert_ok();
+        light.supports_dimming = false;
+        assert!(!has_step(light_actions(&light)));
+
+        let group = serde_json::to_value(group_schema(&HueGroupedLight::sample())).unwrap();
+        assert!(group.to_string().contains("\"brightness_step\""), "{group}");
+        assert!(grouped_light_capabilities()
+            .get("brightness_step")
+            .is_some());
+    }
+
+    /// A light is offered only the flashes it says it can do, and a colour
+    /// flash comes with somewhere to put its colours.
+    #[test]
+    fn a_light_offers_only_its_own_signals() {
+        let signal = |values: &[&str]| {
+            let mut light = HueLight::sample();
+            light.signal_values = values.iter().map(|v| v.to_string()).collect();
+            light_actions(&light)
+                .iter()
+                .map(Action::build)
+                .find(|a| a["id"] == "signal")
+        };
+        let names = |a: &Value, key: &str| -> Vec<String> {
+            a[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| {
+                    p["name"]
+                        .as_str()
+                        .or(p["value"].as_str())
+                        .unwrap()
+                        .to_string()
+                })
+                .collect()
+        };
+        assert!(signal(&[]).is_none());
+        assert!(signal(&["no_signal"]).is_none());
+
+        let blink = signal(&["no_signal", "on_off"]).unwrap();
+        assert_eq!(names(&blink, "params"), ["kind", "duration_secs"]);
+        assert_eq!(names(&blink["params"][0], "options"), ["on_off"]);
+
+        let all = signal(&["no_signal", "on_off", "on_off_color", "alternating"]).unwrap();
+        assert_eq!(
+            names(&all, "params"),
+            ["kind", "duration_secs", "color", "second_color"]
+        );
+        assert_eq!(all["params"][2]["kind"], "color_xy");
+
+        let one = signal(&["on_off", "on_off_color"]).unwrap();
+        assert_eq!(names(&one, "params"), ["kind", "duration_secs", "color"]);
     }
 }

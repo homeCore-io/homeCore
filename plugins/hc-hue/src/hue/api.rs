@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
-use reqwest::{Client, Method};
+use reqwest::{Client, Method, StatusCode};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -34,16 +34,27 @@ pub enum EventstreamSignal {
 }
 
 /// An event stream that has carried nothing at all, not even a comment, for
-/// this long is taken for dead and reconnected.
+/// this long is reconnected.
 ///
 /// Hue's documentation promises no heartbeat: the bridge sends `: hi` when
-/// the stream opens and then only events. A house with sensors hears from
-/// them every few minutes at most (light level, temperature, connectivity),
-/// but a quiet house can go longer — so this is a bound on how long a dead
-/// connection goes unnoticed, not a claim about the bridge. Two minutes keeps
-/// that short, and a healthy quiet stream reconnected this often costs one
-/// request and a read, about what the 60 s resync already does.
-pub const EVENTSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// the stream opens and then only events, and a quiet house can go many
+/// minutes without one. A connection that died without a word (the bridge
+/// rebooted, a router dropped the session) is caught by TCP keepalive
+/// ([`EVENTSTREAM_KEEPALIVE`]) within about a minute, so this is only the
+/// backstop for a connection the bridge still answers but no longer feeds.
+/// It used to be two minutes, which reconnected a healthy quiet stream, and
+/// read the whole bridge again, up to thirty times an hour.
+pub const EVENTSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// TCP keepalive on the event stream: the first probe after this much
+/// silence, then [`EVENTSTREAM_KEEPALIVE_INTERVAL`] apart, and the
+/// connection is dropped after [`EVENTSTREAM_KEEPALIVE_RETRIES`] go
+/// unanswered. A bridge that rebooted answers the first probe with a reset,
+/// so the stream ends at once; one that vanished is given up on after about
+/// a minute.
+pub const EVENTSTREAM_KEEPALIVE: Duration = Duration::from_secs(30);
+pub const EVENTSTREAM_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+pub const EVENTSTREAM_KEEPALIVE_RETRIES: u32 = 3;
 
 /// One event-stream line longer than this, with no end in sight, is dropped
 /// and the stream reconnected. Hue's events are a few kilobytes; a scene
@@ -212,11 +223,136 @@ where
     }
 }
 
+/// Hue's guidance for commands: about ten a second to `light`, one a second
+/// to `grouped_light`. A bridge sent more drops some or answers 429.
+pub const LIGHT_COMMAND_GAP: Duration = Duration::from_millis(100);
+pub const GROUP_COMMAND_GAP: Duration = Duration::from_secs(1);
+
+/// How long to wait before the one retry of a write answered 429, when the
+/// bridge does not say (`Retry-After`), and the most it may ask for.
+const RETRY_AFTER_DEFAULT: Duration = Duration::from_secs(1);
+const RETRY_AFTER_MAX: Duration = Duration::from_secs(10);
+
+/// Which of Hue's command limits a write counts against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    Light,
+    Group,
+}
+
+impl Lane {
+    fn gap(self) -> Duration {
+        match self {
+            Lane::Light => LIGHT_COMMAND_GAP,
+            Lane::Group => GROUP_COMMAND_GAP,
+        }
+    }
+
+    /// The lane for a write to a bridge path: CLIP v2's
+    /// `…/resource/light/{id}` and `…/resource/grouped_light/{id}` (or the
+    /// same relative, `light/{id}`), and the v1 API's `…/lights/…` and
+    /// `…/groups/…`. Anything else is not paced.
+    fn of_path(path: &str) -> Option<Lane> {
+        let path = path.split('?').next().unwrap_or(path);
+        let path = path.trim_start_matches('/');
+        let after_resource = path.split_once("resource/").map_or(path, |(_, rest)| rest);
+        let first = after_resource.split('/').next().unwrap_or("");
+        match first {
+            "light" => return Some(Lane::Light),
+            "grouped_light" => return Some(Lane::Group),
+            _ => {}
+        }
+        // v1: /api/{key}/lights/{id}/state, /api/{key}/groups/{id}/action
+        let segments: Vec<&str> = path.split('/').collect();
+        match segments.as_slice() {
+            ["api", _, "lights", ..] => Some(Lane::Light),
+            ["api", _, "groups", ..] => Some(Lane::Group),
+            _ => None,
+        }
+    }
+}
+
+/// When the next command on each lane may go. Shared by every clone of a
+/// bridge's client, so bursts from anywhere in the plugin are spaced.
+#[derive(Debug, Default)]
+struct Pacer {
+    light: Option<tokio::time::Instant>,
+    group: Option<tokio::time::Instant>,
+}
+
+impl Pacer {
+    /// Take the next free slot on `lane` at or after `now`; how long until it.
+    fn reserve(&mut self, lane: Lane, now: tokio::time::Instant) -> Duration {
+        let slot = match lane {
+            Lane::Light => &mut self.light,
+            Lane::Group => &mut self.group,
+        };
+        let at = slot.map_or(now, |next| next.max(now));
+        *slot = Some(at + lane.gap());
+        at - now
+    }
+}
+
+/// How long a 429 asks to wait: its `Retry-After` in seconds, else
+/// [`RETRY_AFTER_DEFAULT`]; never more than [`RETRY_AFTER_MAX`].
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .map_or(RETRY_AFTER_DEFAULT, Duration::from_secs_f64)
+        .min(RETRY_AFTER_MAX)
+}
+
+/// What one light takes, from the last read of the bridge: how an effect is
+/// written to it, how many gradient points it shows, which flashes it does.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct LightCaps {
+    /// It has `effects_v2`, so an effect is written there (with its colour
+    /// and speed), not to the older `effects`.
+    effects_v2: bool,
+    /// `gradient.points_capable`, for a gradient lamp.
+    gradient_points_capable: Option<usize>,
+    signal_values: Vec<String>,
+}
+
+impl LightCaps {
+    /// A command this light would refuse, said in words before it is sent.
+    fn refusal(&self, command: &LightCommand) -> Option<String> {
+        if let (Some(points), Some(most)) = (&command.gradient_points, self.gradient_points_capable)
+        {
+            if !(MIN_GRADIENT_POINTS..=most).contains(&points.len()) {
+                return Some(format!(
+                    "this light shows {MIN_GRADIENT_POINTS} to {most} gradient points, not {}",
+                    points.len()
+                ));
+            }
+        }
+        if let Some(signal) = &command.signal {
+            if !self.signal_values.is_empty() && !self.signal_values.contains(&signal.kind) {
+                return Some(format!(
+                    "this light does not do the '{}' signal (it does {})",
+                    signal.kind,
+                    self.signal_values.join(", ")
+                ));
+            }
+        }
+        None
+    }
+}
+
+/// The fewest points a Hue gradient takes.
+pub const MIN_GRADIENT_POINTS: usize = 2;
+
 #[derive(Debug, Clone)]
 pub struct HueApiClient {
     target: BridgeTarget,
     app_key: Arc<RwLock<Option<String>>>,
     client: Client,
+    pacer: Arc<std::sync::Mutex<Pacer>>,
+    /// Light rid → what it takes, refreshed by [`HueApiClient::lights`].
+    light_caps: Arc<RwLock<HashMap<String, LightCaps>>>,
 }
 
 impl HueApiClient {
@@ -232,7 +368,51 @@ impl HueApiClient {
             target,
             app_key,
             client,
+            pacer: Arc::default(),
+            light_caps: Arc::default(),
         }
+    }
+
+    /// Wait for this write's turn on its lane, if it has one.
+    async fn pace(&self, lane: Option<Lane>) {
+        let Some(lane) = lane else { return };
+        let wait = match self.pacer.lock() {
+            Ok(mut p) => p.reserve(lane, tokio::time::Instant::now()),
+            Err(_) => return,
+        };
+        if !wait.is_zero() {
+            debug!(
+                ?lane,
+                wait_ms = wait.as_millis() as u64,
+                "Pacing a Hue command"
+            );
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// Send a write, paced on `lane`; a 429 is waited out and the write sent
+    /// once more. Reads do not come through here.
+    async fn send_write(
+        &self,
+        lane: Option<Lane>,
+        req: reqwest::RequestBuilder,
+    ) -> reqwest::Result<reqwest::Response> {
+        let again = req.try_clone();
+        self.pace(lane).await;
+        let response = req.send().await?;
+        let Some(again) = again.filter(|_| response.status() == StatusCode::TOO_MANY_REQUESTS)
+        else {
+            return Ok(response);
+        };
+        let wait = retry_after(response.headers());
+        warn!(
+            bridge_id = %self.target.bridge_id,
+            wait_ms = wait.as_millis() as u64,
+            "The Hue bridge is busy (429); sending the command once more"
+        );
+        tokio::time::sleep(wait).await;
+        self.pace(lane).await;
+        again.send().await
     }
 
     pub fn target(&self) -> &BridgeTarget {
@@ -326,10 +506,12 @@ impl HueApiClient {
             "generateclientkey": true,
         });
 
-        let urls = [
-            format!("https://{}/api", self.target.host),
-            format!("http://{}/api", self.target.host),
-        ];
+        // HTTPS only: the answer is the bridge's app key and client key. A
+        // plain-HTTP try after a failed HTTPS one used to hand both over in
+        // the clear on the LAN, and with strict certificate checks the HTTPS
+        // try always failed first. Every bridge that speaks CLIP v2 takes
+        // HTTPS.
+        let urls = [format!("https://{}/api", self.target.host)];
 
         let mut last_err: Option<String> = None;
 
@@ -421,6 +603,15 @@ impl HueApiClient {
             format!("https://{}{}", self.target.host, path)
         };
 
+        // A read goes straight away; a write to a light or a room waits its
+        // turn like any other.
+        let lane = if method == Method::GET {
+            None
+        } else {
+            reqwest::Url::parse(&url)
+                .ok()
+                .and_then(|u| Lane::of_path(u.path()))
+        };
         let client = self.http_client();
         let mut req = client.request(method, &url);
 
@@ -432,7 +623,10 @@ impl HueApiClient {
             req = req.json(body);
         }
 
-        let response = req.send().await.context("raw command request failed")?;
+        let response = self
+            .send_write(lane, req)
+            .await
+            .context("raw command request failed")?;
         bridge_accepted(response, "raw command failed: ").await
     }
 
@@ -471,7 +665,36 @@ impl HueApiClient {
         })
     }
 
+    /// The bridge's lights. What each can be told is also kept on the
+    /// client (every clone), so a command to one is written the way it takes.
     pub fn lights(&self, r: &Resources) -> Vec<HueLight> {
+        let lights = self.read_lights(r);
+        let caps = lights
+            .iter()
+            .map(|l| {
+                let item = r.get(&l.resource_id);
+                let caps = LightCaps {
+                    effects_v2: item.is_some_and(|i| i.get("effects_v2").is_some()),
+                    gradient_points_capable: l
+                        .supports_gradient
+                        .then_some(usize::from(l.gradient_points_capable))
+                        .filter(|n| *n > 0),
+                    signal_values: l.signal_values.clone(),
+                };
+                (l.resource_id.clone(), caps)
+            })
+            .collect();
+        if let Ok(mut slot) = self.light_caps.write() {
+            *slot = caps;
+        }
+        lights
+    }
+
+    fn light_caps_of(&self, light_rid: &str) -> Option<LightCaps> {
+        self.light_caps.read().ok()?.get(light_rid).cloned()
+    }
+
+    fn read_lights(&self, r: &Resources) -> Vec<HueLight> {
         let rooms = r.rooms_by_device();
         let mut lights = Vec::new();
         for item in r.of("light") {
@@ -869,7 +1092,10 @@ impl HueApiClient {
         if let Some(b) = body {
             req = req.json(&b);
         }
-        let response = req.send().await.context("request failed")?;
+        let response = self
+            .send_write(Lane::of_path(path), req)
+            .await
+            .context("request failed")?;
         bridge_accepted(response, "").await
     }
 
@@ -918,6 +1144,18 @@ impl HueApiClient {
                 });
 
                 let mut attributes = self.extract_aux_attributes(resource_type, item);
+                if resource_type == "contact" {
+                    // A contact sensor's tamper switch is its own resource,
+                    // a service of the same device.
+                    if let (Some(v), Some(obj)) = (
+                        owner
+                            .and_then(|o| r.service_of(o, "tamper"))
+                            .and_then(tampered_from_reports),
+                        attributes.as_object_mut(),
+                    ) {
+                        obj.insert("tampered".to_string(), json!(v));
+                    }
+                }
                 if resource_type == "button" {
                     if let (Some(owner), Some(obj)) =
                         (buttons.get(owner_rid), attributes.as_object_mut())
@@ -986,7 +1224,11 @@ impl HueApiClient {
         light_rid: &str,
         command: &LightCommand,
     ) -> Result<()> {
-        let body = light_body(command, true);
+        let caps = self.light_caps_of(light_rid).unwrap_or_default();
+        if let Some(why) = caps.refusal(command) {
+            bail!("{why}");
+        }
+        let body = light_body(command, Some(&caps));
         if body.is_empty() {
             bail!("no writable fields for light command");
         }
@@ -1003,7 +1245,7 @@ impl HueApiClient {
         group_rid: &str,
         command: &LightCommand,
     ) -> Result<()> {
-        let body = light_body(command, false);
+        let body = light_body(command, None);
         if body.is_empty() {
             bail!("no writable fields for grouped_light command");
         }
@@ -1018,19 +1260,7 @@ impl HueApiClient {
     /// `PUT /clip/v2/resource/{path}`; anything but 2xx is an error carrying
     /// what the bridge said.
     async fn put(&self, path: &str, body: serde_json::Value) -> Result<()> {
-        let Some(app_key) = self.current_app_key() else {
-            bail!("cannot control the Hue bridge without app_key configured");
-        };
-        let url = format!("https://{}/clip/v2/resource/{path}", self.target.host);
-        let response = self
-            .http_client()
-            .put(url)
-            .header("hue-application-key", &app_key)
-            .json(&body)
-            .send()
-            .await
-            .context("request failed")?;
-        bridge_accepted(response, "").await
+        self.send_clip(Method::PUT, path, Some(body)).await
     }
 
     pub async fn execute_accessory_command(
@@ -1082,11 +1312,12 @@ impl HueApiClient {
             "https://{}/clip/v2/resource/{resource_type}/{resource_rid}",
             self.target.host
         );
-        let response = client
+        let req = client
             .put(url)
             .header("hue-application-key", &app_key)
-            .json(&serde_json::Value::Object(body))
-            .send()
+            .json(&serde_json::Value::Object(body));
+        let response = self
+            .send_write(None, req)
             .await
             .context("Hue accessory command request failed")?;
         bridge_accepted(response, "Hue accessory command failed: ").await
@@ -1107,11 +1338,12 @@ impl HueApiClient {
             "https://{}/clip/v2/resource/entertainment_configuration/{config_rid}",
             self.target.host
         );
-        let response = client
+        let req = client
             .put(url)
             .header("hue-application-key", &app_key)
-            .json(&json!({ "action": action }))
-            .send()
+            .json(&json!({ "action": action }));
+        let response = self
+            .send_write(None, req)
             .await
             .context("Hue entertainment command request failed")?;
         bridge_accepted(response, "Hue entertainment command failed: ").await
@@ -1173,6 +1405,9 @@ impl HueApiClient {
         // used to be the fallback when this one could not be built).
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(8))
+            .tcp_keepalive(EVENTSTREAM_KEEPALIVE)
+            .tcp_keepalive_interval(EVENTSTREAM_KEEPALIVE_INTERVAL)
+            .tcp_keepalive_retries(EVENTSTREAM_KEEPALIVE_RETRIES)
             .danger_accept_invalid_certs(accepts_any_certificate(&self.target))
             .build()
             .context("cannot build the HTTP client for the Hue event stream")?;
@@ -1266,13 +1501,12 @@ impl HueApiClient {
             match pumped.end {
                 StreamEnd::ReceiverGone => return Ok(()),
                 StreamEnd::Idle => {
-                    // The bridge has sent nothing at all for this long. A
-                    // quiet house can do that, but so can a connection that
-                    // died without a word (the bridge rebooted, a router
-                    // dropped the session), and a dead one never ends by
-                    // itself. Reconnecting costs one request and the read
-                    // that follows; a stream left dead costs every change.
-                    info!(
+                    // Keepalive says the connection is up, yet the bridge
+                    // has sent nothing at all for half an hour. A quiet
+                    // house can do that, but so can a bridge whose stream
+                    // has stalled, so reconnect and read it again. Logged
+                    // quietly, since it is normally nothing.
+                    debug!(
                         bridge = %bridge_id,
                         idle_secs = EVENTSTREAM_IDLE_TIMEOUT.as_secs(),
                         "Nothing from the Hue event stream for a while; reconnecting to make sure it is alive"
@@ -1319,7 +1553,7 @@ impl HueApiClient {
                 {
                     out.insert("motion".to_string(), json!(v));
                 }
-                if let Some(v) = item.get("motion_valid").and_then(|v| v.as_bool()) {
+                if let Some(v) = motion_valid(item) {
                     out.insert("motion_valid".to_string(), json!(v));
                 }
                 if let Some(v) = item.get("enabled").and_then(|v| v.as_bool()) {
@@ -1358,9 +1592,8 @@ impl HueApiClient {
                 {
                     out.insert("open".to_string(), json!(open_from_contact_report(v)));
                 }
-                if let Some(v) = item.get("tampered").and_then(|v| v.as_bool()) {
-                    out.insert("tampered".to_string(), json!(v));
-                }
+                // `tampered` is not here: CLIP v2 reports it on the device's
+                // `tamper` service, which `aux_devices` folds in.
                 if let Some(v) = item.get("enabled").and_then(|v| v.as_bool()) {
                     out.insert("enabled".to_string(), json!(v));
                 }
@@ -1534,7 +1767,7 @@ impl HueApiClient {
     }
 }
 
-/// Whether a full URL is the bridge at `bridge_host` (`10.0.0.5`, or with a
+/// Whether a full URL is the bridge at `bridge_host`, over HTTPS (`10.0.0.5`, or with a
 /// port `10.0.0.5:8443`).
 fn is_bridge_url(url: &str, bridge_host: &str) -> bool {
     let (Ok(url), Ok(bridge)) = (
@@ -1547,7 +1780,11 @@ fn is_bridge_url(url: &str, bridge_host: &str) -> bool {
         (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
         _ => false,
     };
-    same_host && (bridge.port().is_none() || url.port() == bridge.port())
+    // The key goes with the request: never in the clear, and only to the
+    // bridge's own port (443 unless the address names one).
+    url.scheme() == "https"
+        && same_host
+        && url.port_or_known_default() == bridge.port_or_known_default()
 }
 
 /// Whether a bridge's certificate is taken without checking it: a bridge's
@@ -1613,6 +1850,28 @@ fn refusal_in(body: &str) -> Option<String> {
 /// halves touch (closed) and `no_contact` when they part (open).
 pub(crate) fn open_from_contact_report(state: &str) -> bool {
     state != "contact"
+}
+
+/// Whether a motion reading can be trusted. CLIP v2 has it inside the
+/// `motion` object (`motion.motion_valid`); the top-level spelling is taken
+/// if that is all there is.
+pub(crate) fn motion_valid(item: &serde_json::Value) -> Option<bool> {
+    item.get("motion")
+        .and_then(|m| m.get("motion_valid"))
+        .or_else(|| item.get("motion_valid"))
+        .and_then(|v| v.as_bool())
+}
+
+/// Whether a `tamper` resource says its device is tampered with: one of its
+/// `tamper_reports[]` (one per source, e.g. the battery door) reads
+/// `tampered`. `None` when it reports nothing.
+pub(crate) fn tampered_from_reports(tamper: &serde_json::Value) -> Option<bool> {
+    let reports = tamper.get("tamper_reports")?.as_array()?;
+    let states: Vec<&str> = reports
+        .iter()
+        .filter_map(|r| r.get("state")?.as_str())
+        .collect();
+    (!states.is_empty()).then(|| states.contains(&"tampered"))
 }
 
 /// A temperature sensor's reading as published: `temperature` in °C — Hue
@@ -1709,10 +1968,47 @@ fn extract_light_level_valid(item: &serde_json::Value) -> Option<bool> {
 }
 
 /// The body of a light or grouped_light `PUT` for a command. A grouped light
-/// takes the same fields bar the ones only a single lamp has.
-fn light_body(command: &LightCommand, single: bool) -> serde_json::Map<String, serde_json::Value> {
+/// (`light: None`) takes the same fields bar the ones only a single lamp has.
+///
+/// An effect goes to `effects_v2` when the light has it, else to the older
+/// `effects`. Through `effects_v2`, a colour, a white or a speed sent with a
+/// real effect is the effect's own (`parameters`): a red candle, a slow
+/// fire.
+fn light_body(
+    command: &LightCommand,
+    light: Option<&LightCaps>,
+) -> serde_json::Map<String, serde_json::Value> {
     let mut body = serde_json::Map::new();
     let xy = |(x, y): (f64, f64)| json!({ "xy": { "x": x, "y": y } });
+    let single = light.is_some();
+    let effect_v2 = command
+        .effect
+        .as_deref()
+        .filter(|_| light.is_some_and(|l| l.effects_v2));
+    let mut command = command.clone();
+    if let Some(effect) = effect_v2 {
+        let mut action = serde_json::Map::new();
+        action.insert("effect".into(), json!(effect));
+        if effect != "no_effect" {
+            let mut parameters = serde_json::Map::new();
+            // One of white or colour; white wins, as it does in a scene.
+            if let Some(mirek) = command.color_temp_mirek.take() {
+                parameters.insert("color_temperature".into(), json!({ "mirek": mirek }));
+                command.color_xy = None;
+            } else if let Some(c) = command.color_xy.take() {
+                parameters.insert("color".into(), xy(c));
+            }
+            if let Some(speed) = command.dynamic_speed.take() {
+                parameters.insert("speed".into(), json!(speed.clamp(0.0, 1.0)));
+            }
+            if !parameters.is_empty() {
+                action.insert("parameters".into(), serde_json::Value::Object(parameters));
+            }
+        }
+        body.insert("effects_v2".into(), json!({ "action": action }));
+        command.effect = None;
+    }
+    let command = &command;
     if let Some(on) = command.on {
         body.insert("on".into(), json!({ "on": on }));
     }
@@ -2138,7 +2434,10 @@ mod tests {
             "https://10.0.0.5/clip/v2/resource",
             "10.0.0.5"
         ));
-        assert!(is_bridge_url("http://10.0.0.5/api/config", "10.0.0.5"));
+        assert!(is_bridge_url("https://10.0.0.5:443/x", "10.0.0.5"));
+        // Never the key in the clear, nor to another port of the bridge.
+        assert!(!is_bridge_url("http://10.0.0.5/api/config", "10.0.0.5"));
+        assert!(!is_bridge_url("https://10.0.0.5:8080/x", "10.0.0.5"));
         assert!(is_bridge_url("https://10.0.0.5:8443/x", "10.0.0.5:8443"));
         assert!(!is_bridge_url("https://10.0.0.5:9/x", "10.0.0.5:8443"));
         assert!(!is_bridge_url("https://10.0.0.50/x", "10.0.0.5"));
@@ -2438,5 +2737,234 @@ mod tests {
         assert_eq!(l.light_rid, "L-1");
         assert_eq!(l.mirek, Some(400));
         assert_eq!(scenes[0].active, Some(true));
+    }
+
+    /// CLIP v2 nests `motion_valid` in `motion`; the top-level spelling is
+    /// a fallback.
+    #[test]
+    fn motion_valid_is_read_where_v2_puts_it() {
+        let client = test_client();
+        let nested = json!({ "motion": { "motion": true, "motion_valid": false } });
+        let out = client.extract_aux_attributes("motion", &nested);
+        assert_eq!(
+            out.get("motion_valid").and_then(Value::as_bool),
+            Some(false)
+        );
+        let top = json!({ "motion": { "motion": true }, "motion_valid": true });
+        let out = client.extract_aux_attributes("motion", &top);
+        assert_eq!(out.get("motion_valid").and_then(Value::as_bool), Some(true));
+        let both = json!({ "motion": { "motion_valid": true }, "motion_valid": false });
+        assert_eq!(motion_valid(&both), Some(true));
+    }
+
+    /// A contact sensor's tamper switch is the device's `tamper` service.
+    #[test]
+    fn a_contact_sensor_reads_tamper_from_its_tamper_resource() {
+        let client = test_client();
+        let body = |state: &str| {
+            json!({ "errors": [], "data": [
+                { "id": "d1", "type": "device", "metadata": { "name": "Door" },
+                  "services": [ { "rid": "c1", "rtype": "contact" },
+                                { "rid": "t1", "rtype": "tamper" } ] },
+                { "id": "c1", "type": "contact", "owner": { "rid": "d1", "rtype": "device" },
+                  "enabled": true,
+                  "contact_report": { "state": "contact", "changed": "2026-01-01T00:00:00Z" } },
+                { "id": "t1", "type": "tamper", "owner": { "rid": "d1", "rtype": "device" },
+                  "tamper_reports": [ { "source": "battery_door", "state": state,
+                                        "changed": "2026-01-01T00:00:00Z" } ] }
+            ]})
+        };
+        for (state, want) in [("tampered", true), ("not_tampered", false)] {
+            let r = Resources::from_body(&body(state));
+            let contact = client
+                .aux_devices(&r)
+                .into_iter()
+                .find(|a| a.resource_type == "contact")
+                .expect("the contact sensor");
+            assert_eq!(contact.attributes["tampered"], json!(want), "{state}");
+            assert_eq!(contact.attributes["open"], json!(false));
+        }
+        // No tamper resource, no attribute; the contact's own field is not v2.
+        let r = Resources::from_body(&json!({ "errors": [], "data": [
+            { "id": "c1", "type": "contact", "tampered": true,
+              "contact_report": { "state": "no_contact" } }
+        ]}));
+        let contact = &client.aux_devices(&r)[0];
+        assert!(contact.attributes.get("tampered").is_none());
+        assert_eq!(
+            tampered_from_reports(&json!({ "tamper_reports": [] })),
+            None
+        );
+    }
+
+    /// A burst is spaced, not dropped: each command on a lane takes the next
+    /// slot, ten a second for lights and one a second for rooms, and the two
+    /// lanes do not wait for each other.
+    #[test]
+    fn commands_are_spaced_to_hues_limits() {
+        let t0 = tokio::time::Instant::now();
+        let mut p = Pacer::default();
+        let waits: Vec<_> = (0..4).map(|_| p.reserve(Lane::Light, t0)).collect();
+        assert_eq!(
+            waits,
+            [0, 100, 200, 300].map(Duration::from_millis).to_vec()
+        );
+        assert_eq!(p.reserve(Lane::Group, t0), Duration::ZERO);
+        assert_eq!(p.reserve(Lane::Group, t0), Duration::from_secs(1));
+        // Time passing frees the lane again.
+        let later = t0 + Duration::from_secs(5);
+        assert_eq!(p.reserve(Lane::Light, later), Duration::ZERO);
+        assert_eq!(p.reserve(Lane::Group, later), Duration::ZERO);
+    }
+
+    /// Every clone of a bridge's client shares one pacer.
+    #[test]
+    fn clones_share_the_pacer() {
+        let a = test_client();
+        let b = a.clone();
+        assert!(Arc::ptr_eq(&a.pacer, &b.pacer));
+        assert!(!Arc::ptr_eq(&a.pacer, &test_client().pacer));
+    }
+
+    #[test]
+    fn writes_are_paced_by_what_they_address() {
+        for (path, lane) in [
+            ("light/abc", Some(Lane::Light)),
+            ("grouped_light/abc", Some(Lane::Group)),
+            ("/clip/v2/resource/light/abc", Some(Lane::Light)),
+            ("/clip/v2/resource/grouped_light/abc", Some(Lane::Group)),
+            ("/api/key/lights/3/state", Some(Lane::Light)),
+            ("/api/key/groups/1/action", Some(Lane::Group)),
+            ("scene/abc", None),
+            ("/clip/v2/resource/motion/abc", None),
+            ("/clip/v2/resource/light_level/abc", None),
+            ("/api/key/sensors/3", None),
+        ] {
+            assert_eq!(Lane::of_path(path), lane, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_busy_bridge_says_how_long_to_wait() {
+        use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+        let with = |v: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(RETRY_AFTER, HeaderValue::from_str(v).unwrap());
+            retry_after(&h)
+        };
+        assert_eq!(retry_after(&HeaderMap::new()), RETRY_AFTER_DEFAULT);
+        assert_eq!(with("2"), Duration::from_secs(2));
+        assert_eq!(with("0.5"), Duration::from_millis(500));
+        assert_eq!(with("3600"), RETRY_AFTER_MAX);
+        assert_eq!(with("soon"), RETRY_AFTER_DEFAULT);
+    }
+
+    fn caps(effects_v2: bool) -> LightCaps {
+        LightCaps {
+            effects_v2,
+            ..Default::default()
+        }
+    }
+
+    /// An effect goes to effects_v2 when the light has it, with the colour
+    /// and speed sent beside it as its parameters; else to the old field.
+    #[test]
+    fn an_effect_is_written_the_way_the_light_takes_it() {
+        let candle = LightCommand {
+            effect: Some("candle".into()),
+            color_xy: Some((0.6, 0.35)),
+            dynamic_speed: Some(0.25),
+            brightness_pct: Some(50.0),
+            ..Default::default()
+        };
+        let v2 = Value::Object(light_body(&candle, Some(&caps(true))));
+        assert_eq!(
+            v2["effects_v2"],
+            json!({ "action": { "effect": "candle", "parameters": {
+                "color": { "xy": { "x": 0.6, "y": 0.35 } }, "speed": 0.25 } } })
+        );
+        assert!(v2.get("effects").is_none());
+        assert!(v2.get("color").is_none());
+        assert!(v2.get("dynamics").is_none());
+        assert_eq!(v2["dimming"], json!({ "brightness": 50.0 }));
+
+        let v1 = Value::Object(light_body(&candle, Some(&caps(false))));
+        assert_eq!(v1["effects"], json!({ "effect": "candle" }));
+        assert!(v1.get("effects_v2").is_none());
+        assert_eq!(v1["color"], json!({ "xy": { "x": 0.6, "y": 0.35 } }));
+        assert_eq!(v1["dynamics"], json!({ "speed": 0.25 }));
+
+        // Stopping an effect takes no parameters.
+        let stop = LightCommand {
+            effect: Some("no_effect".into()),
+            dynamic_speed: Some(0.0),
+            ..Default::default()
+        };
+        let v2 = Value::Object(light_body(&stop, Some(&caps(true))));
+        assert_eq!(
+            v2["effects_v2"],
+            json!({ "action": { "effect": "no_effect" } })
+        );
+        assert_eq!(v2["dynamics"], json!({ "speed": 0.0 }));
+
+        // A room never takes an effect.
+        let group = Value::Object(light_body(&candle, None));
+        assert!(group.get("effects").is_none() && group.get("effects_v2").is_none());
+    }
+
+    /// Reading the lights keeps what each takes on the client and its clones.
+    #[test]
+    fn reading_the_lights_keeps_what_each_takes() {
+        let client = test_client();
+        let clone = client.clone();
+        let r = Resources::from_body(&json!({ "errors": [], "data": [
+            { "id": "g1", "type": "light", "on": { "on": true },
+              "effects_v2": { "action": { "effect_values": ["no_effect", "candle"] },
+                              "status": { "effect": "no_effect" } },
+              "gradient": { "points": [], "points_capable": 5 },
+              "signaling": { "signal_values": ["no_signal", "on_off"] } },
+            { "id": "w1", "type": "light", "on": { "on": true },
+              "effects": { "effect_values": ["no_effect", "candle"], "status": "no_effect" } }
+        ]}));
+        client.lights(&r);
+        let g = clone.light_caps_of("g1").expect("g1 is known");
+        assert!(g.effects_v2);
+        assert_eq!(g.gradient_points_capable, Some(5));
+        assert_eq!(g.signal_values, ["no_signal", "on_off"]);
+        let w = clone.light_caps_of("w1").expect("w1 is known");
+        assert!(!w.effects_v2);
+        assert_eq!(w.gradient_points_capable, None);
+    }
+
+    /// A gradient of the wrong size, or a flash the light does not do, is
+    /// refused in words before it is sent.
+    #[test]
+    fn a_light_refuses_what_it_cannot_show() {
+        let light = LightCaps {
+            gradient_points_capable: Some(5),
+            signal_values: vec!["no_signal".into(), "on_off".into()],
+            ..Default::default()
+        };
+        let gradient = |n: usize| LightCommand {
+            gradient_points: Some(vec![(0.3, 0.3); n]),
+            ..Default::default()
+        };
+        assert_eq!(light.refusal(&gradient(2)), None);
+        assert_eq!(light.refusal(&gradient(5)), None);
+        assert!(light.refusal(&gradient(1)).unwrap().contains("2 to 5"));
+        assert!(light.refusal(&gradient(6)).unwrap().contains("not 6"));
+
+        let signal = |kind: &str| LightCommand {
+            signal: Some(crate::hue::models::Signal {
+                kind: kind.into(),
+                duration_ms: 1000,
+                colors: vec![],
+            }),
+            ..Default::default()
+        };
+        assert_eq!(light.refusal(&signal("on_off")), None);
+        assert!(light.refusal(&signal("alternating")).is_some());
+        // Nothing known about a light, nothing refused here.
+        assert_eq!(LightCaps::default().refusal(&gradient(9)), None);
     }
 }

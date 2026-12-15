@@ -27,21 +27,67 @@ static ROOMS: LazyLock<Mutex<Vec<Value>>> = LazyLock::new(|| Mutex::new(Vec::new
 struct Pairing {
     state: &'static str,
     target: Option<BridgeTarget>,
+    /// When the wait for the link button began: the start of its
+    /// [`PAIR_WINDOW`], set once the bridge is found, not when asked.
     started: Option<Instant>,
     error: Option<String>,
     /// Bumped by each start and by cancel; a worker that finds it changed stops.
     run: u64,
+    /// The bridge gave its key and it is being saved: too late to cancel.
+    saving: bool,
 }
 
-static PAIRING: LazyLock<Mutex<Pairing>> = LazyLock::new(|| {
-    Mutex::new(Pairing {
-        state: "idle",
-        target: None,
-        started: None,
-        error: None,
-        run: 0,
-    })
-});
+static PAIRING: LazyLock<Mutex<Pairing>> = LazyLock::new(|| Mutex::new(Pairing::new()));
+
+impl Pairing {
+    const fn new() -> Self {
+        Pairing {
+            state: "idle",
+            target: None,
+            started: None,
+            error: None,
+            run: 0,
+            saving: false,
+        }
+    }
+
+    /// Stop the pairing under way, unless its key is already being saved:
+    /// then it finishes, and says so.
+    fn cancel(&mut self) {
+        if self.saving {
+            return;
+        }
+        self.run += 1;
+        if self.state == "waiting" || self.state == "looking" {
+            self.state = "canceled";
+        }
+    }
+
+    /// The bridge has given run `run` its key: keep it only if that run was
+    /// not canceled (or replaced) while the request was out, and from here
+    /// on it cannot be.
+    fn claim_key(&mut self, run: u64) -> bool {
+        if self.run != run {
+            return false;
+        }
+        self.saving = true;
+        true
+    }
+
+    /// Whole seconds of the link-button window left at `now`.
+    fn seconds_left(&self, now: Instant) -> u64 {
+        if self.state != "waiting" {
+            return 0;
+        }
+        self.started
+            .map(|s| {
+                PAIR_WINDOW
+                    .saturating_sub(now.saturating_duration_since(s))
+                    .as_secs()
+            })
+            .unwrap_or(0)
+    }
+}
 
 pub fn set_rooms(rooms: Vec<Value>) {
     if let Ok(mut r) = ROOMS.lock() {
@@ -64,10 +110,7 @@ pub async fn run(
         "set_bridge_address" => set_address(params, handle).await,
         "pair_cancel" => {
             if let Ok(mut p) = PAIRING.lock() {
-                p.run += 1;
-                if p.state == "waiting" || p.state == "looking" {
-                    p.state = "canceled";
-                }
+                p.cancel();
             }
             status()
         }
@@ -108,10 +151,13 @@ fn pair_start(params: &Value, handle: &PairingHandle, rt: &tokio::runtime::Handl
         let Ok(mut p) = PAIRING.lock() else {
             return json!({ "status": "error", "error": "pairing state unavailable" });
         };
+        if p.saving {
+            return json!({ "status": "error", "error": "A bridge is being added; try again in a moment." });
+        }
         p.run += 1;
         p.state = "looking";
         p.target = None;
-        p.started = Some(Instant::now());
+        p.started = None;
         p.error = None;
         p.run
     };
@@ -122,6 +168,7 @@ fn pair_start(params: &Value, handle: &PairingHandle, rt: &tokio::runtime::Handl
             if p.run != run {
                 return;
             }
+            p.saving = false;
             match outcome {
                 Ok(()) => p.state = "paired",
                 Err(e) => {
@@ -175,11 +222,19 @@ async fn pair(
         }
         p.state = "waiting";
         p.target = Some(target.clone());
+        // The window starts now, after the looking, so what the page counts
+        // down is the time actually left to press the button.
+        p.started = Some(Instant::now());
     }
     info!(bridge_id = %target.bridge_id, host = %target.host, "Waiting for the Hue link button");
 
     let api = HueApiClient::new(target.clone());
-    let deadline = Instant::now() + PAIR_WINDOW;
+    let deadline = PAIRING
+        .lock()
+        .ok()
+        .and_then(|p| p.started)
+        .unwrap_or_else(Instant::now)
+        + PAIR_WINDOW;
     let app_key = loop {
         if PAIRING.lock().map(|p| p.run != run).unwrap_or(true) {
             return Err("canceled".into());
@@ -194,6 +249,13 @@ async fn pair(
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     };
+
+    // A cancel can land while the request that brought the key was out.
+    // The key is then dropped, not saved: the page already says canceled.
+    if !PAIRING.lock().is_ok_and(|mut p| p.claim_key(run)) {
+        info!(bridge_id = %target.bridge_id, "Pairing was canceled; not keeping the key");
+        return Err("canceled".into());
+    }
 
     let mut paired = target.clone();
     paired.app_key = Some(app_key.clone());
@@ -252,16 +314,53 @@ fn status() -> Value {
     let Ok(p) = PAIRING.lock() else {
         return json!({ "state": "idle" });
     };
-    let left = p
-        .started
-        .map(|s| PAIR_WINDOW.saturating_sub(s.elapsed()).as_secs())
-        .unwrap_or(0);
     json!({
         "state": p.state,
         "bridge_id": p.target.as_ref().map(|t| t.bridge_id.clone()),
         "host": p.target.as_ref().map(|t| t.host.clone()),
         "name": p.target.as_ref().map(|t| t.name.clone()),
-        "seconds_left": if p.state == "waiting" { left } else { 0 },
+        "seconds_left": p.seconds_left(Instant::now()),
         "error": p.error,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The page's bar counts the link-button window from when the wait
+    /// began, not from when pairing was asked for.
+    #[test]
+    fn seconds_left_counts_from_the_wait_not_the_ask() {
+        let mut p = Pairing::new();
+        let t0 = Instant::now();
+        p.state = "looking";
+        assert_eq!(p.seconds_left(t0 + Duration::from_secs(20)), 0);
+        // Discovery took 20 s; the window starts when waiting does.
+        p.state = "waiting";
+        p.started = Some(t0 + Duration::from_secs(20));
+        assert_eq!(p.seconds_left(t0 + Duration::from_secs(20)), 90);
+        assert_eq!(p.seconds_left(t0 + Duration::from_secs(50)), 60);
+        assert_eq!(p.seconds_left(t0 + Duration::from_secs(200)), 0);
+    }
+
+    /// A cancel while the key request is out wins: the key is not kept. One
+    /// that lands after the key is claimed is too late and changes nothing.
+    #[test]
+    fn a_cancel_during_the_key_request_drops_the_key() {
+        let mut p = Pairing::new();
+        p.run = 7;
+        p.state = "waiting";
+        p.cancel();
+        assert_eq!(p.state, "canceled");
+        assert!(!p.claim_key(7), "a canceled run kept its key");
+        assert!(!p.saving);
+
+        let mut p = Pairing::new();
+        p.run = 7;
+        p.state = "waiting";
+        assert!(p.claim_key(7));
+        p.cancel();
+        assert_eq!((p.run, p.state), (7, "waiting"));
+    }
 }

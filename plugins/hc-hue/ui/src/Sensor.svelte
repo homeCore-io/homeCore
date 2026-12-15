@@ -8,7 +8,8 @@
 <!-- A Hue accessory's panel: a motion sensor's readings and today's motion,
      a remote's buttons and how each was last pressed, a door sensor. -->
 <script>
-	import { adopt, ago, batteryLow, num } from './lib/hue.js';
+	import { untrack } from 'svelte';
+	import { adopt, ago, batteryLow, motionToday, num } from './lib/hue.js';
 	import { follow, temperature } from './lib/units.svelte.js';
 
 	let { host: hc, deviceId } = $props();
@@ -25,21 +26,39 @@
 	const kind = $derived(dev?.device_type ?? '');
 
 	// Today's motion, and the remote's presses this week, from history.
-	let motions = $state([]);
+	let fetched = $state([]);
+	let live = $state([]);
+	let wasMoving;
 	let presses = $state([]);
 	$effect(() => {
 		if (!hc || !deviceId) return;
+		live = [];
+		wasMoving = undefined;
 		const midnight = new Date();
 		midnight.setHours(0, 0, 0, 0);
 		if (kind === 'motion_sensor')
 			void hc.devices
 				.history(deviceId, 'motion', { from: midnight.toISOString(), limit: 2000 })
-				.then((r) => (motions = r.ok ? r.data.filter((p) => p.value === true) : []));
+				.then((r) => (fetched = r.ok ? r.data.filter((p) => p.value === true) : []));
 		if (kind === 'button')
 			void hc.devices
 				.history(deviceId, 'last_press', { from: new Date(Date.now() - 7 * 86400_000).toISOString(), limit: 500 })
 				.then((r) => (presses = r.ok ? r.data : []));
 	});
+	// Motion since the panel opened, from its live state: each time it
+	// starts, without reading history again.
+	$effect(() => {
+		const moving = a.motion === true;
+		if (wasMoving === false && moving) live = [...untrack(() => live), { at: new Date().toISOString(), value: true }];
+		wasMoving = moving;
+	});
+	// A clock for "… ago" and the day's line, which move on with nothing new.
+	let now = $state(new Date());
+	$effect(() => {
+		const t = setInterval(() => (now = new Date()), 30_000);
+		return () => clearInterval(t);
+	});
+	const motions = $derived(motionToday(fetched, live, now));
 	const dayFraction = (iso) => {
 		const d = new Date(iso);
 		return (d.getHours() * 60 + d.getMinutes()) / 1440;
@@ -117,7 +136,7 @@
 				<div class="hc-head"><span class="hc-label">Motion today</span><span class="hc-num">{motions.length} times</span></div>
 				<div class="day" aria-label={`Motion ${motions.length} times today`}>
 					{#each motions as m, i (i)}<span style:left={`${dayFraction(m.at) * 100}%`}></span>{/each}
-					<i style:left={`${dayFraction(new Date().toISOString()) * 100}%`}></i>
+					<i style:left={`${dayFraction(now.toISOString()) * 100}%`}></i>
 				</div>
 				<div class="hc-head"><span class="hc-quiet">midnight</span><span class="hc-quiet">noon</span><span class="hc-quiet">now</span></div>
 			</section>
@@ -171,7 +190,7 @@
 		{#if low}
 			<section class="hc-card warn">
 				<h3>Battery low</h3>
-				<p>{Math.round(battery)} %. Hue switches take a CR2032 coin cell; motion sensors take two AAA.</p>
+				<p>{battery !== undefined ? `${Math.round(battery)} %. ` : ''}Hue switches take a CR2032 coin cell; motion sensors take two AAA.</p>
 			</section>
 		{/if}
 	</div>

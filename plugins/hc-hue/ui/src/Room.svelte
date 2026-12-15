@@ -76,7 +76,7 @@
 		const r = await hc.command(id, body);
 		if (!r.ok) error = r.error;
 	}
-	const all = (body) => send(deviceId, { ...body, transition_ms: fade || undefined });
+	const all = (body) => send(deviceId, { ...body, transition_ms: fade });
 
 	let picking = $state(false);
 	const kind = $derived(a.group_kind === 'zone' ? 'Hue zone' : 'Hue room');
@@ -92,48 +92,52 @@
 
 		<div class="cols">
 			<div class="main">
-				{#if scenes.length}
-					<section class="hc-card">
-						<div class="hc-head">
-							<h3>Scenes</h3>
-							<span class="hc-row">
-								<button class="hc-pill small" onclick={() => (saving = !saving)}>Save as a scene…</button>
+				<section class="hc-card">
+					<div class="hc-head">
+						<h3>Scenes</h3>
+						<span class="hc-row">
+							<button class="hc-pill small" onclick={() => (saving = !saving)}>Save as a scene…</button>
+							{#if scenes.length}
 								<button class="hc-pill small" class:go={editing} onclick={() => (editing = !editing)}>{editing ? 'Done' : 'Rename or delete'}</button>
-							</span>
-						</div>
-						{#if saving}
-							<form
-								class="hc-row"
-								onsubmit={(e) => {
-									e.preventDefault();
-									void saveScene();
-								}}
-							>
-								<input class="name-in" bind:value={newName} placeholder="Its name" aria-label="Name of the new scene" />
-								<button class="hc-pill go" type="submit">Save how it is now</button>
-							</form>
-						{/if}
-						{#if editing}
-							<ul class="edit">
-								{#each scenes as s (s.device_id)}
-									<li>
-										{#if s.attributes.smart}
-											<b>{hc.devices.label(s)}</b><span class="hc-quiet">a smart scene — change it in the Hue app</span>
-										{:else}
-											<input
-												class="name-in"
-												value={s.name}
-												aria-label={`Name of ${s.name}`}
-												onchange={(e) => rename(s, e.currentTarget.value)}
-											/>
-											<button class="hc-pill danger small" onclick={() => remove(s)}>Delete</button>
-										{/if}
-									</li>
-								{/each}
-							</ul>
-						{:else}
-							<Scenes {hc} {scenes} columns={4} options={{ dynamic, transition_ms: fade || undefined }} onerror={(e) => (error = e)} />
-						{/if}
+							{/if}
+						</span>
+					</div>
+					{#if saving}
+						<form
+							class="hc-row"
+							onsubmit={(e) => {
+								e.preventDefault();
+								void saveScene();
+							}}
+						>
+							<input class="name-in" bind:value={newName} placeholder="Its name" aria-label="Name of the new scene" />
+							<button class="hc-pill go" type="submit">Save how it is now</button>
+						</form>
+					{/if}
+					{#if !scenes.length}
+						<p class="hc-quiet">No scenes yet: set its lights as you like them and save them as one.</p>
+					{:else if editing}
+						<ul class="edit">
+							{#each scenes as s (s.device_id)}
+								<li>
+									{#if s.attributes.smart}
+										<b>{hc.devices.label(s)}</b><span class="hc-quiet">a smart scene — change it in the Hue app</span>
+									{:else}
+										<input
+											class="name-in"
+											value={s.name}
+											aria-label={`Name of ${s.name}`}
+											onchange={(e) => rename(s, e.currentTarget.value)}
+										/>
+										<button class="hc-pill danger small" onclick={() => remove(s)}>Delete</button>
+									{/if}
+								</li>
+							{/each}
+						</ul>
+					{:else}
+						<Scenes {hc} {scenes} columns={4} options={{ dynamic, transition_ms: fade }} onerror={(e) => (error = e)} />
+					{/if}
+					{#if scenes.length}
 						<span class="hc-row">
 							<label class="check"><input type="checkbox" bind:checked={dynamic} />Keep their colours moving</label>
 							<label class="check"
@@ -143,8 +147,8 @@
 								</select></label
 							>
 						</span>
-					</section>
-				{/if}
+					{/if}
+				</section>
 
 				<section class="hc-card">
 					<h3>All its lights</h3>

@@ -80,9 +80,8 @@ fn humanise(name: &str) -> String {
 
 /// Describe one attribute from its reported value.
 ///
-/// Everything is read-only: a sensor's command path takes `enabled` and
-/// motion sensitivity through the accessory command, not an attribute write,
-/// and declaring otherwise would render controls that do nothing.
+/// Everything is read-only here; [`schema_for_state`] marks the two a
+/// sensor takes back (`enabled`, `motion_sensitivity`).
 pub fn describe_in(name: &str, value: &Value) -> AttributeSchema {
     let kind = match value {
         Value::Bool(_) => AttributeKind::Bool,
@@ -157,6 +156,23 @@ pub fn schema_for_state(state: &Map<String, Value>) -> DeviceSchema {
     let mut attributes: HashMap<String, AttributeSchema> = HashMap::new();
     for (name, value) in state {
         attributes.insert(name.clone(), describe_in(name, value));
+    }
+    // What a sensor takes as a plain write (`{"enabled": false}`,
+    // `{"motion_sensitivity": 3}`): switching it off and on, and how keen a
+    // motion sensor is, up to its own top (2 on the first sensors, 4 on
+    // newer ones; 2 where the bridge does not say).
+    if let Some(a) = attributes.get_mut("enabled") {
+        a.writable = true;
+    }
+    if let Some(a) = attributes.get_mut("motion_sensitivity") {
+        let top = state
+            .get("motion_sensitivity_max")
+            .and_then(Value::as_u64)
+            .unwrap_or(2);
+        a.writable = true;
+        a.min = Some(0.0);
+        a.max = Some(top as f64);
+        a.step = Some(1.0);
     }
     let mut primary = Vec::new();
     // A remote: what was pressed and how, as a choice an automation can
@@ -293,13 +309,30 @@ mod tests {
         assert_eq!(s.attributes["temperature"].unit.as_deref(), Some("°C"));
     }
 
-    /// Nothing here is writable: a sensor's settings go through the accessory
-    /// command path, not an attribute write.
+    /// A sensor takes `enabled` and `motion_sensitivity` as plain writes
+    /// (the command parser reads `{"enabled": false}`), so those two say so;
+    /// what it only reports does not.
     #[test]
-    fn nothing_a_sensor_reports_claims_to_be_writable() {
-        let s = schema(json!({ "motion": true, "enabled": true, "battery_pct": 50 }));
+    fn a_sensor_declares_what_it_takes_back() {
+        let s = schema(json!({
+            "motion": true, "enabled": true, "battery_pct": 50,
+            "motion_sensitivity": 2, "motion_sensitivity_max": 4
+        }));
         for (name, a) in &s.attributes {
-            assert!(!a.writable, "{name} claims to be writable");
+            let takes = matches!(name.as_str(), "enabled" | "motion_sensitivity");
+            assert_eq!(a.writable, takes, "{name}");
         }
+        let sens = &s.attributes["motion_sensitivity"];
+        assert_eq!(
+            (sens.min, sens.max, sens.step),
+            (Some(0.0), Some(4.0), Some(1.0))
+        );
+        // Where the bridge does not say, the first sensors' top.
+        let s = schema(json!({ "motion_sensitivity": 1 }));
+        assert_eq!(s.attributes["motion_sensitivity"].max, Some(2.0));
+        assert!(matches!(
+            crate::commands::parse_homecore_command(json!({ "enabled": false })),
+            crate::commands::PluginCommand::SetAccessoryState(_)
+        ));
     }
 }

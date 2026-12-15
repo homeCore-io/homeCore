@@ -87,17 +87,65 @@ fn scene_of(payload: &Value) -> Option<String> {
 
 fn xy_list(v: Option<&Value>) -> Vec<(f64, f64)> {
     v.and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|p| {
-                    Some((
-                        p.get("x")?.as_f64()?.clamp(0.0, 1.0),
-                        p.get("y")?.as_f64()?.clamp(0.0, 1.0),
-                    ))
-                })
-                .collect()
-        })
+        .map(|a| a.iter().filter_map(|p| xy_of(Some(p))).collect())
         .unwrap_or_default()
+}
+
+fn xy_of(v: Option<&Value>) -> Option<(f64, f64)> {
+    let v = v?;
+    Some((
+        v.get("x")?.as_f64()?.clamp(0.0, 1.0),
+        v.get("y")?.as_f64()?.clamp(0.0, 1.0),
+    ))
+}
+
+/// A `signal` as asked: its kind, how long, and the colours a colour kind
+/// needs — `colors` as a list of `{x, y}`, or `color` and `second_color` as
+/// declared. Hue refuses `on_off_color` without exactly one colour and
+/// `alternating` without exactly two, so those are refused here, in words.
+fn signal_of(payload: &Value) -> Result<Signal, String> {
+    let kind = payload
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("on_off")
+        .to_string();
+    let mut colors = xy_list(payload.get("colors"));
+    if colors.is_empty() {
+        colors = [payload.get("color"), payload.get("second_color")]
+            .into_iter()
+            .filter_map(xy_of)
+            .collect();
+    }
+    let wanted = match kind.as_str() {
+        "on_off" | "no_signal" => 0,
+        "on_off_color" => 1,
+        "alternating" => 2,
+        other => {
+            return Err(format!(
+                "unknown signal kind '{other}': on_off, on_off_color or alternating"
+            ))
+        }
+    };
+    match (wanted, colors.len()) {
+        // A plain blink has no colour to use; any given is dropped.
+        (0, _) => colors.clear(),
+        (1, 0) => return Err("on_off_color needs a colour (color)".to_string()),
+        // `color` and `second_color` both given for a one-colour blink:
+        // the first is the one.
+        (1, _) if payload.get("colors").is_none() => colors.truncate(1),
+        (1, 1) | (2, 2) => {}
+        (1, n) => return Err(format!("on_off_color takes one colour, not {n}")),
+        (_, n) => {
+            return Err(format!(
+                "alternating takes two colours (color and second_color), not {n}"
+            ))
+        }
+    }
+    Ok(Signal {
+        duration_ms: signal_ms(payload).unwrap_or(5_000),
+        colors,
+        kind,
+    })
 }
 
 pub fn parse_homecore_command(payload: Value) -> PluginCommand {
@@ -151,20 +199,26 @@ pub fn parse_homecore_command(payload: Value) -> PluginCommand {
                 ..Default::default()
             });
         }
-        if action == "signal" {
-            let kind = payload
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("on_off")
-                .to_string();
-            return PluginCommand::SetLightState(LightCommand {
-                signal: Some(Signal {
-                    duration_ms: signal_ms(&payload).unwrap_or(5_000),
-                    colors: xy_list(payload.get("colors")),
-                    kind,
+        if action == "brightness_step" {
+            return match payload.get("brightness_step").and_then(Value::as_f64) {
+                Some(step) => PluginCommand::SetLightState(LightCommand {
+                    brightness_step: Some(step.clamp(-100.0, 100.0)),
+                    transition_ms: transition_ms(&payload),
+                    ..Default::default()
                 }),
-                ..Default::default()
-            });
+                None => PluginCommand::Invalid(
+                    "brightness_step needs an amount (brightness_step, -100 to 100)".to_string(),
+                ),
+            };
+        }
+        if action == "signal" {
+            return match signal_of(&payload) {
+                Ok(signal) => PluginCommand::SetLightState(LightCommand {
+                    signal: Some(signal),
+                    ..Default::default()
+                }),
+                Err(why) => PluginCommand::Invalid(why),
+            };
         }
         if action == "identify" {
             let light = LightCommand {
@@ -286,6 +340,15 @@ pub fn parse_homecore_command(payload: Value) -> PluginCommand {
                 Some((x, y))
             })
             .collect::<Vec<_>>();
+        // Hue shows a gradient of two points at least; the most a light
+        // takes is its own, checked where that is known (the API client).
+        let least = crate::hue::api::MIN_GRADIENT_POINTS;
+        if (1..least).contains(&parsed.len()) {
+            return PluginCommand::Invalid(format!(
+                "a gradient takes at least {least} points, not {}",
+                parsed.len()
+            ));
+        }
         if !parsed.is_empty() {
             light.gradient_points = Some(parsed);
             found_light_field = true;
@@ -530,6 +593,39 @@ mod tests {
         }
     }
 
+    /// The declared `brightness_step` action and the bare field reach the
+    /// same command.
+    #[test]
+    fn brightness_step_is_taken_as_an_action_or_a_field() {
+        for payload in [
+            json!({ "action": "brightness_step", "brightness_step": -20 }),
+            json!({ "brightness_step": -20 }),
+        ] {
+            assert_eq!(light(payload).brightness_step, Some(-20.0));
+        }
+        assert_eq!(
+            light(json!({ "action": "brightness_step", "brightness_step": 400 })).brightness_step,
+            Some(100.0)
+        );
+        assert!(matches!(
+            parse_homecore_command(json!({ "action": "brightness_step" })),
+            PluginCommand::Invalid(_)
+        ));
+    }
+
+    /// One point is not a gradient: refused in words rather than sent for
+    /// the bridge to refuse.
+    #[test]
+    fn a_gradient_needs_two_points() {
+        let p = json!({ "x": 0.3, "y": 0.3 });
+        match parse_homecore_command(json!({ "gradient_points": [p] })) {
+            PluginCommand::Invalid(why) => assert!(why.contains("at least 2"), "{why}"),
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+        let l = light(json!({ "gradient_points": [p, p] }));
+        assert_eq!(l.gradient_points.map(|g| g.len()), Some(2));
+    }
+
     /// 0 % is off — Hue would read a brightness of 0 as its dimmest step.
     #[test]
     fn zero_brightness_is_off() {
@@ -622,6 +718,47 @@ mod tests {
             3_000
         );
         assert_eq!(secs(json!({ "action": "signal" })), 5_000);
+    }
+
+    /// A colour flash goes out with its colours, and one Hue would refuse
+    /// for the wrong number of them is refused here, in words.
+    #[test]
+    fn a_colour_signal_carries_the_colours_it_needs() {
+        let colors = |p: Value| match parse_homecore_command(p) {
+            PluginCommand::SetLightState(LightCommand {
+                signal: Some(s), ..
+            }) => Ok(s.colors),
+            PluginCommand::Invalid(why) => Err(why),
+            other => panic!("expected a signal, got {other:?}"),
+        };
+        let red = json!({ "x": 0.7, "y": 0.3 });
+        let blue = json!({ "x": 0.15, "y": 0.06 });
+        assert_eq!(
+            colors(json!({ "action": "signal", "kind": "on_off_color", "color": red })),
+            Ok(vec![(0.7, 0.3)])
+        );
+        assert_eq!(
+            colors(json!({ "action": "signal", "kind": "alternating",
+                           "color": red, "second_color": blue })),
+            Ok(vec![(0.7, 0.3), (0.15, 0.06)])
+        );
+        assert_eq!(
+            colors(json!({ "action": "signal", "kind": "alternating", "colors": [red, blue] })),
+            Ok(vec![(0.7, 0.3), (0.15, 0.06)])
+        );
+        // A plain blink sends no colour even if one came with it.
+        assert_eq!(
+            colors(json!({ "action": "signal", "kind": "on_off", "color": red })),
+            Ok(vec![])
+        );
+        for bad in [
+            json!({ "action": "signal", "kind": "on_off_color" }),
+            json!({ "action": "signal", "kind": "on_off_color", "colors": [red, blue] }),
+            json!({ "action": "signal", "kind": "alternating", "color": red }),
+            json!({ "action": "signal", "kind": "strobe" }),
+        ] {
+            assert!(colors(bad.clone()).is_err(), "{bad}");
+        }
     }
 
     /// A command this plugin does not understand — an action it does not

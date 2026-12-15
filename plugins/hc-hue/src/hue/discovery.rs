@@ -3,10 +3,11 @@ use reqwest::Client;
 use reqwest::Url;
 use serde::Deserialize;
 use std::collections::HashSet;
+use std::net::IpAddr;
 use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::HueConfig;
 
@@ -167,16 +168,25 @@ async fn discover_via_ssdp(timeout_secs: u64) -> Result<Vec<DiscoveredBridge>> {
 
         match tokio::time::timeout(remain, socket.recv_from(&mut buf)).await {
             Ok(Ok((n, src))) => {
-                let resp = String::from_utf8_lossy(&buf[..n]).to_string();
-                if let Some(loc) = parse_ssdp_header(&resp, "location") {
-                    if let Some(host) = host_from_location(&loc) {
+                let resp = String::from_utf8_lossy(&buf[..n]);
+                match ssdp_reply_host(&resp, src.ip()) {
+                    Some(host) => {
                         hosts.insert(host);
                     }
-                } else {
-                    hosts.insert(src.ip().to_string());
+                    None => debug!(
+                        %src,
+                        "Ignoring an SSDP reply whose LOCATION names another address"
+                    ),
                 }
             }
-            Ok(Err(_)) => break,
+            // One bad datagram (an ICMP unreachable surfacing, a truncated
+            // packet) says nothing about the replies still to come; keep
+            // listening until the deadline, without spinning on an error
+            // that repeats.
+            Ok(Err(e)) => {
+                debug!(error = %e, "SSDP receive error; still listening");
+                tokio::time::sleep(SSDP_ERROR_PAUSE.min(remain)).await;
+            }
             Err(_) => break,
         }
     }
@@ -198,10 +208,26 @@ fn parse_ssdp_header(response: &str, key: &str) -> Option<String> {
     None
 }
 
-fn host_from_location(location: &str) -> Option<String> {
-    let url = Url::parse(location).ok()?;
-    let host = url.host_str()?;
-    Some(host.to_string())
+/// How long to wait after an SSDP receive error before listening again.
+const SSDP_ERROR_PAUSE: Duration = Duration::from_millis(50);
+
+/// The address to ask whether an SSDP reply came from a Hue bridge: the
+/// address it came from. A LOCATION is followed only when its host is that
+/// same address; one naming somewhere else is not followed, and the reply
+/// is skipped (`None`), so a reply cannot send the probe to a third host.
+fn ssdp_reply_host(resp: &str, src: IpAddr) -> Option<String> {
+    let Some(loc) = parse_ssdp_header(resp, "location") else {
+        return Some(src.to_string());
+    };
+    // A name, not an address, is never the address the reply came from.
+    let named = Url::parse(&loc).ok().and_then(|u| {
+        u.host_str()?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .ok()
+    });
+    (named == Some(src)).then(|| src.to_string())
 }
 
 /// Ask every SSDP responder whether it is a Hue bridge — all of them at once.
@@ -330,5 +356,33 @@ mod tests {
             .await
             .unwrap();
         assert!(found.is_empty());
+    }
+
+    /// A reply is asked about at the address it came from; its LOCATION is
+    /// followed only when it names that same address.
+    #[test]
+    fn an_ssdp_location_is_followed_only_to_its_sender() {
+        let src: IpAddr = "192.168.1.20".parse().unwrap();
+        let reply = |loc: &str| {
+            format!("HTTP/1.1 200 OK\r\nLOCATION: {loc}\r\nST: upnp:rootdevice\r\n\r\n")
+        };
+        assert_eq!(
+            ssdp_reply_host(&reply("http://192.168.1.20:80/description.xml"), src),
+            Some("192.168.1.20".to_string())
+        );
+        assert_eq!(
+            ssdp_reply_host(&reply("http://10.9.9.9:80/description.xml"), src),
+            None
+        );
+        assert_eq!(
+            ssdp_reply_host(&reply("http://evil.example/description.xml"), src),
+            None
+        );
+        assert_eq!(ssdp_reply_host(&reply("not a url"), src), None);
+        // No LOCATION: the sender itself.
+        assert_eq!(
+            ssdp_reply_host("HTTP/1.1 200 OK\r\nST: upnp:rootdevice\r\n\r\n", src),
+            Some("192.168.1.20".to_string())
+        );
     }
 }
