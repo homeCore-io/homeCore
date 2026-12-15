@@ -494,7 +494,8 @@ Every element gets a `host` (types: `sdk/ui/index.d.ts`), scoped to the plugin:
   the Alerts page shows (below);
 - `command(deviceId, body)`, `action(id, params)`, `query(id, params)`,
   `upload(action, file, params)`;
-- `config` — its settings file (admins), `restartPlugin()`;
+- `config` — its settings file (admins): `get()`, `patch(section, values)`,
+  `replaceTables(section, items)` and `restartPlugin()`;
 - `store` — JSON documents the web app keeps for its screens (≤ 2 MiB each);
 - `fetch(path)` — homeCore's API as the viewer, for the rest;
 - `fileUrl(path)` — where a picture the plugin keeps while it runs is (below);
@@ -519,6 +520,12 @@ Every element gets a `host` (types: `sdk/ui/index.d.ts`), scoped to the plugin:
 
 `stream`, `respond` and `user` are absent before the app after 0.1.73; check
 `typeof host.stream === 'function'`.
+
+`config.replaceTables(section, items)` replaces a whole array of tables in the
+settings file (`[[bridges]]`, say). Give every row as `get()` returned it,
+with masked secrets left as they are: homeCore restores each from the row it
+belongs to. A key missing from a row is removed. It is absent before the app
+after 0.1.108; check `typeof host.config.replaceTables === 'function'`.
 
 A screen runs **inside the app, as the person using it**: full trust, as the
 plugin's own program already has. Everything on `host` is still scoped to the

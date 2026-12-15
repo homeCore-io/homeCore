@@ -7154,9 +7154,10 @@ fn restore_json_secrets(incoming: &mut Value, current: &Value) {
 /// Find the element of `current` that refers to the same logical entity as
 /// `incoming`, by the first identity field they share a value on. Returns
 /// `None` for non-objects or when no identity field matches (caller then falls
-/// back to positional). Weak keys (name/host) come last so a strong id wins.
+/// back to positional). Weak keys come last so a strong id wins: `host` before
+/// `name`, since bridges often share a default name ("Hue Bridge").
 fn array_identity_match<'a>(incoming: &Value, current: &'a [Value]) -> Option<&'a Value> {
-    const ID_KEYS: [&str; 6] = ["id", "bridge_id", "uuid", "serial", "name", "host"];
+    const ID_KEYS: [&str; 6] = ["id", "bridge_id", "uuid", "serial", "host", "name"];
     let inc = incoming.as_object()?;
     for key in ID_KEYS {
         let Some(want) = inc.get(key).and_then(Value::as_str) else {
@@ -9807,6 +9808,28 @@ mod tests {
         });
         restore_json_secrets(&mut incoming, &current);
         assert_eq!(incoming["bridges"][0]["app_key"], "KEY_B");
+    }
+
+    #[test]
+    fn restore_json_secrets_matches_host_before_a_shared_name() {
+        // Two bridges with no bridge_id and the same default name: matching on
+        // name would give both the first one's key. Host tells them apart.
+        let current = serde_json::json!({
+            "bridges": [
+                { "name": "Hue Bridge", "host": "10.0.0.2", "app_key": "KEY_A" },
+                { "name": "Hue Bridge", "host": "10.0.0.3", "app_key": "KEY_B" },
+            ]
+        });
+        // Reordered, so positional matching would be wrong too.
+        let mut incoming = serde_json::json!({
+            "bridges": [
+                { "name": "Hue Bridge", "host": "10.0.0.3", "app_key": "__redacted__" },
+                { "name": "Hue Bridge", "host": "10.0.0.2", "app_key": "__redacted__" },
+            ]
+        });
+        restore_json_secrets(&mut incoming, &current);
+        assert_eq!(incoming["bridges"][0]["app_key"], "KEY_B");
+        assert_eq!(incoming["bridges"][1]["app_key"], "KEY_A");
     }
 
     #[test]

@@ -88,6 +88,8 @@
  * offers none of them.
  * Later (the app after 0.1.73): `stream`, `respond`, `user` and the
  * `app.assistant` slot; check for `typeof host.stream === 'function'`.
+ * Later (the app after 0.1.108): `config.replaceTables`; check for
+ * `typeof host.config.replaceTables === 'function'`.
  *
  * A component runs inside the app, as the person using it: what it can do is
  * what they can. Everything here is scoped to the plugin's own devices and
@@ -275,6 +277,13 @@ export interface Host {
 		get(): Promise<Result<Record<string, unknown>>>;
 		/** Write some fields of one section, in place; restart the plugin to take them. */
 		patch(section: string, values: Record<string, unknown>): Promise<Result<void>>;
+		/**
+		 * Replace a whole array of tables (`[[bridges]]`, say) with `items`; restart
+		 * the plugin to take them. Give whole rows as `get()` returned them, with
+		 * masked secrets left as they are (each is restored from the row it
+		 * belongs to); a key missing from a row is removed. Absent on older apps.
+		 */
+		replaceTables?(section: string, items: Record<string, unknown>[]): Promise<Result<void>>;
 		restartPlugin(): Promise<Result<void>>;
 	};
 
