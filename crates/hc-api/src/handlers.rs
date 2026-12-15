@@ -7154,25 +7154,39 @@ fn restore_json_secrets(incoming: &mut Value, current: &Value) {
 /// Find the element of `current` that refers to the same logical entity as
 /// `incoming`, by the first identity field they share a value on. Returns
 /// `None` for non-objects or when no identity field matches (caller then falls
-/// back to positional). Weak keys come last so a strong id wins: `host` before
-/// `name`, since bridges often share a default name ("Hue Bridge").
+/// back to positional). Weak keys come last so a strong id wins. A weak key
+/// (`host`, `name`) counts only when one stored row has that value (bridges
+/// often share a default name, "Hue Bridge"), and when host and name point
+/// to different rows (two bridges that swapped addresses) neither is taken:
+/// the caller's positional match keeps each row's own secret.
 fn array_identity_match<'a>(incoming: &Value, current: &'a [Value]) -> Option<&'a Value> {
-    const ID_KEYS: [&str; 6] = ["id", "bridge_id", "uuid", "serial", "host", "name"];
+    const STRONG: [&str; 4] = ["id", "bridge_id", "uuid", "serial"];
     let inc = incoming.as_object()?;
-    for key in ID_KEYS {
+    let rows_with = |key: &str| -> Vec<&'a Value> {
         let Some(want) = inc.get(key).and_then(Value::as_str) else {
-            continue;
+            return Vec::new();
         };
-        if let Some(found) = current.iter().find(|c| {
-            c.as_object()
-                .and_then(|co| co.get(key))
-                .and_then(Value::as_str)
-                == Some(want)
-        }) {
+        current
+            .iter()
+            .filter(|c| {
+                c.as_object()
+                    .and_then(|co| co.get(key))
+                    .and_then(Value::as_str)
+                    == Some(want)
+            })
+            .collect()
+    };
+    for key in STRONG {
+        if let Some(found) = rows_with(key).first() {
             return Some(found);
         }
     }
-    None
+    let only = |rows: Vec<&'a Value>| (rows.len() == 1).then(|| rows[0]);
+    match (only(rows_with("host")), only(rows_with("name"))) {
+        (Some(h), Some(n)) if !std::ptr::eq(h, n) => None,
+        (Some(h), _) => Some(h),
+        (None, n) => n,
+    }
 }
 
 /// Does this tree still carry a redaction placeholder anywhere?
@@ -9830,6 +9844,27 @@ mod tests {
         restore_json_secrets(&mut incoming, &current);
         assert_eq!(incoming["bridges"][0]["app_key"], "KEY_B");
         assert_eq!(incoming["bridges"][1]["app_key"], "KEY_A");
+    }
+
+    #[test]
+    fn restore_json_secrets_bridges_that_swapped_addresses_keep_their_keys() {
+        // Host says one row, name the other: neither wins, and the rows'
+        // order (unchanged by a swap) keeps each key with its bridge.
+        let current = serde_json::json!({
+            "bridges": [
+                { "name": "Upstairs", "host": "10.0.0.2", "app_key": "KEY_UP" },
+                { "name": "Downstairs", "host": "10.0.0.3", "app_key": "KEY_DOWN" },
+            ]
+        });
+        let mut incoming = serde_json::json!({
+            "bridges": [
+                { "name": "Upstairs", "host": "10.0.0.3", "app_key": "__redacted__" },
+                { "name": "Downstairs", "host": "10.0.0.2", "app_key": "__redacted__" },
+            ]
+        });
+        restore_json_secrets(&mut incoming, &current);
+        assert_eq!(incoming["bridges"][0]["app_key"], "KEY_UP");
+        assert_eq!(incoming["bridges"][1]["app_key"], "KEY_DOWN");
     }
 
     #[test]
