@@ -5,7 +5,7 @@
      settings. -->
 <script>
 	import Pair from './lib/Pair.svelte';
-	import { adopt, batteryLow, configuredBridge, num, refreshProblem, roomSwitch, runStreaming } from './lib/hue.js';
+	import { adopt, batteryLow, configuredBridge, num, refreshProblem, roomsRead, roomSwitch, runStreaming } from './lib/hue.js';
 
 	let { host: hc } = $props();
 	const me = $host();
@@ -46,9 +46,11 @@
 				await wait(2000);
 				continue;
 			}
-			// Still nothing at the last try: the old list stays.
-			if (r.ok && !(restarted && partial && !list.length)) rooms = list;
-			else error = `Could not read the rooms: ${r.error}`;
+			// Still nothing at the last try: the old list stays, and nothing is
+			// said, since the plugin answered (`roomsRead`).
+			const read = roomsRead(r, rooms, restarted);
+			rooms = read.rooms;
+			if (read.error) error = read.error;
 			break;
 		}
 		if (admin) {
@@ -203,7 +205,7 @@
 			.filter((d) => d.device_type !== 'bridge' && d.device_type !== 'scene')
 			.flatMap((d) => {
 				const out = [];
-				if (!d.available && d.device_type === 'light') out.push({ d, why: 'not answering — switched off at the wall?' });
+				if (!d.available && d.device_type === 'light') out.push({ d, why: 'not answering. Switched off at the wall?' });
 				const bat = num(d.attributes.battery_pct);
 				if (batteryLow(d, alerts)) out.push({ d, why: bat === undefined ? 'battery low' : `battery ${Math.round(bat)} %` });
 				if (d.attributes.update_state === 'ready_to_install') out.push({ d, why: 'an update is ready in the Hue app' });
@@ -339,7 +341,7 @@
 				<h2>Needs a look</h2>
 				{#each attention as x (`${x.d.device_id}:${x.why}`)}
 					<button class="warn" onclick={() => hc.ui.openDevice(x.d.device_id)}
-						><span class="hc-dot bad"></span><span><b>{hc.devices.label(x.d)}</b> — {x.why}</span></button
+						><span class="hc-dot bad"></span><span><b>{hc.devices.label(x.d)}</b>: {x.why}</span></button
 					>
 				{:else}
 					<p class="hc-quiet">Nothing. Every light answers, and no battery is low.</p>

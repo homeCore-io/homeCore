@@ -71,18 +71,18 @@
 		{#if chosen.length > 1 && form === 'large'}
 			<span class="hc-row">
 				{#each chosen as g (g.rid)}
-					<button class="hc-pill chip" class:go={only === g.rid} onclick={() => (only = only === g.rid ? null : g.rid)}>{g.name}</button>
+					<button class="hc-pill chip" class:go={only === g.rid} aria-pressed={only === g.rid} onclick={() => (only = only === g.rid ? null : g.rid)}>{g.name}</button>
 				{/each}
 			</span>
 		{/if}
 	</div>
 	{#if scenes.length}
-		<Scenes {hc} scenes={form === 'large' ? scenes.slice(0, 12) : scenes.slice(0, 4)} columns={cols} compact={form !== 'large'} where={chosen.length > 1 && !only} onerror={(e) => (error = e)} />
+		<Scenes {hc} scenes={form === 'large' ? scenes.slice(0, 12) : scenes.slice(0, 4)} columns={cols} compact={form !== 'large'} where={chosen.length > 1 && !only} onstart={() => (error = '')} onerror={(e) => (error = e)} />
 	{:else}
 		{#if picked && !picked.length}
-			<p class="hc-quiet">No scenes chosen — tick some in this card's settings.</p>
+			<p class="hc-quiet">No scenes chosen. Tick some in this card's settings.</p>
 		{:else}
-			<p class="hc-quiet">No scenes yet — choose rooms in this card's settings.</p>
+			<p class="hc-quiet">No scenes yet. Choose rooms in this card's settings.</p>
 		{/if}
 	{/if}
 	{#if error}<p class="err" role="alert">{error}</p>{/if}

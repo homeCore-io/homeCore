@@ -157,7 +157,7 @@
 							{#each scenes as s (s.device_id)}
 								<li>
 									{#if s.attributes.smart}
-										<b>{hc.devices.label(s)}</b><span class="hc-quiet">a smart scene — change it in the Hue app</span>
+										<b>{hc.devices.label(s)}</b><span class="hc-quiet">a smart scene: change it in the Hue app</span>
 									{:else}
 										<input
 											class="name-in"
@@ -171,7 +171,7 @@
 							{/each}
 						</ul>
 					{:else}
-						<Scenes {hc} {scenes} columns={4} options={{ dynamic, transition_ms: fade }} onerror={sceneError(deviceId)} />
+						<Scenes {hc} {scenes} columns={4} options={{ dynamic, transition_ms: fade }} onstart={() => (error = '')} onerror={sceneError(deviceId)} />
 					{/if}
 					{#if scenes.length}
 						<span class="hc-row">

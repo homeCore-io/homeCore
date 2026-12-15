@@ -126,7 +126,7 @@
 	<div class="panel">
 		<header class="titles">
 			<span class="hc-quiet"
-				>{[dev.room, battery !== undefined ? `battery ${Math.round(battery)} %${low ? ' — replace soon' : ''}` : '', dev.available ? '' : 'not answering']
+				>{[dev.room, battery !== undefined ? `battery ${Math.round(battery)} %${low ? ', replace soon' : ''}` : '', dev.available ? '' : 'not answering']
 					.filter(Boolean)
 					.join(' · ')}</span
 			>
@@ -170,15 +170,15 @@
 					<div class="hc-head">
 						<span>Sensitivity</span>
 						<span class="hc-row"
-							>{#each sens as label, i (i)}<button class="hc-pill" class:go={a.motion_sensitivity === i} onclick={() => send({ motion_sensitivity: i })}>{label}</button>{/each}</span
+							>{#each sens as label, i (i)}<button class="hc-pill" class:go={a.motion_sensitivity === i} aria-pressed={a.motion_sensitivity === i} onclick={() => send({ motion_sensitivity: i })}>{label}</button>{/each}</span
 						>
 					</div>
 				{/if}
 				<div class="hc-head">
 					<span>Motion sensing</span>
 					<span class="hc-row">
-						<button class="hc-pill" class:go={a.enabled !== false} onclick={() => send({ enabled: true })}>On</button>
-						<button class="hc-pill" class:go={a.enabled === false} onclick={() => send({ enabled: false })}>Paused</button>
+						<button class="hc-pill" class:go={a.enabled !== false} aria-pressed={a.enabled !== false} onclick={() => send({ enabled: true })}>On</button>
+						<button class="hc-pill" class:go={a.enabled === false} aria-pressed={a.enabled === false} onclick={() => send({ enabled: false })}>Paused</button>
 					</span>
 				</div>
 				<p class="hc-quiet">Pausing stops its motion, temperature and light level together, as the Hue app does.</p>

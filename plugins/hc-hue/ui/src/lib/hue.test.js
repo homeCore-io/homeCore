@@ -4,8 +4,10 @@ import {
 	colourName,
 	configuredBridge,
 	gradientPoints,
+	isEcho,
 	refreshProblem,
 	roomMatches,
+	roomsRead,
 	roomSelector,
 	roomSwitch,
 	runStreaming,
@@ -40,6 +42,11 @@ describe('a streaming action', () => {
 		expect(r.ok).toBe(true);
 		expect(refreshProblem(r)).toBe('Upstairs: timed out');
 		expect(refreshProblem({ ok: true, data: { failed: 0 }, items: [] })).toBe('');
+	});
+
+	it('says when the plugin is already running it', async () => {
+		const r = await runStreaming(streaming({ stage: 'busy' }), 'refresh_devices');
+		expect(r).toMatchObject({ ok: false, error: 'Already running. Try again when it has finished.' });
 	});
 
 	it('falls back to host.action on an older app', async () => {
@@ -199,5 +206,44 @@ describe('a scenes card', () => {
 		expect(toggleCardRoom(['a'], 'a')).toEqual(['a']);
 		expect(toggleCardRoom(['a', 'b'], 'a')).toEqual(['b']);
 		expect(toggleCardRoom(['a'], 'b')).toEqual(['a', 'b']);
+	});
+});
+
+describe('the rooms read', () => {
+	const old = [{ rid: 'r1', bridge_id: 'b1' }];
+
+	it('keeps the old list when a restarted plugin lists none yet', () => {
+		expect(roomsRead({ ok: true, data: { rooms: [] } }, old, true)).toEqual({ rooms: old, error: '' });
+		expect(roomsRead({ ok: true, data: {} }, old, true)).toEqual({ rooms: old, error: '' });
+	});
+
+	it('takes an empty list when there was none before, or no restart', () => {
+		expect(roomsRead({ ok: true, data: { rooms: [] } }, [], true)).toEqual({ rooms: [], error: '' });
+		expect(roomsRead({ ok: true, data: { rooms: [] } }, old)).toEqual({ rooms: [], error: '' });
+	});
+
+	it('takes the new list', () => {
+		const list = [{ rid: 'r2', bridge_id: 'b1' }];
+		expect(roomsRead({ ok: true, data: { rooms: list } }, old, true)).toEqual({ rooms: list, error: '' });
+	});
+
+	it('keeps the old list and says why when the query failed', () => {
+		expect(roomsRead({ ok: false, error: 'timed out' }, old, true)).toEqual({ rooms: old, error: 'Could not read the rooms: timed out' });
+	});
+});
+
+describe('a card config coming back', () => {
+	const saved = { name: 'Den', rooms: ['r1'], scenes: [], alloff: true };
+
+	it('is an echo of what the settings saved, whatever its key order', () => {
+		expect(isEcho([saved], { alloff: true, scenes: [], rooms: ['r1'], name: 'Den' })).toBe(true);
+		expect(isEcho([{ name: 'A' }, saved], { ...saved })).toBe(true);
+	});
+
+	it('is not when it says something else', () => {
+		expect(isEcho([saved], { ...saved, rooms: ['r2'] })).toBe(false);
+		expect(isEcho([saved], { ...saved, extra: 1 })).toBe(false);
+		expect(isEcho([], saved)).toBe(false);
+		expect(isEcho([{}], undefined)).toBe(true);
 	});
 });

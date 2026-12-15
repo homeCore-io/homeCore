@@ -264,6 +264,41 @@ pub struct Bridge {
     started: Instant,
 }
 
+/// Aborted on a stop (busy with a read past the stop's wait), the runtime is
+/// dropped: its tasks are not, unless stopped here. A bridge's command task
+/// went on to send what was queued, changing a light after the stop, and no
+/// one answered the commands still waiting.
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        for (_, (_, task)) in self.command_tasks.drain() {
+            task.abort();
+        }
+        for (_, task) in self.streams.drain() {
+            task.abort();
+        }
+        for (_, task) in self.pairing_tasks.drain() {
+            task.abort();
+        }
+        let waiting: Vec<String> = self.commands_waiting.drain().flat_map(|(_, d)| d).collect();
+        if waiting.is_empty() {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let publisher = self.publisher.clone();
+        rt.spawn(async move {
+            let result = plugin_sdk_rs::CommandResult::failed(
+                "unavailable",
+                "The Hue plugin is stopping; the command was not sent.",
+            );
+            for device_id in waiting {
+                let _ = publisher.publish_command_result(&device_id, &result).await;
+            }
+        });
+    }
+}
+
 impl Bridge {
     pub fn new(
         cfg: HuePluginConfig,
@@ -382,6 +417,7 @@ impl Bridge {
             },
         };
         let bridge_device_id = target.device_id();
+        crate::ui_actions::cancel_pairing_of(&target.bridge_id);
         self.removed_bridges.insert(
             target.bridge_id.to_ascii_lowercase(),
             (old_key.or_else(|| target.app_key.clone()), Instant::now()),
@@ -711,6 +747,17 @@ impl Bridge {
     /// bridge — and both clear when it answers again, on whatever refresh
     /// that is: startup, the periodic resync, or one a person asked for.
     async fn refresh(&mut self, api: &HueApiClient) -> Result<()> {
+        // A pairing on its bridge device publishes its progress there, which
+        // homeCore takes as a sign of life: while one runs (and once after
+        // it ends), a failed read must say "offline" again, not find it said.
+        let paired_on = api.target().bridge_id.to_ascii_lowercase();
+        if let Some(task) = self.pairing_tasks.get(&paired_on) {
+            if task.is_finished() {
+                self.pairing_tasks.remove(&paired_on);
+            }
+            self.registry
+                .forget_bridge_offline(&api.target().device_id());
+        }
         // Borrow individual fields to avoid borrowing all of `self` — callers
         // often hold an `api` reference from `self.apis` at the same time.
         let live = self
@@ -727,6 +774,7 @@ impl Bridge {
         )
         .await;
         // Failed once with its stream up: sync said nothing of it either.
+        // (Set below, after the read.)
         let tolerated =
             result.is_err() && live && self.registry.failed_read_count(&api.target().bridge_id) < 2;
         let target = api.target();
@@ -734,8 +782,9 @@ impl Bridge {
             Ok(()) => {
                 // The refresh says the bridge's whole state; whether its event
                 // stream is up is the runtime's to add.
-                let live = self.live.get(&target.bridge_id).copied().unwrap_or(false);
-                self.publish_live(&target.device_id(), live).await;
+                // Its full state said `live` already: no second write. What
+                // was owed is read now.
+                self.refresh_owed.remove(&target.bridge_id);
                 self.reachability.insert(target.bridge_id.clone(), None);
                 self.last_good_refresh
                     .insert(target.bridge_id.clone(), chrono::Utc::now());
@@ -1316,7 +1365,10 @@ impl Bridge {
             PluginCommand::SetAvailability(online) => {
                 // Online by hand while its bridge is down would stick: the
                 // failed reads after it have nothing new to say.
-                if *online && bridge_down {
+                // Down by its reads too, its stream still up.
+                if *online
+                    && (bridge_down || self.registry.bridge_is_offline(&api.target().device_id()))
+                {
                     return self
                         .finish(device_id, "set_availability", down(), None)
                         .await;
@@ -1806,8 +1858,9 @@ impl Bridge {
                     if let Err(e) = self.refresh(&api).await {
                         // What the burst owed is still owed.
                         self.refresh_owed.insert(bridge_id.to_string());
-                        self.observe(device_id, "refresh_after_command", &Err(e))
-                            .await;
+                        // Not recorded as the device's last command: that
+                        // succeeded, and the next read said it had failed.
+                        warn!(device_id, error = %format!("{e:#}"), "The read after a command failed");
                     }
                 }
             }
@@ -1870,8 +1923,11 @@ impl Bridge {
         let learned = self.learned_state.clone();
         let writer = self.state_writer.clone();
         let new_bridge_tx = self.new_bridge_tx.clone();
-        let settings_host =
-            crate::config::settings_host(&self.cfg.bridges, &api.target().bridge_id);
+        let settings_host = crate::config::settings_host(
+            &self.cfg.bridges,
+            &api.target().bridge_id,
+            &api.target().host,
+        );
         let bridge_id = api.target().bridge_id.to_ascii_lowercase();
         let task = tokio::spawn(async move {
             let mut outcome = Err("Nobody pressed the link button in time.".to_string());

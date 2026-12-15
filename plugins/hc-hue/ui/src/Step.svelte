@@ -182,7 +182,7 @@
 			<!-- A step saved with one still shows it, to be seen and changed. -->
 			{#if looks.white || v.color_temp != null}
 				{#each WHITES as k (k)}
-					<button class="hc-pill" class:go={v.color_temp === k} onclick={() => set(clean({ ...v, on: true, color_temp: k, color_xy: undefined, effect: undefined }))}
+					<button class="hc-pill" class:go={v.color_temp === k} aria-pressed={v.color_temp === k} onclick={() => set(clean({ ...v, on: true, color_temp: k, color_xy: undefined, effect: undefined }))}
 						><span class="dot" style:background={kelvinToHex(k)}></span>{k} K</button
 					>
 				{/each}
@@ -192,7 +192,7 @@
 					><span class="dot" style:background={lookColour ?? 'conic-gradient(#f00,#ff0,#0f0,#0ff,#00f,#f0f,#f00)'}></span>A colour…</button
 				>
 			{/if}
-			<button class="hc-pill" class:go={!v.color_temp && !v.color_xy && !v.effect} onclick={() => set(clean({ ...v, color_temp: undefined, color_xy: undefined, effect: undefined }))}
+			<button class="hc-pill" class:go={!v.color_temp && !v.color_xy && !v.effect} aria-pressed={!v.color_temp && !v.color_xy && !v.effect} onclick={() => set(clean({ ...v, color_temp: undefined, color_xy: undefined, effect: undefined }))}
 				>Leave the colour</button
 			>
 		</span>
@@ -240,10 +240,10 @@
 	{:else if kind === 'flash' || kind === 'pulse'}
 		<span class="hc-label">How</span>
 		<span class="hc-row">
-			<button class="hc-pill" class:go={kind === 'pulse'} onclick={() => set({ action: 'breathe' })}>Pulse once</button>
+			<button class="hc-pill" class:go={kind === 'pulse'} aria-pressed={kind === 'pulse'} onclick={() => set({ action: 'breathe' })}>Pulse once</button>
 			<!-- Only the kinds the light says it can flash (`signal_values`). -->
 			{#each flashes as how (how)}
-				<button class="hc-pill" class:go={v.kind === how} onclick={() => flash(how, v.duration_secs ?? 5)}>{FLASH_WORDS[how]}</button>
+				<button class="hc-pill" class:go={v.kind === how} aria-pressed={v.kind === how} onclick={() => flash(how, v.duration_secs ?? 5)}>{FLASH_WORDS[how]}</button>
 			{/each}
 		</span>
 		{#if kind === 'flash'}
@@ -274,8 +274,8 @@
 		{/if}
 	{:else if kind === 'power'}
 		<span class="hc-row">
-			<button class="hc-pill" class:go={v.on === true} onclick={() => set(clean({ ...v, on: true }))}>On</button>
-			<button class="hc-pill" class:go={v.on === false} onclick={() => set({ ...v, on: false })}>Off</button>
+			<button class="hc-pill" class:go={v.on === true} aria-pressed={v.on === true} onclick={() => set(clean({ ...v, on: true }))}>On</button>
+			<button class="hc-pill" class:go={v.on === false} aria-pressed={v.on === false} onclick={() => set({ ...v, on: false })}>Off</button>
 			<label class="opts"
 				>Fade over
 				<select value={v.transition_ms ?? ''} onchange={(e) => set(fade(v, e.currentTarget.value))}>

@@ -140,7 +140,7 @@
 				<span class="bar"><span style:width={`${a.on ? bri : 0}%`} style:background={swatchOf(a)}></span></span>
 			{/if}
 			{#if form === 'large' && scenes.length && kind !== 'motion_sensor'}
-				<span class="scenes"><Scenes {hc} {scenes} columns={4} compact onerror={sceneError(deviceId)} /></span>
+				<span class="scenes"><Scenes {hc} {scenes} columns={4} compact onstart={() => (sceneFailed = '')} onerror={sceneError(deviceId)} /></span>
 			{/if}
 		{/if}
 	</div>

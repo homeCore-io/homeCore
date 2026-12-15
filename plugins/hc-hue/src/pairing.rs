@@ -95,8 +95,19 @@ impl PairingHandle {
         // One write at a time, held to its persist: two built from the
         // same document each dropped the other's change.
         let _one_at_a_time = crate::pairing::LEARNED_WRITES.lock().await;
+        // Where it was until now, by what was learned of it: an entry listed
+        // by address alone is found by that.
+        let was_at = self
+            .learned()
+            .get("bridges")
+            .and_then(|b| b.as_object())
+            .and_then(|b| b.iter().find(|(id, _)| id.eq_ignore_ascii_case(bridge_id)))
+            .and_then(|(_, r)| r.get("address").or_else(|| r.get("host")))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         let settings_host =
-            crate::config::settings_host(&self.plugin_cfg.lock().await.bridges, bridge_id);
+            crate::config::settings_host(&self.plugin_cfg.lock().await.bridges, bridge_id, &was_at);
         let delta = learned_write(&self.learned_state, |current| {
             crate::config::build_bridge_address_delta(current, bridge_id, address, &settings_host)
         });
@@ -519,12 +530,7 @@ pub(crate) async fn resolve_target(
     // No host given — discover and pick a bridge that isn't already
     // listed in config (no point re-pairing one we already have keys for).
     let cfg_snapshot = handle.plugin_cfg.lock().await.clone();
-    let learned = handle
-        .learned_state
-        .lock()
-        .unwrap()
-        .clone()
-        .unwrap_or_else(|| json!({}));
+    let learned = handle.learned();
     let discovered = discovery::discover_bridges(&cfg_snapshot.hue)
         .await
         .context("discovery failed")?;
@@ -704,8 +710,11 @@ pub(crate) async fn persist_app_key(
     // One write at a time, held to its persist: two built from the
     // same document each dropped the other's change.
     let _one_at_a_time = crate::pairing::LEARNED_WRITES.lock().await;
-    let settings_host =
-        crate::config::settings_host(&handle.plugin_cfg.lock().await.bridges, &target.bridge_id);
+    let settings_host = crate::config::settings_host(
+        &handle.plugin_cfg.lock().await.bridges,
+        &target.bridge_id,
+        &target.host,
+    );
     let delta = learned_write(&handle.learned_state, |current| {
         crate::config::build_bridge_state_delta(current, target, app_key, &settings_host)
     });

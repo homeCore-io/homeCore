@@ -539,12 +539,18 @@ pub fn build_bridge_state_delta(
 
 /// The learned-state write that moves a bridge to a new address, keeping
 /// everything else it has (its key, its name).
-/// The host the settings file gives a bridge (by its id), or "" when it is
-/// not listed there.
-pub fn settings_host(bridges: &[BridgeConfig], bridge_id: &str) -> String {
+/// The host the settings file gives a bridge, or "" when it is not listed
+/// there: its entry by id, else an entry listed by address alone at the
+/// address it is at (`host`).
+pub fn settings_host(bridges: &[BridgeConfig], bridge_id: &str, host: &str) -> String {
     bridges
         .iter()
         .find(|b| !b.bridge_id.is_empty() && b.bridge_id.eq_ignore_ascii_case(bridge_id))
+        .or_else(|| {
+            bridges
+                .iter()
+                .find(|b| b.bridge_id.is_empty() && !host.is_empty() && b.host == host)
+        })
         .map(|b| b.host.clone())
         .unwrap_or_default()
 }
@@ -1110,6 +1116,35 @@ mod address_tests {
     /// The settings file's host changed after the address was learned: the
     /// file is the newer word. A record from before kept no host: its
     /// address still wins.
+    /// An entry listed by address alone is found by the address it is at.
+    #[test]
+    fn a_settings_entry_without_an_id_is_found_by_its_address() {
+        let bridges = vec![
+            BridgeConfig {
+                name: "Upstairs".into(),
+                bridge_id: "".into(),
+                host: "10.0.0.5".into(),
+                app_key: String::new(),
+                verify_tls: true,
+                allow_self_signed: true,
+            },
+            BridgeConfig {
+                name: "Down".into(),
+                bridge_id: "abc".into(),
+                host: "10.0.0.6".into(),
+                app_key: String::new(),
+                verify_tls: true,
+                allow_self_signed: true,
+            },
+        ];
+        assert_eq!(
+            settings_host(&bridges, "001788fffe6a14c2", "10.0.0.5"),
+            "10.0.0.5"
+        );
+        assert_eq!(settings_host(&bridges, "ABC", "10.0.0.9"), "10.0.0.6");
+        assert_eq!(settings_host(&bridges, "other", "10.0.0.9"), "");
+    }
+
     #[test]
     fn a_settings_host_changed_later_wins_over_the_learned_address() {
         let learned = json!({"bridges": {"001788FFFE6A14C2": {"app_key": "k"}}});

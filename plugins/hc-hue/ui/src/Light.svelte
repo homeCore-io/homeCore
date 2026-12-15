@@ -123,9 +123,12 @@
 		speedHeld = v;
 		clearTimeout(sTimer);
 		const to = deviceId;
+		// With the running effect: a newer lamp takes an effect's speed only
+		// with the effect itself, and alone it did nothing.
+		const body = running ? { effect, dynamic_speed: v / 100 } : { dynamic_speed: v / 100 };
 		sFlush = async () => {
 			sFlush = null;
-			await send({ dynamic_speed: v / 100 }, to);
+			await send(body, to);
 			if (to === deviceId) speedHeld = null;
 		};
 		sTimer = setTimeout(() => sFlush?.(), 200);
@@ -202,10 +205,10 @@
 						</div>
 
 						{#if tab === 'white' && canWhite}
-							<span class="hc-quiet">From {kMin} K, warm, to {kMax} K, cool — or one of these:</span>
+							<span class="hc-quiet">From {kMin} K, warm, to {kMax} K, cool, or one of these:</span>
 							<span class="hc-row">
 								{#each whites as [label, k] (k)}
-									<button class="hc-pill" class:go={Math.abs(kelvin - k) < 150} onclick={() => white(Math.min(kMax, Math.max(kMin, k)))}
+									<button class="hc-pill" class:go={Math.abs(kelvin - k) < 150} aria-pressed={Math.abs(kelvin - k) < 150} onclick={() => white(Math.min(kMax, Math.max(kMin, k)))}
 										><span class="dot" style:background={kelvinToHex(k)}></span>{label}</button
 									>
 								{/each}
@@ -259,7 +262,7 @@
 				{#if scenes.length}
 					<section class="hc-card">
 						<div class="hc-head"><h3>{a.room_name ?? 'Its room'}'s scenes</h3></div>
-						<Scenes {hc} {scenes} onerror={sceneError(deviceId)} />
+						<Scenes {hc} {scenes} onstart={() => (error = '')} onerror={sceneError(deviceId)} />
 					</section>
 				{/if}
 				<section class="hc-card">
@@ -267,7 +270,7 @@
 					<dl>
 						{#if a.product_name}<dt>Model</dt><dd>{a.product_name}{a.model_id ? ` · ${a.model_id}` : ''}</dd>{/if}
 						{#if bridge}<dt>Bridge</dt><dd>{hc.devices.label(bridge)}</dd>{/if}
-						<dt>Signal</dt><dd>{light.available ? 'Connected' : 'Not answering — switched off at the wall?'}</dd>
+						<dt>Signal</dt><dd>{light.available ? 'Connected' : 'Not answering. Switched off at the wall?'}</dd>
 						{#if a.sw_version}<dt>Software</dt><dd>{a.sw_version}{update ? ` · ${update}` : ''}</dd>{/if}
 					</dl>
 				</section>

@@ -255,7 +255,7 @@ export async function runStreaming(host, action, params = {}) {
 		case 'complete':
 			return { ok: true, data: end.data ?? {}, items: list };
 		case 'busy':
-			return { ok: false, error: 'Already running — try again when it has finished.', items: list };
+			return { ok: false, error: 'Already running. Try again when it has finished.', items: list };
 		case 'timeout':
 			return { ok: false, error: 'The plugin did not finish in time.', items: list };
 		case 'canceled':
@@ -489,3 +489,35 @@ export function toggleCardRoom(rooms, rid) {
 	if (!rooms.includes(rid)) return [...rooms, rid];
 	return rooms.length > 1 ? rooms.filter((r) => r !== rid) : rooms;
 }
+
+/**
+ * The page's rooms after the plugin's last answer to `rooms`, and what to
+ * say. Just after a restart an answer that lists nothing means the plugin
+ * has not synced yet, so the old list stays and nothing is said; with no
+ * old list there is nothing to keep, and none is what it has.
+ */
+export function roomsRead(r, old, restarted = false) {
+	if (!r.ok) return { rooms: old, error: `Could not read the rooms: ${r.error}` };
+	const list = r.data?.rooms ?? [];
+	if (restarted && !list.length && old.length) return { rooms: old, error: '' };
+	return { rooms: list, error: '' };
+}
+
+// A value as text with its keys in order, so two configs with the same
+// settings read the same however they were built.
+const settled = (v) =>
+	Array.isArray(v)
+		? `[${v.map(settled).join(',')}]`
+		: v && typeof v === 'object'
+			? `{${Object.keys(v)
+					.sort()
+					.map((k) => `${JSON.stringify(k)}:${settled(v[k])}`)
+					.join(',')}}`
+			: JSON.stringify(v ?? null);
+
+/**
+ * Whether the config handed to a card's settings is one of those they
+ * saved (`sent`), coming back. Anything else is another card's, or changed
+ * from elsewhere, and the settings' working copy must go.
+ */
+export const isEcho = (sent, config) => sent.some((s) => settled(s) === settled(config ?? {}));

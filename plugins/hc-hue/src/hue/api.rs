@@ -804,10 +804,17 @@ impl HueApiClient {
                     .and_then(|d| d.get("status"))
                     .and_then(|v| v.as_str())
                     .map(str::to_string),
+                // A running effect's own speed where the bridge says it
+                // (effects_v2), else the older dynamics' one: a lamp in a
+                // candle read 0 whatever speed it was set to.
                 dynamic_speed: item
-                    .get("dynamics")
-                    .and_then(|d| d.get("speed"))
-                    .and_then(|v| v.as_f64()),
+                    .pointer("/effects_v2/status/parameters/speed")
+                    .and_then(|v| v.as_f64())
+                    .or_else(|| {
+                        item.get("dynamics")
+                            .and_then(|d| d.get("speed"))
+                            .and_then(|v| v.as_f64())
+                    }),
                 gradient_points: gradient
                     .and_then(|g| g.get("points"))
                     .and_then(|v| v.as_array())
@@ -1433,16 +1440,23 @@ impl HueApiClient {
             let Some(app_key) = self.current_app_key() else {
                 bail!("cannot start eventstream without app_key configured");
             };
-            let connected = match client
-                .get(&url)
-                .header("hue-application-key", &app_key)
-                .header("Accept", "text/event-stream")
-                .send()
-                .await
+            // Its answer's headers within a while: a bridge that takes the
+            // connection and then says nothing left this waiting for good,
+            // with no "down" said and no retry.
+            let connected = match tokio::time::timeout(
+                Duration::from_secs(15),
+                client
+                    .get(&url)
+                    .header("hue-application-key", &app_key)
+                    .header("Accept", "text/event-stream")
+                    .send(),
+            )
+            .await
             {
-                Ok(r) if r.status().is_success() => Ok(r),
-                Ok(r) => Err(format!("the bridge answered {}", r.status())),
-                Err(e) => Err(format!("{:#}", anyhow::Error::from(e))),
+                Ok(Ok(r)) if r.status().is_success() => Ok(r),
+                Ok(Ok(r)) => Err(format!("the bridge answered {}", r.status())),
+                Ok(Err(e)) => Err(format!("{:#}", anyhow::Error::from(e))),
+                Err(_) => Err("the bridge did not answer within 15 s".to_string()),
             };
             let response = match connected {
                 Ok(r) => r,
@@ -2962,6 +2976,21 @@ mod tests {
         // A room never takes an effect.
         let group = Value::Object(light_body(&candle, None));
         assert!(group.get("effects").is_none() && group.get("effects_v2").is_none());
+    }
+
+    /// A lamp running an effect reports the effect's own speed, not the
+    /// older dynamics' 0.
+    #[test]
+    fn a_running_effects_speed_is_read() {
+        let client = test_client();
+        let r = Resources::from_body(&json!({ "errors": [], "data": [
+            { "id": "c1", "type": "light", "on": { "on": true },
+              "dynamics": { "speed": 0.0, "status": "none" },
+              "effects_v2": { "action": { "effect_values": ["no_effect", "candle"] },
+                              "status": { "effect": "candle", "parameters": { "speed": 0.9 } } } }
+        ]}));
+        let lights = client.lights(&r);
+        assert_eq!(lights[0].dynamic_speed, Some(0.9));
     }
 
     /// Reading the lights keeps what each takes on the client and its clones.

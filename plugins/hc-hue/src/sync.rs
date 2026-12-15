@@ -1020,10 +1020,15 @@ fn light_event_patch(item: &Value) -> serde_json::Map<String, Value> {
     {
         patch.insert("effect".to_string(), json!(effect));
     }
+    // As the full read takes it: a running effect's own speed first.
     if let Some(speed) = item
-        .get("dynamics")
-        .and_then(|d| d.get("speed"))
+        .pointer("/effects_v2/status/parameters/speed")
         .and_then(|v| v.as_f64())
+        .or_else(|| {
+            item.get("dynamics")
+                .and_then(|d| d.get("speed"))
+                .and_then(|v| v.as_f64())
+        })
     {
         patch.insert("dynamic_speed".to_string(), json!(speed));
     }

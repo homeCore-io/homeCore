@@ -377,6 +377,9 @@ async fn start(
         register_bridge_device(&publisher, bridge).await;
     }
 
+    if STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+        return std::future::pending().await;
+    }
     if let Err(e) = publisher.publish_plugin_status("active").await {
         error!(error = %e, "Failed to publish plugin status");
     }
@@ -473,6 +476,10 @@ pub(crate) async fn register_bridge_device(
         .await
     {
         warn!(device_id = %bridge_device_id, error = %e, "Failed to publish bridge schema");
+    }
+    // Checked again: the SDK may have said it offline while this ran.
+    if STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
     }
     if let Err(e) = publisher
         .publish_availability(&bridge_device_id, true)
