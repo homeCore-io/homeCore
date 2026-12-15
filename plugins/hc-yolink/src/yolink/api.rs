@@ -184,6 +184,18 @@ impl YolinkApi {
             .await
     }
 
+    /// The device's state now, tried once: for one the hub already could not
+    /// reach, which three tries would only make slower to say again.
+    pub async fn get_device_state_once(&self, info: &DeviceInfo) -> Result<Value> {
+        self.call(
+            &format!("{}.getState", info.device_type),
+            Some(&info.device_id),
+            Some(&info.token),
+            None,
+        )
+        .await
+    }
+
     /// `{Type}.{suffix}` with `params` — `setState`, `setAttributes`.
     pub async fn device_call(
         &self,

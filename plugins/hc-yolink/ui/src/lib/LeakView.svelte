@@ -15,25 +15,55 @@
 	$effect(() => hc?.units?.subscribe?.(() => unitsTick++));
 
 	let spell = $state(undefined);
+	let historyError = $state('');
 	let autos = $state([]);
+	let autosError = $state('');
 	const id = $derived(dev?.device_id);
 	$effect(() => {
 		if (!hc || !id) return;
 		void wet;
-		void hc.devices.history(id, 'water_detected', { limit: 1000 }).then((r) => (spell = r.ok ? lastWet(r.data) : null));
+		void hc.devices.history(id, 'water_detected', { limit: 1000 }).then((r) => {
+			spell = r.ok ? lastWet(r.data) : null;
+			historyError = r.ok ? '' : r.error || 'it failed';
+		});
 		void hc
 			.fetch('/automations')
-			.then((r) => (r.ok ? r.json() : []))
-			.then((body) => (autos = leakAutomations(Array.isArray(body) ? body : (body.rules ?? []), [id])))
-			.catch(() => (autos = []));
+			.then((r) => {
+				if (!r.ok) throw new Error(`HTTP ${r.status}`);
+				return r.json();
+			})
+			.then((body) => {
+				autos = leakAutomations(Array.isArray(body) ? body : (body.rules ?? []), [id]);
+				autosError = '';
+			})
+			.catch((e) => {
+				autos = [];
+				autosError = e?.message || 'it failed';
+			});
 	});
 
+	// "Checked in 8 min ago" moves on while the panel is open.
+	let now = $state(Date.now());
+	$effect(() => {
+		const t = setInterval(() => (now = Date.now()), 30000);
+		return () => clearInterval(t);
+	});
+
+	// Wet is said from the sensor, whatever the history has: an empty or
+	// failed history, or one without the newest point yet, used to put "Not
+	// wet since homeCore has known it" under "Wet".
 	const wetLine = $derived(
-		wet && spell?.from
-			? `Wet since ${clock(spell.from)}`
+		wet
+			? spell?.from && !spell.to
+				? `Wet since ${clock(spell.from)}`
+				: historyError
+					? `Wet now. When it started couldn’t be read: ${historyError}`
+					: 'Wet now'
 			: spell?.from
 				? `Last wet ${wetWhen(spell.from)}${spell.to ? ` · ${lasted(spell.from, spell.to)}` : ''}`
-				: 'Not wet since homeCore has known it'
+				: historyError
+					? `Its history couldn’t be read: ${historyError}`
+					: 'Not wet since homeCore has known it'
 	);
 	// "today, 7:40 PM", "Sep 2, 7:40 PM".
 	const wetWhen = (iso) => {
@@ -47,13 +77,13 @@
 	<div class="hero" class:wet class:off>
 		<span class="words">
 			<span class="state">{off ? 'Not reporting' : wet ? 'Wet' : 'Dry'}</span>
-			<span class="hc-quiet">{off ? `Last heard ${a.last_seen ? ago(a.last_seen) : 'before homeCore started'} — it isn’t shown as dry while it’s quiet.` : wetLine}</span>
+			<span class="hc-quiet">{off ? `Last heard ${a.last_seen ? ago(a.last_seen, now) : 'before homeCore started'}. It isn’t shown as dry while it’s quiet.` : wetLine}</span>
 		</span>
 	</div>
 	<div class="tiles">
 		<div class="tile" class:warn={off}>
 			<span class="hc-label">Checked in</span>
-			<span class="v" class:bad={off}>{a.last_seen ? ago(a.last_seen) : '—'}</span>
+			<span class="v" class:bad={off}>{a.last_seen ? ago(a.last_seen, now) : '—'}</span>
 			{#if quietAfter(status)}<span class="hc-quiet small">offline after {quietAfter(status)} quiet</span>{/if}
 		</div>
 		<div class="tile">
@@ -64,13 +94,13 @@
 		<div class="tile" class:warn={!!fault || batteryLow(dev, alerts)}>
 			<span class="hc-label">Sensor</span>
 			<span class="v" class:bad={!!fault}>{fault || 'Working'}</span>
-			<span class="hc-quiet small">{fault ? 'it may not notice water' : batteryLow(dev, alerts) ? 'battery low — change it soon' : 'no probe or freeze fault'}</span>
+			<span class="hc-quiet small">{fault ? 'it may not notice water' : batteryLow(dev, alerts) ? 'battery low, change it soon' : 'no probe or freeze fault'}</span>
 		</div>
 	</div>
 	<div class="note">
 		<strong>If it gets wet</strong>
 		<span class="hc-quiet"
-			>The bell rings, it shows on the Water card{autos.length ? `, and ${listWords(autos.map((x) => `the automation “${x.name}”`))} ${autos.length === 1 ? 'runs' : 'run'}` : ''}. If it stops checking in it shows as “Not reporting” — never as dry.</span
+			>The bell rings, it shows on the Water card{autos.length ? `, and ${listWords(autos.map((x) => `the automation “${x.name}”`))} ${autos.length === 1 ? 'runs' : 'run'}` : ''}. If it stops checking in it shows as “Not reporting”, never as dry.{autosError ? ` The automations couldn’t be read (${autosError}).` : ''}</span
 		>
 	</div>
 </div>

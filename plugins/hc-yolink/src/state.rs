@@ -94,6 +94,9 @@ pub struct Dev {
     pub left_open: Option<DateTime<Utc>>,
     pub faults: Vec<&'static str>,
     pub last_command_at: Option<DateTime<Utc>>,
+    /// The hub could not reach it at the last try: a check tries it once,
+    /// not three times, until it answers again.
+    pub unreached: bool,
     /// Missing from the hub's device list this many times running.
     pub missing: u8,
     /// The schema last published, to publish it only when it changes.
@@ -146,6 +149,7 @@ impl Dev {
             left_open: None,
             faults: Vec::new(),
             last_command_at: None,
+            unreached: false,
             missing: 0,
             schema_sent: None,
             hardware_sent: None,
@@ -166,6 +170,7 @@ impl Dev {
     ) -> Effects {
         let mut fx = Effects::default();
         let mut a = r.attrs;
+        self.unreached = false;
 
         // ---- when it last spoke, and whether it is there ----
         let spoke = match src {
@@ -242,14 +247,13 @@ impl Dev {
         }
 
         // ---- only what changed ----
+        // A null is kept as said, not as "never said": core keeps the value
+        // from before a restart, so the first null after one must go out.
+        // (Treating the two alike left a lock's "How" on `button` after an
+        // unlock with no method.)
         for (k, v) in a {
-            let before = self.published.get(&k).cloned().unwrap_or(Value::Null);
-            if before != v {
-                if v.is_null() {
-                    self.published.remove(&k);
-                } else {
-                    self.published.insert(k.clone(), v.clone());
-                }
+            if self.published.get(&k) != Some(&v) {
+                self.published.insert(k.clone(), v.clone());
                 fx.patch.insert(k, v);
             }
         }
@@ -368,6 +372,7 @@ impl Dev {
     /// The hub could not reach it after retrying: offline.
     pub fn unreachable(&mut self) -> Effects {
         let mut fx = Effects::default();
+        self.unreached = true;
         if self.online != Some(false) {
             self.online = Some(false);
             fx.availability = Some(false);
@@ -430,6 +435,22 @@ mod tests {
     }
     fn reading(d: &Dev, data: Value) -> Reading {
         read(&d.kind, &d.caps, &data).unwrap()
+    }
+
+    /// One the hub could not reach is remembered (so a check tries it once),
+    /// until anything is heard from it.
+    #[test]
+    fn unreached_is_remembered_until_it_answers() {
+        let mut d = dev(DeviceKind::LeakSensor, Some("YS7903-UC"));
+        assert!(!d.unreached);
+        let fx = d.unreachable();
+        assert!(d.unreached);
+        assert_eq!(fx.availability, Some(false));
+        let now = t("2026-10-21T10:05:00Z");
+        let poll = json!({ "online": true, "state": { "state": "normal", "battery": "4" }, "reportAt": "2026-10-21T10:00:00.000Z" });
+        let fx = d.apply(Source::Poll, reading(&d, poll), now, after());
+        assert!(!d.unreached);
+        assert_eq!(fx.availability, Some(true));
     }
 
     /// A leak that a poll reads stays wet (fix 1, through the state too), and
@@ -522,7 +543,7 @@ mod tests {
             Value::Null,
             "an old invented 0 is removed"
         );
-        assert!(!plain.published.contains_key("power_w"));
+        assert_eq!(plain.published.get("power_w"), Some(&Value::Null));
         // An unknown model that reports power is a meter from then on.
         let mut unknown = dev(DeviceKind::Outlet, None);
         let fx = unknown.apply(
@@ -640,6 +661,43 @@ mod tests {
         assert_eq!(fx.alerts, Some(vec![]), "the empty list is said once");
         let fx = d.apply(ev, reading(&d, json!({ "state": "normal" })), at, after());
         assert_eq!(fx.alerts, None, "and not again while nothing changes");
+    }
+
+    /// core keeps every value from before a restart. The first null after
+    /// one must still go out, or the old value stays: the Garage Exterior
+    /// Lock kept "How: button" after an unlock with no method.
+    #[test]
+    fn the_first_null_after_a_restart_is_said() {
+        let mut d = dev(DeviceKind::LockV2, Some("YS7607-UC"));
+        let at = t("2026-12-15T17:05:08Z");
+        let poll = json!({ "state": { "lock": "locked", "door": "closed" } });
+        d.apply(Source::Poll, reading(&d, poll), at, after());
+        let ev = json!({ "state": { "lock": "unlocked", "door": "closed" } });
+        let fx = d.apply(
+            Source::Event {
+                name: "LockV2.Report",
+                at,
+            },
+            reading(&d, ev),
+            at,
+            after(),
+        );
+        assert_eq!(fx.patch["last_lock_action"], json!("unlocked"));
+        assert_eq!(fx.patch.get("last_lock_method"), Some(&Value::Null));
+        // And not again while it stays null.
+        let ev = json!({ "state": { "lock": "locked", "door": "closed" } });
+        let at = t("2026-12-15T17:10:00Z");
+        let fx = d.apply(
+            Source::Event {
+                name: "LockV2.Report",
+                at,
+            },
+            reading(&d, ev),
+            at,
+            after(),
+        );
+        assert_eq!(fx.patch["last_lock_action"], json!("locked"));
+        assert!(fx.patch.get("last_lock_method").is_none());
     }
 
     #[test]

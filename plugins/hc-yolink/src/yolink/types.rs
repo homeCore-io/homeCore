@@ -46,7 +46,7 @@ pub struct Budp {
 /// part — it is what separates "try again in a second" from "give up" from
 /// "this device is dead".
 #[derive(Debug, thiserror::Error)]
-#[error("YoLink API error {code} — {}", self.words())]
+#[error("YoLink API error {code}: {}", self.words())]
 pub struct ApiError {
     pub code: String,
     pub desc: String,
@@ -272,7 +272,7 @@ mod tests {
         // The message the operator sees: the code and the docs' words.
         assert_eq!(
             err.to_string(),
-            "YoLink API error 000201 — the hub can't reach the device"
+            "YoLink API error 000201: the hub can't reach the device"
         );
     }
 
@@ -292,7 +292,7 @@ mod tests {
             code: "123456".into(),
             desc: "Something new".into(),
         };
-        assert_eq!(e.to_string(), "YoLink API error 123456 — Something new");
+        assert_eq!(e.to_string(), "YoLink API error 123456: Something new");
     }
 
     #[test]

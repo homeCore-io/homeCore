@@ -8,7 +8,8 @@
 //!   leak, a door, a lock. Handled at once; it never waits on the hub's HTTP
 //!   API. (A poll of 28 devices takes 28 s or more, and used to run inline
 //!   here, holding up every leak alert and lock command behind it.)
-//! - **commands** ([`command_worker`]): one at a time, each answered — a
+//! - **commands** ([`command_worker`]): in order for each device, several
+//!   devices at once (a plug never waits on a slow lock), each answered — a
 //!   failure is said on the device (`last_command_error`) and as a
 //!   `plugin_command_result` event. A full queue is said too, never dropped.
 //! - **polling** ([`poll_loop`]): the hourly true-up, the device inventory,
@@ -33,7 +34,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, Notify, Semaphore};
 use tracing::{debug, info, trace, warn};
 
 use crate::config::Mode;
@@ -85,7 +86,13 @@ pub struct Registry {
     /// Reported but not listed, and the list already read again for them;
     /// forgotten at each hourly inventory.
     pub strangers: HashSet<String>,
+    /// Listed but of a kind this plugin cannot bridge: id → (name, type).
+    /// Shown on the page; each is logged once.
+    pub unsupported: BTreeMap<String, (String, String)>,
     pub inventoried: bool,
+    /// Leftovers from an earlier run have been cleared. Tried again at each
+    /// inventory until it works.
+    pub reconciled: bool,
 }
 
 impl Registry {
@@ -237,7 +244,11 @@ impl Shared {
         let (hc_id, fx, learnt) = {
             let mut reg = self.registry();
             let Some(dev) = reg.devices.get_mut(yl_id) else {
-                if reg.not_bridged.contains(yl_id) {
+                if !matches!(src, Source::Event { .. }) {
+                    // A check or command answered for one removed while it
+                    // ran (a check runs beside the list reads now): gone.
+                    debug!(device_id = %yl_id, "An answer for a device no longer in the list");
+                } else if reg.not_bridged.contains(yl_id) {
                     trace!(device_id = %yl_id, "Report from a device this plugin does not bridge");
                 } else if !reg.strangers.insert(yl_id.to_string()) {
                     // Already asked for; the list did not have it. Asked
@@ -378,6 +389,7 @@ impl Shared {
         {
             let mut reg = self.registry();
             reg.not_bridged.clear();
+            let mut unsupported = BTreeMap::new();
             for info in list {
                 let kind = DeviceKind::from_yolink_type(&info.device_type);
                 if kind == DeviceKind::Hub {
@@ -386,8 +398,15 @@ impl Shared {
                     continue;
                 }
                 if !kind.is_supported() {
-                    debug!(device_type = %info.device_type, "Skipping unsupported device type");
+                    if !reg.unsupported.contains_key(&info.device_id) {
+                        info!(name = %info.name, device_type = %info.device_type,
+                            "A YoLink device of a kind this plugin does not bridge yet; not added");
+                    }
                     reg.not_bridged.insert(info.device_id.clone());
+                    unsupported.insert(
+                        info.device_id.clone(),
+                        (info.name.clone(), info.device_type.clone()),
+                    );
                     continue;
                 }
                 let id = info.device_id.clone();
@@ -432,6 +451,7 @@ impl Shared {
                     }
                 }
             }
+            reg.unsupported = unsupported;
         }
         for id in fresh.iter().chain(renamed.iter()) {
             self.publish_hardware(id).await;
@@ -456,7 +476,10 @@ impl Shared {
         // One found after startup (just paired) is read now, not at the
         // next hourly poll. At startup the first poll does it.
         if !first {
-            for id in &fresh {
+            for (i, id) in fresh.iter().enumerate() {
+                if i > 0 && !self.opts.poll_device_delay.is_zero() {
+                    tokio::time::sleep(self.opts.poll_device_delay).await;
+                }
                 let info = self.registry().devices.get(id).map(|d| d.info.clone());
                 if let Some(info) = info {
                     self.poll_one(id, &info).await;
@@ -519,8 +542,9 @@ impl Shared {
         }
 
         // Leftovers from an earlier run — devices this plugin published that
-        // the hub no longer has — are cleared at the first inventory.
-        if first {
+        // the hub no longer has — are cleared at the first inventory, and
+        // tried again at the next one when that fails.
+        if !self.registry().reconciled {
             let live: HashSet<String> = self
                 .registry()
                 .devices
@@ -528,14 +552,18 @@ impl Shared {
                 .map(|d| d.hc_id.clone())
                 .collect();
             match self.publisher.reconcile_devices(live).await {
-                Ok(r) if !r.stale_unregistered.is_empty() => {
-                    info!(removed = ?r.stale_unregistered, "Removed devices the hub no longer has")
+                Ok(r) => {
+                    if !r.stale_unregistered.is_empty() {
+                        info!(removed = ?r.stale_unregistered, "Removed devices the hub no longer has");
+                    }
+                    self.registry().reconciled = true;
                 }
-                Ok(_) => {}
-                Err(e) => warn!(error = %e, "Could not clear leftover devices"),
+                Err(e) => {
+                    warn!(error = %e, "Could not clear leftover devices; trying again at the next inventory")
+                }
             }
-            self.registry().inventoried = true;
         }
+        self.registry().inventoried = true;
         let n = self.registry().devices.len();
         info!(devices = n, "Inventory read");
         Ok(n)
@@ -551,6 +579,7 @@ impl Shared {
         {
             let mut p = lock(&self.polling);
             if *p {
+                debug!(why, "A check is already running; not starting another");
                 return;
             }
             *p = true;
@@ -575,15 +604,28 @@ impl Shared {
     }
 
     async fn poll_one(&self, id: &str, info: &DeviceInfo) {
-        match self.api.get_device_state(info).await {
+        // One the hub could not reach last time is tried once: three tries,
+        // each waiting on the hub's radio, made a check minutes longer for
+        // a few flat sensors, only to say "offline" again.
+        let unreached = self.registry().devices.get(id).is_some_and(|d| d.unreached);
+        let got = if unreached {
+            self.api.get_device_state_once(info).await
+        } else {
+            self.api.get_device_state(info).await
+        };
+        match got {
             Ok(data) => {
                 trace!(device_id = %id, data = %data, "getState");
                 self.take(id, Source::Poll, &data, None).await;
             }
             Err(e) if is_device_unreachable(&e) => {
                 // Still unreachable after the retries: what flat batteries
-                // look like from here.
-                warn!(device = %info.name, error = %e, "Device unreachable after retries; offline");
+                // look like from here. Said once, not at every check.
+                if unreached {
+                    debug!(device = %info.name, error = %e, "Device still unreachable");
+                } else {
+                    warn!(device = %info.name, error = %e, "Device unreachable after retries; offline");
+                }
                 let fx = {
                     let mut reg = self.registry();
                     reg.devices
@@ -618,6 +660,40 @@ impl Shared {
         }
     }
 
+    /// The feed says it is connected but nothing has come for hours. YoLink
+    /// devices check in every hour or so, and the hub repeats each poll as
+    /// a report, so a quiet feed is a wrong Network ID or a hub that has
+    /// stopped sending: said on the page, not left to look connected.
+    pub fn check_feed_quiet(&self, now: DateTime<Utc>) {
+        let quiet_after = Span::from_std(self.opts.poll_interval * 3)
+            .unwrap_or(Span::hours(3))
+            .max(Span::hours(3));
+        let quiet = {
+            let f = lock(&self.feed);
+            let last = f.last_event_at.max(f.since);
+            f.connected
+                && !self.registry().devices.is_empty()
+                && last.is_some_and(|t| now - t > quiet_after)
+        };
+        if quiet {
+            self.notices.raise(
+                PluginNotice::warning(
+                    "feed_quiet",
+                    format!(
+                        "The YoLink event feed is connected, but no device has reported \
+                         through it for over {} hours. Devices only update at each full \
+                         refresh.",
+                        quiet_after.num_hours()
+                    ),
+                )
+                .with_remedy(
+                    "On a local hub, check the Network ID under Configuration: a wrong \
+                     one connects but receives nothing. Otherwise restart the hub.",
+                ),
+            );
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Reports
     // -----------------------------------------------------------------------
@@ -628,9 +704,15 @@ impl Shared {
             .and_then(|ms| chrono::TimeZone::timestamp_millis_opt(&Utc, ms).single())
             .unwrap_or_else(Utc::now);
         lock(&self.feed).last_event_at = Some(Utc::now());
-        // The hub repeats every API call it answers as a report; the poll
-        // or command that made it has already said what it said.
-        if is_echo(&report.event) {
+        self.notices.clear("feed_quiet");
+        // The hub repeats every API call it answers as a report. A read
+        // changes nothing, and homeCore's own command has already said what
+        // it did. A write that is not ours (the YoLink app, a YoLink
+        // automation) is a change from outside, and is taken: it used to be
+        // dropped with the rest, and waited for the hourly check.
+        if is_echo(&report.event)
+            && (!is_write(&report.event) || self.commanded_recently(&report.device_id))
+        {
             trace!(event = %report.event, "The hub's echo of an API call; ignored");
             return;
         }
@@ -667,6 +749,16 @@ impl Shared {
             None,
         )
         .await;
+    }
+
+    /// homeCore sent this device a command moments ago, so a write the hub
+    /// repeats now is that command's echo.
+    fn commanded_recently(&self, yl_id: &str) -> bool {
+        self.registry()
+            .devices
+            .get(yl_id)
+            .and_then(|d| d.last_command_at)
+            .is_some_and(|t| Utc::now() - t <= Span::seconds(ECHO_WITHIN_SECS))
     }
 
     // -----------------------------------------------------------------------
@@ -752,18 +844,30 @@ pub fn is_echo(event: &str) -> bool {
     .any(|s| event.ends_with(s))
 }
 
+/// A write (`.setState`, `.setAttributes`, `.setSettings`): another app's
+/// change when homeCore did not just send one.
+pub fn is_write(event: &str) -> bool {
+    [".setState", ".setAttributes", ".setSettings"]
+        .iter()
+        .any(|s| event.ends_with(s))
+}
+
+/// How long after homeCore's own command a write the hub repeats is taken
+/// as its echo. A command is retried for up to about 50 s.
+const ECHO_WITHIN_SECS: i64 = 60;
+
 /// An error in words for `last_command_error`.
 fn said(e: &anyhow::Error) -> String {
     match e.downcast_ref::<ApiError>() {
         Some(a) if a.is_device_unreachable() => {
-            "The hub couldn't reach it (000201) — out of range, or its batteries are flat".into()
+            "The hub couldn't reach it (000201). It may be out of range, or its batteries are flat".into()
         }
         Some(a) if a.is_rate_limited() => format!(
-            "The hub is busy ({}) — too many requests to it in a minute; try again shortly",
+            "The hub is busy ({}): too many requests to it in a minute. Try again shortly",
             a.code
         ),
         Some(a) if a.is_token_refused() || ApiError::kind_of(&a.code) == "auth_failed" => format!(
-            "YoLink refused the sign-in ({}: {}) — check the Client ID and Secret under Configuration",
+            "YoLink refused the sign-in ({}: {}). Check the Client ID and Secret under Configuration",
             a.code,
             a.words()
         ),
@@ -838,12 +942,16 @@ pub async fn report(s: &Shared, hc_id: &str, operation: &str, result: Result<(),
     }
     let now = result.as_ref().err().cloned();
     let changed = error_changed(&mut lock(&s.last_errors), hc_id, &now);
-    if changed {
-        if let Err(e) = s
-            .publisher
-            .publish_state_partial(hc_id, &json!({ "last_command_error": now }))
-            .await
-        {
+    // Every failure is said, with when: the same error twice is still two
+    // failures, and a screen waiting on its command sees the second one.
+    let patch = match &now {
+        Some(e) => {
+            json!({ "last_command_error": e, "last_command_failed_at": crate::state::iso(Utc::now()) })
+        }
+        None => json!({ "last_command_error": null }),
+    };
+    if changed || now.is_some() {
+        if let Err(e) = s.publisher.publish_state_partial(hc_id, &patch).await {
             warn!(hc_id, error = %e, "Could not publish last_command_error");
             // Not held as said, so the next result says it again.
             lock(&s.last_errors).remove(hc_id);
@@ -902,6 +1010,8 @@ pub async fn feed_loop(s: Arc<Shared>, mut rx: mpsc::Receiver<FeedEvent>) {
                 was_down = false;
             }
             FeedEvent::Down(e) => {
+                // Down says more than quiet does.
+                s.notices.clear("feed_quiet");
                 let mut f = lock(&s.feed);
                 f.connected = false;
                 f.since = Some(Utc::now());
@@ -913,44 +1023,108 @@ pub async fn feed_loop(s: Arc<Shared>, mut rx: mpsc::Receiver<FeedEvent>) {
     }
 }
 
+/// Commands to different devices at once, this many at most.
+const COMMANDS_AT_ONCE: usize = 4;
+/// Commands waiting for one device before more are refused.
+const LANE_DEPTH: usize = 16;
+
+/// Hands each command to its device's own queue. One device's commands run
+/// in order; different devices' run side by side (up to
+/// [`COMMANDS_AT_ONCE`]). A single queue made a plug wait on a lock: a lock
+/// takes seconds to answer, and one out of range about 50 s of retries.
 pub async fn command_worker(s: Arc<Shared>, mut rx: mpsc::Receiver<(String, Value)>) {
+    let gate = Arc::new(Semaphore::new(COMMANDS_AT_ONCE));
+    let mut lanes: HashMap<String, mpsc::Sender<Value>> = HashMap::new();
     while let Some((hc_id, cmd)) = rx.recv().await {
+        let tx = lanes.entry(hc_id.clone()).or_insert_with(|| {
+            let (tx, rx) = mpsc::channel(LANE_DEPTH);
+            tokio::spawn(lane(s.clone(), hc_id.clone(), rx, gate.clone()));
+            tx
+        });
+        if let Err(e) = tx.try_send(cmd) {
+            let cmd = match e {
+                mpsc::error::TrySendError::Full(c) | mpsc::error::TrySendError::Closed(c) => c,
+            };
+            let s = s.clone();
+            tokio::spawn(async move {
+                report(
+                    &s,
+                    &hc_id,
+                    &operation_of(&cmd),
+                    Err("Too many commands waiting for this device; this one was not sent".into()),
+                )
+                .await;
+            });
+        }
+    }
+}
+
+/// One device's commands, in order.
+async fn lane(s: Arc<Shared>, hc_id: String, mut rx: mpsc::Receiver<Value>, gate: Arc<Semaphore>) {
+    while let Some(cmd) = rx.recv().await {
+        // The gate is never closed.
+        let _turn = gate.acquire().await;
         s.run_command(&hc_id, &cmd).await;
     }
+}
+
+/// A full check on its own task, so the loop keeps answering rescans, a
+/// just-paired device and the sweep: a check of 28 devices a second apart
+/// takes half a minute, minutes with some unreachable, and all of them used
+/// to wait for it. `poll_all` itself refuses a second check while one runs.
+fn check_all(s: &Arc<Shared>, why: &'static str) {
+    let s = s.clone();
+    tokio::spawn(async move { s.poll_all(why).await });
 }
 
 pub async fn poll_loop(s: Arc<Shared>) {
     if !s.opts.initial_fetch_delay.is_zero() {
         tokio::time::sleep(s.opts.initial_fetch_delay).await;
-        s.poll_all("startup").await;
+        check_all(&s, "startup");
     }
     let mut poll = tokio::time::interval(s.opts.poll_interval);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     poll.tick().await;
     let mut inv = tokio::time::interval(s.opts.inventory_interval);
+    inv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     inv.tick().await;
+    // Waits are deadlines, not sleeps inside an arm: a sweep settling or a
+    // list read held back used to hold up "Check every device now" and
+    // "Rescan devices" for up to two minutes.
     let mut last_sweep: Option<Instant> = None;
+    let mut sweep_at: Option<tokio::time::Instant> = None;
     let mut last_stranger: Option<Instant> = None;
+    let mut stranger_at: Option<tokio::time::Instant> = None;
+    let due = |at: Option<tokio::time::Instant>| {
+        tokio::time::sleep_until(at.unwrap_or_else(tokio::time::Instant::now))
+    };
     loop {
         tokio::select! {
             _ = s.stranger.notified() => {
                 // At most once per STRANGER_EVERY: a device the hub reports
                 // but never lists (a shared one) must not hammer the API.
-                if let Some(t) = last_stranger.filter(|t| t.elapsed() < STRANGER_EVERY) {
-                    tokio::time::sleep(STRANGER_EVERY - t.elapsed()).await;
+                if stranger_at.is_none() {
+                    let wait = last_stranger
+                        .map(|t| STRANGER_EVERY.saturating_sub(t.elapsed()))
+                        .unwrap_or_default();
+                    stranger_at = Some(tokio::time::Instant::now() + wait);
                 }
+            }
+            _ = due(stranger_at), if stranger_at.is_some() => {
+                stranger_at = None;
                 last_stranger = Some(Instant::now());
                 if let Err(e) = s.sync_inventory(false).await {
                     warn!(error = %e, "Reading the hub's device list for a new device failed");
                 }
             }
-            _ = poll.tick() => s.poll_all("hourly").await,
+            _ = poll.tick() => check_all(&s, "hourly"),
             _ = inv.tick() => {
                 s.registry().strangers.clear();
                 if let Err(e) = s.sync_inventory(false).await {
                     warn!(error = %e, "Reading the hub's device list failed");
                 }
             }
-            _ = s.poll_now.notified() => s.poll_all("asked").await,
+            _ = s.poll_now.notified() => check_all(&s, "asked"),
             _ = s.rescan.notified() => {
                 s.registry().strangers.clear();
                 if let Err(e) = s.sync_inventory(true).await {
@@ -960,11 +1134,14 @@ pub async fn poll_loop(s: Arc<Shared>) {
             _ = s.sweep.notified() => {
                 if last_sweep.is_some_and(|t| t.elapsed() < SWEEP_EVERY) {
                     debug!("The feed came back again; the last sweep was recent enough");
-                    continue;
+                } else if sweep_at.is_none() {
+                    sweep_at = Some(tokio::time::Instant::now() + SWEEP_SETTLE);
                 }
-                tokio::time::sleep(SWEEP_SETTLE).await;
+            }
+            _ = due(sweep_at), if sweep_at.is_some() => {
+                sweep_at = None;
                 last_sweep = Some(Instant::now());
-                s.poll_all("the event feed reconnected").await;
+                check_all(&s, "the event feed reconnected");
             }
         }
     }
@@ -975,6 +1152,7 @@ pub async fn watch_loop(s: Arc<Shared>) {
     loop {
         t.tick().await;
         s.check_silence().await;
+        s.check_feed_quiet(Utc::now());
     }
 }
 
@@ -1062,6 +1240,7 @@ pub fn status(s: &Shared) -> Value {
         "polling": polling,
         "silent_after_mins": s.opts.silent_after.num_minutes(),
         "devices": devices,
+        "not_bridged": reg.unsupported.values().map(|(name, ty)| json!({ "name": name, "yolink_type": ty })).collect::<Vec<_>>(),
     })
 }
 
@@ -1091,16 +1270,19 @@ mod tests {
         assert!(!is_echo("LeakSensor.Alert"));
         assert!(!is_echo("THSensor.Report"));
         assert!(!is_echo("Outlet.StatusChange"));
+        assert!(is_write("Outlet.setState"));
+        assert!(is_write("LockV2.setAttributes"));
+        assert!(!is_write("Outlet.getState"));
     }
 
     #[test]
     fn failures_have_kinds() {
         assert_eq!(
-            error_code("The hub couldn't reach it (000201) — out of range"),
+            error_code("The hub couldn't reach it (000201). It may be out of range"),
             "unreachable"
         );
         assert_eq!(
-            error_code("The hub is busy (020104) — too many"),
+            error_code("The hub is busy (020104): too many"),
             "rate_limited"
         );
         assert_eq!(
@@ -1167,6 +1349,65 @@ mod tests {
             s.registry().devices["aa00000000000001"].caps.temp_only,
             "the model now says it is a probe"
         );
+    }
+
+    fn plug() -> Value {
+        json!([{ "deviceId": "aa00000000000002", "token": "t", "name": "Humidifier", "type": "Outlet" }])
+    }
+
+    fn set_state(on: &str) -> YolinkReport {
+        YolinkReport {
+            device_id: "aa00000000000002".into(),
+            event: "Outlet.setState".into(),
+            time: None,
+            data: json!({ "state": on }),
+        }
+    }
+
+    /// A plug switched in the YoLink app comes as `Outlet.setState`, like
+    /// the echo of homeCore's own command. It is a change from outside, and
+    /// used to be dropped until the hourly check.
+    #[tokio::test]
+    async fn a_write_from_another_app_is_taken_and_our_echo_is_not() {
+        let s = over_fake_hub(vec![plug()]).await;
+        s.sync_inventory(false).await.unwrap();
+        s.on_report(set_state("open")).await;
+        assert_eq!(
+            s.registry().devices["aa00000000000002"].published.get("on"),
+            Some(&json!(true))
+        );
+        // homeCore just sent one: what the hub repeats now is its echo.
+        s.registry()
+            .devices
+            .get_mut("aa00000000000002")
+            .unwrap()
+            .last_command_at = Some(Utc::now());
+        s.on_report(set_state("closed")).await;
+        assert_eq!(
+            s.registry().devices["aa00000000000002"].published.get("on"),
+            Some(&json!(true)),
+            "our own echo is not news"
+        );
+    }
+
+    /// Connected with nothing arriving for hours (a wrong Network ID) is
+    /// said on the page, and cleared by the next report.
+    #[tokio::test]
+    async fn a_connected_feed_that_stays_quiet_is_said() {
+        let s = over_fake_hub(vec![plug()]).await;
+        s.sync_inventory(false).await.unwrap();
+        let start = Utc::now() - Span::hours(4);
+        {
+            let mut f = lock(&s.feed);
+            f.connected = true;
+            f.since = Some(start);
+        }
+        s.check_feed_quiet(start + Span::hours(2));
+        assert!(!s.notices.current().iter().any(|n| n.code == "feed_quiet"));
+        s.check_feed_quiet(Utc::now());
+        assert!(s.notices.current().iter().any(|n| n.code == "feed_quiet"));
+        s.on_report(set_state("open")).await;
+        assert!(!s.notices.current().iter().any(|n| n.code == "feed_quiet"));
     }
 
     /// core keeps `last_command_error` across a restart of the plugin. The

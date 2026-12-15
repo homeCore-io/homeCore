@@ -68,9 +68,32 @@ export const ALERT_RULES_HREF = '/settings/alerts';
 /** A reply that came back as data but says it failed. */
 export function failed(r) {
 	if (!r) return 'No answer';
-	if (!r.ok) return r.error;
+	if (!r.ok) return r.error || 'It failed';
 	if (r.data?.status === 'error') return r.data.error ?? 'It failed';
 	return '';
+}
+
+/**
+ * A command homeCore took can still fail at the hub. The plugin says so on
+ * the device: `last_command_error`, and `last_command_failed_at`, new for
+ * every failure, so the same error twice still shows twice. Call `sent()`
+ * when a command goes; `seen(attrs)` returns the error to show when a new
+ * failure arrives within 90 s of it, else ''.
+ */
+export function hubFailures() {
+	let sentAt = 0;
+	let lastAt;
+	return {
+		sent() {
+			sentAt = Date.now();
+		},
+		seen(a) {
+			const at = a?.last_command_failed_at ?? null;
+			const fresh = lastAt !== undefined && at && at !== lastAt && Date.now() - sentAt < 90000;
+			lastAt = at;
+			return fresh ? a.last_command_error || 'The hub refused it' : '';
+		}
+	};
 }
 
 // ---------------------------------------------------------------- units
@@ -111,7 +134,14 @@ export const isDoor = (d) => d?.device_type === 'contact_sensor';
 export const isRelay = (d) => d?.device_type === 'switch';
 export const isVibration = (d) => d?.device_type === 'vibration_sensor';
 /** A temperature probe — a freezer, a fridge — with no humidity. */
-export const isProbe = (d) => isTemp(d) && attrs(d).humidity === undefined && attrs(d).temperature !== undefined;
+export const isProbe = (d) => isTemp(d) && num(attrs(d).humidity) === undefined && num(attrs(d).temperature) !== undefined;
+
+/** A sensor's own limit in °C, or undefined when it has none. YoLink says
+ *  "no limit" as -1000 and 1000; homeCore now publishes null for those. */
+export const limitOf = (v) => {
+	const n = num(v);
+	return n === undefined || Math.abs(n) >= 999 ? undefined : n;
+};
 
 const watts = (w) => `${Math.round(w * 10) / 10} W`;
 
@@ -378,10 +408,10 @@ export const SIGNAL_WORDS = { good: 'Good', fair: 'Fair', poor: 'Poor', unknown:
 
 /** "Local hub YS1606 · live events · last event 2 min ago". */
 export function hubLine(status, now = Date.now()) {
-	if (!status?.configured) return 'Not set up yet — open Settings';
+	if (!status?.configured) return 'Not set up yet. Open Settings';
 	const model = (status.hub?.model ?? '').replace(/-.*$/, '');
 	const where = status.mode === 'cloud' ? 'YoLink cloud' : `Local hub${model ? ` ${model}` : ''}`;
-	const feed = status.feed?.connected ? 'live events' : 'live events are down — reconnecting';
+	const feed = status.feed?.connected ? 'live events' : 'live events are down, reconnecting';
 	const last = status.last_event_at ? `last event ${ago(status.last_event_at, now)}` : '';
 	return [where, feed, last].filter(Boolean).join(' · ');
 }

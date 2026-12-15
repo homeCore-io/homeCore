@@ -185,7 +185,7 @@ async fn run(
 
     let (Some(s), Some(ep), Some(tokens)) = (shared, ep, tokens) else {
         warn!(
-            "YoLink not configured yet — set cloud or local credentials, then restart. \
+            "YoLink not configured yet: set cloud or local credentials, then restart. \
              Serving the settings form meanwhile."
         );
         notices.raise(

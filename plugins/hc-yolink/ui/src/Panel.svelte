@@ -7,7 +7,7 @@
 
 <!-- A YoLink device's panel. A lock: Lock (its state, Lock / Unlock, door,
      battery, last problem, its own settings) and History. A temperature
-     sensor: "Tell me when" — homeCore alert rules — and how it reports. A
+     sensor: "Tell me when" (homeCore alert rules) and how it reports. A
      leak sensor: dry or wet, when it was last wet, how it reports, its own
      temperature, whether its probe works. -->
 <script>
@@ -15,7 +15,7 @@
 	import LeakView from './lib/LeakView.svelte';
 	import LockTab from './lib/LockTab.svelte';
 	import TempView from './lib/TempView.svelte';
-	import { adopt, becameTrue, historyFrom, isLeak, isLock, isTemp, statusOf } from './lib/yolink.js';
+	import { adopt, becameTrue, failed, historyFrom, isLeak, isLock, isTemp, listWords, statusOf } from './lib/yolink.js';
 
 	let { host: hc, deviceId } = $props();
 	const me = $host();
@@ -29,9 +29,12 @@
 	// How it reports, from the plugin's status.
 	let row = $state(null);
 	let status = $state(null);
+	let statusError = $state('');
 	async function readStatus() {
 		const r = await hc.query('status');
-		if (r.ok) {
+		// An error reply is said, never kept as the status.
+		statusError = failed(r);
+		if (!statusError) {
 			status = r.data;
 			row = statusOf(r.data, deviceId) ?? null;
 		}
@@ -46,16 +49,30 @@
 	// A lock's history: its lock events and its door, kept by homeCore, with
 	// who asked from the recent event log.
 	let history = $state(null);
+	let historyError = $state('');
 	let tick = $state(Date.now());
 	async function readHistory() {
+		let logError = '';
 		const [events, door, log] = await Promise.all([
 			hc.devices.history(deviceId, 'last_lock_event', { limit: 300 }),
 			hc.devices.history(deviceId, 'open', { limit: 300 }),
 			hc
 				.fetch(`/events?device_id=${encodeURIComponent(deviceId)}&type=device_state_changed&limit=300`)
-				.then((r) => (r.ok ? r.json() : []))
-				.catch(() => [])
+				.then((r) => {
+					if (!r.ok) throw new Error(`HTTP ${r.status}`);
+					return r.json();
+				})
+				.catch((e) => {
+					logError = `who asked (${e?.message || 'it failed'})`;
+					return [];
+				})
 		]);
+		const problems = [
+			events.ok ? '' : `the lock events (${events.error || 'it failed'})`,
+			door.ok ? '' : `the door (${door.error || 'it failed'})`,
+			logError
+		].filter(Boolean);
+		historyError = problems.length ? `Couldn’t read ${listWords(problems)}.` : '';
 		history = historyFrom({
 			lockEvents: events.ok ? events.data.map((x) => x.value) : [],
 			doorOpened: door.ok ? becameTrue(door.data) : [],
@@ -81,6 +98,7 @@
 
 {#if dev}
 	<div class="panel">
+		{#if statusError}<p class="err" role="alert">The plugin didn’t answer “status”: {statusError}.</p>{/if}
 		{#if lock}
 			<div class="seg" role="tablist" aria-label="Lock">
 				{#each TABS as [id, name] (id)}
@@ -90,6 +108,7 @@
 			{#if tab === 'lock'}
 				<LockTab {hc} {dev} {canRun} />
 			{:else}
+				{#if historyError}<p class="err" role="alert">{historyError}</p>{/if}
 				<History {history} {tick} />
 			{/if}
 		{:else if isLeak(dev)}
@@ -105,6 +124,11 @@
 		display: flex;
 		flex-direction: column;
 		gap: 18px;
+	}
+	.err {
+		margin: 0;
+		color: var(--alert);
+		font-size: 14px;
 	}
 	.seg {
 		display: flex;

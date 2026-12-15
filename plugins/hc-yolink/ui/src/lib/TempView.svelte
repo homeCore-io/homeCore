@@ -3,7 +3,7 @@
      themselves and can start automations — and how it reports. The sensor's
      own limits (set in the YoLink app) are shown, not changed. -->
 <script>
-	import { ago, ALERT_RULES_HREF, batteryLow, BATTERY_WORDS, quarters, quietAfter, SIGNAL_WORDS, temp, tempNumber, tempUnit, toCelsius } from './yolink.js';
+	import { ago, ALERT_RULES_HREF, batteryLow, BATTERY_WORDS, limitOf, num, quarters, quietAfter, SIGNAL_WORDS, temp, tempNumber, tempUnit, toCelsius } from './yolink.js';
 	import { build, channels, FOR_CHOICES, readRules, rulesFor, ruleName, saveRule } from './tell.js';
 
 	let { hc, dev, row = null, status = null } = $props();
@@ -91,14 +91,33 @@
 		if (mine.below || cold.on) await save('below');
 	};
 	const ruleNameShown = $derived(mine.above?.name ?? mine.below?.name ?? ruleName(label.replace(/ (temperature|temp sensor|temperature sensor)$/i, ''), 'above'));
-	const limits = $derived(a.temp_limit_low !== undefined && a.temp_limit_high !== undefined ? `${(void unitsTick, temp(hc, a.temp_limit_low))} to ${temp(hc, a.temp_limit_high)}` : '');
+	// Only the sides that are set: YoLink's "no limit" (±1000) is none.
+	const lo = $derived(limitOf(a.temp_limit_low));
+	const hi = $derived(limitOf(a.temp_limit_high));
+	const limits = $derived(
+		(void unitsTick,
+		lo !== undefined && hi !== undefined
+			? `${temp(hc, lo)} to ${temp(hc, hi)}`
+			: lo !== undefined
+				? `below ${temp(hc, lo)}`
+				: hi !== undefined
+					? `above ${temp(hc, hi)}`
+					: '')
+	);
+	const humidity = $derived(num(a.humidity));
+	// "Checked in 8 min ago" moves on while the panel is open.
+	let now = $state(Date.now());
+	$effect(() => {
+		const t = setInterval(() => (now = Date.now()), 30000);
+		return () => clearInterval(t);
+	});
 </script>
 
 <div class="view">
 	<div class="hero">
 		<span class="big hc-num" class:off>{off ? 'Not reporting' : (void unitsTick, temp(hc, a.temperature))}</span>
 		<span class="hc-quiet side"
-			>{a.humidity !== undefined ? `${Math.round(a.humidity)} % humidity` : 'A probe — temperature only'}{a.too_warm === true
+			>{humidity !== undefined ? `${Math.round(humidity)} % humidity` : 'A probe, temperature only'}{a.too_warm === true
 				? ' · above its own limit'
 				: a.too_cold === true
 					? ' · below its own limit'
@@ -125,7 +144,7 @@
 			>
 			<div class="line">
 				<span class="pad"></span><span>Tell</span><select bind:value={notify} disabled={!canEdit || saving} onchange={saveBoth}>
-					<option value="">No one — just show it</option>
+					<option value="">No one, just show it</option>
 					<option value="all">Every channel</option>
 					{#each chans as c (c)}<option value={c}>{c}</option>{/each}
 					{#if notify && notify !== 'all' && !chans.includes(notify)}<option value={notify}>{notify}</option>{/if}
@@ -156,7 +175,7 @@
 	<div class="tiles">
 		<div class="tile" class:warn={off}>
 			<span class="hc-label">Checked in</span>
-			<span class="v" class:bad={off}>{a.last_seen ? ago(a.last_seen) : '—'}</span>
+			<span class="v" class:bad={off}>{a.last_seen ? ago(a.last_seen, now) : '—'}</span>
 			{#if quietAfter(status)}<span class="hc-quiet small">offline after {quietAfter(status)} quiet</span>{/if}
 		</div>
 		<div class="tile">

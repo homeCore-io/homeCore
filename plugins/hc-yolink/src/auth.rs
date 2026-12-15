@@ -156,18 +156,16 @@ impl TokenManager {
         debug!(grant = grant[0].1, "Fetching a YoLink access token");
         let mut form: Vec<(&str, &str)> = vec![("client_id", &self.client_id)];
         form.extend_from_slice(grant);
-        let resp = self
+        let http = self
             .http
             .post(&self.token_url)
             .form(&form)
             .send()
             .await
-            .context("Token request failed")?
-            .error_for_status()
-            .context("Token endpoint returned error")?
-            .json::<TokenResponse>()
-            .await
-            .context("Token response parse failed")?;
+            .context("Token request failed")?;
+        let status = http.status();
+        let text = http.text().await.context("Token response unreadable")?;
+        let resp = token_reply(status, &text)?;
         let expires_at = Utc::now() + Duration::seconds(resp.expires_in as i64);
         info!(expires_at = %expires_at, "YoLink access token obtained");
         Ok(CachedToken {
@@ -175,5 +173,66 @@ impl TokenManager {
             refresh_token: resp.refresh_token.filter(|r| !r.is_empty()),
             expires_at,
         })
+    }
+}
+
+/// The token endpoint's answer, or why YoLink refused: its own code and words
+/// when it gave them (`{"code": "010102", …}` or OAuth's `error`), else the
+/// HTTP status and the start of the body. It used to say only "Token
+/// endpoint returned error", whatever the reason.
+fn token_reply(status: reqwest::StatusCode, text: &str) -> Result<TokenResponse> {
+    if status.is_success() {
+        if let Ok(t) = serde_json::from_str::<TokenResponse>(text) {
+            return Ok(t);
+        }
+    }
+    let v: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+    if let Some(code) = v["code"].as_str().filter(|c| *c != "000000") {
+        return Err(crate::yolink::types::ApiError {
+            code: code.to_string(),
+            desc: v["desc"].as_str().unwrap_or_default().to_string(),
+        })
+        .context("YoLink refused the sign-in");
+    }
+    let said = v["error_description"]
+        .as_str()
+        .or_else(|| v["error"].as_str())
+        .or_else(|| v["desc"].as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| text.chars().take(160).collect());
+    if status.is_success() {
+        anyhow::bail!("YoLink's sign-in answer had no token: {said}");
+    }
+    anyhow::bail!("YoLink refused the sign-in (HTTP {status}): {said}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::StatusCode;
+
+    #[test]
+    fn a_refused_sign_in_says_why() {
+        let e = token_reply(
+            StatusCode::OK,
+            r#"{"code":"010102","desc":"Invalid secret"}"#,
+        )
+        .err()
+        .unwrap();
+        assert!(format!("{e:#}").contains("010102"), "{e:#}");
+        assert!(
+            format!("{e:#}").contains("the Secret Key is invalid"),
+            "{e:#}"
+        );
+        let e = token_reply(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":"invalid_client","error_description":"Bad client credentials"}"#,
+        )
+        .err()
+        .unwrap();
+        assert!(e.to_string().contains("Bad client credentials"), "{e}");
+        assert!(e.to_string().contains("400"), "{e}");
+        let ok = token_reply(StatusCode::OK, r#"{"access_token":"a","expires_in":7200}"#).unwrap();
+        assert_eq!(ok.access_token, "a");
     }
 }
