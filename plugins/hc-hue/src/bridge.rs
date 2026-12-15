@@ -727,6 +727,11 @@ impl Bridge {
         mut unpair_rx: mpsc::Receiver<UnpairRequest>,
         mut stop_rx: mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<()> {
+        // Told to stop before the runtime could be aborted: read nothing,
+        // say nothing; the stop handler ends the process.
+        if crate::STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+            return std::future::pending().await;
+        }
         info!(bridges = self.apis.len(), "Hue bridge runtime started");
 
         let (event_tx, mut event_rx) = mpsc::channel::<EventstreamSignal>(128);
@@ -1250,8 +1255,15 @@ impl Bridge {
         ) {
             (Target::Bridge, PluginCommand::PairBridge) => {
                 // Pairing says how it goes on the bridge device, which would
-                // put a bridge that is not answering back online.
-                if bridge_down {
+                // put a bridge that is not answering back online. A bridge
+                // that answers but refuses the key (taken away in the Hue
+                // app) is the one pairing is for.
+                let key_refused = self
+                    .reachability
+                    .get(&bridge_id)
+                    .and_then(|r| r.as_deref())
+                    .is_some_and(|e| e.contains("401") || e.contains("403"));
+                if bridge_down && !key_refused {
                     return self.finish(device_id, "pair_bridge", down(), None).await;
                 }
                 self.spawn_device_pairing(device_id, &api).await;
@@ -1297,6 +1309,17 @@ impl Bridge {
                 let named = match (&target, scene_id) {
                     (_, Some(id)) => match self.registry.scene_on_bridge(&bridge_id, &id) {
                         Some(s) => Some(s),
+                        // Not read yet (just made in the Hue app): its own id
+                        // goes to the bridge, which says if it has it.
+                        None if !self.registry.scene_known_elsewhere(&bridge_id, &id) => {
+                            Some(crate::hue::registry::RegisteredScene {
+                                bridge_id: bridge_id.clone(),
+                                scene_rid: id,
+                                reports_status: false,
+                                smart: false,
+                                group_rid: None,
+                            })
+                        }
                         None => {
                             let r = Err(anyhow::anyhow!("that is not one of this bridge's scenes"));
                             return self.finish(device_id, "activate_scene", r, None).await;
@@ -1309,7 +1332,9 @@ impl Bridge {
                     }
                 };
                 if let (Target::Group(g), Some(s)) = (&target, &named) {
-                    if let (Some(room), Some(of)) = (&g.owner_rid, &s.group_rid) {
+                    let room_or_zone = matches!(g.kind.as_deref(), Some("room" | "zone"));
+                    if let (true, Some(room), Some(of)) = (room_or_zone, &g.owner_rid, &s.group_rid)
+                    {
                         if room != of {
                             let r = Err(anyhow::anyhow!("that scene is another room's"));
                             return self.finish(device_id, "activate_scene", r, None).await;
@@ -1626,6 +1651,8 @@ impl Bridge {
                     .cloned()
                 {
                     if let Err(e) = self.refresh(&api).await {
+                        // What the burst owed is still owed.
+                        self.refresh_owed.insert(bridge_id.to_string());
                         self.observe(device_id, "refresh_after_command", &Err(e))
                             .await;
                     }
@@ -2105,7 +2132,7 @@ impl Bridge {
         if err.contains("link button") {
             return Some("pairing_button_required");
         }
-        if err.contains("failed") || err.contains("request") {
+        if err.contains("failed") || err.contains("request") || err.contains("refused it") {
             return Some("execution_failed");
         }
 

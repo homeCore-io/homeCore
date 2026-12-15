@@ -166,7 +166,12 @@ pub async fn refresh_bridge_state(
         // and the partial put it back, two writes and two history rows per
         // lamp at every resync.
         let lamp_facets = if cfg.compact_motion_facets {
-            lamp_facets(&api.aux_devices(&resources), &light_owner_to_device)
+            let aux = api.aux_devices(&resources);
+            lamp_facets(
+                &aux,
+                &build_primary_aux_owner_map(&aux),
+                &light_owner_to_device,
+            )
         } else {
             HashMap::new()
         };
@@ -1763,6 +1768,7 @@ fn should_compact_to_primary_aux(resource_type: &str) -> bool {
 /// device id: the attributes a compacted `device_power` would publish.
 fn lamp_facets(
     aux_devices: &[HueAuxDevice],
+    primary_aux_owner_to_device: &HashMap<String, String>,
     light_owner_to_device: &HashMap<String, String>,
 ) -> HashMap<String, serde_json::Map<String, Value>> {
     let mut out: HashMap<String, serde_json::Map<String, Value>> = HashMap::new();
@@ -1770,7 +1776,13 @@ fn lamp_facets(
         .iter()
         .filter(|a| a.resource_type == "device_power")
     {
-        let Some(lamp) = light_owner_to_device.get(&aux.owner_rid) else {
+        // Where the compaction sends it: a sensor on the same device first.
+        let goes_to =
+            compact_publish_device_id(aux, primary_aux_owner_to_device, light_owner_to_device);
+        let Some(lamp) = light_owner_to_device
+            .get(&aux.owner_rid)
+            .filter(|lamp| **lamp == goes_to)
+        else {
             continue;
         };
         let mut state = translator::aux_state(aux);
@@ -2670,10 +2682,28 @@ mod tests {
             attributes: json!({ "battery_pct": 80, "battery_state": "normal" }),
         };
         let owners = HashMap::from([("dev-lamp".to_string(), "hue.b1_l1".to_string())]);
-        let facets = lamp_facets(&[power], &owners);
+        let facets = lamp_facets(&[power], &HashMap::new(), &owners);
         let lamp = &facets["hue.b1_l1"];
         assert_eq!(lamp["battery_pct"], 80);
         assert!(!lamp.contains_key("resource_type"), "metadata stripped");
+    }
+
+    /// A device with a sensor and a lamp: its battery is the sensor's.
+    #[test]
+    fn a_battery_beside_a_sensor_stays_the_sensors() {
+        let power = HueAuxDevice {
+            bridge_id: "b1".to_string(),
+            area: None,
+            owner_rid: "dev-both".to_string(),
+            resource_type: "device_power".to_string(),
+            resource_id: "p1".to_string(),
+            device_id: "hue.b1_p1".to_string(),
+            name: "Both".to_string(),
+            attributes: json!({ "battery_pct": 80 }),
+        };
+        let primary = HashMap::from([("dev-both".to_string(), "hue.b1_m1".to_string())]);
+        let lamps = HashMap::from([("dev-both".to_string(), "hue.b1_l1".to_string())]);
+        assert!(lamp_facets(&[power], &primary, &lamps).is_empty());
     }
 
     /// A plain colour on a gradient strip ends the gradient: its points go,

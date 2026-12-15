@@ -34,6 +34,8 @@ pub struct RegisteredGroup {
     pub group_rid: String,
     /// The room or zone it is the grouped light of.
     pub owner_rid: Option<String>,
+    /// `room`, `zone`, or the bridge's whole home.
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -372,6 +374,7 @@ impl HueRegistry {
                 bridge_id: group.bridge_id.clone(),
                 group_rid: group.resource_id.clone(),
                 owner_rid: group.owner_rid.clone(),
+                kind: group.group_kind.clone(),
             },
         );
         !existed || self.republishing
@@ -458,6 +461,13 @@ impl HueRegistry {
             })
             .filter(|s| s.bridge_id.eq_ignore_ascii_case(bridge_id))
             .cloned()
+    }
+
+    /// Whether another bridge has a scene by this id.
+    pub fn scene_known_elsewhere(&self, bridge_id: &str, id: &str) -> bool {
+        self.scenes_by_device_id.iter().any(|(d, s)| {
+            (d == id || s.scene_rid == id) && !s.bridge_id.eq_ignore_ascii_case(bridge_id)
+        })
     }
 
     pub fn scene_count(&self) -> usize {

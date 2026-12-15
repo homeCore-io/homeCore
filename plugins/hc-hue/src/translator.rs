@@ -910,7 +910,8 @@ pub fn grouped_light_capabilities() -> Value {
     json!({
         "on": { "type": "boolean" },
         "brightness_pct": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
-        "brightness_step": { "type": "number", "minimum": -100.0, "maximum": 100.0 }
+        "brightness_step": { "type": "number", "minimum": -100.0, "maximum": 100.0 },
+        "transition_ms": { "type": "integer", "minimum": 0 }
     })
 }
 
