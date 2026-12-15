@@ -350,6 +350,9 @@ pub async fn refresh_bridge_state(
         let mut aux_published_attrs: HashMap<String, serde_json::Map<String, Value>> =
             HashMap::new();
         let mut registered_publish_ids: HashSet<String> = HashSet::new();
+        // Devices whose `enabled` comes from a sensor of their own, which takes
+        // it back; a room's grouped motion reports one but refuses the write.
+        let mut enabled_writable: HashSet<String> = HashSet::new();
         let mut full_state_published_ids: HashSet<String> = HashSet::new();
         let mut full_states: Vec<(String, Value)> = Vec::new();
         let mut availability: HashMap<String, bool> = HashMap::new();
@@ -449,6 +452,9 @@ pub async fn refresh_bridge_state(
             // What this device ends up reporting, however many Hue
             // resources compacted onto it — the schema is derived from it
             // once the loop has seen them all.
+            if !aux.resource_type.starts_with("grouped_") && state.get("enabled").is_some() {
+                enabled_writable.insert(publish_device_id.clone());
+            }
             if let Some(obj) = state.as_object() {
                 let entry = aux_published_attrs
                     .entry(publish_device_id.clone())
@@ -548,7 +554,12 @@ pub async fn refresh_bridge_state(
             if !registry.aux_schema_changed(device_id, &names) {
                 continue;
             }
-            let schema = crate::aux_schema::schema_for_state(attrs);
+            let mut schema = crate::aux_schema::schema_for_state(attrs);
+            if !enabled_writable.contains(device_id) {
+                if let Some(a) = schema.attributes.get_mut("enabled") {
+                    a.writable = false;
+                }
+            }
             if let Err(e) = publisher.register_device_schema(device_id, &schema).await {
                 warn!(device_id = %device_id, error = %e, "Failed to publish aux schema");
             }
@@ -761,7 +772,6 @@ const IGNORED_EVENT_TYPES: &[&str] = &[
     "convenience_area_motion",
     "security_area_motion",
     "camera_motion",
-    "tamper",
     "bridge",
 ];
 
@@ -1190,9 +1200,6 @@ async fn apply_event_item(
                     {
                         patch.insert("open".to_string(), json!(open_from_contact_report(v)));
                     }
-                    if let Some(v) = item.get("tampered").and_then(|v| v.as_bool()) {
-                        patch.insert("tampered".to_string(), json!(v));
-                    }
                     if let Some(v) = item.get("enabled").and_then(|v| v.as_bool()) {
                         patch.insert("enabled".to_string(), json!(v));
                     }
@@ -1243,6 +1250,12 @@ async fn apply_event_item(
                 alerts_stale = true;
             }
             "device_software_update" => {
+                saw_known_type = true;
+                alerts_stale = true;
+            }
+            // A contact sensor's `tampered` comes from its device's `tamper`
+            // resource, which a read puts together; they are rare.
+            "tamper" => {
                 saw_known_type = true;
                 alerts_stale = true;
             }
@@ -1542,13 +1555,7 @@ fn insert_motion_patch(attrs: &mut serde_json::Map<String, Value>, item: &Value)
     {
         attrs.insert("motion".to_string(), json!(v));
     }
-    // CLIP v2 nests it beside `motion`; older firmware put it on top.
-    if let Some(v) = item
-        .get("motion")
-        .and_then(|m| m.get("motion_valid"))
-        .or_else(|| item.get("motion_valid"))
-        .and_then(|v| v.as_bool())
-    {
+    if let Some(v) = crate::hue::api::motion_valid(item) {
         attrs.insert("motion_valid".to_string(), json!(v));
     }
     if let Some(v) = item.get("enabled").and_then(|v| v.as_bool()) {
