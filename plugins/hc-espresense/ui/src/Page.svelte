@@ -1,9 +1,10 @@
 <svelte:options customElement={{ tag: 'hc-espresense-page', props: { host: { type: 'Object' } } }} />
 
 <!-- ESPresense's plugin page: where everyone is; each room's people, who has
-     it, and the scenes that follow them; the people tracked; the nodes, with
-     enrolling and their settings; the Bluetooth devices seen nearby; and, for
-     admins, the logins nodes sign in to homeCore's broker with. -->
+     it, and the scenes that follow them; the times of day; the people
+     tracked; the nodes, with enrolling and their settings; for admins, the
+     logins nodes sign in to homeCore's broker with; and the Bluetooth
+     devices seen nearby. -->
 <script>
 	import { untrack } from 'svelte';
 	import { DAYS, KEEP, STARTER_PERIODS, anyScene, cellOf, dayWords, periodId, periodWords, periodsProblem, withCell, adopt, ago, bySection, calibrationFrom, distance, failed, loginUser, move, nodeAfter, roomsMatching, rulesWords, sceneList, settingsChanges, settingsDraft, setupOf, signalsFor, toSend, unrank, uptime } from './lib/espresense.js';
@@ -879,31 +880,6 @@
 			{/if}
 		</section>
 
-		<!-- Seen nearby -->
-		<section>
-			<h2 class="hc-head">Seen nearby</h2>
-			{#if !nearby.length}
-				<p class="hc-quiet">Nothing untracked heard in the last ten minutes.</p>
-			{:else}
-				<table class="hc-table">
-					<thead><tr><th>Device</th><th>Nearest</th><th>Distance</th><th>Heard</th><th></th></tr></thead>
-					<tbody>
-						{#each nearby as d (d.id)}
-							<tr>
-								<td>{d.name ?? d.kind}<div class="hc-quiet small">{d.id}</div></td>
-								<td>{roomName(d.room)}</td>
-								<td class="hc-num">{distance(d.distance_m)}</td>
-								<td>{ago(d.last_seen, now)}</td>
-								<td class="actions">
-									{#if canAct}<button class="hc-pill" disabled={busy === 'track'} onclick={() => act('track', 'track', { id: d.id }, 'Tracked.')}>Track</button>{/if}
-								</td>
-							</tr>
-						{/each}
-					</tbody>
-				</table>
-			{/if}
-		</section>
-
 		<!-- Node logins -->
 		{#if admin}
 			<section>
@@ -956,6 +932,31 @@
 				{/if}
 			</section>
 		{/if}
+
+		<!-- Seen nearby -->
+		<section>
+			<h2 class="hc-head">Seen nearby</h2>
+			{#if !nearby.length}
+				<p class="hc-quiet">Nothing untracked heard in the last ten minutes.</p>
+			{:else}
+				<table class="hc-table">
+					<thead><tr><th>Device</th><th>Nearest</th><th>Distance</th><th>Heard</th><th></th></tr></thead>
+					<tbody>
+						{#each nearby as d (d.id)}
+							<tr>
+								<td>{d.name ?? d.kind}<div class="hc-quiet small">{d.id}</div></td>
+								<td>{roomName(d.room)}</td>
+								<td class="hc-num">{distance(d.distance_m)}</td>
+								<td>{ago(d.last_seen, now)}</td>
+								<td class="actions">
+									{#if canAct}<button class="hc-pill" disabled={busy === 'track'} onclick={() => act('track', 'track', { id: d.id }, 'Tracked.')}>Track</button>{/if}
+								</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			{/if}
+		</section>
 	{/if}
 </div>
 
