@@ -48,7 +48,12 @@ jobs:
           done
           echo "CTX=$ctx" >> "$GITHUB_ENV"
 
+      # Docker's own build engine on the runner: the default (docker-container)
+      # pulls moby/buildkit from Docker Hub, which has no copy on GitHub's
+      # registry and limits anonymous pulls. Builds here are amd64 only.
       - uses: docker/setup-buildx-action@v4
+        with:
+          driver: docker
 
       - name: Build (not pushed)
         uses: docker/build-push-action@v7
@@ -68,7 +73,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Docker's own build engine on the runner: the default (docker-container)
+      # pulls moby/buildkit from Docker Hub, which has no copy on GitHub's
+      # registry and limits anonymous pulls. Builds here are amd64 only.
       - uses: docker/setup-buildx-action@v4
+        with:
+          driver: docker
 
       - name: Build (not pushed)
         id: build
