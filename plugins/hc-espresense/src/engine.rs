@@ -63,6 +63,11 @@ pub enum Input {
         reply: oneshot::Sender<Value>,
     },
     Tick,
+    /// Send an enrolled device's config again, for the nodes (the one that
+    /// paired it among them) that didn't take it the first time.
+    ResendConfig {
+        id: String,
+    },
     /// Another device's state, followed: homeCore's modes (and the day
     /// mode's sun times).
     DeviceState {
@@ -206,6 +211,9 @@ pub struct Engine {
     broker_port: u16,
 }
 
+/// How long after an enrollment its config is sent again.
+const RESEND_SECS: u64 = 10;
+
 /// homeCore's day mode: it says today's sunrise and sunset.
 const DAY_MODE: &str = "core.mode_day";
 
@@ -345,6 +353,7 @@ impl Engine {
                     let _ = reply.send(answer);
                 }
                 Input::Tick => self.on_tick(now).await,
+                Input::ResendConfig { id } => self.resend_config(&id).await,
                 Input::DeviceState { id, state } => self.on_device_state(&id, &state),
                 Input::Settled {
                     room,
@@ -482,6 +491,15 @@ impl Engine {
                             "id": id, "name": name, "room": room, "at": iso(now), "known": known,
                         }));
                         self.enrolling = None;
+                        // The node that paired it doesn't always take the
+                        // config it sent itself until it reconnects: send
+                        // it again once the pairing is over.
+                        let tx = self.tx.clone();
+                        let resend = id.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_secs(RESEND_SECS)).await;
+                            let _ = tx.send(Input::ResendConfig { id: resend }).await;
+                        });
                         // Enrolling it is asking for it to be tracked.
                         if self.doc.ignored.remove(&id) {
                             let _ = self.save();
@@ -939,6 +957,32 @@ impl Engine {
             {
                 warn!(id, error = %e, "Could not put back a device config");
             }
+        }
+    }
+
+    /// An enrolled device's config, sent again as it was last heard.
+    async fn resend_config(&mut self, id: &str) {
+        let Some(config) = self.configs.get(id).cloned() else {
+            return;
+        };
+        if !espresense::topic_safe(id) {
+            return;
+        }
+        info!(
+            id,
+            "Sending the enrolled device's config again, for every node"
+        );
+        self.own_configs.insert(id.to_string(), Utc::now());
+        if let Err(e) = self
+            .publisher
+            .publish_topic(
+                &espresense::config_topic(id),
+                config.to_string().as_bytes(),
+                true,
+            )
+            .await
+        {
+            warn!(id, error = %e, "Could not send the enrolled device's config again; restart the node that paired it if it doesn't find the device");
         }
     }
 
