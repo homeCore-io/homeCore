@@ -202,6 +202,8 @@ pub struct Engine {
     modes_on: HashSet<String>,
     /// Devices whose state this plugin follows.
     followed: HashSet<String>,
+    /// The broker port this plugin signs in on: what a node is told to use.
+    broker_port: u16,
 }
 
 /// homeCore's day mode: it says today's sunrise and sunset.
@@ -292,7 +294,14 @@ impl Engine {
             sun: None,
             modes_on: HashSet::new(),
             followed: HashSet::new(),
+            broker_port: 1883,
         }
+    }
+
+    /// The broker port the plugin signs in on, for the page's node setup.
+    pub fn with_broker_port(mut self, port: u16) -> Self {
+        self.broker_port = port;
+        self
     }
 
     pub async fn run(mut self, mut rx: mpsc::Receiver<Input>) {
@@ -1891,6 +1900,7 @@ impl Engine {
             "nearby": nearby,
             "ignored": self.doc.ignored,
             "last_enrolled": self.last_enrolled,
+            "broker_port": self.broker_port,
             "periods": self.doc.periods,
             "period": self.period,
             "sun": self.sun.map(|s| json!({ "rise": s.rise.format("%H:%M").to_string(), "set": s.set.format("%H:%M").to_string() })),

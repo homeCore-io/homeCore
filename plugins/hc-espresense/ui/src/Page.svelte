@@ -316,6 +316,33 @@
 	});
 	let newLoginRoom = $state('');
 	let made = $state(null);
+	// Which of the made login's values was just copied, for a moment.
+	let copied = $state('');
+	async function copy(what, text) {
+		try {
+			// The clipboard API needs https; homeCore is often plain http on
+			// the home network, where only the older copy command works.
+			if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(text);
+			else {
+				const area = document.createElement('textarea');
+				area.value = text;
+				area.setAttribute('readonly', '');
+				area.style.position = 'fixed';
+				area.style.opacity = '0';
+				document.body.appendChild(area);
+				area.select();
+				const ok = document.execCommand('copy');
+				area.remove();
+				if (!ok) throw new Error('refused');
+			}
+			copied = what;
+			setTimeout(() => {
+				if (copied === what) copied = '';
+			}, 2000);
+		} catch {
+			problem = 'The browser wouldn’t copy it. Select the text and copy it instead.';
+		}
+	}
 	async function makeLogin() {
 		const user = loginUser(newLoginRoom);
 		if (!user) return;
@@ -883,7 +910,7 @@
 				<h2 class="hc-head">Set up a node</h2>
 				<p class="hc-quiet">
 					Flash ESPresense onto an ESP32 from espresense.com, join it to your Wi-Fi, and open its page. Under MQTT give
-					it the address of the computer homeCore runs on ({brokerHost}), homeCore’s MQTT port (1883 unless it was changed) and a login made here; under Room, the room it is in. Each
+					it the address of the computer homeCore runs on ({brokerHost}), homeCore’s MQTT port ({status?.broker_port ?? 1883}) and a login made here; under Room, the room it is in. Each
 					node gets its own login. There is no topic to set, as ESPresense always uses its own. Turn off Home Assistant
 					discovery: homeCore doesn’t read it.
 				</p>
@@ -893,10 +920,18 @@
 				{#if loginsError}<p class="bad">{loginsError}</p>{/if}
 				{#if made}
 					<div class="hc-card made" role="status">
-						<p>Login <strong>{made.user}</strong> made. Its password is shown this once:</p>
-						<code>{made.password}</code>
-						<button class="hc-pill" onclick={() => navigator.clipboard?.writeText(made.password)}>Copy</button>
-						<button class="hc-pill" onclick={() => (made = null)}>Done</button>
+						<p>Login made. Enter these under MQTT on the node’s page. <strong>The password is shown only this once.</strong></p>
+						<dl class="creds">
+							{#each [['server', 'Server', brokerHost], ['port', 'Port', String(status?.broker_port ?? 1883)], ['user', 'Username', made.user], ['password', 'Password', made.password]] as [key, label, value] (key)}
+								<dt>{label}</dt>
+								<dd>
+									<code class="value">{value}</code>
+									<button class="hc-pill" aria-label="Copy the {label.toLowerCase()}" onclick={() => copy(key, value)}>{copied === key ? 'Copied' : 'Copy'}</button>
+								</dd>
+							{/each}
+						</dl>
+						<p class="hc-quiet small">These are the server and port this page and the plugin use. A node on another network may need different ones.</p>
+						<div class="hc-row"><button class="hc-pill" onclick={() => (made = null)}>Done, I’ve entered it</button></div>
 					</div>
 				{/if}
 				<div class="hc-row wrap">
@@ -1078,11 +1113,40 @@
 	.warn {
 		color: var(--hc-warn, #b26a00);
 	}
-	.made code {
-		display: block;
-		font-size: 1.1em;
-		padding: 0.4rem 0;
+	.made {
+		display: grid;
+		gap: 0.6rem;
+	}
+	.made p {
+		margin: 0;
+	}
+	.creds {
+		display: grid;
+		grid-template-columns: max-content 1fr;
+		gap: 0.5rem 1rem;
+		align-items: center;
+		margin: 0;
+	}
+	.creds dt {
+		font-weight: 600;
+	}
+	.creds dd {
+		display: flex;
+		gap: 0.5rem;
+		align-items: center;
+		margin: 0;
+		min-width: 0;
+	}
+	.creds .value {
+		flex: 1;
+		min-width: 0;
+		font-size: 1.05em;
+		padding: 0.35rem 0.6rem;
+		border: 1px solid var(--hc-border, rgba(127, 127, 127, 0.35));
+		border-radius: 6px;
+		background: var(--hc-surface-2, rgba(127, 127, 127, 0.08));
 		user-select: all;
+		overflow-wrap: anywhere;
 	}
 	.calib p {
 		margin: 0 0 0.4rem;
