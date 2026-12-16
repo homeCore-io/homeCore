@@ -6050,12 +6050,37 @@ pub async fn install_plugin(
             .into_response();
     };
 
+    // Which plugin owns each MQTT topic branch outside homecore/ now, as the
+    // broker sees it: homecore.toml's plugins first, then the installed ones.
+    let branch_owners = {
+        let records = mp.records();
+        crate::topic_access::branch_owners(
+            ctx.listed_topics
+                .iter()
+                .map(|(id, t)| (id.as_str(), t.as_slice()))
+                .chain(records.iter().map(|r| (r.id.as_str(), r.topics.as_slice()))),
+        )
+    };
+
     // Unpack + copy + write config off the async runtime.
     let ctx_inner = (*ctx).clone();
     let origin_inner = origin.clone();
     let result = tokio::task::spawn_blocking(move || {
         let admit = |m: &crate::plugin_install::PluginManifest| -> anyhow::Result<String> {
-            choose(&m.id, m.single_instance || listed_single, &origin_inner)
+            // A package that owns a topic branch runs once: one owner each.
+            let single = m.single_instance || listed_single || !m.topics.is_empty();
+            let id = choose(&m.id, single, &origin_inner)?;
+            if let Some((b, other)) = m
+                .topics
+                .iter()
+                .find_map(|b| branch_owners.get(b).filter(|o| **o != id).map(|o| (b, o)))
+            {
+                anyhow::bail!(
+                    "this plugin uses the MQTT topics {b}/, which {other} already has; \
+                     remove that plugin first"
+                );
+            }
+            Ok(id)
         };
         crate::plugin_install::install_from_archive(
             std::path::Path::new(&archive_path),
@@ -11332,12 +11357,21 @@ fn with_health(s: &AppState, plugin_id: &str, mut v: serde_json::Value) -> serde
 /// `instance` on a plugin (core 0.1.133): who sent its latest heartbeat and
 /// how its connection has gone (`instance_id`, `pid`, `connects`, `replaced`,
 /// `dropped_commands`, `diagnostics`, each only when the plugin sends it), and
-/// every copy heard from in the last 10 minutes, under `copies`.
+/// every copy heard from in the last 10 minutes, under `copies`; and
+/// (core 0.3.11) the instance ids of those running at the same time, under
+/// `together`: empty unless two or more overlap. A restart's old copy is in
+/// `copies` for a while but never in `together`.
 pub(crate) fn instance_json(i: &hc_core::plugin_identity::Instances) -> serde_json::Value {
     let mut v = json!(i.latest);
     if let Some(o) = v.as_object_mut() {
         o.insert("last_heartbeat_at".into(), json!(i.last_heartbeat));
         o.insert("copies".into(), json!(i.seen.values().collect::<Vec<_>>()));
+        let together: Vec<&str> = i
+            .running_together(chrono::Utc::now())
+            .iter()
+            .map(|s| s.instance_id.as_str())
+            .collect();
+        o.insert("together".into(), json!(together));
     }
     v
 }
@@ -11368,6 +11402,7 @@ mod instance_tests {
         assert_eq!(v["diagnostics"]["event_stream"], "up");
         assert_eq!(v["copies"][0]["instance_id"], "a1b2");
         assert_eq!(v["copies"][0]["pid"], 42);
+        assert_eq!(v["together"], json!([]));
         assert!(v["last_heartbeat_at"].is_string());
         // An old plugin's heartbeat: no fields, nothing invented.
         let mut old = hc_core::plugin_identity::Instances::default();
@@ -11375,6 +11410,31 @@ mod instance_tests {
         let v = instance_json(&old);
         assert!(v.get("instance_id").is_none());
         assert_eq!(v["copies"], json!([]));
+    }
+
+    /// A restart: the old copy stops before the new one starts. Both are
+    /// copies heard lately, but they never ran together.
+    #[test]
+    fn a_restart_is_not_two_copies_running_together() {
+        let mut i = hc_core::plugin_identity::Instances::default();
+        let beat = |id: &str| hc_types::plugin_instance::PluginInstance {
+            instance_id: Some(id.into()),
+            ..Default::default()
+        };
+        let now = chrono::Utc::now();
+        let t = |s: i64| now - chrono::Duration::seconds(s);
+        i.beat(&beat("old"), t(120));
+        i.beat(&beat("old"), t(90));
+        i.beat(&beat("new"), t(60));
+        i.beat(&beat("new"), t(30));
+        i.beat(&beat("new"), now);
+        let v = instance_json(&i);
+        assert_eq!(v["copies"].as_array().unwrap().len(), 2);
+        assert_eq!(v["together"], json!([]));
+        // Both beating through the same stretch: running together.
+        i.beat(&beat("old"), now);
+        let v = instance_json(&i);
+        assert_eq!(v["together"].as_array().unwrap().len(), 2);
     }
 }
 
@@ -11667,6 +11727,7 @@ mod install_tests {
             config_plugins_dir,
             broker_host: "127.0.0.1".into(),
             broker_port: 1883,
+            listed_topics: Vec::new(),
         }))
     }
 
@@ -11726,6 +11787,45 @@ mod install_tests {
             assert_ne!(ab["installed"], bb["installed"], "round {round}: {ab} {bb}");
             assert_eq!(s.managed_plugins.as_ref().unwrap().records().len(), 3);
         }
+    }
+
+    /// A package whose topic branch a plugin in homecore.toml already has
+    /// is refused, as the broker would never give it the branch.
+    #[tokio::test]
+    async fn a_branch_listed_in_homecore_toml_is_not_given_to_an_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("plugin.toml"),
+            "id = \"plugin.esp\"\nname = \"Esp\"\nversion = \"1.0.0\"\nbinary = \"hc-esp\"\ntopics = [\"espresense\"]\n",
+        )
+        .unwrap();
+        std::fs::write(src.join("hc-esp"), b"binary").unwrap();
+        let archive = dir.path().join("esp.tar.zst");
+        let f = std::fs::File::create(&archive).unwrap();
+        let mut tar = tar::Builder::new(zstd::stream::write::Encoder::new(f, 0).unwrap());
+        for name in ["plugin.toml", "hc-esp"] {
+            tar.append_path_with_name(src.join(name), name).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+        let path = archive.to_string_lossy().into_owned();
+
+        let root = dir.path().join("home");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut s = state(&root).await;
+        let mut ctx = (**s.plugin_install.as_ref().unwrap()).clone();
+        ctx.listed_topics = vec![("plugin.by-hand".into(), vec!["espresense".into()])];
+        s.plugin_install = Some(Arc::new(ctx));
+        let (st, body) = install(&s, json!({ "path": path })).await;
+        assert_ne!(st, StatusCode::OK, "{body}");
+        assert!(body.to_string().contains("plugin.by-hand"), "{body}");
+
+        let root = dir.path().join("home-2");
+        std::fs::create_dir_all(&root).unwrap();
+        let s = state(&root).await;
+        let (st, body) = install(&s, json!({ "path": path })).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
     }
 }
 

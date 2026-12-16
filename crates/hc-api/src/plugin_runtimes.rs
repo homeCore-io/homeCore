@@ -162,11 +162,38 @@ pub struct BrokerLogins {
     pub config_plugins_dir: PathBuf,
     /// Plugins listed in `homecore.toml` with their own config path.
     pub listed: Vec<(String, PathBuf)>,
+    /// Topic branches outside `homecore/` that plugins listed in
+    /// homecore.toml own (`[[plugins]] topics`).
+    pub listed_topics: Vec<(String, Vec<String>)>,
     /// Devices that log in themselves (Settings › Devices over MQTT).
     pub devices: Option<Arc<crate::mqtt_logins::DeviceLogins>>,
 }
 
 impl BrokerLogins {
+    /// Which plugin owns each topic branch outside `homecore/`: those listed
+    /// in homecore.toml first, then the installed ones (their records, which
+    /// core writes). Read again each time: installs come and go.
+    pub fn branch_owners(&self) -> std::collections::BTreeMap<String, String> {
+        let store =
+            crate::managed_plugins::ManagedPluginStore::load(self.config_plugins_dir.clone());
+        let records = store.records();
+        crate::topic_access::branch_owners(
+            self.listed_topics
+                .iter()
+                .map(|(id, t)| (id.as_str(), t.as_slice()))
+                .chain(records.iter().map(|r| (r.id.as_str(), r.topics.as_slice()))),
+        )
+    }
+
+    /// The branches `id` owns.
+    pub fn branches_of(&self, id: &str) -> Vec<String> {
+        self.branch_owners()
+            .into_iter()
+            .filter(|(_, o)| o == id)
+            .map(|(b, _)| b)
+            .collect()
+    }
+
     /// A login by its user and password, with the client id it connects as
     /// taken to be the user's.
     pub fn accepts(&self, user: &str, pass: &str) -> bool {
@@ -389,6 +416,7 @@ mod tests {
     fn logins(dir: &Path) -> BrokerLogins {
         let db = Arc::new(redb::Database::create(dir.join("t.redb")).unwrap());
         BrokerLogins {
+            listed_topics: Vec::new(),
             runtimes: Arc::new(hc_state::PluginRuntimeStore::new(db).unwrap()),
             config_plugins_dir: dir.join("plugins"),
             listed: vec![("plugin.listed".into(), dir.join("listed.toml"))],

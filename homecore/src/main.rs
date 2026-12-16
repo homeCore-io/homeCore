@@ -193,6 +193,7 @@ fn build_effective_plugins(
             binary: rec.binary,
             config: rec.config,
             enabled: rec.enabled,
+            topics: rec.topics,
         };
         // Resolve any relative record paths against base_dir exactly as static
         // plugins are (absolute paths pass through), so activation doesn't depend
@@ -981,12 +982,26 @@ async fn main() -> Result<()> {
             info!(?removed, "Managed store: suppressing uninstalled plugin(s)");
         }
     }
+    // Branches declared in homecore.toml for plugins that aren't installed
+    // packages; an installed one's record says its branches, live.
+    let listed_topics: Vec<(String, Vec<String>)> = {
+        let removed = managed_plugins.removed_ids();
+        let records = managed_plugins.records();
+        config
+            .plugins
+            .iter()
+            .filter(|p| !p.topics.is_empty())
+            .filter(|p| !removed.contains(&p.id) && !records.iter().any(|r| r.id == p.id))
+            .map(|p| (p.id.clone(), p.topics.clone()))
+            .collect()
+    };
     config.plugins = build_effective_plugins(&config.plugins, &managed_plugins, &base_dir);
 
     // Absolute install root, so an installed plugin's recorded binary/config
     // paths work regardless of the process CWD (dynamic spawn + next boot).
     let install_base = base_dir.canonicalize().unwrap_or_else(|_| base_dir.clone());
     let _ = live_logins.set(hc_api::plugin_runtimes::BrokerLogins {
+        listed_topics: listed_topics.clone(),
         runtimes: store.plugin_runtimes(),
         devices: Some(Arc::clone(&device_logins)),
         config_plugins_dir: install_base.join("config").join("plugins"),
@@ -1499,6 +1514,7 @@ async fn main() -> Result<()> {
             config.broker.host.clone()
         },
         broker_port: mqtt_port,
+        listed_topics,
     }))
     .with_plugin_runtimes(config.plugin_runtimes.clone())
     .with_mqtt_takeover(mqtt_cfg.clone())

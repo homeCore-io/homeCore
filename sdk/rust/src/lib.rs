@@ -1057,6 +1057,40 @@ impl DevicePublisher {
         Ok(())
     }
 
+    /// Subscribe to a topic filter outside `homecore/`, in a branch this
+    /// plugin owns (its package's `topics`, e.g. `espresense/#`): for devices
+    /// that speak only their own MQTT topics. Messages go to
+    /// [`ManagementHandle::with_message_handler`]. Tracked, so a reconnect
+    /// restores it. The broker refuses a branch the plugin doesn't own.
+    pub async fn subscribe_topic(&self, filter: &str) -> Result<()> {
+        if filter.starts_with("homecore/") || filter.starts_with(['#', '+']) {
+            anyhow::bail!("subscribe_topic is for a branch outside homecore/, not {filter}");
+        }
+        self.telemetry
+            .subscriptions
+            .subscribe(&self.client, filter, QoS::AtLeastOnce)
+            .await
+            .context("DevicePublisher::subscribe_topic failed")?;
+        self.subscriptions
+            .lock()
+            .unwrap()
+            .insert(filter.to_string());
+        Ok(())
+    }
+
+    /// Publish to a topic outside `homecore/`, in a branch this plugin owns
+    /// (an ESPresense node's `espresense/rooms/<room>/restart/set`). QoS 1.
+    pub async fn publish_topic(&self, topic: &str, payload: &[u8], retain: bool) -> Result<()> {
+        if topic.starts_with("homecore/") || topic.contains(['#', '+']) {
+            anyhow::bail!("publish_topic is for a topic outside homecore/, not {topic}");
+        }
+        self.client
+            .publish(topic, QoS::AtLeastOnce, retain, payload.to_vec())
+            .await
+            .context("DevicePublisher::publish_topic failed")?;
+        Ok(())
+    }
+
     /// Subscribe to whether a device this plugin does **not** own is online
     /// (`homecore/devices/<instance>/<local>/availability`, retained). Messages go to
     /// [`ManagementHandle::with_availability_handler`]. Tracked, so a
@@ -1152,6 +1186,9 @@ const BUILT_IN_ACTIONS: &[&str] = &[
     "upload_chunk",
 ];
 
+/// What [`ManagementHandle::with_message_handler`] is given: topic, payload, retained.
+type MessageHandler = Arc<dyn Fn(String, Vec<u8>, bool) + Send + Sync>;
+
 /// Handle returned by [`PluginClient::enable_management`].
 ///
 /// Pass this to [`PluginClient::run_managed`] to automatically handle
@@ -1195,6 +1232,10 @@ pub struct ManagementHandle {
     /// message on a topic subscribed with `subscribe_availability`. Set via
     /// [`ManagementHandle::with_availability_handler`].
     availability_handler: Option<Arc<dyn Fn(String, bool) + Send + Sync>>,
+    /// Callback invoked with `(topic, payload, retained)` for every message
+    /// outside `homecore/` (subscribed with `subscribe_topic`). Set via
+    /// [`ManagementHandle::with_message_handler`].
+    message_handler: Option<MessageHandler>,
     /// Callback invoked with `(device_id, schema)` for every schema on a
     /// topic subscribed with `subscribe_schema`. Set via
     /// [`ManagementHandle::with_schema_handler`].
@@ -1444,6 +1485,19 @@ impl ManagementHandle {
         F: Fn(String, bool) + Send + Sync + 'static,
     {
         self.availability_handler = Some(Arc::new(f));
+        self
+    }
+
+    /// Hear the messages on topics outside `homecore/` that this plugin
+    /// subscribed to with [`DevicePublisher::subscribe_topic`]: `f` gets
+    /// `(topic, payload, retained)`. It runs on the SDK's event loop, so it
+    /// must be quick: hand the message to a channel (`try_send`) and say when
+    /// that is full rather than wait.
+    pub fn with_message_handler<F>(mut self, f: F) -> Self
+    where
+        F: Fn(String, Vec<u8>, bool) + Send + Sync + 'static,
+    {
+        self.message_handler = Some(Arc::new(f));
         self
     }
 
@@ -2139,6 +2193,7 @@ impl PluginClient {
             files_dir: None,
             state_handler: None,
             availability_handler: None,
+            message_handler: None,
             schema_handler: None,
             streaming_actions: Arc::new(HashMap::new()),
             active_streams: Arc::new(Mutex::new(HashMap::new())),
@@ -2438,6 +2493,16 @@ impl PluginClient {
                         continue;
                     }
                     if not_a_device_topic(&p.topic) {
+                        continue;
+                    }
+                    // A branch outside homecore/ the plugin owns.
+                    if !p.topic.starts_with("homecore/") {
+                        match mgmt.as_ref().and_then(|m| m.message_handler.as_ref()) {
+                            Some(handler) => handler(p.topic.clone(), p.payload.to_vec(), p.retain),
+                            None => {
+                                debug!(topic = %p.topic, "A message outside homecore/ with no handler")
+                            }
+                        }
                         continue;
                     }
 
@@ -3754,6 +3819,7 @@ mod async_and_files_tests {
             files_dir: None,
             state_handler: None,
             availability_handler: None,
+            message_handler: None,
             schema_handler: None,
             streaming_actions: Arc::new(HashMap::new()),
             active_streams: Arc::new(Mutex::new(HashMap::new())),

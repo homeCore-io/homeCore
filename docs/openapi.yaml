@@ -2,7 +2,7 @@ openapi: "3.1.0"
 
 info:
   title: homeCore API
-  version: "0.3.10"
+  version: "0.3.11"
   description: |
     homeCore home automation platform REST + WebSocket API.
     All endpoints are under `/api/v1/`.
@@ -12119,7 +12119,7 @@ components:
           format: date-time
         copies:
           type: array
-          description: Every copy (instance id) heard from in the last 10 minutes. More than one at once is `duplicate_instance`.
+          description: Every copy (instance id) heard from in the last 10 minutes, including a restart's old copy. More than one at once is `duplicate_instance`; see `together`.
           items:
             type: object
             required: [instance_id, first_seen, last_seen]
@@ -12134,6 +12134,11 @@ components:
               last_seen:
                 type: string
                 format: date-time
+        together:
+          type: array
+          description: "Core 0.3.11: the instance ids of the copies running at the same time, by the same test as `duplicate_instance`. Empty unless two or more overlap, so a restart never shows here."
+          items:
+            type: string
 
     PluginRecord:
       type: object

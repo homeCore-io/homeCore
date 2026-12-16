@@ -49,6 +49,22 @@ pub fn may(who: &Who, topic: &str, use_: TopicUse) -> bool {
     }
 }
 
+/// [`may`], or the plugin owns the topic's branch outside `homecore/`
+/// (`espresense/…` for the ESPresense plugin): anything in it but a publish
+/// to a wildcard.
+pub fn may_owning(
+    who: &Who,
+    owners: &std::collections::BTreeMap<String, String>,
+    topic: &str,
+    use_: TopicUse,
+) -> bool {
+    if may(who, topic, use_) {
+        return true;
+    }
+    let wild = use_ == TopicUse::Publish && topic.contains(['+', '#']);
+    matches!(who, Who::Plugin(me) if !wild && owns(owners, me, topic))
+}
+
 /// Whether a topic or filter can reach `homecore/…`.
 fn in_homecore(topic: &str) -> bool {
     let first = topic.split('/').next().unwrap_or_default();
@@ -118,6 +134,9 @@ const REMEMBER: std::time::Duration = std::time::Duration::from_secs(10);
 pub const REFRESH_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 /// A refusal of the same login and topic is logged once in this long.
 const LOG_AGAIN: std::time::Duration = std::time::Duration::from_secs(600);
+/// A refusal reads everything again first, at most this often: a plugin
+/// installed a moment ago subscribes before the next refresh would see it.
+const RECHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The check the embedded broker asks on every publish, subscription and
 /// will of a login core made (plugins, runtimes, device logins).
@@ -135,6 +154,10 @@ struct Memo {
     at: Option<std::time::Instant>,
     who: std::collections::HashMap<String, Who>,
     plugins: std::collections::HashSet<String>,
+    /// Topic branches outside `homecore/` and the plugin that owns each.
+    owners: std::collections::BTreeMap<String, String>,
+    /// When a refusal last read everything again.
+    rechecked: Option<std::time::Instant>,
     logged: std::collections::HashMap<(String, String), std::time::Instant>,
 }
 
@@ -165,7 +188,17 @@ impl TopicGate {
                 w
             }
         };
-        let ok = may(&who, topic, use_);
+        let mut ok = may_owning(&who, &memo.owners, topic, use_);
+        if !ok && memo.rechecked.is_none_or(|at| at.elapsed() > RECHECK_EVERY) {
+            memo.rechecked = Some(std::time::Instant::now());
+            // Only this login is looked at again; the others keep what the
+            // last refresh found.
+            memo.plugins = self.load();
+            memo.owners = self.logins.branch_owners();
+            let who = self.classify(user, &memo.plugins);
+            memo.who.insert(user.to_string(), who.clone());
+            ok = may_owning(&who, &memo.owners, topic, use_);
+        }
         if !ok {
             let key = (user.to_string(), topic.to_string());
             let due = memo
@@ -183,7 +216,12 @@ impl TopicGate {
                      outside what it may use)"
                 );
                 if let Some(bus) = &self.bus {
-                    let owner = refused_owner(user, topic, &memo.plugins);
+                    let owner = refused_owner(user, topic, &memo.plugins).or_else(|| {
+                        memo.owners
+                            .get(branch_of(topic))
+                            .filter(|o| *o != user)
+                            .cloned()
+                    });
                     let verb = match use_ {
                         TopicUse::Publish => "publishing to",
                         TopicUse::Subscribe => "subscribing to",
@@ -212,6 +250,7 @@ impl TopicGate {
             memo.who.keys().cloned().collect()
         };
         let plugins = self.load();
+        let owners = self.logins.branch_owners();
         let who = known
             .into_iter()
             .map(|user| {
@@ -221,6 +260,7 @@ impl TopicGate {
             .collect();
         let mut memo = self.memo.lock().unwrap_or_else(|e| e.into_inner());
         memo.plugins = plugins;
+        memo.owners = owners;
         memo.who = who;
         memo.at = Some(std::time::Instant::now());
     }
@@ -228,6 +268,7 @@ impl TopicGate {
     fn refresh(&self, memo: &mut Memo) {
         let plugins = self.load();
         memo.plugins = plugins;
+        memo.owners = self.logins.branch_owners();
         memo.who.clear();
         memo.at = Some(std::time::Instant::now());
     }
@@ -331,6 +372,59 @@ fn refused_owner(
     owner.filter(|o| o != user)
 }
 
+// ---------------------------------------------------------------------------
+// Topic branches a plugin owns outside `homecore/`
+// ---------------------------------------------------------------------------
+
+/// A branch a plugin may own: one level, `[a-z0-9_-]{1,32}`, never
+/// `homecore` (nor `$…`, `+`, `#`, which the characters already rule out).
+pub fn valid_branch(b: &str) -> bool {
+    (1..=32).contains(&b.len())
+        && b != "homecore"
+        && b.bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'-')
+}
+
+/// Every branch a package names must be one it may own.
+pub fn check_branches(branches: &[String]) -> anyhow::Result<()> {
+    if let Some(b) = branches.iter().find(|b| !valid_branch(b)) {
+        anyhow::bail!(
+            "plugin.toml: `topics` {b:?} is not a topic branch (one level of a-z, 0-9, _ or -, \
+             not homecore)"
+        );
+    }
+    Ok(())
+}
+
+/// Who owns each branch, from the plugins in order: the first to name one
+/// has it (an install claiming one already had is refused before this).
+pub fn branch_owners<'a>(
+    plugins: impl IntoIterator<Item = (&'a str, &'a [String])>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut owners = std::collections::BTreeMap::new();
+    for (id, branches) in plugins {
+        for b in branches.iter().filter(|b| valid_branch(b)) {
+            owners.entry(b.clone()).or_insert_with(|| id.to_string());
+        }
+    }
+    owners
+}
+
+/// The branch a topic or filter is in (`espresense/rooms/x` → `espresense`),
+/// a shared subscription judged by its filter.
+fn branch_of(topic: &str) -> &str {
+    let topic = match topic.strip_prefix("$share/") {
+        Some(rest) => rest.split_once('/').map(|(_, f)| f).unwrap_or(""),
+        None => topic,
+    };
+    topic.split('/').next().unwrap_or_default()
+}
+
+/// May plugin `me` use `topic` as the owner of its branch?
+pub fn owns(owners: &std::collections::BTreeMap<String, String>, me: &str, topic: &str) -> bool {
+    owners.get(branch_of(topic)).is_some_and(|o| o == me)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,6 +434,66 @@ mod tests {
     }
 
     use TopicUse::{Publish as P, Subscribe as S};
+
+    /// A plugin that owns a branch outside homecore/ (ESPresense's
+    /// `espresense/`) uses all of it; no other plugin can.
+    #[test]
+    fn a_plugin_owns_its_branch_outside_homecore() {
+        let owners = branch_owners([
+            ("plugin.espresense", &["espresense".to_string()][..]),
+            (
+                "plugin.other",
+                &["espresense".to_string(), "zigbee2mqtt".to_string()][..],
+            ),
+        ]);
+        assert_eq!(owners["espresense"], "plugin.espresense", "first has it");
+        assert_eq!(owners["zigbee2mqtt"], "plugin.other");
+        let esp = Who::Plugin("plugin.espresense".into());
+        let other = Who::Plugin("plugin.hue".into());
+        let ok = |w: &Who, t: &str, u| may_owning(w, &owners, t, u);
+        assert!(ok(&esp, "espresense/#", S));
+        assert!(ok(&esp, "espresense/rooms/kitchen/restart/set", P));
+        assert!(ok(&esp, "espresense/rooms/*/absorption/set", P));
+        assert!(ok(&esp, "$share/g/espresense/devices/#", S));
+        assert!(
+            !ok(&esp, "espresense/rooms/+/set", P),
+            "no wildcard publish"
+        );
+        assert!(!ok(&esp, "zigbee2mqtt/#", S), "someone else's");
+        assert!(!ok(&esp, "#", S));
+        assert!(!ok(&esp, "+/rooms/#", S));
+        assert!(!ok(&other, "espresense/#", S));
+        assert!(!ok(&other, "espresense/rooms/x/restart/set", P));
+        // Its homecore/ rules are unchanged.
+        assert!(ok(&esp, "homecore/devices/espresense/x/state", P));
+        assert!(!ok(&esp, "homecore/devices/hue/x/state", P));
+        // A device login still uses anything outside homecore/.
+        assert!(ok(&Who::DeviceLogin, "espresense/rooms/kitchen/status", P));
+    }
+
+    #[test]
+    fn a_branch_is_one_plain_level() {
+        for good in ["espresense", "zigbee2mqtt", "shelly_1", "a-b"] {
+            assert!(valid_branch(good), "{good}");
+        }
+        for bad in [
+            "",
+            "homecore",
+            "Esp",
+            "esp/x",
+            "#",
+            "+",
+            "$SYS",
+            "a b",
+            &"x".repeat(33),
+        ] {
+            assert!(!valid_branch(bad), "{bad}");
+        }
+        assert!(check_branches(&["espresense".into()]).is_ok());
+        assert!(check_branches(&["homecore".into()]).is_err());
+        // An invalid one owns nothing.
+        assert!(branch_owners([("plugin.x", &["#".to_string()][..])]).is_empty());
+    }
 
     #[test]
     fn a_plugin_speaks_on_its_own_topics_only() {
@@ -449,6 +603,7 @@ mod tests {
         std::fs::write(plugins_dir.join("plugin.hue.toml"), "").unwrap();
         let gate = TopicGate::new(
             crate::plugin_runtimes::BrokerLogins {
+                listed_topics: Vec::new(),
                 runtimes: std::sync::Arc::new(hc_state::PluginRuntimeStore::new(db).unwrap()),
                 config_plugins_dir: plugins_dir.clone(),
                 listed: vec![],
@@ -467,5 +622,42 @@ mod tests {
         let memo = gate.memo.lock().unwrap();
         assert!(matches!(memo.who.get("plugin.hue"), Some(Who::Plugin(p)) if p == "plugin.hue"));
         assert!(memo.at.is_some_and(|at| at.elapsed() < REMEMBER));
+    }
+
+    /// A plugin installed a moment ago, before the next refresh, isn't
+    /// refused: a refusal looks again first.
+    #[test]
+    fn a_refusal_looks_again_before_refusing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(redb::Database::create(dir.path().join("t.redb")).unwrap());
+        let plugins_dir = dir.path().join("plugins");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::write(plugins_dir.join("plugin.hue.toml"), "").unwrap();
+        let gate = TopicGate::new(
+            crate::plugin_runtimes::BrokerLogins {
+                listed_topics: Vec::new(),
+                runtimes: std::sync::Arc::new(hc_state::PluginRuntimeStore::new(db).unwrap()),
+                config_plugins_dir: plugins_dir.clone(),
+                listed: vec![],
+                devices: None,
+            },
+            None,
+        );
+        assert!(gate.allows(
+            "plugin.hue",
+            "homecore/devices/hue/l/state",
+            TopicUse::Publish
+        ));
+        std::fs::write(plugins_dir.join("plugin.wled.toml"), "").unwrap();
+        assert!(gate.allows(
+            "plugin.wled",
+            "homecore/devices/wled/s/state",
+            TopicUse::Publish
+        ));
+        assert!(!gate.allows(
+            "plugin.wled",
+            "homecore/devices/hue/l/state",
+            TopicUse::Publish
+        ));
     }
 }

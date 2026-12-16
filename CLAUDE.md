@@ -131,7 +131,10 @@ event, `refused` alert), and both brokers check topics against the login:
   `homecore/devices/<instance>/+/{state,state/partial,availability,schema,alerts,cmd/result}`;
   subscribe to its branch's `cmd`, and read any device's state/partial/
   availability/schema; never another plugin's commands. A device login may
-  use anything outside `homecore/`.
+  use anything outside `homecore/`. A plugin whose package declares
+  `topics = ["<branch>"]` (kept on its managed record, or on its
+  `[[plugins]]` entry) also owns `<branch>/#` outside `homecore/`: one
+  plugin per branch, installed once (`topic_access::branch_owners`).
   - **Embedded broker:** vendored rumqttd asks `hc_api::topic_access`
     (`TopicGate`) on every publish, subscription and will, whenever the
     broker asks for logins (any `[[broker.clients]]`). An anonymous

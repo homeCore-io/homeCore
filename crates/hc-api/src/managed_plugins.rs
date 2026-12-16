@@ -60,6 +60,11 @@ pub struct ManagedRecord {
     pub enabled: bool,
     #[serde(default)]
     pub installed_at: String,
+    /// MQTT topic branches outside `homecore/` it owns, from its package
+    /// (`plugin.toml` `topics`). Kept here, where core writes, so a plugin
+    /// cannot give itself more.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topics: Vec<String>,
 }
 
 impl ManagedRecord {
@@ -393,6 +398,7 @@ mod tests {
                 config: "/cfg/hue.toml".into(),
                 enabled: true,
                 installed_at: "2026-07-16".into(),
+                topics: Vec::new(),
             })
             .unwrap();
 

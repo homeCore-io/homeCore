@@ -20,6 +20,7 @@ members = [
     "plugins/hc-caseta",
     "plugins/hc-captest",
     "plugins/hc-ecowitt",
+    "plugins/hc-espresense",
     "plugins/hc-hue",
     "plugins/hc-isy",
     "plugins/hc-lutron",
