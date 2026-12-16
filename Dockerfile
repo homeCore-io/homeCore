@@ -41,7 +41,12 @@
 # -----------------------------------------------------------------------------
 # Stage 1 — Build
 # -----------------------------------------------------------------------------
-FROM rust:1.100-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS builder
+# The Rust image comes from GitHub's registry: the Rust project publishes the
+# official image there too, the same digest as on Docker Hub, and Docker Hub
+# limits anonymous pulls. For Docker Hub's copy instead, build with
+# --build-arg RUST_IMAGE=rust:1.100-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915
+ARG RUST_IMAGE=ghcr.io/rust-lang/rust:1.100-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915
+FROM ${RUST_IMAGE} AS builder
 
 RUN apk upgrade --no-cache && apk add --no-cache musl-dev openssl-dev pkgconfig
 

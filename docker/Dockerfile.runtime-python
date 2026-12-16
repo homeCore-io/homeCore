@@ -44,7 +44,12 @@
 # ── Stage 1: the host ────────────────────────────────────────────────────────
 # Same toolchain and target as the released plugins: rust 1.100 on alpine, so
 # the binary is static musl and runs on any base below.
-FROM rust:1.100-alpine@sha256:2f8c15e04967a212aa08ed42123f793030e0db65b3d5da840b54cc48ef4bd51b AS host
+# The Rust image comes from GitHub's registry: the Rust project publishes the
+# official image there too, the same digest as on Docker Hub, and Docker Hub
+# limits anonymous pulls. For Docker Hub's copy instead, build with
+# --build-arg RUST_IMAGE=rust:1.100-alpine@sha256:2f8c15e04967a212aa08ed42123f793030e0db65b3d5da840b54cc48ef4bd51b
+ARG RUST_IMAGE=ghcr.io/rust-lang/rust:1.100-alpine@sha256:2f8c15e04967a212aa08ed42123f793030e0db65b3d5da840b54cc48ef4bd51b
+FROM ${RUST_IMAGE} AS host
 
 RUN apk add --no-cache musl-dev pkgconfig
 

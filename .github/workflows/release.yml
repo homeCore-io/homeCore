@@ -239,6 +239,8 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push image
+        id: build
+        continue-on-error: true
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -249,6 +251,34 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ steps.resolve.outputs.tag }}
           tags: ${{ steps.resolve.outputs.tags }}
+          push: true
+
+      # GitHub's copy of the Rust image is the primary; if the build failed,
+      # try once more with Docker Hub's (the same digest), in case GitHub's
+      # registry was the trouble. A build that fails for another reason fails
+      # again here.
+      - name: Docker Hub's copy of the Rust image
+        id: hub
+        if: steps.build.outcome == 'failure'
+        run: |
+          img=$(sed -n 's|^ARG RUST_IMAGE=ghcr\.io/rust-lang/||p' docker/Dockerfile.runtime-${{ matrix.kind }})
+          [ -n "$img" ] || { echo "::error::No RUST_IMAGE in docker/Dockerfile.runtime-${{ matrix.kind }}"; exit 1; }
+          echo "::warning::The build with GitHub's copy of the Rust image failed; trying Docker Hub's $img"
+          echo "image=$img" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push image (Rust image from Docker Hub)
+        if: steps.build.outcome == 'failure'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/Dockerfile.runtime-${{ matrix.kind }}
+          platforms: linux/amd64
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.resolve.outputs.tag }}
+          tags: ${{ steps.resolve.outputs.tags }}
+          build-args: RUST_IMAGE=${{ steps.hub.outputs.image }}
           push: true
 
       - name: Image summary
