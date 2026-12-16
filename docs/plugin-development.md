@@ -143,6 +143,37 @@ any other plugin's.
 - A plugin id with `_` (`plugin.hello_node`) has no valid instance until
   core names instances itself: use `-`.
 
+### Topics of its own, for devices that speak MQTT
+
+Some devices publish on topics of their own that can't be changed
+(ESPresense nodes always use `espresense/…`). Pointed at homeCore's broker,
+they need a plugin that may read and write that branch. A package says
+which branches it owns, and homeCore (0.3.11+) lets it, and only it, use
+them:
+
+- **Declare it** in `[package.metadata.homecore]`: `topics = ["espresense"]`.
+  The release script copies it into the package's `plugin.toml`; a plugin
+  listed by hand in `homecore.toml` takes the same `topics = [...]` on its
+  `[[plugins]]` entry. A branch is one level, `[a-z0-9_-]`, at most 32, and
+  never `homecore`.
+- **One plugin per branch.** A package with topics installs once
+  (`single_instance` is implied), and homeCore refuses one whose branch
+  another plugin already owns.
+- **What it may do:** publish, subscribe and receive anywhere under
+  `<branch>/#`, on the embedded broker (`hc_api::topic_access`) and on
+  Mosquitto (its `hc.plugin.<plugin_id>` role). Publishing to a wildcard is
+  refused, as everywhere.
+- **The devices** sign in with a device login an admin makes
+  (`POST /mqtt/logins {profile, user, label}`, the password shown once; make
+  it from the plugin's page). A device login may use anything outside
+  `homecore/`, never homeCore's own topics.
+- **In the Rust SDK**, `DevicePublisher::subscribe_topic(filter)` and
+  `publish_topic(topic, payload, retain)` (both refuse `homecore/` and a
+  leading wildcard; subscriptions come back after a reconnect), and
+  `ManagementHandle::with_message_handler(|topic, payload, retained| …)` to
+  hear them. The handler runs on the SDK's event loop: hand each message to a
+  channel with `try_send` and count what doesn't fit (hc-espresense).
+
 ### Registering, state and commands
 
 - **Register** with `register_device_full(id, name, device_type, area,
@@ -724,6 +755,10 @@ point — not the SDKs, which pass slots through.
   homeCore to update first instead of offering it. Raise it when the plugin
   relies on something core only just started doing. A Python build refuses a
   value that isn't `X.Y.Z`.
+- **MQTT topics of its own**: `topics = ["espresense"]` in
+  `[package.metadata.homecore]` (Rust only, for now; see "Topics of its own"
+  in §4). Set `min_core` to 0.3.11 or later with it: an older homeCore
+  installs the package but never lets it use the branch.
 - **What is signed.** The registry's `index.json` is signed with ed25519, and
   homeCore checks that signature against `[registry] public_key`. Each entry
   pins its artifact by `sha256`, which homeCore checks after downloading.

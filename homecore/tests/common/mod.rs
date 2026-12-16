@@ -86,6 +86,7 @@ impl Harness {
                 config_plugins_dir: tmp.path().join("config").join("plugins"),
                 broker_host: "127.0.0.1".into(),
                 broker_port: 1883,
+                listed_topics: Vec::new(),
             }))
             .with_uds_allowed_uids(hc_api::admin_uds::resolve_allowed_uids(&[]))
             // A profiles folder of its own; empty unless the test writes one.

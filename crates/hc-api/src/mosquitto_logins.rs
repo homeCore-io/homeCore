@@ -98,12 +98,21 @@ fn topic_safe(name: &str) -> bool {
     !name.is_empty() && !name.contains(['+', '#', '/']) && !name.starts_with('$')
 }
 
+/// The branches `owners` gives `id`.
+fn owned_by(owners: &std::collections::BTreeMap<String, String>, id: &str) -> Vec<String> {
+    owners
+        .iter()
+        .filter(|(_, o)| *o == id)
+        .map(|(b, _)| b.clone())
+        .collect()
+}
+
 fn plugin_role(id: &str) -> String {
     format!("hc.plugin.{id}")
 }
 
 /// A plugin's (or runtime's) own topics, and its devices' branch.
-pub fn plugin_acls(id: &str) -> Vec<Value> {
+pub fn plugin_acls(id: &str, branches: &[String]) -> Vec<Value> {
     let own = format!("homecore/plugins/{id}/#");
     let mut acls = vec![
         acl("publishClientSend", own.clone(), true),
@@ -123,6 +132,16 @@ pub fn plugin_acls(id: &str) -> Vec<Value> {
         );
         acls.push(acl("subscribePattern", format!("{branch}/cmd"), true));
         acls.push(acl("publishClientReceive", format!("{branch}/cmd"), true));
+    }
+    // Its own branches outside homecore/ (`espresense/#`).
+    for b in branches
+        .iter()
+        .filter(|b| crate::topic_access::valid_branch(b))
+    {
+        let all = format!("{b}/#");
+        acls.push(acl("publishClientSend", all.clone(), true));
+        acls.push(acl("subscribePattern", all.clone(), true));
+        acls.push(acl("publishClientReceive", all, true));
     }
     acls
 }
@@ -321,6 +340,9 @@ pub struct MosquittoLogins {
     /// Each plugin login as last put in the broker (id → password), to
     /// tell what changed in `config/plugins`.
     applied: Mutex<HashMap<String, String>>,
+    /// Topic branches outside `homecore/` and the plugin owning each, as
+    /// last put in the broker.
+    owners: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
     /// Set once the broker answered and was brought in line: until then,
     /// and for a broker without dynamic security, every change is a no-op.
     on: std::sync::atomic::AtomicBool,
@@ -335,6 +357,7 @@ impl MosquittoLogins {
             pending: Arc::new(Mutex::new(HashMap::new())),
             seq: AtomicU64::new(0),
             applied: Mutex::new(HashMap::new()),
+            owners: Default::default(),
             on: std::sync::atomic::AtomicBool::new(false),
         });
         let pending = Arc::clone(&me.pending);
@@ -536,9 +559,22 @@ impl MosquittoLogins {
             warn!("Mosquitto logins: the broker did not list its logins; not reconciled");
             return false;
         };
+        let owners = self
+            .owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         // Checking each plugin's password against its hash is CPU work.
         let plan = tokio::task::spawn_blocking(move || {
-            plan_reconcile(&existing, &theirs, &roles, plugins, runtimes, device_logins)
+            plan_reconcile_owning(
+                &existing,
+                &theirs,
+                &roles,
+                plugins,
+                runtimes,
+                device_logins,
+                &owners,
+            )
         })
         .await;
         let Ok(Plan {
@@ -646,6 +682,7 @@ impl MosquittoLogins {
                 None
             }
         };
+        *self.owners.lock().unwrap_or_else(|e| e.into_inner()) = logins.branch_owners();
         let plugins = logins.plugin_passwords();
         let ok = self
             .reconcile(plugins.clone(), runtimes, device_logins)
@@ -658,6 +695,16 @@ impl MosquittoLogins {
     async fn sync_plugins(&self, logins: &crate::plugin_runtimes::BrokerLogins) {
         let wanted: HashMap<String, String> = logins.plugin_passwords().into_iter().collect();
         let mut applied = self.applied.lock().await.clone();
+        // A plugin whose topic branches changed (installed, or one taken
+        // over) is put again, its role with them.
+        let owners = logins.branch_owners();
+        let before = std::mem::replace(
+            &mut *self.owners.lock().unwrap_or_else(|e| e.into_inner()),
+            owners.clone(),
+        );
+        if before != owners {
+            applied.retain(|id, _| owned_by(&before, id) == owned_by(&owners, id));
+        }
         // Only what the broker took counts as done: the rest is tried again
         // at the next check.
         for (id, password) in &wanted {
@@ -742,11 +789,12 @@ impl MosquittoLogins {
             Some(true) => return true,
             Some(false) => {}
         }
+        let branches = owned_by(&self.owners.lock().unwrap_or_else(|e| e.into_inner()), id);
         let (id_, password_) = (id.to_string(), password.to_string());
         // The password check is an Argon2 hash: CPU work.
         let Ok(commands) = tokio::task::spawn_blocking(move || {
             let mut commands = Vec::new();
-            commands.extend(put_role(&plugin_role(&id_), plugin_acls(&id_)));
+            commands.extend(put_role(&plugin_role(&id_), plugin_acls(&id_, &branches)));
             commands.extend(put_client(
                 &id_,
                 Some(&password_),
@@ -849,6 +897,7 @@ struct Plan {
 /// changed, even to what it was, disconnects whoever holds it.
 /// `None` runtimes or device logins: core couldn't read them, so those in
 /// the broker are kept as they are.
+#[cfg(test)]
 fn plan_reconcile(
     existing: &HashMap<String, Held>,
     theirs: &BTreeSet<String>,
@@ -856,6 +905,28 @@ fn plan_reconcile(
     plugins: Vec<(String, String)>,
     runtimes: Option<Vec<String>>,
     device_logins: Option<Vec<String>>,
+) -> Plan {
+    plan_reconcile_owning(
+        existing,
+        theirs,
+        roles,
+        plugins,
+        runtimes,
+        device_logins,
+        &Default::default(),
+    )
+}
+
+/// [`plan_reconcile`], with the topic branches each plugin owns
+/// (`owners`: branch → plugin).
+fn plan_reconcile_owning(
+    existing: &HashMap<String, Held>,
+    theirs: &BTreeSet<String>,
+    roles: &Roles,
+    plugins: Vec<(String, String)>,
+    runtimes: Option<Vec<String>>,
+    device_logins: Option<Vec<String>>,
+    owners: &std::collections::BTreeMap<String, String>,
 ) -> Plan {
     let (keep_runtimes, keep_devices) = (runtimes.is_none(), device_logins.is_none());
     let unread = |text: &str| {
@@ -902,7 +973,11 @@ fn plan_reconcile(
     commands.extend(ensure_role(DEVICES_READ, devices_read_acls(), roles));
     commands.extend(ensure_role(DEVICE_LOGIN, device_login_acls(), roles));
     for id in &all {
-        commands.extend(ensure_role(&plugin_role(id), plugin_acls(id), roles));
+        commands.extend(ensure_role(
+            &plugin_role(id),
+            plugin_acls(id, &owned_by(owners, id)),
+            roles,
+        ));
     }
     for (id, password) in &plugins {
         commands.extend(ensure_client(
@@ -1016,7 +1091,7 @@ mod tests {
 
     #[test]
     fn a_plugin_writes_and_hears_commands_only_in_its_branch() {
-        let acls = plugin_acls("plugin.hue");
+        let acls = plugin_acls("plugin.hue", &[]);
         let of = |kind: &str| -> Vec<String> {
             acls.iter()
                 .filter(|a| a["acltype"] == kind && a["allow"] == true)
@@ -1038,16 +1113,48 @@ mod tests {
         assert_eq!(of("subscribePattern"), ["homecore/devices/hue/+/cmd"]);
         assert_eq!(of("publishClientReceive"), ["homecore/devices/hue/+/cmd"]);
         // A login with no instance name gets no device topics at all.
-        assert!(plugin_acls("plugin.my_light").iter().all(|a| !a["topic"]
-            .as_str()
-            .unwrap()
-            .starts_with("homecore/devices/")));
+        assert!(plugin_acls("plugin.my_light", &[])
+            .iter()
+            .all(|a| !a["topic"]
+                .as_str()
+                .unwrap()
+                .starts_with("homecore/devices/")));
         // Everyone hears reports; no one hears commands from the shared role.
         let read = devices_read_acls();
         assert!(read
             .iter()
             .filter(|a| a["topic"].as_str().unwrap().contains("cmd"))
             .all(|a| a["acltype"] == "publishClientReceive" && a["allow"] == false));
+    }
+
+    /// A plugin's role carries the branches it owns outside homecore/.
+    #[test]
+    fn a_plugin_role_includes_its_own_branch() {
+        let acls = plugin_acls("plugin.espresense", &["espresense".to_string()]);
+        for kind in [
+            "publishClientSend",
+            "subscribePattern",
+            "publishClientReceive",
+        ] {
+            assert!(
+                acls.iter().any(|a| a["acltype"] == kind
+                    && a["topic"] == "espresense/#"
+                    && a["allow"] == true),
+                "{kind}"
+            );
+        }
+        assert!(!plugin_acls("plugin.hue", &[])
+            .iter()
+            .any(|a| a["topic"] == "espresense/#"));
+        let owners = std::collections::BTreeMap::from([(
+            "espresense".to_string(),
+            "plugin.espresense".to_string(),
+        )]);
+        assert_eq!(
+            owned_by(&owners, "plugin.espresense"),
+            vec!["espresense".to_string()]
+        );
+        assert!(owned_by(&owners, "plugin.hue").is_empty());
     }
 
     /// With `HC_MOSQUITTO_LAYOUT=<file>`, writes the commands a reconcile
@@ -1061,7 +1168,7 @@ mod tests {
         let mut commands = Vec::new();
         commands.extend(put_role(DEVICES_READ, devices_read_acls()));
         for (id, pw) in [("plugin.hue", "huepw"), ("plugin.wled", "wledpw")] {
-            commands.extend(put_role(&plugin_role(id), plugin_acls(id)));
+            commands.extend(put_role(&plugin_role(id), plugin_acls(id, &[])));
             commands.extend(put_client(
                 id,
                 Some(pw),
@@ -1216,7 +1323,7 @@ mod tests {
         let mut minted = put_role(DEVICE_LOGIN, device_login_acls()).to_vec();
         minted.extend(put_role(
             &plugin_role("plugin.rt1"),
-            plugin_acls("plugin.rt1"),
+            plugin_acls("plugin.rt1", &[]),
         ));
         minted.extend(put_client(
             "plugin.rt1",
@@ -1255,7 +1362,7 @@ mod tests {
         };
         let mut again = put_role(DEVICES_READ, devices_read_acls()).to_vec();
         for (id, pw) in plugins {
-            again.extend(put_role(&plugin_role(id), plugin_acls(id)));
+            again.extend(put_role(&plugin_role(id), plugin_acls(id, &[])));
             again.extend(put_client(
                 id,
                 Some(pw),
@@ -1412,6 +1519,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(redb::Database::create(dir.path().join("t.redb")).unwrap());
         let logins = crate::plugin_runtimes::BrokerLogins {
+            listed_topics: Vec::new(),
             runtimes: Arc::new(hc_state::PluginRuntimeStore::new(db).unwrap()),
             config_plugins_dir: dir.path().join("plugins"),
             listed: vec![],

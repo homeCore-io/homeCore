@@ -160,6 +160,11 @@ pub struct PluginEntry {
     /// Set to false to disable this plugin without removing the entry.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// MQTT topic branches outside `homecore/` this plugin owns (`espresense`
+    /// → `espresense/#`), for devices that speak only their own topics. Set
+    /// by whoever installs it: from the package, or here for a listed one.
+    #[serde(default)]
+    pub topics: Vec<String>,
 }
 
 pub fn default_true() -> bool {

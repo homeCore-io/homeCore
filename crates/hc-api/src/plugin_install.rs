@@ -54,6 +54,11 @@ pub struct PluginManifest {
     /// The package runs once per homeCore (the Assistant): no second copy.
     #[serde(default)]
     pub single_instance: bool,
+    /// MQTT topic branches outside `homecore/` it owns (`espresense`), for
+    /// devices that speak only their own topics. One plugin per branch, so
+    /// such a package also runs once.
+    #[serde(default)]
+    pub topics: Vec<String>,
 }
 
 /// Where + how core installs plugins. Built once from config in `main.rs` and
@@ -67,6 +72,10 @@ pub struct InstallContext {
     /// Broker coordinates written into the generated `[homecore]` bootstrap.
     pub broker_host: String,
     pub broker_port: u16,
+    /// Topic branches declared by `[[plugins]] topics` in homecore.toml, for
+    /// plugins that aren't installed packages: they own their branch before
+    /// any install does, as the broker sees it.
+    pub listed_topics: Vec<(String, Vec<String>)>,
 }
 
 /// The result of an install — the record to persist + whether existing operator
@@ -392,6 +401,7 @@ pub fn install_from_archive(
             manifest.binary
         );
     }
+    crate::topic_access::check_branches(&manifest.topics)?;
     if let Some(expected) = origin.expected_id.as_deref() {
         if manifest.id != expected {
             bail!(
@@ -489,6 +499,7 @@ pub fn install_from_archive(
         config: config_path,
         enabled: true,
         installed_at: String::new(), // stamped by the caller (no clock here)
+        topics: manifest.topics.clone(),
     };
 
     Ok(InstallOutcome { record, reinstall })
@@ -720,12 +731,38 @@ mod tests {
         );
     }
 
+    /// The MQTT branches a package owns are kept on its record, where only
+    /// core writes; one it may not own refuses the install.
+    #[test]
+    fn a_package_s_topic_branches_go_on_its_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = ctx(tmp.path());
+        let archive = archive_with(
+            tmp.path(),
+            "id = \"plugin.espresense\"\nversion = \"0.1.0\"\nbinary = \"hc-demo\"\ntopics = [\"espresense\"]\n",
+        );
+        let got =
+            install_from_archive(&archive, &ctx, &InstallOrigin::local(), &admit_any).unwrap();
+        assert_eq!(got.record.topics, vec!["espresense".to_string()]);
+        for bad in ["homecore", "#", "esp/x"] {
+            let archive = archive_with(
+                tmp.path(),
+                &format!("id = \"plugin.bad\"\nversion = \"0.1.0\"\nbinary = \"hc-demo\"\ntopics = [\"{bad}\"]\n"),
+            );
+            assert!(
+                install_from_archive(&archive, &ctx, &InstallOrigin::local(), &admit_any).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
     fn ctx(root: &Path) -> InstallContext {
         InstallContext {
             plugins_dir: root.join("plugins"),
             config_plugins_dir: root.join("config").join("plugins"),
             broker_host: "127.0.0.1".into(),
             broker_port: 1883,
+            listed_topics: Vec::new(),
         }
     }
 
