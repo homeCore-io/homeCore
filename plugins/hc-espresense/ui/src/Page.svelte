@@ -1,0 +1,822 @@
+<svelte:options customElement={{ tag: 'hc-espresense-page', props: { host: { type: 'Object' } } }} />
+
+<!-- ESPresense's plugin page: where everyone is; each room's people, who has
+     it, and the scenes that follow them; the people tracked; the nodes, with
+     enrolling and their settings; the Bluetooth devices seen nearby; and, for
+     admins, the logins nodes sign in to homeCore's broker with. -->
+<script>
+	import { untrack } from 'svelte';
+	import { adopt, ago, bySection, calibrationFrom, distance, failed, loginUser, move, nodeAfter, roomsMatching, rulesWords, sceneList, settingsChanges, settingsDraft, setupOf, signalsFor, toSend, unrank, uptime } from './lib/espresense.js';
+
+	let { host: hc } = $props();
+	const me = $host();
+	$effect(() => adopt(me, hc));
+
+	const admin = $derived(!!(hc?.me.isAdmin));
+	const canAct = $derived(!!(hc?.me.isAdmin || hc?.me.can('plugins:write')));
+
+	let status = $state(null);
+	let statusError = $state('');
+	let now = $state(Date.now());
+	async function readStatus() {
+		const r = await hc.query('status');
+		statusError = failed(r);
+		if (!statusError) status = r.data;
+	}
+	$effect(() => {
+		if (!hc) return;
+		void readStatus();
+		const t = setInterval(() => {
+			now = Date.now();
+			void readStatus();
+		}, 3000);
+		return () => clearInterval(t);
+	});
+
+	let scenes = $state([]);
+	let scenesError = $state('');
+	async function readScenes() {
+		try {
+			const r = await hc.fetch('/scenes');
+			if (!r.ok) throw new Error(`HTTP ${r.status}`);
+			scenes = sceneList(await r.json());
+			scenesError = '';
+		} catch (e) {
+			scenesError = `The scenes couldn’t be read (${e?.message || 'it failed'}), so none can be chosen.`;
+		}
+	}
+	$effect(() => {
+		if (hc) void readScenes();
+	});
+
+	const nodes = $derived(status?.nodes ?? []);
+	const people = $derived(status?.people ?? []);
+	const rooms = $derived(status?.rooms ?? []);
+	const nearby = $derived(status?.nearby ?? []);
+	const nameOf = (id) => people.find((p) => p.id === id)?.name ?? id;
+	const roomName = (r) => rooms.find((x) => x.room === r)?.name ?? nodes.find((n) => n.room === r)?.name ?? r;
+	const sceneName = (id) => scenes.find((s) => s.id === id)?.name ?? id;
+	const online = $derived(nodes.filter((n) => n.online === true).length);
+	const home = $derived(people.filter((p) => p.home).length);
+
+	let busy = $state('');
+	let said = $state('');
+	let problem = $state('');
+	async function act(what, id, params, done) {
+		busy = what;
+		problem = '';
+		said = '';
+		const r = await hc.action(id, params);
+		busy = '';
+		const e = failed(r);
+		if (e) problem = e;
+		else {
+			if (done) said = done;
+			await readStatus();
+		}
+		return !e;
+	}
+
+	// Nodes asked to restart or update, by room, followed until they're back.
+	let nodeWork = $state({});
+	let nodeShown = $state({});
+	async function nodeDo(n, kind) {
+		const pending = { kind, at: Date.now(), uptime: n.uptime_s ?? null, offline: false };
+		if (await act('node', 'node_command', { room: n.room, command: { action: kind } })) nodeWork = { ...nodeWork, [n.room]: pending };
+	}
+	$effect(() => {
+		for (const [room, pending] of Object.entries(nodeWork)) {
+			const node = nodes.find((x) => x.room === room);
+			if (node?.online === false && !pending.offline) pending.offline = true;
+			const after = nodeAfter(pending, node, now);
+			const shown = untrack(() => nodeShown);
+			nodeShown = { ...shown, [room]: { ...after, until: after.done ? now + 15_000 : null } };
+			if (after.done) {
+				const { [room]: _, ...rest } = untrack(() => nodeWork);
+				nodeWork = rest;
+			}
+		}
+	});
+	const nodeNote = (room) => {
+		const s = nodeShown[room];
+		return s && (s.until == null || s.until > now) ? s : null;
+	};
+
+	// One room's editor at a time.
+	let editing = $state('');
+	let roomFilter = $state('');
+	const shownRooms = $derived(roomsMatching(rooms, roomFilter, nameOf));
+	let draft = $state(null);
+	function edit(room) {
+		editing = room.room;
+		draft = setupOf(room);
+	}
+	// Said in the room's own card, where it was edited.
+	let roomSaved = $state(null);
+	async function saveRoom() {
+		const room = editing;
+		if (await act('room', 'set_room', { room, setup: toSend(draft), apply_now: draft.follow })) {
+			roomSaved = { room, at: Date.now() };
+			editing = '';
+			draft = null;
+		}
+	}
+	// Choosing a scene is wanting it to run: scenes follow from then on.
+	function sceneChosen(value) {
+		if (value && draft && !draft.follow) draft.follow = true;
+	}
+	const hasScenes = (setup) => !!setup.empty_scene || Object.values(setup.scenes ?? {}).some(Boolean);
+	const unranked = $derived(draft ? people.filter((p) => !draft.ranks.includes(p.id)) : []);
+	function toggleOverride(id) {
+		draft.overrides = draft.overrides.includes(id) ? draft.overrides.filter((o) => o !== id) : [...draft.overrides, id];
+	}
+
+	// Renaming and calibrating a person.
+	let renaming = $state('');
+	let newName = $state('');
+	let calibrating = $state('');
+	let calValue = $state(-59);
+	// The node the person is held beside: picked, or the strongest at first.
+	let calRoom = $state('');
+	function calFrom(p, room) {
+		calRoom = room;
+		const c = calibrationFrom(p, room);
+		if (c) calValue = c.rssi;
+	}
+
+	// Enrolling: on which node, and for whom.
+	let enrollRoom = $state('');
+	let enrollName = $state('');
+	let enrollStarted = $state(0);
+	// The plugin says which device enrolled last; a new one ends the wait.
+	// Compared with what it said before, not by clock: the browser's and
+	// homeCore's clocks may differ.
+	let enrollBefore = $state('');
+	let enrolled = $state(null);
+	const enrollLeft = $derived(enrollStarted ? Math.max(0, 120 - Math.round((now - enrollStarted) / 1000)) : 0);
+	$effect(() => {
+		const last = status?.last_enrolled;
+		if (enrollStarted && last && last.at !== enrollBefore) {
+			enrolled = last;
+			enrollStarted = 0;
+		}
+	});
+	async function enroll() {
+		const name = enrollName.trim();
+		const before = status?.last_enrolled?.at ?? '';
+		if (await act('enroll', 'node_command', { room: enrollRoom, command: { action: 'enroll', ...(name ? { name } : {}) } })) {
+			enrollBefore = before;
+			enrolled = null;
+			enrollStarted = Date.now();
+		}
+	}
+	async function cancelEnroll() {
+		await act('enroll', 'node_command', { room: enrollRoom, command: { action: 'cancel_enroll' } });
+		enrollStarted = 0;
+	}
+
+	// A node's own settings: everything on its Settings page (admins).
+	let tuning = $state('');
+	let nodeSet = $state(null);
+	let nodeDraft = $state({});
+	let nodeSetError = $state('');
+	async function tune(n) {
+		if (tuning === n.room) return closeTune();
+		tuning = n.room;
+		nodeSet = null;
+		nodeSetError = '';
+		const r = await hc.action('node_settings', { room: n.room });
+		if (tuning !== n.room) return;
+		const e = failed(r);
+		if (e) nodeSetError = e;
+		else {
+			nodeSet = { fields: r.data.fields, settings: r.data.settings };
+			nodeDraft = settingsDraft(r.data.fields, r.data.settings);
+		}
+	}
+	function closeTune() {
+		tuning = '';
+		nodeSet = null;
+		nodeSetError = '';
+	}
+	const nodeChanges = $derived(nodeSet ? settingsChanges(nodeSet.fields, nodeSet.settings, nodeDraft) : null);
+	async function saveTune(n) {
+		const ch = nodeChanges;
+		if (!ch || ch.errors.length || !Object.keys(ch.board).length) return;
+		if (Object.keys(ch.live).length && !(await act('tune', 'node_command', { room: n.room, command: ch.live }))) return;
+		if (!ch.restarts) {
+			said = `${n.name}: saved, in use now.`;
+			return closeTune();
+		}
+		const pending = { kind: 'restart', at: Date.now(), uptime: n.uptime_s ?? null, offline: false };
+		if (await act('tune', 'save_node_settings', { room: n.room, settings: ch.board }, `${n.name}: saved. It restarts to take them.`)) {
+			nodeWork = { ...nodeWork, [n.room]: pending };
+			closeTune();
+		}
+	}
+
+	// Node logins (admins).
+	let logins = $state([]);
+	let loginsError = $state('');
+	let brokerAsks = $state(null);
+	async function readLogins() {
+		if (!admin) return;
+		try {
+			const r = await hc.fetch('/mqtt/logins?profile=espresense');
+			if (!r.ok) throw new Error(`HTTP ${r.status}`);
+			const body = await r.json();
+			logins = body.logins ?? [];
+			brokerAsks = body.broker_asks ?? null;
+			loginsError = '';
+		} catch (e) {
+			loginsError = `The node logins couldn’t be read (${e?.message || 'it failed'}).`;
+		}
+	}
+	$effect(() => {
+		if (hc && admin) void readLogins();
+	});
+	let newLoginRoom = $state('');
+	let made = $state(null);
+	async function makeLogin() {
+		const user = loginUser(newLoginRoom);
+		if (!user) return;
+		problem = '';
+		try {
+			const r = await hc.fetch('/mqtt/logins', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ profile: 'espresense', user, label: `ESPresense node, ${newLoginRoom.trim()}` })
+			});
+			const body = await r.json().catch(() => ({}));
+			if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
+			made = body;
+			newLoginRoom = '';
+			await readLogins();
+		} catch (e) {
+			problem = `The login couldn’t be made: ${e?.message || 'it failed'}`;
+		}
+	}
+	async function removeLogin(user) {
+		const ok = await hc.ui.confirm({
+			title: `Remove ${user}?`,
+			body: 'A node signing in with it is turned away from then on.',
+			go: 'Remove',
+			danger: true
+		});
+		if (!ok) return;
+		const r = await hc.fetch(`/mqtt/logins/${encodeURIComponent(user)}`, { method: 'DELETE' });
+		if (!r.ok) problem = `It couldn’t be removed (HTTP ${r.status}).`;
+		await readLogins();
+	}
+	const brokerHost = $derived(typeof location !== 'undefined' ? location.hostname : '');
+</script>
+
+<div class="page">
+	{#if statusError && !status}
+		<p class="hc-card bad">The plugin didn’t answer: {statusError}</p>
+	{:else if !status}
+		<p class="hc-quiet">Asking the plugin…</p>
+	{:else}
+		<header class="hc-row sum">
+			<span class="hc-tag {online === nodes.length && nodes.length ? 'good' : nodes.length ? 'warn' : ''}">
+				{nodes.length ? `${online} of ${nodes.length} node${nodes.length === 1 ? '' : 's'} online` : 'No nodes yet'}
+			</span>
+			<span class="hc-tag">{people.length ? `${home} of ${people.length} home` : 'Nobody tracked yet'}</span>
+			{#if !status.scenes_access}
+				<span class="hc-tag warn">homeCore hasn’t given the plugin access to scenes yet</span>
+			{/if}
+		</header>
+		{#if statusError}<p class="bad">Last read failed: {statusError}</p>{/if}
+		{#if problem}<p class="bad" role="alert">{problem}</p>{/if}
+		{#if said}<p class="good" role="status">{said}</p>{/if}
+
+		<!-- Rooms -->
+		<section>
+			<div class="hc-row between">
+				<h2 class="hc-head">Rooms</h2>
+				{#if rooms.length > 8}
+					<input class="filter" type="search" placeholder="Find a room or person" aria-label="Find a room or person" bind:value={roomFilter} />
+				{/if}
+			</div>
+			{#if !rooms.length}
+				<p class="hc-quiet">A room appears here when its node first signs in.</p>
+			{:else if !shownRooms.length}
+				<p class="hc-quiet">No room matches.</p>
+			{:else}
+				<table class="hc-table rooms">
+					<thead><tr><th>Room</th><th>Here</th><th>Scenes</th><th></th></tr></thead>
+					<tbody>
+						{#each shownRooms as r (r.room)}
+							{@const setup = setupOf(r)}
+							<tr class:open={editing === r.room}>
+								<td><strong>{r.name}</strong></td>
+								<td>
+									{#if r.present.length}
+										{#each r.present as p, i (p.id)}{i ? ', ' : ''}<span class:holder={p.id === r.holder}>{nameOf(p.id)}</span>{/each}
+										{#if r.holder}<div class="hc-quiet small">Follows {nameOf(r.holder)} since {ago(r.holder_since, now)}</div>{/if}
+									{:else}
+										<span class="hc-quiet">Empty</span>
+									{/if}
+								</td>
+								<td>
+									{#if setup.follow}
+										{r.last_scene ? sceneName(r.last_scene) : 'On'}
+										{#if r.last_scene}<div class="hc-quiet small">{ago(r.last_scene_at, now)}</div>{/if}
+									{:else if hasScenes(setup)}
+										<span class="warn">Chosen, but off</span>
+									{:else}
+										<span class="hc-quiet">Off</span>
+									{/if}
+									{#if r.scene_error}<div class="bad small">{r.scene_error}</div>{/if}
+									{#if roomSaved?.room === r.room && now - roomSaved.at < 8000}<div class="good small" role="status">Saved.</div>{/if}
+								</td>
+								<td class="actions">
+									{#if canAct}
+										<button class="hc-pill" aria-expanded={editing === r.room} onclick={() => (editing === r.room ? ((editing = ''), (draft = null)) : edit(r))}>
+											{editing === r.room ? 'Close' : 'People and scenes'}
+										</button>
+									{/if}
+								</td>
+							</tr>
+							{#if editing === r.room && draft}
+								<tr class="editing">
+									<td colspan="4">
+										<div class="editor">
+											<div class="col">
+												<label class="hc-row">
+													<input type="checkbox" bind:checked={draft.follow} />
+													Scenes follow the room’s people
+												</label>
+												{#if hasScenes(draft) && !draft.follow}<p class="warn small">Scenes are chosen but don’t run while this is off.</p>{/if}
+												<h3 class="hc-label">People, first has the room</h3>
+												{#if !draft.ranks.length}<p class="hc-quiet">No one ranked: whoever comes in first has the room.</p>{/if}
+												<ol>
+													{#each draft.ranks as id, i (id)}
+														<li>
+															<div class="hc-row between">
+																<span>{nameOf(id)}</span>
+																<span class="hc-row">
+																	<button class="hc-pill" disabled={i === 0} onclick={() => (draft.ranks = move(draft.ranks, id, -1))} aria-label="Up">↑</button>
+																	<button class="hc-pill" disabled={i === draft.ranks.length - 1} onclick={() => (draft.ranks = move(draft.ranks, id, 1))} aria-label="Down">↓</button>
+																	<button class="hc-pill" onclick={() => (draft = unrank(draft, id))}>Remove</button>
+																</span>
+															</div>
+															<label class="hc-row small">
+																<input type="checkbox" checked={draft.overrides.includes(id)} onchange={() => toggleOverride(id)} />
+																Takes the room from anyone ranked lower
+															</label>
+															<label class="hc-field">
+																<span class="hc-label">Their scene</span>
+																<select bind:value={draft.scenes[id]} onchange={(e) => sceneChosen(e.currentTarget.value)}>
+																	<option value="">None</option>
+																	{#if draft.scenes[id] && !scenes.some((s) => s.id === draft.scenes[id])}<option value={draft.scenes[id]}>A scene that no longer exists</option>{/if}
+																	{#each scenes as s (s.id)}<option value={s.id}>{s.name}</option>{/each}
+																</select>
+															</label>
+														</li>
+													{/each}
+												</ol>
+												{#if unranked.length}
+													<label class="hc-field">
+														<span class="hc-label">Add a person</span>
+														<select
+															value=""
+															onchange={(e) => {
+																const id = e.currentTarget.value;
+																if (id) draft.ranks = [...draft.ranks, id];
+																e.currentTarget.value = '';
+															}}
+														>
+															<option value="">Choose…</option>
+															{#each unranked as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
+														</select>
+													</label>
+												{/if}
+											</div>
+											<div class="col">
+												<label class="hc-field">
+													<span class="hc-label">When the room empties</span>
+													<select bind:value={draft.empty_scene} onchange={(e) => sceneChosen(e.currentTarget.value)}>
+														<option value={null}>No scene</option>
+														{#if draft.empty_scene && !scenes.some((s) => s.id === draft.empty_scene)}<option value={draft.empty_scene}>A scene that no longer exists</option>{/if}
+														{#each scenes as s (s.id)}<option value={s.id}>{s.name}</option>{/each}
+													</select>
+												</label>
+												{#if scenesError}<p class="bad">{scenesError}</p>{/if}
+												<p class="hc-quiet">{rulesWords(draft, nameOf)}</p>
+												<div class="hc-row">
+													<button class="hc-pill go" disabled={busy === 'room'} onclick={saveRoom}>Save</button>
+													<button class="hc-pill" onclick={() => ((editing = ''), (draft = null))}>Cancel</button>
+												</div>
+											</div>
+										</div>
+									</td>
+								</tr>
+							{/if}
+						{/each}
+					</tbody>
+				</table>
+			{/if}
+		</section>
+
+		<!-- People -->
+		<section>
+			<h2 class="hc-head">People and things tracked</h2>
+			{#if !people.length}
+				<p class="hc-quiet">Enroll a phone or watch below, or track something from Seen nearby.</p>
+			{:else}
+				<table class="hc-table">
+					<thead><tr><th>Name</th><th>Where</th><th>Distance</th><th>Last heard</th><th></th></tr></thead>
+					<tbody>
+						{#each people as p (p.id)}
+							<tr>
+								<td>
+									{#if renaming === p.id}
+										<input bind:value={newName} aria-label="Name" />
+										<button class="hc-pill go" onclick={async () => { if (await act('rename', 'rename', { id: p.id, name: newName })) renaming = ''; }}>Save</button>
+										<button class="hc-pill" onclick={() => (renaming = '')}>Cancel</button>
+									{:else}
+										<strong>{p.name}</strong>
+										<div class="hc-quiet small">{p.kind}</div>
+									{/if}
+								</td>
+								<td>{p.room ? roomName(p.room) : p.home ? 'Home, no room' : 'Away'}</td>
+								<td class="hc-num">{distance(p.distance_m)}</td>
+								<td>{ago(p.last_seen, now)}</td>
+								<td class="actions">
+									{#if canAct}
+										<button class="hc-pill" onclick={() => ((renaming = p.id), (newName = p.name))}>Rename</button>
+										<button
+											class="hc-pill"
+											onclick={() => {
+												calibrating = p.id;
+												const near = calibrationFrom(p);
+												calRoom = near?.room ?? '';
+												calValue = near?.rssi ?? p.rssi_at_1m ?? -59;
+											}}>Calibrate</button>
+										<button
+											class="hc-pill danger"
+											onclick={async () => {
+												if (await hc.ui.confirm({ title: `Stop tracking ${p.name}?`, body: 'Their device goes from homeCore, and they leave every room’s ranking.', go: 'Stop tracking', danger: true }))
+													await act('untrack', 'untrack', { id: p.id });
+											}}>Stop tracking</button>
+									{/if}
+								</td>
+							</tr>
+							{#if calibrating === p.id}
+								{@const signals = signalsFor(p, nodes)}
+								{@const cal = calRoom ? calibrationFrom(p, calRoom) : null}
+								<tr>
+									<td colspan="5">
+										<div class="hc-card calib">
+											<p>
+												Hold {p.name} 1 m (about 3 ft) from a node, in the open, for half a minute, and choose that node below.
+												Its signal there is saved with every node, so its distance reads true. Signals change by a few dBm from
+												one reading to the next; these refresh every few seconds.
+											</p>
+											<table class="hc-table">
+												<thead><tr><th>Beside</th><th>Node</th><th>Signal</th><th>Distance now</th><th>Heard</th></tr></thead>
+												<tbody>
+													{#each signals as s (s.room)}
+														<tr class:dim={s.rssi == null}>
+															<td>
+																<input
+																	type="radio"
+																	name="cal-node"
+																	aria-label={`Beside ${s.name}`}
+																	checked={calRoom === s.room}
+																	disabled={s.rssi == null}
+																	onchange={() => calFrom(p, s.room)}
+																/>
+															</td>
+															<td>{s.name}{s.online === false ? ' (offline)' : ''}</td>
+															<td class="hc-num">{s.rssi != null ? `${s.rssi} dBm` : 'Doesn’t hear it'}</td>
+															<td class="hc-num">{s.distance != null ? distance(s.distance) : ''}</td>
+															<td>{s.at ? ago(s.at, now) : ''}</td>
+														</tr>
+													{/each}
+												</tbody>
+											</table>
+											<p class="hc-quiet">
+												{cal ? `Beside ${roomName(cal.room)}: ${cal.rssi} dBm now.` : 'Choose the node it is beside.'}
+												{p.rssi_at_1m != null ? ` Saved: ${p.rssi_at_1m} dBm.` : ''}
+											</p>
+											<div class="hc-row">
+												<label class="hc-field"><span class="hc-label">Signal at 1 m (dBm)</span><input type="number" min="-100" max="0" bind:value={calValue} /></label>
+												{#if cal}<button class="hc-pill" onclick={() => calFrom(p, calRoom)}>Use {roomName(cal.room)} now</button>{/if}
+												<button class="hc-pill go" disabled={busy === 'cal'} onclick={async () => { if (await act('cal', 'calibrate', { id: p.id, rssi_at_1m: Number(calValue) }, `${p.name} calibrated.`)) calibrating = ''; }}>Save</button>
+												<button class="hc-pill" onclick={() => (calibrating = '')}>Cancel</button>
+											</div>
+										</div>
+									</td>
+								</tr>
+							{/if}
+						{/each}
+					</tbody>
+				</table>
+			{/if}
+		</section>
+
+		<!-- Enroll -->
+		{#if canAct && nodes.length}
+			<section>
+				<h2 class="hc-head">Enroll a phone or watch</h2>
+				<p class="hc-quiet">
+					An iPhone or Apple Watch hides its address; enrolling lets the nodes know it. For two minutes the node offers
+					to pair as a heart rate monitor: open Bluetooth on the phone near that node and pair with it. Android phones
+					are tracked by the beacon the homeCore or Home Assistant companion app sends: find it in Seen nearby.
+				</p>
+				<div class="hc-row wrap">
+					<label class="hc-field">
+						<span class="hc-label">Node</span>
+						<select bind:value={enrollRoom}>
+							<option value="">Choose…</option>
+							{#each nodes.filter((n) => n.online) as n (n.room)}<option value={n.room}>{n.name}</option>{/each}
+						</select>
+					</label>
+					<label class="hc-field"><span class="hc-label">Name it</span><input bind:value={enrollName} placeholder="Alex’s phone" /></label>
+					{#if enrollLeft > 0}
+						<span class="hc-tag warn">Pairing open, {enrollLeft} s left</span>
+						<button class="hc-pill" onclick={cancelEnroll}>Stop</button>
+					{:else}
+						{#if enrolled && enrolled.known}
+							<span class="hc-tag warn">Same key as before for {enrolled.name || enrolled.id}</span>
+						{:else if enrolled}<span class="hc-tag good">Enrolled {enrolled.name || enrolled.id}</span>{/if}
+						<button class="hc-pill go" disabled={!enrollRoom || busy === 'enroll'} onclick={enroll}>Start enrolling</button>
+					{/if}
+				</div>
+				{#if enrolled?.known && !enrollLeft}
+					<p class="hc-quiet">
+						The device that paired gave the key the nodes already had. If it was this phone or watch, nothing changed and
+						it is still enrolled. If it didn’t show the node as connected, another Apple device paired instead: forget the
+						node in its Bluetooth settings and enroll again.
+					</p>
+				{/if}
+			</section>
+		{/if}
+
+		<!-- Nodes -->
+		<section>
+			<h2 class="hc-head">Nodes</h2>
+			{#if !nodes.length}
+				<p class="hc-quiet">No node has signed in yet. Set one up below.</p>
+			{:else}
+				<table class="hc-table">
+					<thead><tr><th>Node</th><th>Status</th><th>Hears</th><th>Max distance</th><th>Firmware</th><th></th></tr></thead>
+					<tbody>
+						{#each nodes as n (n.room)}
+							<tr>
+								<td><strong>{n.name}</strong><div class="hc-quiet small">{n.room}</div></td>
+								<td>
+									<span class="hc-dot {n.online === true ? 'good' : n.online === false ? 'bad' : ''}"></span>
+									{n.online === true ? `Up ${uptime(n.uptime_s)}` : n.online === false ? 'Offline' : 'Not said'}
+									{#if nodeNote(n.room)}<div class="small {nodeNote(n.room).tone}" role="status">{nodeNote(n.room).text}</div>{/if}
+									{#if n.update_error}<div class="bad small">{n.update_error}</div>{/if}
+								</td>
+								<td class="hc-num">{n.devices_heard}</td>
+								<td class="hc-num">{n.settings?.max_distance_m != null ? distance(n.settings.max_distance_m) : ''}</td>
+								<td>{n.firmware ?? ''}</td>
+								<td class="actions">
+									{#if canAct && n.online}
+										{#if admin}<button class="hc-pill" aria-expanded={tuning === n.room} onclick={() => tune(n)}>{tuning === n.room ? 'Close' : 'Settings'}</button>{/if}
+										<button class="hc-pill" disabled={busy === 'node' || !!nodeWork[n.room]} onclick={() => nodeDo(n, 'restart')}>Restart</button>
+										<button class="hc-pill" disabled={busy === 'node' || !!nodeWork[n.room]} onclick={() => nodeDo(n, 'update')}>Update</button>
+									{:else if admin && n.online === false}
+										<button
+											class="hc-pill danger"
+											onclick={async () => {
+												if (await hc.ui.confirm({ title: `Forget ${n.name}?`, body: 'Its node and room devices go from homeCore. If it comes back it is added again.', go: 'Forget', danger: true }))
+													await act('forget', 'forget_node', { room: n.room });
+											}}>Forget</button>
+									{/if}
+								</td>
+							</tr>
+							{#if tuning === n.room}
+								<tr class="editing">
+									<td colspan="6">
+										{#if nodeSetError}
+											<p class="bad">{nodeSetError}</p>
+										{:else if !nodeSet}
+											<p class="hc-quiet">Asking {n.name} for its settings…</p>
+										{:else}
+											<div class="nodeset">
+												{#each bySection(nodeSet.fields) as [section, fields] (section)}
+													<details open={section === 'Filtering' || section === 'Calibration'}>
+														<summary>{section}</summary>
+														<div class="fields">
+															{#each fields as f (f.key)}
+																{@const def = nodeSet.settings.defaults?.[f.key]}
+																<label class="hc-field" class:wide={f.kind === 'words'}>
+																	<span class="hc-label">{f.label}{f.unit ? ` (${f.unit})` : ''}</span>
+																	{#if f.kind === 'words'}
+																		<input type="text" spellcheck="false" bind:value={nodeDraft[f.key]} placeholder="None" />
+																	{:else}
+																		<input type="number" step={f.kind === 'int' ? 1 : 0.1} min={f.min} max={f.max} bind:value={nodeDraft[f.key]} placeholder={def != null ? `${def} (default)` : 'Default'} />
+																	{/if}
+																	<span class="hc-quiet small">{f.help}{f.live ? ' Takes effect at once.' : ''}</span>
+																</label>
+															{/each}
+														</div>
+													</details>
+												{/each}
+												<p class="hc-quiet small">
+													Leave a field empty for the node’s default. Wi-Fi, the broker login and the room’s name are on
+													{#if n.ip}<a href="http://{n.ip}/" target="_blank" rel="noopener noreferrer">the node’s own page</a>{:else}the node’s own page{/if}.
+												</p>
+												<div class="hc-row">
+													<button class="hc-pill go" disabled={busy === 'tune' || !!nodeChanges?.errors.length || !Object.keys(nodeChanges?.board ?? {}).length} onclick={() => saveTune(n)}>
+														{nodeChanges?.restarts ? 'Save and restart' : 'Save'}
+													</button>
+													<button class="hc-pill" onclick={closeTune}>Cancel</button>
+													{#each nodeChanges?.errors ?? [] as e (e)}<span class="bad small">{e}</span>{/each}
+													{#if nodeChanges?.restarts}<span class="hc-quiet small">The node restarts to take these, and misses about 15 seconds.</span>{/if}
+												</div>
+											</div>
+										{/if}
+									</td>
+								</tr>
+							{/if}
+						{/each}
+					</tbody>
+				</table>
+			{/if}
+		</section>
+
+		<!-- Seen nearby -->
+		<section>
+			<h2 class="hc-head">Seen nearby</h2>
+			{#if !nearby.length}
+				<p class="hc-quiet">Nothing untracked heard in the last ten minutes.</p>
+			{:else}
+				<table class="hc-table">
+					<thead><tr><th>Device</th><th>Nearest</th><th>Distance</th><th>Heard</th><th></th></tr></thead>
+					<tbody>
+						{#each nearby as d (d.id)}
+							<tr>
+								<td>{d.name ?? d.kind}<div class="hc-quiet small">{d.id}</div></td>
+								<td>{roomName(d.room)}</td>
+								<td class="hc-num">{distance(d.distance_m)}</td>
+								<td>{ago(d.last_seen, now)}</td>
+								<td class="actions">
+									{#if canAct}<button class="hc-pill" disabled={busy === 'track'} onclick={() => act('track', 'track', { id: d.id }, 'Tracked.')}>Track</button>{/if}
+								</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			{/if}
+		</section>
+
+		<!-- Node logins -->
+		{#if admin}
+			<section>
+				<h2 class="hc-head">Set up a node</h2>
+				<p class="hc-quiet">
+					Flash ESPresense onto an ESP32 from espresense.com, join it to your Wi-Fi, and open its page. Under MQTT give
+					it the address of the computer homeCore runs on ({brokerHost}), homeCore’s MQTT port (1883 unless it was changed) and a login made here; under Room, the room it is in. Each
+					node gets its own login. There is no topic to set, as ESPresense always uses its own. Turn off Home Assistant
+					discovery: homeCore doesn’t read it.
+				</p>
+				{#if brokerAsks === false}
+					<p class="warn">homeCore’s broker doesn’t ask for logins yet, so a node signs in without one.</p>
+				{/if}
+				{#if loginsError}<p class="bad">{loginsError}</p>{/if}
+				{#if made}
+					<div class="hc-card made" role="status">
+						<p>Login <strong>{made.user}</strong> made. Its password is shown this once:</p>
+						<code>{made.password}</code>
+						<button class="hc-pill" onclick={() => navigator.clipboard?.writeText(made.password)}>Copy</button>
+						<button class="hc-pill" onclick={() => (made = null)}>Done</button>
+					</div>
+				{/if}
+				<div class="hc-row wrap">
+					<label class="hc-field"><span class="hc-label">Room the node is in</span><input bind:value={newLoginRoom} placeholder="Office" /></label>
+					<button class="hc-pill go" disabled={!loginUser(newLoginRoom)} onclick={makeLogin}>Make a login</button>
+					{#if loginUser(newLoginRoom)}<span class="hc-quiet small">{loginUser(newLoginRoom)}</span>{/if}
+				</div>
+				{#if logins.length}
+					<table class="hc-table">
+						<thead><tr><th>Login</th><th>For</th><th>Last signed in</th><th></th></tr></thead>
+						<tbody>
+							{#each logins as l (l.user)}
+								<tr>
+									<td>{l.user}</td>
+									<td>{l.label}</td>
+									<td>{l.last_login ? ago(l.last_login, now) : 'Not since homeCore started'}</td>
+									<td class="actions"><button class="hc-pill danger" onclick={() => removeLogin(l.user)}>Remove</button></td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				{/if}
+			</section>
+		{/if}
+	{/if}
+</div>
+
+<style>
+	.page {
+		display: grid;
+		gap: 1.25rem;
+	}
+	section {
+		display: grid;
+		gap: 0.5rem;
+	}
+	.sum {
+		flex-wrap: wrap;
+		gap: 0.5rem;
+	}
+	.between {
+		justify-content: space-between;
+	}
+	.wrap {
+		flex-wrap: wrap;
+		align-items: end;
+		gap: 0.5rem;
+	}
+	.filter {
+		max-width: 16rem;
+	}
+	tr.editing > td {
+		background: var(--hc-surface-2, rgba(127, 127, 127, 0.06));
+	}
+	tr.open > td {
+		border-bottom-color: transparent;
+	}
+	.rooms td {
+		vertical-align: top;
+	}
+	.holder {
+		font-weight: 600;
+	}
+	.editor {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+		gap: 1rem 2rem;
+		padding: 0.25rem 0;
+	}
+	.editor .col {
+		display: grid;
+		gap: 0.5rem;
+		align-content: start;
+	}
+	.editor p {
+		margin: 0;
+	}
+	.nodeset {
+		display: grid;
+		gap: 0.6rem;
+	}
+	.nodeset details summary {
+		cursor: pointer;
+		font-weight: 600;
+		padding: 0.2rem 0;
+	}
+	.nodeset p {
+		margin: 0;
+	}
+	.fields {
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr));
+		gap: 0.75rem 1.25rem;
+		padding: 0.4rem 0 0.6rem;
+	}
+	.fields .wide {
+		grid-column: 1 / -1;
+	}
+	.editor ol {
+		margin: 0;
+		padding-left: 1.2rem;
+		display: grid;
+		gap: 0.6rem;
+	}
+	.small {
+		font-size: 0.85em;
+	}
+	.actions {
+		text-align: right;
+		white-space: nowrap;
+	}
+	.bad {
+		color: var(--hc-bad, #c0392b);
+	}
+	.good {
+		color: var(--hc-good, #2e7d32);
+	}
+	tr.dim td {
+		opacity: 0.55;
+	}
+	.warn {
+		color: var(--hc-warn, #b26a00);
+	}
+	.made code {
+		display: block;
+		font-size: 1.1em;
+		padding: 0.4rem 0;
+		user-select: all;
+	}
+	.calib p {
+		margin: 0 0 0.4rem;
+	}
+</style>

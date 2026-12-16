@@ -1,0 +1,1753 @@
+//! Everything the plugin knows, on one task.
+//!
+//! Every input (a node's message, a command, a page's action, the one-second
+//! tick, a scene's result) comes in on one channel and is handled in turn, so
+//! there are no locks and no two decisions about a room at once. Nothing
+//! slow happens here: scenes are activated on tasks of their own and their
+//! results come back as inputs.
+//!
+//! Devices in homeCore:
+//! - a **node** per ESPresense room: online, firmware, uptime, memory, its
+//!   settings (writable), restart, update, enroll;
+//! - a **person** per tracked id (enrolled ones are tracked unless ignored):
+//!   the room they're in, distance, home;
+//! - a **room** per node: who is there, whose room it is (`active_person`),
+//!   and the scene that last followed.
+
+use chrono::{DateTime, Duration, Utc};
+use plugin_sdk_rs::types::schema::DeviceSchema;
+use plugin_sdk_rs::types::PluginNotice;
+use plugin_sdk_rs::{ApiAccess, CommandResult, DevicePublisher, PluginNotices};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use tokio::sync::{mpsc, oneshot, watch};
+use tracing::{debug, info, warn};
+
+use crate::board;
+use crate::espresense::{self, Msg, NodeSetting};
+use crate::locate::{Locator, Tuning};
+use crate::priority;
+use crate::schema;
+use crate::store::{Doc, RoomSetup, Store, Tracked};
+
+/// How long after start no scene is activated: who is where is still being
+/// learnt, and a restart must not change every room's lights.
+const WARMUP_SECS: i64 = 35;
+/// How long a node offers to pair when asked to enroll.
+const ENROLL_SECS: i64 = 120;
+/// A node that says nothing for this long is offline: an online node reports
+/// what it hears every few seconds and its health every 15.
+const SILENT_SECS: i64 = 30;
+/// How long an untracked device stays on the "seen nearby" list.
+const NEARBY_KEEP_MINS: i64 = 10;
+const NEARBY_MAX: usize = 300;
+/// A node "hears" a device it reported within this long.
+const HEARD_SECS: i64 = 60;
+
+pub enum Input {
+    Message {
+        topic: String,
+        payload: Vec<u8>,
+        /// Replayed by the broker on subscribing, not sent just now.
+        retained: bool,
+    },
+    Command {
+        hc_id: String,
+        cmd: Value,
+    },
+    Action {
+        cmd: Value,
+        reply: oneshot::Sender<Value>,
+    },
+    Tick,
+    SceneDone {
+        room: String,
+        scene: String,
+        result: Result<(), String>,
+    },
+}
+
+#[derive(Default)]
+struct Node {
+    hc_id: String,
+    /// What the node calls itself (`name`), when it said.
+    name: Option<String>,
+    online: Option<bool>,
+    firmware: Option<String>,
+    /// Its address, from its health report: its own settings are reached there.
+    ip: Option<String>,
+    settings: BTreeMap<String, Value>,
+    update_error: Option<String>,
+    uptime_s: Option<i64>,
+    free_heap: Option<i64>,
+    /// Devices it reported, and when.
+    heard: HashMap<String, DateTime<Utc>>,
+    registered: bool,
+    published: Map<String, Value>,
+    /// Every value it has published under its room (`rooms/<room>/<key>`),
+    /// so forgetting it clears them all, the ones this plugin doesn't read
+    /// too.
+    keys: BTreeSet<String>,
+    /// Its last live message (a reading or its health report).
+    live_at: Option<DateTime<Utc>>,
+    /// Taken as offline for saying nothing, not by its own status: the
+    /// broker only notices a node that lost power after its keep-alive.
+    silent: bool,
+}
+
+#[derive(Default)]
+struct Person {
+    hc_id: String,
+    locator: Locator,
+    /// The last signal each node had, for calibrating: (rssi, rssi@1m, when).
+    signal: BTreeMap<String, (Option<f64>, Option<f64>, DateTime<Utc>)>,
+    /// The name its sightings carry.
+    seen_name: Option<String>,
+    registered: bool,
+    published: Map<String, Value>,
+}
+
+#[derive(Default)]
+struct RoomState {
+    hc_id: String,
+    /// Who is here, in the order they came in.
+    present: Vec<(String, DateTime<Utc>)>,
+    holder: Option<String>,
+    holder_since: Option<DateTime<Utc>>,
+    last_scene: Option<String>,
+    last_scene_at: Option<DateTime<Utc>>,
+    scene_error: Option<String>,
+    registered: bool,
+    published: Map<String, Value>,
+}
+
+struct Nearby {
+    name: Option<String>,
+    room: String,
+    distance: f64,
+    at: DateTime<Utc>,
+}
+
+pub struct Engine {
+    publisher: DevicePublisher,
+    notices: PluginNotices,
+    store: Store,
+    doc: Doc,
+    tuning: Tuning,
+    step: f64,
+    started: DateTime<Utc>,
+    nodes: BTreeMap<String, Node>,
+    people: BTreeMap<String, Person>,
+    rooms: BTreeMap<String, RoomState>,
+    /// ESPresense's own device configs (names, calibration), by id.
+    configs: BTreeMap<String, Value>,
+    /// Configs the broker has said since start; the rest of `configs` came
+    /// from the setup file and are put back after the warm-up.
+    configs_heard: HashSet<String>,
+    /// The node offering to pair, and since when.
+    enrolling: Option<(String, DateTime<Utc>)>,
+    /// Configs this plugin published itself, and when: heard back, they are
+    /// no enrollment.
+    own_configs: HashMap<String, DateTime<Utc>>,
+    /// The last device enrolled while the plugin ran: for the page.
+    last_enrolled: Option<Value>,
+    nearby: HashMap<String, Nearby>,
+    api: watch::Receiver<Option<ApiAccess>>,
+    http: reqwest::Client,
+    tx: mpsc::Sender<Input>,
+    dropped: Arc<AtomicU64>,
+    reconciled: bool,
+}
+
+pub fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// Whether the broker kept its retained device configs, judging by those
+/// heard since starting: a node's own beacon config is sent again whenever
+/// it reconnects, so only another device's tells.
+fn broker_kept_configs(heard: &HashSet<String>, configs: &BTreeMap<String, Value>) -> bool {
+    heard
+        .iter()
+        .any(|id| !espresense::is_node_beacon(id, configs.get(id)))
+}
+
+fn iso(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+fn round1(x: f64) -> f64 {
+    (x * 10.0).round() / 10.0
+}
+
+impl Engine {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        publisher: DevicePublisher,
+        notices: PluginNotices,
+        store: Store,
+        tuning: Tuning,
+        step: f64,
+        api: watch::Receiver<Option<ApiAccess>>,
+        tx: mpsc::Sender<Input>,
+        dropped: Arc<AtomicU64>,
+    ) -> Self {
+        let doc = match store.load() {
+            Ok(d) => {
+                notices.clear("setup_unreadable");
+                d
+            }
+            Err(e) => {
+                warn!(path = %store.path().display(), error = %e, "The saved setup can't be read; starting empty and not saving over it");
+                notices.raise(
+                    PluginNotice::error(
+                        "setup_unreadable",
+                        format!("The saved people and rooms can't be read: {e}"),
+                    )
+                    .with_remedy(format!(
+                        "Fix or remove {} and restart the plugin. Nothing is saved over it meanwhile.",
+                        store.path().display()
+                    )),
+                );
+                Doc::default()
+            }
+        };
+        let configs = doc.configs.clone();
+        Self {
+            publisher,
+            notices,
+            store,
+            doc,
+            tuning,
+            step,
+            started: Utc::now(),
+            nodes: BTreeMap::new(),
+            people: BTreeMap::new(),
+            rooms: BTreeMap::new(),
+            configs,
+            configs_heard: HashSet::new(),
+            enrolling: None,
+            own_configs: HashMap::new(),
+            last_enrolled: None,
+            nearby: HashMap::new(),
+            api,
+            http: http_client(),
+            tx,
+            dropped,
+            reconciled: false,
+        }
+    }
+
+    pub async fn run(mut self, mut rx: mpsc::Receiver<Input>) {
+        // Everyone tracked is a device from the start: those tracked by hand,
+        // and enrolled devices known from their saved configs.
+        let ids: Vec<String> = self
+            .doc
+            .tracked
+            .keys()
+            .chain(self.configs.keys())
+            .filter(|id| self.is_tracked(id))
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for id in ids {
+            self.person_entry(&id);
+            self.register_person(&id).await;
+        }
+        while let Some(input) = rx.recv().await {
+            let now = Utc::now();
+            match input {
+                Input::Message {
+                    topic,
+                    payload,
+                    retained,
+                } => self.on_message(&topic, &payload, retained, now).await,
+                Input::Command { hc_id, cmd } => self.on_command(&hc_id, &cmd).await,
+                Input::Action { cmd, reply } => {
+                    // A node's own settings are read and saved over HTTP,
+                    // away from this loop: a slow node mustn't hold up the
+                    // readings.
+                    if let Some(job) = self.board_job(&cmd) {
+                        tokio::spawn(async move {
+                            let _ = reply.send(job.run().await);
+                        });
+                        continue;
+                    }
+                    let answer = self.on_action(&cmd, now).await;
+                    let _ = reply.send(answer);
+                }
+                Input::Tick => self.on_tick(now).await,
+                Input::SceneDone {
+                    room,
+                    scene,
+                    result,
+                } => self.on_scene_done(&room, &scene, result, now).await,
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Messages from the nodes
+    // -----------------------------------------------------------------------
+
+    async fn on_message(
+        &mut self,
+        topic: &str,
+        payload: &[u8],
+        retained: bool,
+        now: DateTime<Utc>,
+    ) {
+        match espresense::parse(topic, payload) {
+            Msg::Seen { id, room, sighting } => {
+                let id = self.unalias(id);
+                // A node that reports before its status arrives is published
+                // now, not at the next tick.
+                let new = !self.nodes.contains_key(&room);
+                self.node_live(&room, now).await;
+                self.node_entry(&room).heard.insert(id.clone(), now);
+                if new {
+                    self.publish_node(&room).await;
+                }
+                if self.is_tracked(&id) {
+                    let p = self.person_entry(&id);
+                    p.locator.hear(&room, sighting.distance, now);
+                    p.signal
+                        .insert(room.clone(), (sighting.rssi, sighting.rssi_at_1m, now));
+                    if sighting.name.is_some() {
+                        p.seen_name = sighting.name.clone();
+                    }
+                    self.relocate(&id, now).await;
+                } else {
+                    self.remember_nearby(id, room, sighting.distance, sighting.name, now);
+                }
+            }
+            Msg::Status { room, online } => {
+                let n = self.node_entry(&room);
+                n.online = Some(online);
+                n.silent = false;
+                if online {
+                    n.live_at = Some(now);
+                }
+                if !online {
+                    info!(room, "ESPresense node went offline");
+                }
+                self.publish_node(&room).await;
+            }
+            Msg::Telemetry { room, tele } => {
+                self.node_live(&room, now).await;
+                let n = self.node_entry(&room);
+                n.uptime_s = tele.get("uptime").and_then(Value::as_i64);
+                n.free_heap = tele.get("freeHeap").and_then(Value::as_i64);
+                n.ip = tele.get("ip").and_then(Value::as_str).map(str::to_string);
+                if let Some(v) = ["ver", "version", "firm"]
+                    .iter()
+                    .find_map(|k| tele.get(*k).and_then(Value::as_str))
+                {
+                    n.firmware = Some(v.to_string());
+                }
+                self.publish_node(&room).await;
+            }
+            Msg::Setting { room, key, text } => {
+                let n = self.node_entry(&room);
+                n.keys.insert(key.clone());
+                match key.as_str() {
+                    "name" => n.name = Some(text).filter(|t| !t.is_empty()),
+                    "update_error" => n.update_error = Some(text).filter(|t| !t.is_empty()),
+                    "version" | "firmware" => n.firmware = Some(text).filter(|t| !t.is_empty()),
+                    k => {
+                        if let Some(s) = NodeSetting::by_key(k) {
+                            match s.read(&text) {
+                                Some(v) => {
+                                    n.settings.insert(s.attr.to_string(), v);
+                                }
+                                None => {
+                                    debug!(room, key = k, text, "A setting this plugin can't read")
+                                }
+                            }
+                        }
+                    }
+                }
+                self.publish_node(&room).await;
+            }
+            Msg::DeviceConfig { id, config } => {
+                let was = self.is_tracked(&id);
+                self.configs_heard.insert(id.clone());
+                // Only a config sent just now by a node: not one the broker
+                // replays, and not one this plugin sent itself.
+                let own = self
+                    .own_configs
+                    .remove(&id)
+                    .is_some_and(|at| now - at <= Duration::seconds(30));
+                if let (Some(c), Some((room, since)), false, false) =
+                    (&config, &self.enrolling, retained, own)
+                {
+                    if now - *since <= Duration::seconds(ENROLL_SECS + 30)
+                        && !espresense::is_node_beacon(&id, Some(c))
+                    {
+                        let name = c.get("name").and_then(Value::as_str).unwrap_or_default();
+                        // A key the nodes already had: a device that paired
+                        // before answered, which may not be the one meant.
+                        let known = self.configs.contains_key(&id);
+                        if known {
+                            warn!(id, name, room, "Enrolled a key the nodes already had");
+                        } else {
+                            info!(id, name, room, "Enrolled");
+                        }
+                        self.last_enrolled = Some(json!({
+                            "id": id, "name": name, "room": room, "at": iso(now), "known": known,
+                        }));
+                        self.enrolling = None;
+                        // Enrolling it is asking for it to be tracked.
+                        if self.doc.ignored.remove(&id) {
+                            let _ = self.save();
+                        }
+                    }
+                }
+                match config {
+                    Some(c) => {
+                        self.configs.insert(id.clone(), c.clone());
+                        if self.doc.configs.get(&id) != Some(&c) {
+                            self.doc.configs.insert(id.clone(), c);
+                            let _ = self.save();
+                        }
+                    }
+                    None => {
+                        self.configs.remove(&id);
+                        if self.doc.configs.remove(&id).is_some() {
+                            let _ = self.save();
+                        }
+                    }
+                }
+                if self.is_tracked(&id) && !was {
+                    info!(id, "An enrolled device; tracking it");
+                    self.nearby.remove(&id);
+                    self.person_entry(&id);
+                    self.register_person(&id).await;
+                } else if self.is_tracked(&id) {
+                    // Its name may have changed.
+                    self.register_person(&id).await;
+                } else if was {
+                    self.drop_person(&id, now).await;
+                }
+            }
+            Msg::Ignored(why) => debug!(topic, why, "ESPresense message ignored"),
+        }
+    }
+
+    fn remember_nearby(
+        &mut self,
+        id: String,
+        room: String,
+        distance: f64,
+        name: Option<String>,
+        now: DateTime<Utc>,
+    ) {
+        if espresense::is_node_beacon(&id, self.configs.get(&id)) {
+            return;
+        }
+        let e = self.nearby.entry(id).or_insert(Nearby {
+            name: None,
+            room: room.clone(),
+            distance,
+            at: now,
+        });
+        // The nearest node's view, or a fresher one from the same.
+        if e.room == room || distance <= e.distance || now - e.at > Duration::seconds(30) {
+            e.room = room;
+            e.distance = distance;
+        }
+        e.at = now;
+        if name.is_some() {
+            e.name = name;
+        }
+        if self.nearby.len() > NEARBY_MAX {
+            if let Some(oldest) = self
+                .nearby
+                .iter()
+                .min_by_key(|(_, n)| n.at)
+                .map(|(k, _)| k.clone())
+            {
+                self.nearby.remove(&oldest);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Who is tracked
+    // -----------------------------------------------------------------------
+
+    /// Tracked by hand, or enrolled with ESPresense and not ignored.
+    /// The id a reading is about. A node reports a device under the `id` its
+    /// config gives (an enrolled phone's alias, such as `alex_s_iphone`); the
+    /// device is known by its config's own id (`irk:…`).
+    fn unalias(&self, reported: String) -> String {
+        self.configs
+            .iter()
+            .find(|(key, c)| {
+                key.as_str() != reported
+                    && c.get("id").and_then(Value::as_str) == Some(reported.as_str())
+            })
+            .map(|(key, _)| key.clone())
+            .unwrap_or(reported)
+    }
+
+    fn is_tracked(&self, id: &str) -> bool {
+        let config = self.configs.get(id);
+        if espresense::is_node_beacon(id, config) {
+            return false;
+        }
+        self.doc.tracked.contains_key(id) || (config.is_some() && !self.doc.ignored.contains(id))
+    }
+
+    fn display_name(&self, id: &str) -> String {
+        if let Some(t) = self
+            .doc
+            .tracked
+            .get(id)
+            .filter(|t| !t.name.trim().is_empty())
+        {
+            return t.name.clone();
+        }
+        if let Some(n) = self
+            .configs
+            .get(id)
+            .and_then(|c| c.get("name"))
+            .and_then(Value::as_str)
+            .filter(|n| !n.trim().is_empty())
+        {
+            return n.to_string();
+        }
+        if let Some(n) = self.people.get(id).and_then(|p| p.seen_name.clone()) {
+            return n;
+        }
+        id.to_string()
+    }
+
+    fn node_name(&self, room: &str) -> String {
+        self.nodes
+            .get(room)
+            .and_then(|n| n.name.clone())
+            .unwrap_or_else(|| title(room))
+    }
+
+    fn person_entry(&mut self, id: &str) -> &mut Person {
+        let hc_id = plugin_sdk_rs::local_id(&["person", id])
+            .and_then(|l| self.publisher.device_id(&l).ok())
+            .unwrap_or_default();
+        self.people.entry(id.to_string()).or_insert_with(|| Person {
+            hc_id,
+            ..Default::default()
+        })
+    }
+
+    fn node_entry(&mut self, room: &str) -> &mut Node {
+        if !self.rooms.contains_key(room) {
+            let hc_id = plugin_sdk_rs::local_id(&["room", room])
+                .and_then(|l| self.publisher.device_id(&l).ok())
+                .unwrap_or_default();
+            self.rooms.insert(
+                room.to_string(),
+                RoomState {
+                    hc_id,
+                    ..Default::default()
+                },
+            );
+        }
+        let hc_id = plugin_sdk_rs::local_id(&["node", room])
+            .and_then(|l| self.publisher.device_id(&l).ok())
+            .unwrap_or_default();
+        self.nodes.entry(room.to_string()).or_insert_with(|| Node {
+            hc_id,
+            ..Default::default()
+        })
+    }
+
+    async fn drop_person(&mut self, id: &str, now: DateTime<Utc>) {
+        let Some(p) = self.people.remove(id) else {
+            return;
+        };
+        if p.registered && !p.hc_id.is_empty() {
+            if let Err(e) = self
+                .publisher
+                .unregister_device(self.publisher.plugin_id(), &p.hc_id)
+                .await
+            {
+                warn!(id, error = %e, "Could not remove the person's device");
+            }
+        }
+        // Out of every room it was in.
+        let rooms: Vec<String> = self.rooms.keys().cloned().collect();
+        for room in rooms {
+            self.reassign(&room, now).await;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Where people are, and whose room it is
+    // -----------------------------------------------------------------------
+
+    async fn relocate(&mut self, id: &str, now: DateTime<Utc>) {
+        let tuning = self.tuning;
+        let Some(p) = self.people.get_mut(id) else {
+            return;
+        };
+        let before = p.locator.room.clone();
+        let after = p.locator.decide(now, &tuning);
+        if before != after {
+            info!(id, from = ?before, to = ?after, "Moved");
+            for room in [before, after.clone()].into_iter().flatten() {
+                self.reassign(&room, now).await;
+            }
+        }
+        self.publish_person(id, now).await;
+    }
+
+    /// Who is in `room` now, and whose room it is.
+    async fn reassign(&mut self, room: &str, now: DateTime<Utc>) {
+        let here: Vec<String> = self
+            .people
+            .iter()
+            .filter(|(_, p)| p.locator.room.as_deref() == Some(room))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let ranking = self
+            .doc
+            .rooms
+            .get(room)
+            .map(|r| r.ranking.clone())
+            .unwrap_or_default();
+        let Some(state) = self.rooms.get_mut(room) else {
+            return;
+        };
+        state.present.retain(|(id, _)| here.contains(id));
+        let arrived: Vec<String> = here
+            .iter()
+            .filter(|id| !state.present.iter().any(|(p, _)| p == *id))
+            .cloned()
+            .collect();
+        for id in &arrived {
+            state.present.push((id.clone(), now));
+        }
+        let present: Vec<String> = state.present.iter().map(|(id, _)| id.clone()).collect();
+        let holder = priority::holder(state.holder.as_deref(), &present, &arrived, &ranking);
+        let changed = holder != state.holder;
+        if changed {
+            info!(room, from = ?state.holder, to = ?holder, "The room changed hands");
+            state.holder = holder.clone();
+            state.holder_since = holder.as_ref().map(|_| now);
+        }
+        if changed {
+            self.follow(room, holder.as_deref(), now);
+        }
+        self.publish_room(room).await;
+    }
+
+    /// The room's scene for its new holder (or for empty), if the room
+    /// follows its people.
+    fn follow(&mut self, room: &str, holder: Option<&str>, now: DateTime<Utc>) {
+        let Some(setup) = self.doc.rooms.get(room).filter(|s| s.follow) else {
+            return;
+        };
+        let scene = match holder {
+            Some(h) => setup.scenes.get(h).cloned(),
+            None => setup.empty_scene.clone(),
+        };
+        let Some(scene) = scene.filter(|s| !s.trim().is_empty()) else {
+            return;
+        };
+        if now - self.started < Duration::seconds(WARMUP_SECS) {
+            debug!(room, scene, "Still learning who is where; no scene yet");
+            return;
+        }
+        self.activate(room, scene);
+    }
+
+    fn activate(&mut self, room: &str, scene: String) {
+        let access = self.api.borrow().clone();
+        let tx = self.tx.clone();
+        let http = self.http.clone();
+        let room = room.to_string();
+        info!(room, scene, "Activating the room's scene");
+        tokio::spawn(async move {
+            let result = match access {
+                None => {
+                    Err("homeCore hasn't given this plugin access to its scenes yet".to_string())
+                }
+                Some(a) if !a.scopes.iter().any(|s| s == "scenes:run") => {
+                    Err("homeCore gave this plugin no permission to run scenes".to_string())
+                }
+                Some(a) => activate_scene(&http, &a, &scene).await,
+            };
+            let _ = tx
+                .send(Input::SceneDone {
+                    room,
+                    scene,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    async fn on_scene_done(
+        &mut self,
+        room: &str,
+        scene: &str,
+        result: Result<(), String>,
+        now: DateTime<Utc>,
+    ) {
+        let Some(state) = self.rooms.get_mut(room) else {
+            return;
+        };
+        match &result {
+            Ok(()) => {
+                state.last_scene = Some(scene.to_string());
+                state.last_scene_at = Some(now);
+                state.scene_error = None;
+                self.notices.clear("scenes_failing");
+            }
+            Err(e) => {
+                warn!(room, scene, error = %e, "The room's scene could not be activated");
+                state.scene_error = Some(e.clone());
+                self.notices.raise(
+                    PluginNotice::warning(
+                        "scenes_failing",
+                        format!("A room scene could not be activated: {e}"),
+                    )
+                    .with_remedy(
+                        "Check the scene still exists, and that the plugin's access to homeCore \
+                         includes running scenes (Plugins › ESPresense).",
+                    ),
+                );
+            }
+        }
+        self.publish_room(room).await;
+    }
+
+    /// A live message from a node: one taken as offline for saying nothing
+    /// is back.
+    async fn node_live(&mut self, room: &str, now: DateTime<Utc>) {
+        let n = self.node_entry(room);
+        n.live_at = Some(now);
+        if n.silent {
+            n.silent = false;
+            n.online = Some(true);
+            info!(room, "The ESPresense node is heard again");
+            self.publish_node(room).await;
+        }
+    }
+
+    async fn on_tick(&mut self, now: DateTime<Utc>) {
+        let ids: Vec<String> = self.people.keys().cloned().collect();
+        for id in ids {
+            self.relocate(&id, now).await;
+        }
+        let rooms: Vec<String> = self.nodes.keys().cloned().collect();
+        let started = self.started;
+        for room in &rooms {
+            if let Some(n) = self.nodes.get_mut(room) {
+                let quiet_since = n.live_at.unwrap_or(started).max(started);
+                if n.online == Some(true) && now - quiet_since > Duration::seconds(SILENT_SECS) {
+                    info!(
+                        room,
+                        secs = SILENT_SECS,
+                        "Nothing from the ESPresense node; taking it as offline"
+                    );
+                    n.online = Some(false);
+                    n.silent = true;
+                }
+                n.heard
+                    .retain(|_, at| now - *at <= Duration::seconds(HEARD_SECS));
+            }
+            self.publish_node(room).await;
+        }
+        self.nearby
+            .retain(|_, n| now - n.at <= Duration::minutes(NEARBY_KEEP_MINS));
+        let dropped = self.dropped.swap(0, Ordering::Relaxed);
+        if dropped > 0 {
+            warn!(
+                dropped,
+                "ESPresense messages arrived faster than they could be handled; some were dropped"
+            );
+            self.notices.raise(PluginNotice::warning(
+                "messages_dropped",
+                format!("{dropped} ESPresense messages were dropped in a second: more than the plugin keeps up with."),
+            ).with_remedy("Lower the nodes' reporting (Max distance, or include only the devices you track)."));
+        } else {
+            self.notices.clear("messages_dropped");
+        }
+        // Devices from an earlier run that aren't here any more, once the
+        // retained messages have said which nodes there are.
+        if !self.reconciled && now - self.started >= Duration::seconds(WARMUP_SECS) {
+            self.restore_configs().await;
+            self.reconcile().await;
+        }
+    }
+
+    /// The device configs the broker no longer holds (it restarted), put
+    /// back as the nodes left them: retained, for every node.
+    async fn restore_configs(&mut self) {
+        // A broker that kept its retained messages replays the other device
+        // configs: then a config missing now was removed on purpose (in
+        // ESPresense, while this plugin was stopped) and is forgotten, not
+        // put back. Only the configs of devices that aren't nodes tell: a
+        // node sends its room settings and its own beacon's config again
+        // whenever it reconnects, but nothing sends a phone's. With none
+        // heard at all, the broker lost them, and all are put back.
+        let kept = broker_kept_configs(&self.configs_heard, &self.configs);
+        if kept {
+            let gone: Vec<String> = self
+                .doc
+                .configs
+                .keys()
+                .filter(|id| !self.configs_heard.contains(*id))
+                .cloned()
+                .collect();
+            if !gone.is_empty() {
+                for id in &gone {
+                    info!(id, "An ESPresense device config was removed while the plugin was stopped; forgetting it");
+                    self.doc.configs.remove(id);
+                    self.configs.remove(id);
+                }
+                let _ = self.save();
+                for id in gone {
+                    if !self.is_tracked(&id) && self.people.contains_key(&id) {
+                        self.drop_person(&id, Utc::now()).await;
+                    }
+                }
+            }
+            return;
+        }
+        let missing: Vec<(String, Value)> = self
+            .doc
+            .configs
+            .iter()
+            .filter(|(id, _)| !self.configs_heard.contains(*id) && espresense::topic_safe(id))
+            .map(|(id, c)| (id.clone(), c.clone()))
+            .collect();
+        for (id, config) in missing {
+            info!(
+                id,
+                "Putting back an ESPresense device config the broker lost"
+            );
+            self.own_configs.insert(id.clone(), Utc::now());
+            if let Err(e) = self
+                .publisher
+                .publish_topic(
+                    &espresense::config_topic(&id),
+                    config.to_string().as_bytes(),
+                    true,
+                )
+                .await
+            {
+                warn!(id, error = %e, "Could not put back a device config");
+            }
+        }
+    }
+
+    async fn reconcile(&mut self) {
+        let live: HashSet<String> = self
+            .nodes
+            .values()
+            .map(|n| n.hc_id.clone())
+            .chain(self.rooms.values().map(|r| r.hc_id.clone()))
+            .chain(self.people.values().map(|p| p.hc_id.clone()))
+            .filter(|id| !id.is_empty())
+            .collect();
+        match self.publisher.reconcile_devices(live).await {
+            Ok(r) => {
+                if !r.stale_unregistered.is_empty() {
+                    info!(removed = ?r.stale_unregistered, "Removed devices from an earlier run");
+                }
+                self.reconciled = true;
+            }
+            Err(e) => warn!(error = %e, "Could not clear leftover devices; trying again"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Publishing
+    // -----------------------------------------------------------------------
+
+    /// Only what changed, as a partial.
+    async fn send_changes(
+        publisher: &DevicePublisher,
+        hc_id: &str,
+        published: &mut Map<String, Value>,
+        now: Map<String, Value>,
+    ) {
+        let mut patch = Map::new();
+        for (k, v) in now {
+            if published.get(&k) != Some(&v) {
+                published.insert(k.clone(), v.clone());
+                patch.insert(k, v);
+            }
+        }
+        if patch.is_empty() {
+            return;
+        }
+        if let Err(e) = publisher
+            .publish_state_partial(hc_id, &Value::Object(patch))
+            .await
+        {
+            warn!(hc_id, error = %e, "Failed to publish state");
+            // Said again next time.
+            published.clear();
+        }
+    }
+
+    async fn register(
+        &self,
+        hc_id: &str,
+        name: &str,
+        device_type: &str,
+        schema: DeviceSchema,
+        commands: bool,
+    ) -> bool {
+        let hw = plugin_sdk_rs::DeviceHardware::new().manufacturer("ESPresense");
+        if let Err(e) = self
+            .publisher
+            .register_device_detailed(hc_id, name, Some(device_type), None, None, Some(&hw))
+            .await
+        {
+            warn!(hc_id, error = %e, "Failed to register device");
+            return false;
+        }
+        let schema = serde_json::to_value(&schema).unwrap_or(Value::Null);
+        if let Err(e) = self
+            .publisher
+            .register_device_schema_json(hc_id, &schema)
+            .await
+        {
+            warn!(hc_id, error = %e, "Failed to publish device schema");
+        }
+        if commands {
+            if let Err(e) = self.publisher.subscribe_commands(hc_id).await {
+                warn!(hc_id, error = %e, "Failed to subscribe commands");
+            }
+        }
+        if let Err(e) = self.publisher.publish_availability(hc_id, true).await {
+            warn!(hc_id, error = %e, "Failed to publish availability");
+        }
+        true
+    }
+
+    async fn register_person(&mut self, id: &str) {
+        let name = self.display_name(id);
+        let Some(hc_id) = self.people.get(id).map(|p| p.hc_id.clone()) else {
+            return;
+        };
+        if hc_id.is_empty() {
+            warn!(
+                id,
+                "An ESPresense id that can't be a homeCore device id; not tracked"
+            );
+            return;
+        }
+        let ok = self
+            .register(&hc_id, &name, "presence_sensor", schema::person(), false)
+            .await;
+        if let Some(p) = self.people.get_mut(id) {
+            p.registered = ok;
+            p.published.clear();
+        }
+        self.publish_person(id, Utc::now()).await;
+    }
+
+    async fn publish_person(&mut self, id: &str, now: DateTime<Utc>) {
+        let step = self.step;
+        let tuning = self.tuning;
+        let room_names: BTreeMap<String, String> = self
+            .nodes
+            .keys()
+            .map(|r| (r.clone(), self.node_name(r)))
+            .collect();
+        let Some(p) = self.people.get_mut(id) else {
+            return;
+        };
+        if !p.registered {
+            return;
+        }
+        let room = p.locator.room.clone();
+        let mut a = Map::new();
+        a.insert("espresense_id".into(), json!(id));
+        a.insert("room".into(), json!(room));
+        a.insert(
+            "room_name".into(),
+            json!(room
+                .as_ref()
+                .map(|r| room_names.get(r).cloned().unwrap_or_else(|| title(r)))),
+        );
+        let home = json!(p.locator.home(now, &tuning));
+        let roomed = p.published.get("room") != Some(&json!(room));
+        let homed = p.published.get("home") != Some(&home);
+        a.insert("home".into(), home);
+        // When last seen, at most once a minute while nothing else changes:
+        // a node reports a person every second or two, and each would be a
+        // history entry.
+        let seen = p.locator.last_seen();
+        let shown = p
+            .published
+            .get("last_seen")
+            .and_then(Value::as_str)
+            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| t.with_timezone(&Utc));
+        let last_seen = match (seen, shown) {
+            (Some(s), Some(o)) if !roomed && !homed && s - o < Duration::seconds(60) => {
+                json!(iso(o))
+            }
+            (s, _) => json!(s.map(iso)),
+        };
+        a.insert("last_seen".into(), last_seen);
+        // Distance in steps, so a person standing still writes no history.
+        let d = p.locator.distance();
+        let old = p.published.get("distance_m").and_then(Value::as_f64);
+        let distance = match (d, old) {
+            (Some(d), Some(o)) if !roomed && (d - o).abs() < step => json!(o),
+            (Some(d), _) => json!(round1(d)),
+            (None, _) => Value::Null,
+        };
+        a.insert("distance_m".into(), distance);
+        let hc_id = p.hc_id.clone();
+        Self::send_changes(&self.publisher, &hc_id, &mut p.published, a).await;
+    }
+
+    /// A node's device, and its room's, registered once (tried again at the
+    /// next publish when homeCore didn't take it).
+    async fn ensure_node(&mut self, room: &str) {
+        let Some((hc_id, done)) = self
+            .nodes
+            .get(room)
+            .map(|n| (n.hc_id.clone(), n.registered))
+        else {
+            return;
+        };
+        if done || hc_id.is_empty() {
+            return;
+        }
+        let name = self.node_name(room);
+        let ok = self
+            .register(
+                &hc_id,
+                &format!("{name} node"),
+                "presence_node",
+                schema::node(),
+                true,
+            )
+            .await;
+        if let Some(n) = self.nodes.get_mut(room) {
+            n.registered = ok;
+            n.published.clear();
+        }
+        let Some(r) = self
+            .rooms
+            .get(room)
+            .map(|r| r.hc_id.clone())
+            .filter(|r| !r.is_empty())
+        else {
+            return;
+        };
+        let ok = self
+            .register(&r, &name, "occupancy_sensor", schema::room(), false)
+            .await;
+        if let Some(rs) = self.rooms.get_mut(room) {
+            rs.registered = ok;
+            rs.published.clear();
+        }
+        self.publish_room(room).await;
+    }
+
+    async fn publish_node(&mut self, room: &str) {
+        self.ensure_node(room).await;
+        let here = self
+            .people
+            .values()
+            .filter(|p| p.locator.room.as_deref() == Some(room))
+            .count();
+        let Some(n) = self.nodes.get_mut(room) else {
+            return;
+        };
+        if !n.registered {
+            return;
+        }
+        let mut a = Map::new();
+        a.insert("room".into(), json!(room));
+        a.insert("firmware".into(), json!(n.firmware));
+        a.insert("uptime_s".into(), json!(n.uptime_s));
+        a.insert("free_heap".into(), json!(n.free_heap));
+        a.insert("update_error".into(), json!(n.update_error));
+        a.insert("devices_heard".into(), json!(n.heard.len()));
+        a.insert("people_here".into(), json!(here));
+        for s in espresense::NODE_SETTINGS {
+            a.insert(
+                s.attr.into(),
+                n.settings.get(s.attr).cloned().unwrap_or(Value::Null),
+            );
+        }
+        let hc_id = n.hc_id.clone();
+        let online = n.online;
+        let was_online = n.published.get("__online").cloned();
+        // homeCore takes any state from a device as a sign it is up, so an
+        // offline node says nothing more (its count of devices heard still
+        // falls as they age out) until it is back.
+        if online != Some(false) {
+            Self::send_changes(&self.publisher, &hc_id, &mut n.published, a).await;
+        }
+        if let Some(on) = online {
+            if was_online != Some(json!(on)) {
+                if let Err(e) = self.publisher.publish_availability(&hc_id, on).await {
+                    warn!(hc_id, error = %e, "Failed to publish availability");
+                } else if let Some(n) = self.nodes.get_mut(room) {
+                    n.published.insert("__online".into(), json!(on));
+                }
+            }
+        }
+    }
+
+    async fn publish_room(&mut self, room: &str) {
+        let names: BTreeMap<String, String> = self
+            .people
+            .keys()
+            .map(|id| (id.clone(), self.display_name(id)))
+            .collect();
+        let follow = self.doc.rooms.get(room).is_some_and(|r| r.follow);
+        let Some(r) = self.rooms.get_mut(room) else {
+            return;
+        };
+        if !r.registered {
+            return;
+        }
+        let occupants: Vec<String> = r
+            .present
+            .iter()
+            .map(|(id, _)| names.get(id).cloned().unwrap_or_else(|| id.clone()))
+            .collect();
+        let mut a = Map::new();
+        a.insert("occupied".into(), json!(!r.present.is_empty()));
+        a.insert("occupancy_count".into(), json!(r.present.len()));
+        a.insert("occupants".into(), json!(occupants));
+        a.insert("active_person".into(), json!(r.holder));
+        a.insert(
+            "active_person_name".into(),
+            json!(r
+                .holder
+                .as_ref()
+                .map(|h| names.get(h).cloned().unwrap_or_else(|| h.clone()))),
+        );
+        a.insert("active_since".into(), json!(r.holder_since.map(iso)));
+        a.insert("scenes_follow".into(), json!(follow));
+        a.insert("last_scene".into(), json!(r.last_scene));
+        a.insert("last_scene_at".into(), json!(r.last_scene_at.map(iso)));
+        a.insert("scene_error".into(), json!(r.scene_error));
+        let hc_id = r.hc_id.clone();
+        Self::send_changes(&self.publisher, &hc_id, &mut r.published, a).await;
+    }
+
+    // -----------------------------------------------------------------------
+    // Commands to a node's device
+    // -----------------------------------------------------------------------
+
+    async fn on_command(&mut self, hc_id: &str, cmd: &Value) {
+        let room = self
+            .nodes
+            .iter()
+            .find(|(_, n)| n.hc_id == hc_id)
+            .map(|(r, _)| r.clone());
+        let result = match room {
+            None => Err("Only a node takes commands".to_string()),
+            Some(room) => self.node_command(&room, cmd).await,
+        };
+        let said = match &result {
+            Ok(()) => CommandResult::ok(),
+            Err(e) => CommandResult::failed("rejected", e.as_str()),
+        };
+        if let Err(e) = self.publisher.publish_command_result(hc_id, &said).await {
+            warn!(hc_id, error = %e, "Could not publish the command result");
+        }
+        if let Err(e) = &result {
+            warn!(hc_id, error = %e, "Command refused");
+        }
+    }
+
+    /// A command for a node: a setting, or restart, update, enroll.
+    async fn node_command(&mut self, room: &str, cmd: &Value) -> Result<(), String> {
+        let Some(obj) = cmd.as_object() else {
+            return Err("A command is a JSON object".into());
+        };
+        let mut sends: Vec<(String, String)> = Vec::new();
+        // Some(true) to start enrolling, Some(false) to stop, once sent.
+        let mut enroll: Option<bool> = None;
+        if let Some(action) = obj.get("action").and_then(Value::as_str) {
+            let payload = match action {
+                "restart" => ("restart", "PRESS".to_string()),
+                "update" => ("update", "PRESS".to_string()),
+                "enroll" => (
+                    "enroll",
+                    obj.get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| "PRESS".into()),
+                ),
+                "cancel_enroll" => ("cancelEnroll", "PRESS".to_string()),
+                other => return Err(format!("A node can't {other}")),
+            };
+            enroll = matches!(action, "enroll" | "cancel_enroll").then_some(action == "enroll");
+            sends.push((payload.0.to_string(), payload.1));
+        }
+        for (k, v) in obj {
+            if k == "action" || k == "name" || k.starts_with('_') || k == "correlation_id" {
+                continue;
+            }
+            let s =
+                NodeSetting::by_attr(k).ok_or_else(|| format!("{k} isn't a setting of a node"))?;
+            sends.push((s.key.to_string(), s.write(v)?));
+        }
+        if sends.is_empty() {
+            return Err("Nothing to do".into());
+        }
+        if !espresense::topic_safe(room) {
+            return Err("This node's name can't be written to".into());
+        }
+        for (key, payload) in sends {
+            debug!(room, key, payload, "To the node");
+            self.publisher
+                .publish_topic(
+                    &espresense::set_topic(room, &key),
+                    payload.as_bytes(),
+                    false,
+                )
+                .await
+                .map_err(|e| format!("Couldn't send it to the node: {e:#}"))?;
+        }
+        match enroll {
+            Some(true) => self.enrolling = Some((room.to_string(), Utc::now())),
+            Some(false) => self.enrolling = None,
+            None => {}
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // The page's actions
+    // -----------------------------------------------------------------------
+
+    async fn on_action(&mut self, cmd: &Value, now: DateTime<Utc>) -> Value {
+        let action = cmd
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let r: Result<Value, String> = match action {
+            "status" => Ok(self.status(now)),
+            "track" => self.track(cmd).await,
+            "untrack" => self.untrack(cmd, now).await,
+            "rename" => self.rename(cmd).await,
+            "set_room" => self.set_room(cmd, now).await,
+            "calibrate" => self.calibrate(cmd).await,
+            "node_command" => {
+                let room = cmd
+                    .get("room")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if !self.nodes.contains_key(&room) {
+                    Err("No such node".into())
+                } else {
+                    let c = cmd.get("command").cloned().unwrap_or(Value::Null);
+                    self.node_command(&room, &c).await.map(|_| json!({}))
+                }
+            }
+            "forget_node" => self.forget_node(cmd).await,
+            _ => Err(format!("Unknown action {action}")),
+        };
+        match r {
+            Ok(mut v) => {
+                v["status"] = json!("ok");
+                v
+            }
+            Err(e) => json!({ "status": "error", "error": e }),
+        }
+    }
+
+    fn save(&mut self) -> Result<(), String> {
+        if self
+            .notices
+            .current()
+            .iter()
+            .any(|n| n.code == "setup_unreadable")
+        {
+            return Err(
+                "The saved setup couldn't be read at start, so nothing is saved over it".into(),
+            );
+        }
+        self.store.save(&self.doc).map_err(|e| {
+            warn!(error = %e, "Could not save the setup");
+            format!("Couldn't save: {e}")
+        })
+    }
+
+    fn id_arg(cmd: &Value) -> Result<String, String> {
+        cmd.get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|i| espresense::topic_safe(i))
+            .map(str::to_string)
+            .ok_or_else(|| "Which device? (`id`)".to_string())
+    }
+
+    async fn track(&mut self, cmd: &Value) -> Result<Value, String> {
+        let id = Self::id_arg(cmd)?;
+        let name = cmd
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let name = if name.is_empty() {
+            self.nearby
+                .get(&id)
+                .and_then(|n| n.name.clone())
+                .unwrap_or_default()
+        } else {
+            name
+        };
+        self.doc.ignored.remove(&id);
+        self.doc.tracked.insert(id.clone(), Tracked { name });
+        self.save()?;
+        self.nearby.remove(&id);
+        self.person_entry(&id);
+        self.register_person(&id).await;
+        Ok(json!({ "device_id": self.people.get(&id).map(|p| p.hc_id.clone()) }))
+    }
+
+    async fn untrack(&mut self, cmd: &Value, now: DateTime<Utc>) -> Result<Value, String> {
+        let id = Self::id_arg(cmd)?;
+        self.doc.tracked.remove(&id);
+        if self.configs.contains_key(&id) {
+            self.doc.ignored.insert(id.clone());
+        }
+        for room in self.doc.rooms.values_mut() {
+            room.ranking.ranks.retain(|r| r != &id);
+            room.ranking.overrides.remove(&id);
+            room.scenes.remove(&id);
+        }
+        self.save()?;
+        self.drop_person(&id, now).await;
+        Ok(json!({}))
+    }
+
+    async fn rename(&mut self, cmd: &Value) -> Result<Value, String> {
+        let id = Self::id_arg(cmd)?;
+        if !self.is_tracked(&id) {
+            return Err("Not a tracked device".into());
+        }
+        let name = cmd
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        self.doc.tracked.entry(id.clone()).or_default().name = name;
+        self.save()?;
+        self.register_person(&id).await;
+        let rooms: Vec<String> = self.rooms.keys().cloned().collect();
+        for room in rooms {
+            self.publish_room(&room).await;
+        }
+        Ok(json!({}))
+    }
+
+    async fn set_room(&mut self, cmd: &Value, now: DateTime<Utc>) -> Result<Value, String> {
+        let room = cmd
+            .get("room")
+            .and_then(Value::as_str)
+            .filter(|r| self.nodes.contains_key(*r) || self.doc.rooms.contains_key(*r))
+            .ok_or_else(|| "Which room? (`room`)".to_string())?
+            .to_string();
+        let setup: RoomSetup =
+            serde_json::from_value(cmd.get("setup").cloned().unwrap_or(Value::Null))
+                .map_err(|e| format!("The room's setup isn't right: {e}"))?;
+        if let Some(stranger) = setup
+            .ranking
+            .ranks
+            .iter()
+            .chain(setup.scenes.keys())
+            .find(|id| !self.is_tracked(id))
+        {
+            return Err(format!("{stranger} isn't tracked"));
+        }
+        self.doc.rooms.insert(room.clone(), setup);
+        self.save()?;
+        // The new ranking may change who holds it now (and a newly
+        // following room takes its holder's scene).
+        let before = self.rooms.get(&room).and_then(|r| r.holder.clone());
+        self.reassign(&room, now).await;
+        let after = self.rooms.get(&room).and_then(|r| r.holder.clone());
+        let follows_now = cmd
+            .get("apply_now")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if before == after && follows_now {
+            self.follow(&room, after.as_deref(), now);
+        }
+        self.publish_room(&room).await;
+        Ok(json!({}))
+    }
+
+    /// A device's 1 m signal, kept by the nodes: ESPresense's own config for
+    /// it, its name and id kept.
+    async fn calibrate(&mut self, cmd: &Value) -> Result<Value, String> {
+        let id = Self::id_arg(cmd)?;
+        let rssi = cmd
+            .get("rssi_at_1m")
+            .and_then(Value::as_f64)
+            .filter(|r| (-100.0..=0.0).contains(r))
+            .ok_or_else(|| "rssi_at_1m is a signal from -100 to 0".to_string())?;
+        let mut config = self.configs.get(&id).cloned().unwrap_or_else(|| json!({}));
+        // `id` in ESPresense's config is the alias the nodes report it
+        // under: an enrolled phone's, kept; the device's own id otherwise.
+        if config
+            .get("id")
+            .and_then(Value::as_str)
+            .is_none_or(|a| a.trim().is_empty())
+        {
+            config["id"] = json!(id);
+        }
+        if config.get("name").is_none() {
+            config["name"] = json!(self.display_name(&id));
+        }
+        config["rssi@1m"] = json!(rssi.round() as i64);
+        self.own_configs.insert(id.clone(), Utc::now());
+        self.publisher
+            .publish_topic(
+                &espresense::config_topic(&id),
+                config.to_string().as_bytes(),
+                true,
+            )
+            .await
+            .map_err(|e| format!("Couldn't send it to the nodes: {e:#}"))?;
+        Ok(json!({ "config": config }))
+    }
+
+    /// A node that is gone (renamed, or taken down): its device goes, and so
+    /// do the retained messages it left.
+    async fn forget_node(&mut self, cmd: &Value) -> Result<Value, String> {
+        let room = cmd
+            .get("room")
+            .and_then(Value::as_str)
+            .filter(|r| espresense::topic_safe(r))
+            .ok_or_else(|| "Which node? (`room`)".to_string())?
+            .to_string();
+        if self.nodes.get(&room).and_then(|n| n.online) == Some(true) {
+            return Err("This node is online; rename or unplug it first".into());
+        }
+        let Some(node) = self.nodes.remove(&room) else {
+            return Err("No such node".into());
+        };
+        let room_dev = self.rooms.remove(&room);
+        for hc_id in [Some(node.hc_id), room_dev.map(|r| r.hc_id)]
+            .into_iter()
+            .flatten()
+        {
+            if let Err(e) = self
+                .publisher
+                .unregister_device(self.publisher.plugin_id(), &hc_id)
+                .await
+            {
+                warn!(hc_id, error = %e, "Could not remove the device");
+            }
+        }
+        let mut keys: BTreeSet<String> = ["status", "name", "update_error", "telemetry"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        keys.extend(espresense::NODE_SETTINGS.iter().map(|s| s.key.to_string()));
+        keys.extend(node.keys.iter().cloned());
+        info!(room, cleared = keys.len(), "Forgetting an ESPresense node");
+        for key in keys {
+            let topic = format!("{}/rooms/{room}/{key}", espresense::BRANCH);
+            if let Err(e) = self.publisher.publish_topic(&topic, b"", true).await {
+                warn!(topic, error = %e, "Could not clear what the node left");
+            }
+        }
+        for p in self.people.values_mut() {
+            p.locator.forget_room(&room);
+        }
+        Ok(json!({}))
+    }
+
+    /// Everything, for the page.
+    fn status(&self, now: DateTime<Utc>) -> Value {
+        let nodes: Vec<Value> = self
+            .nodes
+            .iter()
+            .map(|(room, n)| {
+                json!({
+                    "room": room,
+                    "name": self.node_name(room),
+                    "device_id": n.hc_id,
+                    "online": n.online,
+                    "firmware": n.firmware,
+                    "ip": n.ip,
+                    "uptime_s": n.uptime_s,
+                    "free_heap": n.free_heap,
+                    "update_error": n.update_error,
+                    "devices_heard": n.heard.len(),
+                    "settings": n.settings,
+                })
+            })
+            .collect();
+        let people: Vec<Value> = self
+            .people
+            .iter()
+            .map(|(id, p)| {
+                let signal: BTreeMap<&String, Value> = p
+                    .signal
+                    .iter()
+                    .filter(|(_, (_, _, at))| now - *at <= Duration::seconds(HEARD_SECS))
+                    .map(|(r, (rssi, at1m, at))| {
+                        (
+                            r,
+                            json!({ "rssi": rssi, "rssi_at_1m": at1m, "at": iso(*at) }),
+                        )
+                    })
+                    .collect();
+                let distances: BTreeMap<&str, f64> = p
+                    .locator
+                    .fresh(now, &self.tuning)
+                    .into_iter()
+                    .map(|(r, d)| (r, round1(d)))
+                    .collect();
+                json!({
+                    "id": id,
+                    "name": self.display_name(id),
+                    "kind": espresense::id_kind(id),
+                    "device_id": p.hc_id,
+                    "enrolled": self.configs.contains_key(id),
+                    "by_hand": self.doc.tracked.contains_key(id),
+                    "room": p.locator.room,
+                    "distance_m": p.locator.distance().map(round1),
+                    "distances": distances,
+                    "home": p.locator.home(now, &self.tuning),
+                    "last_seen": p.locator.last_seen().map(iso),
+                    "signal": signal,
+                    "rssi_at_1m": self.configs.get(id).and_then(|c| c.get("rssi@1m")).cloned(),
+                })
+            })
+            .collect();
+        let rooms: Vec<Value> = self
+            .rooms
+            .iter()
+            .map(|(room, r)| {
+                json!({
+                    "room": room,
+                    "name": self.node_name(room),
+                    "device_id": r.hc_id,
+                    "present": r.present.iter().map(|(id, since)| json!({ "id": id, "since": iso(*since) })).collect::<Vec<_>>(),
+                    "holder": r.holder,
+                    "holder_since": r.holder_since.map(iso),
+                    "last_scene": r.last_scene,
+                    "last_scene_at": r.last_scene_at.map(iso),
+                    "scene_error": r.scene_error,
+                    "setup": self.doc.rooms.get(room).cloned().unwrap_or_default(),
+                })
+            })
+            .collect();
+        let mut nearby: Vec<(&String, &Nearby)> = self.nearby.iter().collect();
+        nearby.sort_by(|a, b| a.1.distance.total_cmp(&b.1.distance));
+        let nearby: Vec<Value> = nearby
+            .into_iter()
+            .take(100)
+            .map(|(id, n)| {
+                json!({
+                    "id": id,
+                    "name": n.name,
+                    "kind": espresense::id_kind(id),
+                    "room": n.room,
+                    "distance_m": round1(n.distance),
+                    "last_seen": iso(n.at),
+                })
+            })
+            .collect();
+        json!({
+            "configured": true,
+            "nodes": nodes,
+            "people": people,
+            "rooms": rooms,
+            "nearby": nearby,
+            "ignored": self.doc.ignored,
+            "last_enrolled": self.last_enrolled,
+            "scenes_access": self.api.borrow().as_ref().map(|a| a.scopes.iter().any(|s| s == "scenes:run")).unwrap_or(false),
+            "tuning": {
+                "timeout_secs": self.tuning.timeout.num_seconds(),
+                "away_secs": self.tuning.away.num_seconds(),
+                "switch_margin_m": self.tuning.margin_m,
+                "switch_hold_secs": self.tuning.hold.num_seconds(),
+            },
+        })
+    }
+}
+
+/// `POST /scenes/{id}/activate` with the plugin's key.
+async fn activate_scene(http: &reqwest::Client, a: &ApiAccess, scene: &str) -> Result<(), String> {
+    let mut url = reqwest::Url::parse(&format!("{}/", a.url.trim_end_matches('/')))
+        .map_err(|e| format!("homeCore's address is not a URL: {e}"))?;
+    url.path_segments_mut()
+        .map_err(|_| "homeCore's address can't take a path".to_string())?
+        .pop_if_empty()
+        .extend(["scenes", scene, "activate"]);
+    let resp = http
+        .post(url)
+        .bearer_auth(&a.key)
+        .send()
+        .await
+        .map_err(|e| format!("homeCore didn't answer: {e}"))?;
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let body = resp.text().await.unwrap_or_default();
+    let why = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| body.chars().take(200).collect());
+    Err(match status.as_u16() {
+        404 => "That scene no longer exists".to_string(),
+        401 | 403 => format!("homeCore refused this plugin running scenes ({status})"),
+        _ => format!("homeCore said {status}: {why}"),
+    })
+}
+
+/// `living_room` → `Living room`.
+fn title(room: &str) -> String {
+    let words = room.replace(['_', '-'], " ");
+    let mut c = words.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A node's own settings (its Settings page), over HTTP
+// ---------------------------------------------------------------------------
+
+/// Reading or saving one node's settings, run off the engine's loop.
+struct BoardJob {
+    room: String,
+    ip: Result<std::net::Ipv4Addr, String>,
+    /// Its live MQTT settings, by attribute.
+    live: Map<String, Value>,
+    /// The changes to save; `None` reads.
+    changes: Option<Map<String, Value>>,
+}
+
+impl BoardJob {
+    async fn run(self) -> Value {
+        let room = self.room.clone();
+        let r = async {
+            let ip = self.ip?;
+            let now = board::read(ip).await?;
+            let Some(changes) = self.changes else {
+                return Ok(json!({ "room": self.room, "settings": now, "fields": board::schema() }));
+            };
+            let stored = now
+                .get("values")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let form = board::form(&stored, &self.live, &changes)?;
+            board::write(ip, &form).await?;
+            info!(room = %self.room, changed = ?changes.keys().collect::<Vec<_>>(), "Saved an ESPresense node's settings; it restarts to take them");
+            Ok::<_, String>(json!({ "room": self.room, "restarting": true }))
+        }
+        .await;
+        match r {
+            Ok(mut v) => {
+                v["status"] = json!("ok");
+                v
+            }
+            Err(e) => {
+                warn!(room = %room, error = %e, "An ESPresense node's settings");
+                json!({ "status": "error", "error": e })
+            }
+        }
+    }
+}
+
+impl Engine {
+    /// The job for `node_settings` / `save_node_settings`, if that is the
+    /// action. An unknown or offline node, or nothing to save, fails in it.
+    fn board_job(&self, cmd: &Value) -> Option<BoardJob> {
+        let action = cmd.get("action").and_then(Value::as_str)?;
+        let saving = match action {
+            "node_settings" => false,
+            "save_node_settings" => true,
+            _ => return None,
+        };
+        let room = cmd
+            .get("room")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let node = self.nodes.get(&room);
+        let changes = saving.then(|| {
+            cmd.get("settings")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default()
+        });
+        let ip = match node {
+            None => Err("No such node".to_string()),
+            Some(n) if n.online == Some(false) => Err("The node is offline".to_string()),
+            Some(_) if changes.as_ref().is_some_and(Map::is_empty) => {
+                Err("No settings to save".to_string())
+            }
+            Some(n) => board::address(n.ip.as_deref()),
+        };
+        Some(BoardJob {
+            room,
+            ip,
+            live: node
+                .map(|n| n.settings.clone().into_iter().collect())
+                .unwrap_or_default(),
+            changes,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_a_phones_config_says_the_broker_kept_its_configs() {
+        let beacon = "iBeacon:e5ca1ade-f007-ba11-0000-000000000000-64-39032".to_string();
+        let configs: BTreeMap<String, Value> = [
+            (beacon.clone(), json!({"id": "node:office"})),
+            ("irk:abc".to_string(), json!({"id": "alex_phone"})),
+        ]
+        .into_iter()
+        .collect();
+        let heard = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<HashSet<_>>();
+        assert!(!broker_kept_configs(&heard(&[]), &configs));
+        assert!(
+            !broker_kept_configs(&heard(&[&beacon]), &configs),
+            "a node sends its own again"
+        );
+        assert!(broker_kept_configs(&heard(&[&beacon, "irk:abc"]), &configs));
+    }
+
+    use super::*;
+
+    #[test]
+    fn a_room_s_slug_reads_as_words() {
+        assert_eq!(title("living_room"), "Living room");
+        assert_eq!(title("office"), "Office");
+    }
+}

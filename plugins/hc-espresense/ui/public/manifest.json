@@ -1,0 +1,8 @@
+{
+	"host_api": 1,
+	"entry": "index.js",
+	"slots": [
+		{ "slot": "plugin.page", "element": "hc-espresense-page" },
+		{ "slot": "device.card", "element": "hc-espresense-card", "device_types": ["occupancy_sensor"], "forms": ["standard", "compact", "large"] }
+	]
+}

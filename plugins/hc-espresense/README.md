@@ -1,0 +1,97 @@
+# hc-espresense
+
+Room presence for homeCore from [ESPresense](https://espresense.com) nodes:
+small ESP32 boards, one per room, that hear Bluetooth phones, watches and
+tags and say how far away each one is.
+
+The nodes publish to homeCore's own broker, each signing in with its own
+device login. This plugin works out who is in which room and whose room it
+is, and it activates that room's homeCore scene for that person. It never
+commands another plugin's devices. Scenes do that, so lights, Sonos and
+thermostats stay with their own plugins.
+
+## What it adds to homeCore
+
+| Device | Type | What it says |
+|---|---|---|
+| a node per room (`node_<room>`) | `presence_node` | online, firmware, uptime, free memory, devices heard; its settings (max distance, absorption, receive offset, its own 1 m signal, update by itself) are writable; actions restart, update, enroll, stop enrolling |
+| a room per node (`room_<room>`) | `occupancy_sensor` | `occupied`, `occupancy_count`, `occupants`, `active_person` (whose room it is) and its name, `active_since`, the last scene and any problem with it |
+| a person per tracked device (`person_<id>`) | `presence_sensor` | `room`, `room_name`, `home`, `distance_m`, `last_seen` |
+
+## Who is where
+
+Each person is in the room of the nearest node that heard them recently.
+Another room takes them only when its node is nearer by at least
+`switch_margin_m` for `switch_hold_secs`, so someone sitting near a wall
+doesn't flicker between two rooms. They leave a room when its node hasn't
+heard them for `timeout_secs`, and are away when no node has heard them for
+`away_secs`.
+
+## Whose room it is
+
+Each room can rank its people. The first in the ranking is its primary
+person.
+
+- Whoever is in the room first has it. Someone coming in later waits their
+  turn.
+- When the person who has the room leaves, the best ranked of those still
+  there takes it (by rank, then who came in first).
+- A person marked "takes the room" takes it on coming in from anyone ranked
+  lower.
+- With no ranking, the first in has it, then the next.
+
+With "scenes follow" on, the room activates that person's scene when it
+changes hands, and the empty-room scene when the last person leaves. For the
+first 35 seconds after a start, while it learns who is where, it activates
+none.
+
+## Setting up
+
+1. Install the plugin. Its page has everything else.
+2. Under **Set up a node**, make a login for each node. The password is
+   shown once.
+3. Flash ESPresense onto an ESP32 from espresense.com and join it to Wi-Fi.
+   On its own page, give it homeCore's address, port 1883, the login, and its
+   room. ESPresense always uses topics under `espresense/`, so there is no
+   topic to set. Turn off Home Assistant discovery: homeCore doesn't read it,
+   and it fills the broker with entries for nothing.
+4. Enroll phones and watches from **Enroll a phone or watch**. An Android
+   phone sends a beacon from its companion app; track it from **Seen
+   nearby**.
+5. Under **Rooms**, rank each room's people and choose their scenes.
+
+## A node's own settings
+
+Admins can open **Settings** on a node's row: it shows every setting on the
+node's own Settings page (scanning, querying, counting, filtering and
+calibration), read from the node at the address it reports. Reach,
+receiver offset, absorption and the node's beacon level are sent over MQTT
+and take effect at once; the rest are saved on the node, which restarts to
+take them and misses about 15 seconds. For the quickest room changes, report
+each device at most every 2000 ms and smooth the signal over 4000 ms (the
+node's defaults are 5000 and 15000).
+
+The plugin reaches a node only at a private IPv4 address, and never reads or
+changes its Wi-Fi, broker login or room name: those stay on the node's own
+page, which the panel links to.
+
+## Settings
+
+```toml
+[espresense]
+timeout_secs     = 30    # out of a room when its node hasn't heard someone this long
+away_secs        = 300   # not home when no node has heard someone this long
+switch_margin_m  = 0.5   # another room's node must be this much nearer to move someone
+switch_hold_secs = 5     # and stay nearer this long
+distance_step_m  = 0.5   # smaller distance changes aren't published
+```
+
+Who is tracked and each room's setup are kept in `.espresense.json` beside
+the config.
+
+## MQTT
+
+The package declares `topics = ["espresense"]`. homeCore 0.3.11 and later
+then let this plugin, and only it, use `espresense/#`, and the nodes' device
+logins may use anything outside `homecore/`. The plugin never sends a node
+its Wi-Fi or broker settings.

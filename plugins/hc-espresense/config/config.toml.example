@@ -1,0 +1,20 @@
+# hc-espresense: ESPresense room presence.
+#
+# homeCore writes [homecore] when it installs the plugin. The ESPresense nodes
+# sign in to homeCore's broker with a device login (made on the plugin's page).
+
+[homecore]
+broker_host = "127.0.0.1"
+broker_port = 1883
+plugin_id   = "plugin.espresense"
+password    = ""
+
+[espresense]
+timeout_secs     = 30    # out of a room when its node hasn't heard someone this long
+away_secs        = 300   # not home when no node has heard someone this long
+switch_margin_m  = 0.5   # another room's node must be this much nearer to move someone
+switch_hold_secs = 5     # and stay nearer this long
+distance_step_m  = 0.5   # smaller distance changes aren't published
+
+[logging]
+level = "info"
