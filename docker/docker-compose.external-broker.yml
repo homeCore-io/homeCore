@@ -27,7 +27,8 @@ version: "3.9"
 
 services:
   mosquitto:
-    image: eclipse-mosquitto:2
+    # Google's mirror of Docker Hub (the same image); eclipse-mosquitto:2 if it's unreachable.
+    image: mirror.gcr.io/library/eclipse-mosquitto:2
     container_name: hc-mosquitto
     restart: unless-stopped
     volumes:
@@ -59,7 +60,8 @@ services:
   # One-shot helper. Runs passwd.setup.sh inside the Mosquitto image
   # (which has mosquitto_passwd) and exits. Use via `docker compose run`.
   passwd-setup:
-    image: eclipse-mosquitto:2
+    # Google's mirror of Docker Hub (the same image); eclipse-mosquitto:2 if it's unreachable.
+    image: mirror.gcr.io/library/eclipse-mosquitto:2
     profiles: ["setup"]
     entrypoint: ["/bin/sh", "-c"]
     command: "sh /mosquitto/config/passwd.setup.sh"

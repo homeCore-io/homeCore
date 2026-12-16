@@ -41,7 +41,16 @@
 # -----------------------------------------------------------------------------
 # Stage 1 — Build
 # -----------------------------------------------------------------------------
-FROM rust:1.100-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS builder
+# The Rust image comes from GitHub's registry: the Rust project publishes the
+# official image there too, the same digest as on Docker Hub, and Docker Hub
+# limits anonymous pulls. For Docker Hub's copy instead, build with
+# --build-arg RUST_IMAGE=rust:1.100-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915
+ARG RUST_IMAGE=ghcr.io/rust-lang/rust:1.100-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915
+# alpine comes from Google's mirror of Docker Hub (mirror.gcr.io), the same
+# image and digest, without Docker Hub's pull limits. For Docker Hub's copy,
+# build with --build-arg ALPINE_IMAGE=alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+ARG ALPINE_IMAGE=mirror.gcr.io/library/alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+FROM ${RUST_IMAGE} AS builder
 
 RUN apk upgrade --no-cache && apk add --no-cache musl-dev openssl-dev pkgconfig
 
@@ -65,7 +74,7 @@ RUN cargo build --release --bin homecore --bin hc-cli
 # -----------------------------------------------------------------------------
 # Stage 2 — Runtime
 # -----------------------------------------------------------------------------
-FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+FROM ${ALPINE_IMAGE}
 
 # `apk upgrade` first pulls CVE patches for packages baked into the
 # alpine:3.24 base since the upstream image was last rebuilt. Defense
