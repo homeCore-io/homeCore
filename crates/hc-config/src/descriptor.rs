@@ -31,6 +31,9 @@ pub const JUSTIFIED_OMISSIONS: &[&str] = &[
     "plugins[].binary",
     "plugins[].config",
     "plugins[].enabled",
+    // The MQTT branches a plugin owns: from its package for an installed
+    // one, written by hand here only for a plugin listed by hand.
+    "plugins[].topics",
     // Owned by the Notifications screen: `[[notify.channels]]` is an
     // array-of-tables whose shape depends on the channel type, and core's
     // `PUT /system/config` has a dedicated `array_of_tables` mode for it.
