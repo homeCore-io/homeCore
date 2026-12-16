@@ -200,7 +200,8 @@ async fn run(
         mgmt.api_access_updates(),
         tx.clone(),
         Arc::clone(&dropped),
-    );
+    )
+    .with_broker_port(cfg.homecore.broker_port);
 
     let cmd_tx = tx.clone();
     let state_tx = tx.clone();

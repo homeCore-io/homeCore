@@ -91,6 +91,11 @@ as well as to run scenes.
    nearby**.
 5. Under **Rooms**, rank each room's people and choose their scenes.
 
+After a phone or watch is enrolled, the plugin sends its config to the
+nodes again 10 seconds later. The node it paired with doesn't always take
+the config it sent itself until it reconnects; without this, that node
+doesn't recognise the phone until it restarts.
+
 ## A node's own settings
 
 Admins can open **Settings** on a node's row: it shows every setting on the
