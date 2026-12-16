@@ -22,6 +22,7 @@ mod config;
 mod engine;
 mod espresense;
 mod locate;
+mod periods;
 mod priority;
 mod schema;
 mod store;
@@ -202,9 +203,10 @@ async fn run(
     );
 
     let cmd_tx = tx.clone();
+    let state_tx = tx.clone();
     let run_handle = tokio::spawn(async move {
         if let Err(e) = client
-            .run_managed(
+            .run_managed_with_state(
                 move |hc_id, cmd| {
                     if cmd_tx
                         .try_send(Input::Command {
@@ -214,6 +216,18 @@ async fn run(
                         .is_err()
                     {
                         warn!(hc_id, "Too busy to take a command; it was dropped");
+                    }
+                },
+                // homeCore's modes, for the times of day.
+                move |id, state| {
+                    if state_tx
+                        .try_send(Input::DeviceState {
+                            id: id.clone(),
+                            state,
+                        })
+                        .is_err()
+                    {
+                        warn!(id, "Too busy to take a mode's state; it was dropped");
                     }
                 },
                 mgmt,

@@ -6,7 +6,7 @@
      admins, the logins nodes sign in to homeCore's broker with. -->
 <script>
 	import { untrack } from 'svelte';
-	import { adopt, ago, bySection, calibrationFrom, distance, failed, loginUser, move, nodeAfter, roomsMatching, rulesWords, sceneList, settingsChanges, settingsDraft, setupOf, signalsFor, toSend, unrank, uptime } from './lib/espresense.js';
+	import { DAYS, KEEP, STARTER_PERIODS, anyScene, cellOf, dayWords, periodId, periodWords, periodsProblem, withCell, adopt, ago, bySection, calibrationFrom, distance, failed, loginUser, move, nodeAfter, roomsMatching, rulesWords, sceneList, settingsChanges, settingsDraft, setupOf, signalsFor, toSend, unrank, uptime } from './lib/espresense.js';
 
 	let { host: hc } = $props();
 	const me = $host();
@@ -48,6 +48,89 @@
 	$effect(() => {
 		if (hc) void readScenes();
 	});
+
+	// homeCore's modes, for a time of day that follows one.
+	let modes = $state([]);
+	async function readModes() {
+		try {
+			const r = await hc.fetch('/devices');
+			if (!r.ok) return;
+			const d = await r.json();
+			modes = (Array.isArray(d) ? d : (d.devices ?? []))
+				.filter((x) => x.device_id?.startsWith('core.mode_'))
+				.map((x) => ({ id: x.device_id, name: x.name || x.device_id }))
+				.sort((a, b) => a.name.localeCompare(b.name));
+		} catch {
+			modes = [];
+		}
+	}
+	$effect(() => {
+		if (hc) void readModes();
+	});
+	const modeName = (id) => modes.find((m) => m.id === id)?.name ?? id;
+
+	const periods = $derived(status?.periods ?? []);
+	const periodName = (id) => periods.find((p) => p.id === id)?.name ?? id;
+	// The times of day being edited, or null.
+	let periodsDraft = $state(null);
+	const periodsIssue = $derived(periodsDraft ? periodsProblem(periodsDraft) : '');
+	function editPeriods(start) {
+		periodsDraft = $state.snapshot(start ?? periods).map((p) => ({ ...p, mode: p.mode ?? '' }));
+	}
+	function addPeriod() {
+		const taken = periodsDraft.map((p) => p.id);
+		periodsDraft = [...periodsDraft, { id: periodId('New time', taken), name: '', starts: [{ days: [0, 1, 2, 3, 4, 5, 6], at: 'clock', time: '12:00' }], mode: '', fresh: true }];
+	}
+	function movePeriod(i, by) {
+		const j = i + by;
+		if (j < 0 || j >= periodsDraft.length) return;
+		const out = [...periodsDraft];
+		[out[i], out[j]] = [out[j], out[i]];
+		periodsDraft = out;
+	}
+	function toggleDay(start, d) {
+		start.days = start.days.includes(d) ? start.days.filter((x) => x !== d) : [...start.days, d].sort((a, b) => a - b);
+	}
+	function startKind(start, kind) {
+		if (kind === 'clock') {
+			start.at = 'clock';
+			start.time = start.time ?? '12:00';
+		} else {
+			start.at = 'sun';
+			start.event = start.event ?? 'sunset';
+			start.offset_min = start.offset_min ?? 0;
+		}
+	}
+	async function savePeriods() {
+		const taken = [];
+		const out = periodsDraft.map((p) => {
+			// A new time's id comes from its name.
+			const id = p.fresh ? periodId(p.name, [...taken, ...periodsDraft.filter((q) => !q.fresh).map((q) => q.id)]) : p.id;
+			taken.push(id);
+			return {
+				id,
+				name: p.name.trim(),
+				starts: p.starts.map((st) =>
+					st.at === 'clock' ? { days: st.days, at: 'clock', time: st.time } : { days: st.days, at: 'sun', event: st.event, offset_min: Number(st.offset_min) || 0 }
+				),
+				...(p.mode ? { mode: p.mode } : {})
+			};
+		});
+		if (await act('periods', 'set_periods', { periods: out }, 'Times of day saved.')) {
+			periodsDraft = null;
+			void readModes();
+		}
+	}
+
+	const ON_CHANGE = [
+		['unless_changed', 'Change scenes, unless someone changed the room by hand'],
+		['follow', 'Always change to the new time’s scene'],
+		['on_arrival', 'Leave it; the new scenes apply when someone next comes in']
+	];
+	function setCell(period, who, value) {
+		draft = withCell(draft, period, who, value);
+		if (value && value !== KEEP && !draft.follow) draft.follow = true;
+	}
 
 	const nodes = $derived(status?.nodes ?? []);
 	const people = $derived(status?.people ?? []);
@@ -121,11 +204,7 @@
 			draft = null;
 		}
 	}
-	// Choosing a scene is wanting it to run: scenes follow from then on.
-	function sceneChosen(value) {
-		if (value && draft && !draft.follow) draft.follow = true;
-	}
-	const hasScenes = (setup) => !!setup.empty_scene || Object.values(setup.scenes ?? {}).some(Boolean);
+	const hasScenes = anyScene;
 	const unranked = $derived(draft ? people.filter((p) => !draft.ranks.includes(p.id)) : []);
 	function toggleOverride(id) {
 		draft.overrides = draft.overrides.includes(id) ? draft.overrides.filter((o) => o !== id) : [...draft.overrides, id];
@@ -322,6 +401,7 @@
 									{#if setup.follow}
 										{r.last_scene ? sceneName(r.last_scene) : 'On'}
 										{#if r.last_scene}<div class="hc-quiet small">{ago(r.last_scene_at, now)}</div>{/if}
+										{#if r.held}<div class="hc-quiet small">Changed by hand; kept until someone comes or goes</div>{/if}
 									{:else if hasScenes(setup)}
 										<span class="warn">Chosen, but off</span>
 									{:else}
@@ -365,14 +445,6 @@
 																<input type="checkbox" checked={draft.overrides.includes(id)} onchange={() => toggleOverride(id)} />
 																Takes the room from anyone ranked lower
 															</label>
-															<label class="hc-field">
-																<span class="hc-label">Their scene</span>
-																<select bind:value={draft.scenes[id]} onchange={(e) => sceneChosen(e.currentTarget.value)}>
-																	<option value="">None</option>
-																	{#if draft.scenes[id] && !scenes.some((s) => s.id === draft.scenes[id])}<option value={draft.scenes[id]}>A scene that no longer exists</option>{/if}
-																	{#each scenes as s (s.id)}<option value={s.id}>{s.name}</option>{/each}
-																</select>
-															</label>
 														</li>
 													{/each}
 												</ol>
@@ -394,21 +466,59 @@
 												{/if}
 											</div>
 											<div class="col">
-												<label class="hc-field">
-													<span class="hc-label">When the room empties</span>
-													<select bind:value={draft.empty_scene} onchange={(e) => sceneChosen(e.currentTarget.value)}>
-														<option value={null}>No scene</option>
-														{#if draft.empty_scene && !scenes.some((s) => s.id === draft.empty_scene)}<option value={draft.empty_scene}>A scene that no longer exists</option>{/if}
-														{#each scenes as s (s.id)}<option value={s.id}>{s.name}</option>{/each}
-													</select>
-												</label>
-												{#if scenesError}<p class="bad">{scenesError}</p>{/if}
 												<p class="hc-quiet">{rulesWords(draft, nameOf)}</p>
-												<div class="hc-row">
-													<button class="hc-pill go" disabled={busy === 'room'} onclick={saveRoom}>Save</button>
-													<button class="hc-pill" onclick={() => ((editing = ''), (draft = null))}>Cancel</button>
-												</div>
+												{#if periods.length}
+													<fieldset class="choice">
+														<legend class="hc-label">When the time of day changes with someone here</legend>
+														{#each ON_CHANGE as [value, words] (value)}
+															<label class="hc-row small"><input type="radio" name="on_change_{r.room}" {value} bind:group={draft.on_change} />{words}</label>
+														{/each}
+													</fieldset>
+												{/if}
 											</div>
+										</div>
+										<div class="grid-wrap">
+											<table class="hc-table scenes">
+												<thead>
+													<tr>
+														<th></th>
+														<th>Any time</th>
+														{#each periods as p (p.id)}<th>{p.name}</th>{/each}
+													</tr>
+												</thead>
+												<tbody>
+													{#each [...draft.ranks, null] as who (who ?? '')}
+														<tr>
+															<th scope="row">{who ? nameOf(who) : 'Empty'}</th>
+															{#each [null, ...periods.map((p) => p.id)] as period (period ?? '')}
+																{@const value = cellOf(draft, period, who)}
+																<td>
+																	<select
+																		aria-label="{who ? nameOf(who) : 'Empty'}, {period ? periodName(period) : 'any time'}"
+																		{value}
+																		onchange={(e) => setCell(period, who, e.currentTarget.value)}
+																	>
+																		{#if period}
+																			<option value="">As any time</option>
+																			<option value={KEEP}>Leave as is</option>
+																		{:else}
+																			<option value="">No scene</option>
+																		{/if}
+																		{#if value && value !== KEEP && !scenes.some((s) => s.id === value)}<option {value}>A scene that no longer exists</option>{/if}
+																		{#each scenes as s (s.id)}<option value={s.id}>{s.name}</option>{/each}
+																	</select>
+																</td>
+															{/each}
+														</tr>
+													{/each}
+												</tbody>
+											</table>
+										</div>
+										{#if !periods.length}<p class="hc-quiet small">Add times of day below to choose different scenes for mornings, evenings and nights.</p>{/if}
+										{#if scenesError}<p class="bad">{scenesError}</p>{/if}
+										<div class="hc-row">
+											<button class="hc-pill go" disabled={busy === 'room'} onclick={saveRoom}>Save</button>
+											<button class="hc-pill" onclick={() => ((editing = ''), (draft = null))}>Cancel</button>
 										</div>
 									</td>
 								</tr>
@@ -416,6 +526,106 @@
 						{/each}
 					</tbody>
 				</table>
+			{/if}
+		</section>
+
+		<!-- Times of day -->
+		<section>
+			<div class="hc-row between">
+				<h2 class="hc-head">Times of day</h2>
+				{#if canAct && !periodsDraft}
+					<button class="hc-pill" onclick={() => editPeriods()}>{periods.length ? 'Change' : 'Set up'}</button>
+				{/if}
+			</div>
+			{#if !periodsDraft}
+				{#if !periods.length}
+					<p class="hc-quiet">Rooms use the same scenes at any hour. Set up times of day (morning, evening, night) to give each its own scenes.</p>
+				{:else}
+					<ul class="periods">
+						{#each periods as p (p.id)}
+							<li class:now={status.period === p.id}>
+								<strong>{p.name}</strong>
+								{#if status.period === p.id}<span class="hc-tag good">Now</span>{/if}
+								<span class="hc-quiet small">{periodWords(p, modeName)}</span>
+							</li>
+						{/each}
+					</ul>
+					{#if periods.some((p) => p.starts.some((st) => st.at === 'sun')) && !status.sun}
+						<p class="warn small">Sunrise and sunset aren’t known yet (homeCore’s Day Mode tells them), so times that start by the sun wait.</p>
+					{:else if status.sun}
+						<p class="hc-quiet small">Today: sunrise {status.sun.rise}, sunset {status.sun.set}.</p>
+					{/if}
+				{/if}
+			{:else}
+				<div class="periods-edit">
+					{#if !periodsDraft.length}
+						<p class="hc-quiet">
+							No times of day yet.
+							<button class="hc-pill" onclick={() => editPeriods(STARTER_PERIODS)}>Start with Morning, Day, Evening and Night</button>
+						</p>
+					{/if}
+					{#each periodsDraft as p, i (i)}
+						<div class="hc-card period">
+							<div class="hc-row between wrap">
+								<label class="hc-field">
+									<span class="hc-label">Name</span>
+									<input type="text" maxlength="40" bind:value={p.name} placeholder="Morning" />
+								</label>
+								<span class="hc-row">
+									<button class="hc-pill" disabled={i === 0} onclick={() => movePeriod(i, -1)} aria-label="Up">↑</button>
+									<button class="hc-pill" disabled={i === periodsDraft.length - 1} onclick={() => movePeriod(i, 1)} aria-label="Down">↓</button>
+									<button class="hc-pill" onclick={() => (periodsDraft = periodsDraft.filter((_, j) => j !== i))}>Remove</button>
+								</span>
+							</div>
+							{#each p.starts as st, k (k)}
+								<div class="hc-row wrap start">
+									<span class="days" role="group" aria-label="Days">
+										{#each DAYS as d, n (d)}
+											<button class="hc-pill day" class:on={st.days.includes(n)} aria-pressed={st.days.includes(n)} onclick={() => toggleDay(st, n)}>{d}</button>
+										{/each}
+									</span>
+									<select aria-label="Starts by" value={st.at} onchange={(e) => startKind(st, e.currentTarget.value)}>
+										<option value="clock">At a time</option>
+										<option value="sun">By the sun</option>
+									</select>
+									{#if st.at === 'clock'}
+										<input type="time" aria-label="Time" bind:value={st.time} />
+									{:else}
+										<input class="mins" type="number" min="-240" max="240" step="5" aria-label="Minutes" bind:value={st.offset_min} />
+										<span class="small">min from</span>
+										<select aria-label="Sun" bind:value={st.event}>
+											<option value="sunrise">sunrise</option>
+											<option value="sunset">sunset</option>
+										</select>
+									{/if}
+									<span class="hc-quiet small">{dayWords(st.days)}</span>
+									<button class="hc-pill" onclick={() => (p.starts = p.starts.filter((_, j) => j !== k))}>Remove</button>
+								</div>
+							{/each}
+							<div class="hc-row wrap">
+								<button class="hc-pill" onclick={() => (p.starts = [...p.starts, { days: [5, 6], at: 'clock', time: '08:00' }])}>Add a start</button>
+								<label class="hc-field">
+									<span class="hc-label">Or while a mode is on</span>
+									<select bind:value={p.mode}>
+										<option value="">No mode</option>
+										{#if p.mode && !modes.some((m) => m.id === p.mode)}<option value={p.mode}>{p.mode}</option>{/if}
+										{#each modes as m (m.id)}<option value={m.id}>{m.name}</option>{/each}
+									</select>
+								</label>
+							</div>
+						</div>
+					{/each}
+					<p class="hc-quiet small">
+						Each time of day lasts until the next one starts, across midnight and the week. Starts can differ by day: a later morning at weekends,
+						say. A time that follows a mode takes over while the mode is on, whatever the clock says; the first in the list wins if several are on.
+					</p>
+					{#if periodsIssue}<p class="warn small">{periodsIssue}</p>{/if}
+					<div class="hc-row">
+						<button class="hc-pill" onclick={addPeriod}>Add a time of day</button>
+						<button class="hc-pill go" disabled={busy === 'periods' || !!periodsIssue} onclick={savePeriods}>Save</button>
+						<button class="hc-pill" onclick={() => (periodsDraft = null)}>Cancel</button>
+					</div>
+				</div>
 			{/if}
 		</section>
 
@@ -793,6 +1003,64 @@
 	}
 	.small {
 		font-size: 0.85em;
+	}
+	.grid-wrap {
+		overflow-x: auto;
+		margin: 0.75rem 0 0.5rem;
+	}
+	.scenes th[scope='row'] {
+		text-align: left;
+		white-space: nowrap;
+	}
+	.scenes select {
+		min-width: 9rem;
+	}
+	fieldset.choice {
+		border: 0;
+		margin: 0;
+		padding: 0;
+		display: grid;
+		gap: 0.3rem;
+	}
+	ul.periods {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: grid;
+		gap: 0.35rem;
+	}
+	ul.periods li {
+		display: flex;
+		gap: 0.6rem;
+		align-items: baseline;
+		flex-wrap: wrap;
+	}
+	.periods-edit {
+		display: grid;
+		gap: 0.75rem;
+	}
+	.period {
+		display: grid;
+		gap: 0.5rem;
+	}
+	.start {
+		gap: 0.4rem;
+		align-items: center;
+	}
+	.days {
+		display: inline-flex;
+		gap: 0.15rem;
+	}
+	.day {
+		min-width: 2.6rem;
+		opacity: 0.55;
+	}
+	.day.on {
+		opacity: 1;
+		font-weight: 600;
+	}
+	.mins {
+		width: 5rem;
 	}
 	.actions {
 		text-align: right;

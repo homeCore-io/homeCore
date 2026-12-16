@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { ago, bySection, calibrationFrom, distance, loginUser, move, nodeAfter, roomsMatching, rulesWords, settingsChanges, settingsDraft, setupOf, signalsFor, toSend, unrank, uptime } from './espresense.js';
+import { KEEP, anyScene, atWords, cellOf, dayWords, periodId, periodWords, periodsProblem, withCell, ago, bySection, calibrationFrom, distance, loginUser, move, nodeAfter, roomsMatching, rulesWords, settingsChanges, settingsDraft, setupOf, signalsFor, toSend, unrank, uptime } from './espresense.js';
 
 const names = { a: 'Alex', s: 'Sam', k: 'Kim' };
 const nameOf = (id) => names[id] ?? id;
 
 describe('a room setup', () => {
 	it('fills in what the plugin left out', () => {
-		expect(setupOf({})).toEqual({ ranks: [], overrides: [], scenes: {}, empty_scene: null, follow: false });
+		expect(setupOf({})).toEqual({ ranks: [], overrides: [], scenes: {}, empty_scene: null, follow: false, by_period: {}, on_change: 'unless_changed' });
 	});
 
 	it('moves a person up and down, and not past the ends', () => {
@@ -17,12 +17,12 @@ describe('a room setup', () => {
 
 	it('drops a person with their override and scene', () => {
 		const s = { ranks: ['a', 's'], overrides: ['a'], scenes: { a: 'x', s: 'y' }, empty_scene: null, follow: true };
-		expect(unrank(s, 'a')).toEqual({ ranks: ['s'], overrides: [], scenes: { s: 'y' }, empty_scene: null, follow: true });
+		expect(unrank(s, 'a')).toEqual({ ranks: ['s'], overrides: [], scenes: { s: 'y' }, empty_scene: null, follow: true, by_period: {} });
 	});
 
 	it('sends no blank scenes and no override for someone unranked', () => {
 		const s = { ranks: ['a'], overrides: ['a', 's'], scenes: { a: 'x', s: '' }, empty_scene: '', follow: true };
-		expect(toSend(s)).toEqual({ ranks: ['a'], overrides: ['a'], scenes: { a: 'x' }, empty_scene: null, follow: true });
+		expect(toSend(s)).toEqual({ ranks: ['a'], overrides: ['a'], scenes: { a: 'x' }, empty_scene: null, follow: true, by_period: {}, on_change: 'unless_changed' });
 	});
 
 	it('says its rules in words', () => {
@@ -171,5 +171,48 @@ describe('finding a room', () => {
 		expect(roomsMatching(rooms, '', nameOf)).toHaveLength(2);
 		expect(roomsMatching(rooms, 'fam', nameOf).map((r) => r.room)).toEqual(['family_room']);
 		expect(roomsMatching(rooms, 'alex', nameOf).map((r) => r.room)).toEqual(['office']);
+	});
+});
+
+describe('times of day', () => {
+	it('says days and starts in words', () => {
+		expect(dayWords([0, 1, 2, 3, 4])).toBe('Weekdays');
+		expect(dayWords([6, 5])).toBe('Weekends');
+		expect(dayWords([0, 1, 2, 3, 4, 5, 6])).toBe('Every day');
+		expect(dayWords([2, 0])).toBe('Mon, Wed');
+		expect(atWords({ at: 'clock', time: '06:30' })).toBe('06:30');
+		expect(atWords({ at: 'sun', event: 'sunset', offset_min: -30 })).toBe('30 min before sunset');
+		expect(atWords({ at: 'sun', event: 'sunrise' })).toBe('Sunrise');
+		const p = { starts: [{ days: [5, 6], at: 'clock', time: '08:00' }], mode: 'core.mode_night' };
+		expect(periodWords(p, () => 'Night Mode')).toBe('Weekends 08:00 · while Night Mode is on');
+	});
+
+	it('makes ids from names', () => {
+		expect(periodId('Late night!', [])).toBe('late_night');
+		expect(periodId('Morning', ['morning'])).toBe('morning_2');
+	});
+
+	it('finds what is wrong before sending', () => {
+		const ok = [{ name: 'Morning', starts: [{ days: [0], at: 'clock', time: '06:30' }] }];
+		expect(periodsProblem(ok)).toBe('');
+		expect(periodsProblem([{ name: ' ', starts: [] }])).toMatch(/name/);
+		expect(periodsProblem([{ name: 'A', starts: [] }])).toMatch(/start, or a mode/);
+		expect(periodsProblem([{ name: 'A', starts: [{ days: [], at: 'clock', time: '06:30' }] }])).toMatch(/no day/);
+		expect(periodsProblem([{ name: 'A', starts: [{ days: [1], at: 'clock', time: '6:3' }] }])).toMatch(/time/);
+		expect(periodsProblem([{ name: 'A', mode: 'core.mode_night', starts: [] }])).toBe('');
+	});
+
+	it('keeps a room\'s scenes by period, and sends only what is chosen', () => {
+		let s = setupOf({ setup: { ranks: ['a'], scenes: { a: 'bright' }, follow: true } });
+		expect(cellOf(s, 'evening', 'a')).toBe('');
+		s = withCell(s, 'evening', 'a', 'warm');
+		s = withCell(s, 'night', null, KEEP);
+		s = withCell(s, 'day', 'a', '');
+		expect(cellOf(s, 'evening', 'a')).toBe('warm');
+		expect(cellOf(s, null, 'a')).toBe('bright');
+		expect(toSend(s).by_period).toEqual({ evening: { scenes: { a: 'warm' } }, night: { scenes: {}, empty: KEEP } });
+		expect(toSend(unrank(s, 'a')).by_period).toEqual({ night: { scenes: {}, empty: KEEP } });
+		expect(anyScene(withCell(setupOf({}), 'night', null, KEEP))).toBe(false);
+		expect(anyScene(withCell(setupOf({}), 'night', null, 'x'))).toBe(true);
 	});
 });
