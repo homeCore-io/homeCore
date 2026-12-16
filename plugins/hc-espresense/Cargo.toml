@@ -1,6 +1,6 @@
 [package]
 name        = "hc-espresense"
-version     = "0.1.0"
+version     = "0.1.1"
 edition     = "2021"
 license     = "MIT OR Apache-2.0"
 description = "Room presence from ESPresense Bluetooth nodes: who is in which room, and room scenes that follow them"
@@ -21,6 +21,7 @@ path = "src/main.rs"
 [dependencies]
 schemars         = { version = "1", optional = true }
 plugin-sdk-rs    = { path = "../../sdk/rust" }
+hc-time          = { path = "../../crates/hc-time" }
 tokio            = { version = "1",    features = ["full"] }
 reqwest          = { workspace = true }
 serde            = { version = "1",    features = ["derive"] }

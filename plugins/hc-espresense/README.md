@@ -45,6 +45,37 @@ changes hands, and the empty-room scene when the last person leaves. For the
 first 35 seconds after a start, while it learns who is where, it activates
 none.
 
+## Times of day
+
+The page's **Times of day** sets the house's periods: Morning, Evening,
+Night, or whatever suits. Each one lasts until the next starts, across
+midnight and the week.
+
+- A period starts at a clock time, or at sunrise or sunset with an offset of
+  up to 4 hours. Sun times come from homeCore's Day Mode.
+- Starts can differ by day of the week: a weekday morning at 06:30 and a
+  weekend one at 08:00, say.
+- A period can also follow one of homeCore's modes instead: while the mode
+  is on, it is the period, whatever the clock says. If several such modes
+  are on, the first period in the list wins.
+
+In a room's editor, the scenes are a grid: its people and "Empty" down the
+side, "Any time" and each period across. A period's cell can name a scene,
+use the room's any-time scene, or leave things as they are.
+
+When the period changes with someone in the room, the room does what its
+setting says:
+
+- **Change scenes, unless changed by hand** (the default). The plugin reads
+  the room's last scene and its devices. If someone changed a device since
+  that scene ran, the room is left as it is until someone comes or goes.
+  Small differences, such as a dimmer's rounding, don't count.
+- **Always change** to the new period's scene.
+- **Leave it**, so the new period's scenes apply when someone next comes in.
+
+For this the plugin asks homeCore for permission to read scenes and devices,
+as well as to run scenes.
+
 ## Setting up
 
 1. Install the plugin. Its page has everything else.

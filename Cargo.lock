@@ -1691,10 +1691,11 @@ dependencies = [
 
 [[package]]
 name = "hc-espresense"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
+ "hc-time",
  "plugin-sdk-rs",
  "reqwest",
  "schemars",

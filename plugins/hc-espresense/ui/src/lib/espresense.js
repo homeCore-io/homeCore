@@ -62,7 +62,11 @@ export function setupOf(room) {
 		overrides: [...(s.overrides ?? [])],
 		scenes: { ...(s.scenes ?? {}) },
 		empty_scene: s.empty_scene ?? null,
-		follow: !!s.follow
+		follow: !!s.follow,
+		by_period: Object.fromEntries(
+			Object.entries(s.by_period ?? {}).map(([p, v]) => [p, { scenes: { ...(v.scenes ?? {}) }, empty: v.empty ?? null }])
+		),
+		on_change: s.on_change ?? 'unless_changed'
 	};
 }
 
@@ -80,11 +84,19 @@ export function move(ranks, id, by) {
 export function unrank(setup, id) {
 	const scenes = { ...setup.scenes };
 	delete scenes[id];
+	const by_period = Object.fromEntries(
+		Object.entries(setup.by_period ?? {}).map(([p, v]) => {
+			const s = { ...v.scenes };
+			delete s[id];
+			return [p, { ...v, scenes: s }];
+		})
+	);
 	return {
 		...setup,
 		ranks: setup.ranks.filter((r) => r !== id),
 		overrides: setup.overrides.filter((r) => r !== id),
-		scenes
+		scenes,
+		by_period
 	};
 }
 
@@ -96,8 +108,111 @@ export function toSend(setup) {
 		overrides: setup.overrides.filter((o) => setup.ranks.includes(o)),
 		scenes,
 		empty_scene: setup.empty_scene || null,
-		follow: setup.follow
+		follow: setup.follow,
+		by_period: Object.fromEntries(
+			Object.entries(setup.by_period ?? {})
+				.map(([p, v]) => {
+					const scenes = Object.fromEntries(Object.entries(v.scenes ?? {}).filter(([id, s]) => s && setup.ranks.includes(id)));
+					const out = { scenes };
+					if (v.empty) out.empty = v.empty;
+					return [p, out];
+				})
+				.filter(([, v]) => Object.keys(v.scenes).length || v.empty)
+		),
+		on_change: setup.on_change ?? 'unless_changed'
 	};
+}
+
+/** A room scene that leaves things as they are. */
+export const KEEP = 'keep';
+
+/**
+ * A room's scene choice for `who` (a person's id, or `null` for empty) in
+ * `period` (`null`: any time). In a period, `''` means as at any time.
+ */
+export function cellOf(setup, period, who) {
+	if (!period) return (who ? setup.scenes[who] : setup.empty_scene) ?? '';
+	const p = setup.by_period?.[period];
+	return (who ? p?.scenes?.[who] : p?.empty) ?? '';
+}
+
+/** The setup with that choice made. */
+export function withCell(setup, period, who, value) {
+	if (!period) {
+		if (who) return { ...setup, scenes: { ...setup.scenes, [who]: value } };
+		return { ...setup, empty_scene: value || null };
+	}
+	const p = setup.by_period?.[period] ?? { scenes: {}, empty: null };
+	const next = who ? { ...p, scenes: { ...p.scenes, [who]: value } } : { ...p, empty: value || null };
+	return { ...setup, by_period: { ...(setup.by_period ?? {}), [period]: next } };
+}
+
+/** Whether any scene is chosen in the room, at any time or in a period. */
+export function anyScene(setup) {
+	const real = (v) => !!v && v !== KEEP;
+	if (real(setup.empty_scene) || Object.values(setup.scenes ?? {}).some(real)) return true;
+	return Object.values(setup.by_period ?? {}).some((p) => real(p.empty) || Object.values(p.scenes ?? {}).some(real));
+}
+
+export const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+
+/** Days of the week (0 Monday … 6 Sunday) in words. */
+export function dayWords(days) {
+	const d = [...new Set(days)].sort((a, b) => a - b);
+	const key = d.join();
+	if (key === '0,1,2,3,4,5,6') return 'Every day';
+	if (key === '0,1,2,3,4') return 'Weekdays';
+	if (key === '5,6') return 'Weekends';
+	return d.map((i) => DAYS[i]).join(', ');
+}
+
+/** A start's time in words: `06:30`, `Sunset`, `30 min before sunset`. */
+export function atWords(start) {
+	if (start.at === 'clock') return start.time;
+	const event = start.event === 'sunrise' ? 'sunrise' : 'sunset';
+	const m = start.offset_min ?? 0;
+	if (!m) return event[0].toUpperCase() + event.slice(1);
+	return `${Math.abs(m)} min ${m < 0 ? 'before' : 'after'} ${event}`;
+}
+
+/** When a period is, in words. */
+export function periodWords(period, modeName = (id) => id) {
+	const parts = (period.starts ?? []).map((s) => `${dayWords(s.days)} ${atWords(s)}`);
+	if (period.mode) parts.push(`while ${modeName(period.mode)} is on`);
+	return parts.join(' · ');
+}
+
+/** A period id from its name, not one of `taken`. */
+export function periodId(name, taken) {
+	const base = (name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'period').slice(0, 24);
+	let id = base;
+	for (let n = 2; taken.includes(id); n++) id = `${base}_${n}`;
+	return id;
+}
+
+const EVERY = [0, 1, 2, 3, 4, 5, 6];
+
+/** A week to start from: morning (later at weekends), day, evening, night. */
+export const STARTER_PERIODS = [
+	{ id: 'morning', name: 'Morning', starts: [{ days: [0, 1, 2, 3, 4], at: 'clock', time: '06:30' }, { days: [5, 6], at: 'clock', time: '08:00' }] },
+	{ id: 'day', name: 'Day', starts: [{ days: EVERY, at: 'clock', time: '09:00' }] },
+	{ id: 'evening', name: 'Evening', starts: [{ days: EVERY, at: 'sun', event: 'sunset', offset_min: -30 }] },
+	{ id: 'night', name: 'Night', starts: [{ days: EVERY, at: 'clock', time: '22:30' }] }
+];
+
+/** What's wrong with periods being edited, if anything, before sending. */
+export function periodsProblem(periods) {
+	for (const p of periods) {
+		const name = p.name.trim();
+		if (!name) return 'Every time of day needs a name.';
+		if (!p.starts.length && !p.mode) return `${name} needs a start, or a mode it follows.`;
+		for (const s of p.starts) {
+			if (!s.days.length) return `${name} has a start on no day.`;
+			if (s.at === 'clock' && !/^([01]\d|2[0-3]):[0-5]\d$/.test(s.time ?? '')) return `${name} needs a time for each start.`;
+			if (s.at === 'sun' && !(Math.abs(Number(s.offset_min ?? 0)) <= 240)) return `${name}'s start is more than 4 hours from the sun.`;
+		}
+	}
+	return '';
 }
 
 /**

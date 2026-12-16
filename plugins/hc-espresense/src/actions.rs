@@ -22,7 +22,7 @@ fn action(id: &str, label: &str, description: &str, role: RequiresRole) -> Actio
 }
 
 /// Every action [`crate::engine`] answers.
-pub const ACTIONS: [&str; 10] = [
+pub const ACTIONS: [&str; 11] = [
     "status",
     "track",
     "untrack",
@@ -33,6 +33,7 @@ pub const ACTIONS: [&str; 10] = [
     "forget_node",
     "node_settings",
     "save_node_settings",
+    "set_periods",
 ];
 
 pub fn manifest() -> Capabilities {
@@ -103,6 +104,13 @@ pub fn manifest() -> Capabilities {
              null or empty for the default). The node restarts to take them.",
             RequiresRole::Admin,
         ),
+        action(
+            "set_periods",
+            "Times of day",
+            "Set the house's times of day (`periods`: each an `id`, `name`, `starts` by days of \
+             the week at a clock time or the sun, and/or a homeCore `mode` it follows).",
+            RequiresRole::User,
+        ),
     ];
     actions[1].params = Some(json!({ "id": { "type": "string" }, "name": { "type": "string" } }));
     actions[2].params = Some(json!({ "id": { "type": "string" } }));
@@ -117,12 +125,19 @@ pub fn manifest() -> Capabilities {
     actions[8].params = Some(json!({ "room": { "type": "string" } }));
     actions[9].params =
         Some(json!({ "room": { "type": "string" }, "settings": { "type": "object" } }));
+    actions[10].params = Some(json!({ "periods": { "type": "array" } }));
     Capabilities {
         spec: "1".into(),
         plugin_id: String::new(),
         actions,
         // Room scenes are activated through homeCore's API.
-        api_scopes: vec!["scenes:run".into()],
+        // Running room scenes; reading a scene and its devices, to tell
+        // whether the room was changed by hand since its scene ran.
+        api_scopes: vec![
+            "scenes:run".into(),
+            "scenes:read".into(),
+            "devices:read".into(),
+        ],
     }
 }
 
@@ -134,6 +149,13 @@ mod tests {
     fn every_action_answered_is_declared() {
         let declared: Vec<String> = manifest().actions.into_iter().map(|a| a.id).collect();
         assert_eq!(declared, ACTIONS.to_vec());
-        assert_eq!(manifest().api_scopes, vec!["scenes:run".to_string()]);
+        assert_eq!(
+            manifest().api_scopes,
+            vec![
+                "scenes:run".to_string(),
+                "scenes:read".into(),
+                "devices:read".into()
+            ]
+        );
     }
 }

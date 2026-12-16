@@ -28,6 +28,7 @@ use tracing::{debug, info, warn};
 use crate::board;
 use crate::espresense::{self, Msg, NodeSetting};
 use crate::locate::{Locator, Tuning};
+use crate::periods::{self, OnChange};
 use crate::priority;
 use crate::schema;
 use crate::store::{Doc, RoomSetup, Store, Tracked};
@@ -62,6 +63,25 @@ pub enum Input {
         reply: oneshot::Sender<Value>,
     },
     Tick,
+    /// Another device's state, followed: homeCore's modes (and the day
+    /// mode's sun times).
+    DeviceState {
+        id: String,
+        state: Value,
+    },
+    /// Whether a room was changed by hand since its scene ran (`None`: it
+    /// couldn't be told), before the period's scene runs there.
+    HandChecked {
+        room: String,
+        scene: String,
+        changed: Option<bool>,
+    },
+    /// How a room's devices ended up a moment after its scene ran.
+    Settled {
+        room: String,
+        scene: String,
+        devices: Settled,
+    },
     SceneDone {
         room: String,
         scene: String,
@@ -109,6 +129,14 @@ struct Person {
     published: Map<String, Value>,
 }
 
+/// Devices as a scene left them, by device id: the settings the scene gave
+/// each, as the device then reported them.
+pub type Settled = BTreeMap<String, Map<String, Value>>;
+
+/// How long after a scene runs its devices are read, to see how it left them
+/// (a plugin's own scene in it, a colour the light can't show).
+const SETTLE_SECS: u64 = 10;
+
 #[derive(Default)]
 struct RoomState {
     hc_id: String,
@@ -119,6 +147,12 @@ struct RoomState {
     last_scene: Option<String>,
     last_scene_at: Option<DateTime<Utc>>,
     scene_error: Option<String>,
+    /// Left as someone set it by hand when the period changed: the period's
+    /// scenes wait until someone comes or goes.
+    held: bool,
+    /// How its last scene left the devices: the room is changed by hand
+    /// when they are no longer so.
+    settled: Option<(String, Settled)>,
     registered: bool,
     published: Map<String, Value>,
 }
@@ -159,7 +193,19 @@ pub struct Engine {
     tx: mpsc::Sender<Input>,
     dropped: Arc<AtomicU64>,
     reconciled: bool,
+    /// The house's time of day now (a period's id), once worked out.
+    period: Option<String>,
+    period_known: bool,
+    /// Today's sunrise and sunset, from homeCore's day mode.
+    sun: Option<periods::Sun>,
+    /// homeCore's modes that are on, of those followed.
+    modes_on: HashSet<String>,
+    /// Devices whose state this plugin follows.
+    followed: HashSet<String>,
 }
+
+/// homeCore's day mode: it says today's sunrise and sunset.
+const DAY_MODE: &str = "core.mode_day";
 
 pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
@@ -241,10 +287,16 @@ impl Engine {
             tx,
             dropped,
             reconciled: false,
+            period: None,
+            period_known: false,
+            sun: None,
+            modes_on: HashSet::new(),
+            followed: HashSet::new(),
         }
     }
 
     pub async fn run(mut self, mut rx: mpsc::Receiver<Input>) {
+        self.follow_modes().await;
         // Everyone tracked is a device from the start: those tracked by hand,
         // and enrolled devices known from their saved configs.
         let ids: Vec<String> = self
@@ -284,6 +336,23 @@ impl Engine {
                     let _ = reply.send(answer);
                 }
                 Input::Tick => self.on_tick(now).await,
+                Input::DeviceState { id, state } => self.on_device_state(&id, &state),
+                Input::Settled {
+                    room,
+                    scene,
+                    devices,
+                } => {
+                    if let Some(r) = self.rooms.get_mut(&room) {
+                        if r.last_scene.as_deref() == Some(scene.as_str()) {
+                            r.settled = Some((scene, devices));
+                        }
+                    }
+                }
+                Input::HandChecked {
+                    room,
+                    scene,
+                    changed,
+                } => self.on_hand_checked(&room, scene, changed),
                 Input::SceneDone {
                     room,
                     scene,
@@ -652,14 +721,10 @@ impl Engine {
     /// The room's scene for its new holder (or for empty), if the room
     /// follows its people.
     fn follow(&mut self, room: &str, holder: Option<&str>, now: DateTime<Utc>) {
-        let Some(setup) = self.doc.rooms.get(room).filter(|s| s.follow) else {
-            return;
-        };
-        let scene = match holder {
-            Some(h) => setup.scenes.get(h).cloned(),
-            None => setup.empty_scene.clone(),
-        };
-        let Some(scene) = scene.filter(|s| !s.trim().is_empty()) else {
+        if let Some(r) = self.rooms.get_mut(room) {
+            r.held = false;
+        }
+        let Some(scene) = self.scene_now(room, holder) else {
             return;
         };
         if now - self.started < Duration::seconds(WARMUP_SECS) {
@@ -667,6 +732,20 @@ impl Engine {
             return;
         }
         self.activate(room, scene);
+    }
+
+    /// The scene a following room wants now for `who` (`None`: empty), in
+    /// the current period.
+    fn scene_now(&self, room: &str, who: Option<&str>) -> Option<String> {
+        let setup = self.doc.rooms.get(room).filter(|s| s.follow)?;
+        periods::scene_for(
+            &setup.scenes,
+            setup.empty_scene.as_ref(),
+            &setup.by_period,
+            self.period.as_deref(),
+            who,
+        )
+        .map(str::to_string)
     }
 
     fn activate(&mut self, room: &str, scene: String) {
@@ -710,7 +789,9 @@ impl Engine {
                 state.last_scene = Some(scene.to_string());
                 state.last_scene_at = Some(now);
                 state.scene_error = None;
+                state.settled = None;
                 self.notices.clear("scenes_failing");
+                self.read_settled(room, scene);
             }
             Err(e) => {
                 warn!(room, scene, error = %e, "The room's scene could not be activated");
@@ -744,6 +825,7 @@ impl Engine {
     }
 
     async fn on_tick(&mut self, now: DateTime<Utc>) {
+        self.check_period(now);
         let ids: Vec<String> = self.people.keys().cloned().collect();
         for id in ids {
             self.relocate(&id, now).await;
@@ -1236,6 +1318,224 @@ impl Engine {
     }
 
     // -----------------------------------------------------------------------
+    // Times of day
+    // -----------------------------------------------------------------------
+
+    /// Follow the day mode (for the sun) and every mode a period follows.
+    async fn follow_modes(&mut self) {
+        let wanted: Vec<String> = std::iter::once(DAY_MODE.to_string())
+            .chain(self.doc.periods.iter().filter_map(|p| p.mode.clone()))
+            .filter(|m| !self.followed.contains(m))
+            .collect();
+        for id in wanted {
+            match self.publisher.subscribe_state(&id).await {
+                Ok(()) => {
+                    self.followed.insert(id);
+                }
+                Err(e) => warn!(id, error = %e, "Couldn't follow a homeCore mode"),
+            }
+        }
+    }
+
+    fn on_device_state(&mut self, id: &str, state: &Value) {
+        if id == DAY_MODE {
+            let t = |k: &str| {
+                state
+                    .get(k)
+                    .and_then(Value::as_str)
+                    .and_then(|t| chrono::NaiveTime::parse_from_str(t, "%H:%M").ok())
+            };
+            if let (Some(rise), Some(set)) = (t("sunrise_today"), t("sunset_today")) {
+                self.sun = Some(periods::Sun { rise, set });
+            }
+        }
+        if let Some(on) = state.get("on").and_then(Value::as_bool) {
+            if on {
+                self.modes_on.insert(id.to_string());
+            } else {
+                self.modes_on.remove(id);
+            }
+        }
+    }
+
+    /// The period now; when it changes, the rooms that follow it take its
+    /// scenes.
+    fn check_period(&mut self, now: DateTime<Utc>) {
+        let local = hc_time::now_local().naive_local();
+        let period = periods::current(&self.doc.periods, local, self.sun, &self.modes_on)
+            .map(|p| p.id.clone());
+        if self.period_known && period == self.period {
+            return;
+        }
+        let first = !self.period_known;
+        self.period_known = true;
+        let name = |id: &Option<String>| {
+            id.as_ref().map(|i| {
+                self.doc
+                    .periods
+                    .iter()
+                    .find(|p| &p.id == i)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| i.clone())
+            })
+        };
+        info!(from = ?name(&self.period), to = ?name(&period), "The time of day changed");
+        self.period = period;
+        // The first look at the clock isn't a change, and nothing runs until
+        // the plugin knows who is where.
+        if first || now - self.started < Duration::seconds(WARMUP_SECS) {
+            return;
+        }
+        let rooms: Vec<String> = self.rooms.keys().cloned().collect();
+        for room in rooms {
+            self.period_changed(&room);
+        }
+    }
+
+    fn period_changed(&mut self, room: &str) {
+        let Some(on_change) = self
+            .doc
+            .rooms
+            .get(room)
+            .filter(|s| s.follow)
+            .map(|s| s.on_change)
+        else {
+            return;
+        };
+        let Some(state) = self.rooms.get(room) else {
+            return;
+        };
+        let holder = state.holder.clone();
+        let Some(scene) = self.scene_now(room, holder.as_deref()) else {
+            return;
+        };
+        if state.last_scene.as_deref() == Some(scene.as_str()) {
+            return;
+        }
+        let settled = state
+            .settled
+            .clone()
+            .filter(|(s, _)| state.last_scene.as_ref() == Some(s))
+            .map(|(_, d)| d);
+        match (on_change, state.held, state.last_scene.clone()) {
+            (OnChange::OnArrival, ..) => {}
+            (OnChange::Follow, ..) | (OnChange::UnlessChanged, false, None) => {
+                self.activate(room, scene)
+            }
+            (OnChange::UnlessChanged, true, _) => {
+                debug!(
+                    room,
+                    "Still as someone set it by hand; the period's scene waits"
+                )
+            }
+            (OnChange::UnlessChanged, false, Some(_)) => match settled {
+                Some(devices) => self.check_by_hand(room, devices, scene),
+                // How it left them was never read: it can't be told.
+                None => self.activate(room, scene),
+            },
+        }
+    }
+
+    /// A moment after a room's scene ran, how it left the devices; it comes
+    /// back as [`Input::Settled`].
+    fn read_settled(&self, room: &str, scene: &str) {
+        let Some(a) = self.api.borrow().clone().filter(|a| {
+            ["scenes:read", "devices:read"]
+                .iter()
+                .all(|s| a.scopes.iter().any(|x| x == s))
+        }) else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let http = self.http.clone();
+        let (room, scene) = (room.to_string(), scene.to_string());
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(SETTLE_SECS)).await;
+            match settled(&http, &a, &scene).await {
+                Ok(devices) => {
+                    let _ = tx
+                        .send(Input::Settled {
+                            room,
+                            scene,
+                            devices,
+                        })
+                        .await;
+                }
+                Err(e) => {
+                    warn!(room, scene, error = %e, "Couldn't read how the scene left the room; a change by hand won't be told")
+                }
+            }
+        });
+    }
+
+    /// Whether the room's devices are still as its last scene left them,
+    /// off the loop; the answer comes back as [`Input::HandChecked`].
+    fn check_by_hand(&self, room: &str, devices: Settled, scene: String) {
+        let access = self.api.borrow().clone();
+        let tx = self.tx.clone();
+        let http = self.http.clone();
+        let room = room.to_string();
+        tokio::spawn(async move {
+            let changed = match access {
+                Some(a) => match changed_since(&http, &a, &devices).await {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        warn!(room, error = %e, "Couldn't tell whether the room was changed by hand");
+                        None
+                    }
+                },
+                None => None,
+            };
+            let _ = tx
+                .send(Input::HandChecked {
+                    room,
+                    scene,
+                    changed,
+                })
+                .await;
+        });
+    }
+
+    fn on_hand_checked(&mut self, room: &str, scene: String, changed: Option<bool>) {
+        if changed == Some(true) {
+            info!(
+                room,
+                "Changed by hand since its scene; left as it is for the new time of day"
+            );
+            if let Some(r) = self.rooms.get_mut(room) {
+                r.held = true;
+            }
+            return;
+        }
+        // Unchanged, or it couldn't be told: the period's scene.
+        self.activate(room, scene);
+    }
+
+    async fn set_periods(&mut self, cmd: &Value, now: DateTime<Utc>) -> Result<Value, String> {
+        let periods: Vec<periods::Period> =
+            serde_json::from_value(cmd.get("periods").cloned().unwrap_or(Value::Null))
+                .map_err(|e| format!("The times of day aren't right: {e}"))?;
+        let periods: Vec<periods::Period> = periods
+            .into_iter()
+            .map(|mut p| {
+                p.name = p.name.trim().to_string();
+                p
+            })
+            .collect();
+        periods::check(&periods)?;
+        // Rooms' scenes for a period that is gone go with it.
+        let ids: HashSet<&str> = periods.iter().map(|p| p.id.as_str()).collect();
+        for setup in self.doc.rooms.values_mut() {
+            setup.by_period.retain(|id, _| ids.contains(id.as_str()));
+        }
+        self.doc.periods = periods;
+        self.save()?;
+        self.follow_modes().await;
+        self.check_period(now);
+        Ok(json!({ "period": self.period }))
+    }
+
+    // -----------------------------------------------------------------------
     // The page's actions
     // -----------------------------------------------------------------------
 
@@ -1265,6 +1565,7 @@ impl Engine {
                 }
             }
             "forget_node" => self.forget_node(cmd).await,
+            "set_periods" => self.set_periods(cmd, now).await,
             _ => Err(format!("Unknown action {action}")),
         };
         match r {
@@ -1379,10 +1680,15 @@ impl Engine {
             .ranks
             .iter()
             .chain(setup.scenes.keys())
+            .chain(setup.by_period.values().flat_map(|p| p.scenes.keys()))
             .find(|id| !self.is_tracked(id))
         {
             return Err(format!("{stranger} isn't tracked"));
         }
+        let mut setup = setup;
+        setup
+            .by_period
+            .retain(|id, _| self.doc.periods.iter().any(|p| &p.id == id));
         self.doc.rooms.insert(room.clone(), setup);
         self.save()?;
         // The new ranking may change who holds it now (and a newly
@@ -1556,6 +1862,7 @@ impl Engine {
                     "last_scene": r.last_scene,
                     "last_scene_at": r.last_scene_at.map(iso),
                     "scene_error": r.scene_error,
+                    "held": r.held,
                     "setup": self.doc.rooms.get(room).cloned().unwrap_or_default(),
                 })
             })
@@ -1584,6 +1891,9 @@ impl Engine {
             "nearby": nearby,
             "ignored": self.doc.ignored,
             "last_enrolled": self.last_enrolled,
+            "periods": self.doc.periods,
+            "period": self.period,
+            "sun": self.sun.map(|s| json!({ "rise": s.rise.format("%H:%M").to_string(), "set": s.set.format("%H:%M").to_string() })),
             "scenes_access": self.api.borrow().as_ref().map(|a| a.scopes.iter().any(|s| s == "scenes:run")).unwrap_or(false),
             "tuning": {
                 "timeout_secs": self.tuning.timeout.num_seconds(),
@@ -1593,6 +1903,80 @@ impl Engine {
             },
         })
     }
+}
+
+/// `GET` a path of homeCore's API with the plugin's key.
+async fn api_get(http: &reqwest::Client, a: &ApiAccess, path: &[&str]) -> Result<Value, String> {
+    let mut url = reqwest::Url::parse(&format!("{}/", a.url.trim_end_matches('/')))
+        .map_err(|e| format!("homeCore's address is not a URL: {e}"))?;
+    url.path_segments_mut()
+        .map_err(|_| "homeCore's address can't take a path".to_string())?
+        .pop_if_empty()
+        .extend(path);
+    let resp = http
+        .get(url)
+        .bearer_auth(&a.key)
+        .send()
+        .await
+        .map_err(|e| format!("homeCore didn't answer: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "homeCore said {} for {}",
+            resp.status(),
+            path.join("/")
+        ));
+    }
+    resp.json()
+        .await
+        .map_err(|e| format!("homeCore's answer couldn't be read: {e}"))
+}
+
+/// The devices `scene` sets, as they now report the settings it gave them.
+/// A plugin's scene in it (actions only) has nothing to read.
+async fn settled(http: &reqwest::Client, a: &ApiAccess, scene: &str) -> Result<Settled, String> {
+    let s = api_get(http, a, &["scenes", scene]).await?;
+    let mut out = Settled::new();
+    let Some(states) = s.get("states").and_then(Value::as_object) else {
+        return Ok(out);
+    };
+    for (device, set) in states {
+        let Some(set) = set.as_object() else { continue };
+        let keys: Vec<&String> = set.keys().filter(|k| k.as_str() != "actions").collect();
+        if keys.is_empty() {
+            continue;
+        }
+        let d = api_get(http, a, &["devices", device]).await?;
+        let Some(now) = d.get("attributes").and_then(Value::as_object) else {
+            continue;
+        };
+        let kept: Map<String, Value> = keys
+            .into_iter()
+            .filter_map(|k| now.get(k).map(|v| (k.clone(), v.clone())))
+            .collect();
+        if !kept.is_empty() {
+            out.insert(device.clone(), kept);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether any device is no longer as `devices` says it was left.
+async fn changed_since(
+    http: &reqwest::Client,
+    a: &ApiAccess,
+    devices: &Settled,
+) -> Result<bool, String> {
+    for (device, was) in devices {
+        let d = api_get(http, a, &["devices", device]).await?;
+        let Some(now) = d.get("attributes").and_then(Value::as_object) else {
+            continue;
+        };
+        if periods::changed(was, now) {
+            debug!(device, "Changed since the scene ran");
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// `POST /scenes/{id}/activate` with the plugin's key.

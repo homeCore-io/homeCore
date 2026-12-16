@@ -1,0 +1,487 @@
+//! Times of day: the house's periods (Morning, Evening, Night…) and which one
+//! it is now, and each room's scene for a person in a period.
+//!
+//! A period starts at a clock time, or at sunrise or sunset with an offset,
+//! on the days of the week given, and lasts until the next period starts
+//! (across midnight and the week). A period can also follow one of
+//! homeCore's modes instead: while that mode is on, it is the period,
+//! whatever the clock says. With several such modes on, the first period in
+//! the list wins.
+//!
+//! Everything here is pure: the engine gives it the local time, today's sun
+//! times and which modes are on.
+
+use std::collections::{BTreeMap, HashSet};
+
+use chrono::{Datelike, Duration, NaiveDateTime, NaiveTime};
+use serde::{Deserialize, Serialize};
+
+/// A room scene that leaves things as they are.
+pub const KEEP: &str = "keep";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Period {
+    /// Stable, short (`morning`); rooms' scenes are kept by it.
+    pub id: String,
+    pub name: String,
+    /// When it starts, by days of the week.
+    #[serde(default)]
+    pub starts: Vec<Start>,
+    /// A homeCore mode (`core.mode_night`): while it is on, this is the period.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Start {
+    /// Monday is 0, Sunday 6.
+    pub days: Vec<u8>,
+    #[serde(flatten)]
+    pub at: At,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "at", rename_all = "snake_case")]
+pub enum At {
+    /// `HH:MM`, local time.
+    Clock { time: String },
+    /// Sunrise or sunset, minutes after it (before when negative).
+    Sun {
+        event: SunEvent,
+        #[serde(default)]
+        offset_min: i32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SunEvent {
+    Sunrise,
+    Sunset,
+}
+
+/// Today's sunrise and sunset, local time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sun {
+    pub rise: NaiveTime,
+    pub set: NaiveTime,
+}
+
+/// What a room does when the period changes while its scenes follow.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnChange {
+    /// Run the new period's scene.
+    Follow,
+    /// Run it unless the room's devices were changed since its last scene.
+    #[default]
+    UnlessChanged,
+    /// Leave it; the new period's scenes apply when someone next comes in.
+    OnArrival,
+}
+
+/// A room's scenes in one period. A person or "empty" left out uses the
+/// room's own scene (any time); [`KEEP`] leaves things as they are.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PeriodScenes {
+    #[serde(default)]
+    pub scenes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty: Option<String>,
+}
+
+fn clock(t: &str) -> Option<NaiveTime> {
+    NaiveTime::parse_from_str(t.trim(), "%H:%M").ok()
+}
+
+impl At {
+    /// The time it falls at, given today's sun; `None` for a sun time not
+    /// known yet.
+    fn time(&self, sun: Option<Sun>) -> Option<NaiveTime> {
+        match self {
+            At::Clock { time } => clock(time),
+            At::Sun { event, offset_min } => {
+                let s = sun?;
+                let base = match event {
+                    SunEvent::Sunrise => s.rise,
+                    SunEvent::Sunset => s.set,
+                };
+                Some(
+                    base.overflowing_add_signed(Duration::minutes(i64::from(*offset_min)))
+                        .0,
+                )
+            }
+        }
+    }
+}
+
+/// The periods as given, or what is wrong with them.
+pub fn check(periods: &[Period]) -> Result<(), String> {
+    let mut ids = HashSet::new();
+    for p in periods {
+        if p.id.is_empty()
+            || p.id.len() > 32
+            || !p
+                .id
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        {
+            return Err(format!("A period's id can't be {:?}", p.id));
+        }
+        if !ids.insert(p.id.as_str()) {
+            return Err(format!("Two periods are called {}", p.id));
+        }
+        let name = p.name.trim();
+        if name.is_empty() || name.chars().count() > 40 {
+            return Err("Every period needs a name, of 40 characters at most".into());
+        }
+        if p.starts.is_empty() && p.mode.is_none() {
+            return Err(format!("{name} needs a start or a mode"));
+        }
+        if let Some(m) = &p.mode {
+            if !m.starts_with("core.mode_") {
+                return Err(format!(
+                    "{name} follows {m}, which isn't one of homeCore's modes"
+                ));
+            }
+        }
+        for s in &p.starts {
+            if s.days.is_empty() || s.days.iter().any(|d| *d > 6) {
+                return Err(format!(
+                    "{name} has a start on no day, or on a day that isn't one"
+                ));
+            }
+            match &s.at {
+                At::Clock { time } if clock(time).is_none() => {
+                    return Err(format!(
+                        "{name} starts at {time:?}, which isn't a time (HH:MM)"
+                    ));
+                }
+                At::Sun { offset_min, .. } if offset_min.abs() > 240 => {
+                    return Err(format!("{name}'s start is more than 4 hours from the sun"));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The period now: a mode's while it is on, else the one that started last
+/// (looking back over the week). `None` with no periods, or none that has
+/// started (only sun starts, with the sun not known yet).
+pub fn current<'a>(
+    periods: &'a [Period],
+    now: NaiveDateTime,
+    sun: Option<Sun>,
+    modes_on: &HashSet<String>,
+) -> Option<&'a Period> {
+    if let Some(p) = periods
+        .iter()
+        .find(|p| p.mode.as_ref().is_some_and(|m| modes_on.contains(m)))
+    {
+        return Some(p);
+    }
+    let mut best: Option<(NaiveDateTime, &Period)> = None;
+    for back in 0..8 {
+        let date = now.date() - Duration::days(back);
+        let weekday = date.weekday().num_days_from_monday() as u8;
+        for p in periods {
+            for s in p.starts.iter().filter(|s| s.days.contains(&weekday)) {
+                let Some(t) = s.at.time(sun) else { continue };
+                let at = date.and_time(t);
+                if at <= now && best.is_none_or(|(b, _)| at > b) {
+                    best = Some((at, p));
+                }
+            }
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// A room's scene for `who` (a person, or `None` for empty) in `period`:
+/// the period's own, else the room's any-time one. `None` runs nothing,
+/// and so does [`KEEP`].
+pub fn scene_for<'a>(
+    any_time: &'a BTreeMap<String, String>,
+    any_time_empty: Option<&'a String>,
+    by_period: &'a BTreeMap<String, PeriodScenes>,
+    period: Option<&str>,
+    who: Option<&str>,
+) -> Option<&'a str> {
+    let in_period = period.and_then(|p| by_period.get(p));
+    let chosen = match who {
+        Some(id) => in_period
+            .and_then(|ps| ps.scenes.get(id))
+            .or_else(|| any_time.get(id)),
+        None => in_period
+            .and_then(|ps| ps.empty.as_ref())
+            .or(any_time_empty),
+    };
+    chosen
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && *s != KEEP)
+}
+
+/// Whether a device was changed since a scene left it as `set`: what it
+/// reports `now` differs from what the scene gave it. A light the scene
+/// turned off counts only by being on; small differences (a dimmer's
+/// rounding, a colour's nearest match) don't count; a setting the device
+/// doesn't report can't tell, so it doesn't count.
+pub fn changed(
+    set: &serde_json::Map<String, serde_json::Value>,
+    now: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    use serde_json::Value;
+    let on = |m: &serde_json::Map<String, Value>| m.get("on").and_then(Value::as_bool);
+    if let (Some(want), Some(is)) = (on(set), on(now)) {
+        if want != is {
+            return true;
+        }
+        if !want {
+            return false;
+        }
+    }
+    set.iter()
+        .filter(|(k, _)| k.as_str() != "on")
+        .any(|(k, want)| {
+            let Some(is) = now.get(k) else { return false };
+            match (want, is) {
+                (Value::Number(a), Value::Number(b)) => {
+                    let (a, b) = (a.as_f64().unwrap_or(0.0), b.as_f64().unwrap_or(0.0));
+                    let slack = match k.as_str() {
+                        "brightness_pct" | "volume" => 5.0,
+                        "color_temp" => 150.0,
+                        _ => (a.abs() * 0.02).max(0.5),
+                    };
+                    (a - b).abs() > slack
+                }
+                (Value::Object(a), Value::Object(b)) if k == "color_xy" => {
+                    let d = |m: &serde_json::Map<String, Value>, c: &str| {
+                        m.get(c).and_then(Value::as_f64)
+                    };
+                    match (d(a, "x"), d(a, "y"), d(b, "x"), d(b, "y")) {
+                        (Some(ax), Some(ay), Some(bx), Some(by)) => {
+                            (ax - bx).abs() > 0.03 || (ay - by).abs() > 0.03
+                        }
+                        _ => false,
+                    }
+                }
+                (a, b) => a != b,
+            }
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::NaiveDate;
+
+    const WEEKDAYS: [u8; 5] = [0, 1, 2, 3, 4];
+    const WEEKEND: [u8; 2] = [5, 6];
+
+    fn at(time: &str, days: &[u8]) -> Start {
+        Start {
+            days: days.to_vec(),
+            at: At::Clock { time: time.into() },
+        }
+    }
+
+    fn week() -> Vec<Period> {
+        vec![
+            Period {
+                id: "morning".into(),
+                name: "Morning".into(),
+                starts: vec![at("06:30", &WEEKDAYS), at("08:30", &WEEKEND)],
+                mode: None,
+            },
+            Period {
+                id: "evening".into(),
+                name: "Evening".into(),
+                starts: vec![Start {
+                    days: (0..7).collect(),
+                    at: At::Sun {
+                        event: SunEvent::Sunset,
+                        offset_min: -30,
+                    },
+                }],
+                mode: None,
+            },
+            Period {
+                id: "night".into(),
+                name: "Night".into(),
+                starts: vec![at("23:00", &(0..7).collect::<Vec<_>>())],
+                mode: Some("core.mode_movie".into()),
+            },
+        ]
+    }
+
+    fn when(y: i32, m: u32, d: u32, time: &str) -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(y, m, d)
+            .unwrap()
+            .and_time(clock(time).unwrap())
+    }
+
+    const SUN: Sun = Sun {
+        rise: NaiveTime::from_hms_opt(7, 10, 0).unwrap(),
+        set: NaiveTime::from_hms_opt(17, 0, 0).unwrap(),
+    };
+
+    fn id(p: Option<&Period>) -> &str {
+        p.map(|p| p.id.as_str()).unwrap_or("-")
+    }
+
+    #[test]
+    fn the_period_is_the_last_to_start_across_the_week() {
+        let ps = week();
+        let off = HashSet::new();
+        // 2026-12-16 is a Wednesday; 2026-12-19 a Saturday.
+        assert_eq!(
+            id(current(&ps, when(2026, 12, 16, "07:00"), Some(SUN), &off)),
+            "morning"
+        );
+        assert_eq!(
+            id(current(&ps, when(2026, 12, 16, "16:30"), Some(SUN), &off)),
+            "evening"
+        );
+        assert_eq!(
+            id(current(&ps, when(2026, 12, 16, "16:29"), Some(SUN), &off)),
+            "morning"
+        );
+        assert_eq!(
+            id(current(&ps, when(2026, 12, 16, "23:30"), Some(SUN), &off)),
+            "night"
+        );
+        // After midnight, before the morning: still last night's.
+        assert_eq!(
+            id(current(&ps, when(2026, 12, 17, "02:00"), Some(SUN), &off)),
+            "night"
+        );
+        // A weekend morning starts later.
+        assert_eq!(
+            id(current(&ps, when(2026, 12, 19, "07:00"), Some(SUN), &off)),
+            "night"
+        );
+        assert_eq!(
+            id(current(&ps, when(2026, 12, 19, "08:30"), Some(SUN), &off)),
+            "morning"
+        );
+    }
+
+    #[test]
+    fn a_mode_that_is_on_is_the_period() {
+        let ps = week();
+        let on: HashSet<String> = ["core.mode_movie".to_string()].into();
+        assert_eq!(
+            id(current(&ps, when(2026, 12, 16, "10:00"), Some(SUN), &on)),
+            "night"
+        );
+    }
+
+    #[test]
+    fn sun_starts_wait_for_the_sun() {
+        let ps = week();
+        let off = HashSet::new();
+        // Without sun times, the evening can't start: the morning goes on.
+        assert_eq!(
+            id(current(&ps, when(2026, 12, 16, "18:00"), None, &off)),
+            "morning"
+        );
+        assert_eq!(
+            id(current(&[], when(2026, 12, 16, "18:00"), None, &off)),
+            "-"
+        );
+    }
+
+    #[test]
+    fn a_rooms_scene_is_the_periods_or_its_any_time_one() {
+        let any: BTreeMap<String, String> = [("alex".into(), "bright".into())].into();
+        let empty = "off".to_string();
+        let by: BTreeMap<String, PeriodScenes> = [
+            (
+                "evening".into(),
+                PeriodScenes {
+                    scenes: [("alex".into(), "warm".into())].into(),
+                    empty: None,
+                },
+            ),
+            (
+                "night".into(),
+                PeriodScenes {
+                    scenes: [("alex".into(), KEEP.into())].into(),
+                    empty: Some(KEEP.into()),
+                },
+            ),
+        ]
+        .into();
+        let s = |p: Option<&str>, w: Option<&str>| scene_for(&any, Some(&empty), &by, p, w);
+        assert_eq!(s(Some("evening"), Some("alex")), Some("warm"));
+        assert_eq!(s(Some("morning"), Some("alex")), Some("bright"));
+        assert_eq!(s(None, Some("alex")), Some("bright"));
+        assert_eq!(s(Some("evening"), None), Some("off"));
+        assert_eq!(s(Some("night"), Some("alex")), None, "keep runs nothing");
+        assert_eq!(s(Some("night"), None), None);
+        assert_eq!(s(Some("evening"), Some("sam")), None);
+    }
+
+    #[test]
+    fn a_device_changed_by_hand_is_told_from_rounding() {
+        let m = |v: serde_json::Value| v.as_object().unwrap().clone();
+        let set = m(
+            serde_json::json!({"on": true, "brightness_pct": 70, "color_xy": {"x": 0.675, "y": 0.322}}),
+        );
+        assert!(!changed(
+            &set,
+            &m(
+                serde_json::json!({"on": true, "brightness_pct": 69, "color_xy": {"x": 0.67, "y": 0.32}, "reachable": true})
+            )
+        ));
+        assert!(changed(
+            &set,
+            &m(serde_json::json!({"on": true, "brightness_pct": 40}))
+        ));
+        assert!(changed(
+            &set,
+            &m(serde_json::json!({"on": false, "brightness_pct": 70}))
+        ));
+        assert!(changed(
+            &set,
+            &m(serde_json::json!({"on": true, "color_xy": {"x": 0.3, "y": 0.3}}))
+        ));
+        let off = m(serde_json::json!({"on": false}));
+        assert!(!changed(
+            &off,
+            &m(serde_json::json!({"on": false, "brightness_pct": 12}))
+        ));
+        assert!(changed(&off, &m(serde_json::json!({"on": true}))));
+        assert!(
+            !changed(&set, &m(serde_json::json!({}))),
+            "says nothing: can't tell"
+        );
+    }
+
+    #[test]
+    fn periods_are_checked() {
+        assert!(check(&week()).is_ok());
+        let mut bad = week();
+        bad[1].id = "morning".into();
+        assert!(check(&bad).is_err(), "two of one id");
+        let mut bad = week();
+        bad[0].starts[0].at = At::Clock {
+            time: "25:00".into(),
+        };
+        assert!(check(&bad).is_err());
+        let mut bad = week();
+        bad[0].starts[0].days = vec![7];
+        assert!(check(&bad).is_err());
+        let mut bad = week();
+        bad[2].mode = Some("hue.x".into());
+        assert!(check(&bad).is_err());
+        let mut bad = week();
+        bad[0].starts.clear();
+        assert!(check(&bad).is_err(), "neither a start nor a mode");
+    }
+}

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use crate::periods::{OnChange, Period, PeriodScenes};
 use crate::priority::Ranking;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -30,6 +31,12 @@ pub struct RoomSetup {
     /// Scenes follow the room's people. Off: the room only says who is there.
     #[serde(default)]
     pub follow: bool,
+    /// Scenes by period (its id): those given replace the ones above then.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_period: BTreeMap<String, PeriodScenes>,
+    /// What happens when the period changes while someone is here.
+    #[serde(default)]
+    pub on_change: OnChange,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -49,6 +56,9 @@ pub struct Doc {
     /// loses when it restarts; the plugin puts back any that are missing.
     #[serde(default)]
     pub configs: BTreeMap<String, serde_json::Value>,
+    /// The house's times of day, in the order they are shown.
+    #[serde(default)]
+    pub periods: Vec<Period>,
 }
 
 pub struct Store {
