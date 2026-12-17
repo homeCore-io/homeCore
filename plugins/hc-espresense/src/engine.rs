@@ -97,6 +97,8 @@ pub enum Input {
     SceneDone {
         room: String,
         scene: String,
+        /// Which of the room's activations: only the latest counts.
+        seq: u64,
         result: Result<(), String>,
     },
 }
@@ -174,6 +176,9 @@ struct RoomState {
     /// How its last scene left the devices: the room is changed by hand
     /// when they are no longer so.
     settled: Option<(String, Settled)>,
+    /// Its activations so far, so a slow one's result never overwrites a
+    /// later one's.
+    scene_seq: u64,
     registered: bool,
     published: Map<String, Value>,
 }
@@ -214,6 +219,10 @@ pub struct Engine {
     tx: mpsc::Sender<Input>,
     dropped: Arc<AtomicU64>,
     reconciled: bool,
+    /// The broker's device configs checked against the saved ones, once.
+    configs_restored: bool,
+    /// Nodes whose settings are being saved.
+    node_saves: Arc<std::sync::Mutex<HashSet<String>>>,
     /// The lists automations choose from, as last given to homeCore: rooms
     /// (for a person's room), people (for whose room it is), times of day.
     room_choices: Vec<(String, String)>,
@@ -321,6 +330,8 @@ impl Engine {
             tx,
             dropped,
             reconciled: false,
+            configs_restored: false,
+            node_saves: Arc::default(),
             room_choices: Vec::new(),
             people_choices: Vec::new(),
             period_choices: None,
@@ -404,8 +415,9 @@ impl Engine {
                 Input::SceneDone {
                     room,
                     scene,
+                    seq,
                     result,
-                } => self.on_scene_done(&room, &scene, result, now).await,
+                } => self.on_scene_done(&room, &scene, seq, result, now).await,
             }
         }
     }
@@ -707,7 +719,30 @@ impl Engine {
         })
     }
 
+    /// Takes someone no longer tracked out of every room's setup, so a room
+    /// never names a stranger (which would refuse its next save).
+    fn forget_in_rooms(&mut self, id: &str) {
+        if self.is_tracked(id) {
+            return;
+        }
+        let mut changed = false;
+        for room in self.doc.rooms.values_mut() {
+            let ranked = room.ranking.ranks.len();
+            room.ranking.ranks.retain(|r| r != id);
+            changed |= room.ranking.ranks.len() != ranked;
+            changed |= room.ranking.overrides.remove(id);
+            changed |= room.scenes.remove(id).is_some();
+            for ps in room.by_period.values_mut() {
+                changed |= ps.scenes.remove(id).is_some();
+            }
+        }
+        if changed {
+            let _ = self.save();
+        }
+    }
+
     async fn drop_person(&mut self, id: &str, now: DateTime<Utc>) {
+        self.forget_in_rooms(id);
         let Some(p) = self.people.remove(id) else {
             return;
         };
@@ -764,7 +799,9 @@ impl Engine {
         let Some(state) = self.rooms.get_mut(room) else {
             return;
         };
+        let before = state.present.len();
         state.present.retain(|(id, _)| here.contains(id));
+        let someone_left = state.present.len() != before;
         let arrived: Vec<String> = here
             .iter()
             .filter(|id| !state.present.iter().any(|(p, _)| p == *id))
@@ -772,6 +809,10 @@ impl Engine {
             .collect();
         for id in &arrived {
             state.present.push((id.clone(), now));
+        }
+        // A hold lasts until someone comes or goes.
+        if someone_left || !arrived.is_empty() {
+            state.held = false;
         }
         let present: Vec<String> = state.present.iter().map(|(id, _)| id.clone()).collect();
         let holder = priority::holder(state.holder.as_deref(), &present, &arrived, &ranking);
@@ -821,6 +862,12 @@ impl Engine {
         let access = self.api.borrow().clone();
         let tx = self.tx.clone();
         let http = self.http.clone();
+        let Some(seq) = self.rooms.get_mut(room).map(|r| {
+            r.scene_seq += 1;
+            r.scene_seq
+        }) else {
+            return;
+        };
         let room = room.to_string();
         info!(room, scene, "Activating the room's scene");
         tokio::spawn(async move {
@@ -837,6 +884,7 @@ impl Engine {
                 .send(Input::SceneDone {
                     room,
                     scene,
+                    seq,
                     result,
                 })
                 .await;
@@ -847,12 +895,19 @@ impl Engine {
         &mut self,
         room: &str,
         scene: &str,
+        seq: u64,
         result: Result<(), String>,
         now: DateTime<Utc>,
     ) {
         let Some(state) = self.rooms.get_mut(room) else {
             return;
         };
+        if seq != state.scene_seq {
+            if let Err(e) = &result {
+                warn!(room, scene, error = %e, "An earlier scene for the room could not be activated");
+            }
+            return;
+        }
         match &result {
             Ok(()) => {
                 state.last_scene = Some(scene.to_string());
@@ -939,7 +994,10 @@ impl Engine {
         // Devices from an earlier run that aren't here any more, once the
         // retained messages have said which nodes there are.
         if !self.reconciled && now - self.started >= Duration::seconds(WARMUP_SECS) {
-            self.restore_configs().await;
+            if !self.configs_restored {
+                self.configs_restored = true;
+                self.restore_configs().await;
+            }
             self.reconcile().await;
         }
     }
@@ -971,7 +1029,7 @@ impl Engine {
                 }
                 let _ = self.save();
                 for id in gone {
-                    if !self.is_tracked(&id) && self.people.contains_key(&id) {
+                    if !self.is_tracked(&id) {
                         self.drop_person(&id, Utc::now()).await;
                     }
                 }
@@ -1043,7 +1101,14 @@ impl Engine {
             }
             let ip = match board::address(n.ip.as_deref()) {
                 Ok(ip) => ip,
-                Err(_) => continue,
+                Err(e) => {
+                    if n.pairing_error.as_deref() != Some(e.as_str()) {
+                        warn!(room, error = %e, "Couldn't check which device configs the node holds");
+                    }
+                    n.pairing_error = Some(e);
+                    n.pairing_due = Some(now + Duration::seconds(pairing::EVERY_SECS));
+                    continue;
+                }
             };
             n.pairing_busy = true;
             let tx = self.tx.clone();
@@ -1084,12 +1149,15 @@ impl Engine {
             }
         };
         let missing = pairing::missing(&expected, &held);
-        let step = pairing::next(
-            n.pairing_stage,
-            !missing.is_empty(),
-            n.pairing_restarted,
-            now,
-        );
+        // Already reported, and now missing others too: helped afresh.
+        let stage = if n.pairing_stage == Stage::Reported
+            && missing.iter().any(|id| !n.pairing_missing.contains(id))
+        {
+            Stage::Fine
+        } else {
+            n.pairing_stage
+        };
+        let step = pairing::next(stage, !missing.is_empty(), n.pairing_restarted, now);
         n.pairing_missing = missing.clone();
         let code = format!("configs_missing_{room}");
         match step {
@@ -1360,7 +1428,14 @@ impl Engine {
         else {
             return;
         };
-        if done || hc_id.is_empty() {
+        if hc_id.is_empty() {
+            return;
+        }
+        if done {
+            // Its room may have failed to register: tried again.
+            if self.rooms.get(room).is_some_and(|r| !r.registered) {
+                self.register_room(room).await;
+            }
             return;
         }
         let name = self.node_name(room);
@@ -1855,14 +1930,14 @@ impl Engine {
             .map(|(_, d)| d);
         match (on_change, state.held, state.last_scene.clone()) {
             (OnChange::OnArrival, ..) => {}
-            (OnChange::Follow, ..) | (OnChange::UnlessChanged, false, None) => {
-                self.activate(room, scene)
-            }
-            (OnChange::UnlessChanged, true, _) => {
+            (_, true, _) => {
                 debug!(
                     room,
-                    "Still as someone set it by hand; the period's scene waits"
+                    "Held as it is, by hand or by an automation; the period's scene waits"
                 )
+            }
+            (OnChange::Follow, false, _) | (OnChange::UnlessChanged, false, None) => {
+                self.activate(room, scene)
             }
             (OnChange::UnlessChanged, false, Some(_)) => match settled {
                 Some(devices) => self.check_by_hand(room, devices, scene),
@@ -1943,7 +2018,21 @@ impl Engine {
             }
             return;
         }
-        // Unchanged, or it couldn't be told: the period's scene.
+        // Unchanged, or it couldn't be told: the period's scene, if it is
+        // still the one wanted (people may have come or gone, or the room
+        // been held or stopped following, while the devices were read).
+        let Some(state) = self.rooms.get(room) else {
+            return;
+        };
+        let holder = state.holder.clone();
+        if state.held || self.scene_now(room, holder.as_deref()).as_deref() != Some(scene.as_str())
+        {
+            debug!(
+                room,
+                scene, "The room changed while it was checked; its scene is left"
+            );
+            return;
+        }
         self.activate(room, scene);
     }
 
@@ -2020,9 +2109,9 @@ impl Engine {
             .iter()
             .any(|n| n.code == "setup_unreadable")
         {
-            return Err(
-                "The saved setup couldn't be read at start, so nothing is saved over it".into(),
-            );
+            let e = "The saved setup couldn't be read at start, so nothing is saved over it";
+            warn!("{e}: this change is kept only until the plugin restarts");
+            return Err(e.into());
         }
         self.store.save(&self.doc).map_err(|e| {
             warn!(error = %e, "Could not save the setup");
@@ -2070,12 +2159,8 @@ impl Engine {
         if self.configs.contains_key(&id) {
             self.doc.ignored.insert(id.clone());
         }
-        for room in self.doc.rooms.values_mut() {
-            room.ranking.ranks.retain(|r| r != &id);
-            room.ranking.overrides.remove(&id);
-            room.scenes.remove(&id);
-        }
         self.save()?;
+        // Also takes it out of the rooms' setups.
         self.drop_person(&id, now).await;
         Ok(json!({}))
     }
@@ -2221,6 +2306,10 @@ impl Engine {
         }
         for p in self.people.values_mut() {
             p.locator.forget_room(&room);
+        }
+        self.notices.clear(&format!("configs_missing_{room}"));
+        if self.enrolling.as_ref().is_some_and(|(r, _)| r == &room) {
+            self.enrolling = None;
         }
         Ok(json!({}))
     }
@@ -2470,6 +2559,20 @@ struct BoardJob {
     live: Map<String, Value>,
     /// The changes to save; `None` reads.
     changes: Option<Map<String, Value>>,
+    /// Nodes with a save under way: one at a time each, or the second
+    /// would read the node before the first wrote it, and undo it.
+    saving: Arc<std::sync::Mutex<HashSet<String>>>,
+}
+
+/// A node's save under way, until dropped.
+struct Saving(Arc<std::sync::Mutex<HashSet<String>>>, String);
+
+impl Drop for Saving {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.0.lock() {
+            s.remove(&self.1);
+        }
+    }
 }
 
 impl BoardJob {
@@ -2477,6 +2580,19 @@ impl BoardJob {
         let room = self.room.clone();
         let r = async {
             let ip = self.ip?;
+            let _saving = match &self.changes {
+                None => None,
+                Some(_) => {
+                    let mut s = self
+                        .saving
+                        .lock()
+                        .map_err(|_| "The plugin couldn't track saves".to_string())?;
+                    if !s.insert(self.room.clone()) {
+                        return Err("This node is still saving earlier changes; try again in a moment".to_string());
+                    }
+                    Some(Saving(Arc::clone(&self.saving), self.room.clone()))
+                }
+            };
             let now = board::read(ip).await?;
             let Some(changes) = self.changes else {
                 return Ok(json!({ "room": self.room, "settings": now, "fields": board::schema() }));
@@ -2542,6 +2658,7 @@ impl Engine {
                 .map(|n| n.settings.clone().into_iter().collect())
                 .unwrap_or_default(),
             changes,
+            saving: Arc::clone(&self.node_saves),
         })
     }
 }

@@ -1,6 +1,7 @@
 //! What the household set up, kept in a file beside the config: who is
 //! tracked, and each room's people and scenes. Written whole on each change
-//! (to a temporary file, then renamed), so a crash never leaves half a file.
+//! (to a temporary file, flushed to disk, then renamed), so a crash or a
+//! power cut never leaves half a file. Readable by its owner only.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -85,9 +86,28 @@ impl Store {
     }
 
     pub fn save(&self, doc: &Doc) -> anyhow::Result<()> {
+        use std::io::Write;
         let tmp = self.path.with_extension("json.new");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(doc)?)?;
+        // One left by a crash keeps its old mode unless made afresh.
+        match std::fs::remove_file(&tmp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create(true).truncate(true);
+        // Device configs hold phones' identity keys: for this user only.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        let mut file = open.open(&tmp)?;
+        file.write_all(&serde_json::to_vec_pretty(doc)?)?;
+        // On disk before the rename, so a power cut never leaves an empty
+        // file in place of the setup.
+        file.sync_all()?;
+        drop(file);
         std::fs::rename(&tmp, &self.path)?;
+        if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
         Ok(())
     }
 }
@@ -120,6 +140,15 @@ mod tests {
         doc.rooms.insert("office".into(), room);
         store.save(&doc).unwrap();
         assert_eq!(store.load().unwrap(), doc);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(store.path())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "phones' keys are for this user only");
+        }
         std::fs::write(store.path(), "not json").unwrap();
         assert!(store.load().is_err());
         std::fs::remove_dir_all(&dir).unwrap();
