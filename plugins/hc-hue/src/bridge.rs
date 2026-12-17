@@ -203,6 +203,10 @@ pub struct Bridge {
     publisher: DevicePublisher,
     sync_cfg: SyncConfig,
     apis: Vec<HueApiClient>,
+    /// A bridge has run in this process. Until one has, nothing is cleaned
+    /// up: starting with none (none in the settings, none found, the learned
+    /// record missing its address) must not take every Hue device with it.
+    had_bridges: bool,
     registry: HueRegistry,
     command_started_at: Option<Instant>,
     metrics: EventstreamMetrics,
@@ -350,7 +354,7 @@ impl Bridge {
         notices: PluginNotices,
         new_bridge_tx: mpsc::Sender<BridgeTarget>,
     ) -> Self {
-        let apis = bridges.into_iter().map(HueApiClient::new).collect();
+        let apis: Vec<HueApiClient> = bridges.into_iter().map(HueApiClient::new).collect();
         let (command_done_tx, command_done_rx) = mpsc::unbounded_channel();
         let (read_done_tx, read_done_rx) = mpsc::unbounded_channel();
         let diagnostics = publisher.diagnostics();
@@ -366,6 +370,7 @@ impl Bridge {
             cfg,
             publisher,
             sync_cfg,
+            had_bridges: !apis.is_empty(),
             apis,
             registry: HueRegistry::default(),
             command_started_at: None,
@@ -723,6 +728,10 @@ impl Bridge {
         unanswered: &[BridgeTarget],
         forgotten: Option<&str>,
     ) {
+        if !self.had_bridges && forgotten.is_none() {
+            debug!("No Hue bridge has run yet; keeping every Hue device");
+            return;
+        }
         // Every id this plugin publishes for a bridge is the bridge's own or
         // starts with it (`hue.<bridge>_<rid>`).
         if !unanswered.is_empty() {
@@ -1199,6 +1208,7 @@ impl Bridge {
                             info!(bridge_id = %target.bridge_id, "A removed Hue bridge came back with its old key; kept removed");
                         }
                         Some(target) => {
+                            self.notices.clear("no_bridges");
                             self.removed_bridges.remove(&target.bridge_id.to_ascii_lowercase());
                             // Dedup: re-pairing an already-running bridge (possibly
                             // with a different-case bridge_id, or targeted by host)
@@ -1271,6 +1281,7 @@ impl Bridge {
                                 );
                                 let api = HueApiClient::new(target.clone());
                                 self.apis.push(api.clone());
+                                self.had_bridges = true;
                                 crate::register_bridge_device(&self.publisher, api.target()).await;
                                 // Spawn eventstream task for the new bridge if enabled.
                                 if self.cfg.hue.eventstream_enabled && api.has_app_key() {
