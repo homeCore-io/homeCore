@@ -144,7 +144,7 @@ version = "2.1.0"
 optional = true
 
 [dependencies.rustls-webpki]
-version = "0.102.2"
+version = "0.103"
 optional = true
 
 [dependencies.serde]
@@ -178,7 +178,7 @@ version = "0.3.1"
 optional = true
 
 [dependencies.tokio-rustls]
-version = "0.25.0"
+version = "0.26"
 optional = true
 
 [dependencies.tokio-util]

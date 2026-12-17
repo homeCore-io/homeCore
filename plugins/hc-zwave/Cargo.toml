@@ -1,6 +1,6 @@
 [package]
 name        = "hc-zwave"
-version     = "0.2.1"
+version     = "0.2.2"
 edition     = "2021"
 license     = "MIT OR Apache-2.0"
 description = "Z-Wave locks, dimmers, switches and sensors, through a zwave-js server"
@@ -23,7 +23,7 @@ schemars           = { version = "1", optional = true }
 plugin-sdk-rs      = { path = "../../sdk/rust" }
 tokio              = { version = "1", features = ["full"] }
 tokio-tungstenite  = "0.29"
-rumqttc            = "0.25"
+rumqttc            = { version = "0.25", default-features = false }
 futures-util       = "0.3"
 serde              = { version = "1", features = ["derive"] }
 serde_json         = "1"
