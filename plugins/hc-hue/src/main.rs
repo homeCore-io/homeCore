@@ -135,9 +135,13 @@ async fn find_bridges(cfg: &HuePluginConfig) -> Result<Vec<hue::models::BridgeTa
     };
     let bridges = cfg.effective_bridges(&discovered);
 
+    // None in the settings and none found is not a reason to stop: a bridge
+    // added on the plugin's page is in homeCore's learned state, which comes
+    // once connected (`start`). Stopping here instead restarted the plugin
+    // every two minutes while discovery came up empty (Philips' lookup
+    // answering 429), with the house's paired bridge never tried.
     if bridges.is_empty() {
-        error!("No Hue bridges configured or discovered; set [[bridges]] in config/config.toml");
-        anyhow::bail!("no hue bridges available");
+        info!("No Hue bridge in the settings or found on the network; using the ones added on the plugin's page");
     }
 
     Ok(bridges)
@@ -370,6 +374,17 @@ async fn start(
                 }
             }
         });
+    }
+
+    // No bridge anywhere: the plugin runs, so one can be added on its page,
+    // and says so there. Cleared when a bridge is added (`Bridge`).
+    if bridges.is_empty() {
+        warn!("No Hue bridge yet: add one on the plugin's page");
+        client_notices.raise(
+            plugin_sdk_rs::types::PluginNotice::warning("no_bridges", "No Hue bridge yet.").with_remedy(
+                "Add one on this page: Look for bridges, or give the bridge's address, then press its link button.",
+            ),
+        );
     }
 
     // Register bridge devices via DevicePublisher (PluginClient is consumed).
