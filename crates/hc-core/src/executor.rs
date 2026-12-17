@@ -552,6 +552,16 @@ pub async fn execute_actions(
 
 /// [`execute_actions`] at a `RunRuleActions` depth, so rules that run each
 /// other stop at [`MAX_CALL_DEPTH`] instead of recursing without end.
+/// Aborts a spawned task when dropped, so a task standing in for an inline
+/// call is cancelled with its caller.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn execute_actions_at(
     actions: Vec<RuleAction>,
     ctx: Arc<ExecutorContext>,
@@ -1632,8 +1642,26 @@ fn run_single_action(
                         });
                         let sub_snapshot = ctx.device_cache.snapshot();
                         // Use execute_actions so per-action enabled flags are respected.
-                        execute_actions_at(target_actions, sub_ctx, sub_snapshot, call_depth + 1)
-                            .await?;
+                        //
+                        // On a task of its own, awaited here: each level of rules
+                        // calling rules then starts on a fresh stack. Polled
+                        // inline, every level stacked another frame of this
+                        // function's big match, and ten levels overflowed a 2 MiB
+                        // stack in debug builds. Aborted if this run is dropped,
+                        // as an inline call would be.
+                        let mut nested = AbortOnDrop(tokio::spawn(execute_actions_at(
+                            target_actions,
+                            sub_ctx,
+                            sub_snapshot,
+                            call_depth + 1,
+                        )));
+                        match (&mut nested.0).await {
+                            Ok(result) => result?,
+                            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                            Err(e) => {
+                                return Err(anyhow!("the called rule's run was stopped: {e}"))
+                            }
+                        }
                     }
                 }
             }
