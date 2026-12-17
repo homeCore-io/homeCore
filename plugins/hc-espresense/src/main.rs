@@ -221,15 +221,19 @@ async fn run(
                     }
                 },
                 // homeCore's modes, for the times of day.
-                move |id, state| {
-                    if state_tx
-                        .try_send(Input::DeviceState {
-                            id: id.clone(),
-                            state,
-                        })
-                        .is_err()
-                    {
-                        warn!(id, "Too busy to take a mode's state; it was dropped");
+                // Rare, and never to be lost: a full queue is waited on.
+                move |id, state| match state_tx.try_send(Input::DeviceState { id, state }) {
+                    Ok(()) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(input)) => {
+                        let tx = state_tx.clone();
+                        tokio::spawn(async move {
+                            if tx.send(input).await.is_err() {
+                                warn!("The plugin is stopping; a mode's state wasn't taken");
+                            }
+                        });
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        warn!("The plugin is stopping; a mode's state wasn't taken");
                     }
                 },
                 mgmt,

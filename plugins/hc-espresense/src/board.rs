@@ -260,7 +260,14 @@ pub async fn read(ip: Ipv4Addr) -> Result<Value, String> {
 
 /// A value made to fit a field: rounded for whole numbers, held in range.
 fn fit(f: &Field, v: &Value) -> Value {
-    let Some(mut n) = v.as_f64().filter(|n| n.is_finite()) else {
+    if !matches!(f.kind, Kind::Int | Kind::Number) {
+        return v.clone();
+    }
+    let n = match v {
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => v.as_f64(),
+    };
+    let Some(mut n) = n.filter(|n| n.is_finite()) else {
         return v.clone();
     };
     if f.kind == Kind::Int {
@@ -303,7 +310,9 @@ pub fn form(
                 // saving the other settings.
                 fit(f, v)
             } else {
-                stored.get(f.key).cloned().unwrap_or(Value::Null)
+                // Stored by older firmware, or by hand, outside what the page
+                // takes: fitted too, so it never blocks the other settings.
+                stored.get(f.key).map(|v| fit(f, v)).unwrap_or(Value::Null)
             };
             Ok((f.key.to_string(), form_value(f, &v)?))
         })
@@ -412,6 +421,17 @@ mod tests {
         assert_eq!(form["tx_ref_rssi"], "-60");
         let bad = json!({"wifi-password": "x"}).as_object().unwrap().clone();
         assert!(super::form(&stored, &live, &bad).is_err());
+        // So is a stored one (older firmware, or set by hand), as text too.
+        let old = json!({"skip_ms": "90000", "max_dist": 3.5})
+            .as_object()
+            .unwrap()
+            .clone();
+        let form: std::collections::HashMap<_, _> = super::form(&old, &Map::new(), &changes)
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(form["skip_ms"], "60000");
+        assert_eq!(form["rssi_window_ms"], "4000");
     }
 
     #[test]

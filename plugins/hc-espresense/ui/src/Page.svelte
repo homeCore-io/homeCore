@@ -19,8 +19,13 @@
 	let status = $state(null);
 	let statusError = $state('');
 	let now = $state(Date.now());
+	// Reads can overlap (the poll, and one after each action): only the
+	// newest one asked for is shown.
+	let statusAsked = 0;
 	async function readStatus() {
+		const n = ++statusAsked;
 		const r = await hc.query('status');
+		if (n !== statusAsked) return;
 		statusError = failed(r);
 		if (!statusError) status = r.data;
 	}
@@ -52,17 +57,19 @@
 
 	// homeCore's modes, for a time of day that follows one.
 	let modes = $state([]);
+	let modesError = $state('');
 	async function readModes() {
 		try {
 			const r = await hc.fetch('/devices');
-			if (!r.ok) return;
+			if (!r.ok) throw new Error(`HTTP ${r.status}`);
 			const d = await r.json();
 			modes = (Array.isArray(d) ? d : (d.devices ?? []))
 				.filter((x) => x.device_id?.startsWith('core.mode_'))
 				.map((x) => ({ id: x.device_id, name: x.name || x.device_id }))
 				.sort((a, b) => a.name.localeCompare(b.name));
-		} catch {
-			modes = [];
+			modesError = '';
+		} catch (e) {
+			modesError = `homeCore’s modes couldn’t be read (${e?.message || 'it failed'}), so none can be chosen.`;
 		}
 	}
 	$effect(() => {
@@ -155,7 +162,12 @@
 		const e = failed(r);
 		if (e) problem = e;
 		else {
-			if (done) said = done;
+			if (done) {
+				said = done;
+				setTimeout(() => {
+					if (said === done) said = '';
+				}, 5000);
+			}
 			await readStatus();
 		}
 		return !e;
@@ -218,6 +230,14 @@
 	let calValue = $state(-59);
 	// The node the person is held beside: picked, or the strongest at first.
 	let calRoom = $state('');
+	// The nodes' order when the panel opened, kept: rows that swapped as
+	// signals moved would put a different node under the finger.
+	let calOrder = $state([]);
+	const inCalOrder = (signals) =>
+		[...signals].sort((a, b) => {
+			const i = (s) => (calOrder.includes(s.room) ? calOrder.indexOf(s.room) : calOrder.length);
+			return i(a) - i(b);
+		});
 	function calFrom(p, room) {
 		calRoom = room;
 		const c = calibrationFrom(p, room);
@@ -228,12 +248,17 @@
 	let enrollRoom = $state('');
 	let enrollName = $state('');
 	let enrollStarted = $state(0);
+	// The node pairing is open on, which the select may have moved off.
+	let enrollingRoom = $state('');
 	// The plugin says which device enrolled last; a new one ends the wait.
 	// Compared with what it said before, not by clock: the browser's and
 	// homeCore's clocks may differ.
 	let enrollBefore = $state('');
 	let enrolled = $state(null);
 	const enrollLeft = $derived(enrollStarted ? Math.max(0, 120 - Math.round((now - enrollStarted) / 1000)) : 0);
+	$effect(() => {
+		if (enrollStarted && enrollLeft === 0) enrollStarted = 0;
+	});
 	$effect(() => {
 		const last = status?.last_enrolled;
 		if (enrollStarted && last && last.at !== enrollBefore) {
@@ -247,12 +272,14 @@
 		if (await act('enroll', 'node_command', { room: enrollRoom, command: { action: 'enroll', ...(name ? { name } : {}) } })) {
 			enrollBefore = before;
 			enrolled = null;
+			enrollingRoom = enrollRoom;
 			enrollStarted = Date.now();
 		}
 	}
 	async function cancelEnroll() {
-		await act('enroll', 'node_command', { room: enrollRoom, command: { action: 'cancel_enroll' } });
-		enrollStarted = 0;
+		if (await act('enroll', 'node_command', { room: enrollingRoom || enrollRoom, command: { action: 'cancel_enroll' } })) {
+			enrollStarted = 0;
+		}
 	}
 
 	// A node's own settings: everything on its Settings page (admins).
@@ -371,8 +398,12 @@
 			danger: true
 		});
 		if (!ok) return;
-		const r = await hc.fetch(`/mqtt/logins/${encodeURIComponent(user)}`, { method: 'DELETE' });
-		if (!r.ok) problem = `It couldn’t be removed (HTTP ${r.status}).`;
+		try {
+			const r = await hc.fetch(`/mqtt/logins/${encodeURIComponent(user)}`, { method: 'DELETE' });
+			if (!r.ok) problem = `It couldn’t be removed (HTTP ${r.status}).`;
+		} catch (e) {
+			problem = `It couldn’t be removed (${e?.message || 'homeCore didn’t answer'}).`;
+		}
 		await readLogins();
 	}
 	const brokerHost = $derived(typeof location !== 'undefined' ? location.hostname : '');
@@ -394,14 +425,19 @@
 			{/if}
 		</header>
 		{#if statusError}<p class="bad">Last read failed: {statusError}</p>{/if}
-		{#if problem}<p class="bad" role="alert">{problem}</p>{/if}
-		{#if said}<p class="good" role="status">{said}</p>{/if}
+		{#if problem || said}
+			<!-- Kept in view: an action's answer, from a row far down the page. -->
+			<div class="answer">
+				{#if problem}<p class="bad" role="alert">{problem} <button class="hc-pill" onclick={() => (problem = '')}>Dismiss</button></p>{/if}
+				{#if said}<p class="good" role="status">{said}</p>{/if}
+			</div>
+		{/if}
 
 		<!-- Rooms -->
 		<section>
 			<div class="hc-row between">
 				<h2 class="hc-head">Rooms</h2>
-				{#if rooms.length > 8}
+				{#if rooms.length > 8 || roomFilter}
 					<input class="filter" type="search" placeholder="Find a room or person" aria-label="Find a room or person" bind:value={roomFilter} />
 				{/if}
 			</div>
@@ -464,9 +500,9 @@
 															<div class="hc-row between">
 																<span>{nameOf(id)}</span>
 																<span class="hc-row">
-																	<button class="hc-pill" disabled={i === 0} onclick={() => (draft.ranks = move(draft.ranks, id, -1))} aria-label="Up">↑</button>
-																	<button class="hc-pill" disabled={i === draft.ranks.length - 1} onclick={() => (draft.ranks = move(draft.ranks, id, 1))} aria-label="Down">↓</button>
-																	<button class="hc-pill" onclick={() => (draft = unrank(draft, id))}>Remove</button>
+																	<button class="hc-pill" disabled={i === 0} onclick={() => (draft.ranks = move(draft.ranks, id, -1))} aria-label={`Move ${nameOf(id)} up`}>↑</button>
+																	<button class="hc-pill" disabled={i === draft.ranks.length - 1} onclick={() => (draft.ranks = move(draft.ranks, id, 1))} aria-label={`Move ${nameOf(id)} down`}>↓</button>
+																	<button class="hc-pill" aria-label={`Remove ${nameOf(id)}`} onclick={() => (draft = unrank(draft, id))}>Remove</button>
 																</span>
 															</div>
 															<label class="hc-row small">
@@ -600,9 +636,9 @@
 									<input type="text" maxlength="40" bind:value={p.name} placeholder="Morning" />
 								</label>
 								<span class="hc-row">
-									<button class="hc-pill" disabled={i === 0} onclick={() => movePeriod(i, -1)} aria-label="Up">↑</button>
-									<button class="hc-pill" disabled={i === periodsDraft.length - 1} onclick={() => movePeriod(i, 1)} aria-label="Down">↓</button>
-									<button class="hc-pill" onclick={() => (periodsDraft = periodsDraft.filter((_, j) => j !== i))}>Remove</button>
+									<button class="hc-pill" disabled={i === 0} onclick={() => movePeriod(i, -1)} aria-label={`Move ${p.name || 'this time of day'} up`}>↑</button>
+									<button class="hc-pill" disabled={i === periodsDraft.length - 1} onclick={() => movePeriod(i, 1)} aria-label={`Move ${p.name || 'this time of day'} down`}>↓</button>
+									<button class="hc-pill" aria-label={`Remove ${p.name || 'this time of day'}`} onclick={() => (periodsDraft = periodsDraft.filter((_, j) => j !== i))}>Remove</button>
 								</span>
 							</div>
 							{#each p.starts as st, k (k)}
@@ -640,6 +676,7 @@
 										{#each modes as m (m.id)}<option value={m.id}>{m.name}</option>{/each}
 									</select>
 								</label>
+								{#if modesError}<span class="bad small">{modesError}</span>{/if}
 							</div>
 						</div>
 					{/each}
@@ -670,8 +707,14 @@
 							<tr>
 								<td>
 									{#if renaming === p.id}
-										<input bind:value={newName} aria-label="Name" />
-										<button class="hc-pill go" onclick={async () => { if (await act('rename', 'rename', { id: p.id, name: newName })) renaming = ''; }}>Save</button>
+										<input
+											bind:value={newName}
+											aria-label={`New name for ${p.name}`}
+											onkeydown={async (e) => {
+												if (e.key === 'Enter' && busy !== 'rename' && (await act('rename', 'rename', { id: p.id, name: newName }))) renaming = '';
+											}}
+										/>
+										<button class="hc-pill go" disabled={busy === 'rename'} onclick={async () => { if (await act('rename', 'rename', { id: p.id, name: newName })) renaming = ''; }}>Save</button>
 										<button class="hc-pill" onclick={() => (renaming = '')}>Cancel</button>
 									{:else}
 										<strong>{p.name}</strong>
@@ -688,6 +731,7 @@
 											class="hc-pill"
 											onclick={() => {
 												calibrating = p.id;
+												calOrder = signalsFor(p, nodes).map((s) => s.room);
 												const near = calibrationFrom(p);
 												calRoom = near?.room ?? '';
 												calValue = near?.rssi ?? p.rssi_at_1m ?? -59;
@@ -702,7 +746,7 @@
 								</td>
 							</tr>
 							{#if calibrating === p.id}
-								{@const signals = signalsFor(p, nodes)}
+								{@const signals = inCalOrder(signalsFor(p, nodes))}
 								{@const cal = calRoom ? calibrationFrom(p, calRoom) : null}
 								<tr>
 									<td colspan="5">
@@ -767,7 +811,7 @@
 				<div class="hc-row wrap">
 					<label class="hc-field">
 						<span class="hc-label">Node</span>
-						<select bind:value={enrollRoom}>
+						<select bind:value={enrollRoom} disabled={enrollLeft > 0}>
 							<option value="">Choose…</option>
 							{#each nodes.filter((n) => n.online) as n (n.room)}<option value={n.room}>{n.name}</option>{/each}
 						</select>
@@ -810,7 +854,8 @@
 									{n.online === true ? `Up ${uptime(n.uptime_s)}` : n.online === false ? 'Offline' : 'Not said'}
 									{#if nodeNote(n.room)}<div class="small {nodeNote(n.room).tone}" role="status">{nodeNote(n.room).text}</div>{/if}
 									{#if n.update_error}<div class="bad small">{n.update_error}</div>{/if}
-									{#if n.missing_configs?.length}<div class="warn small">Doesn’t recognise {n.missing_configs.join(', ')}: it is missing their pairing</div>{/if}
+									{#if n.configs_error}<div class="bad small">Couldn’t check its pairings: {n.configs_error}</div>
+									{:else if n.missing_configs?.length}<div class="warn small">Doesn’t recognise {n.missing_configs.join(', ')}: it is missing their pairing</div>{/if}
 								</td>
 								<td class="hc-num">{n.devices_heard}</td>
 								<td class="hc-num">{n.settings?.max_distance_m != null ? distance(n.settings.max_distance_m) : ''}</td>
@@ -818,9 +863,9 @@
 								<td class="actions">
 									{#if canAct && n.online}
 										{#if admin}<button class="hc-pill" aria-expanded={tuning === n.room} onclick={() => tune(n)}>{tuning === n.room ? 'Close' : 'Settings'}</button>{/if}
-										<button class="hc-pill" disabled={busy === 'node' || !!nodeWork[n.room]} onclick={() => nodeDo(n, 'restart')}>Restart</button>
-										<button class="hc-pill" disabled={busy === 'node' || !!nodeWork[n.room]} onclick={() => nodeDo(n, 'update')}>Update</button>
-									{:else if admin && n.online === false}
+										<button class="hc-pill" disabled={busy === 'node' || !!nodeWork[n.room]} aria-label={`Restart ${n.name}`} onclick={() => nodeDo(n, 'restart')}>Restart</button>
+										<button class="hc-pill" disabled={busy === 'node' || !!nodeWork[n.room]} aria-label={`Update ${n.name}`} onclick={() => nodeDo(n, 'update')}>Update</button>
+									{:else if admin && n.online !== true}
 										<button
 											class="hc-pill danger"
 											onclick={async () => {
@@ -925,7 +970,7 @@
 									<td>{l.user}</td>
 									<td>{l.label}</td>
 									<td>{l.last_login ? ago(l.last_login, now) : 'Not since homeCore started'}</td>
-									<td class="actions"><button class="hc-pill danger" onclick={() => removeLogin(l.user)}>Remove</button></td>
+									<td class="actions"><button class="hc-pill danger" aria-label={`Remove ${l.user}`} onclick={() => removeLogin(l.user)}>Remove</button></td>
 								</tr>
 							{/each}
 						</tbody>
@@ -950,7 +995,7 @@
 								<td class="hc-num">{distance(d.distance_m)}</td>
 								<td>{ago(d.last_seen, now)}</td>
 								<td class="actions">
-									{#if canAct}<button class="hc-pill" disabled={busy === 'track'} onclick={() => act('track', 'track', { id: d.id }, 'Tracked.')}>Track</button>{/if}
+									{#if canAct}<button class="hc-pill" aria-label={`Track ${d.name ?? d.id}`} disabled={busy === 'track'} onclick={() => act('track', 'track', { id: d.id }, `Tracked ${d.name ?? d.id}.`)}>Track</button>{/if}
 								</td>
 							</tr>
 						{/each}
@@ -965,6 +1010,13 @@
 	.page {
 		display: grid;
 		gap: 1.25rem;
+	}
+	.answer {
+		position: sticky;
+		top: 0;
+		z-index: 2;
+		background: var(--bg, Canvas);
+		padding: 0.25rem 0;
 	}
 	section {
 		display: grid;
@@ -1102,6 +1154,20 @@
 	.actions {
 		text-align: right;
 		white-space: nowrap;
+	}
+	/* A phone: a wide table scrolls on its own, and never the whole page. */
+	@media (max-width: 600px) {
+		.hc-table {
+			display: block;
+			max-width: 100%;
+			overflow-x: auto;
+		}
+		.actions {
+			white-space: normal;
+		}
+		.grid-wrap {
+			max-width: calc(100vw - 3rem);
+		}
 	}
 	.bad {
 		color: var(--hc-bad, #c0392b);

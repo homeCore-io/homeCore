@@ -95,21 +95,21 @@ fn clock(t: &str) -> Option<NaiveTime> {
 }
 
 impl At {
-    /// The time it falls at, given today's sun; `None` for a sun time not
-    /// known yet.
-    fn time(&self, sun: Option<Sun>) -> Option<NaiveTime> {
+    /// The time it falls at, given today's sun, with the days it moves into
+    /// (a sun start pushed past midnight is the next day's, or the day
+    /// before's); `None` for a sun time not known yet.
+    fn time(&self, sun: Option<Sun>) -> Option<(i64, NaiveTime)> {
         match self {
-            At::Clock { time } => clock(time),
+            At::Clock { time } => clock(time).map(|t| (0, t)),
             At::Sun { event, offset_min } => {
                 let s = sun?;
                 let base = match event {
                     SunEvent::Sunrise => s.rise,
                     SunEvent::Sunset => s.set,
                 };
-                Some(
-                    base.overflowing_add_signed(Duration::minutes(i64::from(*offset_min)))
-                        .0,
-                )
+                let (t, secs) =
+                    base.overflowing_add_signed(Duration::minutes(i64::from(*offset_min)));
+                Some((secs / 86_400, t))
             }
         }
     }
@@ -188,15 +188,14 @@ pub fn current<'a>(
         let weekday = date.weekday().num_days_from_monday() as u8;
         for p in periods {
             for s in p.starts.iter().filter(|s| s.days.contains(&weekday)) {
-                let Some(t) = s.at.time(sun) else { continue };
-                let at = date.and_time(t);
+                let Some((days, t)) = s.at.time(sun) else {
+                    continue;
+                };
+                let at = (date + Duration::days(days)).and_time(t);
                 if at <= now && best.is_none_or(|(b, _)| at > b) {
                     best = Some((at, p));
                 }
             }
-        }
-        if best.is_some() {
-            break;
         }
     }
     best.map(|(_, p)| p)
@@ -332,6 +331,50 @@ mod tests {
 
     fn id(p: Option<&Period>) -> &str {
         p.map(|p| p.id.as_str()).unwrap_or("-")
+    }
+
+    #[test]
+    fn a_sun_start_past_midnight_is_the_next_days() {
+        // Late: sunset + 4 h, Fridays only, with a 22:10 sunset.
+        let ps = vec![
+            Period {
+                id: "day".into(),
+                name: "Day".into(),
+                starts: vec![at("12:00", &(0..7).collect::<Vec<_>>())],
+                mode: None,
+            },
+            Period {
+                id: "late".into(),
+                name: "Late".into(),
+                starts: vec![Start {
+                    days: vec![4],
+                    at: At::Sun {
+                        event: SunEvent::Sunset,
+                        offset_min: 240,
+                    },
+                }],
+                mode: None,
+            },
+        ];
+        let sun = Sun {
+            rise: NaiveTime::from_hms_opt(5, 0, 0).unwrap(),
+            set: NaiveTime::from_hms_opt(22, 10, 0).unwrap(),
+        };
+        let off = HashSet::new();
+        // 2026-12-18 is a Friday: early Friday morning is still Day.
+        assert_eq!(
+            id(current(&ps, when(2026, 12, 18, "03:00"), Some(sun), &off)),
+            "day"
+        );
+        // Early Saturday morning is Late, Friday's start.
+        assert_eq!(
+            id(current(&ps, when(2026, 12, 19, "03:00"), Some(sun), &off)),
+            "late"
+        );
+        assert_eq!(
+            id(current(&ps, when(2026, 12, 19, "13:00"), Some(sun), &off)),
+            "day"
+        );
     }
 
     #[test]
