@@ -1,0 +1,44 @@
+# homeCore's https front door: ghcr.io/homecore-io/hc-proxy
+#
+# Caddy in front of the web app, with a certificate from the start: one homeCore
+# makes for itself (self-signed), Let's Encrypt through a DNS provider or over
+# port 80, or your own files. docker/proxy/hc-proxy.sh writes Caddy's settings
+# from the environment and keeps the certificate current; its header lists the
+# settings. The compose files in homeCore-io/docker run it with host
+# networking on port 8443, in front of the app's port.
+#
+# Caddy's own image has no DNS providers in it, so this one is built with the
+# providers below. A provider is added here and in hc-proxy.sh's dns_block.
+#
+# Build from the core repo root:
+#
+#   docker build -f docker/Dockerfile.proxy -t hc-proxy .
+#
+# The base images come from Google's mirror of Docker Hub, which doesn't limit
+# anonymous pulls. For Docker Hub's copies, build with
+# --build-arg CADDY_BUILDER_IMAGE=caddy:2.11.9-builder --build-arg CADDY_IMAGE=caddy:2.11.9
+
+ARG CADDY_BUILDER_IMAGE=mirror.gcr.io/library/caddy:2.11.9-builder
+ARG CADDY_IMAGE=mirror.gcr.io/library/caddy:2.11.9
+
+# ── Stage 1: Caddy with the DNS providers ────────────────────────────────────
+FROM ${CADDY_BUILDER_IMAGE} AS build
+RUN xcaddy build v2.11.9 \
+	--with github.com/caddy-dns/cloudflare@v0.2.4 \
+	--with github.com/caddy-dns/duckdns@v0.5.0 \
+	--with github.com/caddy-dns/desec@v1.1.1 \
+	--with github.com/caddy-dns/porkbun@v0.3.1 \
+	--with github.com/caddy-dns/route53@v1.6.3 \
+	&& ./caddy list-modules | grep -q '^dns.providers.cloudflare$'
+
+# ── Stage 2: the image ───────────────────────────────────────────────────────
+FROM ${CADDY_IMAGE}
+# openssl makes and reads the certificates; iproute2's ip isn't needed, busybox
+# has one.
+RUN apk add --no-cache openssl
+COPY --from=build /usr/bin/caddy /usr/bin/caddy
+COPY docker/proxy/hc-proxy.sh /usr/local/bin/hc-proxy
+ENV HC_PROXY_DATA=/data \
+	HC_PROXY_CONFIG=/config
+VOLUME /data
+ENTRYPOINT ["/usr/local/bin/hc-proxy"]
