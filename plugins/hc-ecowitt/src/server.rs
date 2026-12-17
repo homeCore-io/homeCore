@@ -61,7 +61,7 @@ impl SharedState {
 pub async fn note_report(last_report: &Mutex<Option<Instant>>, via: &'static str, devices: usize) {
     let mut last = last_report.lock().await;
     if last.is_none() {
-        info!(via, devices, "First gateway report received");
+        info!(via, devices, "First data from the Ecowitt gateway since start-up arrived by {via}, with readings for {devices} device(s)");
     }
     *last = Some(Instant::now());
 }
@@ -91,7 +91,7 @@ async fn handle_report(
     Form(fields): Form<HashMap<String, String>>,
 ) -> StatusCode {
     if !ip_allowed(&state.allowed_source_ips, addr.ip()) {
-        warn!(peer = %addr.ip(), "Rejecting POST from non-allowlisted source");
+        warn!(peer = %addr.ip(), "Refused an upload from {}: it is not in [ecowitt].allowed_source_ips. Its readings are dropped; add the address there if it is your gateway", addr.ip());
         return StatusCode::FORBIDDEN;
     }
     debug!(
@@ -102,7 +102,7 @@ async fn handle_report(
 
     let updates = parse_form_data(&fields);
     if updates.is_empty() {
-        warn!("POST contained no parseable sensor data");
+        warn!(peer = %addr.ip(), fields = fields.len(), "An upload from {} had no sensor readings this plugin knows ({} fields); nothing is updated. Check the gateway's custom upload uses Protocol=Ecowitt", addr.ip(), fields.len());
         return StatusCode::OK;
     }
 
@@ -193,9 +193,9 @@ pub fn check_silence(since: Option<Duration>, watch: &SilenceWatch, notices: &Pl
             let mins = ago.as_secs() / 60;
             warn!(
                 silent_for_secs = ago.as_secs(),
-                "No report from the Ecowitt gateway recently. It reports every 60 s, so this \
-                 is many missed uploads. Check the gateway is powered and still has this host \
-                 set as its custom-upload server."
+                "No upload from the Ecowitt gateway for {mins} minutes. It reports every 60 s, \
+                 so this is many missed uploads and the readings in homeCore are stale. Check \
+                 the gateway is powered and still has this host set as its custom-upload server."
             );
             notices.raise(
                 PluginNotice::warning(
@@ -216,8 +216,9 @@ pub fn check_silence(since: Option<Duration>, watch: &SilenceWatch, notices: &Pl
             warn!(
                 silent_for_secs = ago.as_secs(),
                 gateway_ip = %gateway_ip,
-                "No data from the Ecowitt gateway recently, by poll or upload. Earlier log \
-                 lines say why each poll failed."
+                "No data from the Ecowitt gateway at {gateway_ip} for {mins} minutes, by poll \
+                 or upload, so the readings in homeCore are stale. Polling goes on every {secs} \
+                 s; earlier log lines say why each poll failed."
             );
             notices.raise(
                 PluginNotice::warning(
@@ -237,8 +238,9 @@ pub fn check_silence(since: Option<Duration>, watch: &SilenceWatch, notices: &Pl
         (None, Some((gateway_ip, _))) => {
             warn!(
                 gateway_ip = %gateway_ip,
-                "No data has EVER arrived from the Ecowitt gateway: no poll has returned \
-                 readings and no upload has arrived. Earlier log lines say why each poll failed."
+                "No data has EVER arrived from the Ecowitt gateway at {gateway_ip}: no poll has \
+                 returned readings and no upload has arrived. Earlier log lines say why each poll \
+                 failed; check [ecowitt].gateway_ip is the gateway's address."
             );
             notices.raise(
                 PluginNotice::error(
@@ -325,19 +327,19 @@ pub async fn serve(bind_addr: &str, port: u16, state: Arc<SharedState>) -> std::
         tracing::warn!(
             bind_addr,
             error = %e,
-            "could not parse [ecowitt].bind_addr; falling back to 127.0.0.1"
+            "[ecowitt].bind_addr \"{bind_addr}\" is not an IP address ({e}); listening on 127.0.0.1 instead, which a gateway elsewhere on the network can't reach. Correct it in Settings"
         );
         IpAddr::from([127, 0, 0, 1])
     });
     let app = router(state);
     let addr = SocketAddr::new(ip, port);
 
-    tracing::info!(bind = %addr, "Ecowitt HTTP receiver listening");
+    tracing::info!(bind = %addr, "Opening the receiver for gateway uploads on {addr} (path /data/report/)");
 
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
         Err(e) => {
-            tracing::error!(error = %e, %addr, "Failed to bind HTTP listener");
+            tracing::error!(error = %e, %addr, "Could not open the receiver for gateway uploads on {addr}: {e}. Uploads are not received; polling (if gateway_ip is set) goes on. Free the port or choose another [ecowitt].listen_port");
             return e;
         }
     };
@@ -348,7 +350,7 @@ pub async fn serve(bind_addr: &str, port: u16, state: Arc<SharedState>) -> std::
     )
     .await
     {
-        tracing::error!(error = %e, "HTTP server error");
+        tracing::error!(error = %e, %addr, "The receiver for gateway uploads on {addr} stopped: {e}. Uploads are no longer received; polling (if gateway_ip is set) goes on. Restart the plugin");
         return e;
     }
     std::future::pending().await

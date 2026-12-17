@@ -44,7 +44,10 @@ pub fn spawn(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         if let Err(e) = run(config, events).await {
-            error!(error = %e, "hc-influx exporter exited with error");
+            error!(
+                error = %e,
+                "InfluxDB export did not start because the [influx] settings are not usable: {e:#}. No device states are sent to InfluxDB; fix the settings and restart homeCore"
+            );
         }
     })
 }
@@ -60,15 +63,15 @@ pub fn spawn(
 pub async fn run(config: InfluxConfig, mut events: broadcast::Receiver<Event>) -> Result<()> {
     config.validate()?;
     if !config.enabled {
-        info!("hc-influx disabled in config — not starting");
+        info!("InfluxDB export is off ([influx] enabled = false), so no device states are sent to InfluxDB");
         return Ok(());
     }
 
     let filter = DeviceFilter::from_patterns(&config.include_devices);
     if config.include_devices.is_empty() {
         warn!(
-            "hc-influx enabled but include_devices is empty — no devices will export. \
-             Add patterns like [\"sensor.*\"] or [\"*\"] to opt in."
+            "InfluxDB export is on but [influx] include_devices is empty, so no device is exported. \
+             Add patterns like [\"sensor.*\"] or [\"*\"] to choose the devices to send."
         );
     }
 
@@ -84,7 +87,12 @@ pub async fn run(config: InfluxConfig, mut events: broadcast::Receiver<Event>) -
         flush_secs = config.flush_interval_secs,
         batch = config.batch_size,
         patterns = config.include_devices.len(),
-        "hc-influx exporter started"
+        "InfluxDB export started: device states matching {} include_devices patterns go to bucket {} at {}, in batches of up to {} every {}s",
+        config.include_devices.len(),
+        config.bucket,
+        config.url,
+        config.batch_size,
+        config.flush_interval_secs
     );
 
     // Points dropped since the writer last kept up.
@@ -133,10 +141,13 @@ pub async fn run(config: InfluxConfig, mut events: broadcast::Receiver<Event>) -
                 // Other events not exported.
             }
             Err(broadcast::error::RecvError::Lagged(n)) => {
-                warn!(skipped = n, "hc-influx subscriber lagged on broadcast bus");
+                warn!(
+                    skipped = n,
+                    "InfluxDB export fell behind homeCore's event bus and missed {n} events; those state changes are not in InfluxDB. Export carries on with the next event"
+                );
             }
             Err(broadcast::error::RecvError::Closed) => {
-                info!("event bus closed; hc-influx exporter shutting down");
+                info!("InfluxDB export stopping: homeCore's event bus closed, as it does when homeCore shuts down. Points already queued are sent first");
                 break;
             }
         }
@@ -158,14 +169,16 @@ fn note_send(dropped: &mut u64, sent: bool) -> bool {
             *dropped = 0;
             warn!(
                 dropped = n,
-                "hc-influx writer caught up; points were dropped while it was behind"
+                "InfluxDB export caught up again; {n} points were dropped while it was behind and are not in InfluxDB"
             );
             true
         }
         (false, n) => {
             *dropped += 1;
             if n == 0 {
-                warn!("hc-influx writer is behind (Influx slow or unreachable); dropping points until it catches up");
+                warn!(
+                    "InfluxDB export is behind: its queue is full, usually because InfluxDB is slow or unreachable. New points are dropped until it catches up; a count follows when it does"
+                );
             }
             n == 0
         }
@@ -237,10 +250,19 @@ async fn send_batch(client: &reqwest::Client, endpoint: &str, token: &str, buf: 
         Ok(resp) => {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            warn!(count, %status, %body, "hc-influx write rejected");
+            warn!(
+                count,
+                %status,
+                %body,
+                "InfluxDB refused a batch of {count} points with HTTP {status}: {body}. Those points are dropped; check the [influx] url, org, bucket and token"
+            );
         }
         Err(e) => {
-            warn!(count, error = %e, "hc-influx write failed");
+            warn!(
+                count,
+                error = %e,
+                "Could not send a batch of {count} points to InfluxDB: {e}. Those points are dropped; the next batch is tried as usual"
+            );
         }
     }
 }

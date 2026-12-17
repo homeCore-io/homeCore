@@ -261,8 +261,9 @@ impl SonosConfig {
         if has_obsolete_devices(&text) {
             tracing::warn!(
                 path,
-                "[[devices]] in the config no longer does anything: a speaker's id comes \
-                 from its UUID, and its name and room are set in homeCore. Remove it."
+                "The settings file {path} has a [[devices]] section, which is ignored: a \
+                 speaker's id comes from its UUID, and its name and room are set in homeCore. \
+                 Remove it from the file"
             );
         }
         Ok(cfg)

@@ -40,17 +40,21 @@ pub async fn run(rt: Runtime, mut cmd_rx: mpsc::Receiver<(String, Value)>) {
         });
     }
 
-    info!("Bridge running ({} devices)", rt.cfg.devices.len());
+    info!(
+        devices = rt.cfg.devices.len(),
+        "Started: looking after {} WLED controller(s) and waiting for commands from homeCore",
+        rt.cfg.devices.len()
+    );
 
     while let Some((hc_id, cmd)) = cmd_rx.recv().await {
         let Some(dev) = rt.device(&hc_id).cloned() else {
-            warn!(hc_id, "Command for unknown device");
+            warn!(hc_id, "homeCore sent a command for {hc_id}, which is not a WLED controller in this plugin's settings; it is answered as not found");
             let said = plugin_sdk_rs::CommandResult::failed(
                 "not_found",
                 "This WLED isn't one the plugin looks after any more.",
             );
             if let Err(e) = rt.publisher.publish_command_result(&hc_id, &said).await {
-                warn!(hc_id, error = %e, "couldn't answer the command");
+                warn!(hc_id, error = %e, "Could not send the not found answer for the command to {hc_id}: {e}. homeCore gets no answer for that command");
             }
             continue;
         };
@@ -65,7 +69,7 @@ pub async fn run(rt: Runtime, mut cmd_rx: mpsc::Receiver<(String, Value)>) {
                 Ok(Done::Echoed) => None,
                 Ok(Done::Unsaid) => Some(plugin_sdk_rs::CommandResult::ok()),
                 Err(e) => {
-                    warn!(hc_id = %dev.device_id, error = %e, "Command failed");
+                    warn!(hc_id = %dev.device_id, host = %dev.host, error = %e, "Command to WLED {} at {} failed: {e:#}. The failure is sent back to homeCore", dev.name, dev.host);
                     Some(plugin_sdk_rs::CommandResult::failed(
                         error_code(&e),
                         format!("{e:#}"),
@@ -159,7 +163,7 @@ async fn publish_now(rt: &Runtime, dev: &DeviceConfig, cause: Option<&Value>) ->
         }
     };
     if let Err(e) = &r {
-        warn!(hc_id = %dev.device_id, error = %e, "Failed to publish state");
+        warn!(hc_id = %dev.device_id, error = %e, "Could not send WLED {} ({})'s state to homeCore after a command: {e}. It is sent with its next state change or poll", dev.name, dev.device_id);
     }
     r.is_ok()
 }
@@ -221,7 +225,7 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
                     return Ok(Done::from_echo(echoed));
                 }
                 Err(e) => {
-                    warn!(hc_id = %dev.device_id, error = %e, "presets.json can't be written; saving through the state, which starts it");
+                    warn!(hc_id = %dev.device_id, error = %e, "Could not write presets.json on WLED {} at {} to save a playlist: {e}. Saving it through the state instead, which also starts it", dev.name, dev.host);
                     presets::save_playlist_body(at, name, view)
                         .context("a playlist needs at least one step")?
                 }
@@ -258,7 +262,7 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
                     return Ok(Done::Unsaid);
                 }
                 Err(e) => {
-                    warn!(hc_id = %dev.device_id, error = %e, "presets.json can't be written; renaming through the state, which applies it");
+                    warn!(hc_id = %dev.device_id, error = %e, "Could not write presets.json on WLED {} at {} to rename preset {at}: {e}. Renaming it through the state instead, which also applies it", dev.name, dev.host);
                     presets::rename_body(at, &existing, name, ql)
                 }
             }
@@ -425,7 +429,7 @@ async fn identify(
                 .post_state(&command::restore_after_identify(&before))
                 .await
             {
-                warn!(hc_id = %dev.device_id, error = %e, "couldn't put back what it showed before identifying");
+                warn!(hc_id = %dev.device_id, error = %e, "Could not put back what WLED {} at {} showed before identifying (the flash itself failed too): {e}. It may stay as the earlier identify left it; set it again", dev.name, dev.host);
             }
         }
         return Err(e);
@@ -453,7 +457,7 @@ async fn install(rt: &Runtime, dev: &DeviceConfig, version: Option<String>) {
         .get(&hc_id)
         .and_then(|s| s.installing.clone())
     {
-        warn!(hc_id = %hc_id, installing = %v, "Firmware is already being installed; not starting another");
+        warn!(hc_id = %hc_id, installing = %v, "Not installing firmware on WLED {} ({}): firmware {v} is already being installed on it. Wait for that install to end", dev.name, dev.host);
         return;
     }
     let set = |f: &dyn Fn(&mut firmware::Status)| {
@@ -487,7 +491,7 @@ async fn install(rt: &Runtime, dev: &DeviceConfig, version: Option<String>) {
             s.failure = None;
         });
         rt.publish_firmware(&hc_id).await;
-        info!(hc_id = %hc_id, from = %installed, to = %offer.version, "Installing firmware");
+        info!(hc_id = %hc_id, from = %installed, to = %offer.version, "Installing firmware {} on WLED {} at {} (it runs {installed}): backing up first, then downloading and sending it", offer.version, dev.name, dev.host);
 
         // A backup first, kept beside the plugin's config.
         let saved = save_backup(rt, dev, &format!("before-{}", offer.version)).await;
@@ -507,7 +511,7 @@ async fn install(rt: &Runtime, dev: &DeviceConfig, version: Option<String>) {
 
     match result {
         Ok(now) => {
-            info!(hc_id = %hc_id, version = %now, "Firmware installed");
+            info!(hc_id = %hc_id, version = %now, "Firmware {now} installed on WLED {} at {}; it came back running it", dev.name, dev.host);
             set(&|s| {
                 s.installed = Some(now.clone());
                 s.installing = None;
@@ -516,7 +520,7 @@ async fn install(rt: &Runtime, dev: &DeviceConfig, version: Option<String>) {
             });
         }
         Err(e) => {
-            warn!(hc_id = %hc_id, error = %e, "Firmware install failed");
+            warn!(hc_id = %hc_id, error = %e, "Firmware install on WLED {} at {} failed: {e:#}. The failure is shown on its firmware status; it can be tried again", dev.name, dev.host);
             let why = e.to_string();
             set(&|s| {
                 s.installing = None;
@@ -560,14 +564,14 @@ async fn startup_device(rt: &Runtime, dev: &DeviceConfig) -> bool {
                 effects  = info.fxcount,
                 palettes = info.palcount,
                 ws       = info.ws,
-                "WLED device online"
+                "WLED {} at {} answered at startup: firmware {}, {} LEDs; it is online", dev.name, dev.host, info.ver, info.leds.count
             );
             rt.mark(dev, true).await;
             publish_now(rt, dev, None).await;
             info.ws >= 0
         }
         Err(e) => {
-            warn!(hc_id = %dev.device_id, host = %dev.host, error = %e, "WLED unreachable at startup");
+            warn!(hc_id = %dev.device_id, host = %dev.host, error = %e, "WLED {} at {} did not answer at startup: {e}. Marked offline; its WebSocket is tried anyway, falling back to polling, and it comes back online when it answers", dev.name, dev.host);
             rt.mark(dev, false).await;
             // Try its WebSocket anyway: a controller that was off at startup
             // still has one when it comes up, and the loop below falls back
@@ -664,14 +668,14 @@ async fn run_websocket(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
         debug!(hc_id = %dev.device_id, url = %url, "Connecting WebSocket");
         match connect_ws(&url, WS_CONNECT_TIMEOUT).await {
             Ok(mut ws) => {
-                info!(hc_id = %dev.device_id, "WebSocket connected");
+                info!(hc_id = %dev.device_id, url = %url, "WebSocket to WLED {} at {} connected; its state now arrives as it changes", dev.name, dev.host);
                 rt.mark(&dev, true).await;
                 if let Err(e) = rt
                     .publisher
                     .publish_state_partial(&dev.device_id, &json!({ "connection": "push" }))
                     .await
                 {
-                    warn!(hc_id = %dev.device_id, error = %e, "couldn't publish the connection");
+                    warn!(hc_id = %dev.device_id, error = %e, "Could not tell homeCore that WLED {} ({}) is now on push (WebSocket): {e}. The connection shown may be wrong until it changes again", dev.name, dev.device_id);
                 }
                 let mut live = Live::new(WS_PING_EVERY, WS_SILENT_AFTER);
                 let why = loop {
@@ -686,11 +690,11 @@ async fn run_websocket(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
                             .publish_state_partial(&dev.device_id, &attrs)
                             .await
                         {
-                            warn!(hc_id = %dev.device_id, error = %e, "Failed to publish WS state");
+                            warn!(hc_id = %dev.device_id, error = %e, "Could not send WLED {} ({})'s state from its WebSocket to homeCore: {e}. It is sent with its next change", dev.name, dev.device_id);
                         }
                     }
                 };
-                warn!(hc_id = %dev.device_id, why, "WebSocket lost; reconnecting");
+                warn!(hc_id = %dev.device_id, why, "WebSocket to WLED {} at {} lost ({why}). It is polled to see if it is still there (marked offline if not), and reconnected in {poll_secs} s", dev.name, dev.host);
                 // Not unavailable yet: a poll says whether it is really gone.
                 if client.get_state().await.is_err() {
                     rt.mark(&dev, false).await;
@@ -703,7 +707,7 @@ async fn run_websocket(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
                     .publish_state_partial(&dev.device_id, &json!({ "connection": "poll" }))
                     .await
                 {
-                    warn!(hc_id = %dev.device_id, error = %e, "couldn't publish the connection");
+                    warn!(hc_id = %dev.device_id, error = %e, "Could not tell homeCore that WLED {} ({}) is now polled: {e}. The connection shown may be wrong until it changes again", dev.name, dev.device_id);
                 }
                 match client.get_state_info().await {
                     Ok((st, info)) => {
@@ -715,7 +719,7 @@ async fn run_websocket(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
                             )
                             .await
                         {
-                            warn!(hc_id = %dev.device_id, error = %e, "Failed to publish polled state");
+                            warn!(hc_id = %dev.device_id, error = %e, "Could not send WLED {} ({})'s polled state to homeCore: {e}. Sent again at the next poll in {poll_secs} s", dev.name, dev.device_id);
                         }
                         rt.mark(&dev, true).await;
                     }
@@ -743,7 +747,7 @@ async fn run_poller(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
         match client.get_state_info().await {
             Ok((st, info)) => {
                 if !online {
-                    info!(hc_id = %dev.device_id, "WLED device online");
+                    info!(hc_id = %dev.device_id, host = %dev.host, "WLED {} at {} answered a poll; it is online", dev.name, dev.host);
                     rt.mark(&dev, true).await;
                     online = true;
                 }
@@ -754,12 +758,12 @@ async fn run_poller(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
                     .publish_state_partial(&dev.device_id, &attrs)
                     .await
                 {
-                    warn!(hc_id = %dev.device_id, error = %e, "Failed to publish state");
+                    warn!(hc_id = %dev.device_id, error = %e, "Could not send WLED {} ({})'s polled state to homeCore: {e}. Sent again at the next poll in {} s", dev.name, dev.device_id, poll_secs.max(1));
                 }
             }
             Err(e) => {
                 if online {
-                    warn!(hc_id = %dev.device_id, host = %dev.host, error = %e, "WLED unreachable");
+                    warn!(hc_id = %dev.device_id, host = %dev.host, error = %e, "WLED {} at {} stopped answering polls: {e}. Marked offline; polled again every {} s and back online when it answers", dev.name, dev.host, poll_secs.max(1));
                     rt.mark(&dev, false).await;
                     online = false;
                 }

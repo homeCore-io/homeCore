@@ -311,7 +311,7 @@ impl Bridge {
                 let k = match serde_json::from_value::<Known>(entry.clone()) {
                     Ok(k) => k,
                     Err(e) => {
-                        warn!(serial, error = %e, "Unreadable learned Roku entry; skipped");
+                        warn!(serial, error = %e, "What homeCore kept about the Roku with serial {serial} could not be read: {e}. Skipped; it is learnt again when that Roku answers");
                         continue;
                     }
                 };
@@ -322,16 +322,20 @@ impl Bridge {
                                 serial,
                                 old = %old,
                                 id = %k.hc_id,
-                                "Learned Roku had an id that isn't its serial's; using the serial's"
+                                "The Roku with serial {serial} was kept under the id {old}, which is not its serial's; it now uses {}, and the corrected record is saved", k.hc_id
                             );
                         }
                         corrected |= replaced.is_some();
                         known.insert(serial.clone(), k);
                     }
-                    Err(why) => warn!(serial, "Learned Roku skipped: {why}"),
+                    Err(why) => warn!(serial, "What homeCore kept about the Roku with serial {serial} is skipped: {why}. It is learnt again if that Roku answers"),
                 }
             }
-            info!(count = known.len(), "Applied learned Roku identities");
+            info!(
+                count = known.len(),
+                "Read what homeCore kept about {} Roku(s): their ids, addresses and channels",
+                known.len()
+            );
             if corrected {
                 self.persist_now.notify_one();
             }
@@ -393,7 +397,7 @@ impl Bridge {
             } else {
                 warn!(
                     ?held,
-                    "Not retiring removed Rokus this start: some configured ones haven't said their serial"
+                    "Not removing Rokus taken out of the settings this start: the configured Roku(s) at {} have not said their serial yet, so they cannot be told apart from removed ones. Removal is done at a start when every one answers", held.join(", ")
                 );
                 Ok(Default::default())
             };
@@ -401,10 +405,12 @@ impl Bridge {
                 Ok(report) if !report.stale_unregistered.is_empty() => {
                     info!(
                         retired = ?report.stale_unregistered,
-                        "Retired devices no longer present in config",
+                        "Removed {} Roku(s) from homeCore that are no longer in the settings", report.stale_unregistered.len(),
                     );
                 }
-                Err(e) => warn!(error = %e, "reconcile_devices failed"),
+                Err(e) => {
+                    warn!(error = %e, "Could not remove Rokus no longer in the settings from homeCore: {e}. They stay listed until the next start tries again")
+                }
                 _ => {}
             }
         }
@@ -418,13 +424,19 @@ impl Bridge {
         info!(
             configured = configured.len(),
             discovery = self.cfg.roku.discovery_enabled,
-            "hc-roku bridge running"
+            "Started: {} configured Roku(s), discovery {}; waiting for commands from homeCore",
+            configured.len(),
+            if self.cfg.roku.discovery_enabled {
+                "on"
+            } else {
+                "off"
+            }
         );
 
         while let Some((hc_id, cmd)) = cmd_rx.recv().await {
             self.enqueue(&hc_id, cmd, None).await;
         }
-        warn!("hc-roku bridge loop exited — the command channel closed");
+        warn!("No more commands can arrive from homeCore: the plugin's command channel closed. The plugin stops");
     }
 
     /// Hand a command to its Roku's worker. A full queue is said, not dropped.
@@ -564,7 +576,7 @@ impl Bridge {
         k: Option<&Known>,
     ) {
         let Some(hc_id) = self.id_for_serial(serial) else {
-            warn!(host = %dev.host, serial, "No device id can be made from this Roku's serial");
+            warn!(host = %dev.host, serial, "The configured Roku {} at {} is not added: no device id can be made from its serial {serial}", dev.name, dev.host);
             return;
         };
         if let Some(d) = self.devices.write().await.get_mut(&hc_id) {
@@ -594,7 +606,9 @@ impl Bridge {
                 self.register(entry, rx).await;
                 self.remember(&hc_id).await;
             }
-            Err(e) => error!(host = %dev.host, error = %e, "Could not build ECP client"),
+            Err(e) => {
+                error!(host = %dev.host, error = %e, "The configured Roku {} at {} is not added: could not set up its ECP (HTTP) client: {e:#}. Check its address in the settings and restart the plugin", dev.name, dev.host)
+            }
         }
     }
 
@@ -602,9 +616,12 @@ impl Bridge {
     /// it. Until then it has no device id, so nothing is registered for it.
     fn hold(self: &Arc<Self>, dev: &DeviceConfig) {
         let port = dev.port.unwrap_or(crate::ecp::DEFAULT_PORT);
-        let Ok(client) = self.client_for(&dev.host, port) else {
-            error!(host = %dev.host, "Could not build ECP client");
-            return;
+        let client = match self.client_for(&dev.host, port) {
+            Ok(c) => c,
+            Err(e) => {
+                error!(host = %dev.host, error = %e, "The configured Roku {} at {} is not added: could not set up its ECP (HTTP) client: {e:#}. Check its address in the settings and restart the plugin", dev.name, dev.host);
+                return;
+            }
         };
         if let Ok(mut h) = self.held.lock() {
             h.insert((dev.host.clone(), port));
@@ -629,7 +646,7 @@ impl Bridge {
                     }
                     Ok(None) | Err(_) if !said => {
                         said = true;
-                        warn!(host = %dev.host, "Configured Roku hasn't said its serial yet; added once it does");
+                        warn!(host = %dev.host, "The configured Roku {} at {} has not said its serial yet (not answering, or no serial in its answer), so it has no device id and is not registered. It is asked again every {} s and added once it says it", dev.name, dev.host, b.standby_interval().as_secs());
                     }
                     _ => {}
                 }
@@ -646,7 +663,9 @@ impl Bridge {
         let port = k.port.unwrap_or(crate::ecp::DEFAULT_PORT);
         match self.new_entry(&k.hc_id, &k.host, port, &name, None, Some((serial, k))) {
             Ok((entry, rx)) => self.register(entry, rx).await,
-            Err(e) => error!(host = %k.host, error = %e, "Could not build ECP client"),
+            Err(e) => {
+                error!(host = %k.host, error = %e, "The remembered Roku {} at {} is not added: could not set up its ECP (HTTP) client: {e:#}. It is added again if a discovery sweep finds it", name, k.host)
+            }
         }
     }
 
@@ -655,7 +674,7 @@ impl Bridge {
     async fn register(self: &Arc<Self>, entry: DeviceEntry, rx: mpsc::Receiver<Job>) {
         let hc_id = entry.hc_id.clone();
         let (name, area) = (entry.name.clone(), entry.area.clone());
-        info!(hc_id = %hc_id, host = %entry.host, name = %name, "Registering Roku");
+        info!(hc_id = %hc_id, host = %entry.host, name = %name, "Registering Roku {name} ({hc_id}) at {} with homeCore", entry.address());
         self.devices.write().await.insert(hc_id.clone(), entry);
 
         // `area` is passed only when the operator set it in config: room
@@ -672,11 +691,11 @@ impl Bridge {
             )
             .await
         {
-            warn!(hc_id = %hc_id, error = %e, "Failed to register device");
+            warn!(hc_id = %hc_id, error = %e, "Could not register Roku {name} ({hc_id}) with homeCore: {e}. It is registered again when it first answers or its model or firmware changes");
         }
         self.publish_schema(&hc_id).await;
         if let Err(e) = self.publisher.subscribe_commands(&hc_id).await {
-            error!(hc_id = %hc_id, error = %e, "Failed to subscribe to commands");
+            error!(hc_id = %hc_id, error = %e, "Could not subscribe to commands for Roku {name} ({hc_id}): {e}. Commands sent to it from homeCore are not received; restart the plugin");
         }
         let b = Arc::clone(self);
         tokio::spawn(async move { b.worker(hc_id, rx).await });
@@ -700,7 +719,7 @@ impl Bridge {
             .register_device_schema_json(hc_id, &schema)
             .await
         {
-            warn!(hc_id, error = %e, "Failed to publish device schema");
+            warn!(hc_id, error = %e, "Could not send Roku {hc_id}'s control schema to homeCore: {e}. It is sent again only when its capabilities change or the plugin restarts");
         }
     }
 
@@ -895,7 +914,7 @@ impl Bridge {
     /// one succeeds), as `cmd/result`, and as a `plugin_command_result` event.
     async fn report(&self, hc_id: &str, operation: &str, result: Result<(), String>) {
         if let Err(e) = &result {
-            warn!(hc_id, operation, error = %e, "Command failed");
+            warn!(hc_id, operation, error = %e, "Command {operation} to Roku {hc_id} failed: {e}. The failure is sent back to homeCore and shown on the device as its last command error");
         }
         let now = result.as_ref().err().cloned();
         let changed = {
@@ -921,7 +940,7 @@ impl Bridge {
             Err(e) => plugin_sdk_rs::CommandResult::failed(error_code(e), e.as_str()),
         };
         if let Err(e) = self.publisher.publish_command_result(hc_id, &said).await {
-            warn!(hc_id, error = %e, "Could not publish the command result");
+            warn!(hc_id, operation, error = %e, "Could not send the result of command {operation} for Roku {hc_id} to homeCore: {e}. The plugin_command_result event is still sent");
         }
         let mut payload = json!({
             "plugin_id": self.publisher.plugin_id(),
@@ -971,7 +990,7 @@ impl Bridge {
             alerts
         };
         if let Err(e) = self.publisher.set_alerts(hc_id, &alerts).await {
-            warn!(hc_id, error = %e, "Failed to publish alerts");
+            warn!(hc_id, error = %e, "Could not send Roku {hc_id}'s alerts (control by mobile apps disabled) to homeCore: {e}. They are sent again when they next change");
         }
     }
 
@@ -1153,15 +1172,15 @@ impl Bridge {
         };
 
         if was != Some(true) {
-            info!(hc_id, model = ?info.get("model-name"), "Roku answering");
+            info!(hc_id, model = ?info.get("model-name"), "Roku {name} ({hc_id}, {}) at {} answered; it is online", info.get("model-name").unwrap_or("unknown model"), address(&host, port));
             if let Err(e) = self.publisher.publish_availability(hc_id, true).await {
-                warn!(hc_id, error = %e, "Could not publish availability");
+                warn!(hc_id, error = %e, "Could not tell homeCore that Roku {name} ({hc_id}) is online: {e}. Its state is still sent, which homeCore takes as a sign it is there");
             }
             if !info.ecp_control_enabled() {
                 warn!(
                     hc_id,
                     mode = ?info.get("ecp-setting-mode"),
-                    "Roku will report state but reject all control — {ECP_DISABLED_REASON}",
+                    "Roku {name} ({hc_id}) reports its state but refuses all control. {ECP_DISABLED_REASON}",
                 );
             }
         }
@@ -1217,10 +1236,10 @@ impl Bridge {
             if configured && !other_configured {
                 // The configured entry pins the id: the discovered copy of the
                 // same Roku stops being polled. Never two copies of one serial.
-                warn!(hc_id, other = %other_id, serial, "Same Roku registered twice; keeping the configured one");
+                warn!(hc_id, other = %other_id, serial, "Roku {hc_id} (configured) and {other_id} (discovered) are the same Roku, serial {serial}; keeping the configured one and no longer polling {other_id}");
                 self.devices.write().await.remove(&other_id);
             } else {
-                warn!(hc_id, other = %other_id, serial, "This address answers as another managed Roku");
+                warn!(hc_id, other = %other_id, serial, "The address of Roku {hc_id} answers as {other_id} (serial {serial}), which this plugin already manages. {hc_id} is marked offline and asked again later");
                 self.went_quiet(hc_id, "its address answers as another Roku")
                     .await;
                 return false;
@@ -1252,7 +1271,7 @@ impl Bridge {
         host: &str,
         port: u16,
     ) {
-        warn!(hc_id, at = %address(host, port), answers_as = other, "A Roku's address now answers as another");
+        warn!(hc_id, at = %address(host, port), answers_as = other, "The address {} of Roku {hc_id} now answers as the Roku with serial {other} (they swapped addresses, or DHCP gave it away). {hc_id} is marked offline and looked for with a discovery sweep", address(host, port));
         if let Some(d) = self.devices.write().await.get_mut(hc_id) {
             d.moved = true;
         }
@@ -1283,7 +1302,7 @@ impl Bridge {
             if d.host == host && d.port == port && !d.moved {
                 return;
             }
-            info!(hc_id, from = %d.address(), to = %address(host, port), "Roku found at a new address");
+            info!(hc_id, from = %d.address(), to = %address(host, port), "Roku {} ({hc_id}) found at a new address: was {}, now {}; it is polled there from now on", d.name, d.address(), address(host, port));
             d.host = host.to_string();
             d.port = port;
             d.client = client;
@@ -1298,10 +1317,11 @@ impl Bridge {
     /// it is kept (M1). Never removed. A Roku that was answering until now is
     /// looked for at once, in case it moved.
     async fn went_quiet(self: &Arc<Self>, hc_id: &str, why: &str) {
-        let prev = {
+        let (prev, name, at) = {
             let mut devs = self.devices.write().await;
             let Some(d) = devs.get_mut(hc_id) else { return };
             let prev = d.online;
+            let (name, at) = (d.name.clone(), d.address());
             d.online = Some(false);
             if d.configured {
                 self.not_answering
@@ -1313,15 +1333,15 @@ impl Bridge {
             d.snapshot.tv_channel = None;
             d.playback_state = "idle".into();
             d.anchor = None;
-            prev
+            (prev, name, at)
         };
         if prev == Some(false) {
             return;
         }
         if prev == Some(true) {
-            warn!(hc_id, why, "Roku not answering");
+            warn!(hc_id, why, "Roku {name} ({hc_id}) at {at} stopped answering: {why}. Marked offline; asked again every {} s, and a discovery sweep looks for it in case it moved", self.standby_interval().as_secs());
         } else {
-            info!(hc_id, why, "Roku not answering at startup");
+            info!(hc_id, why, "Roku {name} ({hc_id}) at {at} is not answering at startup ({why}); shown offline and asked again every {} s", self.standby_interval().as_secs());
         }
         self.publish_doc(hc_id, None).await;
         self.refresh_alerts(hc_id).await;
@@ -1377,12 +1397,12 @@ impl Bridge {
             None => self.publisher.publish_state(hc_id, &doc).await,
         };
         if let Err(e) = published {
-            warn!(hc_id, error = %e, "Failed to publish state");
+            warn!(hc_id, error = %e, "Could not send Roku {hc_id}'s state to homeCore: {e}. It is sent again when its state next changes or a command runs");
         }
         // A state publish is homeCore's sign that a device is there.
         if !online {
             if let Err(e) = self.publisher.publish_availability(hc_id, false).await {
-                warn!(hc_id, error = %e, "Could not publish availability");
+                warn!(hc_id, error = %e, "Could not tell homeCore that Roku {hc_id} is offline: {e}. Tried again with its next state change");
             }
         }
     }
@@ -1416,7 +1436,7 @@ impl Bridge {
                             debug!(hc_id, app = %app.id, error = %e, "Icon not fetched");
                         } else {
                             // Kept icons on disk failed: say so.
-                            warn!(hc_id, app = %app.id, error = %e, "Icon not kept");
+                            warn!(hc_id, app = %app.id, error = %e, "Could not keep the icon of channel {} ({}) from Roku {hc_id} on disk: {e:#}. Its tile shows without an icon; fetched again at its next channel list refresh", app.name, app.id);
                         }
                         if refused {
                             break;
@@ -1425,7 +1445,7 @@ impl Bridge {
                 }
             }
             if got > 0 {
-                info!(hc_id, got, "Channel icons kept");
+                info!(hc_id, got, "Kept {got} new channel icon(s) from Roku {hc_id}; its state is sent again with them");
                 let _ = tx.try_send(Job::PollNow);
             }
         });
@@ -1476,7 +1496,7 @@ impl Bridge {
                 json!({ "devices": &*known })
             };
             if let Err(e) = self.state_writer.persist(&doc).await {
-                warn!(error = %e, "Failed to keep what was learnt about the Rokus; trying again in 30 s");
+                warn!(error = %e, "Could not save what was learnt about the Rokus (ids, addresses, MACs, channels) in homeCore: {e}. Trying again in 30 s");
                 // Tried again until it is kept, not left for the next change.
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 self.persist_now.notify_one();
@@ -1534,7 +1554,7 @@ impl Bridge {
             match discovery::ssdp_search(timeout, 3).await {
                 Ok(h) => h,
                 Err(e) => {
-                    warn!(error = %e, "SSDP sweep failed");
+                    warn!(error = %e, "Could not search the network for Rokus (SSDP): {e}. This sweep only tries manual_hosts and the addresses Rokus were last seen at; the next sweep searches again");
                     Vec::new()
                 }
             }
@@ -1663,7 +1683,7 @@ impl Bridge {
             .display_name()
             .map(str::to_string)
             .unwrap_or_else(|| format!("Roku {hc_id}"));
-        info!(hc_id = %hc_id, host = %hit.host, serial = ?serial, "Discovered new Roku");
+        info!(hc_id = %hc_id, host = %hit.host, serial = ?serial, "Found a new Roku, {name}, at {}; adding it as {hc_id}", address(&hit.host, hit.port));
         let made = self.new_entry(&hc_id, &hit.host, hit.port, &name, None, None);
         let Ok((mut entry, rx)) = made else {
             return None;
@@ -1874,7 +1894,7 @@ impl Bridge {
         }
         self.persist_now.notify_one();
         if let Err(e) = self.publisher.set_alerts(hc_id, &[]).await {
-            warn!(hc_id, error = %e, "Could not clear a forgotten Roku's alerts");
+            warn!(hc_id, error = %e, "Forgetting Roku {hc_id}: could not clear its alerts in homeCore: {e}. Going on to remove the device, which takes them with it");
         }
         if let Err(e) = self
             .publisher
@@ -1884,7 +1904,7 @@ impl Bridge {
             return json!({ "status": "error", "error": e.to_string() });
         }
         self.refresh_device_notice().await;
-        info!(hc_id, "Roku forgotten");
+        info!(hc_id, "Roku {hc_id} forgotten as asked: removed from homeCore and from what the plugin remembers");
         json!({ "status": "ok", "forgotten": hc_id })
     }
 

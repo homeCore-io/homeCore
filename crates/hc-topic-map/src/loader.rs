@@ -87,7 +87,10 @@ pub fn load_profiles_from_dir(dir: &str) -> Result<Vec<EcosystemProfile>> {
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
-                warn!(error = %e, "Skipping unreadable dir entry");
+                warn!(
+                    error = %e,
+                    "Skipping an entry of the ecosystem profiles folder {dir} that could not be read: {e}. The other profiles still load"
+                );
                 continue;
             }
         };
@@ -109,18 +112,34 @@ pub fn load_profiles_from_dir(dir: &str) -> Result<Vec<EcosystemProfile>> {
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
             Err(e) => {
-                warn!(file = %path.display(), error = %e, "Cannot read profile file; skipping");
+                warn!(
+                    file = %path.display(),
+                    error = %e,
+                    "Could not read ecosystem profile {}: {e}. Its devices' topics are not translated; the other profiles still load",
+                    path.display()
+                );
                 continue;
             }
         };
 
         match load_profile_str(&text) {
             Ok(profile) => {
-                info!(name = %profile.name, file = %path.display(), "Loaded ecosystem profile");
+                info!(
+                    name = %profile.name,
+                    file = %path.display(),
+                    "Loaded ecosystem profile {} from {}",
+                    profile.name,
+                    path.display()
+                );
                 profiles.push(profile);
             }
             Err(e) => {
-                warn!(file = %path.display(), error = %e, "Failed to parse profile; skipping");
+                warn!(
+                    file = %path.display(),
+                    error = %e,
+                    "Ecosystem profile {} is not valid, so it was not loaded: {e:#}. Its devices' topics are not translated until the file is fixed",
+                    path.display()
+                );
             }
         }
     }
@@ -150,7 +169,12 @@ pub fn load_transforms_from_dir(dir: &str) -> Vec<(String, String)> {
             match std::fs::read_to_string(&path) {
                 Ok(src) => Some((name, src)),
                 Err(e) => {
-                    warn!(file = %path.display(), error = %e, "Cannot read Rhai script; skipping");
+                    warn!(
+                        file = %path.display(),
+                        error = %e,
+                        "Could not read the Rhai transform script {}: {e}. Its functions are not loaded, so profiles that use them do not translate those messages",
+                        path.display()
+                    );
                     None
                 }
             }

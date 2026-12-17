@@ -151,7 +151,7 @@ fn compact_if_mostly_empty(conn: &Connection, min_free_bytes: u64) -> bool {
     tracing::info!(
         file_bytes = before,
         empty_bytes = free_bytes,
-        "Compacting the history database (mostly empty space)…"
+        "Compacting the history database: {before} bytes, of which {free_bytes} are empty space left by deleted history. homeCore waits for this before using it"
     );
     let started = std::time::Instant::now();
     match conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);") {
@@ -161,12 +161,16 @@ fn compact_if_mostly_empty(conn: &Connection, min_free_bytes: u64) -> bool {
                 before_bytes = before,
                 after_bytes = after,
                 secs = started.elapsed().as_secs(),
-                "History database compacted"
+                "History database compacted from {before} to {after} bytes in {}s",
+                started.elapsed().as_secs()
             );
             true
         }
         Err(e) => {
-            tracing::warn!(error = %e, "Could not compact the history database; using it as it is");
+            tracing::warn!(
+                error = %e,
+                "Could not compact the history database ({before} bytes, {free_bytes} empty): {e}. Using it as it is; compacting needs free disk about the size of the history kept"
+            );
             false
         }
     }
@@ -246,7 +250,12 @@ impl HistoryWriter {
                 }
             }
             if let Err(error) = store.append_reports(&reports) {
-                tracing::warn!(count = reports.len(), %error, "Failed to append state history");
+                tracing::warn!(
+                    count = reports.len(),
+                    %error,
+                    "Could not write {} state changes to the history database: {error}. They are not in history; later changes are still written",
+                    reports.len()
+                );
             }
             for done in flushes {
                 let _ = done.send(());
@@ -268,11 +277,15 @@ impl HistoryWriter {
                     tracing::warn!(
                         device_id = %r.device_id,
                         dropped = n + 1,
-                        "State history is behind; reports dropped from it"
+                        "State history is behind: its write queue is full, so this change of {} was left out of history ({} left out so far; said every 1000). Device states themselves are kept",
+                        r.device_id,
+                        n + 1
                     );
                 }
             }
-            Err(_) => tracing::warn!("The history writer has stopped; report not recorded"),
+            Err(_) => tracing::warn!(
+                "A state change was not recorded in history: the history writer has stopped, so no history is written until homeCore restarts"
+            ),
         }
     }
 

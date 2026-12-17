@@ -81,7 +81,9 @@ pub(crate) fn peer(
         if !state.uds_uid_allowed(marker.peer_uid) {
             tracing::warn!(
                 peer_uid = ?marker.peer_uid,
-                "UDS admin connection rejected — peer UID not in allowed_uids"
+                "Refused a request on the admin socket with 403: the connecting process's user \
+                 id ({:?}) is not in [auth.admin_uds] allowed_uids. Add it there to let it in",
+                marker.peer_uid
             );
             return Err(Box::new(
                 (
@@ -138,7 +140,13 @@ pub async fn require_auth(
         if !state.uds_uid_allowed(marker.peer_uid) {
             tracing::warn!(
                 peer_uid = ?marker.peer_uid,
-                "UDS admin connection rejected — peer UID not in allowed_uids"
+                method = %request.method(),
+                path = %request.uri().path(),
+                "Refused {} {} on the admin socket with 403: the connecting process's user id \
+                 ({:?}) is not in [auth.admin_uds] allowed_uids. Add it there to let it in",
+                request.method(),
+                request.uri().path(),
+                marker.peer_uid
             );
             return (
                 StatusCode::FORBIDDEN,
@@ -212,11 +220,16 @@ pub async fn require_auth(
     if !state.whitelist.is_empty() {
         if let Some(ip) = remote_ip {
             if state.whitelist.iter().any(|net| net.contains(&ip)) {
+                let method = request.method().clone();
+                let path = request.uri().path().to_string();
                 tracing::warn!(
                     %ip,
-                    "CIDR whitelist bypass granted Admin — deprecated. \
-                     Migrate to the UDS admin listener (auth.admin_uds) or \
-                     issue an API key via hc-cli."
+                    %method,
+                    %path,
+                    "{method} {path} from {ip} came with no credential and was let in as an \
+                     admin, because {ip} is in [auth] whitelist. That rule is going away: \
+                     give whatever runs there an API key (Settings › People › API keys), \
+                     or use the admin socket (auth.admin_uds)"
                 );
                 let claims = whitelist_claims();
                 request.extensions_mut().insert(claims);
@@ -355,7 +368,11 @@ async fn verify_api_key(
                 .into());
         }
         Err(e) => {
-            tracing::warn!(error = %e, "api_key store lookup failed");
+            tracing::warn!(
+                error = %e,
+                "Could not check an API key against the key store: {e}. The request was \
+                 refused with 500; check the data directory's disk"
+            );
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": "auth store unavailable" })),
@@ -403,7 +420,15 @@ async fn verify_api_key(
     // Checked after the secret, so a wrong address says nothing about whether
     // a guessed key exists.
     if !address_allowed(&cidrs, remote_ip) {
-        tracing::warn!(key = %record.label, ip = ?remote_ip, "API key used from an address it may not use");
+        tracing::warn!(
+            key = %record.label,
+            ip = ?remote_ip,
+            "Refused API key {:?} with 403: it was used from {}, which is outside the addresses \
+             it is limited to ({}). Use it from an allowed address or change the key's limits",
+            record.label,
+            remote_ip.map_or_else(|| "an unknown address".to_string(), |ip| ip.to_string()),
+            cidrs.join(", ")
+        );
         return Err((
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "this API key may not be used from this address" })),
@@ -497,7 +522,14 @@ pub(crate) async fn token_version_current(
     }
 
     let Ok(uid) = uuid::Uuid::parse_str(&claims.uid) else {
-        tracing::warn!(uid = %claims.uid, "user token carries an unparseable uid");
+        tracing::warn!(
+            uid = %claims.uid,
+            user = %claims.sub,
+            "Refused a sign-in token for {}: its user id {:?} is not a valid id, so it can't be \
+             matched to a user. The client must sign in again",
+            claims.sub,
+            claims.uid
+        );
         return Err(deny().into());
     };
 
@@ -517,7 +549,15 @@ pub(crate) async fn token_version_current(
             Err(deny().into())
         }
         Err(e) => {
-            tracing::error!(%uid, error = %e, "user lookup failed during token validation");
+            tracing::error!(
+                %uid,
+                user = %claims.sub,
+                error = %e,
+                "Could not look up user {} ({uid}) while checking their sign-in token: {e}. \
+                 The request was refused with 401 and the client must sign in again; check \
+                 the data directory's disk",
+                claims.sub
+            );
             Err(deny().into())
         }
     }

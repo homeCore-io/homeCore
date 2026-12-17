@@ -11,7 +11,9 @@
 //! ```ignore
 //! let mgmt = client.enable_management(60, version, config, None).await?
 //!     .with_capabilities(caps) // with `api_scopes: vec!["devices:read".into()]`
-//!     .with_api_access_handler(|access| info!(url = %access.url, "REST access"));
+//!     .with_api_access_handler(|access| {
+//!         info!(url = %access.url, "Got access to homeCore's REST API at {}, scopes: {}", access.url, access.scopes.join(", "))
+//!     });
 //! let access_watch = mgmt.clone();
 //! tokio::spawn(async move {
 //!     if let Some(access) = access_watch.wait_for_api_access(Duration::from_secs(30)).await {

@@ -82,7 +82,10 @@ pub async fn login_rate_limit(
             tracing::warn!(
                 %ip,
                 retry_after_seconds = retry_after,
-                "login rate limit exceeded"
+                "Refused a sign-in from {} with 429: more than {MAX_ATTEMPTS} tries in {} s from \
+                 that address. It may try again in {retry_after} s",
+                if ip == UDS_BUCKET { "the admin socket".to_string() } else { ip.to_string() },
+                WINDOW.as_secs()
             );
             (
                 StatusCode::TOO_MANY_REQUESTS,

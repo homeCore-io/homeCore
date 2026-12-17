@@ -26,7 +26,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 use crate::api::{ApiError, Mode, NuHeatApi, Thermostat};
 use crate::auth::Auth;
@@ -297,7 +297,13 @@ impl Runtime {
                 Ok(ScaleCheck::Implausible(wire)) => implausible = Some(wire),
                 Ok(ScaleCheck::Ok) => {}
                 Err(e) => {
-                    warn!(serial = %t.serial_number, error = %e, "Could not publish a thermostat")
+                    warn!(
+                        serial = %t.serial_number,
+                        error = %e,
+                        "Could not register or publish the NuHeat thermostat {} (serial {}) to homeCore: {e}. The next poll tries again",
+                        t.name.as_deref().unwrap_or("(unnamed)"),
+                        t.serial_number
+                    )
                 }
             }
         }
@@ -336,16 +342,22 @@ impl Runtime {
         if unreadable.iter().any(|u| u.serial.is_none()) {
             // Which thermostat it was isn't known, so none can be said to be
             // gone this time.
-            warn!("A thermostat NuHeat listed has no readable serial; nothing retired this poll");
+            warn!("NuHeat listed a thermostat whose serial number can't be read, so this poll can't tell which thermostats are gone: none is removed from homeCore this time; the next poll checks again");
             return;
         }
         match self.publisher.reconcile_devices(live).await {
             Ok(report) => {
                 for id in &report.stale_unregistered {
-                    info!(device_id = %id, "Retired a thermostat that is no longer on the account");
+                    info!(
+                        device_id = %id,
+                        "Removed {id} from homeCore: the linked NuHeat account no longer lists it, or it is no longer among the chosen serial numbers"
+                    );
                 }
             }
-            Err(e) => warn!(error = %e, "Reconcile failed; stale devices may linger"),
+            Err(e) => warn!(
+                error = %e,
+                "Could not remove thermostats the NuHeat account no longer lists from homeCore: {e}. They stay until the next poll tries again"
+            ),
         }
         // Forget what is gone, so a thermostat that comes back is registered
         // again: `publish` registers only one it doesn't know.
@@ -369,7 +381,13 @@ impl Runtime {
         }
         let mut names = Vec::new();
         for u in entries {
-            warn!(serial = ?u.serial, reason = %u.reason, "NuHeat listed a thermostat this plugin can't read");
+            warn!(
+                serial = ?u.serial,
+                reason = %u.reason,
+                "NuHeat listed the thermostat with serial {} but its entry can't be read: {}. If already published it is marked offline and a notice names it; the next poll tries again",
+                u.serial.as_deref().unwrap_or("(unknown)"),
+                u.reason
+            );
             let Some(serial) = u.serial.as_deref() else {
                 names.push("one without a serial number".to_string());
                 continue;
@@ -387,7 +405,11 @@ impl Runtime {
             if known.is_some() {
                 if let Some(device_id) = self.device_id(serial) {
                     if let Err(e) = self.publisher.set_available(&device_id, false).await {
-                        warn!(device_id, error = %e, "Could not mark an unreadable thermostat offline");
+                        warn!(
+                            device_id,
+                            error = %e,
+                            "Could not mark {device_id} offline in homeCore after NuHeat's entry for it couldn't be read: {e}. It may show its last readings as current; the next poll tries again"
+                        );
                     }
                 }
             }
@@ -457,7 +479,13 @@ impl Runtime {
             self.publisher
                 .register_device_schema(&device_id, &device::device_schema(self.limits))
                 .await?;
-            info!(device_id = %device_id, name = %name, "Registered a NuHeat thermostat");
+            info!(
+                device_id = %device_id,
+                name = %name,
+                serial = %t.serial_number,
+                "Registered the NuHeat thermostat {name} (serial {}) as {device_id} in homeCore, with its schema and command subscription",
+                t.serial_number
+            );
         }
 
         let (mut state, scale_check) = device::state_payload(t);
@@ -523,7 +551,11 @@ impl Runtime {
                 self.say(device_id, CommandResult::ok()).await;
                 if let Some(t) = read_back {
                     if let Err(e) = self.publish(&t, Some(payload)).await {
-                        warn!(device_id, error = %e, "Could not publish after a command");
+                        warn!(
+                            device_id,
+                            error = %e,
+                            "NuHeat took the command for {device_id}, but publishing the thermostat's new state to homeCore failed: {e}. The next poll publishes it"
+                        );
                     }
                 }
                 return CommandResult::ok();
@@ -540,7 +572,12 @@ impl Runtime {
             .publish_command_result(device_id, &said)
             .await
         {
-            warn!(device_id, error = %e, "Could not publish the command result");
+            warn!(
+                device_id,
+                error = %e,
+                "Couldn't tell homeCore how the command for {device_id} went ({}): {e}. homeCore counts the command as unconfirmed unless the device's state shows the change",
+                said.code.as_deref().unwrap_or("ok")
+            );
         }
     }
 
@@ -554,7 +591,7 @@ impl Runtime {
         let Some(serial) = self.serial_for(device_id) else {
             warn!(
                 device_id,
-                "Command for a thermostat this plugin does not own"
+                "Refused a command for {device_id}: it isn't a thermostat on the linked NuHeat account (any more), so nothing was sent"
             );
             return Err(CommandResult::failed(
                 "unknown_device",
@@ -581,7 +618,12 @@ impl Runtime {
             Err(rejection) => {
                 // Refused, not failed. The state is left exactly as it was, so
                 // the UI snaps back to what the thermostat is really doing.
-                warn!(device_id, %rejection, "Rejected a command");
+                warn!(
+                    device_id,
+                    serial = %serial,
+                    %rejection,
+                    "Refused a command for {device_id} (serial {serial}): {rejection}. Nothing was sent to NuHeat"
+                );
                 return Err(CommandResult::failed(
                     "rejected",
                     format!("Not sent: {rejection}."),
@@ -596,7 +638,9 @@ impl Runtime {
                     requested = celsius,
                     min = self.limits.min_c,
                     max = self.limits.max_c,
-                    "Requested setpoint is outside the allowed range; clamping"
+                    "The setpoint {celsius} °C asked of {device_id} is outside the configured range {} to {} °C; sending the nearest allowed value instead",
+                    self.limits.min_c,
+                    self.limits.max_c
                 );
             }
         }
@@ -635,7 +679,13 @@ impl Runtime {
             .await;
 
         if let Err(e) = result {
-            error!(device_id, error = %e, "NuHeat refused a command");
+            warn!(
+                device_id,
+                serial = %serial,
+                intent = ?intent,
+                error = %e,
+                "NuHeat didn't take {intent:?} for {device_id} (serial {serial}): {e}. The thermostat keeps its old setting; the command is reported failed and not retried"
+            );
             let code = match &e {
                 CallError::Api(e) => {
                     self.raise_for(e);
@@ -689,7 +739,12 @@ impl Runtime {
             // The write succeeded; only the read-back did not. The next poll
             // publishes the truth, so this is a log line and not a notice.
             Err(e) => {
-                warn!(device_id, error = %e, "Could not read back after a command");
+                warn!(
+                    device_id,
+                    serial = %serial,
+                    error = %e,
+                    "NuHeat took the command for {device_id} (serial {serial}), but reading the thermostat back failed: {e}. The next poll publishes its state"
+                );
                 Ok(None)
             }
         }

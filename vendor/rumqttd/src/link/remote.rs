@@ -41,8 +41,13 @@ pub enum Error {
     NotConnectionAck,
     #[error("ConnAck error {0}")]
     ConnectionAck(String),
-    #[error("Authentication error")]
-    InvalidAuth,
+    // homeCore: a refused login says whose and why, for the log.
+    #[error("login {username:?} (client {client_id:?}) refused: {why}")]
+    InvalidAuth {
+        client_id: String,
+        username: String,
+        why: &'static str,
+    },
     #[error("Channel try send error")]
     TrySend(#[from] TrySendError<(ConnectionId, Event)>),
     #[error("Link error = {0}")]
@@ -234,8 +239,13 @@ async fn handle_auth(
 
     // if authentication is configured and connect packet doesn't have login details
     // return an error
+    let refused = |username: &str, why: &'static str| Error::InvalidAuth {
+        client_id: client_id.to_owned(),
+        username: username.to_owned(),
+        why,
+    };
     let Some(login) = login else {
-        return Err(Error::InvalidAuth);
+        return Err(refused("", "no username and password given; this broker asks for a login"));
     };
 
     let username = &login.username;
@@ -249,7 +259,7 @@ async fn handle_auth(
         )
         .await
         {
-            return Err(Error::InvalidAuth);
+            return Err(refused(username, "homeCore doesn't know that username and password"));
         }
 
         return Ok(());
@@ -260,12 +270,13 @@ async fn handle_auth(
             if stored_password.as_bytes().ct_eq(password.as_bytes()).into() {
                 return Ok(());
             }
+            return Err(refused(username, "wrong password for that login"));
         }
 
-        return Err(Error::InvalidAuth);
+        return Err(refused(username, "no such login on this broker"));
     }
 
-    Err(Error::InvalidAuth)
+    Err(refused(&login.username, "no logins are set up"))
 }
 
 #[cfg(test)]

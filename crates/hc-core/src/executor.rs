@@ -166,7 +166,7 @@ fn the_alert(ctx: &ExecutorContext, id: Option<&str>) -> Option<hc_types::alert:
 /// Save an ignore an alert step made, and have the alerts worked out again.
 async fn save_ignore(ctx: &ExecutorContext, ignore: hc_types::alert::AlertIgnore) -> Result<()> {
     let Some(store) = &ctx.state else {
-        warn!(rule = %ctx.rule_name, "alert step: no store, nothing saved");
+        warn!(rule = %ctx.rule_name, "Rule '{}' could not save its alert ignore: homeCore has no state store in this context, so nothing was saved and the alerts stay as they were", ctx.rule_name);
         return Ok(());
     };
     store.upsert_alert_ignore(ignore).await?;
@@ -242,7 +242,7 @@ async fn fresh_picture(ctx: &ExecutorContext, device_id: &str) -> Option<hc_noti
     )
     .await
     {
-        warn!(device_id, error = %e, "action: Notify — couldn't ask for a picture");
+        warn!(device_id, error = %e, "Notify step could not ask {device_id} for a fresh picture ({e}); homeCore waits briefly and sends its newest picture, or the words alone if it has none");
     }
     let started = std::time::Instant::now();
     let mut path = before.clone();
@@ -263,7 +263,7 @@ async fn fresh_picture(ctx: &ExecutorContext, device_id: &str) -> Option<hc_noti
             name: path.rsplit('/').next().unwrap_or("picture").to_string(),
         }),
         Err(e) => {
-            warn!(device_id, error = %e, "action: Notify — picture not fetched, sending the words");
+            warn!(device_id, error = %e, "Notify step could not fetch picture {path} from the plugin of {device_id} ({e}); the notification is sent without a picture");
             None
         }
     }
@@ -321,10 +321,14 @@ async fn publish_device_command(
             ph.publish_command(device_id, serde_json::to_vec(&payload)?)
                 .await?
         }
-        None => warn!(device_id, "device command dropped — no publish handle"),
+        None => warn!(
+            device_id,
+            "Rule '{}' command to {device_id} was dropped: homeCore has no MQTT publish connection in this context, so the device was not told",
+            ctx.rule_name
+        ),
     }
     if let Some(why) = unwell_plugin(ctx, device_id).await {
-        warn!(device_id, why = %why, "device command sent to a failing plugin");
+        warn!(device_id, why = %why, "Rule '{}' command to {device_id} was {why}; the device may not change until its plugin recovers", ctx.rule_name);
         warn_step(ctx, why);
     }
 
@@ -548,6 +552,16 @@ pub async fn execute_actions(
 
 /// [`execute_actions`] at a `RunRuleActions` depth, so rules that run each
 /// other stop at [`MAX_CALL_DEPTH`] instead of recursing without end.
+/// Aborts a spawned task when dropped, so a task standing in for an inline
+/// call is cancelled with its caller.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn execute_actions_at(
     actions: Vec<RuleAction>,
     ctx: Arc<ExecutorContext>,
@@ -577,7 +591,8 @@ async fn execute_actions_at(
                 info!(
                     rule  = %ctx.rule_name,
                     label = %format!("action[{}/{}]", idx + 1, total),
-                    "action: disabled — skipping"
+                    "Rule '{}' skipped action {} of {} because that step is disabled",
+                    ctx.rule_name, idx + 1, total
                 );
             }
             continue;
@@ -758,7 +773,7 @@ async fn execute_one(
     let trace_start = Instant::now();
 
     if ctx.log_actions && !is_comment {
-        info!(rule = %ctx.rule_name, label, action = %action_type, "action: executing");
+        info!(rule = %ctx.rule_name, label, action = %action_type, "Rule '{}' running {label}: {action_type} ({description})", ctx.rule_name);
     }
 
     // Run action in an inner async block so `?` propagates to `result` rather
@@ -852,41 +867,45 @@ async fn run_rotation(
     skip: bool,
 ) -> Result<()> {
     let Some(store) = ctx.state.as_ref() else {
-        warn!(rule = %ctx.rule_name, "action: rotation — no state store, skipping");
+        warn!(rule = %ctx.rule_name, rotation = %rotation_id, "Rule '{}' skipped rotation {rotation_id}: homeCore has no state store in this context to read it from", ctx.rule_name);
         return Ok(());
     };
     match crate::rotations::choose(store, rotation_id, device, skip).await? {
         crate::rotations::Outcome::NoRotation => {
-            warn!(rule = %ctx.rule_name, rotation = %rotation_id, "action: rotation — there is no such rotation");
+            warn!(rule = %ctx.rule_name, rotation = %rotation_id, "Rule '{}' names rotation {rotation_id}, which does not exist (deleted?); nothing played. Pick another rotation in the rule", ctx.rule_name);
         }
         crate::rotations::Outcome::NothingOffered { rotation, .. } => {
             warn!(
                 rule = %ctx.rule_name, rotation = %rotation.name,
-                "action: rotation — its device offers none of its choices any more; nothing played"
+                "Rule '{}': rotation '{}' played nothing because its device no longer offers any of its choices; edit the rotation's choices",
+                ctx.rule_name, rotation.name
             );
         }
         crate::rotations::Outcome::BadDevice { rotation, why } => {
-            warn!(rule = %ctx.rule_name, rotation = %rotation.name, "action: rotation — not played: {why}");
+            warn!(rule = %ctx.rule_name, rotation = %rotation.name, "Rule '{}': rotation '{}' was not played because {why}; nothing was sent", ctx.rule_name, rotation.name);
         }
         crate::rotations::Outcome::NothingForNow { rotation } => {
             info!(
                 rule = %ctx.rule_name, rotation = %rotation.name,
-                "action: rotation — none of its choices is for now; nothing played"
+                "Rule '{}': rotation '{}' played nothing because none of its choices is set for this time",
+                ctx.rule_name, rotation.name
             );
         }
         crate::rotations::Outcome::Chosen(c) => {
             if !c.missing.is_empty() {
                 warn!(
                     rule = %ctx.rule_name, rotation = %c.rotation.name, missing = c.missing.len(),
-                    "action: rotation — skipped choices its device no longer offers"
+                    "Rule '{}': rotation '{}' skipped {} choice(s) its device {} no longer offers and chose '{}' instead; remove them from the rotation",
+                    ctx.rule_name, c.rotation.name, c.missing.len(), c.device_id, c.name
                 );
             }
             if skip {
-                info!(rule = %ctx.rule_name, rotation = %c.rotation.name, next = %c.name, "action: AdvanceRotation — moved on");
+                info!(rule = %ctx.rule_name, rotation = %c.rotation.name, next = %c.name, "Rule '{}' moved rotation '{}' on to '{}' without playing it", ctx.rule_name, c.rotation.name, c.name);
             } else {
                 info!(
                     rule = %ctx.rule_name, rotation = %c.rotation.name, choice = %c.name, device = %c.device_id,
-                    "action: PlayFromRotation — playing"
+                    "Rule '{}' playing '{}' from rotation '{}' on {}",
+                    ctx.rule_name, c.name, c.rotation.name, c.device_id
                 );
                 let sent = publish_device_command(
                     ctx,
@@ -898,7 +917,7 @@ async fn run_rotation(
                 if let Err(e) = sent {
                     // It didn't play: the rotation stays where it was.
                     if let Err(u) = crate::rotations::undo(store, &c).await {
-                        warn!(rule = %ctx.rule_name, rotation = %c.rotation.name, "action: rotation — couldn't put it back: {u}");
+                        warn!(rule = %ctx.rule_name, rotation = %c.rotation.name, "Rule '{}': the command for '{}' failed ({e}) and rotation '{}' could not be moved back ({u}); it has already moved past '{}'", ctx.rule_name, c.name, c.rotation.name, c.name);
                     }
                     return Err(e);
                 }
@@ -913,11 +932,11 @@ async fn run_rotation(
 async fn run_room_lights(ctx: &Arc<ExecutorContext>, name: &str, on: bool) -> Result<()> {
     let step = if on { "RoomOn" } else { "RoomOff" };
     let Some(store) = ctx.state.as_ref() else {
-        warn!(rule = %ctx.rule_name, room = name, "action: {step} — no state store");
+        warn!(rule = %ctx.rule_name, room = name, "Rule '{}' skipped {step} for room '{name}': homeCore has no state store in this context to find the room", ctx.rule_name);
         return Ok(());
     };
     let Some(room) = crate::rooms::find(store, name).await? else {
-        warn!(rule = %ctx.rule_name, room = name, "action: {step} — no room by that name");
+        warn!(rule = %ctx.rule_name, room = name, "Rule '{}' skipped {step}: there is no room named '{name}' (renamed or deleted?); fix the room in the rule", ctx.rule_name);
         return Ok(());
     };
     let origin = crate::room_lights::Origin {
@@ -1063,7 +1082,7 @@ fn run_single_action(
                         break;
                     }
                     if i == limit - 1 {
-                        warn!(max = limit, "action: RepeatUntil — hit max_iterations without condition becoming true");
+                        warn!(rule = %ctx.rule_name, max = limit, "Rule '{}': RepeatUntil ran {limit} times and its condition never became true; the loop stopped and the rule carries on with the next step. Raise max_iterations or check the condition", ctx.rule_name);
                         break;
                     }
                     if delay > 0 {
@@ -1089,7 +1108,7 @@ fn run_single_action(
                         break;
                     }
                     if i >= limit {
-                        warn!(max = limit, "action: RepeatWhile — hit max_iterations");
+                        warn!(rule = %ctx.rule_name, max = limit, "Rule '{}': RepeatWhile ran {limit} times with its condition still true; the loop stopped and the rule carries on with the next step. Raise max_iterations or check the condition", ctx.rule_name);
                         break;
                     }
                     // Device states as they are now, not when the rule fired.
@@ -1180,7 +1199,11 @@ fn run_single_action(
                         }
                         debug!(topic, retain, "action: PublishMqtt — published");
                     }
-                    None => warn!(topic, "action: PublishMqtt — no publish handle, dropped"),
+                    None => warn!(
+                        rule = %ctx.rule_name, topic,
+                        "Rule '{}' did not publish to MQTT topic {topic}: homeCore has no MQTT publish connection in this context; the message was dropped",
+                        ctx.rule_name
+                    ),
                 }
             }
 
@@ -1221,11 +1244,12 @@ fn run_single_action(
                 let client = http_client();
                 debug!(url, method = %method_upper, retries = retries.unwrap_or(0), timeout_ms = timeout_ms.unwrap_or(10_000), "action: CallService");
                 let mut last_err: anyhow::Error = anyhow!("no attempts made");
+                let shown = crate::calendar_store::url_host(&url);
                 let call_start = Instant::now();
                 'retry: for attempt in 0..max_attempts {
                     if attempt > 0 {
                         let backoff_ms = 500u64 * (1u64 << (attempt - 1).min(3));
-                        info!(url, attempt, backoff_ms, "action: CallService — retrying");
+                        info!(rule = %ctx.rule_name, host = %shown, attempt, backoff_ms, "Rule '{}' retrying {method_upper} {shown} (attempt {} of {max_attempts}) after {backoff_ms} ms, because the last try failed", ctx.rule_name, attempt + 1);
                         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                     }
                     let req = match method_upper.as_str() {
@@ -1238,22 +1262,23 @@ fn run_single_action(
                     };
                     match req.timeout(timeout).send().await {
                         Err(e) => {
-                            warn!(url, attempt, error = %e, "action: CallService — request failed");
+                            let e = e.without_url();
+                            warn!(rule = %ctx.rule_name, host = %shown, attempt, error = %e, "Rule '{}': {method_upper} {shown} failed on attempt {} of {max_attempts} ({e}); homeCore retries while attempts remain, then fails the step", ctx.rule_name, attempt + 1);
                             last_err = e.into();
                         }
                         Ok(resp) => {
                             let status = resp.status();
                             if status.is_server_error() {
-                                warn!(url, %status, attempt, "action: CallService — 5xx, will retry");
+                                warn!(rule = %ctx.rule_name, host = %shown, %status, attempt, "Rule '{}': {method_upper} {shown} answered {status} (server error) on attempt {} of {max_attempts}; homeCore retries while attempts remain, then fails the step", ctx.rule_name, attempt + 1);
                                 last_err = anyhow!("HTTP {status}");
                                 continue 'retry;
                             }
                             if !status.is_success() {
-                                warn!(url, %status, "action: CallService — HTTP error (not retrying)");
+                                warn!(rule = %ctx.rule_name, host = %shown, %status, "Rule '{}': {method_upper} {shown} answered {status}; a client error is not retried, so the step fails. Check the URL, method and body", ctx.rule_name);
                                 return Err(anyhow!("HTTP {status}"));
                             }
                             let elapsed_ms = call_start.elapsed().as_millis();
-                            info!(url, %status, elapsed_ms, "action: CallService — OK");
+                            info!(rule = %ctx.rule_name, host = %shown, %status, elapsed_ms, "Rule '{}': {method_upper} {shown} answered {status} in {elapsed_ms} ms", ctx.rule_name);
                             if let Some(ref event_type) = response_event {
                                 if let Some(ref ph) = ctx.publish {
                                     let resp_body: JsonValue =
@@ -1389,14 +1414,15 @@ fn run_single_action(
                             .notify_with(&channel, title_str, &message, picture.as_ref())
                             .await
                         {
-                            warn!(channel, error = %e, "action: Notify — failed");
+                            warn!(rule = %ctx.rule_name, channel, error = %e, "Rule '{}' could not send notification '{title_str}' on channel {channel} ({e}); not retried, the rule carries on. Check the channel's settings", ctx.rule_name);
                         } else {
-                            info!(channel, "action: Notify — sent");
+                            info!(rule = %ctx.rule_name, channel, "Rule '{}' sent notification '{title_str}' on channel {channel}", ctx.rule_name);
                         }
                     }
                     None => warn!(
-                        channel,
-                        "action: Notify — no NotificationService configured"
+                        rule = %ctx.rule_name, channel,
+                        "Rule '{}' did not send notification '{title_str}' on channel {channel}: homeCore has no notification service set up in this context; the message was dropped",
+                        ctx.rule_name
                     ),
                 }
             }
@@ -1409,14 +1435,14 @@ fn run_single_action(
 
             // ── ExitRule ───────────────────────────────────────────────────────────
             Action::ExitRule => {
-                info!(rule = %ctx.rule_name, "action: ExitRule — setting exit flag");
+                info!(rule = %ctx.rule_name, "Rule '{}' reached an ExitRule step; its remaining steps will not run", ctx.rule_name);
                 ctx.exit_flag.store(true, Ordering::SeqCst);
             }
 
             // ── Comment ───────────────────────────────────────────────────────────
             Action::Comment { text } => {
                 if ctx.log_actions {
-                    info!(rule = %ctx.rule_name, comment = %text, "action: Comment");
+                    info!(rule = %ctx.rule_name, comment = %text, "Rule '{}' comment: {text}", ctx.rule_name);
                 } else {
                     debug!(rule = %ctx.rule_name, comment = %text, "action: Comment");
                 }
@@ -1429,9 +1455,9 @@ fn run_single_action(
                 match level.unwrap_or(LogLevel::Info) {
                     LogLevel::Trace => trace!(%rule, "{message}"),
                     LogLevel::Debug => debug!(%rule, "{message}"),
-                    LogLevel::Info => info!(%rule,  "{message}"),
-                    LogLevel::Warn => warn!(%rule,  "{message}"),
-                    LogLevel::Error => error!(%rule, "{message}"),
+                    LogLevel::Info => info!(%rule, "Rule '{rule}' log step: {message}"),
+                    LogLevel::Warn => warn!(%rule, "Rule '{rule}' log step: {message}"),
+                    LogLevel::Error => error!(%rule, "Rule '{rule}' log step: {message}"),
                 }
             }
 
@@ -1487,7 +1513,7 @@ fn run_single_action(
                             .unwrap_or(0.0);
                         let divisor = value.as_f64().unwrap_or(1.0);
                         if divisor == 0.0 {
-                            warn!(rule = %ctx.rule_name, variable = name, "action: SetVariable — divide by zero, setting null");
+                            warn!(rule = %ctx.rule_name, variable = name, "Rule '{}' tried to divide variable '{name}' by zero; the variable is set to null", ctx.rule_name);
                             JsonValue::Null
                         } else {
                             to_json_number(current / divisor)
@@ -1500,13 +1526,13 @@ fn run_single_action(
 
             // ── PauseRule ──────────────────────────────────────────────────────────
             Action::PauseRule { rule_id } => {
-                info!(rule = %ctx.rule_name, target = %rule_id, "action: PauseRule");
+                info!(rule = %ctx.rule_name, target = %rule_id, "Rule '{}' paused rule {rule_id}; it will not fire until resumed", ctx.rule_name);
                 ctx.pause_state.insert(rule_id, true);
             }
 
             // ── ResumeRule ─────────────────────────────────────────────────────────
             Action::ResumeRule { rule_id } => {
-                info!(rule = %ctx.rule_name, target = %rule_id, "action: ResumeRule");
+                info!(rule = %ctx.rule_name, target = %rule_id, "Rule '{}' resumed rule {rule_id}", ctx.rule_name);
                 ctx.pause_state.remove(&rule_id);
             }
 
@@ -1567,11 +1593,12 @@ fn run_single_action(
                 if call_depth >= MAX_CALL_DEPTH {
                     warn!(
                         rule = %ctx.rule_name, target = %rule_id, depth = call_depth,
-                        "action: RunRuleActions — max call depth reached, skipping"
+                        "Rule '{}' did not run the actions of rule {rule_id}: rules calling rules are already {call_depth} deep (the limit is {MAX_CALL_DEPTH}), likely a loop of rules calling each other; the step is skipped",
+                        ctx.rule_name
                     );
                     return Ok(());
                 }
-                info!(rule = %ctx.rule_name, target = %rule_id, depth = call_depth, "action: RunRuleActions");
+                info!(rule = %ctx.rule_name, target = %rule_id, depth = call_depth, "Rule '{}' running the actions of rule {rule_id} (call depth {call_depth})", ctx.rule_name);
                 let rules = ctx.rules_handle.read().await;
                 let target = rules
                     .iter()
@@ -1581,7 +1608,7 @@ fn run_single_action(
 
                 match target {
                     None => {
-                        warn!(target = %rule_id, "action: RunRuleActions — target rule not found")
+                        warn!(rule = %ctx.rule_name, target = %rule_id, "Rule '{}' could not run the actions of rule {rule_id}: no such rule (deleted?); the step is skipped", ctx.rule_name)
                     }
                     Some((target_actions, target_name, target_log)) => {
                         let sub_ctx = Arc::new(ExecutorContext {
@@ -1615,8 +1642,26 @@ fn run_single_action(
                         });
                         let sub_snapshot = ctx.device_cache.snapshot();
                         // Use execute_actions so per-action enabled flags are respected.
-                        execute_actions_at(target_actions, sub_ctx, sub_snapshot, call_depth + 1)
-                            .await?;
+                        //
+                        // On a task of its own, awaited here: each level of rules
+                        // calling rules then starts on a fresh stack. Polled
+                        // inline, every level stacked another frame of this
+                        // function's big match, and ten levels overflowed a 2 MiB
+                        // stack in debug builds. Aborted if this run is dropped,
+                        // as an inline call would be.
+                        let mut nested = AbortOnDrop(tokio::spawn(execute_actions_at(
+                            target_actions,
+                            sub_ctx,
+                            sub_snapshot,
+                            call_depth + 1,
+                        )));
+                        match (&mut nested.0).await {
+                            Ok(result) => result?,
+                            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                            Err(e) => {
+                                return Err(anyhow!("the called rule's run was stopped: {e}"))
+                            }
+                        }
                     }
                 }
             }
@@ -1633,7 +1678,7 @@ fn run_single_action(
                     None => None,
                 };
                 let Some(bus) = ctx.event_bus.clone() else {
-                    warn!(rule = %ctx.rule_name, "action: WaitForEvent — no event bus, skipping");
+                    warn!(rule = %ctx.rule_name, "Rule '{}' skipped its WaitForEvent step: homeCore has no event bus in this context to wait on; the rule carries on at once", ctx.rule_name);
                     return Ok(());
                 };
                 debug!(
@@ -1712,11 +1757,11 @@ fn run_single_action(
 
             Action::PressAlert { alert_id } => {
                 let Some(alert) = the_alert(&ctx, alert_id.as_deref()) else {
-                    warn!(rule = %ctx.rule_name, "action: PressAlert — no such alert active");
+                    warn!(rule = %ctx.rule_name, alert = ?alert_id, "Rule '{}' did not press an alert button: the alert ({}) is not active any more, or the rule was not started by one; nothing was sent", ctx.rule_name, alert_id.as_deref().unwrap_or("the one that started the rule"));
                     return Ok(());
                 };
                 let Some(action) = alert.action.clone() else {
-                    warn!(rule = %ctx.rule_name, alert = %alert.id, "action: PressAlert — the alert has no button");
+                    warn!(rule = %ctx.rule_name, alert = %alert.id, "Rule '{}' did not press a button on alert {} ('{}'): that alert has no button; nothing was sent", ctx.rule_name, alert.id, alert.message);
                     return Ok(());
                 };
                 let mut body = match action.params {
@@ -1726,7 +1771,7 @@ fn run_single_action(
                 body["action"] = JsonValue::String(action.id.clone());
                 match action.target {
                     hc_types::alert::AlertActionTarget::Device => {
-                        info!(rule = %ctx.rule_name, alert = %alert.id, button = %action.label, "action: PressAlert");
+                        info!(rule = %ctx.rule_name, alert = %alert.id, button = %action.label, "Rule '{}' pressed '{}' on alert {}, sending the command to {}", ctx.rule_name, action.label, alert.id, alert.device_id);
                         publish_device_command(
                             &ctx,
                             &alert.device_id,
@@ -1737,18 +1782,18 @@ fn run_single_action(
                     }
                     hc_types::alert::AlertActionTarget::Plugin => {
                         let Some(plugin_id) = alert.plugin_id.clone() else {
-                            warn!(rule = %ctx.rule_name, alert = %alert.id, "action: PressAlert — names no plugin");
+                            warn!(rule = %ctx.rule_name, alert = %alert.id, "Rule '{}' did not press '{}' on alert {}: the button is for a plugin but the alert names none; nothing was sent", ctx.rule_name, action.label, alert.id);
                             return Ok(());
                         };
                         let Some(ph) = &ctx.publish else {
-                            warn!(rule = %ctx.rule_name, "action: PressAlert — no publish handle");
+                            warn!(rule = %ctx.rule_name, alert = %alert.id, "Rule '{}' did not press '{}' on alert {} for plugin {plugin_id}: homeCore has no MQTT publish connection in this context; nothing was sent", ctx.rule_name, action.label, alert.id);
                             return Ok(());
                         };
                         // The management protocol, as the API's plugin command
                         // sends it — without waiting for the reply: the alert
                         // clearing is the answer an automation waits for.
                         body["request_id"] = JsonValue::String(Uuid::new_v4().to_string());
-                        info!(rule = %ctx.rule_name, alert = %alert.id, plugin = %plugin_id, button = %action.label, "action: PressAlert (plugin)");
+                        info!(rule = %ctx.rule_name, alert = %alert.id, plugin = %plugin_id, button = %action.label, "Rule '{}' pressed '{}' on alert {}, sending the command to plugin {plugin_id}", ctx.rule_name, action.label, alert.id);
                         ph.publish(
                             &format!("homecore/plugins/{plugin_id}/manage/cmd"),
                             serde_json::to_vec(&body)?,
@@ -1836,7 +1881,7 @@ fn run_single_action(
                 };
                 if alert.key.is_none() || alert.plugin_id.is_none() {
                     warn!(rule = %ctx.rule_name, alert = %alert.id,
-                        "action: SkipAlert — only a plugin's alert about one thing (a version) can be skipped");
+                        "Rule '{}' did not skip alert {}: only a plugin's alert about one thing (such as a version) can be skipped; the alert stays", ctx.rule_name, alert.id);
                     return Ok(());
                 }
                 let ignore = hc_types::alert::AlertIgnore {
@@ -1862,7 +1907,7 @@ fn run_single_action(
             } => {
                 if filter.min_severity.is_some() {
                     warn!(rule = %ctx.rule_name,
-                        "action: IgnoreAlerts — ignoring by severity isn't possible; the rest of the filter applies");
+                        "Rule '{}': its IgnoreAlerts step sets a minimum severity, which homeCore cannot ignore by; the rest of the filter is saved without it", ctx.rule_name);
                 }
                 let until =
                     minutes.map(|m| chrono::Utc::now() + chrono::Duration::minutes(i64::from(m)));
@@ -1888,7 +1933,7 @@ fn run_single_action(
                         created_at: chrono::Utc::now(),
                     };
                     if let Err(msg) = ignore.validate() {
-                        warn!(rule = %ctx.rule_name, error = %msg, "action: IgnoreAlerts — not saved");
+                        warn!(rule = %ctx.rule_name, error = %msg, "Rule '{}': its IgnoreAlerts filter is not valid ({msg}); no ignore was saved and the rest of the step is skipped. Fix the filter in the rule", ctx.rule_name);
                         return Ok(());
                     }
                     save_ignore(&ctx, ignore).await?;
@@ -1929,7 +1974,7 @@ fn run_single_action(
 
                 let (reachable, rtt_ms) = match output {
                     Err(e) => {
-                        warn!(rule = %ctx.rule_name, host, error = %e, "action: PingHost — failed to spawn ping");
+                        warn!(rule = %ctx.rule_name, host, error = %e, "Rule '{}' could not run ping for {host} ({e}); the host is counted as unreachable. Check that ping is installed where homeCore runs", ctx.rule_name);
                         (false, None)
                     }
                     Ok(out) => {
@@ -2017,7 +2062,7 @@ fn run_single_action(
                         debug!(rule = %ctx.rule_name, device = %device, "action: SetDeviceStatePerMode — no mode matched and no default, skipping");
                     }
                     Some(state) => {
-                        info!(rule = %ctx.rule_name, device = %device, state = %state, "action: SetDeviceStatePerMode — applying");
+                        info!(rule = %ctx.rule_name, device = %device, state = %state, "Rule '{}' setting {device} to {state} for the current mode", ctx.rule_name);
                         publish_device_command(&ctx, &device_id, state, rule_change(&ctx, "rule"))
                             .await?;
                     }
@@ -2084,7 +2129,7 @@ fn run_single_action(
                         let a = prev.as_ref().and_then(|v| v.as_f64()).unwrap_or(0.0);
                         let b = value.as_f64().unwrap_or(1.0);
                         if b == 0.0 {
-                            warn!(rule = %ctx.rule_name, variable = name, "action: SetHubVariable — divide by zero, setting null");
+                            warn!(rule = %ctx.rule_name, variable = name, "Rule '{}' tried to divide hub variable '{name}' by zero; the variable is set to null", ctx.rule_name);
                             JsonValue::Null
                         } else {
                             to_json_number(a / b)
@@ -2123,7 +2168,7 @@ fn run_single_action(
                     ModeCommand::Off => serde_json::json!({ "action": "off" }),
                     ModeCommand::Toggle => serde_json::json!({ "action": "toggle" }),
                 };
-                info!(rule = %ctx.rule_name, mode_id, command = ?command, "action: SetMode");
+                info!(rule = %ctx.rule_name, mode_id, command = ?command, "Rule '{}' sending {:?} to mode {mode_id}", ctx.rule_name, command);
                 publish_device_command(&ctx, &mode_id, payload, rule_change(&ctx, "rule")).await?;
             }
 
@@ -2151,7 +2196,7 @@ fn run_single_action(
                 };
 
                 let Some(ref state_store) = ctx.state else {
-                    warn!(rule = %ctx.rule_name, "action: ActivateScenePerMode — no state store available");
+                    warn!(rule = %ctx.rule_name, scene_id = %sid, "Rule '{}' did not activate scene {sid}: homeCore has no state store in this context to read it from", ctx.rule_name);
                     return Ok(());
                 };
 
@@ -2160,15 +2205,15 @@ fn run_single_action(
                 // alone left the operator thinking the scene had played.
                 match state_store.get_scene(sid).await {
                     Ok(None) => {
-                        warn!(rule = %ctx.rule_name, scene_id = %sid, "action: ActivateScenePerMode — scene not found");
+                        warn!(rule = %ctx.rule_name, scene_id = %sid, "Rule '{}' did not activate scene {sid}: no such scene (deleted?); nothing was sent. Pick another scene in the rule", ctx.rule_name);
                         warn_step(&ctx, format!("scene {sid} not found — nothing activated"));
                     }
                     Err(e) => {
-                        warn!(rule = %ctx.rule_name, scene_id = %sid, error = %e, "action: ActivateScenePerMode — error loading scene");
+                        warn!(rule = %ctx.rule_name, scene_id = %sid, error = %e, "Rule '{}' did not activate scene {sid}: reading it from the state store failed ({e}); nothing was sent", ctx.rule_name);
                         warn_step(&ctx, format!("scene {sid} could not be read: {e}"));
                     }
                     Ok(Some(scene)) => {
-                        info!(rule = %ctx.rule_name, scene_id = %sid, scene_name = %scene.name, "action: ActivateScenePerMode — activating");
+                        info!(rule = %ctx.rule_name, scene_id = %sid, scene_name = %scene.name, "Rule '{}' activating scene '{}' for the current mode", ctx.rule_name, scene.name);
                         let scene_change = DeviceChange::homecore("scene")
                             .with_actor(Some(sid.to_string()), Some(scene.name.clone()))
                             .with_correlation_id(ctx.correlation_id.clone());
@@ -2221,7 +2266,7 @@ fn run_single_action(
                     .map(|e| e.clone());
                 match snapshot {
                     None => {
-                        warn!(rule = %ctx.rule_name, key, "action: RestoreDeviceState — no capture found for key");
+                        warn!(rule = %ctx.rule_name, key, "Rule '{}' could not restore device state '{key}': nothing was captured under that key in this rule; nothing was sent", ctx.rule_name);
                     }
                     Some(snapshot) => {
                         let device_count = snapshot.len();
@@ -2230,7 +2275,7 @@ fn run_single_action(
                             let device = device_log_name(ctx.state.as_ref(), &device_id).await;
                             let state = JsonValue::Object(attrs.into_iter().collect());
                             if ctx.publish.is_none() {
-                                warn!(rule = %ctx.rule_name, device = %device, "action: RestoreDeviceState — no publish handle");
+                                warn!(rule = %ctx.rule_name, device = %device, "Rule '{}' stopped restoring '{key}' at {device}: homeCore has no MQTT publish connection in this context; no devices were restored from here on", ctx.rule_name);
                                 break;
                             }
                             publish_device_command(
@@ -2311,7 +2356,7 @@ fn run_single_action(
 
                     let state = JsonValue::Object(state_obj);
                     if ctx.publish.is_none() {
-                        warn!(rule = %ctx.rule_name, device = %device, "action: FadeDevice — no publish handle");
+                        warn!(rule = %ctx.rule_name, device = %device, "Rule '{}' stopped fading {device}: homeCore has no MQTT publish connection in this context; the fade ends here", ctx.rule_name);
                         break;
                     }
                     publish_device_command(&ctx, &device_id, state, rule_change(&ctx, "rule"))
@@ -2398,7 +2443,10 @@ async fn execute_script_effect(
                     ph.publish_command(&device_id, serde_json::to_vec(&payload)?)
                         .await?
                 }
-                None => warn!(%device_id, "device command dropped — no publish handle"),
+                None => warn!(
+                    %device_id,
+                    "Script command to {device} was dropped: homeCore has no MQTT publish connection in this context, so the device was not told"
+                ),
             }
         }
 
@@ -2411,12 +2459,12 @@ async fn execute_script_effect(
             match notify {
                 Some(svc) => {
                     if let Err(e) = svc.notify(&channel, &title, &message).await {
-                        warn!(channel, error = %e, "RunScript: notify failed");
+                        warn!(channel, error = %e, "Script could not send notification '{title}' on channel {channel} ({e}); not retried, the script's other effects still apply");
                     }
                 }
                 None => warn!(
                     channel,
-                    "RunScript: notify — no NotificationService configured"
+                    "Script did not send notification '{title}' on channel {channel}: homeCore has no notification service set up in this context; the message was dropped"
                 ),
             }
         }
@@ -2427,7 +2475,7 @@ async fn execute_script_effect(
                 Some(ph) => ph.publish(&topic, payload.into_bytes()).await?,
                 None => warn!(
                     topic,
-                    "RunScript: publish_mqtt — no publish handle, dropped"
+                    "Script did not publish to MQTT topic {topic}: homeCore has no MQTT publish connection in this context; the message was dropped"
                 ),
             }
         }
@@ -2444,15 +2492,17 @@ async fn execute_script_effect(
                 }
                 other => return Err(anyhow!("RunScript: unsupported HTTP method '{other}'")),
             };
+            let shown = crate::calendar_store::url_host(&url);
             match req.timeout(Duration::from_secs(10)).send().await {
                 Ok(resp) if resp.status().is_success() => {
-                    info!(method, url, status = %resp.status(), "RunScript: call_service — OK")
+                    info!(method, host = %shown, status = %resp.status(), "Script call {method} {shown} answered {}", resp.status())
                 }
                 Ok(resp) => {
-                    warn!(method, url, status = %resp.status(), "RunScript: call_service — HTTP error")
+                    warn!(method, host = %shown, status = %resp.status(), "Script call {method} {shown} answered {}; not retried, the script's other effects still apply. Check the URL and body", resp.status())
                 }
                 Err(e) => {
-                    warn!(method, url, error = %e, "RunScript: call_service — request failed")
+                    let e = e.without_url();
+                    warn!(method, host = %shown, error = %e, "Script call {method} {shown} failed ({e}); not retried, the script's other effects still apply")
                 }
             }
         }

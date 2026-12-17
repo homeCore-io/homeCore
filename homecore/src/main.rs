@@ -33,8 +33,18 @@ async fn wait_for_shutdown_signal() {
         let mut term = signal(SignalKind::terminate()).expect("failed to register SIGTERM handler");
         let mut int = signal(SignalKind::interrupt()).expect("failed to register SIGINT handler");
         tokio::select! {
-            _ = term.recv() => { info!("Received SIGTERM — initiating graceful shutdown"); }
-            _ = int.recv()  => { info!("Received SIGINT — initiating graceful shutdown"); }
+            _ = term.recv() => {
+                info!(
+                    "Stopping homeCore: it was asked to (SIGTERM, as Docker or systemd send). \
+                     The API stops taking requests and every plugin is stopped"
+                );
+            }
+            _ = int.recv() => {
+                info!(
+                    "Stopping homeCore: it was interrupted (SIGINT, Ctrl-C). The API stops \
+                     taking requests and every plugin is stopped"
+                );
+            }
         }
     }
     #[cfg(not(unix))]
@@ -42,7 +52,10 @@ async fn wait_for_shutdown_signal() {
         tokio::signal::ctrl_c()
             .await
             .expect("failed to listen for Ctrl-C");
-        info!("Received Ctrl-C — initiating graceful shutdown");
+        info!(
+            "Stopping homeCore: it was interrupted (Ctrl-C). The API stops taking requests and \
+             every plugin is stopped"
+        );
     }
 }
 
@@ -145,12 +158,18 @@ fn centralize_plugin_configs<'a>(
                 if legacy.exists() {
                     match store.import_legacy(id, legacy) {
                         Ok(true) => {
-                            info!(id, "Imported plugin config → central store (one-time)")
+                            info!(
+                                id,
+                                "Copied {id}'s config from {legacy_path} into config/plugins \
+                                 (once); {id} now reads it from there"
+                            )
                         }
                         Ok(false) => {}
                         Err(e) => tracing::warn!(
-                            id, error = %e,
-                            "Config import failed; using legacy path"
+                            id,
+                            error = %e,
+                            "Could not copy {id}'s config from {legacy_path} into config/plugins \
+                             ({e}); {id} keeps reading it from {legacy_path}"
                         ),
                     }
                 }
@@ -246,9 +265,13 @@ fn parse_auth_whitelist(entries: &[String]) -> Vec<IpNet> {
             let net = s
                 .parse::<IpNet>()
                 .or_else(|_| s.parse::<std::net::IpAddr>().map(IpNet::from))
-                .map_err(
-                    |e| tracing::warn!(entry = %s, error = %e, "Invalid whitelist entry — skipping"),
-                )
+                .map_err(|e| {
+                    tracing::warn!(
+                        entry = %s,
+                        error = %e,
+                        "Ignored {s:?} in [auth] whitelist: not an address or CIDR range ({e})"
+                    )
+                })
                 .ok()?;
 
             if net.prefix_len() != net.max_prefix_len() {
@@ -260,10 +283,10 @@ fn parse_auth_whitelist(entries: &[String]) -> Vec<IpNet> {
                 tracing::warn!(
                     entry = %s,
                     addresses = width,
-                    "[auth] whitelist entry covers a range — skipping. A whitelisted \
-                     source gets Admin with no token, so this would grant \
+                    "Ignored {s:?} in [auth] whitelist: it covers a range of {width} addresses. \
+                     A whitelisted source gets Admin with no token, so this would grant \
                      unauthenticated admin to every host in it. List the addresses \
-                     explicitly instead (e.g. \"192.168.1.200\")."
+                     one by one instead (e.g. \"192.168.1.200\")."
                 );
                 return None;
             }
@@ -504,7 +527,14 @@ async fn main() -> Result<()> {
             warn_log.as_ref(),
         )?;
 
-    info!(base = %base_dir.display(), config = %config_path.display(), "homeCore starting");
+    info!(
+        base = %base_dir.display(),
+        config = %config_path.display(),
+        "Starting homeCore {} with settings from {} (data under {})",
+        env!("CARGO_PKG_VERSION"),
+        config_path.display(),
+        base_dir.display()
+    );
 
     // The household's temperature unit, for server-side text. °C if unset.
     if let Some(unit) = config.location.temperature_unit.as_deref() {
@@ -512,7 +542,8 @@ async fn main() -> Result<()> {
             Some(u) => hc_core::household::set_temperature_unit(Some(u)),
             None => warn!(
                 unit,
-                "[location].temperature_unit is not °C or °F; using °C"
+                "Ignored [location] temperature_unit = {unit:?} in homecore.toml: it is not °C or \
+                 °F, so °C is used. Set it to \"°C\" or \"°F\""
             ),
         }
     }
@@ -526,7 +557,9 @@ async fn main() -> Result<()> {
     // it could drift independently from hc-types under per-component SemVer.
     info!(
         core_compat_version = hc_types::PROTOCOL_VERSION,
-        "Core SDK protocol version (heartbeat compat baseline)"
+        "homeCore speaks plugin protocol version {}; plugins' heartbeats are checked against \
+         it",
+        hc_types::PROTOCOL_VERSION
     );
 
     // ── 6. MQTT broker: the embedded one, or `[broker] external_url` ───────
@@ -584,7 +617,8 @@ async fn main() -> Result<()> {
         Some((host, port)) => info!(
             host = %host,
             port,
-            "Using an external MQTT broker; the embedded broker is not started"
+            "Using the external MQTT broker at {host}:{port} set in [broker] external_url; \
+             homeCore's own broker is not started"
         ),
         None => Broker::new(broker_cfg).spawn()?,
     }
@@ -636,24 +670,45 @@ async fn main() -> Result<()> {
         e.target_id = Some("backup".into());
         match outcome {
             Ok(done) => {
-                info!(%done, "Started from a restored backup");
+                info!(
+                    %done,
+                    "Started from a restored backup: the restore staged before this start was \
+                     put in place ({done})"
+                );
                 e.detail = done;
             }
             Err(err) => {
-                tracing::error!(error = %err, "The staged restore was not applied");
+                tracing::error!(
+                    error = %err,
+                    "The restore staged before this start was not applied: {err}. homeCore starts \
+                     with the data it has; the archive was set aside as {} so it is not tried \
+                     again",
+                    hc_api::backup::APPLIED
+                );
                 e.result = hc_state::AuditResult::Error;
                 e.detail = serde_json::json!({ "error": err });
             }
         }
         if let Err(err) = store.record_audit(&e).await {
-            tracing::warn!(error = %err, "could not record the restore in the audit");
+            tracing::warn!(
+                error = %err,
+                "Could not write the audit record of the restore applied at this start: {err}. \
+                 The restore itself is not affected"
+            );
         }
     }
 
     match device_naming::backfill_missing_canonical_names(&store).await {
         Ok(0) => {}
-        Ok(count) => info!(count, "Backfilled missing device canonical names"),
-        Err(e) => tracing::warn!(error = %e, "Failed to backfill device canonical names"),
+        Ok(count) => info!(
+            count,
+            "Gave {count} devices that had none a unique canonical name"
+        ),
+        Err(e) => tracing::warn!(
+            error = %e,
+            "Could not give devices without a canonical name one at start ({e}); those left \
+             have none until it is tried again at the next start"
+        ),
     }
 
     // Rooms get a record, a name and a stable id — once, and before any plugin
@@ -664,9 +719,16 @@ async fn main() -> Result<()> {
         Ok(done) => info!(
             named = done.named,
             recorded = done.recorded,
-            "Gave rooms names and stable ids"
+            "Rooms: gave {} rooms a name and recorded {} with a stable id (once, before any \
+             plugin registers)",
+            done.named,
+            done.recorded
         ),
-        Err(e) => tracing::warn!(error = %e, "Room migration failed"),
+        Err(e) => tracing::warn!(
+            error = %e,
+            "Could not give rooms their records and stable ids at start ({e}); it is tried \
+             again at the next start"
+        ),
     }
 
     // ── 11. Event buses ─────────────────────────────────────────────────────
@@ -765,12 +827,23 @@ async fn main() -> Result<()> {
             info!(
                 count = legacy.len(),
                 dir = %rules_dir.display(),
-                "Migrating rules from redb → TOML files (one-time)"
+                "The rules directory {} is empty but the state database has {} rules; writing \
+                 them out to files there (once)",
+                rules_dir.display(),
+                legacy.len()
             );
             let fs = RuleFileStore::new(&rules_dir);
             for rule in &legacy {
                 if let Err(e) = fs.write_rule(rule) {
-                    tracing::warn!(rule_id = %rule.id, error = %e, "Failed to migrate rule");
+                    tracing::warn!(
+                        rule_id = %rule.id,
+                        error = %e,
+                        "Could not write rule {:?} ({}) out to {} ({e}); it is not loaded from \
+                         a file",
+                        rule.name,
+                        rule.id,
+                        rules_dir.display()
+                    );
                 }
             }
             // Reload from files so the migrated set is canonical.
@@ -779,21 +852,38 @@ async fn main() -> Result<()> {
                 Ok(migrated) => {
                     info!(
                         count = migrated.len(),
-                        "Rules migrated and loaded from files"
+                        "Moved the rules to files in {} and loaded {} of them from there",
+                        rules_dir.display(),
+                        migrated.len()
                     );
                     migrated
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "Migrated rule reload failed; using redb rules");
+                    tracing::warn!(
+                        error = %format!("{e:#}"),
+                        "Wrote the rules out to {} but could not load them back ({e:#}); \
+                         running the {} rules from the state database this time",
+                        rules_dir.display(),
+                        legacy.len()
+                    );
                     legacy
                 }
             }
         } else {
-            info!("No rules found — starting with empty rule set");
+            info!(
+                "No rules in {} or the state database; starting with none",
+                rules_dir.display()
+            );
             vec![]
         }
     } else {
-        info!(count = rules.len(), dir = %rules_dir.display(), "Loaded rules from files");
+        info!(
+            count = rules.len(),
+            dir = %rules_dir.display(),
+            "Loaded {} rules from {}",
+            rules.len(),
+            rules_dir.display()
+        );
         rules
     };
 
@@ -924,7 +1014,12 @@ async fn main() -> Result<()> {
                         let _ = bus_clone.publish(event);
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!("MQTT→bus forwarder lagged by {n}");
+                        tracing::warn!(
+                            missed = n,
+                            "MQTT forwarder: fell behind and dropped {n} MQTT messages before they \
+                             reached homeCore's event bus; device reports and plugin messages \
+                             among them were not handled"
+                        );
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
@@ -947,7 +1042,8 @@ async fn main() -> Result<()> {
         info!(
             channels = count,
             registered = svc.channel_names().len(),
-            "Notification service ready"
+            "Notifications ready: {} of the {count} channels in [notify] were set up",
+            svc.channel_names().len()
         );
         notify_service = Some(svc.clone());
         core = core.with_notify(svc);
@@ -962,7 +1058,12 @@ async fn main() -> Result<()> {
     // ── 14. MQTT event loop ────────────────────────────────────────────────
     tokio::spawn(async move {
         if let Err(e) = mqtt_client.run().await {
-            tracing::error!(error = %e, "MQTT client exited");
+            tracing::error!(
+                error = %e,
+                "homeCore's MQTT client stopped: {e}. It reconnects to the broker by itself, so \
+                 this is a bug; please report it. homeCore no longer hears plugins or devices \
+                 until it is restarted"
+            );
         }
     });
 
@@ -979,7 +1080,11 @@ async fn main() -> Result<()> {
     {
         let removed = managed_plugins.removed_ids();
         if !removed.is_empty() {
-            info!(?removed, "Managed store: suppressing uninstalled plugin(s)");
+            info!(
+                ?removed,
+                "Not starting uninstalled plugins {removed:?}, though homecore.toml may still \
+                 list them"
+            );
         }
     }
     // Every installed plugin can log in to the broker: one whose config has
@@ -995,11 +1100,24 @@ async fn main() -> Result<()> {
         };
         match hc_api::plugin_config_store::ensure_broker_password(&path) {
             Ok(true) => {
-                info!(plugin_id = %rec.id, "Gave the plugin a broker password; its config had none")
+                info!(
+                    plugin_id = %rec.id,
+                    "Gave {} a broker password in {}: its config had none, and the broker \
+                     would refuse it without one",
+                    rec.id,
+                    path.display()
+                )
             }
             Ok(false) => {}
             Err(e) => {
-                warn!(plugin_id = %rec.id, error = %format!("{e:#}"), "Couldn't check the plugin's broker password; it may be refused by the broker")
+                warn!(
+                    plugin_id = %rec.id,
+                    error = %format!("{e:#}"),
+                    "Could not check that {}'s config {} has a broker password ({e:#}); if it \
+                     has none, the broker refuses it. Check the file",
+                    rec.id,
+                    path.display()
+                )
             }
         }
     }
@@ -1062,7 +1180,11 @@ async fn main() -> Result<()> {
                 .await;
                 if let Err(e) = done {
                     // The broker falls back to refreshing on its own thread.
-                    warn!(error = %e, "Broker topic check refresh failed");
+                    warn!(
+                        error = %e,
+                        "Refreshing what each broker login may use failed ({e}); the broker \
+                         refreshes it on its own thread when it next checks a login"
+                    );
                 }
             }
         });
@@ -1101,7 +1223,10 @@ async fn main() -> Result<()> {
             tokio::select! {
                 _ = &mut ready_rx => break,
                 _ = wait_for_shutdown_watch(waiting.clone()) => {
-                    info!("Stopping before the MQTT broker answered");
+                    info!(
+                        "Stopping homeCore as asked, before the MQTT broker at \
+                         {mqtt_host}:{mqtt_port} ever answered; no plugins were started"
+                    );
                     return Ok(());
                 }
                 _ = tokio::time::sleep(std::time::Duration::from_secs(30)), if !said => {
@@ -1128,7 +1253,11 @@ async fn main() -> Result<()> {
             .publish_retained("homecore/system/tz", tz_name.clone().into_bytes())
             .await
         {
-            tracing::warn!(error = %e, "Failed to publish retained homecore/system/tz");
+            tracing::warn!(
+                error = %e,
+                "Could not publish the time zone {tz_name} to homecore/system/tz ({e}); plugins \
+                 log in UTC until homeCore next starts"
+            );
         } else {
             tracing::debug!(tz = %tz_name, "Published retained homecore/system/tz");
         }
@@ -1144,7 +1273,12 @@ async fn main() -> Result<()> {
             .publish_retained(hc_types::location::TOPIC, here.to_payload())
             .await
         {
-            tracing::warn!(error = %e, "Failed to publish retained {}", hc_types::location::TOPIC);
+            tracing::warn!(
+                error = %e,
+                "Could not publish the house's location to {} ({e}); plugins that need it \
+                 (weather for \"home\") don't have it until homeCore next starts",
+                hc_types::location::TOPIC
+            );
         }
 
         // Restore each plugin's durable learned-state as a retained MQTT message
@@ -1157,12 +1291,21 @@ async fn main() -> Result<()> {
                         let bytes = serde_json::to_vec(&doc).unwrap_or_default();
                         let topic = format!("homecore/plugins/{id}/state");
                         if let Err(e) = publish_handle.publish_retained(&topic, bytes).await {
-                            tracing::warn!(plugin_id = %id, error = %e, "Failed to restore retained plugin state");
+                            tracing::warn!(
+                                plugin_id = %id,
+                                error = %e,
+                                "Could not publish {id}'s saved learned state to {topic} ({e}); \
+                                 {id} starts without it this time"
+                            );
                         }
                     }
                 }
             }
-            Err(e) => tracing::warn!(error = %e, "Could not list plugin learned-state at boot"),
+            Err(e) => tracing::warn!(
+                error = %e,
+                "Could not list the plugins' saved learned state at start ({e}); plugins start \
+                 without it this time"
+            ),
         }
 
         // ── Plugin config centralization (Phase 0) ──────────────────────────
@@ -1239,11 +1382,15 @@ async fn main() -> Result<()> {
         }
 
         if config.plugins.is_empty() {
-            info!("No plugins configured");
+            info!("No plugins to start: none are installed or listed in homecore.toml");
         } else {
             let total = config.plugins.len();
             let enabled = config.plugins.iter().filter(|p| p.enabled).count();
-            info!(total, enabled, "Launching plugins via PluginManager");
+            info!(
+                total,
+                enabled,
+                "Starting plugins: {enabled} of {total} are turned on; the rest stay stopped"
+            );
             let processes: Vec<_> = config
                 .plugins
                 .iter()
@@ -1274,7 +1421,11 @@ async fn main() -> Result<()> {
         let sd = shutdown_rx.clone();
         tokio::spawn(async move {
             while let Some(req) = plugin_spawn_rx.recv().await {
-                info!(plugin_id = %req.id, "Activating installed plugin (dynamic spawn)");
+                info!(
+                    plugin_id = %req.id,
+                    "{} was just installed; starting it without a restart",
+                    req.id
+                );
                 plugin_manager::spawn_one(
                     plugin_manager::PluginProcess {
                         id: req.id,
@@ -1358,12 +1509,19 @@ async fn main() -> Result<()> {
 
         if let Some(ref path) = pw_file_path {
             if let Err(e) = write_initial_admin_password(path, &password) {
-                tracing::warn!(path = %path.display(), error = %e,
-                    "Failed to write initial admin password file — \
-                     password is in the log banner below");
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "Could not write the first admin password to {} ({e}); it is only in the \
+                     banner below",
+                    path.display()
+                );
             } else {
-                tracing::info!(path = %path.display(),
-                    "Initial admin password written (delete this file after first login)");
+                tracing::info!(
+                    path = %path.display(),
+                    "Wrote the first admin password to {}; delete the file after signing in",
+                    path.display()
+                );
             }
         }
 
@@ -1386,22 +1544,34 @@ async fn main() -> Result<()> {
         info!(
             count = whitelist.len(),
             entries = %whitelist.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", "),
-            "IP whitelist active — these addresses bypass JWT authentication"
+            "[auth] whitelist: requests from {} get in as Admin with no token",
+            whitelist.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ")
         );
     }
 
     // Parse the separate metrics whitelist — same lenient parser as the auth
     // whitelist (CIDR or bare IP). Empty list means /metrics is unreachable.
-    let metrics_whitelist: Vec<IpNet> = config.metrics.whitelist.iter().filter_map(|s| {
-        s.parse::<IpNet>()
-            .or_else(|_| s.parse::<std::net::IpAddr>().map(IpNet::from))
-            .map_err(|e| tracing::warn!(entry = %s, error = %e, "Invalid metrics whitelist entry — skipping"))
-            .ok()
-    }).collect();
+    let metrics_whitelist: Vec<IpNet> = config
+        .metrics
+        .whitelist
+        .iter()
+        .filter_map(|s| {
+            s.parse::<IpNet>()
+                .or_else(|_| s.parse::<std::net::IpAddr>().map(IpNet::from))
+                .map_err(|e| {
+                    tracing::warn!(
+                        entry = %s,
+                        error = %e,
+                        "Ignored {s:?} in [metrics] whitelist: not an address or CIDR range ({e})"
+                    )
+                })
+                .ok()
+        })
+        .collect();
 
     if metrics_whitelist.is_empty() {
         info!(
-            "/api/v1/metrics is closed to every caller — [metrics].whitelist is not configured. \
+            "/api/v1/metrics is closed to every caller: [metrics] whitelist is not set. \
              This is the default and is deliberate: the endpoint is opened explicitly, never \
              auto-discovered from the host's network. To allow a scraper, set e.g. \
              `[metrics] whitelist = [\"10.0.0.5/32\"]` in homecore.toml and restart."
@@ -1410,7 +1580,8 @@ async fn main() -> Result<()> {
         info!(
             count = metrics_whitelist.len(),
             entries = %metrics_whitelist.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", "),
-            "/api/v1/metrics whitelist active — only these source IPs may scrape"
+            "[metrics] whitelist: only {} may read /api/v1/metrics",
+            metrics_whitelist.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ")
         );
     }
 
@@ -1421,7 +1592,12 @@ async fn main() -> Result<()> {
 
     let group_store = GroupStore::new(groups_path(&rules_dir));
     let groups = group_store.load().unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "Failed to load rule groups — starting with empty group list");
+        tracing::warn!(
+            error = %e,
+            "Could not load the automation groups from {} ({e}); starting with none. The next \
+             change to a group overwrites that file, so fix it first",
+            groups_path(&rules_dir).display()
+        );
         Vec::new()
     });
 
@@ -1565,7 +1741,11 @@ async fn main() -> Result<()> {
     // Enable the plugin registry when `[registry]` has both a url and a pubkey.
     let app_state = match (&config.registry.url, &config.registry.public_key) {
         (Some(url), Some(pk)) if !url.trim().is_empty() && !pk.trim().is_empty() => {
-            info!(url = %url, "Plugin registry enabled");
+            info!(
+                url = %url,
+                "Plugin registry on: plugins are offered from {url}, checked against [registry] \
+                 public_key"
+            );
             app_state.with_registry(std::sync::Arc::new(hc_api::registry::RegistryClient::new(
                 url.clone(),
                 pk.clone(),
@@ -1640,7 +1820,9 @@ async fn main() -> Result<()> {
                 tracing::warn!(
                     mode = %config.auth.admin_uds.mode,
                     error = %e,
-                    "Invalid auth.admin_uds.mode — admin UDS disabled"
+                    "Not opening the admin socket: [auth.admin_uds] mode {:?} is not an octal \
+                     mode like \"0660\" ({e}). Fix it and restart",
+                    config.auth.admin_uds.mode
                 );
                 None
             }
@@ -1661,7 +1843,11 @@ async fn main() -> Result<()> {
                 match store.prune_refresh_tokens().await {
                     Ok(0) => {}
                     Ok(n) => tracing::debug!(pruned = n, "refresh tokens pruned"),
-                    Err(e) => tracing::warn!(error = %e, "refresh token prune failed"),
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "Could not prune used and revoked refresh tokens ({e}); trying again in \
+                         an hour"
+                    ),
                 }
             }
         });
@@ -1680,8 +1866,16 @@ async fn main() -> Result<()> {
                 let cutoff = chrono::Utc::now() - chrono::Duration::days(retention_days);
                 match store.prune_audit_before(cutoff).await {
                     Ok(0) => {}
-                    Ok(n) => tracing::info!(pruned = n, "audit log pruned"),
-                    Err(e) => tracing::warn!(error = %e, "audit prune failed"),
+                    Ok(n) => tracing::info!(
+                        pruned = n,
+                        "Pruned {n} audit records older than {retention_days} days ([auth] \
+                         audit_retention_days)"
+                    ),
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "Could not prune audit records older than {retention_days} days ({e}); \
+                         trying again in 6 hours"
+                    ),
                 }
             }
         });
@@ -1706,9 +1900,18 @@ async fn main() -> Result<()> {
                     match store.prune_history_before(cutoff).await {
                         Ok(0) => {}
                         Ok(n) => {
-                            tracing::info!(pruned = n, retention_days, "device history pruned")
+                            tracing::info!(
+                                pruned = n,
+                                retention_days,
+                                "Pruned {n} device history records older than {retention_days} \
+                                 days ([storage] history_retention_days)"
+                            )
                         }
-                        Err(e) => tracing::warn!(error = %e, "device history prune failed"),
+                        Err(e) => tracing::warn!(
+                            error = %e,
+                            "Could not prune device history older than {retention_days} days \
+                             ({e}); trying again in an hour"
+                        ),
                     }
                 }
             });
@@ -1727,7 +1930,11 @@ async fn main() -> Result<()> {
             loop {
                 tick.tick().await;
                 if let Err(e) = store.flush_seen().await {
-                    warn!(error = %e, "could not save when devices were last heard");
+                    warn!(
+                        error = %e,
+                        "Could not save when devices were last heard ({e}); kept in memory and \
+                         tried again in a minute"
+                    );
                 }
             }
         });
@@ -1742,7 +1949,11 @@ async fn main() -> Result<()> {
             loop {
                 tick.tick().await;
                 if let Err(e) = store.flush_devices().await {
-                    warn!(error = %e, "could not save device state");
+                    warn!(
+                        error = %e,
+                        "Could not save changed device state ({e}); kept in memory and tried \
+                         again in a second"
+                    );
                 }
             }
         });
@@ -1780,7 +1991,9 @@ async fn main() -> Result<()> {
                 Err(_) => {
                     warn!(
                         drain_timeout_secs,
-                        "homeCore shutdown timed out waiting for API task — aborting"
+                        "Stopping homeCore: the API server had not stopped {} s after being \
+                         asked; cutting it off",
+                        drain_timeout_secs + 1
                     );
                     api_task.abort();
                     let _ = api_task.await;
@@ -1794,16 +2007,28 @@ async fn main() -> Result<()> {
         // Each plugin's supervisor began stopping it when shutdown was
         // signalled; exiting before they finish leaves plugins running.
         if !plugin_manager::wait_for_supervisors(plugin_manager::STOP_ALL_WITHIN).await {
-            warn!("Not every plugin had stopped when homeCore exited");
+            warn!(
+                "Not every plugin had stopped within {} s when homeCore exited; check for \
+                 leftover plugin processes (each also stops itself once homeCore is gone)",
+                plugin_manager::STOP_ALL_WITHIN.as_secs()
+            );
         }
     }
     // Saved however the API stopped: device state changed in the last second
     // and "last heard" times live only in memory until flushed.
     if let Err(e) = seen_store.flush_devices().await {
-        warn!(error = %e, "could not save device state");
+        warn!(
+            error = %e,
+            "Could not save device state on the way out ({e}); changes from the last second \
+             are lost"
+        );
     }
     if let Err(e) = seen_store.flush_seen().await {
-        warn!(error = %e, "could not save when devices were last heard");
+        warn!(
+            error = %e,
+            "Could not save when devices were last heard on the way out ({e}); the times since \
+             the last save (up to a minute) are lost"
+        );
     }
     // And the state history still queued for its writer.
     seen_store.flush_history().await;
@@ -1815,11 +2040,13 @@ async fn main() -> Result<()> {
             // Restart=on-failure; ask the supervisor to start it again.
             info!(
                 code = hc_api::RESTART_EXIT_CODE,
-                "homeCore shutdown sequence complete, exiting to be restarted"
+                "homeCore has stopped; exiting with code {} so that systemd or Docker starts \
+                 it again, as asked",
+                hc_api::RESTART_EXIT_CODE
             );
             std::process::exit(hc_api::RESTART_EXIT_CODE);
         }
-        info!("homeCore shutdown sequence complete");
+        info!("homeCore has stopped, as asked");
         std::process::exit(0);
     }
 

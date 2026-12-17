@@ -59,7 +59,9 @@ pub(crate) fn warn_unreadable(what: &str, keys: &[String]) {
         tracing::warn!(
             count = keys.len(),
             keys = %keys.join(", "),
-            "skipping unreadable {what} records"
+            "Leaving out {} {what} records that no longer read: {}. They stay in the state database unchanged but are not loaded or listed",
+            keys.len(),
+            keys.join(", ")
         );
     }
 }
@@ -134,7 +136,12 @@ impl StateStore {
         history_db_path: &str,
         audit_db_path: &str,
     ) -> Result<Self> {
-        info!(%state_db_path, %history_db_path, %audit_db_path, "Opening state store");
+        info!(
+            %state_db_path,
+            %history_db_path,
+            %audit_db_path,
+            "Opening homeCore's databases: state {state_db_path}, history {history_db_path}, audit {audit_db_path}"
+        );
         let state_path = state_db_path.to_string();
         let history_path = history_db_path.to_string();
         let audit_path = audit_db_path.to_string();
@@ -635,7 +642,11 @@ impl StateStore {
             // A device re-added under the same id starts with no battery
             // latch, so a low battery is reported again.
             if let Err(e) = self.forget_battery(device_id).await {
-                tracing::warn!(device_id, error = %e, "could not clear the battery latch");
+                tracing::warn!(
+                    device_id,
+                    error = %e,
+                    "Removed device {device_id}, but could not clear its low battery record: {e}. If a device comes back under this id, a low battery it already reported may not be reported again"
+                );
             }
             self.announce(|| Event::DeviceRemoved {
                 timestamp: chrono::Utc::now(),

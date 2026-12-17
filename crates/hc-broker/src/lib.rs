@@ -82,11 +82,15 @@ async fn check_login(
         watch.deny.refuses(&client_id, peer.map(|p| p.ip()))
     };
     if let Some(entry) = denied {
+        let from = peer.map_or_else(|| "an unknown address".to_string(), |p| p.to_string());
         tracing::warn!(
             %client_id,
             peer = ?peer,
             deny_id = %entry.id,
-            "broker login refused: on the broker's deny list"
+            "Broker refused the login of client {client_id} from {from}: it matches deny list entry {} (until {}). \
+             Its logins are refused until the entry expires or is removed from the broker's deny list",
+            entry.id,
+            entry.expires_at
         );
         if let Some(c) = conn {
             watch
@@ -119,7 +123,12 @@ async fn login_ok(
     // client id when another connects with it, so any login using
     // `internal.core` would push core itself off.
     if fixed.contains_key(&client_id) && client_id != user {
-        tracing::warn!(%client_id, "broker login refused: another login's client id");
+        tracing::warn!(
+            %client_id,
+            "Broker refused a login by user {user} with client id {client_id}: that client id belongs to the \
+             configured login {client_id}, and letting it in would push that client off the broker. \
+             The client must connect with its own client id"
+        );
         return false;
     }
     if let Some(expected) = fixed.get(&user) {
@@ -273,7 +282,11 @@ impl Broker {
                 .iter()
                 .map(|c| (c.client_id.clone(), c.password.clone()))
                 .collect();
-            info!(clients = map.len(), "Broker authentication enabled");
+            info!(
+                clients = map.len(),
+                "Broker logins are checked: {} configured in [[broker.clients]], plus the logins homeCore makes for its plugins; any other login is refused",
+                map.len()
+            );
             Some(map)
         };
 
@@ -346,7 +359,7 @@ impl Broker {
             v5_servers.insert("tcp-v5".to_string(), tcp_v5);
             info!(
                 port = v5_port,
-                "MQTT v5 listener enabled (for Gen2/Gen3 devices)"
+                "Broker also listening for MQTT v5 clients (Gen2/Gen3 devices) on {host}:{v5_port}, as broker.v5_port asks"
             );
         }
 
@@ -371,12 +384,18 @@ impl Broker {
                     connections: connection_settings,
                 };
                 v4_servers.insert("tls".to_string(), tls);
-                info!(port = tls_port, cert = %cert, "TLS listener enabled");
+                info!(
+                    port = tls_port,
+                    cert = %cert,
+                    "Broker also listening for MQTT over TLS on {host}:{tls_port}, with the certificate {cert}"
+                );
             } else {
                 warn!(
                     cert = %cert,
                     key = %key,
-                    "TLS cert/key files not found — TLS listener disabled"
+                    "Broker is not listening for TLS on port {tls_port}: the certificate {cert} or key {key} \
+                     (broker.cert_path, broker.key_path) was not found. Plain MQTT still works; \
+                     fix the paths and restart homeCore to turn TLS on"
                 );
             }
         }
@@ -437,10 +456,11 @@ impl Broker {
         if std::env::var("HC_ALLOW_ANONYMOUS_REMOTE_BROKER").as_deref() == Ok("1") {
             tracing::error!(
                 host = %self.config.host,
-                "Embedded broker accepting anonymous connections on a non-loopback \
-                 address — explicitly allowed via HC_ALLOW_ANONYMOUS_REMOTE_BROKER=1. \
-                 Anyone reachable on this network can publish to any topic. \
-                 This is unsafe outside an isolated VLAN."
+                "Broker is listening on {} with no logins: there is no [[broker.clients]], and \
+                 HC_ALLOW_ANONYMOUS_REMOTE_BROKER=1 allows it. Anyone reachable on this network \
+                 can publish to any topic, device commands included. This is unsafe outside an \
+                 isolated VLAN; add [[broker.clients]] or set broker.host to 127.0.0.1",
+                self.config.host
             );
             return Ok(());
         }
@@ -501,7 +521,10 @@ impl Broker {
     pub fn start(self) -> Result<()> {
         self.validate_safety()?;
         let port = self.config.port;
-        info!(port, "Embedded MQTT broker starting");
+        info!(
+            port,
+            "homeCore's own MQTT broker starting on {}:{port}", self.config.host
+        );
         let mut broker = RumqttdBroker::new(self.build_config());
         broker.start().context("rumqttd broker exited")?;
         Ok(())
@@ -526,13 +549,20 @@ impl Broker {
             .name("hc-broker".into())
             .spawn(move || {
                 if let Err(e) = self.start() {
-                    tracing::error!(error = %e, "Embedded broker exited with error");
+                    tracing::error!(
+                        error = %e,
+                        "homeCore's own MQTT broker on port {port} stopped: {e:#}. homeCore keeps running, \
+                         but plugins and devices cannot connect to it until homeCore is restarted"
+                    );
                 }
             })
             .context("failed to spawn broker thread")?;
         // Brief sleep so the broker is ready before callers try to connect.
         std::thread::sleep(std::time::Duration::from_millis(300));
-        info!(port, "Embedded MQTT broker ready");
+        info!(
+            port,
+            "homeCore's own MQTT broker is up on port {port}; plugins and devices can connect"
+        );
         Ok(())
     }
 }

@@ -59,7 +59,11 @@ async fn main() {
         .unwrap_or_else(|| "config/config.toml".to_string());
 
     if let Err(e) = run(&config_path, mqtt_logs).await {
-        error!(error = %e, "plugin exited with an error");
+        error!(
+            config = %config_path,
+            error = %format!("{e:#}"),
+            "hc-weather stopped: {e:#}. It exits and homeCore starts it again after a pause; if this repeats, check the settings file {config_path} and the broker login"
+        );
         std::process::exit(1);
     }
 }
@@ -147,7 +151,12 @@ impl Shared {
             .publish_state_partial(device_id, &Value::Object(changed))
             .await
         {
-            warn!(device_id, error = %e, "publish failed");
+            warn!(
+                device_id,
+                error = %e,
+                "Could not publish the new weather readings ({}) for {device_id} to homeCore: {e}. They are sent again after the next read",
+                keys.join(", ")
+            );
             // Not published, so not remembered as said: the next read sends
             // these again instead of finding nothing changed.
             if let Some(now) = self.state.lock().expect("state").get_mut(device_id) {
@@ -290,7 +299,13 @@ async fn read(shared: &Shared, place: &Place, source: Source) -> Result<Map<Stri
                     .expect("said")
                     .insert(id.clone(), found.clone());
                 if !found.is_empty() {
-                    info!(device_id = %id, count = found.len(), "weather warnings changed");
+                    info!(
+                        device_id = %id,
+                        count = found.len(),
+                        "Weather warnings for {} ({id}) changed: {} in force now",
+                        place.name,
+                        found.len()
+                    );
                 }
             }
             Ok(alerts::summary(&found))
@@ -336,7 +351,11 @@ impl Shared {
         {
             // What was said stays as it was, so the next failed read tries
             // clearing them again.
-            warn!(device_id, error = %e, "couldn't clear ended warnings");
+            warn!(
+                device_id,
+                error = %e,
+                "Could not clear the weather warnings for {device_id} whose end has passed (the warnings service can't be read): {e}. Tried again after the next failed read"
+            );
             return;
         }
         self.said
@@ -389,7 +408,12 @@ async fn poll(shared: Arc<Shared>, place: Place, source: Source, every: Duration
                         match shared.publisher.publish_availability(&id, true).await {
                             Ok(()) => online = true,
                             Err(e) => {
-                                warn!(device_id = %id, error = %e, "couldn't say the place is online")
+                                warn!(
+                                    device_id = %id,
+                                    error = %e,
+                                    "Read the weather for {} ({id}) but could not mark it online in homeCore: {e}. Tried again after the next read",
+                                    place.name
+                                )
                             }
                         }
                     }
@@ -397,7 +421,16 @@ async fn poll(shared: Arc<Shared>, place: Place, source: Source, every: Duration
             }
             Err(e) => {
                 failed += 1;
-                warn!(device_id = %id, source = source.name(), error = %format!("{e:#}"), "read failed");
+                warn!(
+                    device_id = %id,
+                    source = source.name(),
+                    failed,
+                    error = %format!("{e:#}"),
+                    "Could not read the {} weather for {} ({id}): {e:#}. Trying again in {} s",
+                    source.name(),
+                    place.name,
+                    retry_after(failed, every).as_secs()
+                );
                 shared.note(&place.id, source, Err(format!("{e:#}")));
                 // Warnings already said stay said while the service can't be
                 // asked, but not past their own end.
@@ -412,7 +445,12 @@ async fn poll(shared: Arc<Shared>, place: Place, source: Source, every: Duration
                         match shared.publisher.publish_availability(&id, false).await {
                             Ok(()) => online = false,
                             Err(e) => {
-                                warn!(device_id = %id, error = %e, "couldn't say the place is offline")
+                                warn!(
+                                    device_id = %id,
+                                    error = %e,
+                                    "The weather now for {} ({id}) could not be read twice running, but marking it offline in homeCore failed: {e}. Tried again after the next failed read",
+                                    place.name
+                                )
                             }
                         }
                     }
@@ -512,7 +550,10 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
             tokio::spawn(async move { refuse_command(&p, &device_id).await });
         };
         if let Err(e) = client.run_managed(on_command, mgmt).await {
-            error!(error = %e, "SDK event loop exited");
+            error!(
+                error = %e,
+                "The plugin's connection to homeCore's broker ended: {e}. It reconnects to the broker by itself, so this is a bug; please report it. The plugin exits and homeCore starts it again"
+            );
         }
         // Harmless if it fails: nobody waiting means run() has already ended.
         let _ = done_tx.send(());
@@ -609,7 +650,10 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
     // not retire a device that is fine.
     if places.len() == entries.len() && !entries.is_empty() {
         if let Err(e) = publisher.reconcile_devices(live).await {
-            warn!(error = %e, "reconcile failed");
+            warn!(
+                error = %e,
+                "Could not remove the weather devices of places no longer configured: {e}. They stay until the plugin next starts"
+            );
         }
     }
 
@@ -630,7 +674,9 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
     // An error here is the event loop's task gone without a word (a panic):
     // just as much the end, and said.
     if done_rx.await.is_err() {
-        error!("SDK event loop stopped without saying why");
+        error!(
+            "The plugin's connection to homeCore's broker stopped without an error (its task ended unexpectedly). The plugin exits and homeCore starts it again"
+        );
     }
     Ok(())
 }
@@ -653,7 +699,15 @@ async fn place_later(
         &shared.http,
         &shared.cfg.geocoding_url,
         waits,
-        |err| warn!(place = %e.id, error = %err, "still can't place it"),
+        |err| {
+            warn!(
+                place = %e.id,
+                error = %err,
+                "Still can't find where the place {} ({}) is: {err}. Looked up again later, at most hourly; give its coordinates in the settings to skip the lookup",
+                e.name,
+                e.id
+            )
+        },
     )
     .await;
     let Some((lat, lon, country)) = found else {
@@ -665,7 +719,13 @@ async fn place_later(
         Ok(()) => {
             spawn_timers(&shared, p);
         }
-        Err(err) => warn!(device_id = %p.device_id, error = %err, "couldn't register a place"),
+        Err(err) => warn!(
+            device_id = %p.device_id,
+            error = %err,
+            "Found where {} is, but could not register its device {} with homeCore: {err}. It is not tried again until the plugin restarts",
+            p.name,
+            p.device_id
+        ),
     }
 }
 
@@ -732,7 +792,11 @@ async fn start_place(shared: &Shared, p: &Place) -> Result<()> {
     // Subscribed only to refuse: a command for a place gets an answer
     // instead of waiting for homeCore to give up on it.
     if let Err(e) = publisher.subscribe_commands(&id).await {
-        warn!(device_id = %id, error = %e, "couldn't subscribe to commands; one sent here will time out");
+        warn!(
+            device_id = %id,
+            error = %e,
+            "Could not subscribe to commands for {id}: {e}. A command sent to it is not refused here and times out in homeCore instead"
+        );
     }
     publisher
         .publish_state(&id, &Value::Object(blank.clone()))
@@ -758,7 +822,20 @@ async fn start_place(shared: &Shared, p: &Place) -> Result<()> {
             ..Default::default()
         },
     );
-    info!(device_id = %id, lat = p.latitude, lon = p.longitude, "place");
+    info!(
+        device_id = %id,
+        lat = p.latitude,
+        lon = p.longitude,
+        "Weather place {} registered as {id} at {:.4}, {:.4}; warnings from {}",
+        p.name,
+        p.latitude,
+        p.longitude,
+        match p.alerts {
+            Alerts::Nws => "the US National Weather Service",
+            Alerts::Meteoalarm { .. } => "MeteoAlarm",
+            Alerts::Off => "nowhere (off for this place)",
+        }
+    );
     Ok(())
 }
 
@@ -768,14 +845,18 @@ async fn start_place(shared: &Shared, p: &Place) -> Result<()> {
 async fn refuse_command(publisher: &DevicePublisher, device_id: &str) {
     warn!(
         device_id,
-        "Command for a weather place refused: the weather can't be set"
+        "Refused a command for {device_id}: it is a weather place, which only reports the weather and has nothing to set"
     );
     let refusal = plugin_sdk_rs::CommandResult::failed(
         "read_only",
         "A weather place only reports the weather; there is nothing to set on it.",
     );
     if let Err(e) = publisher.publish_command_result(device_id, &refusal).await {
-        warn!(device_id, error = %e, "couldn't answer a command");
+        warn!(
+            device_id,
+            error = %e,
+            "Could not send the refusal of a command for {device_id}: {e}. homeCore counts it as unconfirmed unless the device's state shows the change"
+        );
     }
 }
 
@@ -841,13 +922,18 @@ async fn follow_house(
         info!(
             lat = here.latitude,
             lon = here.longitude,
-            "homeCore's house location changed; following it"
+            "homeCore's house location is now {:.4}, {:.4} (set or moved); moving the house's weather place there",
+            here.latitude,
+            here.longitude
         );
         let e = house_entry(here);
         let device_id = match locations::device_id(&shared.publisher, &e.id) {
             Ok(id) => id,
             Err(why) => {
-                warn!(error = %why, "the house's place has no device id");
+                warn!(
+                    error = %why,
+                    "homeCore's house location changed, but the house's weather place has no valid device id: {why}. Tried again in a minute"
+                );
                 continue;
             }
         };
@@ -861,7 +947,12 @@ async fn follow_house(
         );
         if let Err(err) = start_place(&shared, &p).await {
             // Tried again on the next look.
-            warn!(device_id = %p.device_id, error = %err, "couldn't start the house's place");
+            warn!(
+                device_id = %p.device_id,
+                error = %err,
+                "Could not register the house's weather place {} at its new location with homeCore: {err}. Tried again in a minute",
+                p.device_id
+            );
             continue;
         }
         shared.notices.clear(NO_HOUSE_LOCATION);

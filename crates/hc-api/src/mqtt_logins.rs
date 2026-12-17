@@ -114,7 +114,13 @@ impl DeviceLogins {
     /// The logins, for checking one: a file that can't be read accepts none.
     fn read(&self) -> File {
         self.read_for_change().unwrap_or_else(|e| {
-            warn!(path = %self.path.display(), error = %format!("{e:#}"), "Device logins can't be read");
+            warn!(
+                path = %self.path.display(),
+                error = %format!("{e:#}"),
+                "Device logins in {} can't be read ({e:#}), so every device login is refused \
+                 until the file can be read; check it",
+                self.path.display()
+            );
             File::default()
         })
     }
@@ -267,7 +273,12 @@ impl DeviceLogins {
             use std::sync::atomic::Ordering;
             if self.checking.fetch_add(1, Ordering::SeqCst) >= CHECKS_AT_ONCE {
                 self.checking.fetch_sub(1, Ordering::SeqCst);
-                warn!(user, "device login refused: too many being checked at once");
+                warn!(
+                    user,
+                    "Refused device login {user}: {CHECKS_AT_ONCE} other device logins are being \
+                     checked at once (each check is a slow password hash); the device can try \
+                     again"
+                );
                 return false;
             }
             let ok = self

@@ -141,7 +141,11 @@ impl EcosystemRouter {
             let ast = match router.rhai_engine.compile(src) {
                 Ok(ast) => ast,
                 Err(e) => {
-                    warn!(file = %file, error = %e, "Rhai transform script does not compile; skipping");
+                    warn!(
+                        file = %file,
+                        error = %e,
+                        "The Rhai transform script {file} does not compile: {e}. It is not loaded, so profiles that use its functions do not translate those messages until it is fixed"
+                    );
                     continue;
                 }
             };
@@ -152,12 +156,18 @@ impl EcosystemRouter {
                             function = f.name,
                             earlier = %earlier,
                             file = %file,
-                            "Rhai function defined in two scripts; using the later one"
+                            "The Rhai function {} is defined in both {earlier} and {file}; using the one in {file}, which loads later",
+                            f.name
                         );
                     }
                 }
             }
-            info!(file = %file, functions = ast.iter_functions().count(), "Loaded Rhai transforms");
+            info!(
+                file = %file,
+                functions = ast.iter_functions().count(),
+                "Loaded {} Rhai transform functions from {file}",
+                ast.iter_functions().count()
+            );
             merged = Some(match merged {
                 Some(m) => m.merge(&ast),
                 None => ast,
@@ -168,8 +178,8 @@ impl EcosystemRouter {
         for name in router.missing_transforms() {
             warn!(
                 transform = %name,
-                "A profile's transform names no function in the loaded .rhai scripts; \
-                 its messages will not be translated"
+                "A profile names the transform {name}, but no loaded .rhai script defines a function {name} with one parameter; \
+                 messages on the topics that use it are not translated until a script defines it"
             );
         }
         router
@@ -822,7 +832,11 @@ fn apply_field_map_cmd(
         let coercion = coerce_map.get(hc_key).or_else(|| coerce_map.get(&eco_key));
         let coerced = if let Some(coercion) = coercion {
             coerce::apply(coercion, v.clone()).unwrap_or_else(|e| {
-                warn!(coercion, error = %e, "Cmd coercion failed; using raw value");
+                warn!(
+                    coercion,
+                    error = %e,
+                    "Could not apply the coercion {coercion} to attribute {hc_key} ({v}) in a command sent as {eco_key}: {e}. Sending the value unchanged"
+                );
                 v.clone()
             })
         } else {

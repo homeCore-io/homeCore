@@ -271,7 +271,7 @@ impl ProfileSet {
                     profiles.push(p);
                 }
                 Err(e) => {
-                    warn!(file = %r.file, error = %e, "Ecosystem profile doesn't load; leaving it out");
+                    warn!(file = %r.file, error = %e, "Ecosystem profile {} in {dir_s} does not load: {e}. It is left out, so messages from its ecosystem are not turned into devices until the file is fixed", r.file);
                     files.push(ProfileFileStatus {
                         file: r.file,
                         name: None,
@@ -296,7 +296,7 @@ impl ProfileSet {
             match DeviceTypeRegistry::from_file(&catalog_path.to_string_lossy()) {
                 Ok(c) => (Some(Arc::new(c)), None),
                 Err(e) => {
-                    warn!(path = %catalog_path.display(), error = %e, "Device type catalog doesn't load");
+                    warn!(path = %catalog_path.display(), error = %e, "Device type catalog {} does not load: {e:#}. homeCore goes on without a catalog until the file is fixed and loaded again", catalog_path.display());
                     (None, Some(format!("{e:#}")))
                 }
             }
@@ -326,7 +326,18 @@ impl ProfileSet {
         info!(
             profiles = loaded_names.len(),
             catalog = loaded.catalog.is_some(),
-            "Ecosystem profiles loaded"
+            "Loaded {} ecosystem profiles from {dir_s}{}{}",
+            loaded_names.len(),
+            if loaded_names.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", loaded_names.join(", "))
+            },
+            if loaded.catalog.is_some() {
+                ", with the device type catalog"
+            } else {
+                ", without a device type catalog"
+            }
         );
         if let (Some(new), Some(old)) = (&loaded.router, &self.snapshot().router) {
             new.learn_from(old);
@@ -531,7 +542,7 @@ impl ProfileSet {
             }
         }
         if !found.is_empty() {
-            info!(count = found.len(), "Zigbee2MQTT says what its devices are");
+            info!(count = found.len(), "Zigbee2MQTT at {base} published its device list; noted the type of {} of its devices as suggestions", found.len());
             self.suggestions.lock().unwrap().extend(found);
         }
     }
@@ -598,7 +609,7 @@ impl ProfileSet {
         load_profile_str(&next).context("the change would make the profile not load")?;
         write_atomic(&path, next.as_bytes()).with_context(|| format!("writing {file}"))?;
         self.clear_types_gone(&text, &next);
-        info!(profile, file = %file, changes = changes.len(), "Profile devices changed");
+        info!(profile, file = %file, changes = changes.len(), "Changed {} device entries in ecosystem profile {profile} ({file}) on request; loading the profiles again", changes.len());
         self.reload_held();
         Ok(())
     }
@@ -657,7 +668,7 @@ impl ProfileSet {
             return Ok(false);
         }
         write_atomic(&path, shipped::DEVICE_TYPES.as_bytes())?;
-        info!(path = %path.display(), "Device type catalog added");
+        info!(path = %path.display(), "Added homeCore's device type catalog as {}, since the profiles folder had none; loading the profiles again", path.display());
         self.reload_held();
         Ok(true)
     }
@@ -796,7 +807,10 @@ impl ProfileSet {
         if !catalog.exists() {
             write_atomic(&catalog, shipped::DEVICE_TYPES.as_bytes())?;
         }
-        info!(file, "Ecosystem profile turned on");
+        info!(
+            file,
+            "Ecosystem profile {file} turned on on request; loading the profiles again"
+        );
         self.reload_held();
         Ok(())
     }
@@ -812,7 +826,7 @@ impl ProfileSet {
             bail!("{file} isn't on");
         }
         std::fs::rename(&path, dir.join(format!("{file}.off")))?;
-        info!(file, "Ecosystem profile turned off");
+        info!(file, "Ecosystem profile {file} turned off on request (kept as {file}.off); loading the profiles again");
         self.reload_held();
         Ok(())
     }
@@ -853,7 +867,10 @@ impl ProfileSet {
         let before = std::fs::read_to_string(&target).unwrap_or_default();
         write_atomic(&target, text.as_bytes())?;
         self.clear_types_gone(&before, text);
-        info!(file, "Ecosystem profile saved");
+        info!(
+            file,
+            "Ecosystem profile {file} saved on request; loading the profiles again"
+        );
         self.reload_held();
         Ok(())
     }
@@ -904,7 +921,8 @@ impl ProfileSet {
         info!(
             file,
             kept = kept.len(),
-            "Profile replaced with homeCore's, devices kept"
+            "Ecosystem profile {file} replaced with the one homeCore ships, on request; its {} device entries were kept. Loading the profiles again",
+            kept.len()
         );
         self.reload_held();
         Ok(())
@@ -925,7 +943,10 @@ impl ProfileSet {
         if !gone {
             bail!("there is no {file}");
         }
-        info!(file, "Ecosystem profile deleted");
+        info!(
+            file,
+            "Ecosystem profile {file} deleted on request; loading the profiles again"
+        );
         self.reload_held();
         Ok(())
     }

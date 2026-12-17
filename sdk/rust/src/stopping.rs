@@ -43,7 +43,10 @@ pub(crate) async fn signal() {
                 }
                 return;
             }
-            Err(e) => warn!(error = %e, "Can't watch for SIGTERM; Ctrl-C only"),
+            Err(e) => warn!(
+                error = %e,
+                "This plugin cannot watch for SIGTERM ({e}), so only Ctrl-C stops it cleanly. When homeCore stops it with SIGTERM it ends at once, without marking its devices offline first"
+            ),
         }
     }
     if tokio::signal::ctrl_c().await.is_err() {
@@ -68,7 +71,7 @@ pub(crate) async fn goodbye(
         {
             warn!(
                 plugin_id = %plugin_id,
-                "The plugin's stop handler took over a second; stopping anyway"
+                "Plugin {plugin_id}'s own stop handler ran past its 1 s limit; marking its devices offline and stopping without waiting for it, as homeCore kills a plugin 2 s after asking it to stop"
             );
         }
     }
@@ -78,7 +81,12 @@ pub(crate) async fn goodbye(
         let topic = match crate::device_topic(id, "availability") {
             Ok(topic) => topic,
             Err(e) => {
-                warn!(plugin_id = %plugin_id, error = %e, "Can't mark the device offline");
+                warn!(
+                    plugin_id = %plugin_id,
+                    device_id = %id,
+                    error = %e,
+                    "Plugin {plugin_id} could not mark device {id} offline while stopping: the id has no device topic ({e}). It keeps its last availability in homeCore until the plugin reports it again"
+                );
                 continue;
             }
         };
@@ -86,7 +94,12 @@ pub(crate) async fn goodbye(
             .publish(&topic, QoS::AtLeastOnce, true, "offline".as_bytes())
             .await
         {
-            warn!(plugin_id = %plugin_id, device_id = %id, error = %e, "Couldn't mark the device offline");
+            warn!(
+                plugin_id = %plugin_id,
+                device_id = %id,
+                error = %e,
+                "Plugin {plugin_id} could not mark device {id} offline while stopping: {e}. Its connection to homeCore's broker is usually no longer running; the device keeps its last availability in homeCore until the plugin reports it again"
+            );
         }
     }
     if let Err(e) = client
@@ -98,11 +111,24 @@ pub(crate) async fn goodbye(
         )
         .await
     {
-        warn!(plugin_id = %plugin_id, error = %e, "Couldn't mark the plugin offline");
+        warn!(
+            plugin_id = %plugin_id,
+            error = %e,
+            "Plugin {plugin_id} could not report itself offline while stopping: {e}. homeCore notices it stopped when its heartbeats stop arriving"
+        );
     }
-    info!(plugin_id = %plugin_id, devices = ids.len(), "Plugin stopping; its devices are offline");
+    info!(
+        plugin_id = %plugin_id,
+        devices = ids.len(),
+        "Plugin {plugin_id} stopping as asked: its {} devices and the plugin itself are marked offline in homeCore before it disconnects",
+        ids.len()
+    );
     if let Err(e) = client.disconnect().await {
-        warn!(plugin_id = %plugin_id, error = %e, "Couldn't disconnect cleanly");
+        warn!(
+            plugin_id = %plugin_id,
+            error = %e,
+            "Plugin {plugin_id} could not disconnect from homeCore's broker cleanly while stopping: {e}. It stops anyway; the broker drops the connection when the process ends"
+        );
     }
 }
 

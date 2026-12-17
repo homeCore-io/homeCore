@@ -183,7 +183,12 @@ impl DeviceStore {
             .filter_map(|s| match serde_json::to_string(&**s) {
                 Ok(json) => Some((s.device_id.as_str(), json)),
                 Err(e) => {
-                    tracing::warn!(device_id = %s.device_id, error = %e, "device state not saved: it can't be serialised");
+                    tracing::warn!(
+                        device_id = %s.device_id,
+                        error = %e,
+                        "Did not save the state of device {} to the state database: it cannot be turned into JSON ({e}). The other devices are saved; this one keeps its last saved state after a restart",
+                        s.device_id
+                    );
                     None
                 }
             })
@@ -381,10 +386,15 @@ impl DeviceStore {
         let table = read_txn.open_table(FORGOTTEN)?;
         let mut out = Vec::new();
         for row in table.iter()? {
-            let (_, v) = row?;
+            let (key, v) = row?;
             match serde_json::from_str::<ForgottenDevice>(v.value()) {
                 Ok(f) => out.push(f),
-                Err(e) => tracing::warn!(error = %e, "skipping an unreadable removed device"),
+                Err(e) => tracing::warn!(
+                    key = key.value(),
+                    error = %e,
+                    "Leaving out removed device {} from the list of removed devices: its stored record does not read ({e}). It stays in the state database unchanged",
+                    key.value()
+                ),
             }
         }
         out.sort_by_key(|f| std::cmp::Reverse(f.removed_at));

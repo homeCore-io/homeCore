@@ -32,7 +32,10 @@ async fn main() -> Result<()> {
         .await?;
     let mgmt = hc_captest::register_actions(mgmt);
 
-    info!(plugin_id = hc_captest::PLUGIN_ID, "hc-captest ready");
+    info!(
+        plugin_id = hc_captest::PLUGIN_ID,
+        "hc-captest is connected to homeCore's broker and its test actions are registered; waiting for commands"
+    );
     client
         .run_managed(|_device_id, _payload| { /* no device commands */ }, mgmt)
         .await

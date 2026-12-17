@@ -79,11 +79,21 @@ impl RuleFileStore {
         {
             Ok(Ok(names)) => names,
             Ok(Err(e)) => {
-                tracing::warn!(device_id, error = %e, "rules naming a removed device were not updated");
+                tracing::warn!(
+                    device_id,
+                    error = %format!("{e:#}"),
+                    "Rules naming removed device {device_id} were not turned off: rewriting the \
+                     rule files failed ({e:#}). They keep its id; check the rules directory"
+                );
                 Vec::new()
             }
             Err(e) => {
-                tracing::warn!(device_id, error = %e, "rules naming a removed device were not updated");
+                tracing::warn!(
+                    device_id,
+                    error = %e,
+                    "Rules naming removed device {device_id} were not turned off: the task \
+                     rewriting the rule files failed ({e}). They keep its id"
+                );
                 Vec::new()
             }
         };
@@ -110,7 +120,9 @@ impl RuleFileStore {
                                 // Rules naming it by name may then be missed.
                                 tracing::warn!(
                                     device = %device_id, error = %e,
-                                    "Rules following a removed device: couldn't read the devices"
+                                    "Device {device_id} was removed but the device list can't be \
+                                     read ({e}), so rules naming it by name (not id) may be missed \
+                                     and stay on"
                                 );
                                 Vec::new()
                             }
@@ -123,15 +135,17 @@ impl RuleFileStore {
                             tracing::warn!(
                                 device_id = %device_id,
                                 rules = ?off,
-                                "Automations turned off: they used a device that was removed"
+                                "Turned off automations {off:?}: they used device {device_id}, \
+                                 which was removed. Point them at another device to turn them on"
                             );
                         }
                     }
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         tracing::warn!(
-                            "rules: missed {n} events; a rule naming a device removed meanwhile \
-                             is held off when it is next loaded, but keeps the device's id"
+                            "Rules: fell behind the event bus and missed {n} events; a rule \
+                             naming a device removed meanwhile is not rewritten now, and is held \
+                             off when it is next loaded but keeps the device's id"
                         );
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -391,7 +405,9 @@ pub fn nullify_device_refs(
                 rule_name = %rule.name,
                 rule_id   = %rule.id,
                 device_id = %device_id,
-                "Rule disabled: references deleted device"
+                "Turned off rule {:?} ({}): it references device {device_id}, which was deleted",
+                rule.name,
+                rule.id
             );
             affected.push(rule.name.clone());
         }
@@ -497,7 +513,13 @@ fn repoint_many(
                 rule.error = None;
                 rule.enabled = true;
             }
-            tracing::info!(rule_name = %rule.name, from, to, "Rule repointed");
+            tracing::info!(
+                rule_name = %rule.name,
+                from,
+                to,
+                "Rule {:?} now uses device {to} in place of {from}",
+                rule.name
+            );
             hit = true;
         }
         if !hit {

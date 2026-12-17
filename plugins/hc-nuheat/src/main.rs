@@ -62,13 +62,23 @@ async fn main() {
     let cfg = match Config::load(&config_path) {
         Ok(c) => c,
         Err(e) => {
-            error!(error = %e, path = %config_path, "Failed to load config");
+            error!(
+                error = %e,
+                path = %config_path,
+                "Could not read the settings file {config_path}: {e}. hc-nuheat stops; fix the file and homeCore starts it again"
+            );
             std::process::exit(1);
         }
     };
 
     for attempt in 1..=MAX_ATTEMPTS {
-        info!(attempt, max = MAX_ATTEMPTS, "Starting hc-nuheat plugin");
+        info!(
+            attempt,
+            max = MAX_ATTEMPTS,
+            "Starting hc-nuheat, connecting to homeCore's broker at {}:{} (attempt {attempt} of {MAX_ATTEMPTS})",
+            cfg.homecore.broker_host,
+            cfg.homecore.broker_port
+        );
         match try_start(
             &cfg,
             &config_path,
@@ -79,11 +89,22 @@ async fn main() {
         {
             Ok(()) => return,
             Err(e) if attempt < MAX_ATTEMPTS => {
-                error!(error = %e, attempt, "Startup failed; retrying in {RETRY_DELAY_SECS} s");
+                error!(
+                    error = %e,
+                    attempt,
+                    "hc-nuheat could not start (connecting to homeCore's broker at {}:{} or setting up the NuHeat client): {e}. Trying again in {RETRY_DELAY_SECS} s (attempt {attempt} of {MAX_ATTEMPTS})",
+                    cfg.homecore.broker_host,
+                    cfg.homecore.broker_port
+                );
                 tokio::time::sleep(Duration::from_secs(RETRY_DELAY_SECS)).await;
             }
             Err(e) => {
-                error!(error = %e, "Startup failed after {MAX_ATTEMPTS} attempts; exiting");
+                error!(
+                    error = %e,
+                    "hc-nuheat could not start after {MAX_ATTEMPTS} attempts (connecting to homeCore's broker at {}:{} or setting up the NuHeat client): {e}. It exits; homeCore starts it again after a back-off",
+                    cfg.homecore.broker_host,
+                    cfg.homecore.broker_port
+                );
                 std::process::exit(1);
             }
         }
@@ -270,7 +291,10 @@ async fn try_start(
             )
             .await
         {
-            error!(error = %e, "SDK event loop exited");
+            error!(
+                error = %e,
+                "The connection to homeCore's broker ended (the SDK event loop stopped): {e}. It reconnects to the broker by itself, so this is a bug; please report it. hc-nuheat exits so homeCore can start it again"
+            );
         }
         // Dropping `cmd_tx` closes the command loop below, so the process exits
         // and core restarts it — rather than sitting there looking healthy with

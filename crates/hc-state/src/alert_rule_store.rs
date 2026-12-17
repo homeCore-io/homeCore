@@ -40,11 +40,16 @@ impl AlertRuleStore {
         let table = read_txn.open_table(ALERT_RULES)?;
         let mut out = Vec::new();
         for row in table.iter()? {
-            let (_, value) = row?;
+            let (key, value) = row?;
             match serde_json::from_str::<AlertRule>(value.value()) {
                 Ok(rule) => out.push(rule),
                 // One unreadable row must not hide every other rule.
-                Err(e) => tracing::warn!(error = %e, "skipping an unreadable alert rule"),
+                Err(e) => tracing::warn!(
+                    key = key.value(),
+                    error = %e,
+                    "Leaving out alert rule {} from the list: its stored record does not read ({e}). It stays in the state database unchanged and is not used while it does not read",
+                    key.value()
+                ),
             }
         }
         out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
@@ -92,10 +97,15 @@ impl AlertRuleStore {
         let table = read_txn.open_table(ALERT_IGNORES)?;
         let mut out = Vec::new();
         for row in table.iter()? {
-            let (_, value) = row?;
+            let (key, value) = row?;
             match serde_json::from_str::<AlertIgnore>(value.value()) {
                 Ok(i) => out.push(i),
-                Err(e) => tracing::warn!(error = %e, "skipping an unreadable alert ignore"),
+                Err(e) => tracing::warn!(
+                    key = key.value(),
+                    error = %e,
+                    "Leaving out ignored alert {} from the list: its stored record does not read ({e}). It stays in the state database unchanged and is not applied while it does not read",
+                    key.value()
+                ),
             }
         }
         out.sort_by(|a, b| {
@@ -136,10 +146,15 @@ impl AlertRuleStore {
         let table = read_txn.open_table(ALERT_TOPICS)?;
         let mut out = Vec::new();
         for row in table.iter()? {
-            let (_, value) = row?;
+            let (key, value) = row?;
             match serde_json::from_str::<AlertTopicSetting>(value.value()) {
                 Ok(t) => out.push(t),
-                Err(e) => tracing::warn!(error = %e, "skipping an unreadable alert topic setting"),
+                Err(e) => tracing::warn!(
+                    key = key.value(),
+                    error = %e,
+                    "Leaving out the alert topic setting {} from the list: its stored record does not read ({e}). It stays in the state database unchanged; the plugin's defaults apply to that topic meanwhile",
+                    key.value()
+                ),
             }
         }
         Ok(out)

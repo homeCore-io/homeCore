@@ -235,8 +235,12 @@ impl DeviceTrackerInner {
                     if !foreign.is_empty() {
                         warn!(
                             path = %path.display(), ids = ?foreign,
-                            "Dropping ids without an instance from the published-device \
-                             snapshot: they have no topics and can't be reconciled"
+                            "Dropping {} ids without an instance (written by homeCore before 0.3) from the plugin's \
+                             list of published devices {}: {}. They have no topics, so they cannot be checked \
+                             against the plugin's devices; the file is written again without them",
+                            foreign.len(),
+                            path.display(),
+                            foreign.join(", ")
                         );
                         self.persist_path = Some(path);
                         self.save();
@@ -245,8 +249,10 @@ impl DeviceTrackerInner {
                 }
                 Err(e) => warn!(
                     path = %path.display(), error = %e,
-                    "Published-device snapshot is corrupt — devices registered in \
-                     earlier runs cannot be reconciled and will linger in homeCore"
+                    "The plugin's list of published devices {} is not valid JSON ({e}), so devices \
+                     registered in earlier runs that are gone now are not removed from homeCore. \
+                     Remove such devices in homeCore by hand; the list is written again as devices register",
+                    path.display()
                 ),
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -254,8 +260,10 @@ impl DeviceTrackerInner {
             }
             Err(e) => warn!(
                 path = %path.display(), error = %e,
-                "Cannot read published-device snapshot — devices registered in earlier \
-                 runs cannot be reconciled and will linger in homeCore"
+                "Could not read the plugin's list of published devices {} ({e}), so devices \
+                 registered in earlier runs that are gone now are not removed from homeCore. \
+                 Remove such devices in homeCore by hand",
+                path.display()
             ),
         }
         self.persist_path = Some(path);
@@ -290,7 +298,13 @@ impl DeviceTrackerInner {
         sorted.sort();
         if let Ok(body) = serde_json::to_vec_pretty(&sorted) {
             if let Err(e) = std::fs::write(p, body) {
-                warn!(path = %p.display(), error = %e, "device tracker persistence write failed");
+                warn!(
+                    path = %p.display(),
+                    error = %e,
+                    "Could not save the plugin's list of published devices to {}: {e}. After a restart, \
+                     devices that went away meanwhile may not be removed from homeCore",
+                    p.display()
+                );
             }
         }
     }
@@ -982,10 +996,21 @@ impl DevicePublisher {
             match self.unregister_device(&self.plugin_id, id).await {
                 Ok(()) => {
                     unregistered.push(id.clone());
-                    info!(plugin_id = %self.plugin_id, device_id = %id, "Unregistered stale device");
+                    info!(
+                        plugin_id = %self.plugin_id,
+                        device_id = %id,
+                        "Plugin {} removed device {id} from homeCore: it was registered before but its system no longer reports it",
+                        self.plugin_id
+                    );
                 }
                 Err(e) => {
-                    warn!(plugin_id = %self.plugin_id, device_id = %id, error = %e, "Failed to unregister stale device");
+                    warn!(
+                        plugin_id = %self.plugin_id,
+                        device_id = %id,
+                        error = %e,
+                        "Plugin {} could not remove device {id} from homeCore, though its system no longer reports it: {e:#}. It stays in the plugin's list and is tried again at the next check",
+                        self.plugin_id
+                    );
                 }
             }
         }
@@ -1362,7 +1387,13 @@ impl ManagementHandle {
     pub fn with_files_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
         let dir = dir.into();
         if let Err(e) = std::fs::create_dir_all(&dir) {
-            tracing::warn!(dir = %dir.display(), error = %e, "The plugin's files folder can't be made");
+            tracing::warn!(
+                dir = %dir.display(),
+                error = %e,
+                "Plugin {} could not make its files folder {}: {e}. Its pictures and other files cannot be saved or served until the folder can be made",
+                self.plugin_id,
+                dir.display()
+            );
         }
         self.files_dir = Some(dir);
         self
@@ -1444,11 +1475,24 @@ impl ManagementHandle {
         let dir = dir.into();
         match ui::load(&dir, version) {
             Ok(u) => {
-                tracing::info!(dir = %dir.display(), build = %u.build, "Serving the plugin's own UI");
+                tracing::info!(
+                    dir = %dir.display(),
+                    build = %u.build,
+                    "Plugin {} offers its own screens to the app from {} (build {})",
+                    self.plugin_id,
+                    dir.display(),
+                    u.build
+                );
                 self.ui = Some(u);
                 self.ui_dir = Some(dir);
             }
-            Err(e) => tracing::warn!(dir = %dir.display(), error = %e, "No plugin UI offered"),
+            Err(e) => tracing::warn!(
+                dir = %dir.display(),
+                error = %e,
+                "Plugin {} offers no screens of its own: its UI folder {} could not be used ({e:#}). The app shows its generic screens for this plugin",
+                self.plugin_id,
+                dir.display()
+            ),
         }
         self
     }
@@ -1704,7 +1748,13 @@ impl PluginClient {
         let mut network = rumqttc::NetworkOptions::new();
         network.set_tcp_nodelay(true);
         eventloop.set_network_options(network);
-        info!(plugin_id = %config.plugin_id, "Plugin connecting");
+        info!(
+            plugin_id = %config.plugin_id,
+            "Plugin {} will connect to homeCore's broker at {}:{} when its event loop runs",
+            config.plugin_id,
+            config.broker_host,
+            config.broker_port
+        );
         Ok(Self {
             client,
             eventloop,
@@ -1739,7 +1789,10 @@ impl PluginClient {
         let mut network = rumqttc::NetworkOptions::new();
         network.set_tcp_nodelay(true);
         eventloop.set_network_options(network);
-        info!(plugin_id = %plugin_id, "Plugin connecting");
+        info!(
+            plugin_id = %plugin_id,
+            "Plugin {plugin_id} will connect to the broker at {host}:{port}, with its own MQTT options, when its event loop runs"
+        );
         Ok(Self {
             client,
             eventloop,
@@ -2043,7 +2096,10 @@ impl PluginClient {
         self.device_publisher()
             .register_device_detailed(device_id, name, device_type, area, capabilities, hardware)
             .await?;
-        info!(device_id, "Device registered");
+        info!(
+            device_id,
+            "Plugin {} registered device {device_id} ({name}) with homeCore", self.config.plugin_id
+        );
         Ok(())
     }
 
@@ -2093,7 +2149,11 @@ impl PluginClient {
         self.device_publisher()
             .unregister_device(&self.config.plugin_id, device_id)
             .await?;
-        info!(device_id, "Device unregistered");
+        info!(
+            device_id,
+            "Plugin {} removed device {device_id} from homeCore (unregistered)",
+            self.config.plugin_id
+        );
         Ok(())
     }
 
@@ -2177,7 +2237,11 @@ impl PluginClient {
             interval_secs,
         );
 
-        info!(plugin_id = %self.config.plugin_id, "Management protocol enabled (heartbeat every {interval_secs}s)");
+        info!(
+            plugin_id = %self.config.plugin_id,
+            "Plugin {} answers homeCore's management commands and sends a heartbeat every {interval_secs}s",
+            self.config.plugin_id
+        );
         Ok(ManagementHandle {
             plugin_id: self.config.plugin_id.clone(),
             config_path,
@@ -2365,7 +2429,10 @@ impl PluginClient {
         let notices = self.notices();
         let telemetry = Arc::clone(&self.telemetry);
         let held_alerts = Arc::clone(&self.alerts);
-        info!(plugin_id = %plugin_id, "Plugin event loop starting");
+        info!(
+            plugin_id = %plugin_id,
+            "Plugin {plugin_id} starting its event loop: connecting to the broker and handling its messages"
+        );
         // Asked to stop: say goodbye on a task of its own (it goes through the
         // request queue only this loop drains), keep the loop running until
         // the DISCONNECT is out, then exit.
@@ -2388,7 +2455,10 @@ impl PluginClient {
                 _ = tokio::time::sleep_until(stop_by.unwrap_or_else(tokio::time::Instant::now)),
                     if stop_by.is_some() =>
                 {
-                    warn!(plugin_id = %plugin_id, "Couldn't finish saying goodbye in time; stopping");
+                    warn!(
+                        plugin_id = %plugin_id,
+                        "Plugin {plugin_id} could not finish marking its devices offline and disconnecting within 1.8 s of being asked to stop; exiting anyway, as homeCore kills it at 2 s. Devices not yet marked keep their last availability"
+                    );
                     std::process::exit(0);
                 }
             };
@@ -2397,15 +2467,18 @@ impl PluginClient {
                     // One more turn so the write is flushed, then go.
                     let _ = tokio::time::timeout(Duration::from_millis(100), self.eventloop.poll())
                         .await;
-                    info!(plugin_id = %plugin_id, "Plugin stopped");
+                    info!(
+                        plugin_id = %plugin_id,
+                        "Plugin {plugin_id} stopped as asked, after marking its devices offline and disconnecting from the broker"
+                    );
                     std::process::exit(0);
                 }
             }
             // Which subscription each broker answer is for, and any refused.
-            telemetry.on_subscriptions(&event, &self.eventloop.pending, &notices);
+            telemetry.on_subscriptions(&plugin_id, &event, &self.eventloop.pending, &notices);
             match event {
                 Ok(rumqttc::Event::Incoming(Packet::ConnAck(_))) => {
-                    info!("Plugin connected to broker");
+                    info!(plugin_id = %plugin_id, "{plugin_id} connected to homeCore's broker");
                     telemetry.on_connack(std::time::Instant::now(), &notices);
                     // On a task of its own, not here: everything below goes
                     // through the client's request queue (64), which only this
@@ -2415,6 +2488,7 @@ impl PluginClient {
                     // the queue and the loop waits on itself for ever — no
                     // message is read again (hc-thermostat, every core restart).
                     tokio::spawn(on_connect(
+                        plugin_id.clone(),
                         self.client.clone(),
                         Arc::clone(&telemetry),
                         Arc::clone(&subs),
@@ -2442,7 +2516,12 @@ impl PluginClient {
                             "cmd" => match serde_json::from_slice::<Value>(&p.payload) {
                                 Ok(cmd) => on_command(device_id, cmd),
                                 Err(e) => {
-                                    warn!(topic = %p.topic, error = %e, "Non-JSON cmd payload")
+                                    warn!(
+                                        topic = %p.topic,
+                                        error = %e,
+                                        "Plugin {plugin_id} ignored a command for device {device_id} on {}: the payload is not JSON ({e}). The device was not told anything; whoever sent it must send a JSON object",
+                                        p.topic
+                                    )
                                 }
                             },
                             // Another device's, for a plugin that subscribed
@@ -2485,7 +2564,13 @@ impl PluginClient {
                                     debug!(topic = %p.topic, "State cleared: the device is gone")
                                 }
                                 Err(e) => {
-                                    warn!(topic = %p.topic, error = %e, kind = dt.kind, "Non-JSON state payload")
+                                    warn!(
+                                        topic = %p.topic,
+                                        error = %e,
+                                        kind = dt.kind,
+                                        "Plugin {plugin_id} ignored a state message for device {device_id} on {}: the payload is not JSON ({e}). The plugin's state handler is not told of it",
+                                        p.topic
+                                    )
                                 }
                             },
                             _ => {}
@@ -2522,7 +2607,12 @@ impl PluginClient {
                                     match serde_json::from_slice::<Value>(&p.payload) {
                                         Ok(doc) => handler(doc),
                                         Err(e) => {
-                                            warn!(topic = %p.topic, error = %e, "Non-JSON plugin state payload")
+                                            warn!(
+                                                topic = %p.topic,
+                                                error = %e,
+                                                "Plugin {plugin_id} ignored its saved learned state on {}: it is not JSON ({e}). The plugin starts without it; homeCore keeps the document until the plugin saves a new one",
+                                                p.topic
+                                            )
                                         }
                                     }
                                 }
@@ -2542,7 +2632,12 @@ impl PluginClient {
                             let cmd = match serde_json::from_slice::<Value>(&p.payload) {
                                 Ok(cmd) => cmd,
                                 Err(e) => {
-                                    warn!(topic = %p.topic, error = %e, "Non-JSON management command; not answered");
+                                    warn!(
+                                        topic = %p.topic,
+                                        error = %e,
+                                        "Plugin {plugin_id} did not answer a management command on {}: the payload is not JSON ({e}). Whoever sent it gets no answer, so its request times out",
+                                        p.topic
+                                    );
                                     continue;
                                 }
                             };
@@ -2565,7 +2660,12 @@ impl PluginClient {
                                     )
                                     .await
                                 {
-                                    warn!(topic = %resp_topic, error = %e, "Couldn't send a management command's answer");
+                                    warn!(
+                                        topic = %resp_topic,
+                                        error = %e,
+                                        "Plugin {} could not send its answer to a management command on {resp_topic}: {e}. Its connection to homeCore's broker is usually no longer running; homeCore's request times out without the answer",
+                                        mgmt.plugin_id
+                                    );
                                 }
                             });
                         }
@@ -2579,7 +2679,10 @@ impl PluginClient {
                     tokio::select! {
                         _ = tokio::time::sleep(wait) => {}
                         _ = &mut stop_signal, if stop_by.is_none() => {
-                            info!(plugin_id = %plugin_id, "Plugin stopped");
+                            info!(
+                                plugin_id = %plugin_id,
+                                "Plugin {plugin_id} stopped as asked while not connected to the broker, so its devices could not be marked offline"
+                            );
                             std::process::exit(0);
                         }
                     }
@@ -2601,12 +2704,22 @@ pub(crate) fn apply_house_topic(p: &rumqttc::Publish) -> bool {
                 match hc_time::parse_iana(trimmed) {
                     Ok(tz) => {
                         hc_time::init(tz);
-                        info!(tz = trimmed, "Applied TZ from homecore/system/tz");
+                        info!(
+                            tz = trimmed,
+                            "Using the house's time zone {trimmed}, as homeCore set on homecore/system/tz; log times and schedules follow it"
+                        );
                     }
-                    Err(e) => warn!(payload = trimmed, error = %e, "Bad TZ in homecore/system/tz"),
+                    Err(e) => warn!(
+                        payload = trimmed,
+                        error = %e,
+                        "Ignoring the time zone {trimmed:?} on homecore/system/tz: it is not a known IANA zone ({e}). Keeping the time zone in use; set a valid one in homeCore"
+                    ),
                 }
             }
-            Err(e) => warn!(error = %e, "Non-UTF8 homecore/system/tz payload"),
+            Err(e) => warn!(
+                error = %e,
+                "Ignoring the message on homecore/system/tz: it is not UTF-8 text ({e}). Keeping the time zone in use"
+            ),
         }
         return true;
     }
@@ -2614,7 +2727,10 @@ pub(crate) fn apply_house_topic(p: &rumqttc::Publish) -> bool {
     if p.topic == hc_types::location::TOPIC {
         match HouseLocation::from_payload(&p.payload) {
             Some(here) => set_house_location(here),
-            None => warn!("Bad position in {}", hc_types::location::TOPIC),
+            None => warn!(
+                "Ignoring the house location on {}: it is not a readable position. Keeping the location in use, if any; set the house's position in homeCore",
+                hc_types::location::TOPIC
+            ),
         }
         return true;
     }
@@ -2630,6 +2746,7 @@ pub(crate) fn apply_house_topic(p: &rumqttc::Publish) -> bool {
 /// On a task of its own, never in the event loop: all of it goes through the
 /// client's request queue, which only the loop drains.
 pub(crate) async fn on_connect(
+    plugin_id: String,
     client: AsyncClient,
     tele: Arc<telemetry::Telemetry>,
     subs: SubscriptionTracker,
@@ -2644,7 +2761,10 @@ pub(crate) async fn on_connect(
         .subscribe(&client, "homecore/system/tz", QoS::AtMostOnce)
         .await
     {
-        warn!(error = %e, "Failed to subscribe homecore/system/tz");
+        warn!(
+            error = %e,
+            "Plugin {plugin_id} could not subscribe to homecore/system/tz after connecting: {e}. It keeps the time zone it has; its connection to the broker is usually no longer running, and the next connect tries again"
+        );
     }
     // Where the house is (retained), for `house_location`.
     if let Err(e) = tele
@@ -2652,7 +2772,11 @@ pub(crate) async fn on_connect(
         .subscribe(&client, hc_types::location::TOPIC, QoS::AtMostOnce)
         .await
     {
-        warn!(error = %e, "Failed to subscribe {}", hc_types::location::TOPIC);
+        warn!(
+            error = %e,
+            "Plugin {plugin_id} could not subscribe to {} after connecting: {e}. It keeps the house location it has; its connection to the broker is usually no longer running, and the next connect tries again",
+            hc_types::location::TOPIC
+        );
     }
     // Re-subscribe to all tracked topics on every (re)connect.
     // With clean_session=true, subscriptions are lost on reconnect.
@@ -2663,13 +2787,17 @@ pub(crate) async fn on_connect(
             .subscribe(&client, topic.as_str(), QoS::AtLeastOnce)
             .await
         {
-            error!(topic, error = %e, "Failed to re-subscribe on reconnect");
+            error!(
+                topic,
+                error = %e,
+                "Plugin {plugin_id} could not subscribe again to {topic} after connecting: {e}. Nothing on that topic reaches the plugin; its connection to the broker is usually no longer running, and the next connect tries again"
+            );
         }
     }
     if !topics.is_empty() {
         info!(
             count = topics.len(),
-            "Re-subscribed to {} topics",
+            "Subscribed again to {} topics after connecting to homeCore's broker, so commands and settings reach this plugin",
             topics.len()
         );
     }
@@ -2685,29 +2813,39 @@ pub(crate) async fn on_connect(
             .publish(&topic, QoS::AtLeastOnce, true, payload)
             .await
         {
-            warn!(topic, error = %e, "Failed to republish alerts on reconnect");
+            warn!(
+                topic,
+                error = %e,
+                "Plugin {plugin_id} could not publish its alerts on {topic} again after connecting: {e}. A homeCore that restarted does not show them until the next connect or the next change"
+            );
         }
     }
     // The capability manifest, retained so a core that starts later sees it.
-    if let Some((plugin_id, manifest)) = manifest {
-        let topic = format!("homecore/plugins/{plugin_id}/capabilities");
+    if let Some((manifest_id, manifest)) = manifest {
+        let topic = format!("homecore/plugins/{manifest_id}/capabilities");
         let bytes = serde_json::to_vec(&manifest).unwrap_or_default();
         if check_fits(&topic, bytes.len()).is_err() {
             // Said, naming the topic. Sending it would cost the
             // connection, on every reconnect.
         } else if let Err(e) = client.publish(&topic, QoS::AtLeastOnce, true, bytes).await {
-            warn!(error = %e, "Failed to publish capabilities");
+            warn!(
+                error = %e,
+                "Plugin {manifest_id} could not publish its capabilities on {topic} after connecting: {e}. homeCore keeps the ones it had, if any, until the next connect"
+            );
         }
     }
     // Learned state: subscribe to the retained doc core owns.
-    if let Some(plugin_id) = learned_state_of {
-        let topic = format!("homecore/plugins/{plugin_id}/state");
+    if let Some(state_id) = learned_state_of {
+        let topic = format!("homecore/plugins/{state_id}/state");
         if let Err(e) = tele
             .subscriptions
             .subscribe(&client, &topic, QoS::AtLeastOnce)
             .await
         {
-            warn!(error = %e, "Failed to subscribe plugin state");
+            warn!(
+                error = %e,
+                "Plugin {state_id} could not subscribe to its learned state on {topic} after connecting: {e}. Its state handler gets no saved state until the next connect"
+            );
         }
     }
 }
@@ -2761,7 +2899,9 @@ pub(crate) fn manifest_of(
     let manifest =
         build_capability_manifest(caps, config_schema, config_descriptor, alert_kinds, ui);
     if manifest.is_null() {
-        warn!("Failed to serialise capabilities");
+        warn!(
+            "Plugin {plugin_id}'s capability manifest could not be turned into JSON, so it is not published: homeCore does not see its actions, settings form or screens. The plugin's declared capabilities need a fix"
+        );
         return None;
     }
     Some((plugin_id.to_string(), manifest))
@@ -2793,8 +2933,9 @@ pub(crate) fn after_failure(
                     attempts,
                     retry_in_secs = wait.as_secs(),
                     error = %e,
-                    "homeCore's broker refused this plugin's login; check its broker \
-                     password. Retrying, more slowly"
+                    "homeCore's broker refused the login of plugin {plugin_id} ({reason}; {attempts} tries so far): {e}. \
+                     Check the plugin's broker password in homeCore. Trying again in {}s, more slowly each time",
+                    wait.as_secs()
                 );
             } else {
                 debug!(reason, attempts, retry_in_secs = wait.as_secs(), error = %e, "Login refused again");
@@ -2803,7 +2944,8 @@ pub(crate) fn after_failure(
         }
         telemetry::Verdict::Replaced => warn!(
             error = %e,
-            "Pushed off the broker seconds after connecting; another client may be using this plugin's id"
+            "Plugin {plugin_id} was pushed off the broker seconds after connecting ({e}); another client \
+             may be using the client id {plugin_id}, such as a second copy of this plugin. Reconnecting in 2 s"
         ),
         telemetry::Verdict::Failed => match e {
             rumqttc::ConnectionError::MqttState(rumqttc::StateError::Deserialization(
@@ -2811,9 +2953,14 @@ pub(crate) fn after_failure(
             )) => error!(
                 size = pkt_size,
                 limit = max,
-                "A message was larger than homeCore's broker accepts and was not sent; reconnecting"
+                "Plugin {plugin_id} tried to send a message of {pkt_size} bytes, more than the {max} homeCore's broker accepts; \
+                 it was not sent, and the plugin reconnects in 2 s"
             ),
-            _ => error!(error = %e, "Plugin MQTT error; retrying"),
+            _ => warn!(
+                error = %e,
+                "Plugin {plugin_id} lost or could not make its connection to the broker: {e}. \
+                 Trying again in 2 s"
+            ),
         },
     }
     Duration::from_secs(2)
@@ -2884,7 +3031,11 @@ pub(crate) async fn unsubscribe_topics(client: &AsyncClient, topics: &[&str]) ->
     let mut first: Option<anyhow::Error> = None;
     for topic in topics {
         if let Err(e) = client.unsubscribe(*topic).await {
-            warn!(topic, error = %e, "Couldn't unsubscribe");
+            warn!(
+                topic,
+                error = %e,
+                "Could not unsubscribe from {topic}: {e}. The plugin's connection to the broker is usually no longer running; the topic is no longer tracked, so the next connect does not subscribe to it again"
+            );
             first.get_or_insert_with(|| {
                 anyhow::Error::new(e).context(format!("unsubscribe {topic} failed"))
             });
@@ -2933,8 +3084,9 @@ pub(crate) fn not_a_device_topic(topic: &str) -> bool {
     }
     warn!(
         topic,
-        "Ignoring a message on a topic that isn't a device's \
-         (homecore/devices/<instance>/<local id>/<kind>)"
+        "Ignoring a message on {topic}: it is under homecore/devices/ but is not a device topic \
+         (homecore/devices/<instance>/<local id>/<kind>), such as the flat topics of homeCore before 0.3. \
+         Whoever sends it should use the device's own topic"
     );
     true
 }
@@ -2958,7 +3110,7 @@ pub(crate) fn check_registrable(plugin_id: &str, device_id: &str) -> Result<()> 
     };
     error!(
         plugin_id,
-        device_id, "Not registering the device: {refused}"
+        device_id, "Plugin {plugin_id} is not registering device {device_id}: {refused}"
     );
     anyhow::bail!("not registering the device: {refused}")
 }
@@ -2982,7 +3134,8 @@ pub(crate) fn check_fits(topic: &str, payload_len: usize) -> Result<()> {
             topic,
             size,
             limit = MAX_PUBLISH_BYTES,
-            "Not sending a message larger than homeCore's broker accepts"
+            "Not sending a message of {size} bytes on {topic}: homeCore's broker accepts at most {MAX_PUBLISH_BYTES}, \
+             and a larger one would cost the connection. The caller gets an error; the message must be made smaller"
         );
         anyhow::bail!(
             "{topic}: {size} bytes is more than homeCore's broker accepts ({MAX_PUBLISH_BYTES})"
@@ -3087,14 +3240,26 @@ async fn dispatch_guarded(mgmt: &ManagementHandle, client: &AsyncClient, cmd: Va
         return dispatch_action(mgmt, client, &cmd).await;
     }
     let request_id = cmd["request_id"].as_str().unwrap_or("").to_string();
+    let mgmt_id = mgmt.plugin_id.clone();
     let (mgmt, client) = (mgmt.clone(), client.clone());
     match tokio::spawn(async move { dispatch_action(&mgmt, &client, &cmd).await }).await {
         Ok(reply) => reply,
         Err(e) => {
             if e.is_panic() {
-                error!(action = %action, request_id = %request_id, "A management handler panicked");
+                error!(
+                    action = %action,
+                    request_id = %request_id,
+                    "Plugin {}'s handler for the management action {action:?} (request {request_id}) panicked. homeCore is answered with an error; the plugin keeps running, and the panic is a bug in the plugin",
+                    mgmt_id
+                );
             } else {
-                error!(action = %action, request_id = %request_id, error = %e, "A management handler was stopped");
+                error!(
+                    action = %action,
+                    request_id = %request_id,
+                    error = %e,
+                    "Plugin {}'s handler for the management action {action:?} (request {request_id}) was stopped before it finished: {e}. homeCore is answered with an error",
+                    mgmt_id
+                );
             }
             json!({
                 "request_id": request_id,
@@ -3212,12 +3377,22 @@ async fn dispatch_api_access(mgmt: &ManagementHandle, cmd: &Value) -> Value {
         info!(
             url = %access.url,
             scopes = access.scopes.len(),
-            "homeCore granted REST access"
+            "homeCore gave plugin {} access to its REST API at {}, with scopes: {}",
+            mgmt.plugin_id,
+            access.url,
+            if access.scopes.is_empty() {
+                "none".to_string()
+            } else {
+                access.scopes.join(", ")
+            }
         );
         if let Some(h) = &mgmt.api_access_handler {
             let run = std::panic::AssertUnwindSafe(|| h(access));
             if std::panic::catch_unwind(run).is_err() {
-                error!("the api_access handler panicked");
+                error!(
+                    "Plugin {}'s own handler for its REST API access panicked. The SDK still keeps the access and answers homeCore; the panic is a bug in the plugin",
+                    mgmt.plugin_id
+                );
             }
         }
     }
@@ -3306,6 +3481,7 @@ async fn dispatch_streaming_action(
     let topic_clone = stream_topic.clone();
     let terminal_clone = Arc::clone(&terminal);
     let client_clone = client.clone();
+    let (plugin_id, action_id) = (mgmt.plugin_id.clone(), action.id.clone());
 
     tokio::spawn(async move {
         // On a task of its own, so a handler that panics still ends its
@@ -3314,7 +3490,10 @@ async fn dispatch_streaming_action(
         let result = match tokio::spawn(handler(ctx, params)).await {
             Ok(result) => result,
             Err(e) if e.is_panic() => {
-                error!(request_id = %rid_clone, "A streaming action panicked");
+                error!(
+                    request_id = %rid_clone,
+                    "Plugin {plugin_id}'s streaming action {action_id:?} (request {rid_clone}) panicked. Its stream is ended with an error; the plugin keeps running, and the panic is a bug in the plugin"
+                );
                 Err(anyhow::anyhow!("the action panicked"))
             }
             Err(e) => Err(anyhow::anyhow!("the action was stopped: {e}")),
@@ -3454,7 +3633,11 @@ fn handle_management_cmd(mgmt: &ManagementHandle, cmd: &Value) -> Value {
             if let Some(ref handle) = mgmt.log_level_handle {
                 match handle.set_level(level) {
                     Ok(()) => {
-                        info!(level, "Management: log level changed dynamically");
+                        info!(
+                            level,
+                            "Plugin {}'s log level is now {level}, as homeCore asked; no restart needed",
+                            mgmt.plugin_id
+                        );
                         serde_json::json!({
                             "request_id": request_id,
                             "status": "ok",
@@ -3469,7 +3652,8 @@ fn handle_management_cmd(mgmt: &ManagementHandle, cmd: &Value) -> Value {
             } else {
                 info!(
                     level,
-                    "Management: log level change requested (no reload handle; requires restart)"
+                    "homeCore asked plugin {} to log at {level}, but it cannot change its log level while running, so the plugin must be restarted for it to take effect",
+                    mgmt.plugin_id
                 );
                 serde_json::json!({
                     "request_id": request_id,
@@ -4711,7 +4895,8 @@ mod robustness_tests {
             let notices = PluginNotices::test_instance();
             let none = std::collections::VecDeque::new();
             let seen = |e: Result<Event, rumqttc::ConnectionError>| {
-                p.telemetry.on_subscriptions(&e, &none, &notices)
+                p.telemetry
+                    .on_subscriptions("plugin.test", &e, &none, &notices)
             };
             seen(Ok(Event::Incoming(Packet::ConnAck(ConnAck {
                 session_present: false,

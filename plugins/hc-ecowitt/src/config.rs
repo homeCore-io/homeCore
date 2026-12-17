@@ -263,7 +263,7 @@ impl Config {
             tracing::warn!(
                 path,
                 key,
-                "Ignoring an obsolete setting: no longer used; remove it from the config"
+                "Ignoring the setting {key} in {path}: it is no longer used. Remove it from the settings file"
             );
         }
         Ok(cfg)

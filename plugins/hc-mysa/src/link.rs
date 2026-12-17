@@ -68,7 +68,10 @@ impl LinkHandle {
         match self.finish(&back).await {
             Ok(v) => v,
             Err(e) => {
-                warn!(error = %e, "Mysa account linking failed");
+                warn!(
+                    error = %e,
+                    "Could not link the Mysa account from the plugin page: {e}. The page shows the error; start the sign-in again there"
+                );
                 json!({ "status": "error", "error": e.to_string() })
             }
         }
@@ -93,7 +96,11 @@ impl LinkHandle {
             self.notices.clear(n);
         }
         self.runtime.poll().await;
-        info!(thermostats = devices.len(), "Linked to a Mysa account");
+        info!(
+            thermostats = devices.len(),
+            "Linked to a Mysa account: Mysa accepted the sign-in and lists {} thermostats; they were read and published just now",
+            devices.len()
+        );
         Ok(json!({
             "status": "ok",
             "linked": true,
@@ -108,7 +115,7 @@ impl LinkHandle {
     pub async fn sign_out(&self) -> Value {
         self.auth.sign_out().await;
         self.notices.clear(NOTICE_RELINK_DUE);
-        info!("Signed out of Mysa and cleared the stored tokens");
+        info!("Signed out of Mysa as asked from the plugin page and cleared the stored tokens; thermostats are not read again until the account is linked again");
         json!({ "status": "ok", "signed_out": true })
     }
 }
@@ -152,7 +159,10 @@ async fn link_account(ctx: StreamContext, h: LinkHandle) -> Result<()> {
     match h.finish(&Returned::from_pasted(pasted)).await {
         Ok(v) => ctx.complete(v).await,
         Err(e) => {
-            warn!(error = %e, "Mysa account linking failed");
+            warn!(
+                error = %e,
+                "Could not link the Mysa account from the pasted address (Link Mysa account action): {e}. The action reports the error; run it again to retry"
+            );
             ctx.error(format!("Couldn't sign in: {e}")).await
         }
     }

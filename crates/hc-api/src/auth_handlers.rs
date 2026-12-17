@@ -33,7 +33,13 @@ async fn revoke_all_sessions(s: &AppState, user_id: Uuid) -> usize {
     let records = match s.store.list_refresh_by_user(user_id).await {
         Ok(r) => r,
         Err(e) => {
-            tracing::error!(%user_id, error = %e, "could not list refresh tokens to revoke");
+            tracing::error!(
+                %user_id,
+                error = %e,
+                "Could not list user {user_id}'s refresh tokens to end their sessions (after a \
+                 password, role or account change): {e}. Their sessions were not ended and can \
+                 still renew; check the data directory's disk, then do the change again"
+            );
             return 0;
         }
     };
@@ -48,7 +54,14 @@ async fn revoke_all_sessions(s: &AppState, user_id: Uuid) -> usize {
             Ok(true) => revoked += 1,
             Ok(false) => {}
             Err(e) => {
-                tracing::error!(%user_id, token_id = %rec.id, error = %e, "refresh revoke failed");
+                tracing::error!(
+                    %user_id,
+                    token_id = %rec.id,
+                    error = %e,
+                    "Could not revoke refresh token {} of user {user_id} while ending their \
+                     sessions: {e}. That session can still renew; the others are revoked as usual",
+                    rec.id
+                );
             }
         }
     }
@@ -81,7 +94,13 @@ async fn bring_keys_within(s: &AppState, owner: Uuid, role: Option<hc_auth::Role
     let keys = match s.store.list_api_keys_by_owner(owner).await {
         Ok(k) => k,
         Err(e) => {
-            tracing::error!(%owner, error = %e, "could not list keys to bring within the owner's role");
+            tracing::error!(
+                %owner,
+                error = %e,
+                "Could not list the API keys of user {owner} to bring them within the user's new \
+                 role (or revoke them, for a removed user): {e}. Their keys keep what they had; \
+                 review them under API keys"
+            );
             return 0;
         }
     };
@@ -101,7 +120,16 @@ async fn bring_keys_within(s: &AppState, owner: Uuid, role: Option<hc_auth::Role
         };
         match result {
             Ok(_) => changed += 1,
-            Err(e) => tracing::error!(%owner, key = %key.id, error = %e, "could not narrow key"),
+            Err(e) => tracing::error!(
+                %owner,
+                key = %key.label,
+                key_id = %key.id,
+                error = %e,
+                "Could not {} API key {:?} of user {owner} after the user's role changed or they \
+                 were removed: {e}. It keeps what it had; review it under API keys",
+                if role.is_some() { "narrow" } else { "revoke" },
+                key.label
+            ),
         }
     }
     changed
@@ -178,7 +206,13 @@ pub async fn login(
         match issue_refresh(&s, user.id, None, &agent).await {
             Ok(r) => (Some(r.0), Some(r.1), Some(r.2)),
             Err(e) => {
-                tracing::warn!(error = %e, "refresh token issue failed on login");
+                tracing::warn!(
+                    error = %e,
+                    user = %user.username,
+                    "Could not make a refresh token for {} signing in: {e}. They are signed in \
+                     without one, so they must sign in again when the access token expires",
+                    user.username
+                );
                 (None, None, None)
             }
         };
@@ -315,7 +349,14 @@ pub async fn logout(
         return StatusCode::NO_CONTENT.into_response();
     };
     if let Err(e) = s.store.revoke_refresh(rec.id).await {
-        tracing::warn!(error = %e, "revoke_refresh failed on logout");
+        tracing::warn!(
+            error = %e,
+            user_id = %rec.user_id,
+            "Could not revoke refresh token {} of user {} on sign out: {e}. The session was \
+             still ended",
+            rec.id,
+            rec.user_id
+        );
     }
     s.end_session(rec.session());
     let mut e = hc_state::AuditEntry::success(
@@ -464,7 +505,11 @@ async fn reuse_detected(s: &AppState, rec: &RefreshTokenRecord) -> axum::respons
     tracing::warn!(
         user_id = %rec.user_id,
         chain_root = %rec.id,
-        "Refresh token reuse detected — revoking entire chain"
+        "A refresh token of user {} was presented again after it had been used, which \
+         suggests it was copied: revoking its whole chain from {} and ending that session. \
+         The user must sign in again",
+        rec.user_id,
+        rec.id
     );
     let _ = s.store.revoke_refresh_chain(rec.id).await;
     s.end_session(rec.session());
@@ -520,7 +565,11 @@ pub async fn refresh(
                 .into_response();
         }
         Err(e) => {
-            tracing::warn!(error = %e, "refresh_by_prefix lookup failed");
+            tracing::warn!(
+                error = %e,
+                "Could not look up a refresh token in the store to renew a session: {e}. The \
+                 request got 500; check the data directory's disk"
+            );
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": "store unavailable" })),
@@ -575,7 +624,14 @@ pub async fn refresh(
                     .into_response();
             }
             Err(e) => {
-                tracing::warn!(error = %e, "refresh_by_id lookup failed");
+                tracing::warn!(
+                    error = %e,
+                    user_id = %rec.user_id,
+                    "Could not read refresh token {} of user {} again to renew the session: {e}. \
+                     The request got 500; check the data directory's disk",
+                    rec.id,
+                    rec.user_id
+                );
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(json!({ "error": "store unavailable" })),
@@ -594,7 +650,15 @@ pub async fn refresh(
                 .into_response();
         }
         if let Err(e) = s.store.mark_refresh_used(rec.id).await {
-            tracing::warn!(error = %e, "mark_refresh_used failed");
+            tracing::warn!(
+                error = %e,
+                user_id = %rec.user_id,
+                "Could not mark refresh token {} of user {} used while renewing the session: \
+                 {e}. The request got 500 and no new token was given; check the data \
+                 directory's disk",
+                rec.id,
+                rec.user_id
+            );
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": "store unavailable" })),
@@ -613,7 +677,13 @@ pub async fn refresh(
                 .into_response();
         }
         Err(e) => {
-            tracing::warn!(error = %e, "get_user_by_id failed during refresh");
+            tracing::warn!(
+                error = %e,
+                user_id = %rec.user_id,
+                "Could not look up user {} to renew their session: {e}. The request got 500; \
+                 check the data directory's disk",
+                rec.user_id
+            );
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": "store unavailable" })),
@@ -626,7 +696,14 @@ pub async fn refresh(
     {
         Ok(r) => r,
         Err(e) => {
-            tracing::warn!(error = %e, "failed to issue rotated refresh");
+            tracing::warn!(
+                error = %e,
+                user_id = %rec.user_id,
+                "Could not make the next refresh token for user {} while renewing the session: \
+                 {e}. The request got 500 and the old token is already used, so they must sign \
+                 in again",
+                rec.user_id
+            );
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": "could not rotate refresh token" })),

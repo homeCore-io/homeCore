@@ -249,7 +249,7 @@ async fn pair(
         // down is the time actually left to press the button.
         p.started = Some(Instant::now());
     }
-    info!(bridge_id = %target.bridge_id, host = %target.host, "Waiting for the Hue link button");
+    info!(bridge_id = %target.bridge_id, host = %target.host, "Pairing with Hue bridge {} at {}: waiting up to {} s for its link button to be pressed", target.bridge_id, target.host, PAIR_WINDOW.as_secs());
 
     let api = HueApiClient::new(target.clone());
     let deadline = PAIRING
@@ -281,7 +281,7 @@ async fn pair(
     // A cancel can land while the request that brought the key was out.
     // The key is then dropped, not saved: the page already says canceled.
     if !PAIRING.lock().is_ok_and(|mut p| p.claim_key(run)) {
-        info!(bridge_id = %target.bridge_id, "Pairing was canceled; not keeping the key");
+        info!(bridge_id = %target.bridge_id, "Pairing with Hue bridge {} was canceled on the plugin's page as the key arrived; the key is not kept", target.bridge_id);
         return Err("canceled".into());
     }
 
@@ -292,7 +292,7 @@ async fn pair(
     // the bridge came back unpaired after a restart with nothing to say why.
     handle.add_bridge(paired).await;
     if let Err(e) = saved {
-        warn!(error = %e, "Paired, but could not save the key; it will need pairing again after a restart");
+        warn!(bridge_id = %target.bridge_id, host = %target.host, error = %e, "Paired Hue bridge {} at {}, but homeCore could not save its key: {e:#}. It runs now, but needs pairing again after the plugin restarts", target.bridge_id, target.host);
         return Err(format!(
             "Paired, but homeCore could not save the bridge's key ({e:#}), so it needs pairing again after the plugin restarts."
         ));

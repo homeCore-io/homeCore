@@ -316,7 +316,11 @@ impl HueRegistry {
             Ok(()) => {
                 self.alerts_said.insert(device_id.to_string(), said);
             }
-            Err(e) => tracing::warn!(device_id, error = %e, "Failed to publish Hue alerts"),
+            Err(e) => tracing::warn!(
+                device_id,
+                error = %e,
+                "Could not send Hue device {device_id}'s alerts (such as a low battery) to homeCore: {e}. They are sent again on the next read"
+            ),
         }
     }
 

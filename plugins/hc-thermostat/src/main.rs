@@ -59,7 +59,7 @@ async fn main() {
         Err(e) => {
             // Only a file that isn't TOML, or a `[homecore]` that can't be read:
             // without them it can't reach homeCore to say anything.
-            error!(error = %e, path = %config_path, "Failed to load config");
+            error!(error = %e, path = %config_path, "Could not read the settings file {config_path}: {e}. Without its [homecore] section the plugin can't reach homeCore, so it stops; fix the file and start it again");
             std::process::exit(1);
         }
     };
@@ -69,7 +69,10 @@ async fn main() {
         plugin_id = %loaded.config.homecore.plugin_id,
         thermostats = loaded.config.thermostats.len(),
         skipped = loaded.skipped.len(),
-        "Starting hc-thermostat"
+        "Starting hc-thermostat {VERSION} as {} with {} thermostats ({} left out, see above)",
+        loaded.config.homecore.plugin_id,
+        loaded.config.thermostats.len(),
+        loaded.skipped.len()
     );
 
     for attempt in 1..=MAX_ATTEMPTS {
@@ -83,11 +86,11 @@ async fn main() {
         {
             Ok(()) => return,
             Err(e) if attempt < MAX_ATTEMPTS => {
-                error!(error = %e, attempt, "Startup failed; retrying in {RETRY_DELAY_SECS} s");
+                error!(error = %e, attempt, "Could not start (attempt {attempt} of {MAX_ATTEMPTS}): {e}. Trying again in {RETRY_DELAY_SECS} s");
                 tokio::time::sleep(Duration::from_secs(RETRY_DELAY_SECS)).await;
             }
             Err(e) => {
-                error!(error = %e, "Startup failed after {MAX_ATTEMPTS} attempts; exiting");
+                error!(error = %e, "Could not start after {MAX_ATTEMPTS} attempts: {e}. The plugin exits and homeCore starts it again after a pause");
                 std::process::exit(1);
             }
         }
@@ -216,7 +219,7 @@ async fn run(
             move || {
                 let tx = tx.clone();
                 async move {
-                    info!("Stopping");
+                    info!("Asked to stop (homeCore stopping or restarting the plugin, or Ctrl-C); turning the heaters off and saying the thermostats are offline");
                     let (rtx, rrx) = oneshot::channel();
                     let _ = tx.send(Event::Shutdown(rtx));
                     let _ = rrx.await;
@@ -266,7 +269,7 @@ async fn run(
             )
             .await
         {
-            error!(error = %e, "PluginClient run loop exited");
+            error!(error = %e, "The plugin's connection to homeCore's broker ended: {e}. It reconnects to the broker by itself, so this is a bug; please report it. The plugin exits and homeCore starts it again");
         }
     });
 
@@ -295,11 +298,12 @@ async fn run(
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     if !missed.is_empty() {
-        warn!(missing = ?missed, "Not every device said anything before start");
+        warn!(missing = ?missed, "Starting without having heard from {} within {} s: {}. Any still unheard are read from homeCore's API, once a minute, when it has their state", missed.len(), SYNC_WAIT.as_secs(), missed.join(", "));
     }
     info!(
         elapsed_ms = t0.elapsed().as_millis() as u64,
-        "Initial state heard; starting"
+        "Heard the sensors and switches after {} ms; the thermostats start now",
+        t0.elapsed().as_millis()
     );
     let _ = tx.send(Event::Start);
 
@@ -311,7 +315,7 @@ async fn run(
     tokio::select! {
         r = &mut run_handle => {
             if let Err(e) = r {
-                error!(error = %e, "The plugin's event loop ended abnormally");
+                error!(error = %e, "The task carrying the plugin's connection to homeCore's broker crashed: {e}. The plugin exits and homeCore starts it again");
             }
             actor.abort();
         }
@@ -321,11 +325,11 @@ async fn run(
             // nothing would be turned off and the plugin would look alive.
             // Exit instead, so homeCore restarts it and it settles again.
             if let Err(e) = r {
-                error!(error = %e, "The thermostat controller stopped unexpectedly; exiting so homeCore restarts the plugin");
+                error!(error = %e, "The thermostat controller crashed: {e}. Nothing would switch, so the plugin exits and homeCore starts it again");
                 std::process::exit(1);
             }
             if let Err(e) = run_handle.await {
-                error!(error = %e, "The plugin's event loop ended abnormally");
+                error!(error = %e, "While stopping, the task carrying the plugin's connection to homeCore's broker crashed: {e}. The plugin exits");
             }
         }
     }

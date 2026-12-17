@@ -219,7 +219,7 @@ pub fn unsubscribe(host_port: String, path: &'static str, sid: String) {
                 "UNSUBSCRIBE refused (the speaker had already dropped it)"
             ),
             Err(e) => {
-                warn!(host = host_port, path, error = %e, "UNSUBSCRIBE failed (the lease will lapse; its events are ignored)")
+                warn!(host = host_port, path, error = %e, "Could not cancel the event subscription {path} at speaker {host_port}: {e}. Nothing to do: the speaker drops it when its lease runs out, and events sent on it meanwhile are ignored")
             }
         }
     });
@@ -231,7 +231,7 @@ pub fn unsubscribe_stale(host_port: String, kind: &str, sid: String) {
     let Some(path) = event_path(kind) else {
         return;
     };
-    info!(host = host_port, path, "Events from a subscription this run doesn't hold (left from before a restart); unsubscribing it");
+    info!(host = host_port, path, "Speaker {host_port} sent {path} events on a subscription this run does not hold (left from before a restart); cancelling it at the speaker");
     unsubscribe(host_port, path, sid);
 }
 
@@ -312,7 +312,7 @@ fn spawn_loop(
                         // Once loudly; after that the heartbeat is already
                         // saying the speaker is offline.
                         if failures == 0 {
-                            warn!(error = %e, %host_port, event_path, "SUBSCRIBE failed; retrying every {RETRY_AFTER}s");
+                            warn!(error = %e, %host_port, event_path, "Could not subscribe to {event_path} events at speaker {host_port}: {e}. Its changes are not heard as they happen; retrying every {RETRY_AFTER} s (said once)");
                         } else {
                             debug!(error = %e, %host_port, event_path, "SUBSCRIBE failed again");
                         }

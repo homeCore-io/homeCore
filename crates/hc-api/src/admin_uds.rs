@@ -94,7 +94,10 @@ pub fn warn_if_mode_too_loose(path: &Path) {
         warn!(
             path = %path.display(),
             mode = format!("{mode:o}"),
-            "Admin UDS is world-writable — fix permissions immediately"
+            "The admin socket {} is world-writable (mode {mode:o}), so any local user could \
+             reach it; fix its permissions now (chmod o-w), then check [auth.admin_uds] \
+             allowed_uids",
+            path.display()
         );
     }
 }

@@ -41,13 +41,13 @@ async fn main() {
     let cfg = match SonosConfig::load(&config_path) {
         Ok(c) => c,
         Err(e) => {
-            error!(error = %e, path = %config_path, "Failed to load config");
+            error!(error = %e, path = %config_path, "Could not load the settings file {config_path}: {e}. The plugin stops; fix the file and start it again");
             std::process::exit(1);
         }
     };
 
     for attempt in 1..=MAX_ATTEMPTS {
-        info!(attempt, max = MAX_ATTEMPTS, "Starting hc-sonos plugin");
+        info!(attempt, max = MAX_ATTEMPTS, broker = %cfg.homecore.broker_host, "Starting hc-sonos (attempt {attempt} of {MAX_ATTEMPTS}): connecting to homeCore's broker at {}:{}", cfg.homecore.broker_host, cfg.homecore.broker_port);
         match try_start(
             &cfg,
             &config_path,
@@ -59,10 +59,10 @@ async fn main() {
             Ok(()) => return,
             Err(e) => {
                 if attempt < MAX_ATTEMPTS {
-                    error!(error = %e, attempt, "Startup failed; retrying in {RETRY_DELAY_SECS} s");
+                    error!(error = %e, attempt, "hc-sonos could not start (attempt {attempt} of {MAX_ATTEMPTS}) while connecting to homeCore at {}:{}: {e}. Retrying in {RETRY_DELAY_SECS} s", cfg.homecore.broker_host, cfg.homecore.broker_port);
                     tokio::time::sleep(Duration::from_secs(RETRY_DELAY_SECS)).await;
                 } else {
-                    error!(error = %e, "Startup failed after {MAX_ATTEMPTS} attempts; exiting");
+                    error!(error = %e, "hc-sonos could not start after {MAX_ATTEMPTS} attempts while connecting to homeCore at {}:{}: {e}. The plugin exits; homeCore restarts it. Check that homeCore is running and the plugin's broker settings and password are right", cfg.homecore.broker_host, cfg.homecore.broker_port);
                     std::process::exit(1);
                 }
             }
@@ -184,7 +184,7 @@ async fn try_start(
                             Some(serde_json::json!({ "status": "ok" }))
                         }
                         Err(mpsc::error::TrySendError::Closed(())) => {
-                            error!("Rescan asked for, but the discovery task has stopped");
+                            error!("A speaker rescan was asked for, but speaker discovery has stopped, so no rescan runs. Restart the plugin to bring discovery back");
                             Some(serde_json::json!({
                                 "status": "error",
                                 "error": "speaker discovery has stopped; restart the plugin",
@@ -273,7 +273,7 @@ async fn try_start(
             )
             .await
         {
-            error!(error = %e, "SDK event loop exited with error");
+            error!(error = %e, "The connection to homeCore's broker stopped: {e}. It reconnects to the broker by itself, so this is a bug; please report it. Commands from homeCore no longer reach the speakers; restart the plugin");
         }
     });
 
@@ -311,7 +311,17 @@ async fn try_start(
         api_enabled = cfg.api.enabled,
         api_port = cfg.api.port,
         callback_host = cfg.api.callback_host.as_deref().unwrap_or("127.0.0.1"),
-        "hc-sonos started (GENA mode)"
+        "hc-sonos started: looking for speakers every {} s ({} manual host(s)); HTTP API and speaker events on port {}: {}",
+        cfg.sonos.discovery_interval_secs,
+        cfg.sonos.manual_hosts.len(),
+        cfg.api.port,
+        if !cfg.api.enabled {
+            "off ([api].enabled = false)"
+        } else if listening {
+            "listening"
+        } else {
+            "not running, the port could not be taken"
+        }
     );
 
     // ── Run bridge (blocks until command channel closes) ─────────────────
@@ -350,7 +360,7 @@ async fn start_api(
     let listener = match api::bind(&cfg.api.host, api_port).await {
         Ok(l) => l,
         Err(e) => {
-            error!(error = %e, "HTTP API server failed");
+            error!(host = %cfg.api.host, port = api_port, error = %e, "The HTTP API could not take {}:{api_port}: {e:#}. Speakers' changes are not heard as they happen (each is polled once a minute) and the HTTP API is off; choose another [api].port in Settings", cfg.api.host);
             // Another copy of the plugin on the same port is the likely
             // cause, so say which setting to change.
             let in_use = e
@@ -381,7 +391,7 @@ async fn start_api(
     let (state, event_tx) = (state.clone(), event_tx.clone());
     tokio::spawn(async move {
         if let Err(e) = api::serve(listener, allow_remote, state, event_tx).await {
-            error!(error = %e, "HTTP API server failed");
+            error!(port = api_port, error = %e, "The HTTP API on port {api_port} stopped: {e}. Speaker events and HTTP API requests are no longer answered until the plugin is restarted");
         }
     });
     true

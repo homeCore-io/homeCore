@@ -603,7 +603,7 @@ async fn run(
     battery: Option<watch::Receiver<BatteryConfig>>,
     notify: AlertNotify,
 ) {
-    info!("Alert engine starting");
+    info!("Alerts starting: device, battery and plugin alerts are checked on every change and every {} s", TICK.as_secs());
     // Set once, here; a second engine on the same handle (tests) keeps the first.
     let _ = handle.notify_channel.set(notify.channel.clone());
     let mut rx = pub_bus.subscribe();
@@ -628,10 +628,10 @@ async fn run(
                 }
                 Ok(_) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!(missed = n, "Alert engine: fell behind the event bus and missed events; plugin alerts in them were lost (device alerts are re-checked now)");
+                    tracing::warn!(missed = n, "Alerts fell behind the event bus and missed {n} events; plugin alerts among them are lost, device alerts are checked again now");
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    info!("Alert engine: event bus closed, stopping");
+                    info!("Alerts stopped: the event bus closed (homeCore is shutting down)");
                     return;
                 }
             },
@@ -640,12 +640,12 @@ async fn run(
         let devices = match state.list_devices().await {
             Ok(d) => d,
             Err(e) => {
-                warn!(error = %e, "Alert engine could not read devices");
+                warn!(error = %e, "Alerts could not read the devices from the state store: {e}. Alerts are not updated this time; the next change or tick tries again");
                 continue;
             }
         };
         let rules = state.list_alert_rules().await.unwrap_or_else(|e| {
-            warn!(error = %e, "Alert engine could not read its rules");
+            warn!(error = %e, "Alerts could not read the alert rules: {e}. This check goes on with none, so alerts that need a rule are not raised until the next check");
             Vec::new()
         });
         let cfg = battery
@@ -653,11 +653,11 @@ async fn run(
             .map(|b| b.borrow().clone())
             .unwrap_or_default();
         let ignores = state.list_alert_ignores().await.unwrap_or_else(|e| {
-            warn!(error = %e, "Alert engine could not read what is ignored");
+            warn!(error = %e, "Alerts could not read the ignored alerts list: {e}. This check ignores nothing, so ignored alerts may show until the next check");
             Vec::new()
         });
         let topics = state.list_alert_topic_settings().await.unwrap_or_else(|e| {
-            warn!(error = %e, "Alert engine could not read its plugin alert settings");
+            warn!(error = %e, "Alerts could not read the plugin alert settings: {e}. This check uses each plugin's defaults");
             Vec::new()
         });
         let before = handle.active.read().map(|a| a.clone()).unwrap_or_default();
@@ -806,7 +806,7 @@ async fn send(
         _ => "Needs attention",
     };
     if let Err(e) = svc.notify(channel, title, &alert.message).await {
-        warn!(channel, alert = %alert.id, error = %e, "Alert notification failed");
+        warn!(channel, alert = %alert.id, error = %e, "Could not send alert {} to notification channel {channel}: {e}. The alert stays on the alerts page; it is not sent again", alert.id);
     }
 }
 

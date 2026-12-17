@@ -61,7 +61,8 @@ pub fn device_id(bridge_id: &str, rid: Option<&str>) -> String {
             error!(
                 bridge_id,
                 ?rid,
-                "No valid device id can be made for this Hue resource"
+                "No valid homeCore device id can be made for Hue bridge {bridge_id}'s resource {} (the bridge id is too long or has characters an id cannot hold). It is left out; check the bridge id in the settings",
+                rid.unwrap_or("(the bridge itself)")
             );
             String::new()
         }

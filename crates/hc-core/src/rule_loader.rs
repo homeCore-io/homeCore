@@ -104,7 +104,7 @@ pub fn load_all(dir: &Path) -> Result<Vec<Rule>> {
         match load_file(&path) {
             Ok(rule) => rules.push(rule),
             Err(e) => {
-                warn!(file = %path.display(), error = %e, "Rule file parse error — inserting disabled stub");
+                warn!(file = %path.display(), error = %e, "Rule file {} could not be read as a rule: {e}. It is listed as a disabled rule with this error until the file is fixed", path.display());
                 rules.push(broken_stub(&path, &e));
             }
         }
@@ -118,7 +118,7 @@ pub fn load_all(dir: &Path) -> Result<Vec<Rule>> {
                 "duplicate rule ID {} — rule disabled until ID is fixed",
                 rule.id
             );
-            warn!(rule_name = %rule.name, rule_id = %rule.id, "Duplicate rule ID found");
+            warn!(rule_name = %rule.name, rule_id = %rule.id, "Rule {:?} has the same id ({}) as another rule file; it is disabled until its id is changed or removed (a new one is then made)", rule.name, rule.id);
             rule.enabled = false;
             rule.error = Some(msg);
             // Assign a fresh ID so the stub doesn't conflict in the set.
@@ -225,7 +225,7 @@ pub fn load_file(path: &Path) -> Result<Rule> {
             write_rule_file(path, &updated)
                 .with_context(|| format!("writing generated id back to {}", path.display()))?;
         }
-        info!(file = %path.display(), id = %new_id, "Generated missing rule ID and wrote to file");
+        info!(file = %path.display(), id = %new_id, "Rule file {} had no id; gave it {new_id} and wrote it into the file", path.display());
     }
 
     // Derive display name from filename if the `name` field is empty.
@@ -376,7 +376,7 @@ impl RuleWatcher {
         })?;
 
         watcher.watch(&dir, RecursiveMode::NonRecursive)?;
-        info!(dir = %dir.display(), "Rule hot-reload watcher active");
+        info!(dir = %dir.display(), "Watching {} for rule file changes; edits there are loaded without a restart", dir.display());
 
         // Track the canonical filename that each rule was loaded from, so
         // path-based reloads can locate the right entry in the live set.
@@ -451,7 +451,7 @@ impl RuleWatcher {
                         {
                             Ok(rules) => rules,
                             Err(e) => {
-                                warn!(error = %e, "Rule reload compilation failed — existing rules unchanged");
+                                warn!(dir = %dir_clone.display(), error = %e, "Rule files in {} changed but the rules could not be prepared to run: {e}. The rules that were running keep running; fix the files and save again", dir_clone.display());
                                 continue;
                             }
                         };
@@ -466,13 +466,17 @@ impl RuleWatcher {
                         if let Some(ref cb) = on_reload {
                             cb(&rules_for_purge);
                         }
-                        info!(count, "Rules hot-reloaded (full)");
+                        info!(
+                            count,
+                            "Rule files in {} changed; loaded all {count} rules again",
+                            dir_clone.display()
+                        );
                     }
                     Ok(Err(e)) => {
-                        warn!(error = %e, "Rule reload failed — existing rules unchanged");
+                        warn!(dir = %dir_clone.display(), error = %e, "Rule files in {} changed but the folder could not be read: {e}. The rules that were running keep running", dir_clone.display());
                     }
                     Err(e) => {
-                        warn!(error = %e, "Rule reload task panicked");
+                        warn!(dir = %dir_clone.display(), error = %e, "Loading the rule files in {} again crashed: {e}. The rules that were running keep running; the next change to a file there tries again", dir_clone.display());
                     }
                 }
             }
@@ -540,7 +544,7 @@ async fn surgical_reload(
                 Ok(rule) => reloaded.push((path.clone(), rule)),
                 Err(e) => {
                     warn!(file = %path.display(), error = %e,
-                        "Surgical reload: parse error — inserting disabled stub");
+                        "Rule file {} changed but could not be read as a rule: {e}. It is listed as a disabled rule with this error until the file is fixed", path.display());
                     reloaded.push((path.clone(), broken_stub(path, &e)));
                 }
             }
@@ -590,7 +594,7 @@ async fn surgical_reload(
     {
         Ok(r) => r,
         Err(e) => {
-            warn!(error = %e, "Surgical reload: compilation failed — falling back to full reload");
+            warn!(files = changed.len(), error = %e, "{} changed rule files could not be prepared to run on their own: {e}. Loading every rule file again instead", changed.len());
             return false;
         }
     };
@@ -613,7 +617,7 @@ async fn surgical_reload(
 
     let added_or_updated = compiled.len();
     let removed = removed_ids.len();
-    info!(added_or_updated, removed, "Rules hot-reloaded (surgical)");
+    info!(added_or_updated, removed, "Rule files changed: loaded {added_or_updated} added or changed rules and removed {removed}");
     true
 }
 

@@ -62,13 +62,22 @@ async fn main() {
     let cfg = match Config::load(&config_path) {
         Ok(c) => c,
         Err(e) => {
-            error!(error = %e, path = %config_path, "Failed to load config");
+            error!(
+                error = %e,
+                path = %config_path,
+                "Could not read the settings file {config_path}: {e}. hc-isy stops; fix the file and homeCore starts it again"
+            );
             std::process::exit(1);
         }
     };
 
     for attempt in 1..=MAX_ATTEMPTS {
-        info!(attempt, max = MAX_ATTEMPTS, "Starting hc-isy plugin");
+        info!(
+            attempt,
+            max = MAX_ATTEMPTS,
+            "Starting hc-isy for the controller at {} (attempt {attempt} of {MAX_ATTEMPTS})",
+            cfg.isy.host
+        );
         match try_start(
             &cfg,
             &config_path,
@@ -83,11 +92,18 @@ async fn main() {
                     error!(
                         error = %e,
                         attempt,
-                        "Startup failed; retrying in {RETRY_DELAY_SECS} s"
+                        "hc-isy could not start (connecting to homeCore's broker at {}:{}): {e}. Trying again in {RETRY_DELAY_SECS} s (attempt {attempt} of {MAX_ATTEMPTS})",
+                        cfg.homecore.broker_host,
+                        cfg.homecore.broker_port
                     );
                     tokio::time::sleep(Duration::from_secs(RETRY_DELAY_SECS)).await;
                 } else {
-                    error!(error = %e, "Startup failed after {MAX_ATTEMPTS} attempts; exiting");
+                    error!(
+                        error = %e,
+                        "hc-isy could not start after {MAX_ATTEMPTS} attempts (connecting to homeCore's broker at {}:{}): {e}. It exits; homeCore starts it again after a back-off",
+                        cfg.homecore.broker_host,
+                        cfg.homecore.broker_port
+                    );
                     std::process::exit(1);
                 }
             }
@@ -196,7 +212,10 @@ async fn try_start(
             )
             .await
         {
-            error!(error = %e, "SDK event loop exited with error");
+            error!(
+                error = %e,
+                "The connection to homeCore's broker ended (the SDK event loop stopped): {e}. It reconnects to the broker by itself, so this is a bug; please report it. No commands or state pass between homeCore and the ISY until hc-isy is restarted"
+            );
         }
     });
 
@@ -211,7 +230,13 @@ async fn try_start(
         isy_host    = %cfg.isy.host,
         isy_port    = cfg.isy.port,
         isy_tls     = cfg.isy.tls,
-        "hc-isy starting",
+        "hc-isy started: talking to homeCore's broker at {}:{} as {}, next connecting to the ISY/IoX controller at {}:{} (TLS {})",
+        cfg.homecore.broker_host,
+        cfg.homecore.broker_port,
+        cfg.homecore.plugin_id,
+        cfg.isy.host,
+        cfg.isy.port,
+        if cfg.isy.tls { "on" } else { "off" },
     );
 
     // --- Bridge event loop (runs until error / shutdown) ----------------------
@@ -243,7 +268,9 @@ async fn try_start(
         // carry the notice that says why.
         error!(
             error = %format!("{e:#}"),
-            "hc-isy cannot continue; exiting with an error so homeCore restarts it"
+            "hc-isy cannot continue with the ISY/IoX controller at {}: {e:#}. It exits in {} s (after one more heartbeat carries the notice) so homeCore restarts it",
+            cfg.isy.host,
+            NOTICE_GRACE.as_secs()
         );
         tokio::time::sleep(NOTICE_GRACE).await;
         std::process::exit(1);

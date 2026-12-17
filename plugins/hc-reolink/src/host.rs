@@ -84,7 +84,8 @@ impl Ctx {
             a.values().cloned().collect()
         };
         if let Err(e) = self.publisher.set_plugin_alerts(&list).await {
-            warn!(error = %crate::redact::redact(&e.to_string()), "alerts not published");
+            let why = crate::redact::redact(&e.to_string());
+            warn!(topic, key, error = %why, "Could not send the plugin's alerts to homeCore after the {topic} alert for {key} changed: {why}. homeCore's list stays out of date until the next alert change");
         }
     }
 
@@ -102,10 +103,13 @@ impl Ctx {
             match self.publisher.reconcile_devices(all).await {
                 Ok(r) => {
                     for id in &r.stale_unregistered {
-                        info!(device_id = %id, "retired: no longer there");
+                        info!(device_id = %id, "Removed {id} from homeCore: none of the configured cameras and NVRs has it any more (taken off an NVR, or an empty slot)");
                     }
                 }
-                Err(e) => warn!(error = %crate::redact::redact(&e.to_string()), "reconcile failed"),
+                Err(e) => {
+                    let why = crate::redact::redact(&e.to_string());
+                    warn!(error = %why, "Could not remove the camera devices no configured camera or NVR has any more: {why}. Tried again the next time a device reconnects")
+                }
             }
         }
     }
@@ -224,12 +228,19 @@ pub async fn run(ctx: Arc<Ctx>, host: Arc<Host>) {
                 ctx.alert("login_refused", &host.entry.id, None).await;
                 wait = Duration::from_secs(5);
                 if let Err(e) = watch(&ctx, &host).await {
-                    warn!(host = %host.entry.id, error = %crate::redact::redact(&e.to_string()), "stopped answering");
+                    let why = crate::redact::redact(&e.to_string());
+                    warn!(host = %host.entry.id, error = %why, "Reolink {} stopped answering while being read: {why}. Its cameras are marked offline; connecting again in {} s", host.entry.id, wait.as_secs());
                     went_offline(&ctx, &host, &e).await;
                 }
             }
             Err(e) => {
-                warn!(host = %host.entry.id, error = %crate::redact::redact(&e.to_string()), "can't connect");
+                let why = crate::redact::redact(&e.to_string());
+                let next = if e.downcast_ref::<api::LoginRefused>().is_some() {
+                    AFTER_REFUSAL
+                } else {
+                    wait
+                };
+                warn!(host = %host.entry.id, error = %why, "Could not connect to Reolink {}: {why}. Its cameras are marked offline; trying again in {} s", host.entry.id, next.as_secs());
                 went_offline(&ctx, &host, &e).await;
                 if e.downcast_ref::<api::LoginRefused>().is_some() {
                     // A refusal isn't fixed by trying again: wait for a new password.
@@ -273,7 +284,7 @@ async fn went_offline(ctx: &Ctx, host: &Host, e: &anyhow::Error) {
     for c in host.cams.lock().await.iter() {
         for id in c.device_ids() {
             if let Err(e) = ctx.publisher.set_available(&id, false).await {
-                warn!(device = %id, error = %e, "couldn't publish it offline");
+                warn!(device = %id, error = %e, "Reolink {} is not answering, but marking its camera {id} offline in homeCore failed: {e}. Tried again the next time it goes offline", host.entry.id);
             }
         }
     }
@@ -323,7 +334,7 @@ async fn connect(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
         .unwrap_or_else(|err| {
             // Its cameras are still added, but without what this would have
             // shown: spotlight, siren, PTZ. Until the next connect.
-            warn!(host = %e.id, error = %crate::redact::redact(&err.to_string()), "couldn't read what its cameras can do; spotlight, siren and PTZ are left out");
+            warn!(host = %e.id, error = %crate::redact::redact(&err.to_string()), "Could not read what the cameras of Reolink {} can do: {}. They are added without spotlight, siren and PTZ until it next connects", e.id, crate::redact::redact(&err.to_string()));
             Value::Null
         });
 
@@ -345,13 +356,13 @@ async fn connect(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
         let (Some(local), Some((id, spotlight, siren))) = (local, ids) else {
             // An NVR's camera with no uid yet (off since the plugin started):
             // registered once the NVR says it.
-            warn!(host = %e.id, channel = ch.channel + 1, name = %ch.name, "camera has no uid yet; not added until it has");
+            warn!(host = %e.id, channel = ch.channel + 1, name = %ch.name, "Camera {} ({}) on Reolink {} has no uid yet (off since the plugin started), so it has no device id; it is added once the NVR reports one", ch.channel + 1, ch.name, e.id);
             unnamed.push(ch.channel);
             continue;
         };
         let mut f = api::parse_abilities(&api::ability_for(&ability, ch.channel));
         let (seen, sees) = read_events(host, ch.channel).await.unwrap_or_else(|err| {
-            warn!(host = %e.id, channel = ch.channel + 1, error = %crate::redact::redact(&err.to_string()), "couldn't read what it detects; added with motion only");
+            warn!(host = %e.id, channel = ch.channel + 1, error = %crate::redact::redact(&err.to_string()), "Could not read what camera {} on Reolink {} detects: {}. It is added with motion only until the device next connects", ch.channel + 1, e.id, crate::redact::redact(&err.to_string()));
             Default::default()
         });
         f.person = sees.person;
@@ -365,7 +376,7 @@ async fn connect(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
                 .await
                 .map(|v| api::parse_presets(&v))
                 .unwrap_or_else(|err| {
-                    warn!(host = %e.id, channel = ch.channel + 1, error = %crate::redact::redact(&err.to_string()), "couldn't read its PTZ presets");
+                    warn!(host = %e.id, channel = ch.channel + 1, error = %crate::redact::redact(&err.to_string()), "Could not read the PTZ presets of camera {} on Reolink {}: {}. It is added with none until the device next connects", ch.channel + 1, e.id, crate::redact::redact(&err.to_string()));
                     Vec::new()
                 })
         } else {
@@ -385,7 +396,7 @@ async fn connect(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
                 .await
                 .map(|v| api::parse_type_info(&v))
                 .unwrap_or_else(|err| {
-                    warn!(host = %e.id, channel = ch.channel + 1, error = %crate::redact::redact(&err.to_string()), "couldn't read its model");
+                    warn!(host = %e.id, channel = ch.channel + 1, error = %crate::redact::redact(&err.to_string()), "Could not read the model of camera {} on Reolink {}: {}. It is added without one until the device next connects", ch.channel + 1, e.id, crate::redact::redact(&err.to_string()));
                     String::new()
                 })
         } else {
@@ -410,7 +421,7 @@ async fn connect(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
     for c in &cams {
         register(ctx, host, c).await?;
     }
-    info!(host = %e.id, model = %dev.model, cameras = cams.len(), "connected");
+    info!(host = %e.id, model = %dev.model, cameras = cams.len(), "Reolink {} ({}) answered; {} camera(s) registered", e.id, dev.model, cams.len());
     ctx.set_status(
         &e.id,
         json!({ "ok": true, "model": dev.model, "firmware": dev.firmware, "hub": dev.hub,
@@ -446,7 +457,7 @@ async fn connect(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
     if unnamed.is_empty() {
         ctx.answered(&e.id, live).await;
     } else {
-        info!(host = %e.id, channels = ?unnamed, "not retiring anything while a camera has no id");
+        info!(host = %e.id, channels = ?unnamed, "Not removing any old camera devices while cameras on channels {} of Reolink {} have no id yet: one may be among them", unnamed.iter().map(|c| (c + 1).to_string()).collect::<Vec<_>>().join(", "), e.id);
     }
     Ok(())
 }
@@ -714,7 +725,7 @@ async fn watch(ctx: &Arc<Ctx>, host: &Arc<Host>) -> Result<()> {
                             c.online = ch.online;
                             for id in c.device_ids() {
                                 if let Err(e) = ctx.publisher.set_available(&id, ch.online).await {
-                                    warn!(device = %id, error = %e, "couldn't publish availability");
+                                    warn!(device = %id, error = %e, "Camera {id} went {} on Reolink {}, but telling homeCore failed: {e}. homeCore shows the old state until it changes again", if ch.online { "online" } else { "offline" }, host.entry.id);
                                 }
                             }
                         }
@@ -726,7 +737,7 @@ async fn watch(ctx: &Arc<Ctx>, host: &Arc<Host>) -> Result<()> {
             if changed {
                 // Registered afresh, as on reconnecting: new cameras added,
                 // removed ones retired.
-                info!(host = %host.entry.id, "its cameras changed; adding them again");
+                info!(host = %host.entry.id, "The cameras on Reolink {} changed (one added or taken off); registering them again", host.entry.id);
                 connect(ctx, host).await?;
             }
         }
@@ -757,14 +768,14 @@ async fn watch(ctx: &Arc<Ctx>, host: &Arc<Host>) -> Result<()> {
                 match x {
                     Ok(v) => {
                         if failing.remove(ch) {
-                            info!(host = %host.entry.id, channel = ch + 1, "answering what it sees again");
+                            info!(host = %host.entry.id, channel = ch + 1, "Camera {} on Reolink {} answers what it detects again", ch + 1, host.entry.id);
                         }
                         out.push((*ch, api::parse_events(&v).0));
                     }
                     // Said once, not every poll, until it answers again.
                     Err(e) => {
                         if failing.insert(*ch) {
-                            warn!(host = %host.entry.id, channel = ch + 1, error = %e, "couldn't read what it sees");
+                            warn!(host = %host.entry.id, channel = ch + 1, error = %e, "Could not read what camera {} on Reolink {} detects: {e}. Asked again every read; said once until it answers", ch + 1, host.entry.id);
                         }
                     }
                 }
@@ -832,7 +843,7 @@ async fn push_loop(ctx: Arc<Ctx>, host: Arc<Host>) {
         }
         match crate::push::Push::connect(&addr, e.push_port, &e.username, &e.password).await {
             Ok(mut p) => {
-                info!(host = %e.id, "events by push");
+                info!(host = %e.id, "Reolink {} sends motion and other events by push now, so they arrive at once instead of on the next read", e.id);
                 host.pushing.store(true, Ordering::Relaxed);
                 ctx.alert("push_down", &e.id, None).await;
                 wait = Duration::from_secs(5);
@@ -863,11 +874,13 @@ async fn push_loop(ctx: Arc<Ctx>, host: Arc<Host>) {
                     }
                 };
                 host.pushing.store(false, Ordering::Relaxed);
-                warn!(host = %e.id, error = %crate::redact::redact(&why.to_string()), "push stopped");
+                let why = crate::redact::redact(&why.to_string());
+                warn!(host = %e.id, error = %why, "Reolink {} stopped pushing events: {why}. Events are asked for every {} s meanwhile; connecting push again in {} s", e.id, ctx.cfg.poll_secs, wait.as_secs());
             }
             Err(err) => {
                 let refused = err.downcast_ref::<api::LoginRefused>().is_some();
-                warn!(host = %e.id, error = %crate::redact::redact(&err.to_string()), "no push");
+                let why = crate::redact::redact(&err.to_string());
+                warn!(host = %e.id, error = %why, "Could not start push events from Reolink {}: {why}. Events are asked for every {} s instead; trying push again in {} s", e.id, ctx.cfg.poll_secs, if refused { AFTER_REFUSAL } else { wait }.as_secs());
                 ctx.alert(
                     "push_down",
                     &e.id,
@@ -936,7 +949,7 @@ async fn light_now(
     };
     if let Some(state) = publish {
         if let Err(e) = ctx.publisher.publish_state_partial(&id, &state).await {
-            warn!(device = %id, error = %e, "couldn't publish the spotlight");
+            warn!(device = %id, error = %e, "Could not publish the spotlight {id} as {}: {e}. homeCore shows its old state until the light next changes", if on { "on" } else { "off" });
         }
     }
 }
@@ -1005,13 +1018,13 @@ async fn seen(ctx: &Arc<Ctx>, host: &Arc<Host>, channel: u32, d: Detections) {
         .publish_state_partial(&cam.id, &camera::detections_state(&d, &cam.features))
         .await
     {
-        warn!(device = %cam.id, error = %e, "couldn't publish what it sees");
+        warn!(device = %cam.id, error = %e, "Could not publish what camera {} detects to homeCore: {e}. homeCore shows the old detections until they next change", cam.id);
     }
     // A press is a moment: set, then cleared, so the same button twice is two.
     if cam.features.doorbell && d.visitor && !before.visitor {
         for pushed in [json!({ "pushed": 1 }), json!({ "pushed": null })] {
             if let Err(e) = p.publish_state_partial(&cam.id, &pushed).await {
-                warn!(device = %cam.id, error = %e, "couldn't publish the doorbell press");
+                warn!(device = %cam.id, error = %e, "Could not publish the doorbell press on {}: {e}. Automations on the press may not run for this one", cam.id);
             }
         }
     }
@@ -1022,7 +1035,8 @@ async fn seen(ctx: &Arc<Ctx>, host: &Arc<Host>, channel: u32, d: Detections) {
         let (ctx, host) = (ctx.clone(), host.clone());
         tokio::spawn(async move {
             if let Err(e) = snapshot(&ctx, &host, &cam).await {
-                warn!(camera = %cam.id, error = %crate::redact::redact(&e.to_string()), "no snapshot");
+                let why = crate::redact::redact(&e.to_string());
+                warn!(camera = %cam.id, error = %why, "Could not take a still from camera {} after it detected something: {why}. Its last still stays until the next detection", cam.id);
             }
         });
     }
@@ -1081,7 +1095,7 @@ async fn prune(dir: &std::path::Path, camera: &str, keep: usize) {
         // Gone already is fine; anything else leaves stills piling up.
         if let Err(e) = tokio::fs::remove_file(&path).await {
             if e.kind() != std::io::ErrorKind::NotFound {
-                warn!(file = %path.display(), error = %e, "couldn't remove an old still");
+                warn!(file = %path.display(), error = %e, "Could not remove the old still {} of camera {camera}: {e}. Tried again after the next still; check the files folder's permissions", path.display());
             }
         }
     }
@@ -1247,7 +1261,7 @@ fn ir_auto(mode: &Value) -> Result<bool> {
 /// worked is confirmed by the state published for it.
 pub async fn report_failure(ctx: &Ctx, device_id: &str, e: &anyhow::Error) {
     let why = crate::redact::redact(&format!("{e:#}"));
-    warn!(device_id = %device_id, error = %why, "command failed");
+    warn!(device_id = %device_id, error = %why, "A command for {device_id} failed: {why}. The reason is sent back to homeCore; nothing is retried");
     let said = plugin_sdk_rs::CommandResult::failed(error_code(&why), why);
     if let Err(e) = ctx.publisher.publish_command_result(device_id, &said).await {
         tracing::debug!(device_id = %device_id, error = %crate::redact::redact(&e.to_string()), "command result not published");

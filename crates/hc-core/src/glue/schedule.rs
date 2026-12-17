@@ -50,7 +50,7 @@ pub async fn recalculate(state: &StateStore, pub_bus: &EventBus, device_id: &str
         Ok(Some(d)) => d,
         Ok(None) => return,
         Err(e) => {
-            warn!(%device_id, error = %e, "Schedule: read failed");
+            warn!(%device_id, error = %e, "Could not read schedule {device_id} to update it: {e}. It is tried again at the next tick");
             return;
         }
     };
@@ -116,6 +116,6 @@ pub async fn recalculate(state: &StateStore, pub_bus: &EventBus, device_id: &str
     })
     .await
     {
-        warn!(%device_id, error = %e, "Glue: could not update the device");
+        warn!(%device_id, error = %e, "Could not save schedule {device_id} as {}: {e}. It is tried again at the next tick", if is_active { "active" } else { "inactive" });
     }
 }

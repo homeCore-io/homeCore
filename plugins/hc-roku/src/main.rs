@@ -41,13 +41,13 @@ async fn main() {
     let cfg = match RokuConfig::load(&config_path) {
         Ok(c) => c,
         Err(e) => {
-            error!(error = %e, path = %config_path, "Failed to load config");
+            error!(error = %e, path = %config_path, "Could not load the settings file {config_path}: {e:#}. The plugin stops; fix the file and start it again");
             std::process::exit(1);
         }
     };
 
     for attempt in 1..=MAX_ATTEMPTS {
-        info!(attempt, max = MAX_ATTEMPTS, "Starting hc-roku plugin");
+        info!(attempt, max = MAX_ATTEMPTS, "Starting hc-roku (attempt {attempt} of {MAX_ATTEMPTS}): connecting to homeCore's broker at {}:{}", cfg.homecore.broker_host, cfg.homecore.broker_port);
         match try_start(
             &cfg,
             &config_path,
@@ -59,10 +59,10 @@ async fn main() {
             Ok(()) => return,
             Err(e) => {
                 if attempt < MAX_ATTEMPTS {
-                    error!(error = %e, attempt, "Startup failed; retrying in {RETRY_DELAY_SECS} s");
+                    error!(error = %e, attempt, "Could not start (attempt {attempt} of {MAX_ATTEMPTS}), connecting to homeCore's broker at {}:{} or setting up management: {e:#}. Trying again in {RETRY_DELAY_SECS} s", cfg.homecore.broker_host, cfg.homecore.broker_port);
                     tokio::time::sleep(Duration::from_secs(RETRY_DELAY_SECS)).await;
                 } else {
-                    error!(error = %e, "Startup failed after {MAX_ATTEMPTS} attempts; exiting");
+                    error!(error = %e, "Could not start after {MAX_ATTEMPTS} attempts, connecting to homeCore's broker at {}:{} or setting up management: {e:#}. The plugin stops; check the broker address and the plugin's password, then start it again", cfg.homecore.broker_host, cfg.homecore.broker_port);
                     std::process::exit(1);
                 }
             }
@@ -219,7 +219,7 @@ async fn try_start(
             )
             .await
         {
-            error!(error = %e, "SDK event loop exited with error");
+            error!(error = %e, "The connection to homeCore's broker stopped: {e}. It reconnects to the broker by itself, so this is a bug; please report it. Commands and state no longer pass between homeCore and the Rokus; restart the plugin");
         }
     });
 
@@ -227,7 +227,7 @@ async fn try_start(
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     if let Err(e) = publisher.publish_plugin_status("active").await {
-        warn!(error = %e, "Failed to publish plugin status");
+        warn!(error = %e, "Could not tell homeCore the plugin is active: {e}. It carries on; homeCore may show its status wrongly for now");
     }
 
     info!(

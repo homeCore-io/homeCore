@@ -407,6 +407,7 @@ pub(crate) fn event_frame(
         }
     }
 
+    let kind = event_type_name(&event);
     let json = match view {
         View::PluginUi => {
             serde_json::to_value(&event).map(|v| event_access::plugin_ui_only(&v).to_string())
@@ -418,7 +419,13 @@ pub(crate) fn event_frame(
     match json {
         Ok(j) => Some(j),
         Err(e) => {
-            warn!(error = %e, "Failed to serialize event");
+            warn!(
+                error = %e,
+                event = kind,
+                "Could not turn a {kind} event into JSON for {}'s event stream ({e}); that \
+                 event is not sent to it",
+                claims.sub
+            );
             None
         }
     }
@@ -443,13 +450,19 @@ pub(crate) async fn credential_holds(
         Actor::User { .. } => crate::auth_middleware::token_version_current(state, claims)
             .await
             .map_err(|_| "token_revoked"),
-        Actor::ApiKey { id, .. } => match state.store.get_api_key_by_id(id).await {
+        Actor::ApiKey { id, label, .. } => match state.store.get_api_key_by_id(id).await {
             Ok(Some(record)) if record.is_usable(now) => Ok(()),
             Ok(_) => Err("token_revoked"),
             // Fails closed, as `token_version_current` does: the client
             // reconnects, and is let back in if the key is good.
             Err(e) => {
-                warn!(error = %e, "Could not re-check an event stream's API key");
+                warn!(
+                    error = %e,
+                    key = %label,
+                    "Could not re-check API key {label:?} for its open event stream against the \
+                     key store ({e}); the stream is closed (token_revoked) and the client may \
+                     reconnect"
+                );
                 Err("token_revoked")
             }
         },
@@ -543,7 +556,15 @@ async fn handle_socket(
             .await
             .err(),
             Err(e) => {
-                warn!(error = %e, "Could not read the snapshot for an event stream");
+                warn!(
+                    error = %e,
+                    user = %claims.sub,
+                    ip = %remote_ip,
+                    "Could not read the house snapshot that {}'s new event stream from {remote_ip} \
+                     asked for ({e}); the stream is closed (snapshot_failed) and the client may \
+                     reconnect",
+                    claims.sub
+                );
                 Some("snapshot_failed")
             }
         }
@@ -639,7 +660,15 @@ async fn handle_socket(
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
-                            warn!("WS event stream lagged by {n} events");
+                            warn!(
+                                user = %claims.sub,
+                                ip = %remote_ip,
+                                missed = n,
+                                "Event stream for {} from {remote_ip} fell behind and missed {n} \
+                                 events; it is sent a fresh snapshot, or told it lagged so it can \
+                                 read again",
+                                claims.sub
+                            );
                             // The client missed `n` events, so what it shows is
                             // stale. One that asked for a snapshot gets a fresh
                             // one — the house as it is now, which it already
@@ -678,7 +707,8 @@ async fn handle_socket(
         client_id = client_id.as_deref().unwrap_or("-"),
         user_agent = user_agent.as_deref().unwrap_or("-"),
         reason = reason,
-        "WebSocket client disconnected"
+        "Event stream for {} from {remote_ip} closed: {reason}",
+        claims.sub
     );
 }
 

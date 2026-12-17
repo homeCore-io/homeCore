@@ -373,7 +373,7 @@ fn parse_multi_channel(
         // item is skipped — it used to become channel "0", and every
         // numbered sensor merged into one device.
         let Some(channel) = channel_of(&item["channel"]) else {
-            warn!(key, item = %item, "A sensor with no channel number; skipped");
+            warn!(key, item = %item, "Skipping a {key} sensor in the gateway's data: it has no channel number, so it can't be told apart from the others ({item})");
             continue;
         };
         let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");

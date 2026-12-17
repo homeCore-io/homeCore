@@ -529,7 +529,11 @@ pub async fn republish_schema(s: &Shared, node_id: u32) {
     };
     let state = build_state(&node, &s.translator);
     if let Err(e) = publish_schema(s, &node, &state).await {
-        warn!(node_id, error = %e, "Could not republish the schema");
+        warn!(
+            node_id,
+            error = %e,
+            "Could not send Z-Wave node {node_id}'s updated description (schema) to homeCore: {e}. Clients keep the old one until the node is published again"
+        );
     }
 }
 
@@ -581,7 +585,13 @@ async fn say_alerts(s: &Shared, device_id: &str, patch: &Value, force: bool) {
         })
         .collect();
     if let Err(e) = s.publisher.set_alerts(device_id, &alerts).await {
-        warn!(device_id, error = %e, "Could not say the alerts");
+        warn!(
+            device_id,
+            alerts = ?now,
+            error = %e,
+            "Could not send {device_id}'s alerts ({}) to homeCore: {e}. They are sent again when they next change",
+            if now.is_empty() { "none".to_string() } else { now.join(", ") }
+        );
     }
 }
 
@@ -598,7 +608,11 @@ pub async fn run(s: Arc<Shared>, cmd_rx: mpsc::Receiver<(String, Value)>) {
         s.net().connection.state = "connecting";
         match session(&s, &mut polled).await {
             Ok(why) => {
-                warn!(reason = %why, "Lost the connection to Z-Wave JS; reconnecting");
+                warn!(
+                    reason = %why,
+                    "Lost the connection to zwave-js-server at {}: {why}. Every Z-Wave device is marked unavailable; reconnecting in 2 s",
+                    crate::network::redact_url(&s.cfg.server.url)
+                );
                 backoff = 2;
                 went_offline(&s, &why).await;
                 // A pause even after a good session: a server that closes
@@ -608,7 +622,12 @@ pub async fn run(s: Arc<Shared>, cmd_rx: mpsc::Receiver<(String, Value)>) {
             }
             Err(e) => {
                 let why = format!("{e:#}");
-                warn!(error = %why, backoff_secs = backoff, "Cannot reach Z-Wave JS; retrying");
+                warn!(
+                    error = %why,
+                    backoff_secs = backoff,
+                    "Cannot reach zwave-js-server at {}: {why}. Every Z-Wave device stays unavailable; trying again in {backoff} s. Check that zwave-js-server is running and [server].url is right",
+                    crate::network::redact_url(&s.cfg.server.url)
+                );
                 // A handshake that failed after the socket opened (a refused
                 // set_api_schema, a start_listening with no nodes) leaves the
                 // connection up; end it rather than keep it through the wait.
@@ -632,7 +651,12 @@ async fn session(s: &Arc<Shared>, polled: &mut bool) -> Result<String> {
         driver_version = %v.driver_version,
         min_schema = v.min_schema_version,
         max_schema = v.max_schema_version,
-        "Connected to zwave-js-server"
+        "Connected to zwave-js-server {} (driver {}) at {}; it speaks API schema {} to {}. Setting the schema and asking for the network next",
+        v.server_version,
+        v.driver_version,
+        crate::network::redact_url(&url),
+        v.min_schema_version,
+        v.max_schema_version
     );
     let schema = s.cfg.server.schema_version.clamp(
         v.min_schema_version,
@@ -663,10 +687,21 @@ async fn session(s: &Arc<Shared>, polled: &mut bool) -> Result<String> {
     }
     s.client.set_ready(true);
     s.notices.clear("server_unreachable");
-    info!(nodes = nodes.len(), schema, "Z-Wave network ready");
+    info!(
+        nodes = nodes.len(),
+        schema,
+        "Z-Wave network ready: zwave-js-server listed {} nodes (API schema {schema}); publishing them to homeCore",
+        nodes.len()
+    );
     for node in &nodes {
         if let Err(e) = publish_node(s, node).await {
-            warn!(node_id = node.node_id, error = %e, "Could not publish a node");
+            warn!(
+                node_id = node.node_id,
+                error = %e,
+                "Could not publish Z-Wave node {} ({}) to homeCore after connecting: {e}. It is published again on its next ready event, a rescan or a reconnect",
+                node.node_id,
+                display_name(node)
+            );
         }
     }
     if !*polled {
@@ -701,7 +736,11 @@ async fn went_offline(s: &Shared, why: &str) {
     for id in ids {
         let device_id = s.device_id(id);
         if let Err(e) = s.publisher.publish_availability(&device_id, false).await {
-            warn!(device_id, error = %e, "Could not say the device is unavailable");
+            warn!(
+                device_id,
+                error = %e,
+                "Could not mark {device_id} unavailable in homeCore after losing zwave-js-server: {e}. It may show as online until the connection is back"
+            );
         }
     }
     s.notices.raise(
@@ -737,7 +776,8 @@ fn apply_state(s: &Shared, answer: &Value) -> Result<Vec<NodeState>> {
             Some(n) => nodes.push(n),
             None => warn!(
                 node_id = ?raw.get("nodeId"),
-                "A node in the list did not parse; what was known of it is kept"
+                "Z-Wave node {} in zwave-js-server's node list did not parse; what was known of it before is kept and it is not published again now",
+                raw.get("nodeId").map_or_else(|| "(no id)".to_string(), |v| v.to_string())
             ),
         }
     }
@@ -779,7 +819,13 @@ pub async fn rescan(s: &Shared) -> Result<usize, ZwError> {
     let nodes = apply_state(s, &answer).map_err(|e| ZwError::new("malformed", e.to_string()))?;
     for node in &nodes {
         if let Err(e) = publish_node(s, node).await {
-            warn!(node_id = node.node_id, error = %e, "Rescan: could not publish a node");
+            warn!(
+                node_id = node.node_id,
+                error = %e,
+                "Rescan: could not publish Z-Wave node {} ({}) to homeCore: {e}. The rescan carries on with the rest; run it again to retry",
+                node.node_id,
+                display_name(node)
+            );
         }
     }
     Ok(nodes.len())
@@ -800,7 +846,12 @@ pub async fn refresh_node(s: &Shared, node_id: u32) -> Result<NodeState, ZwError
         .ok_or_else(|| ZwError::new("malformed", "Z-Wave JS sent no node"))?;
     s.net().nodes.insert(node_id, node.clone());
     if let Err(e) = publish_node(s, &node).await {
-        warn!(node_id, error = %e, "Could not publish a node");
+        warn!(
+            node_id,
+            error = %e,
+            "Read Z-Wave node {node_id} ({}) afresh from zwave-js-server, but could not publish it to homeCore: {e}. homeCore keeps the old state until it next reports",
+            display_name(&node)
+        );
     }
     Ok(node)
 }
@@ -866,9 +917,20 @@ async fn refresh_primary_state(s: Arc<Shared>, nodes: Vec<NodeState>) {
                 )
                 .await;
             if let Err(e) = r {
-                warn!(node_id = node.node_id, cc, error = %e, "A startup poll failed; its reading may be old");
+                warn!(
+                    node_id = node.node_id,
+                    cc,
+                    property = %prop,
+                    error = %e,
+                    "Startup refresh: Z-Wave node {} ({}) did not answer a read of {prop} (command class {cc}): {e}. homeCore shows its cached value, which may be old, until the node reports",
+                    node.node_id,
+                    display_name(node)
+                );
                 if e.code == "not_connected" || e.code == "disconnected" {
-                    warn!(polled, "The startup poll stopped: the connection went");
+                    warn!(
+                        polled,
+                        "Startup refresh stopped after {polled} reads: the connection to zwave-js-server went. It is not run again on reconnect; the remaining nodes show their cached values"
+                    );
                     return;
                 }
                 failed += 1;
@@ -880,11 +942,15 @@ async fn refresh_primary_state(s: Arc<Shared>, nodes: Vec<NodeState>) {
     if failed > 0 {
         warn!(
             polled,
-            failed, "Refreshed primary-state values, some failed"
+            failed,
+            "Startup refresh done: read {polled} on/off, level, mode and similar values from mains-powered Z-Wave nodes, {failed} of them failed (each logged above). Those show cached values until the node reports"
         );
         return;
     }
-    info!(polled, "Refreshed primary-state values");
+    info!(
+        polled,
+        "Startup refresh done: read {polled} on/off, level, mode and similar values from mains-powered Z-Wave nodes, so homeCore shows what they are doing now rather than zwave-js-server's cache"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -901,7 +967,16 @@ async fn on_event(s: &Arc<Shared>, ev: RawEvent) {
         _ => on_node_event(s, &ev).await,
     };
     if let Err(e) = r {
-        warn!(event = %ev.event, error = %e, "An event could not be handled");
+        warn!(
+            event = %ev.event,
+            source = %ev.source,
+            node_id = ?ev.node_id,
+            error = %e,
+            "Could not handle the {} event \"{}\"{} from zwave-js-server: {e}. It is skipped; what it reported shows in homeCore when the node next reports",
+            ev.source,
+            ev.event,
+            ev.node_id.map(|n| format!(" for node {n}")).unwrap_or_default()
+        );
     }
 }
 
@@ -910,7 +985,11 @@ async fn on_controller_event(s: &Arc<Shared>, ev: &RawEvent) -> Result<()> {
         "node added" => {
             // Known now, published once its interview is done (`ready`).
             if let Some(node) = ev.get("node").and_then(NodeState::from_value) {
-                info!(node_id = node.node_id, "Node added; interviewing");
+                info!(
+                    node_id = node.node_id,
+                    "Z-Wave node {} joined the network; zwave-js-server is interviewing it, and it is published to homeCore once that is done",
+                    node.node_id
+                );
                 s.net().nodes.insert(node.node_id, node);
             }
         }
@@ -928,7 +1007,11 @@ async fn on_controller_event(s: &Arc<Shared>, ev: &RawEvent) -> Result<()> {
             // stays for it.
             let reason = ev.get("reason").and_then(Value::as_u64);
             if matches!(reason, Some(3 | 4)) {
-                info!(node_id, "Node replaced; its device is kept for the new one");
+                info!(
+                    node_id,
+                    "Z-Wave node {node_id} was replaced (removal reason {}); its homeCore device, room and automations are kept for the new device on the same node id",
+                    reason.unwrap_or_default()
+                );
                 return Ok(());
             }
             forget_node(s, node_id).await?;
@@ -977,7 +1060,11 @@ pub async fn forget_node(s: &Shared, node_id: u32) -> Result<()> {
     s.net().nodes.remove(&node_id);
     s.translator.forget_node(node_id);
     if let Err(e) = s.names.forget_node(node_id).await {
-        warn!(node_id, error = %e, "The node's code names were not forgotten on disk");
+        warn!(
+            node_id,
+            error = %e,
+            "Z-Wave node {node_id} left the network, but its lock code names could not be removed from disk: {e}. A lock later given this node number may show them"
+        );
     }
     s.cleaned
         .lock()
@@ -1009,7 +1096,11 @@ pub async fn forget_node(s: &Shared, node_id: u32) -> Result<()> {
     s.publisher
         .unregister_device(&plugin_id, &device_id)
         .await?;
-    info!(node_id, device_id, "Node left the network; device removed");
+    info!(
+        node_id,
+        device_id,
+        "Z-Wave node {node_id} left the network, so {device_id} was removed from homeCore"
+    );
     Ok(())
 }
 
@@ -1055,7 +1146,11 @@ async fn on_node_event(s: &Arc<Shared>, ev: &RawEvent) -> Result<()> {
                 .as_ref()
                 .is_some_and(|a| battery::is_warning_event(cc, a))
             {
-                info!(node_id, "Battery low, says the device");
+                info!(
+                    node_id,
+                    device_id,
+                    "Z-Wave node {node_id} ({device_id}) reports its battery is low; battery_low is set until it reads healthy again"
+                );
                 s.publisher
                     .publish_state_partial(&device_id, &json!({ "battery_low": true }))
                     .await?;
@@ -1090,7 +1185,26 @@ async fn on_node_event(s: &Arc<Shared>, ev: &RawEvent) -> Result<()> {
                     .publish_availability(&device_id, status != 3)
                     .await?;
             }
-            info!(node_id, event = %ev.event, "Node status");
+            // Sleep and wake-up are a battery device's routine, many times a
+            // day: debug. Dead and alive change what homeCore shows.
+            match status {
+                3 => warn!(
+                    node_id,
+                    event = %ev.event,
+                    "Z-Wave node {node_id} ({device_id}) is dead: the controller could not reach it. It is marked offline in homeCore until it answers again"
+                ),
+                4 => info!(
+                    node_id,
+                    event = %ev.event,
+                    "Z-Wave node {node_id} ({device_id}) is alive again: the controller reached it. It is marked online in homeCore"
+                ),
+                _ => debug!(
+                    node_id,
+                    event = %ev.event,
+                    "Z-Wave node {node_id} ({device_id}) reports {}; its availability is unchanged",
+                    ev.event
+                ),
+            }
         }
         "node status changed" => {
             let status = ev
@@ -1118,7 +1232,12 @@ async fn on_node_event(s: &Arc<Shared>, ev: &RawEvent) -> Result<()> {
             };
             s.net().nodes.insert(node_id, node.clone());
             publish_node(s, &node).await?;
-            info!(node_id, "Node ready — published");
+            info!(
+                node_id,
+                device_id,
+                "Z-Wave node {node_id} ({}) finished its interview; published to homeCore as {device_id}",
+                display_name(&node)
+            );
         }
         "interview stage completed" => {
             if let Some(stage) = ev.get("stageName") {
@@ -1200,8 +1319,15 @@ async fn on_value(s: &Arc<Shared>, node_id: u32, args: &Value) -> Result<()> {
                     );
                     return;
                 }
+                let action = e.action;
                 if let Err(err) = publish_lock_event(&s, node_id, e).await {
-                    warn!(node_id, error = %err, "Could not publish a lock event");
+                    warn!(
+                        node_id,
+                        action,
+                        error = %err,
+                        "Could not publish the lock on Z-Wave node {node_id}'s {} report (from its older alarm report) to homeCore: {err}. It is not sent again",
+                        action
+                    );
                 }
             });
         }
@@ -1215,7 +1341,12 @@ async fn on_value(s: &Arc<Shared>, node_id: u32, args: &Value) -> Result<()> {
         ) {
             if s.names.of(node_id).contains_key(&slot) {
                 if let Err(e) = s.names.set(node_id, slot, None).await {
-                    warn!(node_id, slot, error = %e, "A cleared code's name was not forgotten on disk");
+                    warn!(
+                        node_id,
+                        slot,
+                        error = %e,
+                        "The lock on Z-Wave node {node_id} cleared code slot {slot}, but the slot's name could not be removed from disk: {e}. The name may come back after a restart"
+                    );
                 }
                 republish_schema(s, node_id).await;
             }
@@ -1319,7 +1450,17 @@ async fn publish_lock_event(s: &Shared, node_id: u32, e: LockEvent) -> Result<()
         "locked" | "unlocked" => patch["jammed"] = json!(false),
         _ => {}
     }
-    info!(node_id, action = e.action, method = ?e.method, slot = ?e.slot, "Lock event");
+    info!(
+        node_id,
+        device_id,
+        action = e.action,
+        method = ?e.method,
+        slot = ?e.slot,
+        "The lock on Z-Wave node {node_id} ({device_id}) reports {} (how: {}{}); publishing it to homeCore",
+        e.action,
+        e.method.unwrap_or("not said"),
+        e.slot.map(|n| format!(", code slot {n}")).unwrap_or_default()
+    );
     // A lock or unlock "by radio" right after homeCore asked for one is
     // homeCore's: say who.
     let cause = (e.method == Some("rf"))
@@ -1423,7 +1564,7 @@ async fn command_intake(s: Arc<Shared>, mut cmd_rx: mpsc::Receiver<(String, Valu
         let Some(node_id) = s.node_of(&device_id) else {
             warn!(
                 device_id,
-                "A command for a device that is not one of this network's"
+                "Refused a command for {device_id}: it is not a node on this Z-Wave network (removed, or never one). Nothing was sent; the command is reported failed"
             );
             report(
                 &s,
@@ -1459,7 +1600,7 @@ async fn command_intake(s: Arc<Shared>, mut cmd_rx: mpsc::Receiver<(String, Valu
             report(&s, &device_id, "set", Err(why.into())).await;
         }
     }
-    warn!("The command channel closed; no more device commands will be taken");
+    warn!("hc-zwave's command channel from homeCore closed (its connection to homeCore's broker ended), so no more device commands are taken. Restart hc-zwave to take commands again");
 }
 
 /// One node's commands, one after another. Each holds the node's turn
@@ -1516,7 +1657,11 @@ pub async fn set_value(s: &Shared, node_id: u32, w: &translator::Write) -> Resul
         cc = w.command_class,
         endpoint = w.endpoint,
         property = %w.property,
-        "Sending node.set_value"
+        "Setting {} on Z-Wave node {node_id} (command class {}, endpoint {}, property {}), as a command or action asked",
+        w.attribute,
+        w.command_class,
+        w.endpoint,
+        w.property
     );
     if w.command_class != 99 {
         debug!(node_id, value = %w.value, "node.set_value value");
@@ -1562,7 +1707,13 @@ async fn execute_command(s: &Shared, device_id: &str, cmd: &Value) {
         let why = if unrecognised.is_empty() {
             NOTHING.to_string()
         } else {
-            warn!(node_id, attributes = ?unrecognised, "Nothing in the command can be written to this device");
+            warn!(
+                node_id,
+                device_id,
+                attributes = ?unrecognised,
+                "Refused a command for {device_id} (Z-Wave node {node_id}): it has nothing it can write for {}. Nothing was sent; the command is reported failed",
+                unrecognised.join(", ")
+            );
             format!("this device can't be set to {}", unrecognised.join(", "))
         };
         report(s, device_id, "set", Err(why)).await;
@@ -1667,7 +1818,12 @@ pub async fn report(s: &Shared, device_id: &str, operation: &str, result: Result
         Err(e) => plugin_sdk_rs::CommandResult::failed(error_code(e), e.as_str()),
     };
     if let Err(e) = s.publisher.publish_command_result(device_id, &said).await {
-        warn!(device_id, error = %e, "Could not publish the command result");
+        warn!(
+            device_id,
+            operation,
+            error = %e,
+            "Couldn't tell homeCore how the command {operation} for {device_id} went: {e}. homeCore counts the command as unconfirmed unless the device's state shows the change"
+        );
     }
     result_event(s, device_id, operation, &result).await;
 }
@@ -1689,7 +1845,12 @@ pub async fn note_result(
 /// `last_command_error` on the device, when it changes.
 async fn note_on_device(s: &Shared, device_id: &str, operation: &str, result: &Result<(), String>) {
     if let Err(e) = result {
-        warn!(device_id, operation, error = %e, "Command failed");
+        warn!(
+            device_id,
+            operation,
+            error = %e,
+            "{operation} on {device_id} failed: {e}. It is shown as the device's last_command_error and not retried"
+        );
     }
     let now = result.as_ref().err().cloned();
     let changed = {
@@ -1703,13 +1864,21 @@ async fn note_on_device(s: &Shared, device_id: &str, operation: &str, result: &R
             .publish_state_partial(device_id, &json!({ "last_command_error": now }))
             .await
         {
-            warn!(device_id, error = %e, "Could not say the command's error on the device");
+            warn!(
+                device_id,
+                error = %e,
+                "Could not update {device_id}'s last_command_error in homeCore after {operation}: {e}. It shows the previous value until the next command"
+            );
         }
         // homeCore takes any state as a sign of life; while Z-Wave JS is
         // away, say again that the device is not reachable.
         if !s.client.is_ready() {
             if let Err(e) = s.publisher.publish_availability(device_id, false).await {
-                warn!(device_id, error = %e, "Could not say the device is unavailable");
+                warn!(
+                    device_id,
+                    error = %e,
+                    "Could not mark {device_id} unavailable again while zwave-js-server is away: {e}. homeCore may show it as online until the connection is back"
+                );
             }
         }
     }
@@ -1732,7 +1901,12 @@ async fn result_event(s: &Shared, device_id: &str, operation: &str, result: &Res
         .publish_event("plugin_command_result", &payload)
         .await
     {
-        warn!(device_id, error = %e, "Could not publish the command result event");
+        warn!(
+            device_id,
+            operation,
+            error = %e,
+            "Could not publish the plugin_command_result event for {operation} on {device_id}: {e}. The command's own result was still sent; only the event is missing"
+        );
     }
 }
 

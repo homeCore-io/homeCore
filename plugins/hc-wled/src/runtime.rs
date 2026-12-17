@@ -92,7 +92,7 @@ impl Runtime {
     /// warning listing the controllers that do not.
     pub async fn mark(&self, dev: &DeviceConfig, online: bool) {
         if let Err(e) = self.publisher.set_available(&dev.device_id, online).await {
-            warn!(hc_id = %dev.device_id, online, error = %e, "couldn't publish availability");
+            warn!(hc_id = %dev.device_id, online, error = %e, "Could not tell homeCore that WLED {} ({}) is {}: {e}. homeCore may show it wrongly until its availability is sent again", dev.name, dev.host, if online { "online" } else { "offline" });
         }
         if online {
             self.not_answering.answered(&dev.device_id);
@@ -181,7 +181,7 @@ impl Runtime {
             }
         }
         if let Err(e) = self.publisher.set_alerts(hc_id, &alerts).await {
-            warn!(hc_id, error = %e, "publishing alerts failed");
+            warn!(hc_id, error = %e, "Could not send the alerts (firmware update, restarted by itself) of WLED {hc_id} to homeCore: {e}. Sent again at its next info refresh");
         }
     }
 
@@ -195,7 +195,7 @@ impl Runtime {
             .map(|s| s.attributes());
         if let Some(a) = attrs {
             if let Err(e) = self.publisher.publish_state_partial(hc_id, &a).await {
-                warn!(hc_id, error = %e, "couldn't publish the firmware status");
+                warn!(hc_id, error = %e, "Could not send the firmware status of WLED {hc_id} to homeCore: {e}. Sent again at its next info refresh");
             }
         }
         self.publish_alerts(hc_id).await;

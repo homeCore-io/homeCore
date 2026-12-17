@@ -283,7 +283,10 @@ async fn answer_or_cancel(ctx: &StreamContext) -> Option<Value> {
         r = ctx.await_respond() => match r {
             Ok(v) => Some(v),
             Err(e) => {
-                warn!(error = %e, "The answer to a step could not be read; stopping");
+                warn!(
+                    error = %e,
+                    "Could not read the operator's answer to a step of a Z-Wave action (adding or removing a device): {e}. The action stops as if cancelled"
+                );
                 None
             }
         },
@@ -300,7 +303,11 @@ async fn stop(ctx: &StreamContext, s: &Shared, command: &str, doing: &str) {
         .request(json!({ "command": command }), Duration::from_secs(10))
         .await
     {
-        warn!(command, error = %e, "The controller was not told to stop");
+        warn!(
+            command,
+            error = %e,
+            "The Z-Wave controller did not take {command}, so it may still be {doing}: {e}. The action warns the operator on its stream"
+        );
         if let Err(e2) = ctx
             .warning(
                 format!("The controller may still be {doing}: it was not told to stop ({e})"),
@@ -308,7 +315,10 @@ async fn stop(ctx: &StreamContext, s: &Shared, command: &str, doing: &str) {
             )
             .await
         {
-            warn!(error = %e2, "Could not say so on the stream");
+            warn!(
+                error = %e2,
+                "Could not warn the operator on the action's stream that the Z-Wave controller may still be {doing}: {e2}. Only this log says so"
+            );
         }
     }
 }
@@ -446,7 +456,10 @@ async fn include_node(ctx: StreamContext, params: Value, s: Arc<Shared>) -> Resu
                 let ev = match ev {
                     Ok(ev) => ev,
                     Err(broadcast::error::RecvError::Lagged(missed)) => {
-                        warn!(missed, "Adding a device: some of the controller's news was missed");
+                        warn!(
+                            missed,
+                            "Adding a Z-Wave device: {missed} of the controller's events were missed because this action read them too slowly. It carries on with the next one; if it stalls, cancel and start again"
+                        );
                         continue;
                     }
                     Err(broadcast::error::RecvError::Closed) => {
@@ -501,7 +514,11 @@ async fn include_node(ctx: StreamContext, params: Value, s: Arc<Shared>) -> Resu
                             }
                         }
                         security = grant.iter().map(|c| class_name(*c)).next().map(str::to_string);
-                        info!(granted = ?grant, "Granting security classes");
+                        info!(
+                            granted = ?grant,
+                            "Adding a Z-Wave device: granting it the security classes the operator chose ({})",
+                            grant.iter().map(|c| class_name(*c)).collect::<Vec<_>>().join(", ")
+                        );
                         if let Err(e) = s
                             .client
                             .request(
@@ -706,7 +723,11 @@ async fn name_step(
         }
     }
     if let Err(e) = bridge::refresh_node(s, node_id).await {
-        warn!(node_id, error = %e, "Could not read the new node back");
+        warn!(
+            node_id,
+            error = %e,
+            "Added Z-Wave node {node_id}, but reading it back from zwave-js-server failed: {e}. Its name and room may not show in homeCore until it next reports"
+        );
         ctx.warning(
             format!("Its name and room may not show in homeCore until it next reports: {e}"),
             None,
@@ -772,7 +793,10 @@ async fn exclude_node(ctx: StreamContext, _params: Value, s: Arc<Shared>) -> Res
                 let ev = match ev {
                     Ok(ev) => ev,
                     Err(broadcast::error::RecvError::Lagged(missed)) => {
-                        warn!(missed, "Removing a device: some of the controller's news was missed");
+                        warn!(
+                            missed,
+                            "Removing a Z-Wave device: {missed} of the controller's events were missed because this action read them too slowly. It carries on with the next one; if it stalls, cancel and start again"
+                        );
                         continue;
                     }
                     Err(broadcast::error::RecvError::Closed) => return ctx.error("The plugin stopped listening to the controller").await,
@@ -831,7 +855,10 @@ async fn rebuild_routes(ctx: StreamContext, _params: Value, s: Arc<Shared>) -> R
                     // Still rebuilding, as far as anyone knows: the page
                     // keeps saying so.
                     Err(e) => {
-                        warn!(error = %e, "The controller was not told to stop rebuilding routes");
+                        warn!(
+                            error = %e,
+                            "Cancelling the Z-Wave route rebuild, but the controller did not take the stop: {e}. It may still be rebuilding routes; the action says so on its stream"
+                        );
                         ctx.warning(format!("The controller may still be rebuilding routes: it was not told to stop ({e})"), None).await?;
                     }
                 }
@@ -846,7 +873,10 @@ async fn rebuild_routes(ctx: StreamContext, _params: Value, s: Arc<Shared>) -> R
                 let ev = match ev {
                     Ok(ev) => ev,
                     Err(broadcast::error::RecvError::Lagged(missed)) => {
-                        warn!(missed, "Rebuilding routes: some progress was missed");
+                        warn!(
+                            missed,
+                            "Rebuilding Z-Wave routes: {missed} progress events were missed because this action read them too slowly. It checks the network's own record to see whether the rebuild already ended"
+                        );
                         // The end may have been among what was missed; the
                         // network's own record of it is not.
                         let (rebuilding, progress) = {

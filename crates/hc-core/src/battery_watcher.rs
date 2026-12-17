@@ -65,17 +65,17 @@ async fn run(
     notify: Option<Arc<NotificationService>>,
     config: watch::Receiver<BatteryConfig>,
 ) {
-    info!("Battery watcher starting");
+    info!("Battery watcher starting: devices' battery levels are checked against the low battery threshold on every report");
     let mut rx = pub_bus.subscribe();
     loop {
         let event = match rx.recv().await {
             Ok(e) => e,
             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                warn!(skipped = n, "Battery watcher lagged behind event bus");
+                warn!(skipped = n, "Battery watcher fell behind the event bus and missed {n} events; a battery going low or recovering in them is seen at that device's next report");
                 continue;
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                info!("Battery watcher: event bus closed, stopping");
+                info!("Battery watcher stopped: the event bus closed (homeCore is shutting down)");
                 return;
             }
         };
@@ -119,7 +119,7 @@ async fn run(
             Ok(Some(edge)) => edge,
             Ok(None) => continue,
             Err(e) => {
-                warn!(device_id = %device_id, error = %e, "Battery latch evaluation failed");
+                warn!(device_id = %device_id, error = %e, "Could not check the battery of {device_id} at {pct}% against the low threshold: {e}. No low or recovered event this time; its next report tries again");
                 continue;
             }
         };
@@ -147,7 +147,7 @@ async fn run(
             },
         };
         if let Err(e) = pub_bus.publish(event) {
-            warn!(error = %e, "Failed to publish battery event");
+            warn!(device_id = %device_id, error = %e, "Could not announce the battery change of {device_id} ({pct}%): {e}. Rules on battery low or recovered do not hear of it");
         }
 
         // Optional notify shortcut.
@@ -180,7 +180,7 @@ async fn run(
                     ),
                 };
                 if let Err(e) = svc.notify(channel, &title, &message).await {
-                    warn!(channel = %channel, error = %e, "Battery notify shortcut failed");
+                    warn!(channel = %channel, error = %e, "Could not send the battery notice for {device_id} to channel {channel}: {e}. It is not sent again");
                 }
             }
         }

@@ -123,7 +123,12 @@ pub async fn list_audit(
     match s.store.query_audit(&q).await {
         Ok(rows) => (StatusCode::OK, Json::<Vec<AuditEntry>>(rows)).into_response(),
         Err(e) => {
-            tracing::warn!(error = %e, "audit query failed");
+            tracing::warn!(
+                error = %e,
+                "Could not read the audit log for {}: {e}. The request got 500; check the data \
+                 directory's disk",
+                claims.sub
+            );
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": "audit store unavailable" })),

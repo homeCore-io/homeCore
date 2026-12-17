@@ -31,7 +31,7 @@ pub async fn recalculate(state: &StateStore, pub_bus: &EventBus, device_id: &str
         Ok(Some(d)) => d,
         Ok(None) => return,
         Err(e) => {
-            warn!(%device_id, error = %e, "Threshold: read failed");
+            warn!(%device_id, error = %e, "Could not read threshold {device_id} to update it: {e}. It keeps its last state until its source changes again");
             return;
         }
     };
@@ -43,7 +43,7 @@ pub async fn recalculate(state: &StateStore, pub_bus: &EventBus, device_id: &str
     {
         Some(s) => s.to_string(),
         None => {
-            warn!(%device_id, "Threshold: no source_device_id");
+            warn!(%device_id, "Threshold {device_id} has no source_device_id, so there is nothing to compare; it keeps its last state. Give it a source device");
             return;
         }
     };
@@ -97,7 +97,7 @@ pub async fn recalculate(state: &StateStore, pub_bus: &EventBus, device_id: &str
     })
     .await
     {
-        warn!(%device_id, error = %e, "Glue: could not update the device");
+        warn!(%device_id, error = %e, "Could not save threshold {device_id} as {} (source value {val}): {e}. It shows its old state until its source changes again", if new_above { "above" } else { "below" });
     }
 }
 

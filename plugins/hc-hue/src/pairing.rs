@@ -119,8 +119,10 @@ impl PairingHandle {
 
     /// Hand a paired bridge to the runtime, which starts reading it now.
     pub(crate) async fn add_bridge(&self, target: BridgeTarget) {
-        if self.new_bridge_tx.send(target).await.is_err() {
-            warn!("The Hue runtime has stopped; the paired bridge starts on the next restart");
+        if let Err(tokio::sync::mpsc::error::SendError(target)) =
+            self.new_bridge_tx.send(target).await
+        {
+            warn!(bridge_id = %target.bridge_id, host = %target.host, "Paired Hue bridge {} at {}, but the Hue runtime has stopped, so it is not started now. It starts when the plugin restarts, if its key was saved", target.bridge_id, target.host);
         }
     }
 }
@@ -214,7 +216,7 @@ async fn unpair_bridge(ctx: StreamContext, params: Value, handle: UnpairHandle) 
                 // The runtime dropped the request without an answer: it is
                 // going away. Its devices may still be registered, so this is
                 // not "removed".
-                warn!(bridge_id = %bridge_id, "unpair: the bridge runtime stopped before answering");
+                warn!(bridge_id = %bridge_id, "Removing Hue bridge {bridge_id}: the Hue runtime stopped before it answered, so its devices may still be registered and its key is kept. Try again once the plugin is running");
                 return ctx
                     .error(
                         "The Hue runtime stopped before it could remove the bridge's devices; \
@@ -225,7 +227,7 @@ async fn unpair_bridge(ctx: StreamContext, params: Value, handle: UnpairHandle) 
             }
         }
     } else {
-        warn!("unpair: runtime channel closed; clearing learned state only");
+        warn!(bridge_id = %bridge_id, "Removing Hue bridge {bridge_id}: the Hue runtime is not running, so only its saved key is cleared. Its devices are left for the next start to clean up");
         // Said in the run too: its devices are not removed, only the key.
         ctx.warning("The Hue runtime is not running: the stored key is cleared, but the bridge's devices are left for the next start to clean up.", None)
             .await?;
@@ -244,7 +246,8 @@ async fn unpair_bridge(ctx: StreamContext, params: Value, handle: UnpairHandle) 
         bridge_id = %bridge_id,
         devices_removed,
         was_running,
-        "Bridge removed: devices unregistered and app_key cleared from learned state"
+        "Removed Hue bridge {bridge_id} as asked: {devices_removed} device(s) unregistered and its key cleared from homeCore's learned state{}",
+        if was_running { "" } else { " (it was not running)" }
     );
 
     ctx.complete(json!({
@@ -423,7 +426,9 @@ async fn pair_bridge(ctx: StreamContext, params: Value, handle: PairingHandle) -
     info!(
         bridge_id = %paired_target.bridge_id,
         host = %paired_target.host,
-        "Bridge app_key persisted to core learned state (not config.toml)"
+        "Paired Hue bridge {} at {}: its key is saved in homeCore's learned state (not the settings file)",
+        paired_target.bridge_id,
+        paired_target.host
     );
 
     // Hand the populated target to the runtime so it starts publishing
@@ -431,7 +436,7 @@ async fn pair_bridge(ctx: StreamContext, params: Value, handle: PairingHandle) -
     // closed we still consider the pairing successful (the next plugin
     // restart will pick up the saved config).
     if let Err(e) = handle.new_bridge_tx.send(paired_target.clone()).await {
-        warn!(error = %e, "failed to forward paired bridge to runtime; restart will pick it up");
+        warn!(bridge_id = %paired_target.bridge_id, host = %paired_target.host, error = %e, "Paired Hue bridge {} at {}, but could not hand it to the Hue runtime (it has stopped). Its key is saved; it starts when the plugin restarts", paired_target.bridge_id, paired_target.host);
     }
 
     let _ = ctx
@@ -683,7 +688,7 @@ async fn poll_for_app_key(ctx: &StreamContext, api: &HueApiClient) -> Result<Opt
                     )
                     .await?;
                 } else {
-                    info!(error = %msg, "Hue pairing returned non-recoverable error");
+                    warn!(bridge_id = %api.target().bridge_id, host = %api.target().host, error = %msg, "Pairing with Hue bridge {} at {} failed: {msg}. Pairing stops; start it again from the plugin's page", api.target().bridge_id, api.target().host);
                     return Err(e);
                 }
             }

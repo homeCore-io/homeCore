@@ -170,7 +170,9 @@ impl CoreAnswers {
                 device_id,
                 code = f.code,
                 message = %f.message,
-                "core device command not carried out"
+                "Command to {device_id} not carried out ({}): {}. The sender is told on its cmd/result topic",
+                f.code,
+                f.message
             ),
         }
         let Some(tx) = &self.tx else { return };
@@ -182,11 +184,11 @@ impl CoreAnswers {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => warn!(
                 device_id,
-                "core device command result not published: too many waiting to go out"
+                "Result of the command to {device_id} not published: over {ANSWERS_QUEUED} results are already waiting to go out. It is dropped; the sender sees no result for it"
             ),
             Err(mpsc::error::TrySendError::Closed(_)) => warn!(
                 device_id,
-                "core device command result not published: the publisher has stopped"
+                "Result of the command to {device_id} not published: the publisher of homeCore's own devices has stopped. It is dropped; the sender sees no result for it"
             ),
         }
     }
@@ -221,7 +223,7 @@ pub fn spawn(publish: PublishHandle, pub_bus: &EventBus, state: StateStore) -> C
             match run.await {
                 Ok(()) => return,
                 Err(e) => {
-                    error!(error = %e, "Core devices publisher failed; starting it again");
+                    error!(error = %e, "The publisher of homeCore's own devices to MQTT crashed: {e}. Starting it again in {} s; it then publishes every device again", RESTART_AFTER.as_secs());
                     tokio::time::sleep(RESTART_AFTER).await;
                 }
             }
@@ -254,7 +256,9 @@ impl Publisher {
         let mut link = self.publish.link();
         let _ = link.borrow_and_update();
         self.resync();
-        info!("Core devices publishing on homecore/devices/core/");
+        info!(
+            "Publishing homeCore's own devices (helpers, timers, modes) on homecore/devices/core/"
+        );
         loop {
             let up = self.publish.connected();
             if up {
@@ -265,7 +269,8 @@ impl Publisher {
                 // before its result could go out.
                 warn!(
                     results = self.answers.len(),
-                    "core device command results not published: not connected to the broker"
+                    "{} command results for homeCore's own devices not published: not connected to the MQTT broker. They are dropped; the senders see no result",
+                    self.answers.len()
                 );
                 self.answers.clear();
             }
@@ -298,7 +303,7 @@ impl Publisher {
                     if *link.borrow_and_update() {
                         // The broker may be a new one, or have lost what it
                         // kept: send everything again.
-                        info!("Connected to the broker: publishing core's devices again");
+                        info!("Connected to the MQTT broker: publishing every one of homeCore's own devices, since a broker that restarted has lost them");
                         self.sent.clear();
                         self.resync();
                     }
@@ -306,7 +311,7 @@ impl Publisher {
                 _ = tokio::time::sleep(RETRY), if retry => {}
             }
         }
-        warn!("Core device publisher stopped");
+        warn!("Stopped publishing homeCore's own devices to MQTT: the event bus or command results channel closed (homeCore is shutting down)");
     }
 
     /// Note every event already waiting on the bus.
@@ -323,7 +328,7 @@ impl Publisher {
     fn lagged(&mut self, n: u64) {
         warn!(
             missed = n,
-            "Core device publisher fell behind the event bus; publishing every core device again"
+            "Publisher of homeCore's own devices fell behind the event bus by {n} events; publishing every one of them again so none is left stale"
         );
         self.resync();
     }
@@ -373,7 +378,7 @@ impl Publisher {
             let device = match self.state.get_device(&id).await {
                 Ok(d) => d,
                 Err(e) => {
-                    warn!(device_id = %id, error = %e, "Core device publisher: could not read the device; trying again");
+                    warn!(device_id = %id, error = %e, "Could not read {id} from the state store to publish it: {e}. Trying again in {} s, or when the broker is back", RETRY.as_secs());
                     *self.dirty.entry(id).or_default() |= kinds;
                     continue;
                 }
@@ -411,7 +416,7 @@ impl Publisher {
                                     }
                                 }
                                 Err(e) => {
-                                    warn!(device_id = %id, error = %e, "Core device publisher: schema not serialisable")
+                                    warn!(device_id = %id, error = %e, "Schema of {id} could not be turned into JSON: {e}. It is not published; clients guess its attributes")
                                 }
                             }
                         }
@@ -457,7 +462,7 @@ impl Publisher {
                 true
             }
             Err(e) => {
-                warn!(topic, error = %e, "Core device publisher: publish failed; trying again");
+                warn!(topic, error = %e, "Could not publish {topic}: {e}. Trying again in {} s, or when the broker is back", RETRY.as_secs());
                 false
             }
         }
@@ -473,7 +478,7 @@ impl Publisher {
                 .publish_json(&topic, &result_payload(&a.outcome), false)
                 .await
             {
-                warn!(topic, error = %e, "Core device command result not published");
+                warn!(topic, error = %e, "Could not publish the command result on {topic}: {e}. It is not sent again; the sender sees no result");
             }
         }
     }

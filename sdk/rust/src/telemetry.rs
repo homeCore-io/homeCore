@@ -336,6 +336,7 @@ impl Telemetry {
     /// otherwise silent — the plugin just never hears what it asked for.
     pub(crate) fn on_subscriptions(
         &self,
+        plugin_id: &str,
         event: &Result<rumqttc::Event, rumqttc::ConnectionError>,
         pending: &VecDeque<rumqttc::Request>,
         notices: &PluginNotices,
@@ -364,8 +365,8 @@ impl Telemetry {
                     if refused.insert(topic.clone()) {
                         tracing::error!(
                             topic,
-                            "The broker refused this plugin's subscription: nothing on that \
-                             topic will arrive. Check the broker's permissions for this plugin"
+                            "The broker refused plugin {plugin_id}'s subscription to {topic}, so nothing on that \
+                             topic reaches the plugin; the plugin page shows a notice. Check the broker's permissions for this plugin"
                         );
                     }
                 }
@@ -447,7 +448,9 @@ impl Telemetry {
                 reason,
                 total,
                 also_dropped_since_last_warning = log.suppressed,
-                "Dropped a command: the plugin could not queue it"
+                "Plugin {plugin} dropped a command for device {device_id}: it could not queue it ({reason}). \
+                 The device does not act on it; {total} dropped since the plugin started, {} more since the last such line (said at most every 30 s)",
+                log.suppressed
             );
             log.last_warn = Some(now);
             log.suppressed = 0;

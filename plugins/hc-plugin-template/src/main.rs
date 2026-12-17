@@ -87,7 +87,11 @@ async fn main() {
         .unwrap_or_else(|| "config/config.toml".to_string());
 
     if let Err(e) = run(&config_path, mqtt_logs).await {
-        error!(error = %e, "plugin exited with an error");
+        error!(
+            config = %config_path,
+            error = %e,
+            "The template plugin stopped: {e}. It exits with status 1 and homeCore starts it again after a back-off; if the error is about the settings file {config_path}, fix that first"
+        );
         std::process::exit(1);
     }
 }
@@ -162,7 +166,7 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
     // what the plugin controls safe here; it gets 1 second. Don't install a
     // SIGTERM handler of your own.
     let mgmt = mgmt.with_stop_handler(|| async {
-        info!("Stopping");
+        info!("Stopping: asked to stop (SIGTERM from homeCore, or Ctrl-C). Every device is marked offline next");
     });
 
     // Its own screens — a page and its lights' card (`ui/`, built to
@@ -201,14 +205,20 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
                     // try_send, not send: dropping a command under load beats
                     // blocking the MQTT event loop behind it.
                     if tx.try_send((device_id.clone(), payload)).is_err() {
-                        warn!(device_id = %device_id, "command queue full, dropped");
+                        warn!(
+                            device_id = %device_id,
+                            "Dropped a command for {device_id}: the command queue (64) is full because earlier commands are still being applied. It is not retried; send it again"
+                        );
                     }
                 },
                 mgmt,
             )
             .await
         {
-            error!(error = %e, "SDK event loop exited");
+            error!(
+                error = %e,
+                "The connection to homeCore's broker ended (the SDK event loop stopped): {e}. It reconnects to the broker by itself, so this is a bug; please report it. The plugin exits so homeCore can start it again"
+            );
         }
         // Returning drops `tx`. The command loop at the bottom of this function
         // then sees the channel close and returns, so the process exits and
@@ -308,7 +318,12 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
         publisher.publish_state(&device_id, &light.state()).await?;
         publisher.publish_availability(&device_id, true).await?;
 
-        info!(device_id = %device_id, "registered");
+        info!(
+            device_id = %device_id,
+            name = %device.name,
+            "Registered {device_id} ({}) with homeCore and published its schema, state and online",
+            device.name
+        );
     }
 
     // Retire anything homeCore still holds for us that is no longer live.
@@ -329,17 +344,28 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
     match publisher.reconcile_devices(live).await {
         Ok(report) => {
             for id in &report.stale_unregistered {
-                info!(device_id = %id, "retired a device that is no longer configured");
+                info!(
+                    device_id = %id,
+                    "Removed {id} from homeCore: it was registered before but is no longer in this plugin's configuration"
+                );
             }
         }
-        Err(e) => warn!(error = %e, "reconcile failed; stale devices may linger"),
+        Err(e) => warn!(
+            error = %e,
+            "Could not check homeCore for devices no longer in this plugin's configuration: {e}. Any such device stays in homeCore until the next start, which tries again"
+        ),
     }
 
     // Owns the process from here: apply commands as they arrive, one at a time.
     // Returns only when the event loop above has stopped and closed the channel.
     while let Some((device_id, payload)) = rx.recv().await {
         if let Err(e) = apply(&publisher, &state, &device_id, &payload).await {
-            warn!(device_id = %device_id, error = %e, "command failed");
+            warn!(
+                device_id = %device_id,
+                command = %payload,
+                error = %e,
+                "Could not apply the command {payload} to {device_id}: {e}. Its state is unchanged and the command is not retried"
+            );
         }
     }
     Ok(())
@@ -360,7 +386,10 @@ async fn apply(
     let next = {
         let mut guard = state.lock().expect("state mutex");
         let Some(light) = guard.get_mut(device_id) else {
-            warn!(device_id, "command for a device this plugin does not own");
+            warn!(
+                device_id,
+                "Ignored a command for {device_id}: no configured device has that id, so nothing was changed"
+            );
             return Ok(());
         };
         // ...talk to the real device here, and only record what it confirms.

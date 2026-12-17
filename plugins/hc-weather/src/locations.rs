@@ -86,12 +86,12 @@ impl Cache {
         // and started afresh. No file yet is the usual first start.
         let found = match std::fs::read(&path) {
             Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
-                tracing::warn!(path = %path.display(), error = %e, "place lookups unreadable; looking places up again");
+                tracing::warn!(path = %path.display(), error = %e, "The saved place lookups in {} are not valid JSON: {e}. Ignoring them and looking every place up again", path.display());
                 BTreeMap::new()
             }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "couldn't read the place lookups; looking places up again");
+                tracing::warn!(path = %path.display(), error = %e, "Could not read the saved place lookups in {}: {e}. Ignoring them and looking every place up again", path.display());
                 BTreeMap::new()
             }
         };
@@ -103,13 +103,13 @@ impl Cache {
     }
 
     fn put(&mut self, key: String, f: Found) {
-        self.found.insert(key, f);
+        self.found.insert(key.clone(), f);
         let written = serde_json::to_vec_pretty(&self.found)
             .map_err(std::io::Error::other)
             .and_then(|b| std::fs::write(&self.path, b));
         if let Err(e) = written {
             // Kept for this run; the next start looks the place up again.
-            tracing::warn!(path = %self.path.display(), error = %e, "couldn't keep a place lookup");
+            tracing::warn!(path = %self.path.display(), error = %e, "Could not save the place lookup for {key} to {}: {e}. It is kept for this run; the next start looks the place up again", self.path.display());
         }
     }
 }

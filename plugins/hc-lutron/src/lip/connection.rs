@@ -68,7 +68,10 @@ impl LipReader {
                 // drop it, and the rest of it up to its end, rather than grow
                 // without bound.
                 if !self.skipping {
-                    warn!(max = MAX_LINE, "Overlong LIP line dropped");
+                    warn!(
+                        max = MAX_LINE,
+                        "The Main Repeater sent a line longer than {MAX_LINE} bytes without ending it, so it was dropped unread; reading carries on with the next line"
+                    );
                 }
                 self.buf.clear();
                 self.skipping = true;
@@ -110,7 +113,11 @@ pub fn spawn_writer(mut write_half: tokio::net::tcp::OwnedWriteHalf) -> mpsc::Se
         while let Some(line) = rx.recv().await {
             debug!(cmd = %line.trim_end(), "LIP send");
             if let Err(e) = write_half.write_all(line.as_bytes()).await {
-                warn!(error = %e, "LIP write failed — write task exiting");
+                warn!(
+                    error = %e,
+                    cmd = %line.trim_end(),
+                    "Could not write to the Main Repeater: {e}. Nothing more can be sent on this connection; the session ends and reconnects when the next send or the keepalive check fails"
+                );
                 break;
             }
         }
@@ -130,7 +137,10 @@ pub async fn connect(
     username: &str,
     password: &str,
 ) -> Result<(LipReader, mpsc::Sender<String>)> {
-    info!(host, port, "Connecting to Lutron RA2 repeater");
+    info!(
+        host,
+        port, "Connecting to the RadioRA 2 Main Repeater at {host}:{port} and logging in"
+    );
     // A host that drops packets would otherwise hold the connect for the
     // kernel's SYN retries, about two minutes.
     let stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((host, port)))
@@ -149,7 +159,11 @@ pub async fn connect(
     login(&mut reader, &write_tx, username, password).await?;
     send_monitoring(&write_tx).await?;
 
-    info!("Lutron RA2 ready");
+    info!(
+        host,
+        port,
+        "Connected and logged in to the Main Repeater at {host}:{port}; event monitoring is switched on"
+    );
     Ok((reader, write_tx))
 }
 
@@ -176,7 +190,10 @@ async fn login(
         .await
         .context("Timed out waiting for GNET> after login")?;
 
-    info!("Lutron RA2 login successful");
+    debug!(
+        username,
+        "The Main Repeater accepted the integration login as {username}"
+    );
     Ok(())
 }
 

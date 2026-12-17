@@ -64,7 +64,7 @@ pub async fn discover_speakers_streaming(
         let uuid = match speaker.uuid().await {
             Ok(u) => u,
             Err(e) => {
-                warn!(host_port, error = %e, "discover_speakers: uuid() failed");
+                warn!(host_port, error = %e, "Discover speakers: the speaker at {host_port} answered discovery but would not give its UUID: {e}. It is listed as unreachable and not added");
                 ctx.item_add(json!({
                     "host_port": host_port,
                     "status": "unreachable",
@@ -78,7 +78,7 @@ pub async fn discover_speakers_streaming(
             Ok(n) => n,
             Err(e) => {
                 // Listed without a room name; the bridge reads it again.
-                warn!(host_port, error = %e, "discover_speakers: name() failed");
+                warn!(host_port, error = %e, "Discover speakers: the speaker at {host_port} would not give its room name: {e}. It is listed without one; the bridge reads the name again when it registers it");
                 String::new()
             }
         };
@@ -97,7 +97,7 @@ pub async fn discover_speakers_streaming(
         // speaker. Best-effort — if the channel is full or the
         // receiver was dropped we still report the discovery.
         if let Err(e) = bridge_tx.send(speaker).await {
-            warn!(uuid, error = %e, "discover_speakers: forwarding to bridge failed");
+            warn!(uuid, host_port, error = %e, "Discover speakers: found speaker {uuid} at {host_port} but could not hand it to the bridge because the bridge has stopped: {e}. It is listed but not added; restart the plugin");
         }
     }
 
@@ -105,7 +105,7 @@ pub async fn discover_speakers_streaming(
     // dropped → channel closed), but await it to surface any panic
     // and free the join handle.
     if let Err(e) = sweep_handle.await {
-        warn!(error = %e, "discover_speakers: the sweep task failed");
+        warn!(error = %e, "Discover speakers: the network sweep ended abnormally: {e}. The speakers it found before that are still reported");
     }
 
     ctx.progress(

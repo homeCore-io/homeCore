@@ -230,7 +230,12 @@ impl CodeNames {
                             path.display()
                         ),
                         };
-                        tracing::error!(problem = %why, "Code names");
+                        tracing::error!(
+                            problem = %why,
+                            "Could not load the lock code names (who each lock code is for): {why}. \
+                             A notice asks for them to be named again on the Codes tab; the codes \
+                             on the locks are unaffected"
+                        );
                         (Names::new(), Some(why))
                     }
                 }
@@ -241,7 +246,12 @@ impl CodeNames {
                     "{} could not be read ({e}); the code names start empty",
                     path.display()
                 );
-                tracing::error!(problem = %why, "Code names");
+                tracing::error!(
+                    problem = %why,
+                    "Could not load the lock code names (who each lock code is for): {why}. \
+                     A notice asks for them to be named again on the Codes tab; the codes on \
+                     the locks are unaffected"
+                );
                 (Names::new(), Some(why))
             }
         };
@@ -318,6 +328,7 @@ impl CodeNames {
         let Some(path) = self.path.clone() else {
             return Ok(());
         };
+        let shown = path.display().to_string();
         let (names, writing) = (self.names.clone(), self.writing.clone());
         let r = tokio::task::spawn_blocking(move || {
             let _one_at_a_time = writing.lock().unwrap_or_else(|e| e.into_inner());
@@ -346,7 +357,12 @@ impl CodeNames {
         .map_err(|e| e.to_string())
         .and_then(|r| r);
         if let Err(e) = &r {
-            tracing::warn!(error = %e, "Could not keep the code names");
+            tracing::warn!(
+                error = %e,
+                path = %shown,
+                "Could not save the lock code names to {}: {e}. The change is kept in memory but lost on restart; the change is reported failed to whoever made it",
+                shown
+            );
         }
         r.map_err(|e| format!("the code names could not be kept ({e})"))
     }

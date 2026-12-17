@@ -534,12 +534,21 @@ async fn set_user_code(s: &Shared, node_id: u32, cmd: &Value) -> Value {
                 options: None,
                 attribute: "user code".into(),
             };
-            info!(node_id, slot, "Sending a user code to the lock");
+            info!(
+                node_id,
+                slot,
+                "Sending a new user code for slot {slot} to the lock on Z-Wave node {node_id}, as asked from homeCore"
+            );
             match bridge::set_value(s, node_id, &w).await {
                 Ok(()) => note_slot(s, node_id, slot, 1),
                 Err(e) => {
                     let said = code_error(&e);
-                    warn!(node_id, slot, error = %said, "The lock did not take a user code");
+                    warn!(
+                        node_id,
+                        slot,
+                        error = %said,
+                        "The lock on Z-Wave node {node_id} did not take the user code for slot {slot}: {said}. The slot is left as it was; the action reports the failure and nothing is retried"
+                    );
                     return err(said);
                 }
             }
@@ -661,7 +670,12 @@ async fn backup_nvm(s: &Shared) -> Value {
         size,
         made: Instant::now(),
     });
-    info!(size, chunks, "Controller backup ready to download");
+    info!(
+        size,
+        chunks,
+        file_name = %file_name,
+        "Backed up the Z-Wave controller's memory as asked: {file_name}, {size} bytes in {chunks} chunks, held ready to download"
+    );
     ok(json!({ "backup_id": id, "size": size, "chunks": chunks, "file_name": file_name }))
 }
 
@@ -1215,7 +1229,10 @@ mod tests {
         let toggled = set_code_enabled(&s, 46, 1, false).await;
         drop(_guard);
         let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-        assert!(logged.contains("Sending a user code"), "{logged}");
+        assert!(
+            logged.contains("Sending a new user code for slot 4"),
+            "{logged}"
+        );
         for text in [
             logged,
             answer.to_string(),

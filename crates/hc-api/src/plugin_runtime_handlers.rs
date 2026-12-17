@@ -287,7 +287,13 @@ pub async fn add_runtime(
             let e = crate::audit::entry_from_claims(&claims, "plugin_runtime.added")
                 .with_target("plugin_runtime", runtime_id.clone());
             crate::audit::emit(&state, e).await;
-            tracing::info!(%runtime_id, "plugin runtime added");
+            tracing::info!(
+                %runtime_id,
+                user = %claims.sub,
+                "Added plugin runtime {runtime_id}, asked for by {}; its key is shown once to be \
+                 pasted on the runtime's page",
+                claims.sub
+            );
             (StatusCode::CREATED, Json(issued)).into_response()
         }
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
@@ -311,7 +317,12 @@ pub async fn list_kinds(State(state): State<AppState>, _: PluginsWrite) -> impl 
         match reg.index().await {
             Ok(index) => kinds.extend(index_kinds(&index)),
             Err(e) => {
-                tracing::warn!(error = %e, "runtime kinds: the registry index is unavailable")
+                tracing::warn!(
+                    error = %e,
+                    "Could not read the plugin registry's index while listing the kinds of \
+                     runtime that can be added ({e}); only kinds of runtimes already added are \
+                     offered"
+                )
             }
         }
     }
@@ -391,7 +402,13 @@ pub async fn reset_runtime(
             let e = crate::audit::entry_from_claims(&claims, "plugin_runtime.login_reset")
                 .with_target("plugin_runtime", id.clone());
             crate::audit::emit(&state, e).await;
-            tracing::info!(runtime_id = %id, "plugin runtime login reset");
+            tracing::info!(
+                runtime_id = %id,
+                user = %claims.sub,
+                "Reset plugin runtime {id}'s key, asked for by {}: the old key stopped working \
+                 and the runtime was pushed off the broker until the new key is pasted in",
+                claims.sub
+            );
             (StatusCode::OK, Json(issued)).into_response()
         }
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
@@ -438,7 +455,14 @@ pub async fn remove_runtime(
     // listed as on, with no way to turn it off.
     for p in store.placements_for(&id).unwrap_or_default() {
         if let Err(e) = store.unplace(&id, &p.plugin_id) {
-            tracing::warn!(runtime_id = %id, plugin_id = %p.plugin_id, error = %e, "could not take a plugin off a removed runtime");
+            tracing::warn!(
+                runtime_id = %id,
+                plugin_id = %p.plugin_id,
+                error = %e,
+                "Could not take {} off runtime {id}, which is being removed ({e}); it may stay \
+                 listed as placed on a runtime that no longer exists",
+                p.plugin_id
+            );
         }
     }
     // The runtime registered as a plugin too; forget it the same way, so it does
@@ -466,7 +490,14 @@ pub async fn remove_runtime(
         .with_target("plugin_runtime", id.clone());
     e.detail = json!({ "plugins_removed": removed_plugins });
     crate::audit::emit(&state, e).await;
-    tracing::info!(runtime_id = %id, plugins = removed_plugins.len(), "plugin runtime removed");
+    tracing::info!(
+        runtime_id = %id,
+        plugins = removed_plugins.len(),
+        user = %claims.sub,
+        "Removed plugin runtime {id}, asked for by {}, with its {} plugins: {removed_plugins:?}",
+        claims.sub,
+        removed_plugins.len()
+    );
     (
         StatusCode::OK,
         Json(json!({ "removed": id, "plugins_removed": removed_plugins })),
@@ -538,7 +569,14 @@ pub async fn open_broker(
     drop(edit);
     let e = crate::audit::entry_from_claims(&claims, "broker.opened_to_network");
     crate::audit::emit(&state, e).await;
-    tracing::info!("broker set to listen on the network; takes effect at restart");
+    tracing::info!(
+        path = %path.display(),
+        user = %claims.sub,
+        "Set the broker to listen on the network in {}, asked for by {}; it takes effect when \
+         homeCore restarts",
+        path.display(),
+        claims.sub
+    );
     (StatusCode::OK, Json(json!({ "restart_required": true }))).into_response()
 }
 
@@ -898,8 +936,14 @@ async fn fill_missing_interpreters(
     let index = match reg.index().await {
         Ok(i) => i,
         Err(e) => {
-            tracing::warn!(runtime_id = %rec.runtime_id, error = %format!("{e:#}"),
-                "could not read the registry to choose interpreters for older placements");
+            tracing::warn!(
+                runtime_id = %rec.runtime_id,
+                error = %format!("{e:#}"),
+                "Could not read the plugin registry's index ({e:#}) to choose interpreters for \
+                 runtime {}'s placements made before interpreters came from the registry; they \
+                 are left as they are and tried again at its next poll",
+                rec.runtime_id
+            );
             return;
         }
     };
@@ -925,10 +969,19 @@ async fn fill_missing_interpreters(
         match store(state).place(p) {
             Ok(()) => tracing::info!(
                 runtime_id = %rec.runtime_id, plugin_id = %p.plugin_id,
-                interpreter = %interp.version, "chose an interpreter for an older placement"
+                interpreter = %interp.version,
+                "Chose {} interpreter {} for {} on runtime {}: it was placed before \
+                 interpreters came from the registry",
+                interp.kind, interp.version, p.plugin_id, rec.runtime_id
             ),
-            Err(e) => tracing::warn!(plugin_id = %p.plugin_id, error = %e,
-                "could not store the interpreter chosen for a placement"),
+            Err(e) => tracing::warn!(
+                runtime_id = %rec.runtime_id,
+                plugin_id = %p.plugin_id,
+                error = %e,
+                "Could not store interpreter {} chosen for {} on runtime {} ({e}); it is \
+                 chosen again at the runtime's next poll",
+                interp.version, p.plugin_id, rec.runtime_id
+            ),
         }
     }
 }
@@ -1053,7 +1106,9 @@ pub async fn get_placement_artifact(
 
     tracing::info!(
         runtime_id = %rec.runtime_id, %plugin_id, version = %placement.version,
-        bytes = bytes.len(), "served a verified artifact to a runtime"
+        bytes = bytes.len(),
+        "Served {plugin_id} {} ({} bytes, checksum verified) to runtime {} to install",
+        placement.version, bytes.len(), rec.runtime_id
     );
     (
         StatusCode::OK,
@@ -1155,7 +1210,9 @@ pub async fn get_placement_interpreter(
     };
     tracing::info!(
         runtime_id = %rec.runtime_id, %kind, %version,
-        bytes = bytes.len(), "served a verified interpreter to a runtime"
+        bytes = bytes.len(),
+        "Served {kind} interpreter {version} ({} bytes, checksum verified) to runtime {}",
+        bytes.len(), rec.runtime_id
     );
     (
         StatusCode::OK,
@@ -1375,7 +1432,10 @@ pub async fn update_interpreter(
         crate::audit::emit(&state, e).await;
         tracing::info!(
             runtime_id = %id, kind = %req.kind, version = %newest.version,
-            plugins = moved.len(), "interpreter update placed"
+            plugins = moved.len(),
+            "Moved {} plugins on runtime {id} to {} {}, asked for by {}; the runtime was nudged \
+             to pick it up (or does at its next poll)",
+            moved.len(), req.kind, newest.version, claims.sub
         );
     }
     (

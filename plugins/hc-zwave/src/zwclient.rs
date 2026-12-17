@@ -309,7 +309,10 @@ impl ZwClient {
             // case.
             Some(tx) => {
                 if tx.send(answer).is_err() {
-                    warn!(id, "An answer came after its caller stopped waiting");
+                    warn!(
+                        id,
+                        "Z-Wave JS answered request {id} just after the plugin stopped waiting for it (timed out or cancelled); the answer is dropped and the request stays reported as failed"
+                    );
                 }
             }
             // It timed out, and was said to have failed: say that it did
@@ -317,7 +320,8 @@ impl ZwClient {
             None => warn!(
                 id,
                 ok = answer.is_ok(),
-                "An answer came after its caller had given up on it"
+                "Z-Wave JS answered request {id} ({}) after the plugin had given up on it and reported it failed; the answer is dropped, so the device may have done it after all",
+                if answer.is_ok() { "it succeeded" } else { "it failed" }
             ),
         }
     }
@@ -481,7 +485,11 @@ impl ZwClient {
         in_tx: &mpsc::UnboundedSender<Incoming>,
     ) {
         let Ok(frame) = serde_json::from_str::<Value>(text) else {
-            warn!(bytes = text.len(), "A frame that is not JSON — ignored");
+            warn!(
+                bytes = text.len(),
+                "Ignored a {}-byte frame from zwave-js-server: it is not JSON",
+                text.len()
+            );
             return;
         };
         match frame.get("type").and_then(Value::as_str) {
@@ -495,14 +503,16 @@ impl ZwClient {
                 }
                 Err(_) => warn!(
                     bytes = text.len(),
-                    "The server's version frame did not parse"
+                    "Ignored zwave-js-server's version greeting ({} bytes): it did not parse. Connecting keeps waiting for a greeting it can read and gives up at its time limit",
+                    text.len()
                 ),
             },
             Some("result") => {
                 let Some(id) = frame.get("messageId").and_then(Value::as_str) else {
                     warn!(
                         bytes = text.len(),
-                        "A result with no messageId — nobody to give it to"
+                        "Ignored a result frame from zwave-js-server ({} bytes) with no messageId: it can't be matched to any request",
+                        text.len()
                     );
                     return;
                 };
@@ -517,13 +527,16 @@ impl ZwClient {
                     }
                     None => warn!(
                         bytes = text.len(),
-                        "An event frame that does not parse — ignored"
+                        "Ignored an event frame from zwave-js-server ({} bytes): it did not parse, so whatever it reported is not applied",
+                        text.len()
                     ),
                 }
             }
             _ => warn!(
                 bytes = text.len(),
-                "A frame of a type this does not know — ignored"
+                "Ignored a frame from zwave-js-server of type {:?} ({} bytes): this plugin does not know that type",
+                frame.get("type").and_then(serde_json::Value::as_str).unwrap_or("(none)"),
+                text.len()
             ),
         }
     }

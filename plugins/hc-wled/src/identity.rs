@@ -58,7 +58,7 @@ pub fn assign_ids(cfg: &mut WledConfig, publisher: &DevicePublisher) -> Vec<Devi
                 cfg.devices.push(d);
             }
             Err(e) => {
-                warn!(hc_id = %d.local_id, host = %d.host, error = %e, "Controller has no valid id; skipping it");
+                warn!(hc_id = %d.local_id, host = %d.host, error = %e, "WLED {} at {} is not added: its hc_id \"{}\" is not usable ({e}). Set its hc_id to the controller's MAC, or add it again from Discover", d.name, d.host, d.local_id);
                 skipped.push(d);
             }
         }

@@ -212,8 +212,9 @@ impl TopicGate {
                     login = user,
                     topic,
                     ?use_,
-                    "Broker refused: not this login's topic (another plugin's device, or \
-                     outside what it may use)"
+                    "Broker refused login {user} {use_:?} on {topic}: that topic is not this \
+                     login's (another plugin's device, or outside what it may use). If it should \
+                     be, check which plugin owns the device"
                 );
                 if let Some(bus) = &self.bus {
                     let owner = refused_owner(user, topic, &memo.plugins).or_else(|| {
@@ -302,8 +303,9 @@ impl TopicGate {
                     tracing::warn!(
                         dir = %self.logins.config_plugins_dir.display(),
                         error = %e,
-                        "Broker topic checks can't list the plugins' config files; \
-                         those plugins may be refused until it can"
+                        "Broker topic checks can't list the plugins' config files in {} ({e}); \
+                         those plugins' logins may be refused topics until they can be read",
+                        self.logins.config_plugins_dir.display()
                     );
                 }
             }
@@ -319,14 +321,17 @@ impl TopicGate {
                 if !self.load_failed.swap(true, Ordering::Relaxed) {
                     tracing::warn!(
                         error = %format!("{e:#}"),
-                        "Broker topic checks can't read the plugin runtimes; \
-                         their plugins may be refused until it can"
+                        "Broker topic checks can't read the plugin runtimes ({e:#}); plugins on \
+                         runtimes may be refused topics until they can be read"
                     );
                 }
             }
         }
         if !failed && self.load_failed.swap(false, Ordering::Relaxed) {
-            tracing::info!("Broker topic checks can read the plugins again");
+            tracing::info!(
+                "Broker topic checks can read the plugins' config files and runtimes again; \
+                 their logins are checked as usual"
+            );
         }
         plugins
     }

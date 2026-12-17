@@ -352,7 +352,7 @@ impl WledConfig {
         let content =
             std::fs::read_to_string(path).with_context(|| format!("reading config: {path}"))?;
         for key in obsolete_keys(&content) {
-            tracing::warn!(path, key, "Obsolete setting ignored; remove it");
+            tracing::warn!(path, key, "The setting `{key}` in {path} is no longer used and is ignored; remove it from the file");
         }
         toml::from_str(&content).with_context(|| format!("parsing config: {path}"))
     }

@@ -215,7 +215,9 @@ impl BrokerLogins {
             tracing::warn!(
                 user,
                 client_id,
-                "broker login refused: another login's client id"
+                "Refused broker login {user}: it connected as client id {client_id}, which \
+                 belongs to homeCore or an installed plugin (the broker would drop that client). \
+                 Connect with the login's own client id"
             );
             return false;
         }
@@ -234,7 +236,9 @@ impl BrokerLogins {
                 tracing::warn!(
                     user,
                     client_id,
-                    "device login refused: a client id of homeCore's or a plugin's"
+                    "Refused device login {user}: it connected as client id {client_id}, \
+                     which belongs to homeCore or a plugin (the broker would drop that client). \
+                     Give the device another client id"
                 );
                 return false;
             }

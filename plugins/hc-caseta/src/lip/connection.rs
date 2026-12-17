@@ -21,7 +21,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use super::protocol::LipMessage;
 
@@ -71,7 +71,10 @@ impl LipReader {
             }
             let n = chunk.len();
             if self.splitter.push(chunk) {
-                warn!(max = MAX_LINE, "Dropped an overlong line from the bridge");
+                warn!(
+                    max = MAX_LINE,
+                    "The Smart Bridge sent a line longer than {MAX_LINE} bytes, so it was dropped unread; reading carries on with the next line"
+                );
             }
             self.read_half.consume(n);
         }
@@ -162,7 +165,11 @@ pub fn spawn_writer(mut write_half: tokio::net::tcp::OwnedWriteHalf) -> LipWrite
         while let Some(line) = rx.recv().await {
             debug!(cmd = %line.trim_end(), "LIP send");
             if let Err(e) = write_half.write_all(line.as_bytes()).await {
-                warn!(error = %e, "LIP write failed — write task exiting");
+                warn!(
+                    error = %e,
+                    cmd = %line.trim_end(),
+                    "Could not write to the Smart Bridge: {e}. The connection is taken as lost; the session ends and the plugin reconnects"
+                );
                 let _ = dead_tx.send(format!("writing to the bridge failed: {e}"));
                 return;
             }
@@ -198,7 +205,10 @@ pub async fn connect(
     username: &str,
     password: &str,
 ) -> Result<(LipReader, LipWriter)> {
-    info!(host, port, "Connecting to Caséta Smart Bridge");
+    debug!(
+        host,
+        port, "Opening a TCP connection to the Smart Bridge at {host}:{port}"
+    );
     let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
         .await
         .map_err(|_| {
@@ -218,7 +228,10 @@ pub async fn connect(
 
     login(&mut reader, &writer.tx, username, password).await?;
 
-    info!("Caséta bridge ready");
+    debug!(
+        host,
+        port, "Smart Bridge at {host}:{port} connected and logged in"
+    );
     Ok((reader, writer))
 }
 
@@ -251,7 +264,10 @@ async fn login(
     })
     .await?;
 
-    info!("Caséta bridge login successful");
+    debug!(
+        username,
+        "The Smart Bridge accepted the integration login as {username}"
+    );
     Ok(())
 }
 

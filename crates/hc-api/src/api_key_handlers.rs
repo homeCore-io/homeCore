@@ -146,7 +146,14 @@ pub async fn create_api_key(
             Ok(Some(u)) => grantable(&claims, u.role.scopes().into_iter().collect()),
             Ok(None) => return err(StatusCode::NOT_FOUND, "owner user not found"),
             Err(e) => {
-                tracing::warn!(error = %e, "get_user_by_id failed");
+                tracing::warn!(
+                    error = %e,
+                    owner = %owner_uid,
+                    "Could not look up user {owner_uid}, the owner of a new API key {:?} asked \
+                     for by {}: {e}. The request got 500; check the data directory's disk",
+                    body.label,
+                    claims.sub
+                );
                 return err(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
             }
         }
@@ -179,7 +186,12 @@ pub async fn create_api_key(
         let candidate = match api_key::generate() {
             Ok(k) => k,
             Err(e) => {
-                tracing::warn!(error = %e, "api_key::generate failed");
+                tracing::warn!(
+                    error = %e,
+                    "Could not generate API key {:?} asked for by {}: {e}. The request got 500",
+                    body.label,
+                    claims.sub
+                );
                 return err(StatusCode::INTERNAL_SERVER_ERROR, "key generation failed");
             }
         };
@@ -190,7 +202,13 @@ pub async fn create_api_key(
         {
             Ok(b) => b,
             Err(e) => {
-                tracing::warn!(error = %e, "api_key_prefix_exists failed");
+                tracing::warn!(
+                    error = %e,
+                    "Could not check that new API key {:?}, asked for by {}, is unique in the key \
+                     store: {e}. The request got 500; check the data directory's disk",
+                    body.label,
+                    claims.sub
+                );
                 return err(StatusCode::INTERNAL_SERVER_ERROR, "store unavailable");
             }
         };
@@ -216,15 +234,30 @@ pub async fn create_api_key(
         if attempt >= MAX_PREFIX_COLLISION_RETRIES {
             tracing::error!(
                 attempts = attempt,
-                "API key prefix collided repeatedly — possible RNG problem"
+                "Gave up making API key {:?} for {}: {attempt} new keys in a row matched the \
+                 lookup prefix of an existing key, which points to a problem with the random \
+                 number source. The request got 500",
+                body.label,
+                claims.sub
             );
             return err(StatusCode::INTERNAL_SERVER_ERROR, "key generation failed");
         }
-        tracing::warn!(attempt, "API key prefix collision — regenerating");
+        tracing::warn!(
+            attempt,
+            "A new API key {:?} matched the lookup prefix of an existing key (try {attempt}); \
+             making another",
+            body.label
+        );
     };
 
     if let Err(e) = s.store.create_api_key(&record).await {
-        tracing::warn!(error = %e, "create_api_key failed");
+        tracing::warn!(
+            error = %e,
+            "Could not store new API key {:?} asked for by {}: {e}. The request got 500; check \
+             the data directory's disk",
+            record.label,
+            claims.sub
+        );
         return err(StatusCode::INTERNAL_SERVER_ERROR, "store unavailable");
     }
 
@@ -274,7 +307,12 @@ pub async fn list_api_keys(
             (StatusCode::OK, Json(out)).into_response()
         }
         Err(e) => {
-            tracing::warn!(error = %e, "list_api_keys failed");
+            tracing::warn!(
+                error = %e,
+                "Could not list API keys for {}: {e}. The request got 500; check the data \
+                 directory's disk",
+                claims.sub
+            );
             err(StatusCode::INTERNAL_SERVER_ERROR, "store unavailable")
         }
     }
@@ -295,7 +333,13 @@ pub async fn revoke_api_key(
         Ok(Some(r)) => r,
         Ok(None) => return err(StatusCode::NOT_FOUND, "API key not found"),
         Err(e) => {
-            tracing::warn!(error = %e, "get_api_key_by_id failed");
+            tracing::warn!(
+                error = %e,
+                key_id = %id,
+                "Could not read API key {id} to revoke it for {}: {e}. The request got 500; \
+                 check the data directory's disk",
+                claims.sub
+            );
             return err(StatusCode::INTERNAL_SERVER_ERROR, "store unavailable");
         }
     };
@@ -314,7 +358,14 @@ pub async fn revoke_api_key(
         }
         Ok(false) => err(StatusCode::NOT_FOUND, "API key not found"),
         Err(e) => {
-            tracing::warn!(error = %e, "revoke_api_key failed");
+            tracing::warn!(
+                error = %e,
+                key = %rec.label,
+                "Could not revoke API key {:?} for {}: {e}. The key still works; the request \
+                 got 500, so try again after checking the data directory's disk",
+                rec.label,
+                claims.sub
+            );
             err(StatusCode::INTERNAL_SERVER_ERROR, "store unavailable")
         }
     }
@@ -335,7 +386,13 @@ pub async fn update_api_key(
         Ok(Some(r)) => r,
         Ok(None) => return err(StatusCode::NOT_FOUND, "API key not found"),
         Err(e) => {
-            tracing::warn!(error = %e, "get_api_key_by_id failed");
+            tracing::warn!(
+                error = %e,
+                key_id = %id,
+                "Could not read API key {id} to change it for {}: {e}. The request got 500; \
+                 check the data directory's disk",
+                claims.sub
+            );
             return err(StatusCode::INTERNAL_SERVER_ERROR, "store unavailable");
         }
     };
@@ -360,7 +417,15 @@ pub async fn update_api_key(
             Ok(Some(u)) => grantable(&claims, u.role.scopes().into_iter().collect()),
             Ok(None) => return err(StatusCode::NOT_FOUND, "owner user not found"),
             Err(e) => {
-                tracing::warn!(error = %e, "get_user_by_id failed");
+                tracing::warn!(
+                    error = %e,
+                    owner = %rec.owner_uid,
+                    "Could not look up user {}, the owner of API key {:?}, to check the scopes \
+                     {} asked for: {e}. The request got 500; check the data directory's disk",
+                    rec.owner_uid,
+                    rec.label,
+                    claims.sub
+                );
                 return err(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
             }
         };
@@ -398,7 +463,14 @@ pub async fn update_api_key(
             (StatusCode::OK, Json(record_to_summary(&rec))).into_response()
         }
         Err(e) => {
-            tracing::warn!(error = %e, "update_api_key failed");
+            tracing::warn!(
+                error = %e,
+                key = %rec.label,
+                "Could not save changes to API key {:?} asked for by {}: {e}. The key is \
+                 unchanged; the request got 500, check the data directory's disk",
+                rec.label,
+                claims.sub
+            );
             err(StatusCode::INTERNAL_SERVER_ERROR, "store unavailable")
         }
     }
@@ -422,7 +494,13 @@ pub async fn rotate_api_key(
         Ok(Some(r)) => r,
         Ok(None) => return err(StatusCode::NOT_FOUND, "API key not found"),
         Err(e) => {
-            tracing::warn!(error = %e, "get_api_key_by_id failed");
+            tracing::warn!(
+                error = %e,
+                key_id = %id,
+                "Could not read API key {id} to rotate it for {}: {e}. The request got 500; \
+                 check the data directory's disk",
+                claims.sub
+            );
             return err(StatusCode::INTERNAL_SERVER_ERROR, "store unavailable");
         }
     };
@@ -446,7 +524,14 @@ pub async fn rotate_api_key(
         let candidate = match api_key::generate() {
             Ok(k) => k,
             Err(e) => {
-                tracing::warn!(error = %e, "api_key::generate failed during rotate");
+                tracing::warn!(
+                    error = %e,
+                    key = %rec.label,
+                    "Could not generate a new secret to rotate API key {:?} for {}: {e}. The old \
+                     secret still works; the request got 500",
+                    rec.label,
+                    claims.sub
+                );
                 return err(StatusCode::INTERNAL_SERVER_ERROR, "key generation failed");
             }
         };
@@ -457,7 +542,15 @@ pub async fn rotate_api_key(
         {
             Ok(b) => b,
             Err(e) => {
-                tracing::warn!(error = %e, "api_key_prefix_exists failed");
+                tracing::warn!(
+                    error = %e,
+                    key = %rec.label,
+                    "Could not check that the new secret for API key {:?}, rotated by {}, is \
+                     unique in the key store: {e}. The old secret still works; the request got \
+                     500, check the data directory's disk",
+                    rec.label,
+                    claims.sub
+                );
                 return err(StatusCode::INTERNAL_SERVER_ERROR, "store unavailable");
             }
         };
@@ -478,7 +571,14 @@ pub async fn rotate_api_key(
         Ok(Some(r)) => r,
         Ok(None) => return err(StatusCode::NOT_FOUND, "API key vanished during rotate"),
         Err(e) => {
-            tracing::warn!(error = %e, "replace_api_key_secret failed");
+            tracing::warn!(
+                error = %e,
+                key = %rec.label,
+                "Could not store the new secret for API key {:?}, rotated by {}: {e}. The old \
+                 secret still works; the request got 500, check the data directory's disk",
+                rec.label,
+                claims.sub
+            );
             return err(StatusCode::INTERNAL_SERVER_ERROR, "store unavailable");
         }
     };

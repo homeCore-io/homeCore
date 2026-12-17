@@ -399,7 +399,7 @@ impl Core {
         Option<CalendarHandle>,
         Arc<dyn Fn(&[Rule]) + Send + Sync>,
     )> {
-        info!("homeCore kernel starting");
+        info!("Starting homeCore's core: devices, rules, modes, timers, helpers and alerts");
 
         // Core's own devices on MQTT like a plugin's (`core_mqtt`): started
         // before the managers, so it hears every change they announce. With
@@ -470,8 +470,8 @@ impl Core {
 
                 let handle = tokio::spawn(bridge.run());
                 match handle.await {
-                    Ok(()) => warn!("State bridge task exited; restarting"),
-                    Err(e) => error!(error = %e, "State bridge task panicked; restarting"),
+                    Ok(()) => warn!("The state bridge (MQTT messages from plugins into device state) stopped on its own, usually because its event bus closed; starting it again in 1 s"),
+                    Err(e) => error!(error = %e, "The state bridge (MQTT messages from plugins into device state) crashed: {e}. Starting it again in 1 s; device updates sent meanwhile may be missed"),
                 }
 
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -497,12 +497,12 @@ impl Core {
             });
             if let Some(expression) = bad_cron {
                 let msg = format!("invalid cron expression: {expression}");
-                warn!(rule_id = %rule.id, rule_name = %rule.name, error = %msg, "cron validation failed — disabling rule");
+                warn!(rule_id = %rule.id, rule_name = %rule.name, error = %msg, "Rule {:?} ({}) has a cron trigger that is not a valid cron expression ({expression}); the rule is disabled until the expression is fixed", rule.name, rule.id);
                 rule.error = Some(msg);
                 rule.enabled = false;
                 if let Some(ref dir) = self.rules_dir {
                     if let Err(e) = rule_loader::write_rule(dir, rule) {
-                        warn!(rule_id = %rule.id, error = %e, "cron validation: failed to persist disabled rule");
+                        warn!(rule_id = %rule.id, error = %e, "Could not save rule {:?} ({}) as disabled after its bad cron expression: {e}. It is disabled until homeCore stops; its file still says enabled, so this repeats at each start until the expression is fixed", rule.name, rule.id);
                     }
                 }
             }
@@ -540,7 +540,7 @@ impl Core {
         {
             Ok(records) => engine.populate_fire_history(records),
             Err(e) => {
-                warn!(error = %e, "could not load rule fire history from DB — starting empty")
+                warn!(error = %e, "Could not load the rule firing history from the database: {e}. The history starts empty; new firings are still recorded")
             }
         }
 
@@ -633,8 +633,8 @@ impl Core {
             tokio::spawn(async move {
                 match device_naming::migrate_area_names(&store).await {
                     Ok(0) => {}
-                    Ok(n) => tracing::info!(devices = n, "Normalized device areas"),
-                    Err(e) => tracing::warn!(error = %e, "Area-name migration failed"),
+                    Ok(n) => tracing::info!(devices = n, "Changed the area of {n} devices from a plugin's raw label to homeCore's area id (\"Living Room\" to \"living_room\"), so they join the rest of their room"),
+                    Err(e) => tracing::warn!(error = %e, "Could not change devices' raw area labels to homeCore's area ids at startup: {e}. Devices still holding a raw label show apart from their room until their plugin registers them again"),
                 }
             });
         }
@@ -673,16 +673,18 @@ impl Core {
                         count          = entries.len(),
                         dir            = %cal_dir.display(),
                         expansion_days = expansion_days,
-                        "Calendar store loaded"
+                        "Loaded {} calendars from {}, with events up to {expansion_days} days ahead",
+                        entries.len(),
+                        cal_dir.display()
                     );
                     entries
                 }
                 Ok(Err(e)) => {
-                    warn!(error = %e, "Calendar load failed; starting with empty store");
+                    warn!(dir = %cal_dir.display(), error = %e, "Could not load calendars from {}: {e}. homeCore starts with no calendars; they load when a file there changes", cal_dir.display());
                     vec![]
                 }
                 Err(e) => {
-                    warn!(error = %e, "Calendar load task panicked; starting with empty store");
+                    warn!(dir = %cal_dir.display(), error = %e, "Loading calendars from {} crashed: {e}. homeCore starts with no calendars; they load when a file there changes", cal_dir.display());
                     vec![]
                 }
             };
@@ -699,7 +701,9 @@ impl Core {
                     // handled in main.rs.
                     std::mem::forget(_watcher);
                 }
-                Err(e) => warn!(error = %e, "Calendar file watcher failed to start"),
+                Err(e) => {
+                    warn!(dir = %cal_dir.display(), error = %e, "Could not watch the calendar folder {} for changes: {e}. Calendar files changed there load only after homeCore restarts", cal_dir.display())
+                }
             }
 
             // Auto-refresh task for URL-sourced calendars.

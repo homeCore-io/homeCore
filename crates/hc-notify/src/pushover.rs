@@ -107,7 +107,11 @@ impl NotifyChannel for PushoverChannel {
         picture: &crate::Picture,
     ) -> Result<()> {
         if picture.bytes.len() > PUSHOVER_MAX_ATTACHMENT {
-            tracing::warn!("Pushover: the picture is over 5 MB, sent without it");
+            tracing::warn!(
+                bytes = picture.bytes.len(),
+                "Sending the Pushover notification \"{title}\" without its picture: the picture is {} bytes and Pushover takes at most 5 MB",
+                picture.bytes.len()
+            );
             return self.send(title, message).await;
         }
         let mut form = reqwest::multipart::Form::new()

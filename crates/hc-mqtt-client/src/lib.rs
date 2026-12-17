@@ -232,13 +232,21 @@ impl MqttClient {
             broker = %self.config.broker_host,
             port   = self.config.broker_port,
             id     = %self.config.client_id,
-            "MQTT client connecting"
+            "homeCore connecting to the MQTT broker at {}:{} as {}, to hear every homecore/ topic",
+            self.config.broker_host,
+            self.config.broker_port,
+            self.config.client_id
         );
 
         loop {
             match self.eventloop.poll().await {
                 Ok(rumqttc::Event::Incoming(Packet::ConnAck(_))) => {
-                    info!("MQTT connected; subscribing");
+                    info!(
+                        "homeCore connected to the MQTT broker at {}:{} as {}; subscribing to its topics",
+                        self.config.broker_host,
+                        self.config.broker_port,
+                        self.config.client_id
+                    );
                     self.link.send_replace(true);
                     // Queued from another task, never awaited here. A
                     // subscribe waits for room in the request queue, and only
@@ -251,7 +259,7 @@ impl MqttClient {
                     let ready = self.ready_tx.take();
                     tokio::spawn(async move {
                         for filter in filters {
-                            info!(%filter, "Subscribing to topic filter");
+                            debug!(%filter, "homeCore subscribing to {filter} on its MQTT broker");
                             // QoS 0, not 1. rumqttd gives a new subscription
                             // its retained messages in one batch and drops
                             // what doesn't fit; at QoS 1 the batch is its
@@ -264,7 +272,11 @@ impl MqttClient {
                             // client's pace, so a busy moment drops nothing.
                             if let Err(e) = client.subscribe(&filter, QoS::AtMostOnce).await {
                                 // The event loop has gone; nothing to subscribe for.
-                                error!(%filter, error = %e, "MQTT subscribe failed");
+                                error!(
+                                    %filter,
+                                    error = %e,
+                                    "homeCore could not subscribe to {filter}: {e}. Its MQTT client is no longer running (as when homeCore shuts down), so the remaining subscriptions are skipped"
+                                );
                                 return;
                             }
                         }
@@ -287,14 +299,23 @@ impl MqttClient {
                 }
 
                 Ok(rumqttc::Event::Incoming(Packet::Disconnect)) => {
-                    warn!("Broker sent DISCONNECT; will reconnect");
+                    warn!(
+                        "The MQTT broker at {}:{} disconnected homeCore's client {}; reconnecting",
+                        self.config.broker_host, self.config.broker_port, self.config.client_id
+                    );
                     self.link.send_replace(false);
                 }
 
                 Ok(_) => {}
 
                 Err(e) => {
-                    error!(error = %e, "MQTT poll error; retrying in 2 s");
+                    error!(
+                        error = %e,
+                        "homeCore lost or could not make its connection to the MQTT broker at {}:{}: {e}. \
+                         Device and plugin messages do not reach homeCore meanwhile; trying again in 2 s",
+                        self.config.broker_host,
+                        self.config.broker_port
+                    );
                     self.link.send_replace(false);
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 }
@@ -318,9 +339,16 @@ impl MqttClient {
 pub async fn take_over(cfg: &MqttClientConfig, client_ids: &[String]) {
     for id in client_ids {
         match take_over_one(cfg, id).await {
-            Ok(()) => info!(client_id = %id, "disconnected from the broker"),
+            Ok(()) => info!(
+                client_id = %id,
+                "Pushed client {id} off the MQTT broker because its login was removed; its next login is checked and refused"
+            ),
             Err(e) => {
-                warn!(client_id = %id, error = %format!("{e:#}"), "could not disconnect a client from the broker")
+                warn!(
+                    client_id = %id,
+                    error = %format!("{e:#}"),
+                    "Could not push client {id} off the MQTT broker after its login was removed: {e:#}. It stays connected until it next reconnects, when its login is refused"
+                )
             }
         }
     }

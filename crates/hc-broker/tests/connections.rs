@@ -69,7 +69,7 @@ fn the_broker_lists_its_connections_and_refuses_the_denied() {
     // What hc-logging keeps whatever the level, over a quiet log.
     tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::new(
-            "warn,rumqttd::router::routing=info,rumqttd::server::broker=info",
+            "warn,rumqttd::router::routing=info,rumqttd::server::broker=debug",
         ))
         .with(watch.connections.layer())
         .init();

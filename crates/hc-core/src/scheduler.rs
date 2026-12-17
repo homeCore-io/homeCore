@@ -128,7 +128,10 @@ impl Scheduler {
             lat = self.latitude,
             lon = self.longitude,
             catchup_window_minutes = self.catchup_window_minutes,
-            "Scheduler started"
+            "Scheduler started: time, sun and cron triggers run at {:.4}, {:.4}; triggers missed up to {} minutes ago while homeCore was down are run now",
+            self.latitude,
+            self.longitude,
+            self.catchup_window_minutes
         );
 
         // ── Startup catch-up ────────────────────────────────────────────────
@@ -320,7 +323,7 @@ impl Scheduler {
                 changed = shutdown.changed() => {
                     match changed {
                         Ok(()) if *shutdown.borrow() => {
-                            info!("Scheduler: shutdown signal received — stopping");
+                            info!("Scheduler stopping: homeCore is shutting down; no more time triggers run");
                             return;
                         }
                         Ok(()) => {} // Value changed but still false
@@ -428,14 +431,17 @@ impl Scheduler {
                     rule_name              = %rule.name,
                     rule_id               = %rule.id,
                     catchup_window_minutes = self.catchup_window_minutes,
-                    "Scheduler catch-up: firing missed time trigger"
+                    "Rule {:?} ({}) had a time trigger due in the last {} minutes while homeCore was down; running it now",
+                    rule.name,
+                    rule.id,
+                    self.catchup_window_minutes
                 );
                 if let Err(e) = self.pub_bus.publish(Event::Custom {
                     timestamp: chrono::Utc::now(),
                     event_type: "scheduler_tick".into(),
                     payload: serde_json::json!({ "rule_id": rule.id }),
                 }) {
-                    warn!(rule_id = %rule.id, error = %e, "Scheduler catch-up: failed to publish event");
+                    warn!(rule_id = %rule.id, error = %e, "Could not run missed rule {:?} ({}) at startup, its trigger event was not sent: {e}. It runs at its next scheduled time", rule.name, rule.id);
                 }
             }
         }
@@ -444,7 +450,8 @@ impl Scheduler {
             info!(
                 count = fired,
                 window_minutes = self.catchup_window_minutes,
-                "Scheduler catch-up complete"
+                "Ran {fired} rules whose time triggers were missed in the last {} minutes while homeCore was down",
+                self.catchup_window_minutes
             );
         } else {
             debug!(
@@ -520,7 +527,7 @@ fn cron_fired_in_window(
             .map(|next| next <= *now)
             .unwrap_or(false),
         Err(e) => {
-            warn!(rule_name, expression, error = %e, "Scheduler: invalid cron expression — skipping");
+            warn!(rule_name, expression, error = %e, "Rule {rule_name:?} has a cron trigger that is not valid ({expression}): {e}. That trigger never fires; fix the expression");
             false
         }
     }

@@ -155,7 +155,7 @@ impl TimerManager {
         // back is carried out after, not lost.
         let mut rx = self.bus.subscribe();
         self.reconstruct_timers().await;
-        info!("TimerManager started");
+        info!("Timers started: running timers from before the restart are resumed, and timer commands are taken from now on");
         loop {
             match rx.recv().await {
                 Ok(Event::MqttMessage { topic, payload, .. }) => {
@@ -167,7 +167,7 @@ impl TimerManager {
                 }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    warn!("TimerManager lagged by {n} events");
+                    warn!("Timers fell behind the event bus by {n} events; any timer commands among them are lost and must be sent again");
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
@@ -182,7 +182,7 @@ impl TimerManager {
         let devices = match self.state.list_devices().await {
             Ok(d) => d,
             Err(e) => {
-                warn!(error = %e, "TimerManager: failed to list devices on startup");
+                warn!(error = %e, "Could not list devices to resume timers at startup: {e}. Timers that were running stay shown as running but will not finish; start them again");
                 return;
             }
         };
@@ -228,7 +228,8 @@ impl TimerManager {
                         info!(
                             device_id = %dev.device_id,
                             remaining_secs,
-                            "TimerManager: reconstructing running timer"
+                            "Timer {} was running before homeCore stopped; resuming it with {remaining_secs} s left",
+                            dev.device_id
                         );
                         self.spawn_timer_task(
                             &dev.device_id,
@@ -240,7 +241,8 @@ impl TimerManager {
                     } else {
                         info!(
                             device_id = %dev.device_id,
-                            "TimerManager: timer elapsed while stopped — firing now"
+                            "Timer {} ran out while homeCore was stopped; marking it finished now",
+                            dev.device_id
                         );
                         if let Err(e) = self
                             .set_state(
@@ -251,7 +253,7 @@ impl TimerManager {
                             )
                             .await
                         {
-                            warn!(device_id = %dev.device_id, error = %e, "TimerManager: could not mark the timer finished");
+                            warn!(device_id = %dev.device_id, error = %e, "Could not mark timer {} finished after it ran out while homeCore was stopped: {e}. It stays shown as running; start or cancel it again", dev.device_id);
                         }
                     }
                 }
@@ -545,7 +547,7 @@ impl TimerManager {
                             debug!(device_id = %id, "Timer replaced while it ran out — not firing");
                             break;
                         }
-                        info!(device_id = %id, "Timer finished");
+                        info!(device_id = %id, repeat, "Timer {id} ran out and finished{}", if repeat { "; it repeats, so it starts again" } else { "" });
                         // A timer removed while it ran stops here: a repeating
                         // one went round for ever, finishing nothing.
                         let there = fire_timer(&id, &state, &bus).await;
@@ -687,7 +689,7 @@ impl TimerManager {
 /// Mark the timer finished. False when it is no longer in the store.
 async fn fire_timer(device_id: &str, state: &StateStore, bus: &EventBus) -> bool {
     let Ok(Some(mut dev)) = state.get_device(device_id).await else {
-        warn!(%device_id, "Timer: device gone from the store — stopped");
+        warn!(%device_id, "Timer {device_id} ran out but is no longer in the state store (removed, or the store could not be read); it stops and does not repeat");
         return false;
     };
     let previous = dev.attributes.clone();
@@ -699,7 +701,7 @@ async fn fire_timer(device_id: &str, state: &StateStore, bus: &EventBus) -> bool
     let change = DeviceChange::homecore("timer_manager");
     dev.last_change = Some(change.clone());
     if let Err(e) = state.upsert_device(&dev).await {
-        warn!(%device_id, error = %e, "Timer: failed to persist finished");
+        warn!(%device_id, error = %e, "Timer {device_id} finished but that could not be saved: {e}. Rules still hear it finish; after a restart it may show its old state");
     }
     let device_name = dev.effective_name().to_string();
     let current = dev.attributes;
@@ -730,7 +732,7 @@ async fn fire_timer(device_id: &str, state: &StateStore, bus: &EventBus) -> bool
 
 async fn reset_for_repeat(device_id: &str, duration_secs: u64, state: &StateStore, bus: &EventBus) {
     let Ok(Some(mut dev)) = state.get_device(device_id).await else {
-        warn!(%device_id, "Timer: device gone from the store — next cycle not recorded");
+        warn!(%device_id, "Repeating timer {device_id} is no longer in the state store (removed, or the store could not be read); its next round is not recorded");
         return;
     };
     let previous = dev.attributes.clone();
@@ -749,7 +751,7 @@ async fn reset_for_repeat(device_id: &str, duration_secs: u64, state: &StateStor
     let change = DeviceChange::homecore("timer_manager");
     dev.last_change = Some(change.clone());
     if let Err(e) = state.upsert_device(&dev).await {
-        warn!(%device_id, error = %e, "Timer: failed to persist the next cycle");
+        warn!(%device_id, error = %e, "Repeating timer {device_id} started its next round but that could not be saved: {e}. It keeps running; after a restart it may show its old state");
     }
     let device_name = dev.effective_name().to_string();
     let current = dev.attributes;

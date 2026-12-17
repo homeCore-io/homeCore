@@ -53,7 +53,7 @@ pub(crate) fn watch(plugin_id: &str) {
                     if var.is_some() {
                         info!(
                             plugin_id,
-                            "Started by homeCore through another process, so not watching for homeCore stopping"
+                            "Plugin {plugin_id} was started by homeCore through another process (its parent is not homeCore), so it does not stop by itself when homeCore stops"
                         );
                     }
                 }
@@ -67,13 +67,17 @@ pub(crate) fn watch(plugin_id: &str) {
                                 warn!(
                                     plugin_id = %id,
                                     core_pid = core,
-                                    "homeCore, which started this plugin, has stopped; stopping too, so the next homeCore's copy runs alone"
+                                    "homeCore (pid {core}), which started plugin {id}, has stopped; the plugin stops too, so the copy the next homeCore starts runs alone"
                                 );
                                 std::process::exit(0);
                             }
                         });
                     if let Err(e) = started {
-                        warn!(plugin_id, error = %e, "Can't watch for homeCore stopping");
+                        warn!(
+                            plugin_id,
+                            error = %e,
+                            "Plugin {plugin_id} could not start a thread to watch for homeCore stopping: {e}. If homeCore dies, this plugin keeps running and must be stopped by hand"
+                        );
                     }
                 }
             }

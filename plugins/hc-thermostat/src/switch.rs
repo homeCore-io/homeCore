@@ -118,7 +118,7 @@ pub fn http_client() -> reqwest::Client {
         .timeout(REQUEST_TIMEOUT)
         .build()
         .unwrap_or_else(|e| {
-            error!(error = %e, "Couldn't build the HTTP client; using a plain one");
+            error!(error = %e, "Could not build the HTTP client for homeCore's API with a {} s timeout: {e}. Using a plain client without the timeout instead", REQUEST_TIMEOUT.as_secs());
             reqwest::Client::new()
         })
 }
@@ -194,7 +194,7 @@ impl Switcher {
             // The sending task is gone (it only ends when this handle does,
             // or by a panic): nothing can switch. The controller keeps the
             // command unconfirmed and its alert up.
-            error!(actuator, "The switch sender has stopped; command not sent");
+            error!(actuator, "Could not send the command to switch {actuator}: the task that sends switch commands has stopped (it crashed). The thermostat keeps it unconfirmed with its alert up; restart the plugin");
         }
     }
 
@@ -204,7 +204,7 @@ impl Switcher {
     pub async fn drain(&self, timeout: Duration) -> Drained {
         let (tx, rx) = oneshot::channel();
         if self.tx.send(Job::Drain(tx)).is_err() {
-            error!("The switch sender has stopped; queued commands may not have been sent");
+            error!("Stopping, but the task that sends switch commands has already stopped (it crashed): commands queued for the switches, a heater's OFF among them, may not have been sent. Check the heaters");
             return Drained::Gone;
         }
         match tokio::time::timeout(timeout, rx).await {
@@ -212,18 +212,19 @@ impl Switcher {
             Ok(Ok(kept)) => {
                 error!(
                     commands = kept,
-                    "Stopping with switch commands kept for want of REST access; they are not sent"
+                    "Stopping with {kept} switch commands never sent, as homeCore has not granted this plugin API access: they are dropped. Check the heaters",
                 );
                 Drained::Kept(kept)
             }
             Ok(Err(_)) => {
-                error!("The switch sender stopped while sending; commands may not have been sent");
+                error!("Stopping, but the task that sends switch commands crashed while sending: commands to the switches, a heater's OFF among them, may not have been sent. Check the heaters");
                 Drained::Gone
             }
             Err(_) => {
                 error!(
                     waited_ms = timeout.as_millis() as u64,
-                    "Switch commands still being sent when stopping; they may not arrive"
+                    "Stopping, but switch commands were still being sent after {} ms: they may not arrive, so check the heaters",
+                    timeout.as_millis()
                 );
                 Drained::TimedOut
             }
@@ -304,17 +305,17 @@ impl Task {
     }
 
     async fn try_send(&mut self, access: &ApiAccess, actuator: String, payload: Value) {
-        info!(actuator = %actuator, on = ?payload.get("on"), "Switch command");
+        debug!(actuator = %actuator, on = ?payload.get("on"), "Sending {payload} to switch {actuator} through homeCore's API");
         match send(&self.http, access, &actuator, &payload).await {
             Outcome::Sent => self.unsay(),
             Outcome::Refused(e) => {
-                warn!(actuator = %actuator, error = %e, "homeCore refused the plugin's key; can't switch until it grants access");
+                warn!(actuator = %actuator, error = %e, "homeCore refused this plugin's API key when switching {actuator}: {e}. No switch is commanded until homeCore sends a new key; the command is kept and sent then");
                 self.refused = Some(e);
                 self.kept.push((actuator, payload));
                 self.say();
             }
             Outcome::Failed(e) => {
-                warn!(actuator = %actuator, error = %e, "Switch command failed; it is asked again if it doesn't confirm");
+                warn!(actuator = %actuator, error = %e, "Could not send the command to switch {actuator} through homeCore's API: {e}. The thermostat asks again if the switch does not confirm");
             }
         }
     }
@@ -332,7 +333,8 @@ impl Task {
         }
         info!(
             commands = self.kept.len(),
-            "REST access arrived; sending the switch commands kept"
+            "homeCore granted this plugin API access; sending the {} switch commands kept until now",
+            self.kept.len()
         );
         for (actuator, payload) in std::mem::take(&mut self.kept) {
             if self.refused.is_some() {
@@ -379,7 +381,7 @@ impl Task {
             .map(|mut n| n.take().is_some())
             .unwrap_or(false);
         if had {
-            info!("REST access works; switching again");
+            info!("A switch command went through homeCore's API again; the notice about missing API access is cleared");
             self.notices.clear(NOTICE_CODE);
         }
     }

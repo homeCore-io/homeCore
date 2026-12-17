@@ -431,7 +431,7 @@ impl RokuConfig {
             tracing::warn!(
                 path,
                 key,
-                "Obsolete setting ignored: a Roku's id comes from its serial; remove it"
+                "The setting `{key}` in {path} is ignored: a Roku's id now comes from its serial. Remove it from the file"
             );
         }
         toml::from_str(&content).with_context(|| format!("parsing config: {path}"))

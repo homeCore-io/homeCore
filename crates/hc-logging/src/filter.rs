@@ -15,8 +15,11 @@ use crate::config::LoggingConfig;
 pub const NOISE_SUPPRESSION_DEFAULTS: &[(&str, &str)] = &[
     // Pingreq + state-machine bookkeeping — fires every keep-alive
     // (default 30s) on every MQTT client. With many plugins this is the
-    // dominant log volume and tells you nothing actionable.
-    ("rumqttc::state", "info"),
+    // dominant log volume and tells you nothing actionable. Its INFO
+    // lines ("Collision on packet id = 16": a new message waits for an
+    // earlier one with the same id to be acknowledged) are routine too;
+    // a real fault comes as a connection error, logged by homeCore.
+    ("rumqttc::state", "warn"),
     // Embedded broker has the same per-packet chatter at DEBUG.
     ("rumqttd", "info"),
 ];
@@ -135,7 +138,7 @@ mod tests {
     fn noise_defaults_in_directive_string() {
         let s = build_filter_string(&cfg_with_targets(&[]), None);
         assert!(
-            s.contains("rumqttc::state=info"),
+            s.contains("rumqttc::state=warn"),
             "expected rumqttc::state default, got: {s}"
         );
         assert!(
@@ -147,11 +150,11 @@ mod tests {
     #[test]
     fn with_noise_suppression_prepends() {
         let combined = with_noise_suppression("hc_thermostat=info");
-        assert!(combined.contains("rumqttc::state=info"));
+        assert!(combined.contains("rumqttc::state=warn"));
         assert!(combined.contains("rumqttd=info"));
         // User directive after the defaults so it wins on conflict.
         let user_idx = combined.find("hc_thermostat=info").unwrap();
-        let suppress_idx = combined.find("rumqttc::state=info").unwrap();
+        let suppress_idx = combined.find("rumqttc::state=warn").unwrap();
         assert!(user_idx > suppress_idx);
     }
 
@@ -167,7 +170,7 @@ mod tests {
         // matching directive wins in EnvFilter.
         let s = build_filter_string(&cfg_with_targets(&[("rumqttc::state", "debug")]), None);
         // The default appears first, then the override appears after.
-        let default_idx = s.find("rumqttc::state=info").expect("default present");
+        let default_idx = s.find("rumqttc::state=warn").expect("default present");
         let override_idx = s.find("rumqttc::state=debug").expect("override present");
         assert!(
             override_idx > default_idx,

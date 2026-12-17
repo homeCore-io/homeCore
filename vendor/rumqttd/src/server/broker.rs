@@ -14,7 +14,7 @@ use flume::{RecvError, SendError, Sender};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use tracing::{error, field, info, warn, Instrument};
+use tracing::{debug, error, field, info, warn, Instrument};
 use uuid::Uuid;
 
 #[cfg(feature = "websocket")]
@@ -388,7 +388,9 @@ impl<P: Protocol + Clone + Send + 'static> Server<P> {
         info!(
             config = self.config.name,
             listen_addr = self.config.listen.to_string(),
-            "Listening for remote connections",
+            "MQTT listener {} taking connections on {}",
+            self.config.name,
+            self.config.listen,
         );
         loop {
             // Await new network connection.
@@ -410,13 +412,16 @@ impl<P: Protocol + Clone + Send + 'static> Server<P> {
             let (network, tenant_id) = match self.tls_accept(stream).await {
                 Ok(o) => o,
                 Err(e) => {
-                    error!(error=?e, "Tls accept error");
+                    warn!(%addr, error = %e, "A TLS connection from {addr} failed its handshake; it was closed");
                     continue;
                 }
             };
 
-            info!(
-                name=?self.config.name, ?addr, count, tenant=?tenant_id, "accept"
+            // homeCore: hc-broker's connection list reads this event (its
+            // `close = "accept"` and `addr`); keep both if it is reworded.
+            debug!(
+                close = "accept", name = ?self.config.name, %addr, count, tenant = ?tenant_id,
+                "MQTT connection from {addr} accepted on {}", self.config.name
             );
 
             let config = config.clone();
@@ -430,7 +435,7 @@ impl<P: Protocol + Clone + Send + 'static> Server<P> {
                     let stream = match accept_hdr_async(network, WSCallback).await {
                         Ok(s) => Box::new(WsStream::new(s)),
                         Err(e) => {
-                            error!(error=?e, "Websocket failed handshake");
+                            warn!(%addr, error = %e, "A WebSocket connection from {addr} failed its handshake; it was closed");
                             continue;
                         }
                     };
@@ -440,6 +445,7 @@ impl<P: Protocol + Clone + Send + 'static> Server<P> {
                             tenant_id.clone(),
                             router_tx,
                             stream,
+                            addr,
                             protocol,
                             self.awaiting_will_handler.clone(),
                         )
@@ -456,6 +462,7 @@ impl<P: Protocol + Clone + Send + 'static> Server<P> {
                         tenant_id.clone(),
                         router_tx,
                         network,
+                        addr,
                         protocol,
                         self.awaiting_will_handler.clone(),
                     )
@@ -501,6 +508,7 @@ async fn remote<P: Protocol>(
     tenant_id: Option<String>,
     router_tx: Sender<(ConnectionId, Event)>,
     stream: Box<dyn N>,
+    addr: SocketAddr,
     protocol: P,
     will_handlers: Arc<Mutex<HashMap<String, Sender<AwaitingWill>>>>,
 ) {
@@ -516,7 +524,19 @@ async fn remote<P: Protocol>(
     let connect_packet = match mqtt_connect(config, &mut network).await {
         Ok(p) => p,
         Err(e) => {
-            error!(error=?e, "Error while handling MQTT connect packet");
+            // homeCore: who, from where, and why. A refused login is the
+            // operator's to fix (a missing or old password); the rest is a
+            // client that went away or spoke something other than MQTT.
+            match &e {
+                remote::Error::InvalidAuth { client_id, username, why } => warn!(
+                    close = "refused_at_connect", %addr, client_id, username, reason = why, error = %e,
+                    "MQTT login refused for {client_id:?} from {addr}: {why}. It was disconnected; it will be refused again until its login is fixed"
+                ),
+                _ => info!(
+                    close = "refused_at_connect", %addr, error = %e,
+                    "An MQTT connection from {addr} closed before it logged in: {e}"
+                ),
+            }
             return;
         }
     };
@@ -570,7 +590,7 @@ async fn remote<P: Protocol>(
     {
         Ok(l) => l,
         Err(e) => {
-            error!(error=?e, "Remote link error");
+            warn!(close = "could_not_start", %addr, client_id, error = %e, "Could not start the MQTT session for {client_id:?} from {addr}: {e}. It was disconnected");
             return;
         }
     };
@@ -581,22 +601,44 @@ async fn remote<P: Protocol>(
 
     match link.start().await {
         // Connection got closed. This shouldn't usually happen.
-        Ok(_) => error!("connection-stop"),
+        Ok(_) => info!(close = "closed_by_client", %addr, client_id, "MQTT client {client_id:?} ({addr}) disconnected"),
         // No need to send a disconnect message when disconnection
         // originated internally in the router.
         Err(remote::Error::Link(e)) => {
-            error!(error=?e, "router-drop");
+            // homeCore: say why in words; "Channel recv error" told no one anything.
+            let why = match &e {
+                crate::link::local::LinkError::Recv(_)
+                | crate::link::local::LinkError::Send(_)
+                | crate::link::local::LinkError::TrySend(_) => {
+                    "its session had already ended: it disconnected, or another connection logged in with the same client id".to_string()
+                }
+                other => other.to_string(),
+            };
+            info!(close = "router_drop", %addr, client_id, error = %e, "Closed MQTT client {client_id:?}'s connection ({addr}): {why}");
             send_disconnect = false;
         }
         // Connection was closed by peer
         Err(remote::Error::Network(network::Error::Io(err)) | remote::Error::Io(err))
             if err.kind() == io::ErrorKind::ConnectionAborted =>
         {
-            info!(error=?err, "disconnected");
+            info!(close = "disconnected", %addr, client_id, error = %err, "MQTT client {client_id:?} ({addr}) closed its connection");
+        }
+        // homeCore: the network dropping (the client restarted or was
+        // killed, a Wi-Fi board lost signal) is routine, not an error.
+        Err(remote::Error::Network(network::Error::Io(err)) | remote::Error::Io(err))
+            if matches!(
+                err.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::TimedOut
+            ) =>
+        {
+            info!(close = "disconnected", %addr, client_id, error = %err, "MQTT client {client_id:?} ({addr}) dropped off without disconnecting: {err}. Its will, if it set one, is sent");
         }
         // Any other error
         Err(e) => {
-            error!(error=?e, "disconnected");
+            warn!(close = "disconnected", %addr, client_id, error = %e, "MQTT client {client_id:?} ({addr}) was disconnected: {e}");
         }
     };
 

@@ -35,13 +35,13 @@ async fn main() {
     let cfg = match Config::load(&config_path) {
         Ok(c) => c,
         Err(e) => {
-            error!(error = %e, path = %config_path, "Failed to load config");
+            error!(error = %e, path = %config_path, "Could not load the settings file {config_path}: {e}. The plugin stops; fix the file and start it again");
             std::process::exit(1);
         }
     };
 
     if let Err(e) = run(&cfg, &config_path, log_level_handle, mqtt_log_handle).await {
-        error!(error = %e, "hc-yolink stopped");
+        error!(error = %e, "hc-yolink stopped: {e}. It exits so homeCore can start it again");
         std::process::exit(1);
     }
 }
@@ -172,21 +172,22 @@ async fn run(
             .run_managed(
                 move |device_id, payload| match &for_commands {
                     Some(s) => bridge::enqueue(s, &cmd_tx, device_id, payload),
-                    None => warn!(device_id, "A command, but YoLink is not configured"),
+                    None => warn!(device_id, "Ignoring a command for {device_id}: no YoLink hub or account is set up yet. Set one under Configuration"),
                 },
                 mgmt,
             )
             .await;
         if let Err(e) = result {
-            error!(error = %e, "SDK event loop exited with error");
+            error!(error = %e, "The connection loop to homeCore stopped: {e}. It reconnects to the broker by itself, so this is a bug; please report it. Commands and settings requests from homeCore are no longer handled");
         }
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let (Some(s), Some(ep), Some(tokens)) = (shared, ep, tokens) else {
         warn!(
-            "YoLink not configured yet: set cloud or local credentials, then restart. \
-             Serving the settings form meanwhile."
+            "No YoLink hub or account is set up yet, so there is nothing to connect to. \
+             Serving the settings form meanwhile; set the cloud or local credentials, then \
+             restart the plugin."
         );
         notices.raise(
             PluginNotice::error(
@@ -202,7 +203,7 @@ async fn run(
         // The SDK loop only ends on a failure; say it and exit, so homeCore
         // restarts the plugin.
         if let Err(e) = sdk_task.await {
-            error!(error = %e, "SDK task ended abnormally");
+            error!(error = %e, "The connection task to homeCore ended abnormally: {e}. It reconnects to the broker by itself, so this is a bug; please report it. The plugin exits so homeCore can start it again");
         }
         anyhow::bail!("the connection to homeCore ended");
     };
@@ -220,7 +221,13 @@ async fn run(
     // --- YoLink: sign in, find the feed, read the device list. Retried.
     let mut prefix = None;
     for attempt in 1..=MAX_ATTEMPTS {
-        info!(attempt, max = MAX_ATTEMPTS, "Connecting to YoLink");
+        info!(
+            attempt,
+            max = MAX_ATTEMPTS,
+            mode = ?ep.mode,
+            "Connecting to {} at start-up (attempt {attempt} of {MAX_ATTEMPTS}): signing in, then reading the device list",
+            describe(&ep)
+        );
         match start_yolink(&s, &tokens, &ep).await {
             Ok(p) => {
                 s.notices.clear("hub_unreachable");
@@ -230,7 +237,7 @@ async fn run(
             Err(e) => {
                 bridge::startup_failed(&s.notices, &e, attempt, MAX_ATTEMPTS);
                 if attempt < MAX_ATTEMPTS {
-                    error!(error = %e, attempt, "YoLink startup failed; retrying in {RETRY_DELAY_SECS} s");
+                    error!(error = %e, attempt, "Could not connect to {} at start-up (attempt {attempt} of {MAX_ATTEMPTS}): {e}. Trying again in {RETRY_DELAY_SECS} s", describe(&ep));
                     tokio::time::sleep(Duration::from_secs(RETRY_DELAY_SECS)).await;
                 } else {
                     return Err(e.context(format!("YoLink startup failed {MAX_ATTEMPTS} times")));
@@ -255,7 +262,12 @@ async fn run(
     tokio::spawn(bridge::command_worker(s.clone(), cmd_rx));
     tokio::spawn(bridge::poll_loop(s.clone()));
     tokio::spawn(bridge::watch_loop(s.clone()));
-    info!("hc-yolink running");
+    info!(
+        "hc-yolink running: connected to {}, listening for device events on {}:{}",
+        describe(&ep),
+        ep.mqtt_host,
+        ep.mqtt_port
+    );
     bridge::feed_loop(s, feed_rx).await;
     Ok(())
 }
@@ -267,7 +279,10 @@ async fn start_yolink(
     ep: &Endpoints,
 ) -> Result<String> {
     tokens.init().await?;
-    info!("YoLink authentication successful");
+    info!(
+        "Signed in to {} with the configured Client ID",
+        describe(ep)
+    );
     let prefix = match ep.mode {
         Mode::Cloud => format!("yl-home/{}", s.api.get_home_id().await?),
         // The Net ID is a credential; it stays out of the info log.
@@ -275,6 +290,15 @@ async fn start_yolink(
     };
     s.sync_inventory(false).await?;
     Ok(prefix)
+}
+
+/// Which YoLink this plugin talks to, for the log: the cloud or the local
+/// hub, by its API address (no credentials).
+fn describe(ep: &Endpoints) -> String {
+    match ep.mode {
+        Mode::Cloud => format!("the YoLink cloud ({})", ep.api_base_url),
+        Mode::Local => format!("the local YoLink hub ({})", ep.api_base_url),
+    }
 }
 
 /// A file beside the config.

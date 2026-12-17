@@ -45,7 +45,7 @@ async fn releases(repo: &str, fresh: bool) -> Result<Value, String> {
             Ok(v)
         }
         Err(e) => {
-            warn!(repo, error = %e, "couldn't read the firmware releases; what's on offer is as last read");
+            warn!(repo, error = %e, "Could not read the firmware releases of {repo} from GitHub: {e}. The updates on offer stay as last read; they are checked again at the next check");
             Err(format!("couldn't read {repo}'s releases: {e}"))
         }
     }
@@ -99,7 +99,7 @@ pub async fn refresh(rt: &Runtime, hc_id: &str, info: &Value, check: bool) {
     st.offers = offers;
     st.checked_at = Some(chrono::Utc::now().to_rfc3339());
     if let Some(o) = st.newer() {
-        info!(hc_id, installed = ?st.installed, available = %o.version, "Firmware update available");
+        info!(hc_id, installed = ?st.installed, available = %o.version, "Firmware update available for WLED {hc_id}: it runs {}, and {repo} has released {}", st.installed.as_deref().unwrap_or("an unknown version"), o.version);
     }
 }
 

@@ -601,7 +601,21 @@ impl CommandConfirm {
                 source = %p.sent.source,
                 status,
                 message = %message,
-                "device command not confirmed"
+                "{}",
+                if status == "failed" {
+                    format!(
+                        "The command from {} to {} failed: its plugin {} said {message}. homeCore shows what the device last reported",
+                        p.sent.source, p.sent.device_id, p.sent.plugin_id
+                    )
+                } else {
+                    format!(
+                        "{} did not confirm the command from {} within {} s; homeCore shows what the device last reported. Its plugin {} may be down or the device unreachable",
+                        p.sent.device_id,
+                        p.sent.source,
+                        p.window.as_secs(),
+                        p.sent.plugin_id
+                    )
+                }
             );
             let event = Event::DeviceCommandUnconfirmed {
                 timestamp: Utc::now(),

@@ -238,7 +238,7 @@ async fn catalogue(host: &str) -> anyhow::Result<Value> {
     // Without these (older firmware has neither) the catalogue still names
     // every effect and palette, only without their controls and colours.
     let meta = meta.unwrap_or_else(|e| {
-        warn!(host, error = %e, "no effect controls (/json/fxdata) in the catalogue");
+        warn!(host, error = %e, "WLED at {host} gave no effect controls (/json/fxdata) for the effects catalogue: {e}. The catalogue names its effects without their controls (older firmware has none)");
         Value::Array(vec![])
     });
     let pal_names = pal_names?;
@@ -249,7 +249,7 @@ async fn catalogue(host: &str) -> anyhow::Result<Value> {
         let p = match client.get_json(&format!("/json/palx?page={page}")).await {
             Ok(p) => p,
             Err(e) => {
-                warn!(host, page, error = %e, "palette colours stop short in the catalogue");
+                warn!(host, page, error = %e, "WLED at {host} did not give page {page} of its palette colours (/json/palx): {e}. The catalogue has the colours read so far; the rest of the palettes show without colours");
                 break;
             }
         };
@@ -282,7 +282,7 @@ async fn catalogue(host: &str) -> anyhow::Result<Value> {
         })
         .collect();
     let (ver, _, _) = firmware::identify(host).await.unwrap_or_else(|e| {
-        warn!(host, error = %e, "the catalogue doesn't say which firmware it is from");
+        warn!(host, error = %e, "Could not read the firmware version of WLED at {host} for its effects catalogue: {e}. The catalogue is kept without a firmware version");
         Default::default()
     });
     Ok(json!({
@@ -322,7 +322,7 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                     )
                     .await
                 {
-                    warn!(hc_id = %dev.device_id, error = %e, "couldn't republish the registration");
+                    warn!(hc_id = %dev.device_id, error = %e, "Republish devices: could not register WLED {} ({}) with homeCore again: {e}. Skipped; its schema is not sent either, and the action reports it as failed", dev.name, dev.device_id);
                     failed.push(dev.device_id.clone());
                     continue;
                 }
@@ -331,14 +331,14 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                     .register_device_schema_json(&dev.device_id, &rt.schema_for(&dev.device_id))
                     .await
                 {
-                    warn!(hc_id = %dev.device_id, error = %e, "couldn't republish the schema");
+                    warn!(hc_id = %dev.device_id, error = %e, "Republish devices: could not send WLED {} ({})'s control schema to homeCore again: {e}. The action reports it as failed; run it again", dev.name, dev.device_id);
                     failed.push(dev.device_id.clone());
                     continue;
                 }
                 rt.wake(&dev.device_id);
                 republished += 1;
             }
-            info!(republished, "Republished device registrations and schemas");
+            info!(republished, failed = failed.len(), "Republish devices: sent the registration and schema of {republished} WLED controller(s) to homeCore again; {} failed", failed.len());
             if failed.is_empty() {
                 Some(json!({ "status": "ok", "republished": republished }))
             } else {
@@ -469,7 +469,7 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                     ("palettes", palettes.as_ref().err()),
                 ] {
                     if let Some(e) = e {
-                        warn!(host = %d.host, error = %e, "couldn't read its {what}");
+                        warn!(hc_id = %d.device_id, host = %d.host, error = %e, "Refresh effects and palettes: could not read the {what} of WLED {} at {}: {e}. Its {what} are left out of the answer, which reports it as failed", d.name, d.host);
                         why.push(format!("{what}: {e}"));
                     }
                 }
@@ -500,7 +500,7 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
             let mut failed = Vec::new();
             for (d, presets) in results {
                 let error = presets.as_ref().err().map(|e| {
-                    warn!(host = %d.host, error = %e, "couldn't read its presets");
+                    warn!(hc_id = %d.device_id, host = %d.host, error = %e, "Refresh presets: could not read the presets of WLED {} at {}: {e}. The answer reports it as failed", d.name, d.host);
                     failed.push(format!("{} ({e})", d.device_id));
                     e.to_string()
                 });
@@ -538,11 +538,11 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                     Err((false, e)) => {
                         // Sent, but no answer: most likely it went down
                         // before answering, as a reboot does.
-                        info!(host = %d.host, error = %e, "no answer to the reboot; taken as rebooting");
+                        info!(host = %d.host, error = %e, "WLED {} at {} gave no answer to the reboot request ({e}); taken as rebooting, since a controller often goes down before it answers", d.name, d.host);
                         rebooted.push(d.host.clone());
                     }
                     Err((true, e)) => {
-                        warn!(host = %d.host, error = %e, "reboot failed");
+                        warn!(host = %d.host, error = %e, "WLED {} at {} refused the reboot request: {e}. It was not rebooted; the action reports it as failed", d.name, d.host);
                         failed.push(json!({ "host": d.host, "error": e.to_string() }));
                     }
                 }
@@ -595,13 +595,13 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                 rt.expect_restart(&dev.device_id);
                 if let Err(e) = WledClient::new(&dev.host).reboot().await {
                     if reboot_refused(&e) {
-                        warn!(host = %dev.host, error = %e, "settings saved, but the restart failed");
+                        warn!(host = %dev.host, error = %e, "WLED {} at {}: the settings were saved, but it refused the restart that applies them: {e}. Restart the controller to take them", dev.name, dev.host);
                         rt.wake(&dev.device_id);
                         return error(format!(
                             "the settings are saved, but the controller didn't restart to take them: {e}"
                         ));
                     }
-                    info!(host = %dev.host, error = %e, "no answer to the restart; taken as restarting");
+                    info!(host = %dev.host, error = %e, "WLED {} at {} gave no answer to the restart after saving its settings ({e}); taken as restarting, since a controller often goes down before it answers", dev.name, dev.host);
                 }
             }
             rt.wake(&dev.device_id);
@@ -621,7 +621,7 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
             match bridge::save_backup(rt, dev, "on-request").await {
                 Ok(file) => ok(json!({ "backup": backup, "file": file })),
                 Err(e) => {
-                    warn!(hc_id = %dev.device_id, error = %e, "backup taken but not kept");
+                    warn!(hc_id = %dev.device_id, error = %e, "Backup of WLED {} ({}) was read but could not be saved in the plugin's backups folder: {e}. The backup is still returned to the caller; check that the folder is writable", dev.name, dev.device_id);
                     ok(json!({ "backup": backup, "file": null, "not_kept": e.to_string() }))
                 }
             }
@@ -668,7 +668,7 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
                     let size = match e.metadata() {
                         Ok(m) => m.len(),
                         Err(err) => {
-                            warn!(file = %e.path().display(), error = %err, "can't read a backup's size");
+                            warn!(file = %e.path().display(), error = %err, "Could not read the size of the backup file {}: {err}. It is listed with a size of 0", e.path().display());
                             0
                         }
                     };
@@ -1092,7 +1092,7 @@ pub async fn run(rt: &Runtime, action: &str, params: &Value) -> Option<Value> {
             }
         }
         _ => {
-            warn!(action, "Unknown plugin action");
+            warn!(action, "homeCore asked for the action `{action}`, which this plugin does not have; it is answered as unknown");
             None
         }
     }

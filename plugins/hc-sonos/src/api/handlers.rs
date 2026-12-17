@@ -434,7 +434,7 @@ pub async fn pause_all(State(state): State<AppState>) -> Response {
     let mut errors: Vec<String> = Vec::new();
     for (room, sp) in speakers {
         if let Err(e) = sp.pause().await {
-            warn!(room, error = %e, "pauseall: pause failed");
+            warn!(room, error = %e, "Pause all: speaker {room} did not pause: {e}. The others are still paused, and the request answers with this error");
             errors.push(format!("{room}: {e}"));
         }
     }
@@ -1106,7 +1106,7 @@ pub async fn sonos_notify(
         "grc" => events::parse_grc(&body).map(NotifyEvent::GroupRc),
         "zgt" => Some(NotifyEvent::Topology),
         other => {
-            warn!(uuid, service = other, "Unknown NOTIFY service");
+            warn!(uuid, service = other, "Speaker {uuid} sent an event for service {other:?}, which this plugin does not subscribe to; it is ignored");
             return StatusCode::OK;
         }
     };
@@ -1122,13 +1122,14 @@ pub async fn sonos_notify(
                     warn!(
                         uuid,
                         service,
-                        "Speaker event dropped: the bridge is busy; the next poll catches it up"
+                        "Dropped a {service} event from speaker {uuid}: the bridge's queue is full. The next poll (within a minute) catches the speaker up"
                     );
                 }
                 Err(mpsc::error::TrySendError::Closed((uuid, _))) => {
                     warn!(
                         uuid,
-                        service, "Speaker event dropped: the bridge has stopped"
+                        service,
+                        "Dropped a {service} event from speaker {uuid}: the bridge has stopped. Restart the plugin"
                     );
                     return StatusCode::SERVICE_UNAVAILABLE;
                 }
