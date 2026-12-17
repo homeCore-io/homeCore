@@ -4,6 +4,12 @@
 	the preset it applies. They run even when homeCore is down.
 -->
 <script lang="ts">
+	// The app's own time picker, in an app that has one (v0.1.113 on); else the browser's.
+	const appPicker = typeof customElements !== 'undefined' && !!customElements.get('hc-time-input');
+	function setTime(i: number, value: string) {
+		const [h, m] = value.split(':').map(Number);
+		if (Number.isInteger(h) && Number.isInteger(m)) change(i, { hour: h, min: m });
+	}
 	import type { Preset } from '#lib/wled.js';
 	import {
 		applySettings,
@@ -124,15 +130,22 @@
 				{:else}
 					<label class="f"
 						><span class="label">Time</span>
-						<input
-							type="time"
-							value={hhmm(t)}
-							disabled={busy}
-							onchange={(e) => {
-								const [h, m] = e.currentTarget.value.split(':').map(Number);
-								if (Number.isInteger(h) && Number.isInteger(m)) change(i, { hour: h, min: m });
-							}}
-						/></label
+						{#if appPicker}
+							<hc-time-input
+								value={hhmm(t)}
+								label="Time"
+								step="1"
+								disabled={busy || undefined}
+								onchange={(e: Event) => setTime(i, (e.currentTarget as HTMLInputElement).value)}
+							></hc-time-input>
+						{:else}
+							<input
+								type="time"
+								value={hhmm(t)}
+								disabled={busy}
+								onchange={(e) => setTime(i, e.currentTarget.value)}
+							/>
+						{/if}</label
 					>
 				{/if}
 				<label class="f"

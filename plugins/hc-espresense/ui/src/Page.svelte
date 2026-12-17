@@ -7,9 +7,13 @@
      devices seen nearby. -->
 <script>
 	import { untrack } from 'svelte';
+	// The app's own time picker, in an app that has one (v0.1.113 on); else the browser's.
+	const appPicker = typeof customElements !== 'undefined' && !!customElements.get('hc-time-input');
 	import { DAYS, KEEP, STARTER_PERIODS, anyScene, cellOf, dayWords, periodId, periodWords, periodsProblem, withCell, adopt, ago, bySection, calibrationFrom, distance, failed, loginUser, move, nodeAfter, roomsMatching, rulesWords, sceneList, settingsChanges, settingsDraft, setupOf, signalsFor, toSend, unrank, uptime } from './lib/espresense.js';
 
 	let { host: hc } = $props();
+	// A time of day in the person's clock (6:30 PM or 18:30), in an app that says which.
+	const timeText = (t) => (typeof hc?.units?.time === 'function' ? hc.units.time(t) : t);
 	const me = $host();
 	$effect(() => adopt(me, hc));
 
@@ -610,14 +614,14 @@
 							<li class:now={status.period === p.id}>
 								<strong>{p.name}</strong>
 								{#if status.period === p.id}<span class="hc-tag good">Now</span>{/if}
-								<span class="hc-quiet small">{periodWords(p, modeName)}</span>
+								<span class="hc-quiet small">{periodWords(p, modeName, timeText)}</span>
 							</li>
 						{/each}
 					</ul>
 					{#if periods.some((p) => p.starts.some((st) => st.at === 'sun')) && !status.sun}
 						<p class="warn small">Sunrise and sunset aren’t known yet (homeCore’s Day Mode tells them), so times that start by the sun wait.</p>
 					{:else if status.sun}
-						<p class="hc-quiet small">Today: sunrise {status.sun.rise}, sunset {status.sun.set}.</p>
+						<p class="hc-quiet small">Today: sunrise {timeText(status.sun.rise)}, sunset {timeText(status.sun.set)}.</p>
 					{/if}
 				{/if}
 			{:else}
@@ -653,7 +657,11 @@
 										<option value="sun">By the sun</option>
 									</select>
 									{#if st.at === 'clock'}
-										<input type="time" aria-label="Time" bind:value={st.time} />
+										{#if appPicker}
+											<hc-time-input value={st.time} label="Time" step="5" onchange={(e) => (st.time = e.currentTarget.value)}></hc-time-input>
+										{:else}
+											<input type="time" aria-label="Time" bind:value={st.time} />
+										{/if}
 									{:else}
 										<input class="mins" type="number" min="-240" max="240" step="5" aria-label="Minutes" bind:value={st.offset_min} />
 										<span class="small">min from</span>
