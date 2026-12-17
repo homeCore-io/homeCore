@@ -15,7 +15,7 @@ use super::models::DiscoveredBridge;
 
 pub async fn discover_bridges(cfg: &HueConfig) -> Result<Vec<DiscoveredBridge>> {
     if !cfg.discovery_enabled {
-        info!("Hue discovery disabled in config");
+        info!("Hue bridge discovery is off (discovery_enabled = false); only the bridges in the settings and on the plugin's page are used");
         return Ok(Vec::new());
     }
 
@@ -25,7 +25,7 @@ pub async fn discover_bridges(cfg: &HueConfig) -> Result<Vec<DiscoveredBridge>> 
     match discover_via_ssdp(cfg.discovery_timeout_secs).await {
         Ok(list) => merge_results(list, &mut results, &mut seen),
         Err(e) => {
-            warn!(error = %e, "Hue SSDP discovery failed");
+            warn!(error = %e, "Could not look for Hue bridges on the local network (SSDP): {e:#}. Going on without what it would have found{}", if cfg.discovery_cloud_fallback { "; Philips' online lookup is tried next" } else { "" });
         }
     }
 
@@ -35,12 +35,16 @@ pub async fn discover_bridges(cfg: &HueConfig) -> Result<Vec<DiscoveredBridge>> 
         match discover_via_nupnp(cfg.discovery_timeout_secs).await {
             Ok(list) => merge_results(list, &mut results, &mut seen),
             Err(e) => {
-                warn!(error = %e, "Hue N-UPnP discovery failed");
+                warn!(error = %e, "Philips' online bridge lookup (discovery.meethue.com) failed: {e:#}. No bridge is found by discovery; the ones in the settings and on the plugin's page are still used");
             }
         }
     }
 
-    info!(count = results.len(), "Hue discovery complete");
+    info!(
+        count = results.len(),
+        "Hue bridge discovery finished: {} bridge(s) found",
+        results.len()
+    );
     Ok(results)
 }
 

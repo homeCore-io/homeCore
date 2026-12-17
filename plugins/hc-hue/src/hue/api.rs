@@ -199,7 +199,8 @@ where
                         bridge = %bridge_id,
                         error = %e,
                         bytes = payload.len(),
-                        "A Hue event could not be read; reading the whole bridge instead"
+                        "An event from Hue bridge {bridge_id} ({} bytes) is not valid JSON: {e}. It is skipped and the whole bridge is read again instead",
+                        payload.len()
                     );
                     EventstreamSignal::Refresh {
                         bridge_id: bridge_id.to_string(),
@@ -415,7 +416,10 @@ impl HueApiClient {
         warn!(
             bridge_id = %self.target.bridge_id,
             wait_ms = wait.as_millis() as u64,
-            "The Hue bridge is busy (429); sending the command once more"
+            "Hue bridge {} at {} is busy (it answered 429 Too Many Requests); sending the command once more in {} ms",
+            self.target.bridge_id,
+            self.target.host,
+            wait.as_millis()
         );
         tokio::time::sleep(wait).await;
         self.pace(lane).await;
@@ -1477,7 +1481,8 @@ impl HueApiClient {
                             %error,
                             failures,
                             retry_in_secs = delay.as_secs(),
-                            "Cannot connect to the Hue event stream; retrying"
+                            "Cannot connect to Hue bridge {bridge_id}'s event stream ({failures} failure(s) in a row): {error}. Until it connects, changes on the bridge are seen only at the periodic resync; retrying in {} s",
+                            delay.as_secs()
                         );
                     } else {
                         debug!(
@@ -1497,7 +1502,11 @@ impl HueApiClient {
             info!(
                 bridge = %bridge_id,
                 failures_before = backoff.failures(),
-                "Hue event stream connected"
+                "Connected to Hue bridge {bridge_id}'s event stream{}; its changes are heard as they happen",
+                match backoff.failures() {
+                    0 => String::new(),
+                    n => format!(" after {n} failed attempt(s)"),
+                }
             );
             // Back from a silent spell without having said it was gone: the
             // runtime still thinks it is up, so ask for the read directly.
@@ -1544,17 +1553,17 @@ impl HueApiClient {
                     continue;
                 }
                 StreamEnd::Closed => {
-                    warn!(bridge = %bridge_id, up_secs, "The Hue bridge closed its event stream; reconnecting");
+                    warn!(bridge = %bridge_id, up_secs, "Hue bridge {bridge_id} closed its event stream after {up_secs} s. Reconnecting after a back-off wait; what changes meanwhile is read when it is back");
                 }
                 StreamEnd::Error(error) => {
-                    warn!(bridge = %bridge_id, %error, up_secs, "The Hue event stream failed; reconnecting");
+                    warn!(bridge = %bridge_id, %error, up_secs, "Hue bridge {bridge_id}'s event stream broke after {up_secs} s: {error}. Reconnecting after a back-off wait; what changes meanwhile is read when it is back");
                 }
                 StreamEnd::LineTooLong(len) => {
                     warn!(
                         bridge = %bridge_id,
                         bytes = len,
                         limit = EVENTSTREAM_MAX_LINE_BYTES,
-                        "A Hue event-stream line grew past the limit without ending; dropping it and reconnecting"
+                        "A line in Hue bridge {bridge_id}'s event stream grew past {EVENTSTREAM_MAX_LINE_BYTES} bytes ({len} so far) without ending. It is dropped and the stream reconnected after a back-off wait"
                     );
                 }
             }
@@ -1845,11 +1854,12 @@ fn accepts_any_certificate(target: &BridgeTarget) -> bool {
 /// be taken as "ok" because only the status was read.
 async fn bridge_accepted(response: reqwest::Response, prefix: &str) -> Result<()> {
     let status = response.status();
+    let host = response.url().host_str().unwrap_or("").to_string();
     let text = match response.text().await {
         Ok(t) => t,
         Err(e) if status.is_success() => {
             // It said yes; only the details were lost on the way.
-            warn!(%status, error = %e, "Could not read the Hue bridge's answer to a write");
+            warn!(%status, host, error = %e, "Hue bridge {host} accepted a write ({status}), but its answer could not be read: {e}. The write is taken as done; any per-light errors in the answer are lost");
             return Ok(());
         }
         Err(e) => format!("(unreadable: {e})"),

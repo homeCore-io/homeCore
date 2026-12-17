@@ -86,8 +86,10 @@ pub fn spawn(
                 warn!(
                     plugin_id = %id,
                     knocked_off = recent[&id].count,
-                    "Plugin keeps being knocked off the broker by another connection under its id; \
-                     restarting it (at most once an hour) in case that connection is its own"
+                    "{id} keeps being knocked off the broker by another connection using its \
+                     client id ({} times lately); restarting it (at most once an hour) in case \
+                     that connection is its own. If not, find the other client using {id}",
+                    recent[&id].count
                 );
                 // `RestartIfRunning`, not `Restart`: a plugin stopped since the
                 // check above stays stopped. A full queue means its supervisor
@@ -176,8 +178,9 @@ pub fn spawn_silence(
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         tracing::warn!(
                             missed = n,
-                            "Silence watch: fell behind the event bus and missed messages; \
-                             commands in them aren't counted"
+                            "Plugin silence watch: fell behind the MQTT bus and missed {n} \
+                             messages; device commands among them aren't counted when working \
+                             out which plugins have gone silent"
                         );
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
@@ -190,7 +193,13 @@ pub fn spawn_silence(
                     let devices = match store.list_devices().await {
                         Ok(d) => d,
                         Err(e) => {
-                            warn!(error = %e, "plugin silence: could not list devices");
+                            warn!(
+                                error = %e,
+                                "Plugin silence watch: the device list can't be read ({e}), so \
+                                 which plugins have gone silent is not worked out this time; \
+                                 trying again in {} s",
+                                SILENCE_EVERY.as_secs()
+                            );
                             continue;
                         }
                     };

@@ -37,17 +37,16 @@ async fn main() {
     let cfg = match HuePluginConfig::load(&config_path) {
         Ok(c) => c,
         Err(e) => {
-            error!(error = %e, path = %config_path, "Failed to load config");
+            error!(error = %e, path = %config_path, "Could not load the settings file {config_path}: {e:#}. The plugin stops; fix the file and start it again");
             std::process::exit(1);
         }
     };
 
     if !cfg.hue.compact_motion_facets {
         warn!(
-            "compact_motion_facets = false: each Hue motion/temperature/light_level \
-             service will register as a separate homeCore device. Set this to true \
-             (the default) to merge all sensors on one physical device into one \
-             homeCore device with multi-facet attributes."
+            "compact_motion_facets is false in the settings, so each Hue motion, temperature \
+             and light level sensor registers as a separate homeCore device. Set it to true \
+             (the default) to make each physical sensor one homeCore device"
         );
     }
 
@@ -57,7 +56,11 @@ async fn main() {
     // plugin.hue, pushing each other off the broker for three days.
     let mut bridges = Vec::new();
     for attempt in 1..=MAX_ATTEMPTS {
-        info!(attempt, max = MAX_ATTEMPTS, "Starting hc-hue plugin");
+        info!(
+            attempt,
+            max = MAX_ATTEMPTS,
+            "Starting hc-hue (attempt {attempt} of {MAX_ATTEMPTS}): looking for Hue bridges"
+        );
         match find_bridges(&cfg).await {
             Ok(found) => {
                 bridges = found;
@@ -65,10 +68,10 @@ async fn main() {
             }
             Err(e) => {
                 if attempt < MAX_ATTEMPTS {
-                    error!(error = %e, attempt, "Startup failed; retrying in {RETRY_DELAY_SECS} s");
+                    error!(error = %e, attempt, "hc-hue could not look for Hue bridges (attempt {attempt} of {MAX_ATTEMPTS}): {e:#}. Retrying in {RETRY_DELAY_SECS} s");
                     tokio::time::sleep(Duration::from_secs(RETRY_DELAY_SECS)).await;
                 } else {
-                    error!(error = %e, "Startup failed after {MAX_ATTEMPTS} attempts; exiting");
+                    error!(error = %e, "hc-hue could not look for Hue bridges after {MAX_ATTEMPTS} attempts: {e:#}. The plugin exits; homeCore starts it again");
                     std::process::exit(1);
                 }
             }
@@ -86,7 +89,7 @@ async fn main() {
     {
         // Exit rather than start again in this process: homeCore restarts a
         // plugin that stops, with a clean connection.
-        error!(error = %format!("{e:#}"), "hc-hue stopped; exiting");
+        error!(error = %format!("{e:#}"), "hc-hue stopped while connecting to homeCore or running the bridges: {e:#}. The plugin exits; homeCore starts it again with a fresh connection");
         std::process::exit(1);
     }
 }
@@ -128,7 +131,7 @@ async fn find_bridges(cfg: &HuePluginConfig) -> Result<Vec<hue::models::BridgeTa
     // bridge by host AND id its results are thrown away by
     // `effective_bridges`. Skip it rather than pay for it.
     let discovered = if cfg.discovery_would_be_discarded() {
-        info!("Every configured bridge names its host and id — skipping discovery");
+        info!("Every bridge in the settings names its host and id, so bridge discovery is skipped");
         Vec::new()
     } else {
         hue::discovery::discover_bridges(&cfg.hue).await?
@@ -325,7 +328,7 @@ async fn start(
             )
             .await
         {
-            error!(error = %e, "SDK event loop exited with error");
+            error!(error = %e, "The connection to homeCore's broker stopped: {e}. It reconnects to the broker by itself, so this is a bug; please report it. Commands from homeCore no longer reach the Hue bridges; restart the plugin");
         }
     });
 
@@ -344,7 +347,7 @@ async fn start(
     let learned_now = learned_state.lock().unwrap().clone();
     if let Some(learned) = learned_now {
         config::apply_learned_bridges(&mut bridges, &learned);
-        info!("Applied core learned-state to bridge targets");
+        info!("Applied the bridge keys and addresses homeCore keeps for this plugin (learned state) to {} bridge(s)", bridges.len());
     } else {
         // Late is not never: once it comes, hand its keys and bridges to the
         // runtime as if just paired, which adopts a key for a running bridge
@@ -367,7 +370,7 @@ async fn start(
             let Some(learned) = learned else { return };
             let mut targets = known;
             config::apply_learned_bridges(&mut targets, &learned);
-            info!("Core learned-state arrived late; applying it to the running bridges");
+            info!("The bridge keys and addresses homeCore keeps for this plugin (learned state) arrived after start; handing them to the running bridges now");
             for t in targets.into_iter().filter(|t| t.app_key.is_some()) {
                 if tx.send(t).await.is_err() {
                     break;
@@ -396,12 +399,13 @@ async fn start(
         return std::future::pending().await;
     }
     if let Err(e) = publisher.publish_plugin_status("active").await {
-        error!(error = %e, "Failed to publish plugin status");
+        error!(error = %e, "Could not tell homeCore that hc-hue is active: {e}. homeCore may show the plugin as not active; the bridges run anyway");
     }
 
     info!(
         count = bridges.len(),
-        "Hue bridges registered with homeCore"
+        "Registered {} Hue bridge(s) with homeCore; starting their runtime",
+        bridges.len()
     );
 
     // Stopped while starting (no runtime yet to abort): say nothing more.
@@ -466,10 +470,10 @@ pub(crate) async fn register_bridge_device(
         )
         .await
     {
-        error!(device_id = %bridge_device_id, error = %e, "Failed to register bridge device");
+        error!(device_id = %bridge_device_id, host = %bridge.host, error = %e, "Could not register Hue bridge {} ({bridge_device_id}) with homeCore: {e}. Its lights still run; it is registered again when the plugin restarts", bridge.host);
     }
     if let Err(e) = publisher.subscribe_commands(&bridge_device_id).await {
-        error!(device_id = %bridge_device_id, error = %e, "Failed to subscribe bridge commands");
+        error!(device_id = %bridge_device_id, host = %bridge.host, error = %e, "Could not subscribe to homeCore commands for Hue bridge {} ({bridge_device_id}): {e}. Commands to the bridge device are not heard until the plugin restarts", bridge.host);
     }
     // The last device declaring nothing. Its own schema, because the aux
     // publisher deliberately skips anything that owns one — and a bridge
@@ -490,7 +494,7 @@ pub(crate) async fn register_bridge_device(
         .register_device_schema_json(&bridge_device_id, &bridge_schema)
         .await
     {
-        warn!(device_id = %bridge_device_id, error = %e, "Failed to publish bridge schema");
+        warn!(device_id = %bridge_device_id, host = %bridge.host, error = %e, "Could not send Hue bridge {} ({bridge_device_id})'s schema to homeCore: {e}. It is sent again when the plugin restarts", bridge.host);
     }
     // Checked again: the SDK may have said it offline while this ran.
     if STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
@@ -500,7 +504,7 @@ pub(crate) async fn register_bridge_device(
         .publish_availability(&bridge_device_id, true)
         .await
     {
-        error!(device_id = %bridge_device_id, error = %e, "Failed to publish bridge availability");
+        error!(device_id = %bridge_device_id, host = %bridge.host, error = %e, "Could not tell homeCore that Hue bridge {} ({bridge_device_id}) is online: {e}. homeCore may show it offline", bridge.host);
     }
 }
 

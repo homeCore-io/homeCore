@@ -245,7 +245,12 @@ pub async fn remove_plugin_keys(store: &StateStore, plugin_id: &str) -> usize {
     let keys = match store.list_api_keys_by_plugin(plugin_id).await {
         Ok(k) => k,
         Err(e) => {
-            warn!(plugin_id, error = %e, "could not list the plugin's keys");
+            warn!(
+                plugin_id,
+                error = %e,
+                "Could not list {plugin_id}'s API keys to delete them: {e}. Its old keys stay \
+                 until the next try (its next manifest or removal)"
+            );
             return 0;
         }
     };
@@ -254,7 +259,15 @@ pub async fn remove_plugin_keys(store: &StateStore, plugin_id: &str) -> usize {
         match store.delete_api_key(k.id).await {
             Ok(true) => n += 1,
             Ok(false) => {}
-            Err(e) => warn!(plugin_id, key = %k.id, error = %e, "could not delete a plugin key"),
+            Err(e) => warn!(
+                plugin_id,
+                key = %k.label,
+                key_id = %k.id,
+                error = %e,
+                "Could not delete {plugin_id}'s API key {:?}: {e}. It stays until the next try \
+                 (its next manifest or removal); revoke it under API keys to stop it now",
+                k.label
+            ),
         }
     }
     n
@@ -285,7 +298,8 @@ pub async fn grant_api_access(
         if removed > 0 {
             info!(
                 plugin_id,
-                "the plugin no longer asks for REST access; its key is gone"
+                "{plugin_id} no longer asks for access to homeCore's API in its manifest, so \
+                 its {removed} API keys were deleted"
             );
         }
         return None;
@@ -299,7 +313,8 @@ pub async fn grant_api_access(
         warn!(
             plugin_id,
             ?dropped,
-            "a plugin asked for scopes it may not have"
+            "{plugin_id} asked in its manifest for API scopes a plugin may not have \
+             ({dropped:?}); its key is made without them"
         );
     }
     if scopes.is_empty() {
@@ -321,11 +336,21 @@ pub async fn grant_api_access(
         let key = match tokio::task::spawn_blocking(hc_auth::api_key::generate).await {
             Ok(Ok(k)) => k,
             Ok(Err(e)) => {
-                warn!(plugin_id, error = %e, "could not make a plugin key");
+                warn!(
+                    plugin_id,
+                    error = %e,
+                    "Could not make an API key for {plugin_id}, which asked for one in its \
+                     manifest: {e}. It gets none until its next manifest (its next start)"
+                );
                 return None;
             }
             Err(e) => {
-                warn!(plugin_id, error = %e, "could not make a plugin key");
+                warn!(
+                    plugin_id,
+                    error = %e,
+                    "Could not make an API key for {plugin_id}: the task making it failed ({e}). \
+                     It gets none until its next manifest (its next start)"
+                );
                 return None;
             }
         };
@@ -355,11 +380,21 @@ pub async fn grant_api_access(
         }
     }
     let Some((record, token)) = record else {
-        warn!(plugin_id, "could not make a plugin key");
+        warn!(
+            plugin_id,
+            "Could not make an API key for {plugin_id}: three new keys in a row could not be \
+             checked as unique against the key store. It gets none until its next manifest \
+             (its next start)"
+        );
         return None;
     };
     if let Err(e) = store.create_api_key(&record).await {
-        warn!(plugin_id, error = %e, "could not store a plugin key");
+        warn!(
+            plugin_id,
+            error = %e,
+            "Could not store the new API key for {plugin_id}: {e}. It gets none until its next \
+             manifest (its next start); check the data directory's disk"
+        );
         return None;
     }
 
@@ -371,7 +406,12 @@ pub async fn grant_api_access(
         "scopes": record.scopes,
     });
     if let Err(e) = store.record_audit(&audit).await {
-        warn!(error = %e, "audit record failed");
+        warn!(
+            plugin_id,
+            error = %e,
+            "Could not write the audit record for {plugin_id}'s new API key: {e}. The key was \
+             still made"
+        );
     }
 
     Some(PluginGrant {
@@ -429,7 +469,13 @@ pub async fn deliver_grant(
                         .min(DELIVERY_PAUSE_MAX);
                     tokio::time::sleep(wait).await;
                 } else {
-                    warn!(plugin_id, error = %e, "the plugin never took its REST access");
+                    warn!(
+                        plugin_id,
+                        error = %e,
+                        "{plugin_id} did not answer any of {tries} tries to send it its key to \
+                         homeCore's API (last: {e}); the key is deleted, and its next start \
+                         brings a new one"
+                    );
                 }
             }
         }
@@ -475,7 +521,8 @@ pub fn spawn_plugin_api_access(
                     if !installed(&plugin_id) {
                         warn!(
                             plugin_id,
-                            "a manifest asked for REST access for a plugin homeCore doesn't have; none given"
+                            "A manifest asked for access to homeCore's API for {plugin_id}, \
+                             which is not an installed plugin; no key was given"
                         );
                         continue;
                     }
@@ -514,7 +561,12 @@ pub fn spawn_plugin_api_access(
                 }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!(missed = n, "Plugin access: fell behind the event bus and missed events; a plugin's access grant may not have been sent");
+                    tracing::warn!(
+                        missed = n,
+                        "Plugin API access: fell behind the event bus and missed {n} events; a \
+                         plugin whose manifest was among them was not sent its key to \
+                         homeCore's API until it starts again"
+                    );
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }

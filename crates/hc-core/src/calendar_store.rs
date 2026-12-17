@@ -106,7 +106,7 @@ pub fn load_dir(dir: &Path, expansion_days: u32) -> Result<Vec<CalendarEntry>> {
     let read_dir = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) => {
-            warn!(dir = %dir.display(), error = %e, "Calendar dir not readable; skipping");
+            warn!(dir = %dir.display(), error = %e, "Could not read the calendar folder {}: {e}. homeCore runs with no calendars until it can be read", dir.display());
             return Ok(vec![]);
         }
     };
@@ -128,7 +128,7 @@ pub fn load_dir(dir: &Path, expansion_days: u32) -> Result<Vec<CalendarEntry>> {
         let content = match std::fs::read_to_string(&path) {
             Ok(c) => c,
             Err(e) => {
-                warn!(path = %path.display(), error = %e, "Failed to read calendar file");
+                warn!(path = %path.display(), error = %e, "Could not read calendar file {}: {e}. Calendar {id} is left out until the file can be read", path.display());
                 continue;
             }
         };
@@ -149,12 +149,15 @@ pub fn load_dir(dir: &Path, expansion_days: u32) -> Result<Vec<CalendarEntry>> {
                     id       = %id,
                     events   = entry.events.len(),
                     upcoming = entry.upcoming_count(),
-                    "Calendar loaded"
+                    "Loaded calendar {id} from {}: {} events, {} upcoming",
+                    path.display(),
+                    entry.events.len(),
+                    entry.upcoming_count()
                 );
                 entries.push(entry);
             }
             Err(e) => {
-                warn!(path = %path.display(), error = %e, "Failed to parse calendar file");
+                warn!(path = %path.display(), error = %e, "Calendar file {} is not a calendar homeCore can read: {e}. Calendar {id} is left out; fix or replace the file", path.display());
             }
         }
     }
@@ -442,7 +445,7 @@ fn expand_rrule(
     let rule = match parsed {
         Ok(r) => r,
         Err(e) => {
-            warn!(summary, rrule, error = %e, "Could not read a recurrence rule; using its first occurrence only");
+            warn!(summary, rrule, error = %e, "Calendar event {summary:?} repeats by a rule homeCore cannot read ({rrule}): {e}. Only its first occurrence is used");
             return [start.at]
                 .into_iter()
                 .chain(extra.iter().copied())
@@ -459,7 +462,7 @@ fn expand_rrule(
     let mut set = match rule.build(dt_start) {
         Ok(set) => set,
         Err(e) => {
-            warn!(summary, rrule, error = %e, "Recurrence rule refused; using its first occurrence only");
+            warn!(summary, rrule, error = %e, "Calendar event {summary:?} has a repeat rule that does not fit its start ({rrule}): {e}. Only its first occurrence is used");
             return [start.at]
                 .into_iter()
                 .filter(|t| *t > from && *t <= window_end)
@@ -479,7 +482,7 @@ fn expand_rrule(
     if result.limited {
         warn!(
             summary,
-            rrule, "Recurrence produced too many occurrences; keeping the first {MAX_OCCURRENCES}"
+            rrule, "Calendar event {summary:?} repeats more than {MAX_OCCURRENCES} times in the window homeCore looks ahead ({rrule}); only the first {MAX_OCCURRENCES} are kept"
         );
     }
     result
@@ -603,21 +606,26 @@ pub async fn fetch_and_save(
         .get(url)
         .send()
         .await
-        .map_err(|e| anyhow!("HTTP request failed for {}: {}", url, e))?;
+        // Only the host: a private calendar link carries its secret key, and
+        // this text reaches the log. reqwest's own text holds the whole link.
+        .map_err(|e| anyhow!("could not reach {}: {}", url_host(url), e.without_url()))?;
 
     if !resp.status().is_success() {
-        return Err(anyhow!("HTTP {} fetching {}", resp.status(), url));
+        return Err(anyhow!("{} answered HTTP {}", url_host(url), resp.status()));
     }
 
-    let content = resp
-        .text()
-        .await
-        .map_err(|e| anyhow!("Failed to read response body: {}", e))?;
+    let content = resp.text().await.map_err(|e| {
+        anyhow!(
+            "could not read the calendar from {}: {}",
+            url_host(url),
+            e.without_url()
+        )
+    })?;
 
     if !content.contains("BEGIN:VCALENDAR") {
         return Err(anyhow!(
-            "URL {} does not appear to return a valid ICS file (missing BEGIN:VCALENDAR)",
-            url
+            "{} did not answer with a calendar (no BEGIN:VCALENDAR in what it sent); check the link",
+            url_host(url)
         ));
     }
 
@@ -636,9 +644,11 @@ pub async fn fetch_and_save(
 
     info!(
         name = %cal_name,
-        url,
+        host = %url_host(url),
         path = %ics_path.display(),
-        "Calendar fetched and saved"
+        "Fetched calendar {cal_name} from {} and saved it to {}",
+        url_host(url),
+        ics_path.display()
     );
 
     let mut entry = parse_ics(&cal_name, &ics_path, &content, expansion_days)?;
@@ -696,10 +706,18 @@ pub fn watch(
                 Ok(Ok(entries)) => {
                     let count = entries.len();
                     *handle.write().await = entries;
-                    info!(calendars = count, "Calendar directory reloaded");
+                    info!(
+                        calendars = count,
+                        "A file in the calendar folder {} changed; loaded {count} calendars again",
+                        dir.display()
+                    );
                 }
-                Ok(Err(e)) => warn!(error = %e, "Calendar reload failed"),
-                Err(e) => warn!(error = %e, "Calendar reload task panicked"),
+                Ok(Err(e)) => {
+                    warn!(dir = %dir.display(), error = %e, "A file in the calendar folder {} changed but the calendars could not be loaded again: {e}. homeCore keeps the calendars it had", dir.display())
+                }
+                Err(e) => {
+                    warn!(dir = %dir.display(), error = %e, "Loading the calendar folder {} again crashed: {e}. homeCore keeps the calendars it had; the next change to a file there tries again", dir.display())
+                }
             }
         }
     });
@@ -739,6 +757,17 @@ pub fn spawn_auto_refresh(dir: PathBuf, handle: CalendarHandle, expansion_days: 
     });
 }
 
+/// The host of a calendar URL, for logs: the rest of a private calendar's
+/// link (its path and query) is often its secret.
+/// Only the host of a link, for logs: a link's path or query often holds a
+/// key (private calendars, webhooks).
+pub(crate) fn url_host(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| "its link".to_string())
+}
+
 async fn refresh_stale_calendars(dir: &Path, handle: &CalendarHandle, expansion_days: u32) {
     // Collect entries that need refreshing (read lock released before fetch).
     let to_refresh: Vec<(String, String, Option<u64>)> = {
@@ -765,7 +794,7 @@ async fn refresh_stale_calendars(dir: &Path, handle: &CalendarHandle, expansion_
     };
 
     for (id, url, refresh_hours) in to_refresh {
-        info!(id, url = %url, "Auto-refreshing calendar");
+        info!(id, host = %url_host(&url), "Calendar {id} is older than its refresh interval; fetching it again from {}", url_host(&url));
         match fetch_and_save(&url, Some(&id), dir, expansion_days, refresh_hours).await {
             Ok(new_entry) => {
                 let mut entries = handle.write().await;
@@ -774,9 +803,11 @@ async fn refresh_stale_calendars(dir: &Path, handle: &CalendarHandle, expansion_
                 } else {
                     entries.push(new_entry);
                 }
-                info!(id, "Calendar auto-refresh complete");
+                info!(id, "Calendar {id} refreshed from its source");
             }
-            Err(e) => warn!(id, error = %e, "Calendar auto-refresh failed"),
+            Err(e) => {
+                warn!(id, error = %e, "Could not refresh calendar {id}: {e}. homeCore keeps its last copy and tries again in 15 minutes")
+            }
         }
     }
 }

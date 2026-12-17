@@ -30,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 use crate::api::{ApiError, Capabilities, Device, MysaApi, State};
 use crate::auth::Auth;
@@ -347,7 +347,19 @@ impl Runtime {
                         k.caps_at = Some(now);
                     }
                     Err(e) => {
-                        warn!(device = %d.id, error = %e, "Couldn't read a thermostat's capabilities");
+                        warn!(
+                            device = %d.id,
+                            name = %d.name,
+                            error = %e,
+                            "Couldn't read what the Mysa thermostat {} ({}) can do: {e}. {}",
+                            d.name,
+                            d.id,
+                            if matches!(e, CallError::Waiting(_)) {
+                                "The rest of this poll is skipped; the next poll tries again"
+                            } else {
+                                "It stays read-only or keeps its last known controls; the next poll tries again"
+                            }
+                        );
                         if matches!(e, CallError::Waiting(_)) {
                             return;
                         }
@@ -383,7 +395,13 @@ impl Runtime {
                 self.unreadable(d, why).await;
             } else if let Some(k) = self.known.lock().expect("known mutex").get_mut(&d.id) {
                 if k.unreadable {
-                    info!(device = %d.id, "Mysa reads this thermostat again");
+                    info!(
+                        device = %d.id,
+                        name = %d.name,
+                        "Mysa reads the thermostat {} ({}) again after failing to; it is shown online with fresh readings",
+                        d.name,
+                        d.id
+                    );
                 }
                 k.unreadable = false;
             }
@@ -400,7 +418,14 @@ impl Runtime {
                         });
                     }
                 }
-                Err(e) => warn!(device = %d.id, error = %e, "Could not publish a thermostat"),
+                Err(e) => warn!(
+                    device = %d.id,
+                    name = %d.name,
+                    error = %e,
+                    "Could not register or publish the Mysa thermostat {} ({}) to homeCore: {e}. The next poll tries again",
+                    d.name,
+                    d.id
+                ),
             }
         }
         if undescribed.is_empty() {
@@ -428,10 +453,16 @@ impl Runtime {
         match self.publisher.reconcile_devices(live).await {
             Ok(report) => {
                 for id in &report.stale_unregistered {
-                    info!(device_id = %id, "Retired a thermostat that is no longer shared");
+                    info!(
+                        device_id = %id,
+                        "Removed {id} from homeCore: the linked Mysa account no longer lists it, or it is no longer among the chosen device ids"
+                    );
                 }
             }
-            Err(e) => warn!(error = %e, "Reconcile failed; stale devices may linger"),
+            Err(e) => warn!(
+                error = %e,
+                "Could not remove thermostats the Mysa account no longer lists from homeCore: {e}. They stay until the next poll tries again"
+            ),
         }
         let seen: HashSet<&str> = wanted.iter().map(|d| d.id.as_str()).collect();
         self.known
@@ -452,7 +483,14 @@ impl Runtime {
             (k.registered, first)
         };
         if first {
-            warn!(device = %d.id, error = why, "Mysa couldn't read this thermostat; showing it offline");
+            warn!(
+                device = %d.id,
+                name = %d.name,
+                error = why,
+                "Mysa couldn't read the thermostat {} ({}): {why}. It is shown offline until a poll reads it again",
+                d.name,
+                d.id
+            );
         } else {
             debug!(device = %d.id, error = why, "Mysa still can't read this thermostat");
         }
@@ -461,7 +499,11 @@ impl Runtime {
         }
         if let Some(device_id) = self.device_id(&d.id) {
             if let Err(e) = self.publisher.set_available(&device_id, false).await {
-                warn!(device_id, error = %e, "Could not mark an unreadable thermostat offline");
+                warn!(
+                    device_id,
+                    error = %e,
+                    "Could not mark {device_id} offline in homeCore after Mysa failed to read it: {e}. It may show its last readings as current; the next poll tries again"
+                );
             }
         }
     }
@@ -510,7 +552,11 @@ impl Runtime {
                 )
                 .await?;
             self.publisher.subscribe_commands(&device_id).await?;
-            info!(device_id = %device_id, name = %name, "Registered a Mysa thermostat");
+            info!(
+                device_id = %device_id,
+                name = %name,
+                "Registered the Mysa thermostat {name} as {device_id} in homeCore and subscribed to its commands"
+            );
         }
         if schema_due {
             self.publisher
@@ -567,7 +613,11 @@ impl Runtime {
                 }
                 if let Some((d, s)) = read_back {
                     if let Err(e) = self.publish(&d, Some(&s), Some(payload)).await {
-                        warn!(device_id, error = %e, "Could not publish after a command");
+                        warn!(
+                            device_id,
+                            error = %e,
+                            "Mysa took the command for {device_id}, but publishing the thermostat's new state to homeCore failed: {e}. The next poll publishes it"
+                        );
                     }
                 }
                 return CommandResult::ok();
@@ -586,7 +636,12 @@ impl Runtime {
             .publish_command_result(device_id, &said)
             .await
         {
-            warn!(device_id, error = %e, "Could not publish the command result");
+            warn!(
+                device_id,
+                error = %e,
+                "Couldn't tell homeCore how the command for {device_id} went ({}): {e}. homeCore counts the command as unconfirmed unless the device's state shows the change",
+                said.code.as_deref().unwrap_or("ok")
+            );
         }
     }
 
@@ -600,7 +655,7 @@ impl Runtime {
         let Some(id) = self.mysa_id_for(device_id) else {
             warn!(
                 device_id,
-                "Command for a thermostat this plugin does not own"
+                "Refused a command for {device_id}: it isn't a thermostat on the linked Mysa account (any more), so nothing was sent"
             );
             return Err(CommandResult::failed(
                 "unknown_device",
@@ -615,7 +670,8 @@ impl Runtime {
         let Some(caps) = caps else {
             warn!(
                 device_id,
-                "Command before this thermostat's controls are known"
+                name = %name,
+                "Refused a command for {name} ({device_id}): Mysa hasn't said yet what this thermostat can do, so nothing was sent. The next poll asks again; send it after that"
             );
             return Err(CommandResult::failed(
                 "not_ready",
@@ -632,7 +688,12 @@ impl Runtime {
         ) {
             Ok(w) => w,
             Err(rejection) => {
-                warn!(device_id, %rejection, "Rejected a command");
+                warn!(
+                    device_id,
+                    name = %name,
+                    %rejection,
+                    "Refused a command for {name} ({device_id}): {rejection}. Nothing was sent to Mysa"
+                );
                 return Err(CommandResult::failed(
                     "rejected",
                     format!("Not sent: {rejection}."),
@@ -661,7 +722,13 @@ impl Runtime {
                 k.last_write = Some(std::time::Instant::now());
             }
             if let Err(e) = result {
-                error!(device_id, error = %e, "Mysa refused a command");
+                warn!(
+                    device_id,
+                    name = %name,
+                    write = ?w,
+                    error = %e,
+                    "Mysa didn't take the write {w:?} for {name} ({device_id}): {e}. The thermostat keeps its old setting; the command is reported failed and not retried"
+                );
                 self.raise_for(&e);
                 // No state publish: the thermostat still does the old thing.
                 let code = match &e {
@@ -702,7 +769,12 @@ impl Runtime {
             // The write was taken; only the read-back failed. The next poll
             // publishes the truth.
             Err(e) => {
-                warn!(device_id, error = %e, "Could not read back after a command");
+                warn!(
+                    device_id,
+                    name = %name,
+                    error = %e,
+                    "Mysa took the command for {name} ({device_id}), but reading the thermostat back failed: {e}. The next poll publishes its state"
+                );
                 Ok(None)
             }
         }
@@ -777,7 +849,10 @@ impl Runtime {
             ),
             CallError::Api(ApiError::InvalidRequest) | CallError::Api(ApiError::NotFound) => {
                 // About one command or one thermostat, not the plugin as a whole.
-                warn!(error = %e, "Mysa refused a request");
+                warn!(
+                    error = %e,
+                    "Mysa refused a request as invalid or about something it doesn't know: {e}. No notice is raised because it concerns one thermostat or command; the next poll or command tries again"
+                );
             }
             CallError::Api(ApiError::Api { status, code }) => self.notices.raise(
                 PluginNotice::error(

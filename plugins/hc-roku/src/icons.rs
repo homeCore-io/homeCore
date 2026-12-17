@@ -75,7 +75,7 @@ impl Icons {
         if let Err(e) = std::fs::create_dir_all(&dir) {
             // Each fetch tries again (and says why it failed); until then the
             // screens show channel tiles without icons.
-            warn!(error = %e, dir = %dir.display(), "Cannot make the channel icon folder");
+            warn!(error = %e, dir = %dir.display(), "Could not make the channel icon folder {}: {e}. Channel tiles show without icons; each icon fetch tries to make it again", dir.display());
         }
         let mut index = HashMap::new();
         match std::fs::read_dir(&dir) {
@@ -84,7 +84,7 @@ impl Icons {
                     let e = match e {
                         Ok(e) => e,
                         Err(e) => {
-                            warn!(error = %e, dir = %dir.display(), "Cannot read a kept channel icon");
+                            warn!(error = %e, dir = %dir.display(), "Could not read an entry in the channel icon folder {}: {e}. Skipped; that icon is fetched from the Roku again", dir.display());
                             continue;
                         }
                     };
@@ -97,7 +97,7 @@ impl Icons {
                 }
             }
             Err(e) => {
-                warn!(error = %e, dir = %dir.display(), "Cannot read the kept channel icons; fetching them again")
+                warn!(error = %e, dir = %dir.display(), "Could not read the channel icon folder {}: {e}. The icons are fetched from the Rokus again", dir.display())
             }
         }
         debug!(count = index.len(), dir = %dir.display(), "Channel icons on disk");
@@ -163,7 +163,7 @@ impl Icons {
         let dest = self.dir.join(&name);
         if let Err(e) = tokio::fs::rename(&tmp, &dest).await {
             if let Err(rm) = tokio::fs::remove_file(&tmp).await {
-                warn!(error = %rm, path = %tmp.display(), "Cannot remove a half-kept icon");
+                warn!(error = %rm, path = %tmp.display(), "Could not remove the half-written icon {} after moving it into place failed: {rm}. It is left on disk, never served; delete it by hand if it stays", tmp.display());
             }
             return Err(e).with_context(|| format!("moving the icon to {}", dest.display()));
         }

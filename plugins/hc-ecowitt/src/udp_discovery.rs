@@ -47,7 +47,7 @@ pub async fn discover_gateways(wait: Duration) -> Result<Vec<Value>> {
 
     let target: SocketAddr = (Ipv4Addr::BROADCAST, ECOWITT_PORT).into();
     if let Err(e) = socket.send_to(&frame, target).await {
-        warn!(error = %e, "broadcast send failed; continuing, maybe another route works");
+        warn!(error = %e, "Could not send the gateway search broadcast to port {ECOWITT_PORT}: {e}. Still listening for replies for the rest of the search");
     }
 
     let mut found: Vec<Value> = Vec::new();
@@ -79,7 +79,7 @@ pub async fn discover_gateways(wait: Duration) -> Result<Vec<Value>> {
                 }
             }
             Ok(Err(e)) => {
-                warn!(error = %e, "ecowitt udp recv error");
+                warn!(error = %e, "Could not receive a reply to the gateway search broadcast: {e}. The search ends early with the {} gateway(s) found so far", found.len());
                 break;
             }
             Err(_) => break, // timeout — done collecting

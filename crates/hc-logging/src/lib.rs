@@ -452,9 +452,11 @@ fn build_file_layer(
 
 /// What the broker's watchers need: rumqttd's connect span (info) and its
 /// "Duplicate client_id" line (error), from its router, for who is knocked
-/// off; its listener's `accept` line (info, with the peer address) and the
+/// off; its listener's `accept` line (debug, with the peer address) and the
 /// connection span and last words that follow, for who is connected.
-const WATCHED: &str = "rumqttd::router::routing=info,rumqttd::server::broker=info";
+// The broker's `accept` line is DEBUG (it is bookkeeping in the log), so its
+// listener is watched at debug.
+const WATCHED: &str = "rumqttd::router::routing=info,rumqttd::server::broker=debug";
 
 /// The filter for the broker's watchers: [`WATCHED`] and nothing else.
 fn watched() -> tracing_subscriber::filter::Targets {

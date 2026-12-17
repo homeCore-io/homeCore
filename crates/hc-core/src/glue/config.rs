@@ -170,7 +170,7 @@ pub async fn load_and_check(
     match load_glue_config(path, store).await {
         Ok(problems) => problems,
         Err(e) => {
-            warn!(error = %e, path = %path.display(), "Failed to load glue.toml");
+            warn!(error = %e, path = %path.display(), "Could not load helper devices from {}: {e}. Helpers already made stay as they are; the problem is listed under config problems", path.display());
             vec![crate::config_problems::unreadable(
                 crate::config_problems::file_name(path, "glue.toml"),
                 &e,
@@ -187,7 +187,7 @@ pub async fn load_glue_config(
 ) -> Result<Vec<crate::config_problems::ConfigProblem>> {
     let mut problems = Vec::new();
     if !path.exists() {
-        info!("No glue.toml found at {} — skipping", path.display());
+        info!("No helper config at {}; no helper devices are made from a file (those made in the app are kept)", path.display());
         return Ok(problems);
     }
     let file = crate::config_problems::file_name(path, "glue.toml");
@@ -206,7 +206,7 @@ pub async fn load_glue_config(
         let prefix = match id_prefix(&entry.glue_type) {
             Some(p) => p,
             None => {
-                warn!(id = %entry.id, r#type = %entry.glue_type, "glue.toml: unknown type, skipping");
+                warn!(id = %entry.id, r#type = %entry.glue_type, "Helper {} in {} has type {:?}, which homeCore does not have; it is skipped and listed under config problems", entry.id, path.display(), entry.glue_type);
                 problems.push(crate::config_problems::ConfigProblem {
                     file: file.clone(),
                     entry: entry.id.clone(),
@@ -226,7 +226,11 @@ pub async fn load_glue_config(
                 id = %entry.id,
                 r#type = %entry.glue_type,
                 expected = %crate::core_ids::expected(prefix),
-                "glue.toml: id is not a device id of its type, skipping"
+                "Helper {} in {} is skipped: its id is not a {} id (expected {}). It is listed under config problems; rename it in the file",
+                entry.id,
+                path.display(),
+                entry.glue_type,
+                crate::core_ids::expected(prefix)
             );
             problems.push(crate::config_problems::ConfigProblem {
                 file: file.clone(),
@@ -368,20 +372,20 @@ pub async fn load_glue_config(
         match super::upsert_device_with_schema(store, &dev).await {
             Ok(_) => {
                 if is_override {
-                    info!(device_id = %device_id, name = %entry.name, r#type = %entry.glue_type, "Glue device config overridden");
+                    info!(device_id = %device_id, name = %entry.name, r#type = %entry.glue_type, "Helper {device_id} ({}) updated from its entry in {}", entry.name, path.display());
                     updated += 1;
                 } else {
-                    info!(device_id = %device_id, name = %entry.name, r#type = %entry.glue_type, "Glue device created from config");
+                    info!(device_id = %device_id, name = %entry.name, r#type = %entry.glue_type, "Helper {device_id} ({}, a {}) created from its entry in {}", entry.name, entry.glue_type, path.display());
                     created += 1;
                 }
             }
             Err(e) => {
-                warn!(device_id = %device_id, error = %e, "Failed to write glue device from config")
+                warn!(device_id = %device_id, error = %e, "Could not save helper {device_id} from {}: {e}. It is left as it was; the next load of the file tries again", path.display())
             }
         }
     }
 
-    info!(created, updated, skipped, left_out = problems.len(), path = %path.display(), "Glue config loaded");
+    info!(created, updated, skipped, left_out = problems.len(), path = %path.display(), "Loaded helper devices from {}: {created} created, {updated} updated, {skipped} unchanged, {} left out for problems", path.display(), problems.len());
     Ok(problems)
 }
 

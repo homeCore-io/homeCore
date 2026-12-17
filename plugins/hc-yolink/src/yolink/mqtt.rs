@@ -96,7 +96,7 @@ impl YolinkMqtt {
                     if started.elapsed() >= HEALTHY_UPTIME {
                         backoff_secs = MIN_BACKOFF;
                     }
-                    error!(error = %e, backoff_secs, "YoLink MQTT connection lost; reconnecting");
+                    error!(error = %e, backoff_secs, host = %self.host, port = self.port, "Lost the YoLink event feed at {}:{}: {e}. Device events are not received meanwhile; reconnecting in {backoff_secs} s", self.host, self.port);
                     self.notices
                         .raise(stream_disconnected_notice(&self.host, self.port, &e));
                     if tx.send(FeedEvent::Down(e.to_string())).await.is_err() {
@@ -138,7 +138,7 @@ impl YolinkMqtt {
                     // refuses is renewed, or every retry offers it again
                     // until it expires.
                     if let Err(e) = self.tokens.renew_after_refusal(&token).await {
-                        warn!(error = %e, "Renewing the refused YoLink token failed");
+                        warn!(error = %e, host = %self.host, "The YoLink event feed at {} refused the access token, and renewing it failed: {e}. The feed reconnects after its usual wait and tries again", self.host);
                     }
                     anyhow::bail!("the broker refused the access token ({code:?})");
                 }
@@ -164,7 +164,7 @@ impl YolinkMqtt {
                              (check the Network ID)"
                         );
                     }
-                    info!(host = %self.host, port = self.port, "YoLink event feed connected");
+                    info!(host = %self.host, port = self.port, "Connected to the YoLink event feed at {}:{} and subscribed to the device reports; device events now arrive as they happen", self.host, self.port);
                     self.notices.clear("stream_disconnected");
                     if tx.send(FeedEvent::Up).await.is_err() {
                         return Ok(());
@@ -191,7 +191,7 @@ impl YolinkMqtt {
                             }
                         }
                         Err(e) => {
-                            warn!(topic = %p.topic, error = %e, "Non-JSON YoLink payload, skipping");
+                            warn!(topic = %p.topic, error = %e, "Skipping a message on {} from the YoLink event feed: it is not JSON ({e})", p.topic);
                         }
                     }
                 }

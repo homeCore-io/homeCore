@@ -40,13 +40,23 @@ impl Memory {
     pub fn load(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
             Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
-                warn!(path = %path.display(), error = %e, "Ignoring an unreadable memory file");
+                warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "The memory file {} is not valid JSON ({e}), so it is ignored; Pico button layouts learned from presses are learned again on the next press",
+                    path.display()
+                );
                 Self::default()
             }),
             // No file yet: nothing learned, nothing to say.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
             Err(e) => {
-                warn!(path = %path.display(), error = %e, "Could not read the memory file; starting with nothing remembered");
+                warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "Could not read the memory file {}: {e}. Starting with nothing remembered; Pico button layouts are learned again on the next press",
+                    path.display()
+                );
                 Self::default()
             }
         }
@@ -55,11 +65,23 @@ impl Memory {
     pub fn save(&self, path: &Path) {
         let text = match serde_json::to_string_pretty(self) {
             Ok(t) => t,
-            Err(e) => return warn!(error = %e, "Could not serialise the memory file"),
+            Err(e) => {
+                return warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "Could not turn the learned Pico layouts into JSON for {}: {e}. They are kept for this run only and learned again after a restart",
+                    path.display()
+                )
+            }
         };
         let tmp = path.with_extension("json.tmp");
         if let Err(e) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)) {
-            warn!(path = %path.display(), error = %e, "Could not write the memory file");
+            warn!(
+                path = %path.display(),
+                error = %e,
+                "Could not write the memory file {}: {e}. The learned Pico layouts are kept for this run only and learned again after a restart; check the folder is writable",
+                path.display()
+            );
         }
     }
 

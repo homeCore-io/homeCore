@@ -388,7 +388,9 @@ impl<P: Protocol + Clone + Send + 'static> Server<P> {
         info!(
             config = self.config.name,
             listen_addr = self.config.listen.to_string(),
-            "Listening for remote connections",
+            "MQTT listener {} taking connections on {}",
+            self.config.name,
+            self.config.listen,
         );
         loop {
             // Await new network connection.
@@ -415,9 +417,11 @@ impl<P: Protocol + Clone + Send + 'static> Server<P> {
                 }
             };
 
+            // homeCore: hc-broker's connection list reads this event (its
+            // `close = "accept"` and `addr`); keep both if it is reworded.
             debug!(
-                listener = ?self.config.name, %addr, count, tenant = ?tenant_id,
-                "MQTT connection accepted"
+                close = "accept", name = ?self.config.name, %addr, count, tenant = ?tenant_id,
+                "MQTT connection from {addr} accepted on {}", self.config.name
             );
 
             let config = config.clone();
@@ -525,11 +529,11 @@ async fn remote<P: Protocol>(
             // client that went away or spoke something other than MQTT.
             match &e {
                 remote::Error::InvalidAuth { client_id, username, why } => warn!(
-                    %addr, client_id, username, reason = why,
+                    close = "refused_at_connect", %addr, client_id, username, reason = why, error = %e,
                     "MQTT login refused for {client_id:?} from {addr}: {why}. It was disconnected; it will be refused again until its login is fixed"
                 ),
                 _ => info!(
-                    %addr, error = %e,
+                    close = "refused_at_connect", %addr, error = %e,
                     "An MQTT connection from {addr} closed before it logged in: {e}"
                 ),
             }
@@ -586,7 +590,7 @@ async fn remote<P: Protocol>(
     {
         Ok(l) => l,
         Err(e) => {
-            warn!(%addr, client_id, error = %e, "Could not start the MQTT session for {client_id:?} from {addr}: {e}. It was disconnected");
+            warn!(close = "could_not_start", %addr, client_id, error = %e, "Could not start the MQTT session for {client_id:?} from {addr}: {e}. It was disconnected");
             return;
         }
     };
@@ -597,7 +601,7 @@ async fn remote<P: Protocol>(
 
     match link.start().await {
         // Connection got closed. This shouldn't usually happen.
-        Ok(_) => info!(%addr, client_id, "MQTT client {client_id:?} ({addr}) disconnected"),
+        Ok(_) => info!(close = "closed_by_client", %addr, client_id, "MQTT client {client_id:?} ({addr}) disconnected"),
         // No need to send a disconnect message when disconnection
         // originated internally in the router.
         Err(remote::Error::Link(e)) => {
@@ -610,14 +614,14 @@ async fn remote<P: Protocol>(
                 }
                 other => other.to_string(),
             };
-            info!(%addr, client_id, error = %e, "Closed MQTT client {client_id:?}'s connection ({addr}): {why}");
+            info!(close = "router_drop", %addr, client_id, error = %e, "Closed MQTT client {client_id:?}'s connection ({addr}): {why}");
             send_disconnect = false;
         }
         // Connection was closed by peer
         Err(remote::Error::Network(network::Error::Io(err)) | remote::Error::Io(err))
             if err.kind() == io::ErrorKind::ConnectionAborted =>
         {
-            info!(%addr, client_id, "MQTT client {client_id:?} ({addr}) closed its connection");
+            info!(close = "disconnected", %addr, client_id, error = %err, "MQTT client {client_id:?} ({addr}) closed its connection");
         }
         // homeCore: the network dropping (the client restarted or was
         // killed, a Wi-Fi board lost signal) is routine, not an error.
@@ -630,11 +634,11 @@ async fn remote<P: Protocol>(
                     | io::ErrorKind::TimedOut
             ) =>
         {
-            info!(%addr, client_id, error = %err, "MQTT client {client_id:?} ({addr}) dropped off without disconnecting: {err}. Its will, if it set one, is sent");
+            info!(close = "disconnected", %addr, client_id, error = %err, "MQTT client {client_id:?} ({addr}) dropped off without disconnecting: {err}. Its will, if it set one, is sent");
         }
         // Any other error
         Err(e) => {
-            warn!(%addr, client_id, error = %e, "MQTT client {client_id:?} ({addr}) was disconnected: {e}");
+            warn!(close = "disconnected", %addr, client_id, error = %e, "MQTT client {client_id:?} ({addr}) was disconnected: {e}");
         }
     };
 

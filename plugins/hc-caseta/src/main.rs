@@ -40,13 +40,23 @@ async fn main() {
     let cfg = match Config::load(&config_path) {
         Ok(c) => c,
         Err(e) => {
-            error!(error = %e, path = %config_path, "Failed to load config");
+            error!(
+                error = %e,
+                path = %config_path,
+                "Could not load the settings file {config_path}: {e}. The plugin stops; fix the file and start it again"
+            );
             std::process::exit(1);
         }
     };
 
     for attempt in 1..=MAX_ATTEMPTS {
-        info!(attempt, max = MAX_ATTEMPTS, "Starting hc-caseta plugin");
+        info!(
+            attempt,
+            max = MAX_ATTEMPTS,
+            "Starting hc-caseta (attempt {attempt} of {MAX_ATTEMPTS}) for the Smart Bridge PRO at {}:{}",
+            cfg.caseta.host,
+            cfg.caseta.port
+        );
         match try_start(
             &cfg,
             &config_path,
@@ -58,10 +68,17 @@ async fn main() {
             Ok(()) => return,
             Err(e) => {
                 if attempt < MAX_ATTEMPTS {
-                    error!(error = %e, attempt, "Startup failed; retrying in {RETRY_DELAY_SECS} s");
+                    error!(
+                        error = %e,
+                        attempt,
+                        "hc-caseta could not start (attempt {attempt} of {MAX_ATTEMPTS}): {e}. Trying again in {RETRY_DELAY_SECS} s"
+                    );
                     tokio::time::sleep(Duration::from_secs(RETRY_DELAY_SECS)).await;
                 } else {
-                    error!(error = %e, "Startup failed after {MAX_ATTEMPTS} attempts; exiting");
+                    error!(
+                        error = %e,
+                        "hc-caseta could not start after {MAX_ATTEMPTS} attempts, the last failing with: {e}. The plugin exits; homeCore starts it again after a pause that grows with each failure, up to a minute"
+                    );
                     std::process::exit(1);
                 }
             }
@@ -172,7 +189,9 @@ async fn try_start(
                     info!(
                         devices = out.devices.len(),
                         scenes = out.scenes.len(),
-                        "Parsed integration report"
+                        "Read a pasted Lutron integration report: {} device(s) and {} scene(s) found, sent back to the editor for review before saving",
+                        out.devices.len(),
+                        out.scenes.len()
                     );
                     ctx.complete(serde_json::json!({
                         "devices": out.devices,
@@ -202,7 +221,9 @@ async fn try_start(
             None => warn!(
                 integration_id = d.integration_id,
                 name = %d.name,
-                "Skipping device with no kind set — choose one in Devices to enable it"
+                "Device {} (integration ID {}) has no kind set, so it is not registered with homeCore; choose a kind for it in Settings › Devices to enable it",
+                d.name,
+                d.integration_id
             ),
         }
     }
@@ -278,7 +299,10 @@ async fn try_start(
             )
             .await
         {
-            error!(error = %e, "SDK event loop exited with error");
+            error!(
+                error = %e,
+                "The connection to homeCore's broker stopped: {e}. It reconnects to the broker by itself, so this is a bug; please report it. Commands from homeCore no longer reach this plugin; restart the plugin"
+            );
         }
     });
 
@@ -316,7 +340,10 @@ async fn try_start(
     // Reconcile against the SDK-tracked set: anything from a prior
     // session that's no longer in [[devices]] / [[scenes]] gets unregistered.
     if let Err(e) = publisher.reconcile_devices(live).await {
-        warn!(error = %e, "reconcile_devices failed");
+        warn!(
+            error = %e,
+            "Could not remove devices from an earlier run that are no longer in the settings: {e}. They stay listed in homeCore until the next start tries again"
+        );
     }
 
     bridge.run(cmd_rx, reconnect_rx).await;

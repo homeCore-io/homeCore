@@ -170,13 +170,19 @@ impl Session {
         pending: &VecDeque<Request>,
     ) -> Option<Duration> {
         let p = &self.publisher;
-        p.telemetry.on_subscriptions(event, pending, &self.notices);
+        p.telemetry
+            .on_subscriptions(&p.plugin_id, event, pending, &self.notices);
         match event {
             Ok(Event::Incoming(Packet::ConnAck(_))) => {
-                info!(plugin_id = %p.plugin_id, "Connected to the broker");
+                info!(
+                    plugin_id = %p.plugin_id,
+                    "Plugin {} connected to the broker; subscribing to its topics again and republishing its alerts and capabilities",
+                    p.plugin_id
+                );
                 p.telemetry
                     .on_connack(std::time::Instant::now(), &self.notices);
                 tokio::spawn(on_connect(
+                    p.plugin_id.clone(),
                     p.client.clone(),
                     Arc::clone(&p.telemetry),
                     Arc::clone(&p.subscriptions),
@@ -225,7 +231,12 @@ pub fn command_of(publish: &rumqttc::Publish) -> Option<(String, Value)> {
     match serde_json::from_slice(&publish.payload) {
         Ok(command) => Some((t.device_id(), command)),
         Err(e) => {
-            warn!(topic = %publish.topic, error = %e, "Non-JSON cmd payload");
+            warn!(
+                topic = %publish.topic,
+                error = %e,
+                "Ignoring a command on {}: the payload is not JSON ({e}). The device was not told anything; whoever sent it must send a JSON object",
+                publish.topic
+            );
             None
         }
     }

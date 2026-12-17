@@ -268,7 +268,11 @@ pub async fn add_deny(
                 what = %e.label(),
                 by = %claims.sub,
                 expires_at = %e.expires_at,
-                "Broker deny list: logins refused"
+                "Broker deny list: {} added {}, refused until {}{}",
+                claims.sub,
+                e.label(),
+                e.expires_at,
+                e.reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default()
             );
             let enforced = b.watch.deny.enforced();
             let mut v = deny_json(&e);
@@ -293,7 +297,14 @@ pub async fn remove_deny(
     };
     match b.watch.deny.remove(&id) {
         Some(e) => {
-            tracing::info!(deny_id = %e.id, what = %e.label(), by = %claims.sub, "Broker deny list: entry removed");
+            tracing::info!(
+                deny_id = %e.id,
+                what = %e.label(),
+                by = %claims.sub,
+                "Broker deny list: {} removed {}, which may connect again",
+                claims.sub,
+                e.label()
+            );
             StatusCode::NO_CONTENT.into_response()
         }
         None => err(StatusCode::NOT_FOUND, format!("no deny entry {id}")),

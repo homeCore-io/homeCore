@@ -124,7 +124,7 @@ pub async fn mark_offline(publisher: &DevicePublisher, state: &GatewayDeviceStat
         }
     };
     if let Err(e) = publisher.publish_availability(&hc_id, false).await {
-        warn!(hc_id, error = %e, "Failed to say the gateway is offline");
+        warn!(hc_id, error = %e, "Could not mark the gateway {hc_id} offline in homeCore after it stopped answering: {e}. Tried again after the next failed read");
         if let Some(dev) = state.lock().await.as_mut() {
             dev.offline = false;
         }
@@ -183,10 +183,10 @@ pub async fn refresh(
                 .register_device_full(&hc_id, &name, Some("gateway"), None, None)
                 .await
             {
-                warn!(hc_id = %hc_id, error = %e, "register gateway device failed");
+                warn!(hc_id = %hc_id, ip, error = %e, "Could not register the gateway at {ip} as device {hc_id} in homeCore: {e}. Tried again at the next read in 5 minutes");
                 return Err(e);
             }
-            info!(plugin_id = %plugin_id, hc_id = %hc_id, mac = %mac, "Registered virtual gateway device");
+            info!(plugin_id = %plugin_id, hc_id = %hc_id, mac = %mac, ip, "Registered the gateway {mac} at {ip} as device {hc_id}, first time it answered since start-up");
             *g = Some(GatewayDevice {
                 hc_id: hc_id.clone(),
                 mac: mac.clone(),
@@ -328,7 +328,7 @@ pub async fn refresh(
         )
         .await
     {
-        warn!(hc_id = %hc_id, error = %e, "gateway identity re-register failed");
+        warn!(hc_id = %hc_id, error = %e, "Could not update the gateway {hc_id}'s name and model in homeCore: {e}. Tried again at the next read in 5 minutes");
     }
 
     // The sensors have described themselves since the registry was written;
@@ -349,7 +349,7 @@ pub async fn refresh(
     if describe_now {
         let value = Value::Object(attrs.clone());
         if let Err(e) = crate::schema::publish(publisher, &hc_id, &value).await {
-            warn!(hc_id = %hc_id, error = %e, "Failed to publish gateway schema");
+            warn!(hc_id = %hc_id, error = %e, "Could not send homeCore the labels for the gateway {hc_id}'s attributes: {e}. They are sent again when its attributes change or the plugin restarts");
         }
     }
 

@@ -218,7 +218,12 @@ fn password_check(password: &str) -> Option<String> {
     match hc_auth::api_key::hash_token(password) {
         Ok(h) => Some(format!("{PASSWORD_CHECK}{h}")),
         Err(e) => {
-            warn!(error = %e, "Mosquitto logins: can't hash a password check");
+            warn!(
+                error = %e,
+                "Mosquitto logins: could not hash a plugin login's password for the check \
+                 note kept with it in the broker: {e}. The login is put without the note, so \
+                 at the next start homeCore can't tell its password is unchanged and sets it again"
+            );
             None
         }
     }
@@ -380,7 +385,12 @@ impl MosquittoLogins {
                     }
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        warn!(missed = n, "Mosquitto logins: fell behind the event bus and missed messages; answers in them were lost (those requests time out)");
+                        warn!(
+                            missed = n,
+                            "Mosquitto logins: fell behind the event bus and missed {n} messages; \
+                             any broker answers among them were lost, so those commands time out \
+                             and count as not done"
+                        );
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
@@ -404,9 +414,15 @@ impl MosquittoLogins {
                 batch.push(c);
             }
         }
+        let batch_len = batch.len();
         let body = json!({ "commands": batch });
         if let Err(e) = self.publish.publish_json(CONTROL_TOPIC, &body, false).await {
-            warn!(error = %e, "Mosquitto logins: could not send to the broker");
+            warn!(
+                error = %e,
+                commands = batch_len,
+                "Mosquitto logins: could not publish {batch_len} dynamic-security commands to \
+                 {CONTROL_TOPIC}: {e}. They time out unanswered and count as not done"
+            );
         }
         let deadline = tokio::time::Instant::now() + wait;
         let mut answers = Vec::with_capacity(waits.len());
@@ -425,21 +441,45 @@ impl MosquittoLogins {
     /// Send commands, logging any that failed (bar "already exists" and
     /// "not found", which "make it so" expects).
     async fn apply(&self, what: &str, commands: Vec<Value>) -> bool {
-        let names: Vec<String> = commands
+        let names: Vec<(String, String)> = commands
             .iter()
-            .map(|c| c["command"].as_str().unwrap_or("?").to_string())
+            .map(|c| {
+                let target = c["username"]
+                    .as_str()
+                    .or_else(|| c["rolename"].as_str())
+                    .unwrap_or("-");
+                (
+                    c["command"].as_str().unwrap_or("?").to_string(),
+                    target.to_string(),
+                )
+            })
             .collect();
         let answers = self.send(commands, Duration::from_secs(5)).await;
         let mut ok = true;
-        for (name, answer) in names.iter().zip(answers) {
+        for ((name, target), answer) in names.iter().zip(answers) {
             match answer {
                 None => {
-                    warn!(what, command = %name, "Mosquitto logins: the broker did not answer");
+                    warn!(
+                        what,
+                        command = %name,
+                        login = %target,
+                        "Mosquitto logins: the broker did not answer {name} for {target} ({what}) \
+                         within 5 s, so it counts as not done. Is the broker up, and may \
+                         internal.core use $CONTROL/dynamic-security/#?"
+                    );
                     ok = false;
                 }
                 Some(a) => {
                     if let Some(error) = a["error"].as_str().filter(|e| !harmless(e)) {
-                        warn!(what, command = %name, error, "Mosquitto logins: refused");
+                        warn!(
+                            what,
+                            command = %name,
+                            login = %target,
+                            error,
+                            "Mosquitto logins: the broker refused {name} for {target} ({what}): \
+                             {error}. It counts as not done; check the broker's dynamic-security \
+                             setup"
+                        );
                         ok = false;
                     }
                 }
@@ -473,7 +513,8 @@ impl MosquittoLogins {
         let Some(a) = answer else {
             warn!(
                 user,
-                "Mosquitto logins: the broker didn't answer, so this login is left as it is"
+                "Mosquitto logins: the broker didn't answer getClient for {user} within 5 s, so \
+                 homeCore can't tell whether it made that login and leaves it as it is"
             );
             return None;
         };
@@ -492,8 +533,9 @@ impl MosquittoLogins {
         if foreign {
             warn!(
                 user,
-                "Mosquitto logins: a login of this name is in the broker and homeCore didn't \
-                 make it, so it is left alone. Rename one of them."
+                "Mosquitto logins: a login named {user} is in the broker and homeCore didn't \
+                 make it, so homeCore leaves it alone and puts none of its own there. Rename \
+                 one of them."
             );
         }
         Some(foreign)
@@ -556,7 +598,10 @@ impl MosquittoLogins {
         device_logins: Option<Vec<String>>,
     ) -> bool {
         let Some((existing, theirs, roles)) = self.logins().await else {
-            warn!("Mosquitto logins: the broker did not list its logins; not reconciled");
+            warn!(
+                "Mosquitto logins: the broker did not answer listClients and listRoles within \
+                 5 s, so it was not brought in line with homeCore this time"
+            );
             return false;
         };
         let owners = self
@@ -577,30 +622,53 @@ impl MosquittoLogins {
             )
         })
         .await;
-        let Ok(Plan {
+        let Plan {
             commands,
             plugins,
             runtimes,
             device_logins,
             missing,
             missing_runtimes,
-        }) = plan
-        else {
-            warn!("Mosquitto logins: planning the reconcile failed; not reconciled");
-            return false;
+        } = match plan {
+            Ok(plan) => plan,
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "Mosquitto logins: working out what to change in the broker failed ({e}), \
+                     so it was not brought in line with homeCore this time"
+                );
+                return false;
+            }
         };
         // Nothing differs: nothing is sent, so no one is disconnected.
         let ok = commands.is_empty() || self.apply("reconcile", commands).await;
-        info!(
-            plugins,
-            runtimes, device_logins, ok, "Mosquitto logins: the broker matches homeCore"
-        );
+        if ok {
+            info!(
+                plugins,
+                runtimes,
+                device_logins,
+                ok,
+                "Mosquitto logins: the broker matches homeCore: {plugins} plugin, {runtimes} \
+                 runtime and {device_logins} device logins"
+            );
+        } else {
+            warn!(
+                plugins,
+                runtimes,
+                device_logins,
+                ok,
+                "Mosquitto logins: the broker did not take every change while being brought in \
+                 line with homeCore ({plugins} plugin, {runtimes} runtime and {device_logins} \
+                 device logins); the warnings above say which"
+            );
+        }
         if !missing.is_empty() || !missing_runtimes.is_empty() {
             warn!(
                 ?missing,
                 ?missing_runtimes,
-                "Mosquitto logins: these logins are not in the broker and homeCore keeps only \
-                 a hash of their secret; reset each one's password to put it there"
+                "Mosquitto logins: device logins {missing:?} and runtimes {missing_runtimes:?} \
+                 are not in the broker, and homeCore keeps only a hash of their secret so it \
+                 can't put them there. Reset each one's password to put it there"
             );
         }
         ok
@@ -638,7 +706,10 @@ impl MosquittoLogins {
             }
         }
         if asked >= QUICK {
-            info!("The external broker answers dynamic-security commands now; taking it over");
+            info!(
+                "The external broker answers dynamic-security commands now, after {asked} asks; \
+                 homeCore is putting its logins there"
+            );
         }
         let ok = self.reconcile_now(&logins).await;
         self.on.store(true, Ordering::Release);
@@ -650,11 +721,13 @@ impl MosquittoLogins {
                 loop {
                     warn!(
                         retry_in_secs = wait.as_secs(),
-                        "Mosquitto logins: the broker didn't take every login; trying again"
+                        "Mosquitto logins: the broker didn't take every login (see the warnings \
+                         above); trying again in {} s",
+                        wait.as_secs()
                     );
                     tokio::time::sleep(wait).await;
                     if me.reconcile_now(&logins).await {
-                        info!("Mosquitto logins: the broker took every login");
+                        info!("Mosquitto logins: the broker took every login on a retry; it matches homeCore now");
                         break;
                     }
                     wait = (wait * 2).min(RETRY_MAX);
@@ -670,7 +743,11 @@ impl MosquittoLogins {
         let runtimes = match logins.runtimes.list() {
             Ok(list) => Some(list.into_iter().map(|r| r.plugin_id).collect()),
             Err(e) => {
-                warn!(error = %e, "Mosquitto logins: runtimes can't be read; their logins are left as they are");
+                warn!(
+                    error = %e,
+                    "Mosquitto logins: the runtimes list can't be read ({e}), so runtime logins \
+                     in the broker are left as they are this time"
+                );
                 None
             }
         };
@@ -678,7 +755,11 @@ impl MosquittoLogins {
             None => Some(Vec::new()),
             Some(Ok(users)) => Some(users),
             Some(Err(e)) => {
-                warn!(error = %format!("{e:#}"), "Mosquitto logins: device logins can't be read; theirs are left as they are");
+                warn!(
+                    error = %format!("{e:#}"),
+                    "Mosquitto logins: device logins can't be read ({e:#}), so device logins in \
+                     the broker are left as they are this time"
+                );
                 None
             }
         };
@@ -709,7 +790,11 @@ impl MosquittoLogins {
         // at the next check.
         for (id, password) in &wanted {
             if applied.get(id) != Some(password) {
-                info!(plugin = %id, "Mosquitto logins: plugin login added or changed");
+                info!(
+                    plugin = %id,
+                    "Mosquitto logins: {id}'s login is new or changed (its file in \
+                     config/plugins, or the topic branches it owns); putting it in the broker"
+                );
                 if self.put_plugin(id, password, Kind::Plugin).await {
                     applied.insert(id.clone(), password.clone());
                 }
@@ -721,7 +806,11 @@ impl MosquittoLogins {
             .cloned()
             .collect();
         for id in gone {
-            info!(plugin = %id, "Mosquitto logins: plugin login removed");
+            info!(
+                plugin = %id,
+                "Mosquitto logins: {id} no longer has a config in config/plugins; removing its \
+                 login from the broker"
+            );
             if self.remove_plugin(&id).await {
                 applied.remove(&id);
             }
@@ -746,12 +835,23 @@ impl MosquittoLogins {
             ) {
                 Ok(()) => Some(w),
                 Err(e) => {
-                    warn!(error = %e, "Mosquitto logins: not watching config/plugins; checking every minute");
+                    warn!(
+                        error = %e,
+                        dir = %logins.config_plugins_dir.display(),
+                        "Mosquitto logins: can't watch {} for plugin config changes ({e}); \
+                         checking it every minute instead",
+                        logins.config_plugins_dir.display()
+                    );
                     None
                 }
             },
             Err(e) => {
-                warn!(error = %e, "Mosquitto logins: not watching config/plugins; checking every minute");
+                warn!(
+                    error = %e,
+                    "Mosquitto logins: can't start a file watcher for {} ({e}); checking it every \
+                     minute instead",
+                    logins.config_plugins_dir.display()
+                );
                 None
             }
         };
@@ -781,7 +881,11 @@ impl MosquittoLogins {
             return true;
         }
         if !topic_safe(id) {
-            warn!(id, "Mosquitto logins: not a usable login name");
+            warn!(
+                id,
+                "Mosquitto logins: {id:?} can't be a broker login name (empty, starts with $, \
+                 or has +, # or /), so no login is put for it"
+            );
             return true;
         }
         match self.foreign(id).await {
@@ -840,8 +944,8 @@ impl MosquittoLogins {
             Some(t) if !made_by_us(Some(t)) => {
                 warn!(
                     user,
-                    "Mosquitto logins: a login of this name is in the broker and homeCore \
-                     didn't make it, so it is left alone. Rename one of them."
+                    "Mosquitto logins: a login named {user} is in the broker and homeCore \
+                     didn't make it, so the device login is not put there. Rename one of them."
                 );
                 return;
             }
@@ -850,8 +954,9 @@ impl MosquittoLogins {
             Some(t) if t == Kind::Plugin.textname() || t == Kind::Runtime.textname() => {
                 warn!(
                     user,
-                    "Mosquitto logins: this name is a plugin's login in the broker, so the \
-                     device login is not put there. Give the device a login of another name."
+                    "Mosquitto logins: {user} is a plugin's or runtime's login in the broker, \
+                     so the device login of that name is not put there. Give the device a login \
+                     of another name."
                 );
                 return;
             }
@@ -943,8 +1048,9 @@ fn plan_reconcile_owning(
         if !free {
             warn!(
                 login = id,
-                "Mosquitto logins: a login of this name is in the broker and homeCore \
-                 didn't make it, so it is left alone. Rename one of them."
+                "Mosquitto logins: a login named {id} is in the broker and homeCore didn't \
+                 make it, so homeCore leaves it alone and puts none of its own there. Rename \
+                 one of them."
             );
         }
         free

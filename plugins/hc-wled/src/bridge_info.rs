@@ -35,7 +35,7 @@ pub fn spawn_per_device(rt: crate::runtime::Runtime) {
             let http = match Client::builder().timeout(Duration::from_secs(5)).build() {
                 Ok(c) => c,
                 Err(e) => {
-                    warn!(hc_id = %dev.device_id, error = %e, "bridge_info reqwest build failed");
+                    warn!(hc_id = %dev.device_id, error = %e, "Could not set up the HTTP client that reads WLED {} ({})'s info: {e}. Its firmware, hardware and preset details are not refreshed until the plugin restarts", dev.name, dev.host);
                     return;
                 }
             };
@@ -107,7 +107,7 @@ pub fn spawn_per_device(rt: crate::runtime::Runtime) {
                             .publish_state_partial(&dev.device_id, &Value::Object(attrs))
                             .await
                         {
-                            warn!(hc_id = %dev.device_id, error = %e, "publish bridge info failed");
+                            warn!(hc_id = %dev.device_id, error = %e, "Could not send WLED {} ({})'s info (firmware, hardware, presets) to homeCore: {e}. Sent again at the next refresh in {} s", dev.name, dev.device_id, REFRESH_INTERVAL.as_secs());
                         } else {
                             debug!(hc_id = %dev.device_id, "bridge info refreshed");
                         }
@@ -118,7 +118,7 @@ pub fn spawn_per_device(rt: crate::runtime::Runtime) {
                             if restarted_since(was, now, at.elapsed())
                                 && !rt.restart_was_expected(&dev.device_id)
                             {
-                                warn!(hc_id = %dev.device_id, "Controller restarted by itself");
+                                warn!(hc_id = %dev.device_id, host = %dev.host, "WLED {} at {} restarted by itself: its uptime went back and no restart was asked for (often a power cut or a crash). An alert is raised and its state is read again", dev.name, dev.host);
                                 rt.restarted.lock().unwrap().insert(
                                     dev.device_id.clone(),
                                     (std::time::Instant::now(), chrono::Utc::now().to_rfc3339()),
@@ -138,7 +138,7 @@ pub fn spawn_per_device(rt: crate::runtime::Runtime) {
                                         )
                                         .await
                                     {
-                                        warn!(hc_id = %dev.device_id, error = %e, "couldn't publish the state after a restart");
+                                        warn!(hc_id = %dev.device_id, error = %e, "Could not send WLED {} ({})'s state to homeCore after it restarted by itself: {e}. It is sent with its next state change or poll", dev.name, dev.device_id);
                                     }
                                 }
                             }

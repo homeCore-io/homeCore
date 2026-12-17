@@ -76,7 +76,7 @@ pub async fn ssdp_search(timeout: Duration, repeats: u8) -> Result<Vec<SsdpHit>>
     let sender = tokio::spawn(async move {
         for i in 0..repeats {
             if let Err(e) = sender_socket.send_to(msg.as_bytes(), SSDP_ADDR).await {
-                warn!(error = %e, attempt = i, "SSDP M-SEARCH send failed");
+                warn!(error = %e, attempt = i, "Could not send SSDP search {} of {repeats} to {SSDP_ADDR} while looking for Rokus: {e}. The other searches still go out and answers are still read", i + 1);
             }
             if i + 1 < repeats {
                 tokio::time::sleep(gap).await;
@@ -110,7 +110,7 @@ pub async fn ssdp_search(timeout: Duration, repeats: u8) -> Result<Vec<SsdpHit>>
                 }
             }
             Ok(Err(e)) => {
-                warn!(error = %e, "SSDP recv failed");
+                warn!(error = %e, "Could not read SSDP answers while looking for Rokus: {e}. The search stops early; the Rokus that answered so far ({}) are used", found.len());
                 break;
             }
             Err(_) => break, // deadline

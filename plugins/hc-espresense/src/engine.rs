@@ -293,7 +293,7 @@ impl Engine {
                 d
             }
             Err(e) => {
-                warn!(path = %store.path().display(), error = %e, "The saved setup can't be read; starting empty and not saving over it");
+                warn!(path = %store.path().display(), error = %e, "Could not read the saved people and rooms in {}: {e}. Starting with none, and nothing is saved over the file until it is fixed and the plugin restarted", store.path().display());
                 notices.raise(
                     PluginNotice::error(
                         "setup_unreadable",
@@ -465,7 +465,7 @@ impl Engine {
                     n.live_at = Some(now);
                 }
                 if !online {
-                    info!(room, "ESPresense node went offline");
+                    info!(room, "The ESPresense node in {room} said it went offline (its status message); shown offline until it is heard again");
                 }
                 self.publish_node(&room).await;
             }
@@ -534,9 +534,9 @@ impl Engine {
                         // before answered, which may not be the one meant.
                         let known = self.configs.contains_key(&id);
                         if known {
-                            warn!(id, name, room, "Enrolled a key the nodes already had");
+                            warn!(id, name, room, "Enrolled {name} ({id}) at the {room} node, but the nodes already had this key: a device paired earlier may have answered instead of the one meant. Check it is the right device");
                         } else {
-                            info!(id, name, room, "Enrolled");
+                            info!(id, name, room, "Enrolled {name} ({id}): it paired with the {room} node while enrolling was on. Its config is sent to every node again in {RESEND_SECS} s");
                         }
                         self.last_enrolled = Some(json!({
                             "id": id, "name": name, "room": room, "at": iso(now), "known": known,
@@ -576,7 +576,7 @@ impl Engine {
                     }
                 }
                 if self.is_tracked(&id) && !was {
-                    info!(id, "An enrolled device; tracking it");
+                    info!(id, "Tracking {id} as a person in homeCore: its ESPresense device config arrived and marks it enrolled");
                     self.nearby.remove(&id);
                     self.person_entry(&id);
                     self.register_person(&id).await;
@@ -752,7 +752,7 @@ impl Engine {
                 .unregister_device(self.publisher.plugin_id(), &p.hc_id)
                 .await
             {
-                warn!(id, error = %e, "Could not remove the person's device");
+                warn!(id, hc_id = %p.hc_id, error = %e, "Could not remove {}, the homeCore device for {id}, after it stopped being tracked: {e}. It stays in homeCore until removed there or cleared at the next start", p.hc_id);
             }
         }
         // Out of every room it was in.
@@ -869,7 +869,7 @@ impl Engine {
             return;
         };
         let room = room.to_string();
-        info!(room, scene, "Activating the room's scene");
+        info!(room, scene, "Running the scene {scene} in {room}");
         tokio::spawn(async move {
             let result = match access {
                 None => {
@@ -904,7 +904,7 @@ impl Engine {
         };
         if seq != state.scene_seq {
             if let Err(e) = &result {
-                warn!(room, scene, error = %e, "An earlier scene for the room could not be activated");
+                warn!(room, scene, error = %e, "An earlier scene for {room}, {scene}, could not be run: {e}. A later scene has since been asked for, so this one is let go");
             }
             return;
         }
@@ -918,7 +918,7 @@ impl Engine {
                 self.read_settled(room, scene);
             }
             Err(e) => {
-                warn!(room, scene, error = %e, "The room's scene could not be activated");
+                warn!(room, scene, error = %e, "Could not run the scene {scene} in {room}: {e}. The error is shown on the room and on the plugin page");
                 state.scene_error = Some(e.clone());
                 self.notices.raise(
                     PluginNotice::warning(
@@ -943,7 +943,7 @@ impl Engine {
         if n.silent {
             n.silent = false;
             n.online = Some(true);
-            info!(room, "The ESPresense node is heard again");
+            info!(room, "The ESPresense node in {room} is heard again after being taken as offline; shown online");
             self.publish_node(room).await;
         }
     }
@@ -966,7 +966,7 @@ impl Engine {
                     info!(
                         room,
                         secs = SILENT_SECS,
-                        "Nothing from the ESPresense node; taking it as offline"
+                        "Nothing heard from the ESPresense node in {room} for over {SILENT_SECS} s; shown offline until it is heard again"
                     );
                     n.online = Some(false);
                     n.silent = true;
@@ -982,7 +982,7 @@ impl Engine {
         if dropped > 0 {
             warn!(
                 dropped,
-                "ESPresense messages arrived faster than they could be handled; some were dropped"
+                "Dropped {dropped} ESPresense messages in the last second: they arrived faster than the plugin handles them and its queue was full. Lower the nodes' reporting (Max distance, or include only the devices tracked)"
             );
             self.notices.raise(PluginNotice::warning(
                 "messages_dropped",
@@ -1023,7 +1023,7 @@ impl Engine {
                 .collect();
             if !gone.is_empty() {
                 for id in &gone {
-                    info!(id, "An ESPresense device config was removed while the plugin was stopped; forgetting it");
+                    info!(id, "Forgetting the ESPresense device config for {id}: the broker kept the others, so it was removed (in ESPresense) while the plugin was stopped");
                     self.doc.configs.remove(id);
                     self.configs.remove(id);
                 }
@@ -1046,7 +1046,7 @@ impl Engine {
         for (id, config) in missing {
             info!(
                 id,
-                "Putting back an ESPresense device config the broker lost"
+                "Putting back the ESPresense device config for {id} on the broker: the broker lost its retained configs (it restarted), and this plugin kept a copy"
             );
             self.own_configs.insert(id.clone(), Utc::now());
             if let Err(e) = self
@@ -1058,7 +1058,7 @@ impl Engine {
                 )
                 .await
             {
-                warn!(id, error = %e, "Could not put back a device config");
+                warn!(id, error = %e, "Could not put back the ESPresense device config for {id} on the broker: {e}. Nodes that lost it don't know the device; restart the plugin to try again, or pair the device again");
             }
         }
     }
@@ -1103,7 +1103,7 @@ impl Engine {
                 Ok(ip) => ip,
                 Err(e) => {
                     if n.pairing_error.as_deref() != Some(e.as_str()) {
-                        warn!(room, error = %e, "Couldn't check which device configs the node holds");
+                        warn!(room, error = %e, "Couldn't check which device configs the {room} node holds: its address is not usable ({e}). Tried again in {} s", pairing::EVERY_SECS);
                     }
                     n.pairing_error = Some(e);
                     n.pairing_due = Some(now + Duration::seconds(pairing::EVERY_SECS));
@@ -1136,13 +1136,16 @@ impl Engine {
         let held = match held {
             Ok(h) => {
                 if n.pairing_error.take().is_some() {
-                    info!(room, "The node's device configs can be read again");
+                    info!(
+                        room,
+                        "The device configs of the {room} node can be read again"
+                    );
                 }
                 h
             }
             Err(e) => {
                 if n.pairing_error.as_deref() != Some(e.as_str()) {
-                    warn!(room, error = %e, "Couldn't check which device configs the node holds");
+                    warn!(room, error = %e, "Couldn't read which device configs the {room} node holds: {e}. Tried again in {} s", pairing::EVERY_SECS);
                 }
                 n.pairing_error = Some(e);
                 return;
@@ -1163,7 +1166,10 @@ impl Engine {
         match step {
             Step::Fine => {
                 if n.pairing_stage != Stage::Fine {
-                    info!(room, "The node holds every device config now");
+                    info!(
+                        room,
+                        "The {room} node holds every enrolled device's config now"
+                    );
                 }
                 n.pairing_stage = Stage::Fine;
                 self.notices.clear(&code);
@@ -1171,7 +1177,7 @@ impl Engine {
             Step::Resend => {
                 n.pairing_stage = Stage::Resent;
                 n.pairing_due = Some(now + Duration::seconds(pairing::SETTLE_SECS));
-                info!(room, missing = ?missing, "The node lacks device configs; sending them again");
+                info!(room, missing = ?missing, "The {room} node lacks the configs of {}; sending them again and checking in {} s", missing.iter().cloned().collect::<Vec<_>>().join(", "), pairing::SETTLE_SECS);
                 for id in missing {
                     self.resend_config(&id).await;
                 }
@@ -1180,18 +1186,18 @@ impl Engine {
                 n.pairing_stage = Stage::Restarted;
                 n.pairing_restarted = Some(now);
                 n.pairing_due = Some(now + Duration::seconds(pairing::AFTER_RESTART_SECS));
-                info!(room, missing = ?missing, "The node still lacks device configs; restarting it so it takes them all");
+                info!(room, missing = ?missing, "The {room} node still lacks the configs of {} after they were sent again; restarting it so it takes them all, and checking in {} s", missing.iter().cloned().collect::<Vec<_>>().join(", "), pairing::AFTER_RESTART_SECS);
                 if let Err(e) = self
                     .node_command(room, &json!({ "action": "restart" }))
                     .await
                 {
-                    warn!(room, error = %e, "Couldn't restart the node");
+                    warn!(room, error = %e, "Couldn't restart the {room} node to make it take its missing device configs: {e}. Checked again in {} s", pairing::AFTER_RESTART_SECS);
                 }
             }
             Step::Report => {
                 n.pairing_stage = Stage::Reported;
                 let names: Vec<String> = missing.iter().map(|id| self.config_name(id)).collect();
-                warn!(room, missing = ?missing, "The node doesn't take device configs, even after a restart");
+                warn!(room, missing = ?missing, "The {room} node still lacks the configs of {}, even after sending them again and a restart. Said on the plugin page; restart the node from its own page or check it is connected to homeCore's broker", names.join(", "));
                 self.notices.raise(
                     PluginNotice::warning(
                         code,
@@ -1228,7 +1234,7 @@ impl Engine {
         }
         info!(
             id,
-            "Sending the enrolled device's config again, for every node"
+            "Sending the config of the enrolled device {id} again, so every node takes it"
         );
         self.own_configs.insert(id.to_string(), Utc::now());
         if let Err(e) = self
@@ -1240,7 +1246,7 @@ impl Engine {
             )
             .await
         {
-            warn!(id, error = %e, "Could not send the enrolled device's config again; restart the node that paired it if it doesn't find the device");
+            warn!(id, error = %e, "Could not send the config of the enrolled device {id} again: {e}. Restart the node that paired it if it doesn't find the device");
         }
     }
 
@@ -1257,11 +1263,13 @@ impl Engine {
         match self.publisher.reconcile_devices(live).await {
             Ok(r) => {
                 if !r.stale_unregistered.is_empty() {
-                    info!(removed = ?r.stale_unregistered, "Removed devices from an earlier run");
+                    info!(removed = ?r.stale_unregistered, "Removed {} device(s) left from an earlier run that no node, room or person here has now: {}", r.stale_unregistered.len(), r.stale_unregistered.join(", "));
                 }
                 self.reconciled = true;
             }
-            Err(e) => warn!(error = %e, "Could not clear leftover devices; trying again"),
+            Err(e) => {
+                warn!(error = %e, "Could not remove the devices left from an earlier run: {e}. Tried again in a second")
+            }
         }
     }
 
@@ -1290,7 +1298,7 @@ impl Engine {
             .publish_state_partial(hc_id, &Value::Object(patch))
             .await
         {
-            warn!(hc_id, error = %e, "Failed to publish state");
+            warn!(hc_id, error = %e, "Could not send {hc_id}'s changes to homeCore: {e}. Its whole state is sent again at its next update");
             // Said again next time.
             published.clear();
         }
@@ -1310,7 +1318,7 @@ impl Engine {
             .register_device_detailed(hc_id, name, Some(device_type), None, None, Some(&hw))
             .await
         {
-            warn!(hc_id, error = %e, "Failed to register device");
+            warn!(hc_id, name, error = %e, "Could not register {name} ({hc_id}) with homeCore: {e}. Its state is not sent until it registers");
             return false;
         }
         let schema = serde_json::to_value(&schema).unwrap_or(Value::Null);
@@ -1319,15 +1327,15 @@ impl Engine {
             .register_device_schema_json(hc_id, &schema)
             .await
         {
-            warn!(hc_id, error = %e, "Failed to publish device schema");
+            warn!(hc_id, name, error = %e, "Could not send homeCore the attribute labels of {name} ({hc_id}): {e}. Sent again when it is next registered");
         }
         if commands {
             if let Err(e) = self.publisher.subscribe_commands(hc_id).await {
-                warn!(hc_id, error = %e, "Failed to subscribe commands");
+                warn!(hc_id, name, error = %e, "Could not listen for homeCore commands to {name} ({hc_id}): {e}. Commands to it go unanswered until it is next registered");
             }
         }
         if let Err(e) = self.publisher.publish_availability(hc_id, true).await {
-            warn!(hc_id, error = %e, "Failed to publish availability");
+            warn!(hc_id, name, error = %e, "Could not mark {name} ({hc_id}) online in homeCore after registering it: {e}. Not resent until it is next registered");
         }
         true
     }
@@ -1340,7 +1348,7 @@ impl Engine {
         if hc_id.is_empty() {
             warn!(
                 id,
-                "An ESPresense id that can't be a homeCore device id; not tracked"
+                "Not tracking {id} ({name}) in homeCore: this ESPresense id can't be made into a homeCore device id"
             );
             return;
         }
@@ -1494,7 +1502,7 @@ impl Engine {
         if let Some(on) = online {
             if was_online != Some(json!(on)) {
                 if let Err(e) = self.publisher.publish_availability(&hc_id, on).await {
-                    warn!(hc_id, error = %e, "Failed to publish availability");
+                    warn!(hc_id, room, online = on, error = %e, "Could not mark the {room} node {} in homeCore: {e}. Tried again at its next update", if on { "online" } else { "offline" });
                 } else if let Some(n) = self.nodes.get_mut(room) {
                     n.published.insert("__online".into(), json!(on));
                 }
@@ -1546,6 +1554,11 @@ impl Engine {
     // -----------------------------------------------------------------------
 
     async fn on_command(&mut self, hc_id: &str, cmd: &Value) {
+        let action = cmd
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("unnamed")
+            .to_string();
         let node = self
             .nodes
             .iter()
@@ -1566,10 +1579,10 @@ impl Engine {
             Err(e) => CommandResult::failed("rejected", e.as_str()),
         };
         if let Err(e) = self.publisher.publish_command_result(hc_id, &said).await {
-            warn!(hc_id, error = %e, "Could not publish the command result");
+            warn!(hc_id, action, error = %e, "Could not send homeCore the result of the {action} command to {hc_id}: {e}. The sender waits until homeCore gives up on it");
         }
         if let Err(e) = &result {
-            warn!(hc_id, error = %e, "Command refused");
+            warn!(hc_id, action, error = %e, "Refused the {action} command to {hc_id}: {e}. The sender is told why");
         }
     }
 
@@ -1604,7 +1617,7 @@ impl Engine {
                 .ok_or_else(|| {
                     format!("{name} has no scene for who is there at this time of day")
                 })?;
-                info!(room, scene, "An automation ran the room's scene");
+                info!(room, scene, "An automation asked {room} to run its scene; running {scene}, the one for who is there at this time of day");
                 if let Some(r) = self.rooms.get_mut(room) {
                     r.held = false;
                 }
@@ -1619,7 +1632,9 @@ impl Engine {
                         .map_err(|e| format!("The change couldn't be saved: {e}"))?;
                     info!(
                         room,
-                        on, "An automation changed whether the room's scenes follow its people"
+                        on,
+                        "An automation {} scenes following the people in {room}",
+                        if on { "started" } else { "stopped" }
                     );
                 }
                 // Started again: the room takes its scene for who is there.
@@ -1638,7 +1653,13 @@ impl Engine {
                 info!(
                     room,
                     held = r.held,
-                    "An automation held or released the room"
+                    "{room} was {} by a command: its scene {} with who comes and goes",
+                    if r.held { "held" } else { "released" },
+                    if r.held {
+                        "no longer changes"
+                    } else {
+                        "changes again"
+                    }
                 );
                 self.publish_room(room).await;
             }
@@ -1843,7 +1864,9 @@ impl Engine {
                 Ok(()) => {
                     self.followed.insert(id);
                 }
-                Err(e) => warn!(id, error = %e, "Couldn't follow a homeCore mode"),
+                Err(e) => {
+                    warn!(id, error = %e, "Couldn't follow the homeCore mode {id} (used for the times of day): {e}. Tried again when the times of day are next saved or the plugin restarts")
+                }
             }
         }
     }
@@ -1890,7 +1913,13 @@ impl Engine {
                     .unwrap_or_else(|| i.clone())
             })
         };
-        info!(from = ?name(&self.period), to = ?name(&period), "The time of day changed");
+        info!(
+            from = ?name(&self.period),
+            to = ?name(&period),
+            "The time of day is now {} (was {}), by the clock, the sun and homeCore's modes",
+            name(&period).unwrap_or_else(|| "none".to_string()),
+            name(&self.period).unwrap_or_else(|| "none".to_string())
+        );
         self.period = period;
         // The first look at the clock isn't a change, and nothing runs until
         // the plugin knows who is where.
@@ -1973,7 +2002,7 @@ impl Engine {
                         .await;
                 }
                 Err(e) => {
-                    warn!(room, scene, error = %e, "Couldn't read how the scene left the room; a change by hand won't be told")
+                    warn!(room, scene, error = %e, "Couldn't read how the scene {scene} left the devices in {room}: {e}. A change by hand there won't be noticed until its next scene")
                 }
             }
         });
@@ -1991,7 +2020,7 @@ impl Engine {
                 Some(a) => match changed_since(&http, &a, &devices).await {
                     Ok(c) => Some(c),
                     Err(e) => {
-                        warn!(room, error = %e, "Couldn't tell whether the room was changed by hand");
+                        warn!(room, error = %e, "Couldn't tell whether {room} was changed by hand since its scene: {e}. Taken as unchanged, so the new time of day's scene runs");
                         None
                     }
                 },
@@ -2011,7 +2040,7 @@ impl Engine {
         if changed == Some(true) {
             info!(
                 room,
-                "Changed by hand since its scene; left as it is for the new time of day"
+                "{room} was changed by hand since its scene {scene}; left as it is for the new time of day, and held"
             );
             if let Some(r) = self.rooms.get_mut(room) {
                 r.held = true;
@@ -2110,11 +2139,11 @@ impl Engine {
             .any(|n| n.code == "setup_unreadable")
         {
             let e = "The saved setup couldn't be read at start, so nothing is saved over it";
-            warn!("{e}: this change is kept only until the plugin restarts");
+            warn!(path = %self.store.path().display(), "{e}: this change is kept only until the plugin restarts. Fix or remove {} and restart the plugin", self.store.path().display());
             return Err(e.into());
         }
         self.store.save(&self.doc).map_err(|e| {
-            warn!(error = %e, "Could not save the setup");
+            warn!(path = %self.store.path().display(), error = %e, "Could not save the people and rooms to {}: {e}. The change is kept only until the plugin restarts", self.store.path().display());
             format!("Couldn't save: {e}")
         })
     }
@@ -2288,7 +2317,7 @@ impl Engine {
                 .unregister_device(self.publisher.plugin_id(), &hc_id)
                 .await
             {
-                warn!(hc_id, error = %e, "Could not remove the device");
+                warn!(hc_id, room, error = %e, "Could not remove {hc_id} from homeCore while forgetting the {room} node: {e}. Remove it in homeCore, or it is cleared at the next start");
             }
         }
         let mut keys: BTreeSet<String> = ["status", "name", "update_error", "telemetry"]
@@ -2297,11 +2326,11 @@ impl Engine {
             .collect();
         keys.extend(espresense::NODE_SETTINGS.iter().map(|s| s.key.to_string()));
         keys.extend(node.keys.iter().cloned());
-        info!(room, cleared = keys.len(), "Forgetting an ESPresense node");
+        info!(room, cleared = keys.len(), "Forgetting the ESPresense node in {room}, as asked: removing its devices and clearing {} retained messages it left on the broker", keys.len());
         for key in keys {
             let topic = format!("{}/rooms/{room}/{key}", espresense::BRANCH);
             if let Err(e) = self.publisher.publish_topic(&topic, b"", true).await {
-                warn!(topic, error = %e, "Could not clear what the node left");
+                warn!(topic, room, error = %e, "Could not clear {topic}, left on the broker by the forgotten {room} node: {e}. It stays on the broker until cleared by hand");
             }
         }
         for p in self.people.values_mut() {
@@ -2578,6 +2607,7 @@ impl Drop for Saving {
 impl BoardJob {
     async fn run(self) -> Value {
         let room = self.room.clone();
+        let saving = self.changes.is_some();
         let r = async {
             let ip = self.ip?;
             let _saving = match &self.changes {
@@ -2604,7 +2634,7 @@ impl BoardJob {
                 .unwrap_or_default();
             let form = board::form(&stored, &self.live, &changes)?;
             board::write(ip, &form).await?;
-            info!(room = %self.room, changed = ?changes.keys().collect::<Vec<_>>(), "Saved an ESPresense node's settings; it restarts to take them");
+            info!(room = %self.room, changed = ?changes.keys().collect::<Vec<_>>(), "Saved settings {} on the ESPresense node in {}, as asked; it restarts to take them", changes.keys().cloned().collect::<Vec<_>>().join(", "), self.room);
             Ok::<_, String>(json!({ "room": self.room, "restarting": true }))
         }
         .await;
@@ -2614,7 +2644,7 @@ impl BoardJob {
                 v
             }
             Err(e) => {
-                warn!(room = %room, error = %e, "An ESPresense node's settings");
+                warn!(room = %room, error = %e, "Could not {} the settings of the ESPresense node in {room}: {e}. The person who asked is told", if saving { "save" } else { "read" });
                 json!({ "status": "error", "error": e })
             }
         }

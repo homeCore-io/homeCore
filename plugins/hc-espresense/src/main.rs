@@ -47,11 +47,11 @@ async fn main() {
     let cfg = match config::Config::load(&config_path) {
         Ok(c) => c,
         Err(e) => {
-            error!(error = %e, path = %config_path, "Failed to load config");
+            error!(error = %e, path = %config_path, "Could not load the settings file {config_path}: {e}. The plugin stops; fix the file and start it again");
             std::process::exit(1);
         }
     };
-    info!(version = VERSION, plugin_id = %cfg.homecore.plugin_id, "Starting hc-espresense");
+    info!(version = VERSION, plugin_id = %cfg.homecore.plugin_id, "Starting hc-espresense {VERSION} as {}: connecting to the homeCore broker at {}:{}", cfg.homecore.plugin_id, cfg.homecore.broker_host, cfg.homecore.broker_port);
 
     loop {
         match run(
@@ -64,7 +64,7 @@ async fn main() {
         {
             Ok(()) => return,
             Err(e) => {
-                error!(error = %e, "Startup failed; trying again in 30 s");
+                error!(error = %e, "Start-up failed while connecting to homeCore at {}:{}: {e}. Trying again in 30 s", cfg.homecore.broker_host, cfg.homecore.broker_port);
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
         }
@@ -217,7 +217,7 @@ async fn run(
                         })
                         .is_err()
                     {
-                        warn!(hc_id, "Too busy to take a command; it was dropped");
+                        warn!(hc_id, queue = QUEUE, "Dropped a command for {hc_id}: the plugin's queue of {QUEUE} waiting messages is full, so it is behind. The command gets no answer; send it again");
                     }
                 },
                 // homeCore's modes, for the times of day.
@@ -227,20 +227,28 @@ async fn run(
                     Err(tokio::sync::mpsc::error::TrySendError::Full(input)) => {
                         let tx = state_tx.clone();
                         tokio::spawn(async move {
+                            let id = match &input {
+                                Input::DeviceState { id, .. } => id.clone(),
+                                _ => String::new(),
+                            };
                             if tx.send(input).await.is_err() {
-                                warn!("The plugin is stopping; a mode's state wasn't taken");
+                                warn!(mode = %id, "The new state of the homeCore mode {id} was not taken: the plugin is stopping");
                             }
                         });
                     }
-                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                        warn!("The plugin is stopping; a mode's state wasn't taken");
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(input)) => {
+                        let id = match &input {
+                            Input::DeviceState { id, .. } => id.as_str(),
+                            _ => "",
+                        };
+                        warn!(mode = id, "The new state of the homeCore mode {id} was not taken: the plugin is stopping");
                     }
                 },
                 mgmt,
             )
             .await
         {
-            error!(error = %e, "PluginClient run loop exited");
+            error!(error = %e, "The connection loop to homeCore stopped: {e}. It reconnects to the broker by itself, so this is a bug; please report it. The plugin exits");
         }
     });
 
@@ -253,7 +261,7 @@ async fn run(
             return Err(e.context(format!("subscribing to {filter}")));
         }
     }
-    info!("Listening to ESPresense nodes");
+    info!(topics = ?espresense::SUBSCRIPTIONS, "Listening to ESPresense nodes on the broker: {}", espresense::SUBSCRIPTIONS.join(", "));
 
     let tick_tx = tx.clone();
     tokio::spawn(async move {
@@ -273,7 +281,7 @@ async fn run(
     tokio::select! {
         r = &mut run_handle => {
             if let Err(e) = r {
-                error!(error = %e, "The plugin's event loop ended abnormally");
+                error!(error = %e, "The connection task to homeCore ended abnormally: {e}. It reconnects to the broker by itself, so this is a bug; please report it. The presence engine is stopped and the plugin exits");
             }
             actor.abort();
         }

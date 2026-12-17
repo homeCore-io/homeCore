@@ -66,7 +66,10 @@ impl LinkHandle {
         match self.finish(&back).await {
             Ok(v) => v,
             Err(e) => {
-                warn!(error = %e, "NuHeat account linking failed");
+                warn!(
+                    error = %e,
+                    "Could not link the NuHeat account from the plugin page: {e}. The page shows the error; start the sign-in again there"
+                );
                 json!({ "status": "error", "error": e.to_string() })
             }
         }
@@ -89,7 +92,8 @@ impl LinkHandle {
         self.runtime.poll().await;
         info!(
             account = account.user_name.as_deref().unwrap_or("unknown"),
-            "Linked to a NuHeat account"
+            "Linked to the NuHeat account {}: NuHeat accepted the sign-in, and its thermostats were read and published just now",
+            account.user_name.as_deref().unwrap_or("(name not given)")
         );
         Ok(json!({
             "status": "ok",
@@ -103,7 +107,7 @@ impl LinkHandle {
     /// every rule and card with it.
     pub async fn sign_out(&self) -> Value {
         self.auth.sign_out().await;
-        info!("Signed out of NuHeat and cleared the stored tokens");
+        info!("Signed out of NuHeat as asked from the plugin page and cleared the stored tokens; thermostats are not read again until the account is linked again");
         json!({ "status": "ok", "signed_out": true })
     }
 }
@@ -147,7 +151,10 @@ async fn link_account(ctx: StreamContext, h: LinkHandle) -> Result<()> {
     match h.finish(&Returned::from_pasted(pasted)).await {
         Ok(v) => ctx.complete(v).await,
         Err(e) => {
-            warn!(error = %e, "NuHeat account linking failed");
+            warn!(
+                error = %e,
+                "Could not link the NuHeat account from the pasted address (Link NuHeat account action): {e}. The action reports the error; run it again to retry"
+            );
             ctx.error(format!("Couldn't sign in: {e}")).await
         }
     }

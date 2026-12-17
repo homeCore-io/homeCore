@@ -58,12 +58,12 @@ impl Roster {
     pub fn load(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
             Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
-                warn!(path = %path.display(), error = %e, "Speaker roster unreadable; starting a new one");
+                warn!(path = %path.display(), error = %e, "The speaker roster {} is not valid JSON: {e}. Starting with an empty roster; each speaker is remembered again when it is found", path.display());
                 Self::default()
             }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
             Err(e) => {
-                warn!(path = %path.display(), error = %e, "Speaker roster could not be read; starting a new one");
+                warn!(path = %path.display(), error = %e, "Could not read the speaker roster {}: {e}. Starting with an empty roster; each speaker is remembered again when it is found", path.display());
                 Self::default()
             }
         }
@@ -98,8 +98,11 @@ impl Roster {
                     uuid,
                     id = %k.hc_id,
                     name = %k.name,
-                    "Forgetting a remembered speaker whose id isn't its UUID's; \
-                     it is remembered again when it is next found"
+                    "Forgetting remembered speaker {} ({uuid}): its id {} is not the one its \
+                     UUID gives (an id from before homeCore 0.3). It is remembered again, \
+                     with the right id, when it is next found",
+                    k.name,
+                    k.hc_id
                 );
             }
             keep

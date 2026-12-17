@@ -131,7 +131,7 @@ impl TokenManager {
             {
                 Ok(t) => Ok(t),
                 Err(e) => {
-                    warn!(error = %e, "Refreshing the YoLink token failed; asking for a new one");
+                    warn!(token_url = %self.token_url, error = %e, "Could not renew the YoLink access token with its refresh token at {}: {e}. Signing in again with the Client ID and Secret instead", self.token_url);
                     self.request(&[
                         ("grant_type", "client_credentials"),
                         ("client_secret", &self.client_secret),
@@ -167,7 +167,17 @@ impl TokenManager {
         let text = http.text().await.context("Token response unreadable")?;
         let resp = token_reply(status, &text)?;
         let expires_at = Utc::now() + Duration::seconds(resp.expires_in as i64);
-        info!(expires_at = %expires_at, "YoLink access token obtained");
+        info!(
+            expires_at = %expires_at,
+            token_url = %self.token_url,
+            "Got a YoLink access token from {} ({}), valid until {expires_at}",
+            self.token_url,
+            if grant[0].1 == "refresh_token" {
+                "renewed with the refresh token"
+            } else {
+                "signed in with the Client ID and Secret"
+            }
+        );
         Ok(CachedToken {
             access_token: resp.access_token,
             refresh_token: resp.refresh_token.filter(|r| !r.is_empty()),

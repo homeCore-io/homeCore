@@ -52,7 +52,15 @@ fn is_whitelist(claims: &Claims, actor: &Actor) -> bool {
 /// operation's correctness does not depend on the audit log succeeding.
 pub async fn emit(state: &AppState, entry: AuditEntry) {
     if let Err(e) = state.store.record_audit(&entry).await {
-        tracing::warn!(error = %e, "audit record failed");
+        tracing::warn!(
+            error = %e,
+            event = %entry.event_type,
+            actor = %entry.actor_label,
+            "Could not write audit record {} by {}: {e}. The action itself is not affected; check \
+             the data directory's disk",
+            entry.event_type,
+            entry.actor_label
+        );
     }
 }
 

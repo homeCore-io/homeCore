@@ -212,7 +212,10 @@ impl Bridge {
         // says so; wait here rather than retry a host of "" forever.
         if self.config.isy.host.trim().is_empty() {
             while let Some((device_id, _)) = self.cmd_rx.recv().await {
-                warn!(device_id, "No controller address is set; command dropped");
+                warn!(
+                    device_id,
+                    "Dropped a command for {device_id}: no ISY/IoX controller address is set ([isy].host is empty), so there is nowhere to send it. Set the address in this plugin's configuration"
+                );
                 report(
                     &self.publisher,
                     &device_id,
@@ -245,7 +248,12 @@ impl Bridge {
 
             let why = match ended {
                 Ok(SessionEnd::Stopping) => {
-                    info!("Command channel closed; the bridge is stopping");
+                    info!(
+                        host = %self.config.isy.host,
+                        "Stopping the bridge to the ISY/IoX controller at {}: homeCore's command channel closed. Its {} devices are marked unavailable",
+                        self.config.isy.host,
+                        known.len()
+                    );
                     self.mark_unavailable(&known).await;
                     return Ok(());
                 }
@@ -259,8 +267,10 @@ impl Bridge {
                 error!(
                     error = %why,
                     host = %self.config.isy.host,
-                    "The ISY/IoX controller refused the login; hc-isy cannot continue \
-                     and is exiting so homeCore restarts it"
+                    "The ISY/IoX controller at {} refused the username and password: {why:#}. \
+                     Its devices are marked unavailable and hc-isy exits so homeCore restarts it; \
+                     check [isy].username and [isy].password",
+                    self.config.isy.host
                 );
                 self.notices.clear("controller_unreachable");
                 self.notices.raise(
@@ -288,12 +298,22 @@ impl Bridge {
                     reason = %format!("{why:#}"),
                     up_secs = up.as_secs(),
                     retry_secs = wait.as_secs(),
-                    "Lost the connection to the ISY/IoX controller; reconnecting"
+                    host = %self.config.isy.host,
+                    "Lost the connection to the ISY/IoX controller at {} after {} s: {why:#}. \
+                     Its devices are marked unavailable; reconnecting in {} s",
+                    self.config.isy.host,
+                    up.as_secs(),
+                    wait.as_secs()
                 ),
                 None => error!(
                     error = %format!("{why:#}"),
                     retry_secs = wait.as_secs(),
-                    "Cannot reach the ISY/IoX controller; retrying"
+                    host = %self.config.isy.host,
+                    "Cannot reach the ISY/IoX controller at {}: {why:#}. Its devices stay \
+                     unavailable; trying again in {} s. Check it is powered and on the network, \
+                     and that [isy].host and port are right",
+                    self.config.isy.host,
+                    wait.as_secs()
                 ),
             }
             let what = if up_for.is_some() {
@@ -319,7 +339,11 @@ impl Bridge {
             );
 
             if self.wait(wait).await {
-                info!("Command channel closed; the bridge is stopping");
+                info!(
+                    host = %self.config.isy.host,
+                    "Stopping the bridge to the ISY/IoX controller at {}: homeCore's command channel closed while waiting to reconnect",
+                    self.config.isy.host
+                );
                 return Ok(());
             }
         }
@@ -335,7 +359,10 @@ impl Bridge {
                 _ = &mut until => return false,
                 cmd = self.cmd_rx.recv() => match cmd {
                     Some((device_id, _)) => {
-                        warn!(device_id, "The ISY/IoX controller is offline; command dropped");
+                        warn!(
+                            device_id,
+                            "Dropped a command for {device_id}: the ISY/IoX controller isn't answering and the bridge is waiting to reconnect. The command is not retried; send it again once the controller is back"
+                        );
                         report(
                             &self.publisher,
                             &device_id,
@@ -401,7 +428,13 @@ async fn run_once(
             }
         }
     }
-    info!(total = nodes.len(), "Loaded ISY nodes");
+    info!(
+        total = nodes.len(),
+        host = %cfg.isy.host,
+        "Read {} nodes and their status from the ISY/IoX controller at {}; registering them with homeCore",
+        nodes.len(),
+        cfg.isy.host
+    );
     // The login worked, so any earlier refusal is over.
     notices.clear("auth_refused");
 
@@ -415,7 +448,10 @@ async fn run_once(
     // SDK reconcile against the persisted set: anything from a prior
     // session that isn't in `current_ids` gets unregistered.
     if let Err(e) = publisher.reconcile_devices(current_ids.clone()).await {
-        warn!(error = %e, "reconcile_devices failed");
+        warn!(
+            error = %e,
+            "Could not remove devices the ISY/IoX controller no longer has from homeCore: {e}. They stay until the next reconnect tries again"
+        );
     }
 
     let mut kinds: HashMap<String, DeviceKind> = HashMap::new();
@@ -429,7 +465,13 @@ async fn run_once(
         }
         let kind = classify_node(node);
         let Some(device_id) = device_id_of(publisher, &node.address) else {
-            warn!(addr = %node.address, "ISY address makes no device id; node skipped");
+            warn!(
+                addr = %node.address,
+                name = %node.name,
+                "Skipped the ISY node {} at address {}: no valid homeCore device id can be built from that address, so it is not published",
+                node.name,
+                node.address
+            );
             continue;
         };
 
@@ -452,7 +494,9 @@ async fn run_once(
     }
     info!(
         registered = kinds.len(),
-        "All ISY devices registered with homeCore"
+        "Registered {} devices from the ISY/IoX controller at {} with homeCore (disabled nodes skipped); subscribing to its event stream next",
+        kinds.len(),
+        cfg.isy.host
     );
     *known = kinds.keys().cloned().collect();
 
@@ -500,7 +544,10 @@ async fn run_once(
         }
     };
     let (_ws_tx, mut ws_rx) = ws_stream.split();
-    info!(url = %ws_url, "ISY WebSocket connected");
+    info!(
+        url = %ws_url,
+        "Connected to the ISY/IoX controller's event WebSocket at {ws_url}; device changes now reach homeCore as they happen"
+    );
     session.connected_at = Some(Instant::now());
     // Connected and resynced: the controller is answering again.
     notices.clear("controller_unreachable");
@@ -528,7 +575,9 @@ async fn run_once(
                                 info!(
                                     heartbeat_secs = every.as_secs(),
                                     silence_secs = live.window().as_secs(),
-                                    "ISY heartbeat interval known; silence window set"
+                                    "The ISY/IoX controller reports a heartbeat every {} s, so its WebSocket is now treated as dropped after {} s of silence",
+                                    every.as_secs(),
+                                    live.window().as_secs()
                                 );
                             }
                         }
@@ -551,7 +600,7 @@ async fn run_once(
                     let secs = live.window().as_secs();
                     warn!(
                         silence_secs = secs,
-                        "Nothing from the ISY WebSocket, not even a heartbeat; treating it as dropped"
+                        "Nothing from the ISY/IoX controller's WebSocket for {secs} s, not even a heartbeat; treating the connection as dropped and reconnecting"
                     );
                     return Ok(SessionEnd::Dropped(format!(
                         "nothing arrived on the WebSocket for {secs} s, not even a heartbeat"
@@ -655,15 +704,28 @@ async fn handle_command(
             let mut failed = None;
             for ic in &cmds {
                 if let Err(e) = isy.send_cmd(addr, ic.cmd, ic.value).await {
-                    warn!(device_id = %device_id, cmd = ic.cmd, error = %e,
-                          "ISY command failed");
+                    warn!(
+                        device_id = %device_id,
+                        addr = %addr,
+                        cmd = ic.cmd,
+                        error = %e,
+                        "The ISY/IoX controller didn't carry out {} for {device_id} (node {addr}): {e:#}. The command is reported failed to homeCore and not retried",
+                        ic.cmd
+                    );
                     failed.get_or_insert(format!(
                         "The ISY/IoX controller didn't carry out {}: {e:#}",
                         ic.cmd
                     ));
                 } else {
-                    info!(device_id = %device_id, cmd = ic.cmd, value = ?ic.value,
-                          "ISY command sent");
+                    info!(
+                        device_id = %device_id,
+                        addr = %addr,
+                        cmd = ic.cmd,
+                        value = ?ic.value,
+                        "Sent {} (value {:?}) to ISY node {addr} for {device_id}, as homeCore asked",
+                        ic.cmd,
+                        ic.value
+                    );
                 }
             }
             match failed {
@@ -678,7 +740,12 @@ async fn handle_command(
 /// Say how a command went on the device's `cmd/result`.
 async fn report(publisher: &DevicePublisher, device_id: &str, result: &CommandResult) {
     if let Err(e) = publisher.publish_command_result(device_id, result).await {
-        warn!(device_id, error = %e, "Couldn't publish a command result");
+        warn!(
+            device_id,
+            error = %e,
+            "Couldn't tell homeCore how the command for {device_id} went ({}): {e}. homeCore counts the command as unconfirmed unless the device's state shows the change",
+            result.code.as_deref().unwrap_or("ok")
+        );
     }
 }
 
@@ -726,7 +793,13 @@ async fn handle_ws_event(
 
         if let Some(patch) = event_to_patch(&event, kind, ctx) {
             if let Err(e) = publisher.publish_state_partial(&device_id, &patch).await {
-                warn!(device_id, error = %e, "Failed to publish state patch");
+                warn!(
+                    device_id,
+                    control = %event.control,
+                    error = %e,
+                    "Could not send {device_id}'s change of {} to homeCore: {e}. homeCore shows the old value until the next change or reconnect",
+                    event.control
+                );
             } else {
                 debug!(device_id, control = %event.control, value = event.value,
                        "Published state patch");

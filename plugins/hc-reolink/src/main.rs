@@ -49,7 +49,8 @@ async fn main() {
     let cfg = match Config::load(&config_path) {
         Ok(c) => c,
         Err(e) => {
-            error!(error = %crate::redact::redact(&e.to_string()), path = %config_path, "Failed to load config");
+            let why = crate::redact::redact(&e.to_string());
+            error!(error = %why, path = %config_path, "Could not read the settings file {config_path}: {why}. The plugin stops; fix the file and start it again");
             std::process::exit(1);
         }
     };
@@ -58,11 +59,13 @@ async fn main() {
         match run(&cfg, &config_path, log_level.clone(), mqtt_logs.clone()).await {
             Ok(()) => return,
             Err(e) if attempt < MAX_ATTEMPTS => {
-                error!(error = %crate::redact::redact(&e.to_string()), attempt, "Startup failed; retrying in {RETRY_DELAY_SECS} s");
+                let why = crate::redact::redact(&e.to_string());
+                error!(error = %why, attempt, "Could not start (attempt {attempt} of {MAX_ATTEMPTS}): {why}. Trying again in {RETRY_DELAY_SECS} s");
                 tokio::time::sleep(Duration::from_secs(RETRY_DELAY_SECS)).await;
             }
             Err(e) => {
-                error!(error = %crate::redact::redact(&e.to_string()), "Startup failed after {MAX_ATTEMPTS} attempts; exiting");
+                let why = crate::redact::redact(&e.to_string());
+                error!(error = %why, "Could not start after {MAX_ATTEMPTS} attempts: {why}. The plugin exits and homeCore starts it again after a pause");
                 std::process::exit(1);
             }
         }
@@ -167,7 +170,8 @@ async fn run(
                 }
             };
             if let Err(e) = sent {
-                warn!(device_id = %r.device, error = %crate::redact::redact(&e.to_string()), "siren state not published");
+                let why = crate::redact::redact(&e.to_string());
+                warn!(device_id = %r.device, error = %why, "Could not publish that the siren {} is {}: {why}. homeCore shows its old state until the siren next changes", r.device, if r.on { "sounding" } else { "off" });
             }
         }
     });
@@ -213,7 +217,7 @@ async fn run(
                     out.spawn(async move { h.api.logout().await });
                 }
                 out.join_all().await;
-                info!("signed out");
+                info!("Stopping: stopped the sirens this plugin started and gave back each device's session, so none is left holding one of its few sign-ins");
             }
         })
         .with_custom_handler(move |cmd| match cmd["action"].as_str()? {
@@ -245,7 +249,8 @@ async fn run(
             )
             .await
         {
-            error!(error = %crate::redact::redact(&e.to_string()), "SDK event loop exited");
+            let why = crate::redact::redact(&e.to_string());
+            error!(error = %why, "The plugin's connection to homeCore's broker ended: {why}. It reconnects to the broker by itself, so this is a bug; please report it. The plugin exits and homeCore starts it again");
         }
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -293,11 +298,16 @@ async fn run(
                 tokio::spawn(host::run(ctx.clone(), h));
             }
             Err(e) => {
-                warn!(host = %entry.id, error = %crate::redact::redact(&e.to_string()), "can't set up")
+                let why = crate::redact::redact(&e.to_string());
+                warn!(host = %entry.id, error = %why, "Could not set up the Reolink device {}: {why}. It is skipped until its settings are fixed and the plugin restarts", entry.id)
             }
         }
     }
-    info!(hosts = cfg.reolink.hosts.len(), "watching");
+    info!(
+        hosts = cfg.reolink.hosts.len(),
+        "Watching the {} Reolink cameras and NVRs in the settings",
+        cfg.reolink.hosts.len()
+    );
     // go2rtc, watched: its alert raised and cleared as it comes and goes,
     // and the streams added once it is back.
     if ctx.go2rtc.is_some() {
@@ -320,7 +330,7 @@ async fn run(
                 Ok(host::Done::Unsaid) => {
                     let ok = plugin_sdk_rs::CommandResult::ok();
                     if let Err(e) = ctx.publisher.publish_command_result(&device_id, &ok).await {
-                        tracing::warn!(device = %device_id, error = %e, "couldn't answer the command");
+                        tracing::warn!(device = %device_id, error = %e, "Carried out a command for {device_id} but could not send its result: {e}. homeCore counts it as unconfirmed unless the device's state shows the change");
                     }
                 }
                 Err(e) => host::report_failure(&ctx, &device_id, &e).await,

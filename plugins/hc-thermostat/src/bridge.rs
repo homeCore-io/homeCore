@@ -154,7 +154,10 @@ impl Bridge {
                     continue;
                 }
             }
-            info!("Trying again what didn't reach the broker");
+            info!(
+                "Trying again to {}, which did not reach the broker on an earlier try",
+                describe(&e)
+            );
             self.apply(e).await;
         }
     }
@@ -170,13 +173,15 @@ impl Bridge {
         }
         for id in &own {
             if let Err(e) = self.publisher.subscribe_state(id).await {
-                warn!(device_id = %id, error = %e, "Failed to subscribe to own state");
+                warn!(device_id = %id, error = %e, "Could not subscribe to the retained state of {id} (one of this plugin's thermostats): {e}. It starts without the state the last run left, from its settings and learned state");
             }
         }
         info!(
             devices = external.len(),
             own = own.len(),
-            "Subscribed to sensors, switches and own state"
+            "Subscribed to {} sensors and switches and to the state of {} own thermostats; waiting for them to report before starting",
+            external.len(),
+            own.len()
         );
         let mut all: Vec<String> = external;
         all.extend(own);
@@ -186,14 +191,14 @@ impl Bridge {
 
     async fn subscribe(&self, id: &str) {
         if let Err(e) = self.publisher.subscribe_state(id).await {
-            warn!(device = %id, error = %e, "Failed to subscribe to state");
+            warn!(device = %id, error = %e, "Could not subscribe to the state of {id}: {e}. Its changes are not heard over MQTT (only a first reading may come from homeCore's API); restart the plugin to subscribe again");
         }
         if let Err(e) = self.publisher.subscribe_availability(id).await {
-            warn!(device = %id, error = %e, "Failed to subscribe to availability");
+            warn!(device = %id, error = %e, "Could not subscribe to whether {id} is online: {e}. Its thermostat does not hear it go offline or come back; restart the plugin to subscribe again");
         }
         // What the device's readings are in, so a sensor in °F is read as °C.
         if let Err(e) = self.publisher.subscribe_schema(id).await {
-            warn!(device = %id, error = %e, "Failed to subscribe to schema");
+            warn!(device = %id, error = %e, "Could not subscribe to the schema of {id}: {e}. Its readings are taken as °C; restart the plugin to subscribe again");
         }
     }
 
@@ -243,7 +248,7 @@ impl Bridge {
             Event::Start => {
                 self.ctl.start(now);
                 if let Err(e) = self.publisher.publish_plugin_status("active").await {
-                    warn!(error = %e, "Failed to publish plugin status");
+                    warn!(error = %e, "Started, but could not tell homeCore the plugin is active: {e}. Not tried again; the thermostats run regardless");
                 }
             }
             Event::Mgmt(m, tx) => {
@@ -269,7 +274,7 @@ impl Bridge {
             }
             Mgmt::GetThermostats => json!({ "status": "ok", "thermostats": self.ctl.entries() }),
             Mgmt::RecalculateAll { force } => {
-                info!(force, "Management: recalculate_all");
+                info!(force, "Recalculating every thermostat now, as asked through homeCore (force: {force})");
                 self.ctl.recalculate_all(force, now);
                 json!({ "status": "ok", "force": force })
             }
@@ -296,7 +301,7 @@ impl Bridge {
                 if let Err(e) = config::append_entry(&self.config_path, &entry) {
                     return err(format!("couldn't write the settings file: {e}"));
                 }
-                info!(id = %entry.id, "Management: add_thermostat");
+                info!(id = %entry.id, "Added thermostat {} ({}), as asked through homeCore; saved to {}", entry.name, entry.id, self.config_path);
                 let id = entry.id.clone();
                 self.ctl.add(entry, now);
                 // homeCore restarts the plugin for the file it just changed;
@@ -304,7 +309,7 @@ impl Bridge {
                 json!({ "status": "ok", "device_id": self.ctl.device_id_of(&id), "id": id })
             }
             Mgmt::Remove(id) => {
-                info!(id, "Management: remove_thermostat");
+                info!(id, "Removing thermostat {id}, as asked through homeCore; its switch is turned off first if it runs it");
                 // Its switch off first (if it runs it), then the file.
                 let ran = self.ctl.remove(&id);
                 self.flush().await;
@@ -322,7 +327,7 @@ impl Bridge {
                 match config::set_entry_setpoint(&self.config_path, index, id.as_deref(), setpoint)
                 {
                     Ok(()) => {
-                        info!(index, ?id, setpoint, "Management: fix_entry");
+                        info!(index, ?id, setpoint, "Set the target of thermostat entry {} ({}) to {setpoint} in the settings file, as asked through homeCore; homeCore restarts the plugin to use it", index + 1, id.as_deref().unwrap_or("no id"));
                         json!({ "status": "ok", "restarting": true })
                     }
                     Err(e) => err(e.to_string()),
@@ -358,6 +363,7 @@ impl Bridge {
             }),
             _ => {}
         }
+        let what = describe(&e);
         let p = &self.publisher;
         let r: anyhow::Result<()> = match e {
             Effect::Register(entry) => {
@@ -381,7 +387,7 @@ impl Bridge {
                 .await
                 .map(|r| {
                     if !r.stale_unregistered.is_empty() {
-                        info!(gone = ?r.stale_unregistered, "Unregistered thermostats no longer configured");
+                        info!(gone = ?r.stale_unregistered, "Removed the devices of thermostats no longer in the settings: {}", r.stale_unregistered.join(", "));
                     }
                 }),
             Effect::PublishState { device_id, state } => p.publish_state(&device_id, &state).await,
@@ -425,7 +431,7 @@ impl Bridge {
                     Some(e) => plugin_sdk_rs::CommandResult::failed(error_code(e), e.as_str()),
                 };
                 if let Err(e) = p.publish_command_result(&device_id, &said).await {
-                    warn!(error = %e, "Couldn't publish a command result");
+                    warn!(device_id = %device_id, operation = %operation, error = %e, "Could not send the result of the {operation} command for {device_id}: {e}. The plugin_command_result event is still sent, so homeCore can learn it from that");
                 }
                 let mut payload = json!({
                     "plugin_id": p.plugin_id(),
@@ -444,15 +450,46 @@ impl Bridge {
         if let Err(e) = r {
             match on_fail {
                 Failed::Unsent(device_id, state) => {
-                    warn!(device_id = %device_id, error = %e, "Couldn't publish; sending it again on the next tick");
+                    warn!(device_id = %device_id, error = %e, "Could not {what} for {device_id} to the broker: {e}. Sent again within {} s", TICK.as_secs());
                     self.ctl.unsent(&device_id, state);
                 }
                 Failed::Retry(effect) => {
-                    warn!(error = %e, "Couldn't publish; trying again on the next tick");
+                    warn!(error = %e, "Could not {what}: {e}. Tried again within {} s", TICK.as_secs());
                     self.retry.push(effect);
                 }
-                Failed::Logged => warn!(error = %e, "Couldn't carry out a thermostat effect"),
+                Failed::Logged => warn!(error = %e, "Could not {what}: {e}. Not tried again"),
             }
+        }
+    }
+}
+
+/// What an effect does, for the log when it fails.
+fn describe(e: &Effect) -> String {
+    match e {
+        Effect::Register(t) => format!("register thermostat {} ({}) with homeCore", t.name, t.id),
+        Effect::Unregister(id) => format!("unregister the removed thermostat {id}"),
+        Effect::Reconcile(_) => {
+            "remove the devices of thermostats no longer in the settings".into()
+        }
+        Effect::PublishState { .. } => "send the thermostat's state".into(),
+        Effect::Command { actuator, .. } => format!("send the command to switch {actuator}"),
+        Effect::Alerts { .. } => "send the thermostat's alerts".into(),
+        Effect::PluginAlerts(_) => "send the plugin's alerts".into(),
+        Effect::Notices(_) => "set the plugin's notices".into(),
+        Effect::Subscribe(id) => format!("subscribe to {id}"),
+        Effect::Unsubscribe(id) => format!("unsubscribe from {id}, no longer used"),
+        Effect::UnsubscribeOwn(id) => format!("unsubscribe from the retained state of {id}"),
+        Effect::CommandResult {
+            device_id,
+            operation,
+            ..
+        } => {
+            format!(
+                "send the plugin_command_result event for the {operation} command to {device_id}"
+            )
+        }
+        Effect::PersistLearned(_) => {
+            "save the changes made at runtime to homeCore's learned state".into()
         }
     }
 }
@@ -504,7 +541,7 @@ pub fn error_code(e: &str) -> &'static str {
 pub fn load(path: &str) -> anyhow::Result<config::Loaded> {
     let loaded = Config::load(path)?;
     for s in &loaded.skipped {
-        warn!(thermostat = %s.called(), problem = %s.problem, "Left out: this thermostat can't run");
+        warn!(thermostat = %s.called(), problem = %s.problem, "Thermostat {} is left out, as its settings can't run: {}. The others run; fix it in the plugin's settings", s.called(), s.problem);
     }
     debug!(
         running = loaded.config.thermostats.len(),

@@ -204,7 +204,7 @@ async fn run_attributes(
         );
     }
     if !unknown.is_empty() {
-        warn!(?unknown, "Ignored unrecognised attributes in Roku command");
+        warn!(?unknown, host = ctx.host, "Command to the Roku at {} had attributes this plugin does not know ({}); they were ignored and the rest was done", ctx.host, unknown.join(", "));
     }
     out["applied"] = json!(applied);
     out["ignored"] = json!(unknown);
@@ -664,7 +664,9 @@ async fn power_on(client: &EcpClient, ctx: &CommandContext<'_>) -> Result<Value>
     for mac in ctx.macs {
         match discovery::wake_on_lan(mac, Some(ctx.host)).await {
             Ok(()) => woken.push(mac.clone()),
-            Err(e) => warn!(mac, error = %e, "Wake-on-LAN send failed"),
+            Err(e) => {
+                warn!(mac, host = ctx.host, error = %e, "Could not send Wake-on-LAN to {mac} to turn on the Roku at {}: {e}. Any other known MAC is still tried", ctx.host)
+            }
         }
     }
     if woken.is_empty() {

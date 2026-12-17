@@ -4,7 +4,7 @@
 //! log, the same way [`crate::knocked`] is. Three things in rumqttd 0.20 make
 //! it possible (`src/server/broker.rs`, `src/link/remote.rs`):
 //!
-//! 1. The listener task logs `accept` with the peer's `addr`, then, in the
+//! 1. The listener task logs a line marked `close = "accept"` with the peer's `addr`, then, in the
 //!    same synchronous stretch of code with no `.await` between, opens the
 //!    `remote_link` span the new connection's task runs in. Both happen on
 //!    the same thread, one straight after the other, so the address seen on
@@ -253,6 +253,7 @@ struct Grab {
     name: Option<String>,
     client_id: Option<String>,
     error: Option<String>,
+    close: Option<String>,
 }
 
 fn unquote(s: String) -> String {
@@ -278,6 +279,7 @@ impl Grab {
             "name" => self.name = Some(unquote(value)),
             "client_id" => self.client_id = Some(unquote(value)),
             "error" => self.error = Some(value),
+            "close" => self.close = Some(unquote(value)),
             _ => {}
         }
     }
@@ -339,7 +341,7 @@ where
         event.record(&mut grab);
         let message = grab.message.clone().unwrap_or_default();
 
-        if target == LISTENER && message == "accept" {
+        if target == LISTENER && grab.close.as_deref() == Some("accept") {
             if let Some(peer) = grab.addr.as_deref().and_then(|a| a.parse().ok()) {
                 PENDING.with(|p| {
                     *p.borrow_mut() = Some(Accept {
@@ -373,7 +375,7 @@ where
         else {
             return;
         };
-        let reason = describe(&message, grab.error.as_deref());
+        let reason = describe(grab.close.as_deref(), grab.error.as_deref());
         if let Some(reason) = reason {
             self.0.with_live(conn, |c| {
                 c.reason = Some(match &c.login {
@@ -394,15 +396,16 @@ where
     }
 }
 
-/// rumqttd's last words on a connection, in plain ones.
-fn describe(message: &str, error: Option<&str>) -> Option<String> {
+/// rumqttd's last words on a connection, in plain ones. homeCore's patched
+/// rumqttd marks each such line with a `close` field saying which it is.
+fn describe(close: Option<&str>, error: Option<&str>) -> Option<String> {
     let error = error.unwrap_or("no reason given");
-    let r = match message {
-        "Error while handling MQTT connect packet" => format!("refused at connect: {error}"),
-        "router-drop" => format!("dropped by the broker: {error}"),
+    let r = match close? {
+        "refused_at_connect" => format!("refused at connect: {error}"),
+        "router_drop" => format!("dropped by the broker: {error}"),
         "disconnected" => format!("disconnected: {error}"),
-        "connection-stop" => "closed by the client".into(),
-        "Remote link error" => format!("could not start: {error}"),
+        "closed_by_client" => "closed by the client".into(),
+        "could_not_start" => format!("could not start: {error}"),
         _ => return None,
     };
     Some(r)
@@ -527,7 +530,12 @@ impl DenyInner {
             .map_err(std::io::Error::other)
             .and_then(write);
         if let Err(e) = res {
-            tracing::warn!(path = %path.display(), error = %e, "couldn't save the broker deny list; it won't survive a restart");
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "Could not save the broker deny list to {} after it changed: {e}. The change is in force now but will be lost when homeCore restarts",
+                path.display()
+            );
         }
     }
 }
@@ -564,12 +572,24 @@ impl DenyList {
     pub fn kept_in(self, path: impl Into<std::path::PathBuf>) -> Self {
         let path = path.into();
         let unreadable = |e: &dyn std::fmt::Display| -> bool {
-            tracing::warn!(path = %path.display(), error = %e, "the saved broker deny list can't be read; starting with none");
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "Could not read the saved broker deny list {}: {e}. Starting with an empty deny list, so logins it refused are allowed again; setting the file aside as {}",
+                path.display(),
+                path.with_extension("json.bad").display()
+            );
             let bad = path.with_extension("json.bad");
             match std::fs::rename(&path, &bad) {
                 Ok(()) => true,
                 Err(e) => {
-                    tracing::warn!(path = %path.display(), error = %e, "couldn't set the unreadable broker deny list aside; it won't be saved over, so changes to the list won't survive a restart");
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %e,
+                        "Could not set the unreadable broker deny list {} aside as {}: {e}. It is left as it is and not saved over, so changes to the deny list this run will be lost when homeCore restarts",
+                        path.display(),
+                        bad.display()
+                    );
                     false
                 }
             }

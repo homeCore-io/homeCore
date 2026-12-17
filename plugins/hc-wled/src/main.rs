@@ -42,13 +42,13 @@ async fn main() {
     let cfg = match WledConfig::load(&config_path) {
         Ok(c) => c,
         Err(e) => {
-            error!(error = %e, path = %config_path, "Failed to load config");
+            error!(error = %e, path = %config_path, "Could not load the settings file {config_path}: {e:#}. The plugin stops; fix the file and start it again");
             std::process::exit(1);
         }
     };
 
     for attempt in 1..=MAX_ATTEMPTS {
-        info!(attempt, max = MAX_ATTEMPTS, "Starting hc-wled plugin");
+        info!(attempt, max = MAX_ATTEMPTS, "Starting hc-wled (attempt {attempt} of {MAX_ATTEMPTS}): connecting to homeCore's broker at {}:{}", cfg.homecore.broker_host, cfg.homecore.broker_port);
         match try_start(
             &cfg,
             &config_path,
@@ -60,10 +60,10 @@ async fn main() {
             Ok(()) => return,
             Err(e) => {
                 if attempt < MAX_ATTEMPTS {
-                    error!(error = %e, attempt, "Startup failed; retrying in {RETRY_DELAY_SECS} s");
+                    error!(error = %e, attempt, "Could not start (attempt {attempt} of {MAX_ATTEMPTS}), connecting to homeCore's broker at {}:{} or setting up management: {e:#}. Trying again in {RETRY_DELAY_SECS} s", cfg.homecore.broker_host, cfg.homecore.broker_port);
                     tokio::time::sleep(Duration::from_secs(RETRY_DELAY_SECS)).await;
                 } else {
-                    error!(error = %e, "Startup failed after {MAX_ATTEMPTS} attempts; exiting");
+                    error!(error = %e, "Could not start after {MAX_ATTEMPTS} attempts, connecting to homeCore's broker at {}:{} or setting up management: {e:#}. The plugin stops; check the broker address and the plugin's password, then start it again", cfg.homecore.broker_host, cfg.homecore.broker_port);
                     std::process::exit(1);
                 }
             }
@@ -214,7 +214,7 @@ async fn try_start(
             )
             .await
         {
-            error!(error = %e, "SDK event loop exited with error");
+            error!(error = %e, "The connection to homeCore's broker stopped: {e}. It reconnects to the broker by itself, so this is a bug; please report it. Commands and state no longer pass between homeCore and the WLED controllers; restart the plugin");
         }
     });
 
@@ -261,13 +261,13 @@ async fn try_start(
             )
             .await
         {
-            warn!(hc_id = %dev.device_id, error = %e, "Failed to register device");
+            warn!(hc_id = %dev.device_id, host = %dev.host, error = %e, "Could not register WLED {} ({}) with homeCore at startup: {e}. Its identity is sent again at its next info refresh; the Republish devices action sends everything again", dev.name, dev.device_id);
         }
         if let Err(e) = publisher
             .register_device_schema_json(&dev.device_id, &schema)
             .await
         {
-            warn!(hc_id = %dev.device_id, error = %e, "Failed to publish schema");
+            warn!(hc_id = %dev.device_id, error = %e, "Could not send WLED {} ({})'s control schema to homeCore at startup: {e}. Its controls may be missing until the next info refresh or the Republish devices action", dev.name, dev.device_id);
         }
         // Names this controller no longer publishes (`brightness`, `cct`,
         // `color`, …), removed from the stored state.
@@ -275,10 +275,10 @@ async fn try_start(
             .publish_state_partial(&dev.device_id, &schema::retired_state())
             .await
         {
-            warn!(hc_id = %dev.device_id, error = %e, "Failed to clear retired state");
+            warn!(hc_id = %dev.device_id, error = %e, "Could not clear the old state names (brightness, cct, color, ...) from WLED {} ({}) in homeCore: {e}. They stay shown until the next start clears them", dev.name, dev.device_id);
         }
         if let Err(e) = publisher.subscribe_commands(&dev.device_id).await {
-            error!(hc_id = %dev.device_id, error = %e, "Failed to subscribe commands");
+            error!(hc_id = %dev.device_id, error = %e, "Could not subscribe to commands for WLED {} ({}): {e}. Commands sent to it from homeCore are not received; restart the plugin", dev.name, dev.device_id);
         }
     }
 
@@ -290,9 +290,9 @@ async fn try_start(
     let live: std::collections::HashSet<String> =
         cfg.devices.iter().map(|d| d.device_id.clone()).collect();
     if !skipped.is_empty() {
-        warn!("Not retiring removed controllers this start: some entries have no valid hc_id");
+        warn!(skipped = skipped.len(), "Not removing controllers taken out of the settings this start: {} entries have no valid hc_id (MAC), and one may be a controller registered before whose hc_id was mistyped. Fix their hc_id; removal is done at the next start", skipped.len());
     } else if let Err(e) = publisher.reconcile_devices(live).await {
-        warn!(error = %e, "reconcile_devices failed");
+        warn!(error = %e, "Could not remove controllers no longer in the settings from homeCore: {e}. They stay listed until the next start tries again");
     }
 
     // Slow info-poller: per-device task that polls /json/info,

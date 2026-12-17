@@ -48,13 +48,23 @@ async fn main() {
     let cfg = match Config::load(&config_path) {
         Ok(c) => c,
         Err(e) => {
-            error!(error = %e, path = %config_path, "Failed to load config");
+            error!(
+                error = %e,
+                path = %config_path,
+                "Could not read the settings file {config_path}: {e}. hc-zwave stops; fix the file and homeCore starts it again"
+            );
             std::process::exit(1);
         }
     };
 
     for attempt in 1..=MAX_ATTEMPTS {
-        info!(attempt, max = MAX_ATTEMPTS, "Starting hc-zwave plugin");
+        info!(
+            attempt,
+            max = MAX_ATTEMPTS,
+            "Starting hc-zwave, connecting to homeCore's broker at {}:{} (attempt {attempt} of {MAX_ATTEMPTS})",
+            cfg.homecore.broker_host,
+            cfg.homecore.broker_port
+        );
         match try_start(
             &cfg,
             &config_path,
@@ -69,11 +79,18 @@ async fn main() {
                     error!(
                         error = %e,
                         attempt,
-                        "Startup failed; retrying in {RETRY_DELAY_SECS} s"
+                        "hc-zwave could not start (connecting to homeCore's broker at {}:{}, or checking its plugin id): {e}. Trying again in {RETRY_DELAY_SECS} s (attempt {attempt} of {MAX_ATTEMPTS})",
+                        cfg.homecore.broker_host,
+                        cfg.homecore.broker_port
                     );
                     tokio::time::sleep(Duration::from_secs(RETRY_DELAY_SECS)).await;
                 } else {
-                    error!(error = %e, "Startup failed after {MAX_ATTEMPTS} attempts; exiting");
+                    error!(
+                        error = %e,
+                        "hc-zwave could not start after {MAX_ATTEMPTS} attempts (connecting to homeCore's broker at {}:{}, or checking its plugin id): {e}. It exits; homeCore starts it again after a back-off",
+                        cfg.homecore.broker_host,
+                        cfg.homecore.broker_port
+                    );
                     std::process::exit(1);
                 }
             }
@@ -208,7 +225,10 @@ async fn try_start(
             )
             .await
         {
-            error!(error = %e, "SDK event loop exited with error");
+            error!(
+                error = %e,
+                "The connection to homeCore's broker ended (the SDK event loop stopped): {e}. It reconnects to the broker by itself, so this is a bug; please report it. No commands or state pass between homeCore and Z-Wave until hc-zwave is restarted"
+            );
         }
     });
 
@@ -221,7 +241,11 @@ async fn try_start(
         broker_host = %cfg.homecore.broker_host,
         broker_port = cfg.homecore.broker_port,
         server_url  = %network::redact_url(&cfg.server.url),
-        "hc-zwave connected",
+        "hc-zwave started: talking to homeCore's broker at {}:{} as {}, next connecting to zwave-js-server at {}",
+        cfg.homecore.broker_host,
+        cfg.homecore.broker_port,
+        cfg.homecore.plugin_id,
+        network::redact_url(&cfg.server.url),
     );
 
     if cfg.server.url.trim().is_empty() {

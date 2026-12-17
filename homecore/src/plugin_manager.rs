@@ -204,7 +204,11 @@ async fn supervise(
     #[allow(clippy::while_immutable_condition)]
     while running {
         if shutdown_requested(&shutdown) {
-            info!(plugin_id = %entry.id, "Plugin supervisor stopping for shutdown");
+            info!(
+                plugin_id = %entry.id,
+                "homeCore is shutting down, so {} is not started again",
+                entry.id
+            );
             break;
         }
 
@@ -276,7 +280,10 @@ async fn supervise(
                     plugin_id = %entry.id,
                     binary    = %entry.binary.display(),
                     error     = %e,
-                    "Failed to spawn plugin — retrying in {backoff_secs} s"
+                    "Could not start {}: running {} failed ({e}). Trying again in \
+                     {backoff_secs} s; check the file is there and may be run",
+                    entry.id,
+                    binary.display()
                 );
                 set_status(&plugins, &event_bus, &entry.id, "offline").await;
                 backoff_secs = (backoff_secs * 2).min(MAX_BACKOFF);
@@ -577,19 +584,43 @@ async fn kill_child(child: &mut tokio::process::Child, plugin_id: &str) {
     if ask_to_stop(child) {
         if let Ok(r) = tokio::time::timeout(SHUTDOWN_GRACE, child.wait()).await {
             if let Err(e) = r {
-                warn!(plugin_id, error = %e, "Plugin wait() failed during stop");
+                warn!(
+                    plugin_id,
+                    error = %e,
+                    "Asked {plugin_id} to stop, but could not wait for its process to end ({e}); \
+                     it is taken as stopped"
+                );
             }
             return;
         }
-        warn!(plugin_id, "Plugin did not stop when asked — killing");
+        warn!(
+            plugin_id,
+            "{plugin_id} did not stop within {} s of being asked (SIGTERM); killing it",
+            SHUTDOWN_GRACE.as_secs()
+        );
     }
     if let Err(e) = child.start_kill() {
-        warn!(plugin_id, error = %e, "Failed to send kill to plugin");
+        warn!(
+            plugin_id,
+            error = %e,
+            "Could not kill {plugin_id}'s process ({e}); it may still be running. Check for a \
+             leftover {plugin_id} process"
+        );
     }
     match tokio::time::timeout(SHUTDOWN_GRACE, child.wait()).await {
         Ok(Ok(_)) => {}
-        Ok(Err(e)) => warn!(plugin_id, error = %e, "Plugin wait() failed during kill"),
-        Err(_) => warn!(plugin_id, "Plugin did not exit after kill signal"),
+        Ok(Err(e)) => warn!(
+            plugin_id,
+            error = %e,
+            "Killed {plugin_id}, but could not wait for its process to end ({e}); it is taken \
+             as stopped"
+        ),
+        Err(_) => warn!(
+            plugin_id,
+            "{plugin_id} did not end within {} s of being killed (SIGKILL); it may still be \
+             running. Check for a leftover {plugin_id} process",
+            SHUTDOWN_GRACE.as_secs()
+        ),
     }
 }
 

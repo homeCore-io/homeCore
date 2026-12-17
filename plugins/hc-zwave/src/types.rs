@@ -286,7 +286,11 @@ impl NodeState {
             Ok(n) => n,
             Err(e) => {
                 let node_id = v.get("nodeId").and_then(Value::as_u64).unwrap_or(0);
-                tracing::warn!(node_id, error = %e, "A node's header did not parse — node skipped");
+                tracing::warn!(
+                    node_id,
+                    error = %e,
+                    "Skipped Z-Wave node {node_id}: its description from zwave-js-server did not parse ({e}), so it is not published"
+                );
                 return None;
             }
         };
@@ -304,7 +308,9 @@ impl NodeState {
             tracing::warn!(
                 node_id = node.node_id,
                 skipped = report.skipped,
-                "Some of a node's values did not parse and were skipped; the node is kept"
+                "{} of Z-Wave node {}'s values from zwave-js-server did not parse and were skipped; the node is kept with the rest",
+                report.skipped,
+                node.node_id
             );
         }
         Some((node, report))

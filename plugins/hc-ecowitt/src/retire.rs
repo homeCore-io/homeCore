@@ -130,12 +130,12 @@ pub fn load(path: &std::path::Path) -> BTreeMap<String, u64> {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
         Err(e) => {
-            tracing::warn!(path = %path.display(), error = %e, "Could not read when sensors were found unpaired; waiting again");
+            tracing::warn!(path = %path.display(), error = %e, "Could not read {}, the record of when sensors were first found unpaired: {e}. Every device's one day wait before retiring starts again", path.display());
             return BTreeMap::new();
         }
     };
     serde_json::from_str(&text).unwrap_or_else(|e| {
-        tracing::warn!(path = %path.display(), error = %e, "When sensors were found unpaired is unreadable; waiting again");
+        tracing::warn!(path = %path.display(), error = %e, "The record of when sensors were first found unpaired, {}, is not valid JSON: {e}. Every device's one day wait before retiring starts again", path.display());
         BTreeMap::new()
     })
 }
@@ -145,7 +145,7 @@ pub fn save(path: &std::path::Path, since: &BTreeMap<String, u64>) {
         .map_err(std::io::Error::other)
         .and_then(|text| std::fs::write(path, text));
     if let Err(e) = written {
-        tracing::warn!(path = %path.display(), error = %e, "Could not keep when sensors were found unpaired");
+        tracing::warn!(path = %path.display(), error = %e, "Could not save {}, the record of when sensors were first found unpaired: {e}. It is kept in memory until the plugin restarts; after a restart every wait starts again", path.display());
     }
 }
 

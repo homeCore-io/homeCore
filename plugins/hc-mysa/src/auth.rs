@@ -179,7 +179,7 @@ fn lifetime(expires_in: Option<i64>) -> Duration {
         other => {
             info!(
                 expires_in = ?other,
-                "Mysa's token answer gave no lifetime; taking it to last an hour"
+                "Mysa's token answer gave no usable lifetime (expires_in {other:?}); taking the access token to last an hour and renewing it before then"
             );
             ASSUMED_LIFETIME
         }
@@ -333,7 +333,7 @@ impl Auth {
         let mut guard = self.tokens.lock().expect("token mutex");
         if guard.access_token.is_none() && guard.refresh_token.is_none() {
             *guard = restored;
-            info!("Restored Mysa tokens from core's learned state");
+            info!("Restored the Mysa sign-in this plugin saved in homeCore's learned state on an earlier run; no new sign-in is needed");
         }
     }
 
@@ -438,7 +438,7 @@ impl Auth {
         let mut tokens = self.post_token(&form).await?;
         if tokens.refresh_token.is_none() {
             // Without one the plugin stops after an hour: worth saying now.
-            warn!("Mysa returned no refresh token; the plugin will need signing in again within the hour");
+            warn!("Mysa's sign-in answer had no refresh token, so the access token cannot be renewed: link the Mysa account again within the hour or the plugin stops reading thermostats");
         }
         tokens.linked_at = Some(Utc::now());
         self.store(tokens).await;
@@ -504,8 +504,13 @@ impl Auth {
             .access_token
             .clone()
             .ok_or_else(|| anyhow!("the token endpoint returned no access token"))?;
+        let until = tokens.expires_at;
         self.store(tokens).await;
-        info!("Renewed the Mysa access token");
+        info!(
+            expires_at = ?until,
+            "Renewed the Mysa access token with the stored refresh token, because the old one was expiring or Mysa refused it; the new one lasts until {}",
+            until.map_or_else(|| "unknown".to_string(), |t| t.to_rfc3339())
+        );
         Ok(access)
     }
 
@@ -563,7 +568,10 @@ impl Auth {
 
     async fn persist(&self, tokens: &Tokens) {
         if let Err(e) = self.writer.persist(&tokens.to_state()).await {
-            warn!(error = %e, "Could not keep the Mysa sign-in; it will be needed again after a restart");
+            warn!(
+                error = %e,
+                "Could not save the Mysa sign-in to homeCore's learned state: {e}. It is kept in memory for this run, but after a restart the account must be linked again"
+            );
         }
     }
 

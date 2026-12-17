@@ -100,7 +100,10 @@ impl YolinkApi {
         let reply = if refused {
             warn!(
                 method,
-                "The YoLink hub refused the access token; renewing it once"
+                device = target_device.unwrap_or(""),
+                "YoLink at {} refused the access token for {method}{}; renewing the token and sending the call once more",
+                self.base_url,
+                target_device.map(|d| format!(" on {d}")).unwrap_or_default()
             );
             let token = self.tokens.renew_after_refusal(&token).await?;
             self.send(&token, method, target_device, net_token, params.as_ref())

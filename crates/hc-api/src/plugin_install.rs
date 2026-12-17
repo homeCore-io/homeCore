@@ -477,7 +477,11 @@ pub fn install_from_archive(
     {
         // Kept from before installs minted one: the broker would refuse it
         // once it asks for logins.
-        tracing::info!(plugin_id = %id, "Gave the reinstalled plugin a broker password; its config had none");
+        tracing::info!(
+            plugin_id = %id,
+            "Gave reinstalled plugin {id} a broker password: the config kept from before had \
+             none, and the broker would refuse it without one"
+        );
     }
 
     let package_name = if manifest.name.trim().is_empty() {

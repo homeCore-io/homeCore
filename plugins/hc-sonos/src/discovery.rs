@@ -53,7 +53,8 @@ pub fn spawn(
     if !ssdp {
         info!(
             manual_hosts = manual_hosts.len(),
-            "SSDP discovery is off (ssdp = false): contacting manual hosts only"
+            "SSDP discovery is off (ssdp = false): only the {} address(es) in manual_hosts are contacted, each sweep",
+            manual_hosts.len()
         );
     }
     tokio::spawn(async move {
@@ -64,7 +65,7 @@ pub fn spawn(
                 _ = tokio::time::sleep(discovery_interval) => {}
                 sig = rescan_rx.recv() => {
                     match sig {
-                        Some(()) => info!("Manual rediscover_speakers requested"),
+                        Some(()) => info!("A speaker rescan was asked for (rediscover_speakers); looking for speakers now instead of waiting {} s", discovery_interval.as_secs()),
                         None => {
                             // Sender dropped — keep doing periodic scans
                             // forever. Falling out of the select! goes
@@ -109,11 +110,15 @@ async fn ssdp_sweep(timeout: &Duration, tx: &mpsc::Sender<sonor::Speaker>) {
                             return; // bridge dropped its receiver — exit
                         }
                     }
-                    Err(e) => warn!(error = %e, "SSDP discovery error"),
+                    Err(e) => {
+                        warn!(error = %e, "An SSDP answer during the speaker search could not be read as a Sonos speaker: {e}. It is skipped; the search goes on and repeats next sweep")
+                    }
                 }
             }
         }
-        Err(e) => warn!(error = %e, "Failed to start SSDP discovery"),
+        Err(e) => {
+            warn!(error = %e, "Could not send the SSDP search for speakers (multicast on this network): {e}. No speakers are found by SSDP this sweep; manual_hosts are still tried and SSDP is tried again next sweep")
+        }
     }
 }
 
@@ -150,7 +155,7 @@ async fn probe_manual_hosts(timeout: &Duration, manual_hosts: &[String]) -> Vec<
         let Some((addr, port)) = parse_manual_host(host) else {
             warn!(
                 host,
-                "Invalid manual host (want a.b.c.d or a.b.c.d:port); skipping"
+                "manual_hosts entry {host:?} is not an address (want a.b.c.d or a.b.c.d:port), so it is skipped; fix it in Settings"
             );
             return None;
         };
@@ -158,7 +163,7 @@ async fn probe_manual_hosts(timeout: &Duration, manual_hosts: &[String]) -> Vec<
             Ok(Ok(Some(speaker))) => {
                 // Once a minute, every sweep: worth saying the first time.
                 if first_time(host, true) {
-                    info!(host, "Manual host speaker found");
+                    info!(host, "Found a Sonos speaker at manual host {host}");
                 } else {
                     debug!(host, "Manual host speaker found");
                 }
@@ -173,7 +178,7 @@ async fn probe_manual_hosts(timeout: &Duration, manual_hosts: &[String]) -> Vec<
             // is offline.
             Ok(Err(e)) => {
                 if first_time(host, false) {
-                    warn!(host, error = %e, "Manual host probe failed");
+                    warn!(host, error = %e, "Manual host {host} did not give its Sonos description: {e}. It is tried again every sweep; this is said once until it answers");
                 } else {
                     debug!(host, error = %e, "Manual host probe failed again");
                 }
@@ -184,7 +189,8 @@ async fn probe_manual_hosts(timeout: &Duration, manual_hosts: &[String]) -> Vec<
                     warn!(
                         host,
                         timeout_secs = timeout.as_secs(),
-                        "Manual host did not answer within the discovery timeout"
+                        "Manual host {host} did not answer within the {} s discovery timeout (asleep, off or unreachable). It is tried again every sweep; this is said once until it answers",
+                        timeout.as_secs()
                     );
                 } else {
                     debug!(host, "Manual host still not answering");

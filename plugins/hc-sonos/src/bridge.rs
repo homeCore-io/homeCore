@@ -403,7 +403,8 @@ impl Bridge {
 
         info!(
             known = self.roster.speakers.len(),
-            "Bridge event loop running (GENA mode)"
+            "Sonos bridge running: {} speaker(s) remembered from before; waiting for discovery, speaker events and homeCore commands",
+            self.roster.speakers.len()
         );
         loop {
             tokio::select! {
@@ -412,7 +413,7 @@ impl Bridge {
 
                 cmd = homecore_rx.recv() => match cmd {
                     Some((hc_id, payload)) => self.handle_command(hc_id, payload).await,
-                    None => { info!("homeCore channel closed"); return; }
+                    None => { info!("The command channel from homeCore closed, so the bridge stops and the plugin exits"); return; }
                 },
 
                 Some((uuid, event)) = event_rx.recv() =>
@@ -532,7 +533,7 @@ impl Bridge {
         };
         if let Some((hc_id, json)) = out {
             if let Err(e) = self.publisher.publish_state(&hc_id, &json).await {
-                warn!(hc_id, error = %e, "Failed to publish state");
+                warn!(hc_id, error = %e, "Could not send speaker {hc_id}'s state to homeCore: {e}. homeCore shows its last state until the speaker's next change is sent");
             } else {
                 debug!(hc_id, "State published");
             }
@@ -575,7 +576,7 @@ impl Bridge {
                 .register_device_schema_json(&hc_id, &schema)
                 .await
             {
-                warn!(hc_id, error = %e, "Failed to publish device schema");
+                warn!(hc_id, error = %e, "Could not send speaker {hc_id}'s updated schema (its list of speakers to group with) to homeCore: {e}. It is sent again when the speaker list next changes, or on Rediscover speakers");
             }
         }
     }
@@ -615,7 +616,7 @@ impl Bridge {
             .register_device_detailed(&hc_id, &name, Some("media_player"), None, None, Some(&hw))
             .await
         {
-            warn!(hc_id = %hc_id, error = %e, "Failed to register device");
+            warn!(hc_id = %hc_id, error = %e, "Could not register speaker {name} ({hc_id}) with homeCore: {e}. It is registered again when it moves address, is renamed, or on Rediscover speakers");
         }
         let schema = crate::actions::device_schema_json(caps, &pairs);
         if let Err(e) = self
@@ -623,16 +624,16 @@ impl Bridge {
             .register_device_schema_json(&hc_id, &schema)
             .await
         {
-            warn!(hc_id, error = %e, "Failed to publish device schema");
+            warn!(hc_id, error = %e, "Could not send speaker {name} ({hc_id})'s schema to homeCore: {e}. It is sent again when it moves address, is renamed, or on Rediscover speakers");
         }
         if let Some(e) = self.state.write().await.speakers.get_mut(uuid) {
             e.schema = Some(schema);
         }
         if let Err(e) = self.publisher.subscribe_commands(&hc_id).await {
-            warn!(hc_id, error = %e, "Failed to subscribe to commands");
+            warn!(hc_id, error = %e, "Could not subscribe to homeCore commands for speaker {name} ({hc_id}): {e}. Commands to it are not heard until it is registered again (on Rediscover speakers)");
         }
         if let Err(e) = self.publisher.publish_availability(&hc_id, available).await {
-            warn!(hc_id, error = %e, "Failed to publish availability");
+            warn!(hc_id, error = %e, "Could not send speaker {name} ({hc_id})'s availability to homeCore: {e}. homeCore may show it online or offline wrongly until its availability next changes");
         }
         self.declared_at.insert(uuid.to_string(), Instant::now());
     }
@@ -646,7 +647,8 @@ impl Bridge {
                 warn!(
                     path = %self.roster_path.display(),
                     error = format!("{e:#}"),
-                    "Could not save the speaker roster; trying again in a minute"
+                    "Could not save the speaker roster {}: {e:#}. Speakers found since are not remembered across a restart yet; trying again in a minute",
+                    self.roster_path.display()
                 );
                 self.roster_unsaved = true;
             }
@@ -661,7 +663,7 @@ impl Bridge {
             None => match within(speaker.uuid()).await {
                 Ok(u) => u,
                 Err(e) => {
-                    warn!(error = %e, "Could not get UUID; skipping");
+                    warn!(host_port = %speaker_host_port(&speaker), error = %e, "A speaker found at {} would not give its UUID within {} s: {e}. It is skipped this sweep and tried again on the next", speaker_host_port(&speaker), SPEAKER_TIMEOUT.as_secs());
                     return;
                 }
             },
@@ -696,7 +698,7 @@ impl Bridge {
             if moved {
                 // DHCP gave it a new address: same speaker (same UUID), same
                 // device id. Its subscriptions point at the old address.
-                info!(hc_id, host_port, "Speaker moved to a new address");
+                info!(hc_id, host_port, "Speaker {name} ({hc_id}) is now at {host_port} (a new address, probably from DHCP); following it there");
                 if subs_moved {
                     self.resubscribe(&uuid).await;
                 }
@@ -751,7 +753,7 @@ impl Bridge {
             None => match within(speaker.name()).await {
                 Ok(n) => n,
                 Err(e) => {
-                    warn!(uuid, error = %e, "Could not get room name; skipping");
+                    warn!(uuid, host_port, error = %e, "New speaker {uuid} at {host_port} would not give its room name within {} s: {e}. It is not added this sweep and tried again on the next", SPEAKER_TIMEOUT.as_secs());
                     return;
                 }
             },
@@ -770,13 +772,14 @@ impl Bridge {
         let Some(hc_id) = new_id(&self.publisher, &uuid) else {
             warn!(
                 uuid,
-                "No device id can be made from this speaker's UUID; skipping"
+                host_port,
+                "Speaker {room_name} at {host_port} has a UUID ({uuid}) from which no homeCore device id can be made, so it is not added"
             );
             return;
         };
         let caps = speaker::Caps::of(&speaker);
 
-        info!(uuid, hc_id, room_name, "Registering Sonos speaker");
+        info!(uuid, hc_id, room_name, host_port, "Found Sonos speaker {room_name} at {host_port}; registering it with homeCore as {hc_id}");
         {
             let mut st = self.state.write().await;
             st.uuid_to_room.insert(uuid.clone(), room_name.clone());
@@ -818,7 +821,9 @@ impl Bridge {
         // Initial state poll so homeCore has state before the first GENA event.
         match within(speaker::poll(&speaker, caps)).await {
             Ok(s) => self.keep_polled(&uuid, s).await,
-            Err(e) => warn!(hc_id, error = %e, "Initial poll failed"),
+            Err(e) => {
+                warn!(hc_id, error = %e, "Could not read new speaker {hc_id}'s state after registering it: {e}. It fills in with the next event or the next heartbeat poll (within {HEARTBEAT_SECS} s)")
+            }
         }
         self.resubscribe(&uuid).await;
 
@@ -1021,9 +1026,9 @@ impl Bridge {
                         })
                     };
                     if let Some(hc_id) = went {
-                        warn!(hc_id, error = %e, "Speaker not answering — marked offline; it stays registered");
+                        warn!(hc_id, error = %e, "Speaker {hc_id} missed {MISSES_TO_OFFLINE} heartbeat polls in a row (last: {e}); marked offline. It stays registered and comes back online when it answers");
                         if let Err(e) = self.publisher.publish_availability(&hc_id, false).await {
-                            warn!(hc_id, error = %e, "Failed to publish availability");
+                            warn!(hc_id, error = %e, "Could not tell homeCore that speaker {hc_id} is offline: {e}. homeCore may still show it online");
                         }
                         topology_moved = true;
                     } else {
@@ -1047,9 +1052,12 @@ impl Bridge {
             st.speakers.get(uuid).map(|e| e.hc_id.clone())
         };
         let Some(hc_id) = hc_id else { return };
-        info!(hc_id, "Speaker answering again — online");
+        info!(
+            hc_id,
+            "Speaker {hc_id} is answering again: marked online, subscribing to its events afresh"
+        );
         if let Err(e) = self.publisher.publish_availability(&hc_id, true).await {
-            warn!(hc_id, error = %e, "Failed to publish availability");
+            warn!(hc_id, error = %e, "Could not tell homeCore that speaker {hc_id} is online again: {e}. homeCore may still show it offline");
         }
         self.resubscribe(uuid).await;
         self.apply_catalog(uuid).await;
@@ -1072,7 +1080,7 @@ impl Bridge {
             .map(|(_, k)| k.hc_id.clone())
             .collect();
         for hc_id in absent {
-            info!(hc_id, "Known speaker not found since starting — offline");
+            info!(hc_id, "Speaker {hc_id}, remembered from before, has not been found since the plugin started; marked offline (it stays registered)");
             let name = self
                 .roster
                 .speakers
@@ -1082,7 +1090,7 @@ impl Bridge {
                 .unwrap_or_else(|| hc_id.clone());
             self.not_answering.failed(&hc_id, name);
             if let Err(e) = self.publisher.publish_availability(&hc_id, false).await {
-                warn!(hc_id, error = %e, "Failed to publish availability");
+                warn!(hc_id, error = %e, "Could not tell homeCore that speaker {hc_id} is offline: {e}. homeCore may still show its last availability");
             }
         }
     }
@@ -1179,7 +1187,7 @@ impl Bridge {
         let topo = match futures::future::select_ok(asks).await {
             Ok((t, _)) => t,
             Err(e) => {
-                warn!(error = %e, "The topology could not be read from any speaker");
+                warn!(error = %e, "Could not read the Sonos groups (zone topology) from any available speaker: {e}. Groups and names shown may be out of date; read again in {ZONE_POLL_SECS} s or when a speaker comes or goes");
                 return;
             }
         };
@@ -1221,7 +1229,9 @@ impl Bridge {
                             hc_id = entry.hc_id,
                             from = entry.room_name,
                             to = m.name,
-                            "Speaker renamed in Sonos"
+                            "Speaker {} was renamed to {} in the Sonos app; renaming it in homeCore",
+                            entry.room_name,
+                            m.name
                         );
                         room_moves.push((uuid.clone(), entry.room_name.clone(), m.name.clone()));
                         entry.room_name = m.name.clone();
@@ -1255,9 +1265,9 @@ impl Bridge {
         self.topology = Some(topo);
 
         for hc_id in bonded {
-            warn!(hc_id, "Now part of another speaker (paired or bonded) — offline; forget it if it stays that way");
+            warn!(hc_id, "Speaker {hc_id} is now part of another speaker (a stereo pair or home-theatre set), so it is marked offline. Forget it if it stays that way");
             if let Err(e) = self.publisher.publish_availability(&hc_id, false).await {
-                warn!(hc_id, error = %e, "Failed to publish availability");
+                warn!(hc_id, error = %e, "Could not tell homeCore that speaker {hc_id} is offline: {e}. homeCore may still show it online");
             }
         }
         if !renamed.is_empty() {
@@ -1386,7 +1396,7 @@ impl Bridge {
             return true;
         }
         if self.catalog.is_none() {
-            warn!("Favourites and playlists could not be read from any speaker");
+            warn!("Could not read the Sonos favourites and playlists from any available speaker (none answered in time, or none is available). The lists stay empty; read again in {CONTENT_POLL_SECS} s");
         }
         false
     }
@@ -1546,13 +1556,13 @@ impl Bridge {
         self.declared_at.remove(&uuid);
         self.roster.speakers.remove(&uuid);
         self.save_roster().await;
-        info!(device_id, "Speaker forgotten on request");
+        info!(device_id, "Forgot speaker {device_id} as asked: it is dropped from the roster and unregistered from homeCore");
         if let Err(e) = self
             .publisher
             .unregister_device(self.publisher.plugin_id(), device_id)
             .await
         {
-            warn!(device_id, error = %e, "Failed to unregister the forgotten speaker");
+            warn!(device_id, error = %e, "Forgot speaker {device_id}, but could not unregister it from homeCore: {e}. Remove it from homeCore's device list by hand");
         }
         self.republish_schemas().await;
         self.update_status().await;
@@ -1570,7 +1580,7 @@ impl Bridge {
         let done = self.done_tx.clone();
         tokio::spawn(async move {
             let result = grouping::apply(&state, &leader, &members).await;
-            info!(leader, ?members, result = %result, "Group made");
+            info!(leader, ?members, result = %result, "Grouping speakers {members:?} under {leader} finished: {result}. Reading the groups again to show it");
             let (done_tx, done_rx) = oneshot::channel();
             if refresh.send(Some(done_tx)).await.is_ok() {
                 let _ = tokio::time::timeout(Duration::from_secs(10), done_rx).await;
@@ -1753,7 +1763,7 @@ impl Bridge {
     /// `plugin_command_result` event.
     async fn report(&mut self, hc_id: &str, operation: &str, result: Result<(), String>) {
         if let Err(e) = &result {
-            warn!(hc_id, operation, error = %e, "Command failed");
+            warn!(hc_id, operation, error = %e, "Command {operation} to speaker {hc_id} failed: {e}. Shown on the speaker as its last command error and sent to homeCore as the command's result");
         }
         let uuid = self.hc_to_uuid.get(hc_id).cloned();
         if let Some(uuid) = &uuid {

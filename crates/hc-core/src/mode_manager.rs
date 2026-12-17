@@ -186,7 +186,10 @@ pub fn load_modes(path: &Path) -> Result<Vec<ModeConfig>> {
                 mode_id = %m.id,
                 path = %path.display(),
                 expected = %crate::core_ids::expected(MODE_PREFIX),
-                "Mode left out: its id is not a mode id"
+                "Mode {} in {} left out: its id is not a mode id (expected {}); it stays in the file and is not run. Rename it there",
+                m.id,
+                path.display(),
+                crate::core_ids::expected(MODE_PREFIX)
             );
         }
         ok
@@ -227,7 +230,7 @@ pub fn ensure_default_modes(path: &Path) -> Result<()> {
     }
     if changed {
         write_modes(path, &modes)?;
-        info!(path = %path.display(), "Ensured built-in solar modes in modes.toml");
+        info!(path = %path.display(), "Added the built-in day and night solar modes to {}, because one or both were missing", path.display());
     }
     Ok(())
 }
@@ -364,7 +367,7 @@ impl ModeWatcher {
             }
         })?;
         watcher.watch(&parent, RecursiveMode::NonRecursive)?;
-        info!(dir = %parent.display(), "Mode hot-reload watcher active");
+        info!(dir = %parent.display(), "Watching {} for changes to modes.toml; edits there are loaded without a restart", parent.display());
         Ok(Self { _watcher: watcher })
     }
 }
@@ -428,13 +431,13 @@ impl ModeManager {
 
     pub async fn start(self) {
         if let Err(e) = ensure_default_modes(&self.modes_path) {
-            warn!(error = %e, "ModeManager: failed to ensure default modes");
+            warn!(path = %self.modes_path.display(), error = %e, "Could not add the built-in day and night modes to {}: {e}. homeCore goes on with the modes the file already has", self.modes_path.display());
         }
 
         let mut modes = match load_modes(&self.modes_path) {
             Ok(m) => m,
             Err(e) => {
-                warn!(error = %e, "ModeManager: failed to load modes; using empty set");
+                warn!(path = %self.modes_path.display(), error = %e, "Could not load modes from {}: {e}. homeCore starts with no modes; fix the file and it is loaded again when saved", self.modes_path.display());
                 vec![]
             }
         };
@@ -455,7 +458,8 @@ impl ModeManager {
         if self.startup_delay_secs > 0 {
             info!(
                 secs = self.startup_delay_secs,
-                "ModeManager: waiting for plugins to initialise"
+                "Modes wait {} s for plugins to connect before setting their starting state, so commands they trigger are not lost; mode commands sent meanwhile are kept and carried out after",
+                self.startup_delay_secs
             );
             let wait = tokio::time::sleep(Duration::from_secs(self.startup_delay_secs));
             tokio::pin!(wait);
@@ -470,7 +474,7 @@ impl ModeManager {
                         }
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                            warn!("ModeManager lagged by {n} events while starting; mode commands in them are lost");
+                            warn!("Mode manager fell behind the event bus by {n} events while starting; any mode commands among them are lost and must be sent again");
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                     },
@@ -486,10 +490,15 @@ impl ModeManager {
 
         let (reload_tx, mut reload_rx) = mpsc::channel::<()>(4);
         let _watcher = ModeWatcher::start(self.modes_path.clone(), reload_tx)
-            .map_err(|e| warn!(error = %e, "ModeManager: watcher failed to start"))
+            .map_err(|e| warn!(path = %self.modes_path.display(), error = %e, "Could not watch {} for changes: {e}. Edits to it take effect only after homeCore restarts", self.modes_path.display()))
             .ok();
 
-        info!("ModeManager started");
+        info!(
+            modes = modes.len(),
+            "Mode manager started with {} modes from {}",
+            modes.len(),
+            self.modes_path.display()
+        );
 
         loop {
             let (sleep_dur, next_transition) = self.compute_sleep(&modes);
@@ -520,7 +529,7 @@ impl ModeManager {
                             self.handle_reload(&modes, &new_modes).await;
                             modes = new_modes;
                         }
-                        Err(e) => warn!(error = %e, "ModeManager: reload parse error — keeping existing"),
+                        Err(e) => warn!(path = %self.modes_path.display(), error = %e, "{} changed but could not be read: {e}. homeCore keeps the modes it had; fix the file and save it again", self.modes_path.display()),
                     }
                     self.report_problems();
                 }
@@ -535,7 +544,7 @@ impl ModeManager {
                         }
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                            warn!("ModeManager lagged by {n} events");
+                            warn!("Mode manager fell behind the event bus by {n} events; any mode commands among them are lost and must be sent again");
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
@@ -594,7 +603,12 @@ impl ModeManager {
 
     async fn flip_mode(&self, mode_id: &str, new_on: bool, modes: &[ModeConfig]) {
         if let Some(mode) = modes.iter().find(|m| m.id == mode_id) {
-            info!(mode_id, on = new_on, "ModeManager: solar transition");
+            info!(
+                mode_id,
+                on = new_on,
+                "Mode {mode_id} turns {} at its sun time",
+                if new_on { "on" } else { "off" }
+            );
             let _ = self.write_mode_state(mode, new_on, None).await;
         }
     }
@@ -671,7 +685,7 @@ impl ModeManager {
         dev.last_change = Some(change.clone());
 
         if let Err(e) = crate::glue::upsert_device_with_schema(&self.state, &dev).await {
-            warn!(device_id = %mode.id, error = %e, "ModeManager: failed to persist device state");
+            warn!(device_id = %mode.id, error = %e, "Could not save the state of mode {}: {e}. The change is not applied and the command fails", mode.id);
             return Err(CmdFailure::internal(format!(
                 "could not save the mode's state: {e}"
             )));
@@ -777,7 +791,12 @@ impl ModeManager {
                     "a manual mode takes {\"command\": \"on\" | \"off\" | \"toggle\"} or {\"on\": true | false}",
                 ));
             };
-            info!(mode_id, on, "ModeManager: manual mode command");
+            info!(
+                mode_id,
+                on,
+                "Mode {mode_id} turned {} by a command",
+                if on { "on" } else { "off" }
+            );
             let mode_cfg = modes[mode_idx].clone();
             let change = extract_change_from_command_payload(cmd).unwrap_or_default();
             return self.write_mode_state(&mode_cfg, on, Some(change)).await;
@@ -804,7 +823,9 @@ impl ModeManager {
             mode_id,
             on_off = mode.on_offset_minutes,
             off_off = mode.off_offset_minutes,
-            "ModeManager: offset updated"
+            "Mode {mode_id} sun offsets changed by a command: on {} min, off {} min; saving them to modes.toml",
+            mode.on_offset_minutes,
+            mode.off_offset_minutes
         );
         // Write back to modes.toml — watcher will reload and reschedule.
         // Only this mode's entry: `modes` holds the valid ones alone.
@@ -841,10 +862,10 @@ impl ModeManager {
         // Deleted modes → remove device from state store.
         for old_mode in old {
             if !new.iter().any(|m| m.id == old_mode.id) {
-                info!(mode_id = %old_mode.id, "ModeManager: mode removed");
+                info!(mode_id = %old_mode.id, "Mode {} is no longer in modes.toml; removing its device", old_mode.id);
                 if let Err(e) = self.state.delete_device(&old_mode.id).await {
                     warn!(mode_id = %old_mode.id, error = %e,
-                        "ModeManager: failed to delete removed mode device");
+                        "Could not remove the device of deleted mode {}: {e}. It stays until removed by hand", old_mode.id);
                 }
             }
         }

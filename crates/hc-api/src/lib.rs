@@ -707,7 +707,11 @@ pub fn spawn_plugin_registry_listener(
                 }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!(missed = n, "Plugin capabilities: fell behind the event bus and missed events; a plugin's capabilities may be out of date until it announces them again");
+                    tracing::warn!(
+                        missed = n,
+                        "Plugin capabilities: fell behind the event bus and missed {n} events; a \
+                         plugin's capabilities may be out of date until it announces them again"
+                    );
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
@@ -759,18 +763,33 @@ pub fn spawn_plugin_state_listener(raw_bus: EventBus, store: StateStore, publish
                     match ingest_plugin_state_set(&store, &topic, &payload).await {
                         Ok(Some((out_topic, bytes))) => {
                             if let Err(e) = publish.publish_retained(&out_topic, bytes).await {
-                                warn!(topic = %out_topic, error = %e, "Failed to re-publish plugin state");
+                                warn!(
+                                    topic = %out_topic,
+                                    error = %e,
+                                    "Saved a plugin's learned state but could not publish it \
+                                     back to {out_topic}: {e}. The plugin gets the saved state \
+                                     at its next start"
+                                );
                             }
                         }
                         Ok(None) => {}
                         Err(e) => {
-                            warn!(topic = %topic, error = %e, "Failed to ingest plugin state/set")
+                            warn!(
+                                topic = %topic,
+                                error = %format!("{e:#}"),
+                                "Could not save the learned state a plugin sent on {topic}: \
+                                 {e:#}. That write is dropped; the plugin keeps what it had"
+                            )
                         }
                     }
                 }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!(missed = n, "Plugin state/set: fell behind the event bus and missed messages; plugin state writes in them were lost");
+                    tracing::warn!(
+                        missed = n,
+                        "Plugin state/set: fell behind the event bus and missed {n} messages; \
+                         plugin learned-state writes among them were not saved"
+                    );
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
@@ -911,7 +930,11 @@ impl AppState {
                     match rx.recv().await {
                         Ok(event) => log.push(&event),
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                            tracing::warn!("Event log subscriber lagged by {n} events");
+                            tracing::warn!(
+                                missed = n,
+                                "Recent events log: fell behind the event bus and missed {n} \
+                                 events; they are not in the list of recent events"
+                            );
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
@@ -1007,7 +1030,12 @@ impl AppState {
                         }
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                            tracing::warn!(missed = n, "Streams: fell behind the event bus and missed events; a plugin going offline may not have ended its streams");
+                            tracing::warn!(
+                                missed = n,
+                                "Streams: fell behind the event bus and missed {n} events; a \
+                                 plugin that went offline among them has its command streams \
+                                 left open until they time out"
+                            );
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
@@ -1101,7 +1129,12 @@ impl AppState {
                     m.extend(list);
                 }
             }
-            Err(e) => tracing::warn!(error = %e, "Could not read ended sessions"),
+            Err(e) => tracing::warn!(
+                error = %e,
+                "Could not read the sessions ended before this start: {e}. Access tokens of \
+                 sessions signed out in the last {} hours work again until they expire",
+                self.jwt.expiry_hours()
+            ),
         }
     }
 
@@ -1832,7 +1865,7 @@ pub async fn serve(
     admin_uds: Option<AdminUdsConfig>,
 ) -> Result<()> {
     let addr = format!("{host}:{port}");
-    info!(%addr, "homeCore API server starting");
+    info!(%addr, "Starting homeCore's API server on {addr}");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     let mut shutdown_timeout = shutdown.clone();
     let signal = async move {
@@ -1844,7 +1877,10 @@ pub async fn serve(
                 break;
             }
         }
-        info!("API server: shutdown signal received — draining connections");
+        info!(
+            "Stopping homeCore's API server: homeCore is shutting down. Open requests get up to \
+             {drain_timeout_secs} s to finish"
+        );
     };
 
     // Build the router once, then clone it for each listener. The Router
@@ -1859,14 +1895,21 @@ pub async fn serve(
                 let app_for_uds = app.clone();
                 tokio::spawn(async move {
                     if let Err(e) = admin_uds::serve(uds_listener, app_for_uds).await {
-                        warn!(error = %e, "Admin UDS listener exited with error");
+                        warn!(
+                            error = %e,
+                            "The admin socket stopped taking requests: {e}. Local admin tools on the \
+                             socket can't reach homeCore until it restarts"
+                        );
                     }
                 });
             }
             Err(e) => {
                 warn!(
                     error = %e,
-                    "Failed to bind admin UDS — continuing without it"
+                    "Could not open the admin socket {} ({e}); homeCore runs without it, so \
+                     local admin tools on it can't reach homeCore. Check [auth.admin_uds] and the \
+                     folder's permissions",
+                    uds_cfg.path.display()
                 );
             }
         }
@@ -1903,7 +1946,8 @@ pub async fn serve(
                             Err(_) => {
                                 warn!(
                                     drain_timeout_secs,
-                                    "API server graceful shutdown timed out — aborting remaining connections"
+                                    "homeCore's API server: requests still open after \
+                                     {drain_timeout_secs} s of shutting down were cut off"
                                 );
                                 server.abort();
                                 let _ = server.await;
@@ -1954,7 +1998,10 @@ async fn prepare_uds(cfg: &AdminUdsConfig) -> Result<tokio::net::UnixListener> {
         path = %cfg.path.display(),
         group = %cfg.group,
         mode = format!("{:o}", cfg.mode),
-        "Admin UDS listener bound"
+        "Admin socket open at {} (group {}, mode {:o})",
+        cfg.path.display(),
+        cfg.group,
+        cfg.mode
     );
     Ok(listener)
 }

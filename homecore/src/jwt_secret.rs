@@ -44,8 +44,10 @@ pub fn default_secret_path(state_db_path: &Path) -> PathBuf {
 pub fn load_or_create(inline_secret: Option<&str>, file_path: &Path) -> Result<Vec<u8>> {
     if let Some(s) = inline_secret {
         tracing::warn!(
-            "[auth].jwt_secret is set inline in config. This is deprecated — \
-             remove it to let the core manage jwt_secret_file automatically."
+            "Using [auth] jwt_secret, set inline in homecore.toml, to sign sign-in tokens. \
+             Setting it there is deprecated: remove it and homeCore keeps the secret in {} \
+             itself (removing it signs everyone out once)",
+            file_path.display()
         );
         return Ok(s.as_bytes().to_vec());
     }
@@ -103,7 +105,9 @@ fn create(file_path: &Path) -> Result<Vec<u8>> {
 
     tracing::info!(
         path = %file_path.display(),
-        "Generated and persisted new JWT signing secret (0600)"
+        "Made a new secret for signing sign-in tokens and saved it to {} (mode 0600), as there \
+         was none yet",
+        file_path.display()
     );
     Ok(bytes)
 }

@@ -140,10 +140,18 @@ fn kept_list(dir: &Path) -> Vec<(String, u64, chrono::DateTime<Utc>)> {
 /// is now, not as of the last flush.
 async fn flush_for_backup(store: &hc_state::StateStore) {
     if let Err(e) = store.flush_devices().await {
-        warn!(error = %e, "could not save device state before a backup");
+        warn!(
+            error = %e,
+            "Could not save device state to disk before a backup ({e}); the backup has device \
+             state as of the last save"
+        );
     }
     if let Err(e) = store.flush_seen().await {
-        warn!(error = %e, "could not save when devices were last heard before a backup");
+        warn!(
+            error = %e,
+            "Could not save when devices were last heard to disk before a backup ({e}); the \
+             backup has those times as of the last save"
+        );
     }
 }
 
@@ -187,7 +195,14 @@ fn make_kept(paths: &BackupPaths, kept: &KeptBackups) -> anyhow::Result<(String,
         .skip(kept.keep.max(1) as usize)
     {
         if let Err(e) = std::fs::remove_file(kept.dir.join(&old)) {
-            warn!(file = %old, error = %e, "Could not remove an old backup");
+            warn!(
+                file = %old,
+                error = %e,
+                "Could not remove old backup {old} from {} ({e}); it is past the {} backups kept. \
+                 Remove it by hand to free the space",
+                kept.dir.display(),
+                kept.keep.max(1)
+            );
         }
     }
     Ok((name, bytes))
@@ -222,7 +237,14 @@ pub fn spawn_schedule(state: AppState) {
             let (p, k) = (paths.clone(), kept.clone());
             match tokio::task::spawn_blocking(move || make_kept(&p, &k)).await {
                 Ok(Ok((name, bytes))) => {
-                    info!(file = %name, bytes, "Scheduled backup made");
+                    info!(
+                        file = %name,
+                        bytes,
+                        "Made scheduled backup {name} ({bytes} bytes) in {}, as set to every {} \
+                         hours",
+                        kept.dir.display(),
+                        kept.every_hours
+                    );
                     let mut e = hc_state::AuditEntry::success(
                         hc_state::AuditActorType::System,
                         None,
@@ -234,11 +256,20 @@ pub fn spawn_schedule(state: AppState) {
                     audit::emit(&state, e).await;
                 }
                 Ok(Err(e)) => {
-                    warn!(error = %e, "Scheduled backup failed; trying again in an hour");
+                    warn!(
+                        error = %format!("{e:#}"),
+                        "Scheduled backup into {} failed: {e:#}. Trying again in an hour",
+                        kept.dir.display()
+                    );
                     tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
                 }
                 Err(e) => {
-                    warn!(error = %e, "Scheduled backup task panicked");
+                    warn!(
+                        error = %e,
+                        "Scheduled backup into {} failed: its task panicked ({e}). Trying again \
+                         in an hour",
+                        kept.dir.display()
+                    );
                     tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
                 }
             }
@@ -316,7 +347,12 @@ pub async fn download_kept_handler(
         )
             .into_response(),
         Err(e) => {
-            warn!(file = %name, error = %e, "Could not open a kept backup");
+            warn!(
+                file = %name,
+                error = %e,
+                "Could not open kept backup {name} in {} for download ({e}); the request got 500",
+                kept.dir.display()
+            );
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("could not read {name}: {e}") })),
@@ -364,7 +400,12 @@ fn file_body(mut file: std::fs::File, what: String) -> axum::body::Body {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => {
-                    warn!(file = %what, error = %e, "Reading a backup for download failed");
+                    warn!(
+                        file = %what,
+                        error = %e,
+                        "Reading backup {what} failed partway through its download ({e}); the \
+                         download was cut off, so the client should try again"
+                    );
                     let _ = tx.blocking_send(Err(e));
                     break;
                 }
@@ -437,7 +478,12 @@ pub async fn backup_handler(State(state): State<AppState>, AuthUser(claims): Aut
             zip_download(file, len, &filename)
         }
         Ok(Err(e)) => {
-            warn!(error = %e, "Backup creation failed");
+            warn!(
+                error = %format!("{e:#}"),
+                user = %claims.sub,
+                "Backup {filename} asked for by {} failed: {e:#}. The request got 500",
+                claims.sub
+            );
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("backup failed: {e}") })),
@@ -445,7 +491,13 @@ pub async fn backup_handler(State(state): State<AppState>, AuthUser(claims): Aut
                 .into_response()
         }
         Err(e) => {
-            warn!(error = %e, "Backup task panicked");
+            warn!(
+                error = %e,
+                user = %claims.sub,
+                "Backup {filename} asked for by {} failed: its task panicked ({e}). The \
+                 request got 500",
+                claims.sub
+            );
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": "backup task panicked" })),
@@ -589,7 +641,12 @@ fn add_history<W: Write + Seek>(
     let result = match &taken {
         Ok(()) => add_file(zip, &snap, "history.db", opts),
         Err(e) => {
-            warn!(error = %e, "history snapshot failed; copying the file as it is");
+            warn!(
+                error = %format!("{e:#}"),
+                "Could not take a consistent snapshot of {} for the backup ({e:#}); copying the \
+                 file as it is, so the backup's history may miss the latest writes",
+                path.display()
+            );
             add_file(zip, path, "history.db", opts)
         }
     };
@@ -636,7 +693,12 @@ fn add_file_opt<W: Write + Seek>(
             // Optional file absent — skip silently
         }
         Err(e) => {
-            warn!(path = %path.display(), error = %e, "Could not read optional backup file");
+            warn!(
+                path = %path.display(),
+                error = %e,
+                "Could not read {} for the backup ({e}); the backup is made without it",
+                path.display()
+            );
         }
     }
     Ok(())
@@ -667,8 +729,13 @@ impl Drop for UploadFile {
         match std::fs::remove_file(&self.0) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => warn!(path = %self.0.display(), error = %e,
-                "Could not remove an uploaded restore archive's temporary file"),
+            Err(e) => warn!(
+                path = %self.0.display(),
+                error = %e,
+                "Could not remove {}, the temporary file of an uploaded restore archive ({e}); \
+                 remove it by hand to free the space",
+                self.0.display()
+            ),
         }
     }
 }
@@ -699,7 +766,13 @@ async fn receive_upload(
         Box::new((code, Json(json!({ "error": msg }))).into_response())
     };
     if let Err(e) = tokio::fs::create_dir_all(dir).await {
-        warn!(path = %dir.display(), error = %e, "Could not make the folder for a restore upload");
+        warn!(
+            path = %dir.display(),
+            error = %e,
+            "Could not make folder {} to receive an uploaded restore archive ({e}); the \
+             upload was refused with 500",
+            dir.display()
+        );
         return Err(fail(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("could not make {}: {e}", dir.display()),
@@ -709,7 +782,13 @@ async fn receive_upload(
     let mut file = match tokio::fs::File::create(&tmp.0).await {
         Ok(f) => f,
         Err(e) => {
-            warn!(path = %tmp.0.display(), error = %e, "Could not write a restore upload");
+            warn!(
+                path = %tmp.0.display(),
+                error = %e,
+                "Could not create {} to receive an uploaded restore archive ({e}); the upload \
+                 was refused with 500",
+                tmp.0.display()
+            );
             return Err(fail(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("could not write {}: {e}", tmp.0.display()),
@@ -722,7 +801,11 @@ async fn receive_upload(
         let chunk = match chunk {
             Ok(c) => c,
             Err(e) => {
-                warn!(error = %e, "A restore upload was cut off");
+                warn!(
+                    error = %e,
+                    "An uploaded restore archive was cut off after {len} bytes ({e}); it was \
+                     dropped and the upload refused with 400. Upload it again"
+                );
                 return Err(fail(
                     StatusCode::BAD_REQUEST,
                     format!("the upload was cut off: {e}"),
@@ -741,7 +824,13 @@ async fn receive_upload(
             ));
         }
         if let Err(e) = file.write_all(&chunk).await {
-            warn!(path = %tmp.0.display(), error = %e, "Could not write a restore upload");
+            warn!(
+                path = %tmp.0.display(),
+                error = %e,
+                "Could not write an uploaded restore archive to {} ({e}); the upload was \
+                 refused with 500. Check the disk has room",
+                tmp.0.display()
+            );
             return Err(fail(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("could not write {}: {e}", tmp.0.display()),
@@ -749,7 +838,13 @@ async fn receive_upload(
         }
     }
     if let Err(e) = file.sync_all().await {
-        warn!(path = %tmp.0.display(), error = %e, "Could not write a restore upload");
+        warn!(
+            path = %tmp.0.display(),
+            error = %e,
+            "Could not save an uploaded restore archive to {} ({e}); the upload was refused \
+             with 500. Check the disk",
+            tmp.0.display()
+        );
         return Err(fail(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("could not write {}: {e}", tmp.0.display()),
@@ -951,7 +1046,14 @@ async fn restore_from(
                 .into_response()
         }
         Ok(Err(e)) => {
-            warn!(error = %e, "Restore refused");
+            warn!(
+                error = %format!("{e:#}"),
+                user = %claims.sub,
+                "Refused to {} restore {} for {}: {e:#}. Nothing was staged",
+                if check { "check" } else { "stage" },
+                from.as_deref().unwrap_or("from an uploaded archive"),
+                claims.sub
+            );
             (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": e.to_string() })),
@@ -959,7 +1061,13 @@ async fn restore_from(
                 .into_response()
         }
         Err(e) => {
-            warn!(error = %e, "Restore task panicked");
+            warn!(
+                error = %e,
+                user = %claims.sub,
+                "Restore {} for {} failed: its task panicked ({e}). Nothing was staged",
+                from.as_deref().unwrap_or("from an uploaded archive"),
+                claims.sub
+            );
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": "restore task panicked" })),
@@ -1082,7 +1190,12 @@ fn stage_upload(paths: &BackupPaths, upload: &Path) -> anyhow::Result<()> {
     let dest = paths.pending();
     match std::fs::rename(upload, &dest) {
         Ok(()) => {
-            info!(path = %dest.display(), "Restore staged for the next start");
+            info!(
+                path = %dest.display(),
+                "Staged an uploaded restore archive at {}; homeCore puts it in place when it \
+                 next starts",
+                dest.display()
+            );
             Ok(())
         }
         Err(_) => stage_file(paths, upload),
@@ -1103,7 +1216,13 @@ fn stage_file(paths: &BackupPaths, src: &Path) -> anyhow::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     copied?;
-    info!(path = %dest.display(), from = %src.display(), "Restore staged for the next start");
+    info!(
+        path = %dest.display(),
+        from = %src.display(),
+        "Staged restore {} at {}; homeCore puts it in place when it next starts",
+        src.display(),
+        dest.display()
+    );
     Ok(())
 }
 
@@ -1127,7 +1246,13 @@ pub fn apply_pending(paths: &BackupPaths) -> Option<anyhow::Result<serde_json::V
     // Applied or not, it mustn't be tried again on every start.
     let applied = pending.with_file_name(APPLIED);
     if let Err(e) = std::fs::rename(&pending, &applied) {
-        warn!(error = %e, "could not set the staged restore aside");
+        warn!(
+            error = %e,
+            "Could not rename the staged restore {} to {} after using it ({e}); removed it \
+             instead so it is not applied again at the next start",
+            pending.display(),
+            applied.display()
+        );
         let _ = std::fs::remove_file(&pending);
     }
     Some(result)
@@ -1180,7 +1305,12 @@ fn extract_restore_from<R: Read + Seek>(
             }
         }
 
-        info!(file = %name_str, dest = %dest.display(), "Restored file from backup");
+        info!(
+            file = %name_str,
+            dest = %dest.display(),
+            "Restored {name_str} from the staged backup to {}",
+            dest.display()
+        );
         restored.push(name_str);
     }
 

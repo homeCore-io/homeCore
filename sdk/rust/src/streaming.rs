@@ -395,7 +395,12 @@ impl StreamContext {
             .publish(&self.stream_topic, QoS::AtLeastOnce, true, bytes)
             .await
             .map_err(|e| {
-                tracing::warn!(topic = %self.stream_topic, error = %e, "Couldn't publish a stream event");
+                tracing::warn!(
+                    topic = %self.stream_topic,
+                    error = %e,
+                    "Could not publish a progress event on stream {}: {e}. The plugin's connection to the broker is usually no longer running; whoever is watching the action will not see this step",
+                    self.stream_topic
+                );
                 anyhow!("publish stream event failed: {e}")
             })
     }
@@ -432,7 +437,11 @@ pub(crate) async fn finalize_stream(
             .publish(stream_topic, QoS::AtLeastOnce, true, bytes)
             .await
         {
-            tracing::warn!(topic = stream_topic, error = %e, "Couldn't send the stream's closing error");
+            tracing::warn!(
+                topic = stream_topic,
+                error = %e,
+                "Could not send the closing error on stream {stream_topic} after the plugin's action ended without one: {e}. The plugin's connection to the broker is usually no longer running; whoever is watching may see no end to the action"
+            );
         }
     }
 
@@ -442,7 +451,11 @@ pub(crate) async fn finalize_stream(
         .publish(stream_topic, QoS::AtLeastOnce, true, Vec::<u8>::new())
         .await
     {
-        tracing::warn!(topic = stream_topic, error = %e, "Couldn't clear the stream's retained event");
+        tracing::warn!(
+            topic = stream_topic,
+            error = %e,
+            "Could not clear the last retained event on stream {stream_topic} after the action ended: {e}. The plugin's connection to the broker is usually no longer running; a late watcher may see that old final event"
+        );
     }
 }
 

@@ -145,7 +145,8 @@ impl Sirens {
                 let ends = match host.api.one(api::siren_manual(channel, true)).await {
                     Ok(_) => None,
                     Err(e) => {
-                        warn!(device_id = %device, error = %crate::redact::redact(&e.to_string()), "manual siren refused; sounding it a few times instead");
+                        let why = crate::redact::redact(&e.to_string());
+                        warn!(device_id = %device, error = %why, "Siren {device} refused to sound until stopped: {why}. Sounding it {} times instead", self.times);
                         host.api.one(api::siren_times(channel, self.times)).await?;
                         Some(Instant::now() + self.play * self.times)
                     }
@@ -240,7 +241,8 @@ impl Sirens {
             // A timed run stops only from manual; if this fails, the stop
             // below may leave it sounding, which the log should say.
             if let Err(e) = host.api.one(api::siren_manual(channel, true)).await {
-                warn!(device, error = %e, "couldn't switch a timed siren to manual before stopping it");
+                let why = crate::redact::redact(&e.to_string());
+                warn!(device, error = %why, "Could not switch siren {device}, sounding a set number of times, to manual before stopping it: {why}. Stopping it anyway, which may leave it sounding until its times are up");
             }
         }
         host.api.one(api::siren_manual(channel, false)).await?;
@@ -263,20 +265,21 @@ impl Sirens {
             match host.api.one(api::siren_manual(channel, false)).await {
                 Ok(_) => {
                     if self.take_if(device, id) {
-                        info!(device_id = %device, secs = self.max.as_secs(), "siren stopped after its longest");
+                        info!(device_id = %device, secs = self.max.as_secs(), "Stopped siren {device}: it had sounded for its longest, {} s", self.max.as_secs());
                         self.report(device, false, None);
                     }
                     return;
                 }
                 Err(e) => {
-                    warn!(device_id = %device, error = %crate::redact::redact(&e.to_string()), attempt, "siren didn't stop");
+                    let why = crate::redact::redact(&e.to_string());
+                    warn!(device_id = %device, error = %why, attempt, "Siren {device} did not stop after sounding its longest ({} s), attempt {attempt} of {STOP_TRIES}: {why}. {}", self.max.as_secs(), if attempt < STOP_TRIES { format!("Trying again in {} s", self.retry.as_secs()) } else { "Giving up".to_string() });
                     if attempt < STOP_TRIES {
                         tokio::time::sleep(self.retry).await;
                     }
                 }
             }
         }
-        warn!(device_id = %device, "siren may still be sounding: it refused to stop");
+        warn!(device_id = %device, "Siren {device} may still be sounding: it refused to stop {STOP_TRIES} times. Stop it from the camera's app or turn the camera off");
     }
 
     /// The camera says whether its siren is sounding (pushed).
@@ -320,7 +323,8 @@ impl Sirens {
             .collect();
         for (device, host, channel) in ours {
             if let Err(e) = self.stop(&host, channel, &device, None).await {
-                warn!(device_id = %device, error = %crate::redact::redact(&e.to_string()), "siren not stopped on the way out");
+                let why = crate::redact::redact(&e.to_string());
+                warn!(device_id = %device, error = %why, "Could not stop siren {device} while the plugin stops: {why}. It may still be sounding; stop it from the camera's app");
             }
         }
     }

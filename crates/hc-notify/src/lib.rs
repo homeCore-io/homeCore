@@ -140,15 +140,19 @@ impl NotificationService {
             match cfg.provider {
                 ProviderConfig::Email(ec) => match EmailChannel::new(&ec) {
                     Ok(ch) => {
-                        info!(channel = %name, "Registered email notification channel");
+                        info!(channel = %name, "Notification channel {name} (email) is ready to send");
                         svc.register(name, ch);
                     }
                     Err(e) => {
-                        warn!(channel = %name, error = %e, "Email channel init failed — skipping");
+                        warn!(
+                            channel = %name,
+                            error = %e,
+                            "Notification channel {name} (email) was not set up: {e}. Nothing can be sent on it; fix its [[notify.channels]] settings and restart homeCore"
+                        );
                     }
                 },
                 ProviderConfig::Pushover(pc) => {
-                    info!(channel = %name, "Registered Pushover notification channel");
+                    info!(channel = %name, "Notification channel {name} (Pushover) is ready to send");
                     svc.register(name, PushoverChannel::new(pc));
                 }
                 ProviderConfig::Telegram(tc) => {
@@ -159,7 +163,7 @@ impl NotificationService {
                              and chat_id, or comment out / remove this channel from the config"
                         );
                     }
-                    info!(channel = %name, "Registered Telegram notification channel");
+                    info!(channel = %name, "Notification channel {name} (Telegram) is ready to send");
                     svc.register(name, TelegramChannel::new(tc));
                 }
             }
@@ -202,7 +206,11 @@ impl NotificationService {
             let mut last_err: Option<anyhow::Error> = None;
             for (name, ch) in &self.channels {
                 if let Err(e) = one(ch, title, message, picture).await {
-                    warn!(channel = %name, error = %e, "notify_all: channel delivery failed");
+                    warn!(
+                        channel = %name,
+                        error = %e,
+                        "Could not send the notification \"{title}\" on channel {name} while sending to every channel: {e:#}. The other channels still get it; the sender is told one failed"
+                    );
                     last_err = Some(e);
                 }
             }

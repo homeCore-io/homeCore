@@ -31,7 +31,7 @@ pub async fn run_poller(gateway_ip: String, interval_secs: u64, state: Arc<Share
         {
             Ok(r) => r,
             Err(e) => {
-                warn!(error = %e, url = %url, "Failed to poll gateway");
+                warn!(error = %e, url = %url, "Could not poll the gateway at {gateway_ip} for readings: {e}. Tried again in {interval_secs} s");
                 continue;
             }
         };
@@ -42,7 +42,7 @@ pub async fn run_poller(gateway_ip: String, interval_secs: u64, state: Arc<Share
                     // Answered, but with nothing this plugin reads: said,
                     // and not counted as a report (the silence watch then
                     // says so on the page too).
-                    warn!(url = %url, "The gateway answered the poll with no readings");
+                    warn!(url = %url, "The gateway at {gateway_ip} answered the poll with no readings this plugin knows; nothing is updated. Polled again in {interval_secs} s");
                     continue;
                 }
                 let count = updates.len();
@@ -54,7 +54,9 @@ pub async fn run_poller(gateway_ip: String, interval_secs: u64, state: Arc<Share
                 reg.process_updates(updates).await;
                 debug!(devices = count, "Polled Ecowitt gateway");
             }
-            Err(e) => warn!(error = %e, "Failed to parse gateway response"),
+            Err(e) => {
+                warn!(error = %e, url = %url, "The gateway at {gateway_ip} answered the poll with something that is not JSON: {e}. Polled again in {interval_secs} s")
+            }
         }
     }
 }

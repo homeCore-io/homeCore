@@ -241,7 +241,13 @@ pub async fn confirm(s: &Shared, node_id: u32, w: &Write) -> Result<(), String> 
             }
             tokio::time::sleep(LOOK_EVERY).await;
         }
-        info!(node_id, property = %rb.property, "No report that the write was taken; asking the device");
+        info!(
+            node_id,
+            property = %rb.property,
+            "Z-Wave node {node_id} has not reported taking the write to {} within {} s; asking it for the value directly",
+            rb.property,
+            rb.within.as_secs()
+        );
     }
     let answer = s
         .client
@@ -255,14 +261,26 @@ pub async fn confirm(s: &Shared, node_id: u32, w: &Write) -> Result<(), String> 
         )
         .await
         .map_err(|e| {
-            warn!(node_id, property = %rb.property, error = %e, "The device could not be asked whether it took a write");
+            warn!(
+                node_id,
+                property = %rb.property,
+                error = %e,
+                "Could not ask Z-Wave node {node_id} whether it took the write to {}: {e}. The command is reported failed: sent, but not confirmed",
+                rb.property
+            );
             format!("sent, but the device did not confirm it ({e})")
         })?;
     let now = answer.get("value").cloned().unwrap_or(Value::Null);
     if rb.expect.met(&now) {
         return Ok(());
     }
-    warn!(node_id, property = %rb.property, reads = %now, "The device did not take a write");
+    warn!(
+        node_id,
+        property = %rb.property,
+        reads = %now,
+        "Z-Wave node {node_id} did not take the write to {}: asked directly, it still reports {now}. The command is reported failed",
+        rb.property
+    );
     Err(format!("the device did not take it: it reports {now}"))
 }
 

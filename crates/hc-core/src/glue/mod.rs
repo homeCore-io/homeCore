@@ -264,17 +264,17 @@ impl GlueManager {
                         let _ = tx.blocking_send(());
                     }
                 })
-                .map_err(|e| warn!(error = %e, "GlueManager: watcher failed"))
+                .map_err(|e| warn!(path = %path.display(), error = %e, "Could not set up a watch for changes to {}: {e}. Edits to it take effect only after homeCore restarts", path.display()))
                 .ok()?;
             watcher
                 .watch(&parent, RecursiveMode::NonRecursive)
-                .map_err(|e| warn!(error = %e, "GlueManager: watch failed"))
+                .map_err(|e| warn!(dir = %parent.display(), error = %e, "Could not watch {} for changes to {}: {e}. Edits to it take effect only after homeCore restarts", parent.display(), path.display()))
                 .ok()?;
-            info!(dir = %parent.display(), "Glue hot-reload watcher active");
+            info!(dir = %parent.display(), "Watching {} for changes; edits there are loaded without a restart", path.display());
             Some(watcher)
         });
 
-        info!("GlueManager started");
+        info!("Helper devices started (switches, counters, numbers, selects, text, buttons, date and time, groups, thresholds, schedules): they take commands and follow their source devices from now on");
         loop {
             tokio::select! {
                 event = rx.recv() => {
@@ -286,7 +286,7 @@ impl GlueManager {
                         }
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                            warn!("GlueManager lagged by {n} events");
+                            warn!("Helper devices fell behind the event bus by {n} events; commands to helpers among those are lost and must be sent again");
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
@@ -306,7 +306,7 @@ impl GlueManager {
                         }
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                            warn!("GlueManager lagged by {n} device changes");
+                            warn!("Groups and thresholds fell behind by {n} device changes; those that depend on the missed devices update at their next change");
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
@@ -319,7 +319,7 @@ impl GlueManager {
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                     while reload_rx.try_recv().is_ok() {}
                     if let Some(ref path) = self.glue_path {
-                        info!("glue.toml changed — reloading");
+                        info!(path = %path.display(), "{} changed; loading it again", path.display());
                         let problems = config::load_and_check(path, &self.state).await;
                         if let Some(a) = &self.alerts {
                             a.set_config_problems(&config::file_name_of(path), problems);
@@ -373,7 +373,7 @@ impl GlueManager {
                     if let Err(e) =
                         group::recalculate(&self.state, &self.pub_bus, &dev.device_id).await
                     {
-                        warn!(device_id = %dev.device_id, error = %e, "Glue: group not recalculated");
+                        warn!(device_id = %dev.device_id, member = changed_device_id, error = %e, "Group {} not updated after its member {changed_device_id} changed: {e}. It shows its old counts until the next member change", dev.device_id);
                     }
                 }
             } else if crate::core_ids::is_core_kind(&dev.device_id, threshold::THRESHOLD_ID_PREFIX)
@@ -421,7 +421,7 @@ pub async fn ensure_device_schema(store: &StateStore, dev: &DeviceState) {
         return;
     };
     if let Err(e) = store.upsert_device_schema(&dev.device_id, &schema).await {
-        warn!(device_id = %dev.device_id, error = %e, "Glue schema: failed to persist");
+        warn!(device_id = %dev.device_id, error = %e, "Could not save the schema of {} while creating it: {e}. Clients guess its attributes until homeCore restarts and writes it again", dev.device_id);
     }
 }
 
@@ -465,7 +465,7 @@ pub async fn publish_core_device_schemas(store: &StateStore) {
     let devices = match store.list_devices().await {
         Ok(d) => d,
         Err(e) => {
-            warn!(error = %e, "Glue schemas: failed to list devices");
+            warn!(error = %e, "Could not list devices to write schemas for homeCore's own devices at startup: {e}. Clients guess their attributes until the next restart");
             return;
         }
     };
@@ -478,14 +478,17 @@ pub async fn publish_core_device_schemas(store: &StateStore) {
 
         if let Err(e) = store.upsert_device_schema(&dev.device_id, &schema).await {
             warn!(device_id = %dev.device_id, error = %e,
-                  "Glue schemas: failed to persist");
+                  "Could not save the schema of {} at startup: {e}. Clients guess its attributes until the next restart", dev.device_id);
         } else {
             written += 1;
         }
     }
 
     if written > 0 {
-        info!(written, "Glue schemas: published for core-owned devices");
+        info!(
+            written,
+            "Wrote schemas for {written} of homeCore's own devices (helpers and modes)"
+        );
     }
 }
 
@@ -502,7 +505,7 @@ pub async fn recalculate_all_groups(state: &StateStore, pub_bus: &EventBus) {
     let devices = match state.list_devices().await {
         Ok(d) => d,
         Err(e) => {
-            warn!(error = %e, "Group startup recalculation: failed to list devices");
+            warn!(error = %e, "Could not list devices to update groups at startup: {e}. Each group updates when one of its members next changes");
             return;
         }
     };
@@ -515,13 +518,16 @@ pub async fn recalculate_all_groups(state: &StateStore, pub_bus: &EventBus) {
         match group::recalculate(state, pub_bus, &dev.device_id).await {
             Ok(()) => done += 1,
             Err(e) => {
-                warn!(device_id = %dev.device_id, error = %e, "Group startup recalculation failed")
+                warn!(device_id = %dev.device_id, error = %e, "Could not update group {} at startup: {e}. It shows its old counts until one of its members changes", dev.device_id)
             }
         }
     }
 
     if done > 0 {
-        info!(groups = done, "Groups recalculated at startup");
+        info!(
+            groups = done,
+            "Updated {done} groups from their members' current state at startup"
+        );
     }
 }
 

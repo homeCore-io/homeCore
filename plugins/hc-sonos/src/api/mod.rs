@@ -109,7 +109,9 @@ async fn local_only(allow_remote: bool, req: Request, next: Next) -> Response {
             tracing::warn!(
                 remote = ?peer.map(|p| p.remote),
                 path = %req.uri().path(),
-                "Refused a Sonos HTTP API request from another machine"
+                "Refused a Sonos HTTP API request for {} from {}: only this machine may control the speakers. Set allow_remote_control = true under [api] to allow other machines",
+                req.uri().path(),
+                peer.map(|p| p.remote.to_string()).unwrap_or_else(|| "an unknown address".into())
             );
             (
                 StatusCode::FORBIDDEN,
@@ -221,7 +223,16 @@ pub async fn serve(
         .local_addr()
         .map(|a| a.to_string())
         .unwrap_or_default();
-    tracing::info!(addr, allow_remote_control, "Sonos HTTP API listening");
+    tracing::info!(
+        addr,
+        allow_remote_control,
+        "Sonos HTTP API listening on {addr} for speaker events and control requests ({})",
+        if allow_remote_control {
+            "control from any machine"
+        } else {
+            "control from this machine only"
+        }
+    );
     let app = router(state, event_tx, allow_remote_control);
     axum::serve(listener, app.into_make_service_with_connect_info::<Peer>())
         .await

@@ -700,7 +700,7 @@ impl Controller {
             // should be even if it seems so already.
             t.force = t.active();
             t.grace_until = Some(now + Duration::seconds(STARTUP_GRACE_SECS));
-            info!(thermostat = %id, mode = %t.cfg.mode, "Settling");
+            info!(thermostat = %id, mode = %t.cfg.mode, "Thermostat {id} starts in {} mode; its switch is set to what its readings call for, and its sensors have {STARTUP_GRACE_SECS} s to report before missing readings count", t.cfg.mode);
         }
         for id in &ids {
             self.evaluate(id, now);
@@ -782,7 +782,7 @@ impl Controller {
         if let Some(runtime) = doc.get("runtime").and_then(Value::as_object) {
             for (id, p) in runtime {
                 if !self.own_restored.contains(id) && self.therms.contains_key(id) {
-                    info!(thermostat = %id, "Took up its running state from learned state");
+                    info!(thermostat = %id, "Thermostat {id} took up its running state from homeCore's learned state, as its own retained state is gone (homeCore restarted)");
                     self.restore_own(id, p, now);
                 }
             }
@@ -797,7 +797,7 @@ impl Controller {
             };
             if let Some(entry) = learned_entry(file, k) {
                 if let Some(t) = self.therms.get_mut(id) {
-                    info!(thermostat = %id, "Applied the settings changed at runtime");
+                    info!(thermostat = %id, "Thermostat {id} uses the settings changed at runtime (kept in homeCore's learned state) over those in the settings file");
                     t.cfg = entry;
                 }
             }
@@ -1007,7 +1007,7 @@ impl Controller {
                         sensor = device_id,
                         attribute = %attr,
                         value = %raw,
-                        "Reading isn't a number; ignored"
+                        "Ignored {attr} from sensor {device_id}: {raw} is not a number. The previous reading stands"
                     );
                     continue;
                 }
@@ -1016,7 +1016,7 @@ impl Controller {
                         sensor = device_id,
                         attribute = %attr,
                         value = v,
-                        "Reading outside −40…60 °C ignored"
+                        "Ignored {attr} from sensor {device_id}: {v:.1} °C is outside −40 to 60 °C, so likely a sensor fault. The previous reading stands"
                     );
                     continue;
                 }
@@ -1089,7 +1089,7 @@ impl Controller {
                 if t.active() && !t.cfg.actuator_device_id.is_empty() {
                     let secs = t.cfg.override_secs();
                     if secs > 0 {
-                        info!(thermostat = %id, on, "Switched by hand, leaving it alone");
+                        info!(thermostat = %id, on, "Switch {} of thermostat {id} was turned {} by something else (a person, a rule, a voice assistant); leaving it alone for {secs} s", t.cfg.actuator_device_id, if on { "on" } else { "off" });
                         t.override_until = Some(now + Duration::seconds(secs as i64));
                         t.override_at = Some(now);
                     }
@@ -1113,7 +1113,7 @@ impl Controller {
                 warn!(
                     sensor = device_id,
                     error = %e,
-                    "Couldn't read its schema, so its units are unknown; readings are taken as °C"
+                    "Could not read the schema of sensor {device_id}: {e}. Its units are unknown, so its readings are taken as °C"
                 );
                 return;
             }
@@ -1135,7 +1135,8 @@ impl Controller {
             warn!(
                 sensor = device_id,
                 attributes = ?units.keys().collect::<Vec<_>>(),
-                "Sensor declares temperatures not in °C; converting them"
+                "Sensor {device_id} reports {} in °F or K rather than °C; converting its readings to °C",
+                units.keys().cloned().collect::<Vec<_>>().join(", ")
             );
             self.source_units.insert(device_id.to_string(), units);
         }
@@ -1202,11 +1203,11 @@ impl Controller {
         t.roll_day(now, now_on == Some(true));
 
         if t.hold.is_some_and(|h| now >= h.until) {
-            info!(thermostat = %id, "Hold over, back to the usual target");
             t.hold = None;
+            info!(thermostat = %id, "Thermostat {id}'s hold has ended; back to its usual target of {:.1} °C", t.target());
         }
         if t.override_until.is_some_and(|u| now >= u) {
-            info!(thermostat = %id, "Override over, taking over again");
+            info!(thermostat = %id, "The hand override of thermostat {id} has ended; it controls switch {act} again");
             t.override_until = None;
             t.override_at = None;
             t.force = true;
@@ -1240,7 +1241,7 @@ impl Controller {
         let waiting_for_first = t.grace_until.is_some() && fresh.is_empty() && !heard_any;
         t.stale = active && fresh.is_empty() && !waiting_for_first;
         if t.stale && !was_stale {
-            warn!(thermostat = %id, "Readings missing");
+            warn!(thermostat = %id, "Thermostat {id} has no current reading: none of its sensors ({}) reported within {timeout} s while online. {}", t.cfg.sensor_device_ids.join(", "), if t.cfg.off_when_stale() { "Its switch is turned off until a reading returns" } else { "Its switch is left as it is (on_stale = hold) until a reading returns, but not past the longest run" });
         }
 
         // The longest run.
@@ -1248,7 +1249,7 @@ impl Controller {
         if active && max_run > 0 && now_on == Some(true) && !t.max_run_tripped {
             if let Some(since) = t.on_since {
                 if (now - since).num_seconds() >= max_run {
-                    warn!(thermostat = %id, "Longest run reached, turning it off");
+                    warn!(thermostat = %id, "Switch {act} of thermostat {id} has run for its longest run of {max_run} s; turning it off until the thermostat stops calling for it");
                     t.max_run_tripped = true;
                     t.tripped_at = Some(now);
                 }
@@ -1257,7 +1258,7 @@ impl Controller {
         // A hand flip doesn't outlast the longest run: a heater is never left
         // running. The override ends here, and the alert says why.
         if t.max_run_tripped && t.override_until.is_some() {
-            warn!(thermostat = %id, "Longest run reached during a hand-flip override; ending the override");
+            warn!(thermostat = %id, "Switch {act} of thermostat {id}, turned on by hand, reached the longest run of {max_run} s; ending the hand override and turning it off");
             t.override_until = None;
             t.override_at = None;
             t.override_cut = Some(now);
@@ -1363,11 +1364,11 @@ impl Controller {
             let retry = t.commanded == Some(w) && !t.confirmed;
             if retry {
                 t.attempts += 1;
-                info!(thermostat = %id, actuator = %act, on = w, attempt = t.attempts, "Asking the switch again");
+                info!(thermostat = %id, actuator = %act, on = w, attempt = t.attempts, "Switch {act} has not confirmed it is {} for thermostat {id}; asking again (attempt {})", if w { "on" } else { "off" }, t.attempts);
             } else {
                 t.attempts = 1;
                 t.waiting_since = Some(now);
-                info!(thermostat = %id, actuator = %act, on = w, "Switching");
+                info!(thermostat = %id, actuator = %act, on = w, "Thermostat {id} turns switch {act} {} (reading {}, target {:.1} °C, {} mode)", if w { "on" } else { "off" }, t.temperature.map_or_else(|| "none".to_string(), |v| format!("{v:.1} °C")), t.target(), t.cfg.mode);
             }
             t.commanded = Some(w);
             // Sent again while it already says so: it may not report a
@@ -1492,9 +1493,9 @@ impl Controller {
             let off_owed = t.commanded == Some(false) && !t.confirmed;
             if (heater_on || off_owed) && done.insert(t.cfg.actuator_device_id.clone()) {
                 if off_owed {
-                    warn!(thermostat = %t.cfg.id, "Stopping with an OFF unconfirmed; sending it again");
+                    warn!(thermostat = %t.cfg.id, "Stopping while switch {} of thermostat {} has not confirmed it is off; sending OFF again before exiting", t.cfg.actuator_device_id, t.cfg.id);
                 } else {
-                    info!(thermostat = %t.cfg.id, "Stopping, turning the heater off");
+                    info!(thermostat = %t.cfg.id, "Stopping: turning off heater switch {} of thermostat {} so it is not left running", t.cfg.actuator_device_id, t.cfg.id);
                 }
                 self.fx.push(Effect::Command {
                     actuator: t.cfg.actuator_device_id.clone(),
@@ -1516,7 +1517,7 @@ impl Controller {
             return;
         };
         if let Err(e) = &result {
-            warn!(thermostat = %id, operation, error = %e, "Command refused");
+            warn!(thermostat = %id, operation, error = %e, "Refused the {operation} command for thermostat {id}: {e}. Nothing changed; the reason is sent back to homeCore");
         }
         t.last_command_error = result.as_ref().err().cloned();
         self.fx.push(Effect::CommandResult {
@@ -1531,7 +1532,7 @@ impl Controller {
         let Some(id) = self.own_id(device_id) else {
             warn!(
                 device_id,
-                "Command for a thermostat this plugin doesn't have"
+                "Got a command for {device_id}, which is not one of this plugin's thermostats (removed, or never added). Refused, with an answer so the sender does not wait"
             );
             // Answered all the same: the sender would otherwise wait.
             self.fx.push(Effect::CommandResult {
@@ -1872,7 +1873,7 @@ impl Controller {
         };
         let old = std::mem::replace(&mut t.cfg.actuator_device_id, new);
         if !old.is_empty() && t.active() && (observed == Some(true) || t.commanded == Some(true)) {
-            info!(thermostat = %id, actuator = %old, "Turning the old switch off");
+            info!(thermostat = %id, actuator = %old, "Thermostat {id} moves to switch {}; turning its old switch {old} off first", t.cfg.actuator_device_id);
             self.fx.push(Effect::Command {
                 actuator: old,
                 payload: t
@@ -1940,7 +1941,7 @@ impl Controller {
             && t.active()
             && (observed == Some(true) || t.commanded == Some(true))
         {
-            info!(thermostat = %id, "Removed, turning its switch off");
+            info!(thermostat = %id, "Thermostat {id} was removed; turning its switch {} off", t.cfg.actuator_device_id);
             self.fx.push(Effect::Command {
                 actuator: t.cfg.actuator_device_id.clone(),
                 payload: t

@@ -179,7 +179,12 @@ pub fn spawn_stream_cache_populator(raw_bus: &EventBus, cache: StreamCache) {
                         }
                         Ok(_) => {}
                         Err(broadcast::error::RecvError::Lagged(n)) => {
-                            tracing::warn!(missed = n, "Stream cache: fell behind the event bus and missed messages; some stream output was not kept");
+                            tracing::warn!(
+                                missed = n,
+                                "Stream cache: fell behind the event bus and missed {n} messages; \
+                                 output of plugin command streams among them was not kept, so a \
+                                 client replaying a stream will not see it"
+                            );
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
@@ -329,7 +334,11 @@ pub fn spawn_terminal_observer(registry: StreamingRegistry, event_bus: &EventBus
                 }
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!(missed = n, "Streams: fell behind the event bus and missed messages; a finished stream may stay open until it times out");
+                    tracing::warn!(
+                        missed = n,
+                        "Streams: fell behind the event bus and missed {n} messages; a plugin \
+                         command stream that finished among them stays open until it times out"
+                    );
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
@@ -374,7 +383,14 @@ pub async fn schedule_timeout(
                 });
                 if let Ok(bytes) = serde_json::to_vec(&ev) {
                     if let Err(e) = publish.publish(&topic, bytes).await {
-                        warn!(error = %e, "timeout injection publish failed");
+                        warn!(
+                            error = %e,
+                            plugin_id = %plugin_id,
+                            request_id = %request_id,
+                            "Command {request_id} to {plugin_id} timed out after {timeout_ms} ms, \
+                             but the timeout could not be published to {topic}: {e}. A client \
+                             watching that stream is not told it ended"
+                        );
                     }
                 }
                 // Retained clear.
@@ -409,7 +425,14 @@ pub async fn inject_plugin_offline(
         });
         if let Ok(bytes) = serde_json::to_vec(&ev) {
             if let Err(e) = publish.publish(&topic, bytes).await {
-                warn!(error = %e, "plugin_offline injection publish failed");
+                warn!(
+                    error = %e,
+                    plugin_id,
+                    request_id = %request_id,
+                    "{plugin_id} went offline with command {request_id} open, but that could not \
+                     be published to {topic}: {e}. A client watching that stream is not told it \
+                     ended"
+                );
             }
         }
         let _ = publish.publish(&topic, Vec::new()).await;

@@ -532,7 +532,11 @@ impl Reolink {
             .send()
             .await;
         if let Err(e) = sent {
-            tracing::warn!("couldn't sign out an old session: {}", self.unreachable(&e));
+            tracing::warn!(
+                host = %crate::redact::redact(&self.base),
+                "Could not give back an old Reolink session (when renewing the sign-in, or stopping): {}. It runs out by itself when its lease ends; until then the device may refuse new sign-ins if it has few sessions",
+                self.unreachable(&e)
+            );
         }
     }
 

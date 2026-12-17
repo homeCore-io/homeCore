@@ -240,7 +240,7 @@ impl Bridge {
                 if let Some(hc_id) = f.hc_id {
                     warn!(
                         hc_id,
-                        "Session ended before the repeater confirmed a command"
+                        "The session with the Main Repeater ended before it confirmed a command for {hc_id}; the command is reported to homeCore as unreachable and not retried"
                     );
                     self.answer(&hc_id, Err(("unreachable", DROPPED.into())))
                         .await;
@@ -249,12 +249,25 @@ impl Bridge {
             match ended {
                 Ok(()) => {
                     // homeCore channel closed — clean shutdown
-                    info!("Bridge shutting down");
+                    info!(
+                        host = %self.lutron_cfg.host,
+                        "homeCore's command channel closed, so the plugin is stopping and the session with the Main Repeater at {} is ended",
+                        self.lutron_cfg.host
+                    );
                     return;
                 }
                 Err(e) => {
                     crate::ui_actions::lost(&self.link, &e.to_string());
-                    error!(error = %e, backoff_secs = backoff.as_secs(), "LIP connection lost — reconnecting");
+                    error!(
+                        host = %self.lutron_cfg.host,
+                        port = self.lutron_cfg.port,
+                        error = %e,
+                        backoff_secs = backoff.as_secs(),
+                        "Lost or could not open the session with the Main Repeater at {}:{}: {e}. Every device, scene and timeclock event is marked offline; reconnecting in {} s",
+                        self.lutron_cfg.host,
+                        self.lutron_cfg.port,
+                        backoff.as_secs()
+                    );
                     // Every load, scene and keypad this plugin owns is now
                     // inert. That is worth a page-level notice, not just a log
                     // line that scrolls: the plugin stays "active" throughout.
@@ -278,14 +291,22 @@ impl Bridge {
                     // until it is back; registration says online again then.
                     for id in self.all_ids() {
                         if let Err(e) = self.publisher.publish_availability(&id, false).await {
-                            warn!(hc_id = %id, error = %e, "Failed to publish availability");
+                            warn!(
+                                hc_id = %id,
+                                error = %e,
+                                "Could not mark {id} offline in homeCore after the repeater connection was lost: {e}. It shows online until the next availability update gets through"
+                            );
                         }
                     }
                     // Cancel any pending hold timers before reconnecting
                     self.hold_timers.clear();
                     self.let_go_of_buttons().await;
                     if self.wait_refusing(backoff, &mut homecore_rx).await {
-                        info!("Bridge shutting down");
+                        info!(
+                            host = %self.lutron_cfg.host,
+                            "homeCore's command channel closed while waiting to reconnect to the Main Repeater at {}, so the plugin is stopping",
+                            self.lutron_cfg.host
+                        );
                         return;
                     }
                     backoff = (backoff * 2).min(Duration::from_secs(60));
@@ -336,7 +357,11 @@ impl Bridge {
 
     /// A command not sent: say so on `cmd/result`, for one of ours.
     async fn refuse(&self, hc_id: &str, why: &str) {
-        warn!(hc_id, why, "Command refused");
+        warn!(
+            hc_id,
+            why,
+            "Refused a command for {hc_id}: {why}. Reported to homeCore as unreachable; it is not retried"
+        );
         self.answer(hc_id, Err(("unreachable", why.to_string())))
             .await;
     }
@@ -351,7 +376,11 @@ impl Bridge {
             Err((code, words)) => plugin_sdk_rs::CommandResult::failed(*code, words.as_str()),
         };
         if let Err(e) = self.publisher.publish_command_result(hc_id, &result).await {
-            warn!(hc_id, error = %e, "Could not publish the command result");
+            warn!(
+                hc_id,
+                error = %e,
+                "Could not publish the result of a command for {hc_id} to homeCore: {e}. The caller is not told how it went"
+            );
         }
     }
 
@@ -371,7 +400,11 @@ impl Bridge {
             return;
         }
         if let Err(e) = send_cmd(write_tx, QUERY_TIME).await {
-            warn!(error = %e, "Could not follow a command with its fence");
+            warn!(
+                hc_id = ?hc_id,
+                error = %e,
+                "Could not send the time query (?SYSTEM,1) that tells whether the Main Repeater took the lines just sent: {e}. The connection is going down; any command waiting on it is reported unreachable"
+            );
             if let Some(hc_id) = hc_id {
                 self.answer(&hc_id, Err(("unreachable", DROPPED.into())))
                     .await;
@@ -393,8 +426,10 @@ impl Bridge {
     /// answered when sent, as before fences existed.
     async fn stop_fencing(&mut self) {
         warn!(
-            "The repeater doesn't answer time queries (?SYSTEM,1): commands are now \
-             reported done when sent, and a refusal can't be tied to its command"
+            host = %self.lutron_cfg.host,
+            waiting = self.fences.len(),
+            "The Main Repeater at {} has not answered a time query (?SYSTEM,1) this session, so it is taken not to support them: for the rest of the session commands are reported done when sent, and a refusal cannot be tied to its command",
+            self.lutron_cfg.host
         );
         self.no_fences = true;
         for f in std::mem::take(&mut self.fences) {
@@ -433,14 +468,22 @@ impl Bridge {
         };
         let Some(hc_id) = f.hc_id else {
             if let Some((_, words)) = f.error {
-                warn!(error = %words, "The repeater refused one of the plugin's own queries");
+                warn!(
+                    error = %words,
+                    "The Main Repeater refused a line the plugin sent on its own account (a state query or keepalive): {words}. Nothing else is done about it"
+                );
             }
             return;
         };
         match f.error {
             None => self.answer(&hc_id, Ok(())).await,
             Some(failure) => {
-                warn!(hc_id, error = %failure.1, "The repeater refused a command");
+                warn!(
+                    hc_id,
+                    error = %failure.1,
+                    "The Main Repeater refused a command for {hc_id}: {}. Any state published ahead of it is put back, and the failure is reported to homeCore",
+                    failure.1
+                );
                 if let Some(r) = f.revert {
                     self.revert(r).await;
                 }
@@ -468,7 +511,11 @@ impl Bridge {
             }
         };
         if let Err(e) = self.publisher.publish_state_partial(&hc_id, &patch).await {
-            warn!(hc_id, error = %e, "Failed to put back the state of a refused command");
+            warn!(
+                hc_id,
+                error = %e,
+                "The Main Repeater refused a command for {hc_id}, and the state published ahead of it could not be put back: {e}. homeCore shows the wrong state until the next change is heard"
+            );
         }
     }
 
@@ -487,11 +534,18 @@ impl Bridge {
             let hc_id = dev.hc_id.clone();
             warn!(
                 hc_id,
-                button, "A button was down when the session ended; shown released"
+                button,
+                "Button {button} on {} ({hc_id}) was down when the session with the Main Repeater ended, so its release was never heard; it is shown released, without a released event",
+                dev.config.name
             );
             let patch = serde_json::json!({ format!("button_{button}"): "release" });
             if let Err(e) = self.publisher.publish_state_partial(&hc_id, &patch).await {
-                warn!(hc_id, error = %e, "Failed to publish a button's release");
+                warn!(
+                    hc_id,
+                    button,
+                    error = %e,
+                    "Could not show button {button} on {hc_id} as released: {e}. It reads pressed in homeCore until the button is next used"
+                );
             }
         }
     }
@@ -561,9 +615,12 @@ impl Bridge {
         watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         info!(
-            "Bridge event loop running ({} devices, {} scenes)",
+            host = %self.lutron_cfg.host,
+            "Listening to the Main Repeater at {}: {} device(s), {} scene(s) and {} timeclock event(s) online, and each zone asked its level",
+            self.lutron_cfg.host,
             self.devices.len(),
-            self.scenes.len()
+            self.scenes.len(),
+            self.time_clocks.len()
         );
 
         loop {
@@ -672,7 +729,12 @@ impl Bridge {
                     if let Some(state) = dev.translate_output_state(value) {
                         let hc_id = dev.hc_id.clone();
                         if let Err(e) = self.publisher.publish_state(&hc_id, &state).await {
-                            warn!(hc_id, error = %e, "Failed to publish output state");
+                            warn!(
+                                hc_id,
+                                level = value,
+                                error = %e,
+                                "Could not publish the new level {value:.0} % of {hc_id} (integration ID {integration_id}) to homeCore: {e}. homeCore shows the old state until the next change gets through"
+                            );
                         }
                     }
                 }
@@ -691,7 +753,13 @@ impl Bridge {
                     let patch = dev.translate_occupancy_state(occupied);
                     let hc_id = dev.hc_id.clone();
                     if let Err(e) = self.publisher.publish_state(&hc_id, &patch).await {
-                        warn!(hc_id, error = %e, "Failed to publish occupancy state");
+                        warn!(
+                            hc_id,
+                            occupied,
+                            error = %e,
+                            "Could not publish that {hc_id} (integration ID {integration_id}) is now {} to homeCore: {e}. homeCore shows the old state until the next change gets through",
+                            if occupied { "occupied" } else { "vacant" }
+                        );
                     }
                 }
             }
@@ -727,7 +795,11 @@ impl Bridge {
                         f.error.get_or_insert((kind, words));
                     }
                     None => {
-                        warn!(lip_error = %code, error = %words, "The repeater sent an error with nothing waiting for an answer");
+                        warn!(
+                            lip_error = %code,
+                            error = %words,
+                            "The Main Repeater sent an error ({code}: {words}) while no command was waiting for its answer, so it cannot be tied to anything and is ignored"
+                        );
                     }
                 }
             }
@@ -770,7 +842,13 @@ impl Bridge {
                 let patch = serde_json::json!({ "active": on });
                 self.scenes[scene_idx].active = on;
                 if let Err(e) = self.publisher.publish_state_partial(&hc_id, &patch).await {
-                    warn!(hc_id, error = %e, "Failed to publish scene LED state");
+                    warn!(
+                        hc_id,
+                        on,
+                        error = %e,
+                        "Could not publish that scene {hc_id} is now {} (its LED changed): {e}. homeCore shows the old state until the next change gets through",
+                        if on { "active" } else { "inactive" }
+                    );
                 }
                 // A real state confirms the LED. Only republishes when it
                 // contradicts what was declared — a scene that answered 255
@@ -791,7 +869,11 @@ impl Bridge {
                         .publish_state_partial(&hc_id, &plumbing)
                         .await
                     {
-                        warn!(hc_id, error = %e, "Failed to publish scene plumbing state");
+                        warn!(
+                            hc_id,
+                            error = %e,
+                            "Could not publish the LED details of scene {hc_id} after it first reported its LED: {e}. They are published again on the next connection to the repeater"
+                        );
                     }
                 }
                 debug!(
@@ -957,7 +1039,11 @@ impl Bridge {
     /// device is behind the room until the next one gets through.
     async fn publish_partial(&self, hc_id: &str, patch: &serde_json::Value) {
         if let Err(e) = self.publisher.publish_state_partial(hc_id, patch).await {
-            warn!(hc_id, error = %e, "Failed to publish state");
+            warn!(
+                hc_id,
+                error = %e,
+                "Could not publish a state change for {hc_id} to homeCore: {e}. homeCore shows the old state until the next change gets through"
+            );
         }
     }
 
@@ -1003,7 +1089,12 @@ impl Bridge {
             if let Some(enable) = cmd["enable"].as_bool().or_else(|| cmd["enabled"].as_bool()) {
                 let lip_cmd = cmd_timeclock_enable(tid, eidx, enable);
                 if let Err(e) = send_cmd(write_tx, &lip_cmd).await {
-                    warn!(hc_id, error = %e, "Failed to send TIMECLOCK enable command");
+                    warn!(
+                        hc_id,
+                        enable,
+                        error = %e,
+                        "Could not send {lip_cmd} to the Main Repeater for timeclock event {hc_id}: {e}. The connection is going down; the command is reported unreachable and not retried"
+                    );
                     return unsent();
                 }
                 // Kept to say again on the next connection.
@@ -1021,24 +1112,43 @@ impl Bridge {
                     )
                     .await
                 {
-                    warn!(hc_id, error = %e, "Failed to publish timeclock state");
+                    warn!(
+                        hc_id,
+                        enable,
+                        error = %e,
+                        "Could not publish that timeclock event {hc_id} is now {}: {e}. homeCore shows the old setting until the next connection to the repeater publishes it again",
+                        if enable { "enabled" } else { "disabled" }
+                    );
                 }
                 info!(
                     hc_id,
                     enable,
-                    "Timeclock event {}",
+                    "Timeclock event {} ({hc_id}) {} as asked by homeCore; waiting for the Main Repeater to confirm",
+                    self.time_clocks[tc_idx].config.name,
                     if enable { "enabled" } else { "disabled" }
                 );
                 return Ok(Reply::Sent(Some(Revert::Timeclock(tc_idx, was))));
             } else if cmd["execute"].as_bool() == Some(true) {
                 let lip_cmd = cmd_timeclock_execute(tid, eidx);
                 if let Err(e) = send_cmd(write_tx, &lip_cmd).await {
-                    warn!(hc_id, error = %e, "Failed to send TIMECLOCK execute command");
+                    warn!(
+                        hc_id,
+                        error = %e,
+                        "Could not send {lip_cmd} to the Main Repeater to run timeclock event {hc_id}: {e}. The connection is going down; the command is reported unreachable and not retried"
+                    );
                     return unsent();
                 }
-                info!(hc_id, "Timeclock event executed");
+                info!(
+                    hc_id,
+                    "Ran timeclock event {} ({hc_id}) as asked by homeCore; waiting for the Main Repeater to confirm",
+                    self.time_clocks[tc_idx].config.name
+                );
             } else {
-                warn!(hc_id, ?cmd, "Unrecognised timeclock command");
+                warn!(
+                    hc_id,
+                    ?cmd,
+                    "Timeclock event {hc_id} was sent a command it does not take ({cmd}); it takes enabled or execute. Refused and reported to homeCore as invalid"
+                );
                 return invalid("A timeclock event takes enabled or execute");
             }
             return Ok(Reply::Sent(None));
@@ -1068,10 +1178,19 @@ impl Bridge {
             let patch = serde_json::json!({ "active": true });
             let was = std::mem::replace(&mut self.scenes[scene_idx].active, true);
             if let Err(e) = self.publisher.publish_state_partial(hc_id, &patch).await {
-                warn!(hc_id, error = %e, "Failed to publish scene state");
+                warn!(
+                    hc_id,
+                    error = %e,
+                    "Could not publish that scene {hc_id} is active after activating it: {e}. homeCore shows it as before until its LED reports"
+                );
             }
 
-            info!(scene = %hc_id, "Scene activated");
+            info!(
+                scene = %hc_id,
+                button = btn,
+                "Activated scene {} ({hc_id}) as asked by homeCore, by pressing phantom button {btn} on the Main Repeater (integration ID {rid}); waiting for it to confirm",
+                self.scenes[scene_idx].config.name
+            );
             return Ok(Reply::Sent(Some(Revert::Scene(scene_idx, was))));
         }
 
@@ -1105,27 +1224,54 @@ impl Bridge {
                 let press = cmd_device_action(integration_id, button, 3);
                 let release = cmd_device_action(integration_id, button, 4);
                 if let Err(e) = send_cmd(write_tx, &press).await {
-                    warn!(hc_id, error = %e, "Failed to send button press");
+                    warn!(
+                        hc_id,
+                        button,
+                        error = %e,
+                        "Could not send the press of button {button} on {} ({hc_id}) to the Main Repeater: {e}. The connection is going down; the command is reported unreachable and not retried",
+                        dev.config.name
+                    );
                     return unsent();
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 if let Err(e) = send_cmd(write_tx, &release).await {
-                    warn!(hc_id, error = %e, "Failed to send button release");
+                    warn!(
+                        hc_id,
+                        button,
+                        error = %e,
+                        "Pressed button {button} on {} ({hc_id}) but could not send its release to the Main Repeater: {e}. The connection is going down; the command is reported unreachable and not retried",
+                        dev.config.name
+                    );
                     return unsent();
                 }
-                info!(hc_id, button, "Keypad button press simulated");
+                info!(
+                    hc_id,
+                    button,
+                    "Pressed and released button {button} on {} ({hc_id}) as asked by homeCore; waiting for the Main Repeater to confirm",
+                    dev.config.name
+                );
                 return Ok(Reply::Sent(None));
             }
         }
 
         let lip_cmds = dev.translate_command(&cmd, self.global_fade);
         if lip_cmds.is_empty() {
-            warn!(hc_id, ?cmd, "Unrecognised command for device");
+            warn!(
+                hc_id,
+                ?cmd,
+                "{} ({hc_id}) was sent a command it does not take ({cmd}). Refused and reported to homeCore as invalid",
+                dev.config.name
+            );
             return invalid(format!("{} doesn't take that", dev.config.name));
         }
         for lip_cmd in lip_cmds {
             if let Err(e) = send_cmd(write_tx, &lip_cmd).await {
-                warn!(hc_id, error = %e, "Failed to send LIP command");
+                warn!(
+                    hc_id,
+                    error = %e,
+                    "Could not send {lip_cmd} to the Main Repeater for {} ({hc_id}): {e}. The connection is going down; the command is reported unreachable and not retried",
+                    dev.config.name
+                );
                 return unsent();
             }
         }
@@ -1146,17 +1292,28 @@ impl Bridge {
             dev.config.kind,
             DeviceKind::Keypad | DeviceKind::Pico | DeviceKind::Vcrx
         ) {
-            warn!(hc_id, "set_button_name: this device has no buttons");
+            warn!(
+                hc_id,
+                "Could not name a button on {} ({hc_id}): it is not a keypad, Pico or VCRX and has no buttons. Refused and reported to homeCore as invalid",
+                dev.config.name
+            );
             return invalid("This device has no buttons");
         }
         let Some(button) = cmd.get("button").and_then(as_number).map(|b| b as u32) else {
-            warn!(hc_id, ?cmd, "set_button_name: missing or invalid button");
+            warn!(
+                hc_id,
+                ?cmd,
+                "Could not name a button on {} ({hc_id}): the command ({cmd}) gives no valid button number. Refused and reported to homeCore as invalid",
+                dev.config.name
+            );
             return invalid("Which button? The button number is missing");
         };
         if !dev.config.all_buttons.is_empty() && !dev.config.all_buttons.contains(&button) {
             warn!(
                 hc_id,
-                button, "set_button_name: this keypad has no such button"
+                button,
+                "Could not name button {button} on {} ({hc_id}): it has no such button. Refused and reported to homeCore as invalid",
+                dev.config.name
             );
             return invalid(format!("{} has no button {button}", dev.config.name));
         }
@@ -1175,9 +1332,23 @@ impl Bridge {
         let delta = crate::labels::delta(&dev.config.local_id(), button, name.as_deref());
         if let Err(e) = self.state_writer.persist(&delta).await {
             // Said on the keypad anyway; it is lost at the next restart.
-            warn!(hc_id, button, error = %e, "Failed to keep the button name");
+            warn!(
+                hc_id,
+                button,
+                error = %e,
+                "Could not save the name of button {button} on {hc_id} to homeCore's learned state: {e}. The name is shown now but lost when the plugin restarts"
+            );
         }
-        info!(hc_id, button, name = ?name, "Button named");
+        info!(
+            hc_id,
+            button,
+            name = ?name,
+            "Button {button} on {hc_id} is now {}, as asked by homeCore",
+            match &name {
+                Some(n) => format!("named \"{n}\""),
+                None => "back to its engraving".to_string(),
+            }
+        );
         self.publish_buttons(integration_id).await;
         Ok(Reply::Done)
     }
@@ -1196,7 +1367,11 @@ impl Bridge {
             }
         }
         if !changed.is_empty() {
-            info!(devices = changed.len(), "Button names loaded");
+            info!(
+                devices = changed.len(),
+                "Applied the household's button names from homeCore's learned state: {} keypad(s) changed and republished",
+                changed.len()
+            );
         }
         for id in changed {
             self.publish_buttons(id).await;
@@ -1216,7 +1391,13 @@ impl Bridge {
                 .register_device_schema_json(&dev.hc_id, &schema)
                 .await
             {
-                warn!(hc_id = %dev.hc_id, error = %e, "Failed to publish device schema");
+                warn!(
+                    hc_id = %dev.hc_id,
+                    error = %e,
+                    "Could not publish the schema of {} ({}) after a button name changed: {e}. It is published again on the next connection to the repeater",
+                    dev.config.name,
+                    dev.hc_id
+                );
             }
         }
         // No catalogue left (the last name cleared on a keypad discovery never
@@ -1224,7 +1405,13 @@ impl Bridge {
         let cat = crate::schema::button_catalogue_named(&dev.config, &dev.button_labels)
             .unwrap_or_else(|| serde_json::json!({ "button_names": null }));
         if let Err(e) = self.publisher.publish_state_partial(&dev.hc_id, &cat).await {
-            warn!(hc_id = %dev.hc_id, error = %e, "Failed to publish button names");
+            warn!(
+                hc_id = %dev.hc_id,
+                error = %e,
+                "Could not publish the button names of {} ({}): {e}. They are published again on the next connection to the repeater",
+                dev.config.name,
+                dev.hc_id
+            );
         }
     }
 
@@ -1246,11 +1433,19 @@ impl Bridge {
             .register_device_schema_json(&hc_id, &schema)
             .await
         {
-            warn!(hc_id, error = %e, "Failed to publish scene schema");
+            warn!(
+                hc_id,
+                declares,
+                error = %e,
+                "Scene {hc_id} turned out {} its state through an LED, but its new schema could not be published: {e}. It is published again on the next connection to the repeater",
+                if declares { "to report" } else { "not to report" }
+            );
         } else {
             info!(
                 hc_id,
-                declares, "Scene status support changed; schema updated"
+                declares,
+                "Scene {hc_id} turned out {} its state through an LED, so its schema was republished",
+                if declares { "to report" } else { "not to report" }
             );
         }
     }
@@ -1272,10 +1467,22 @@ impl Bridge {
                 )
                 .await
             {
-                warn!(hc_id = %dev.hc_id, error = %e, "Failed to re-register device");
+                warn!(
+                    hc_id = %dev.hc_id,
+                    error = %e,
+                    "Could not register {} ({}) with homeCore after connecting to the repeater: {e}. It is tried again on the next connection",
+                    dev.config.name,
+                    dev.hc_id
+                );
             }
             if let Err(e) = self.publisher.publish_availability(&dev.hc_id, true).await {
-                warn!(hc_id = %dev.hc_id, error = %e, "Failed to publish availability");
+                warn!(
+                    hc_id = %dev.hc_id,
+                    error = %e,
+                    "Could not mark {} ({}) online in homeCore after connecting to the repeater: {e}. It shows offline until the next connection",
+                    dev.config.name,
+                    dev.hc_id
+                );
             }
             // Buttons: the list DbXML has always known, finally said out loud.
             if let Some(schema) =
@@ -1286,7 +1493,13 @@ impl Bridge {
                     .register_device_schema_json(&dev.hc_id, &schema)
                     .await
                 {
-                    warn!(hc_id = %dev.hc_id, error = %e, "Failed to publish device schema");
+                    warn!(
+                        hc_id = %dev.hc_id,
+                        error = %e,
+                        "Could not publish the schema of {} ({}) after connecting to the repeater: {e}. Clients may not show its controls until the next connection",
+                        dev.config.name,
+                        dev.hc_id
+                    );
                 }
             }
             // Names this device no longer publishes (`brightness`,
@@ -1297,14 +1510,26 @@ impl Bridge {
                     .publish_state_partial(&dev.hc_id, &gone)
                     .await
                 {
-                    warn!(hc_id = %dev.hc_id, error = %e, "Failed to clear retired state");
+                    warn!(
+                        hc_id = %dev.hc_id,
+                        error = %e,
+                        "Could not remove attributes {} ({}) no longer publishes from its state: {e}. They stay shown until the next connection to the repeater",
+                        dev.config.name,
+                        dev.hc_id
+                    );
                 }
             }
             if let Some(cat) =
                 crate::schema::button_catalogue_named(&dev.config, &dev.button_labels)
             {
                 if let Err(e) = self.publisher.publish_state_partial(&dev.hc_id, &cat).await {
-                    warn!(hc_id = %dev.hc_id, error = %e, "Failed to publish button catalogue");
+                    warn!(
+                        hc_id = %dev.hc_id,
+                        error = %e,
+                        "Could not publish the button list of {} ({}): {e}. It is published again on the next connection to the repeater",
+                        dev.config.name,
+                        dev.hc_id
+                    );
                 }
             }
         }
@@ -1314,7 +1539,13 @@ impl Bridge {
                 .register_device_full(&scene.hc_id, &scene.config.name, Some("scene"), None, None)
                 .await
             {
-                warn!(hc_id = %scene.hc_id, error = %e, "Failed to re-register scene");
+                warn!(
+                    hc_id = %scene.hc_id,
+                    error = %e,
+                    "Could not register scene {} ({}) with homeCore after connecting to the repeater: {e}. It is tried again on the next connection",
+                    scene.config.name,
+                    scene.hc_id
+                );
             }
             // Scenes have no hardware availability signal — mark online whenever
             // the LIP connection is up.
@@ -1323,7 +1554,13 @@ impl Bridge {
                 .publish_availability(&scene.hc_id, true)
                 .await
             {
-                warn!(hc_id = %scene.hc_id, error = %e, "Failed to publish scene availability");
+                warn!(
+                    hc_id = %scene.hc_id,
+                    error = %e,
+                    "Could not mark scene {} ({}) online in homeCore after connecting to the repeater: {e}. It shows offline until the next connection",
+                    scene.config.name,
+                    scene.hc_id
+                );
             }
             // Whether this one reports its own state is learned from its LED,
             // so a reconnect re-states what we know rather than forgetting it.
@@ -1333,7 +1570,13 @@ impl Bridge {
                 .register_device_schema_json(&scene.hc_id, &schema)
                 .await
             {
-                warn!(hc_id = %scene.hc_id, error = %e, "Failed to publish scene schema");
+                warn!(
+                    hc_id = %scene.hc_id,
+                    error = %e,
+                    "Could not publish the schema of scene {} ({}) after connecting to the repeater: {e}. Clients may not offer it until the next connection",
+                    scene.config.name,
+                    scene.hc_id
+                );
             }
             // The LED number waits until the repeater has answered for this
             // scene — see `scene_plumbing_state`. `reports_state` is an
@@ -1347,7 +1590,13 @@ impl Bridge {
                 .publish_state_partial(&scene.hc_id, &plumbing)
                 .await
             {
-                warn!(hc_id = %scene.hc_id, error = %e, "Failed to publish scene plumbing state");
+                warn!(
+                    hc_id = %scene.hc_id,
+                    error = %e,
+                    "Could not publish the phantom button and LED details of scene {} ({}): {e}. They are published again on the next connection to the repeater",
+                    scene.config.name,
+                    scene.hc_id
+                );
             }
         }
         for tc in &self.time_clocks {
@@ -1362,10 +1611,22 @@ impl Bridge {
                 )
                 .await
             {
-                warn!(hc_id = %tc.hc_id, error = %e, "Failed to re-register timeclock event");
+                warn!(
+                    hc_id = %tc.hc_id,
+                    error = %e,
+                    "Could not register timeclock event {} ({}) with homeCore after connecting to the repeater: {e}. It is tried again on the next connection",
+                    tc.config.name,
+                    tc.hc_id
+                );
             }
             if let Err(e) = self.publisher.publish_availability(&tc.hc_id, true).await {
-                warn!(hc_id = %tc.hc_id, error = %e, "Failed to publish timeclock availability");
+                warn!(
+                    hc_id = %tc.hc_id,
+                    error = %e,
+                    "Could not mark timeclock event {} ({}) online in homeCore after connecting to the repeater: {e}. It shows offline until the next connection",
+                    tc.config.name,
+                    tc.hc_id
+                );
             }
             let schema = crate::schema::timeclock_schema_json();
             if let Err(e) = self
@@ -1373,11 +1634,17 @@ impl Bridge {
                 .register_device_schema_json(&tc.hc_id, &schema)
                 .await
             {
-                warn!(hc_id = %tc.hc_id, error = %e, "Failed to publish timeclock schema");
+                warn!(
+                    hc_id = %tc.hc_id,
+                    error = %e,
+                    "Could not publish the schema of timeclock event {} ({}) after connecting to the repeater: {e}. Clients may not offer its controls until the next connection",
+                    tc.config.name,
+                    tc.hc_id
+                );
             }
         }
         info!(
-            "Re-registered {} devices, {} scenes, {} timeclock events with homeCore",
+            "Connected to the Main Repeater, so registered again with homeCore and marked online: {} device(s), {} scene(s), {} timeclock event(s)",
             self.devices.len(),
             self.scenes.len(),
             self.time_clocks.len()
@@ -1393,7 +1660,13 @@ impl Bridge {
         for tc in &self.time_clocks {
             let patch = serde_json::json!({ "enabled": tc.enabled });
             if let Err(e) = self.publisher.publish_state(&tc.hc_id, &patch).await {
-                warn!(hc_id = %tc.hc_id, error = %e, "Failed to publish timeclock initial state");
+                warn!(
+                    hc_id = %tc.hc_id,
+                    error = %e,
+                    "Could not publish whether timeclock event {} ({}) is enabled after connecting to the repeater: {e}. It is published again on the next connection",
+                    tc.config.name,
+                    tc.hc_id
+                );
             }
         }
     }
@@ -1421,7 +1694,13 @@ impl Bridge {
             );
             state["active"] = serde_json::json!(scene.active);
             if let Err(e) = self.publisher.publish_state(&scene.hc_id, &state).await {
-                warn!(hc_id = %scene.hc_id, error = %e, "Failed to publish scene initial state");
+                warn!(
+                    hc_id = %scene.hc_id,
+                    error = %e,
+                    "Could not publish the state of scene {} ({}) after connecting to the repeater: {e}. It is published again when its LED reports or on the next connection",
+                    scene.config.name,
+                    scene.hc_id
+                );
             }
         }
     }
@@ -1435,7 +1714,13 @@ impl Bridge {
             if dev.is_output() {
                 let q = query_output(dev.config.integration_id);
                 if let Err(e) = send_cmd(write_tx, &q).await {
-                    warn!(hc_id = %dev.hc_id, error = %e, "Failed to query output state");
+                    warn!(
+                        hc_id = %dev.hc_id,
+                        error = %e,
+                        "Could not ask the Main Repeater the level of {} ({}): {e}. The connection is going down; it is asked again on the next connection",
+                        dev.config.name,
+                        dev.hc_id
+                    );
                 }
             } else if dev.is_group() {
                 // RA2 does not answer ?GROUP queries. Do not invent a vacant/clear
@@ -1449,7 +1734,14 @@ impl Bridge {
                     let led_comp = led_component_for_button(button);
                     let q = query_device_led(dev.config.integration_id, led_comp);
                     if let Err(e) = send_cmd(write_tx, &q).await {
-                        warn!(hc_id = %dev.hc_id, button, error = %e, "Failed to query LED state");
+                        warn!(
+                            hc_id = %dev.hc_id,
+                            button,
+                            error = %e,
+                            "Could not ask the Main Repeater the LED of button {button} on {} ({}): {e}. The connection is going down; it is asked again on the next connection",
+                            dev.config.name,
+                            dev.hc_id
+                        );
                     }
                 }
             }
@@ -1461,8 +1753,15 @@ impl Bridge {
             let led_comp = led_component_for_phantom_button(scene.config.button_component);
             let q = query_device_led(scene.config.main_repeater_id, led_comp);
             if let Err(e) = send_cmd(write_tx, &q).await {
-                warn!(hc_id = %scene.hc_id, button = scene.config.button_component,
-                    error = %e, "Failed to query scene LED state");
+                warn!(
+                    hc_id = %scene.hc_id,
+                    button = scene.config.button_component,
+                    error = %e,
+                    "Could not ask the Main Repeater the LED of scene {} ({}), phantom button {}: {e}. The connection is going down; it is asked again on the next connection",
+                    scene.config.name,
+                    scene.hc_id,
+                    scene.config.button_component
+                );
             }
         }
     }

@@ -69,7 +69,7 @@ impl DeviceRegistry {
             .as_ref()
             .is_some_and(|f| f.swap(false, std::sync::atomic::Ordering::Relaxed))
         {
-            info!("Republish requested, describing every device again");
+            info!("Describing every device to homeCore again with this report, because a republish was asked for");
             self.forget_published_schemas();
         }
 
@@ -77,7 +77,7 @@ impl DeviceRegistry {
             let device_id = match self.publisher.device_id(&update.local_id) {
                 Ok(id) => id,
                 Err(e) => {
-                    warn!(local_id = %update.local_id, error = %e, "Skipping a reading with no valid device id");
+                    warn!(local_id = %update.local_id, error = %e, "Skipping the reading for {} ({}): it makes no valid device id: {e}", update.name, update.local_id);
                     continue;
                 }
             };
@@ -90,7 +90,7 @@ impl DeviceRegistry {
                 .publish_state(&device_id, &update.state)
                 .await
             {
-                warn!(device_id, error = %e, "Failed to publish state");
+                warn!(device_id, error = %e, "Could not send the new readings of {} ({device_id}) to homeCore: {e}. They are sent again with the next report", update.name);
             }
         }
     }
@@ -103,7 +103,7 @@ impl DeviceRegistry {
         };
         let value = Value::Object(described.clone());
         if let Err(e) = crate::schema::publish(&self.publisher, device_id, &value).await {
-            warn!(device_id, error = %e, "Failed to publish device schema");
+            warn!(device_id, error = %e, "Could not send homeCore the attribute labels of {} ({device_id}): {e}. Tried again with the next report", update.name);
             return;
         }
         self.published_attrs
@@ -136,16 +136,16 @@ impl DeviceRegistry {
             )
             .await
         {
-            warn!(device_id = %device_id, error = %e, "Failed to register device");
+            warn!(device_id = %device_id, error = %e, "Could not register {} ({device_id}) with homeCore, first seen in the station's data: {e}. Tried again with the next report", update.name);
             return;
         }
 
         if let Err(e) = self.publisher.subscribe_commands(device_id).await {
-            warn!(device_id = %device_id, error = %e, "Failed to subscribe commands");
+            warn!(device_id = %device_id, error = %e, "Could not listen for homeCore commands to {} ({device_id}): {e}. Commands to it go unanswered until the plugin restarts", update.name);
         }
 
         if let Err(e) = self.publisher.publish_availability(device_id, true).await {
-            warn!(device_id, error = %e, "Failed to publish availability");
+            warn!(device_id, error = %e, "Could not mark {} ({device_id}) online in homeCore after registering it: {e}. Not sent again until the plugin restarts", update.name);
         }
 
         info!(device_id = %device_id, device_type = update.device_type, name = %update.name, "Registered {} ({}), first seen in the station's data", update.name, device_id);
@@ -168,10 +168,12 @@ fn remove_dead_snapshot(config_path: &str) {
         .unwrap_or(Path::new("."))
         .join(".published-device-ids.json");
     match std::fs::remove_file(&dead) {
-        Ok(()) => info!(path = %dead.display(), "Removed an unused device-id file"),
+        Ok(()) => {
+            info!(path = %dead.display(), "Removed {}, an old device-id file nothing reads any more", dead.display())
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
-            warn!(path = %dead.display(), error = %e, "Could not remove an unused device-id file")
+            warn!(path = %dead.display(), error = %e, "Could not remove {}, an old device-id file nothing reads any more: {e}. It is harmless; delete it by hand", dead.display())
         }
     }
 }
@@ -191,13 +193,13 @@ pub fn command_refusal() -> CommandResult {
 pub async fn refuse_command(publisher: &DevicePublisher, device_id: &str) {
     warn!(
         device_id,
-        "Command for an Ecowitt device refused: its readings can't be set"
+        "Refused a command for {device_id}: Ecowitt sensors only report readings, nothing on them can be set. The sender is told so"
     );
     if let Err(e) = publisher
         .publish_command_result(device_id, &command_refusal())
         .await
     {
-        warn!(device_id, error = %e, "Couldn't answer a command");
+        warn!(device_id, error = %e, "Could not send homeCore the refusal of a command for {device_id}: {e}. The command waits until homeCore gives up on it");
     }
 }
 

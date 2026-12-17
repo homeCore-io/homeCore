@@ -90,7 +90,7 @@ async fn read_unheard(
     for id in ids {
         match read(http, access, &id).await {
             Ok(Some((attrs, last_seen))) => {
-                info!(device = %id, ?last_seen, "Read from homeCore: not heard over MQTT yet");
+                info!(device = %id, ?last_seen, "Took the state of {id} from homeCore's API, as it has not been heard over MQTT yet");
                 if events.send(Event::Current(id, attrs, last_seen)).is_err() {
                     return false;
                 }
@@ -99,7 +99,7 @@ async fn read_unheard(
             // Its thermostat says what that leaves it without (a reading
             // missing, a switch unknown); asked again in a minute.
             Err(e) => {
-                warn!(device = %id, error = %e, "Could not read it from homeCore; trying again in a minute")
+                warn!(device = %id, error = %e, "{id} has not been heard over MQTT, and reading it from homeCore's API failed: {e}. Trying again in {} s", RECHECK.as_secs())
             }
         }
     }

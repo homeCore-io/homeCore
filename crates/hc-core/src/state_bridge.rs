@@ -238,7 +238,7 @@ impl StateBridge {
                         }
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                            warn!("State bridge (plugin messages) lagged by {n} events");
+                            warn!(skipped = n, "State bridge fell behind and skipped {n} plugin messages (heartbeats, manifests, alerts, replies); those are lost, and plugins send fresh ones on their next beat. The system may be overloaded");
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
@@ -249,7 +249,7 @@ impl StateBridge {
         // doesn't leave the old one handling plugin messages too.
         let _control = AbortOnDrop(control);
         let bridge = &*bridge;
-        info!("State bridge started");
+        info!("State bridge started; it now takes in device reports and plugin messages from the broker");
         loop {
             let received = tokio::select! {
                 r = rx.recv() => r,
@@ -274,7 +274,7 @@ impl StateBridge {
                 }) => {
                     let started = std::time::Instant::now();
                     if let Err(e) = bridge.handle_message(&topic, &payload, retain).await {
-                        warn!(topic, error = %e, "State bridge error");
+                        warn!(topic, error = %e, "State bridge could not handle a message on {topic}: {e}. The message is dropped; the bridge carries on with the next one");
                     }
                     // Messages are handled one at a time, and the bus holds
                     // only so many: one that takes this long is how reports
@@ -284,13 +284,15 @@ impl StateBridge {
                         warn!(
                             topic,
                             took_ms = took.as_millis() as u64,
-                            "State bridge: one message took long"
+                            "State bridge took {} ms to handle a message on {topic} (over {} ms); while one message is slow, later reports queue and may be skipped. The state store may be slow or busy",
+                            took.as_millis(),
+                            SLOW_MESSAGE.as_millis()
                         );
                     }
                 }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    warn!("State bridge lagged by {n} events");
+                    warn!(skipped = n, "State bridge fell behind and skipped {n} broker messages; device reports among them are lost until each device reports again. The system may be overloaded");
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
@@ -343,16 +345,18 @@ impl StateBridge {
                                 if let Err(e) =
                                     ph.publish(&result.target_topic, result.payload).await
                                 {
-                                    warn!(topic = %result.target_topic, error = %e, "Failed to relay cmd");
+                                    warn!(from = topic, topic = %result.target_topic, error = %e, "Could not relay the command on {topic} to the device's native topic {}: {e}. The command is not delivered; send it again once the broker connection is back", result.target_topic);
                                 }
                             } else {
-                                warn!("No publish handle — cannot relay cmd to native topic");
+                                warn!(from = topic, topic = %result.target_topic, "Could not relay the command on {topic} to the device's native topic {}: homeCore has no broker connection to publish with. The command is not delivered", result.target_topic);
                             }
                         }
                         return Ok(()); // Fully handled.
                     }
                     Ok(None) => {} // Not a mapped device; fall through.
-                    Err(e) => warn!(topic, error = %e, "Outbound router error"),
+                    Err(e) => {
+                        warn!(topic, error = %e, "Ecosystem profile could not translate the command on {topic} for its device: {e}. It is handled as an ordinary homeCore command instead")
+                    }
                 }
             }
         }
@@ -375,7 +379,7 @@ impl StateBridge {
                     }
                     if let Some(described) = device {
                         if let Err(e) = self.describe_profile_device(&device_id, &described).await {
-                            warn!(device_id, error = %e, "Could not register a profile device");
+                            warn!(device_id, error = %e, "Could not register {device_id} with the type and name its ecosystem profile ({profile}) gives it: {e}. Its reading is still stored; registration is tried again on its next report");
                         }
                     }
                     return self.handle_state(&device_id, &json_payload, partial).await;
@@ -399,7 +403,9 @@ impl StateBridge {
                         p.heard_unmatched(topic, payload);
                     }
                 }
-                Err(e) => warn!(topic, error = %e, "Inbound router error"),
+                Err(e) => {
+                    warn!(topic, error = %e, "Ecosystem profile could not translate the message on {topic}: {e}. It is handled as an ordinary homeCore topic instead")
+                }
             }
         }
 
@@ -486,20 +492,20 @@ impl StateBridge {
                     Some(ph) => match ph.publish_retained(topic, Vec::new()).await {
                         Ok(()) => info!(
                             topic,
-                            "Cleared an old retained message on a topic from before device \
-                             instances (homecore/devices/<instance>/<local id>/<kind>)"
+                            "Cleared the old retained message on {topic}: it uses the topic shape from before device \
+                             instances, which nothing reads now (homecore/devices/<instance>/<local id>/<kind>)"
                         ),
                         Err(e) => warn!(
                             topic,
                             error = %e,
-                            "Could not clear an old retained message on a topic from before \
-                             device instances; it is ignored"
+                            "Could not clear the old retained message on {topic} (topic shape from before \
+                             device instances): {e}. It is ignored, and seen again at the next start"
                         ),
                     },
                     None => warn!(
                         topic,
-                        "Ignored: an old retained message on a topic from before device \
-                         instances; no broker connection to clear it"
+                        "Ignored the old retained message on {topic} (topic shape from before device \
+                         instances); homeCore has no broker connection to clear it, so it comes back at the next start"
                     ),
                 }
                 return Ok(());
@@ -507,8 +513,8 @@ impl StateBridge {
             if first {
                 warn!(
                     topic,
-                    "Ignored: not a device topic (homecore/devices/<instance>/<local id>/<kind>); \
-                     a plugin writing this needs an update"
+                    "Ignored a message on {topic}: not a device topic (homecore/devices/<instance>/<local id>/<kind>). \
+                     Most likely a plugin on an SDK from before device instances; update that plugin. Said once per topic"
                 );
             }
             return Ok(());
@@ -551,10 +557,10 @@ impl StateBridge {
                     }
                 }
                 if let Err(e) = self.handle_device_registration(plugin_id, payload).await {
-                    warn!(plugin_id, error = %e, "Device registration upsert failed");
+                    warn!(plugin_id, error = %e, "Could not register a device for plugin {plugin_id}: {e}. That device is not added or updated; the plugin registers it again at its next start");
                 }
             } else if let Err(e) = self.handle_device_unregistration(plugin_id, payload).await {
-                warn!(plugin_id, error = %e, "Device unregister failed");
+                warn!(plugin_id, error = %e, "Could not unregister a device for plugin {plugin_id}: {e}. The device stays in homeCore; remove it from the app if it is gone");
             }
             return Ok(());
         }
@@ -588,17 +594,20 @@ impl StateBridge {
             Some(ph) => match ph.publish_retained(topic, Vec::new()).await {
                 Ok(()) => info!(
                     topic,
-                    "Cleared a retained message for a core device that no longer exists"
+                    device_id,
+                    "Cleared the retained message on {topic}: core device {device_id} no longer exists, so plugins should stop reading it"
                 ),
                 Err(e) => warn!(
                     topic,
                     error = %e,
-                    "Could not clear a retained message for a core device that no longer exists"
+                    device_id,
+                    "Could not clear the retained message on {topic} for core device {device_id}, which no longer exists: {e}. Plugins following it may still read the old value"
                 ),
             },
             None => warn!(
                 topic,
-                "A retained message for a core device that no longer exists; no broker connection to clear it"
+                device_id,
+                "Retained message on {topic} is for core device {device_id}, which no longer exists; homeCore has no broker connection to clear it, so plugins following it may still read the old value"
             ),
         }
         Ok(())
@@ -720,7 +729,7 @@ impl StateBridge {
                 Err(e) => warn!(
                     plugin_id,
                     error = %e,
-                    "Discarding malformed plugin capability manifest"
+                    "Discarded the capability manifest from plugin {plugin_id}: it does not parse ({e}). No capabilities update is sent for the plugin; it needs a fix"
                 ),
             }
             return true;
@@ -769,9 +778,12 @@ impl StateBridge {
                                 plugin_protocol_version = protocol_version.unwrap_or("?"),
                                 core_protocol_version = hc_types::PROTOCOL_VERSION,
                                 plugin_sdk_version = sdk_version.as_deref().unwrap_or("?"),
-                                "Plugin was built against a different hc-types wire protocol — \
-                                 protocol changes may not be visible. Rebuild the plugin against \
-                                 an SDK matching this core if rules or device events misbehave."
+                                "Plugin {plugin_id} speaks wire protocol {} but this homeCore speaks {} (plugin SDK {}); \
+                                 newer protocol features may not reach it. homeCore keeps talking to it. Update or rebuild the \
+                                 plugin against a matching SDK if its rules or device events misbehave",
+                                protocol_version.unwrap_or("?"),
+                                hc_types::PROTOCOL_VERSION,
+                                sdk_version.as_deref().unwrap_or("?")
                             ),
                             ProtocolCheck::Match => debug!(
                                 plugin_id,
@@ -815,7 +827,7 @@ impl StateBridge {
         let attrs = match incoming.as_object() {
             Some(m) => m.clone(),
             None => {
-                warn!(device_id, "State payload is not a JSON object; ignoring");
+                warn!(device_id, "Ignored a state report for {device_id}: the payload is not a JSON object of attributes. The device keeps its last state; its plugin needs a fix");
                 return Ok(());
             }
         };
@@ -962,7 +974,8 @@ impl StateBridge {
                 device_id,
                 previous_name = %previous_name,
                 current_name  = %device.name,
-                "Device name changed via state attribute"
+                "{device_id} renamed from \"{previous_name}\" to \"{}\": its state report carried a new name",
+                device.name
             );
             let _ = self.pub_bus.publish(Event::DeviceNameChanged {
                 timestamp: Utc::now(),
@@ -1011,7 +1024,7 @@ impl StateBridge {
             let schema = match self.store.get_device_schema(device_id).await {
                 Ok(s) => s,
                 Err(e) => {
-                    warn!(device_id, error = %e, "Couldn't read the schema for its units");
+                    warn!(device_id, error = %e, "Could not read the schema of {device_id} to learn its temperature units: {e}. Its temperatures are stored as reported, unconverted, until its schema changes or homeCore restarts");
                     None
                 }
             };
@@ -1036,7 +1049,7 @@ impl StateBridge {
                 plugin_id,
                 attribute = %name,
                 from,
-                "Temperature arrived in {from}; stored in °C. The plugin should publish °C"
+                "{device_id} reported {name} in {from} (plugin {plugin_id}); homeCore converted it and stored it in °C. The plugin should publish °C"
             );
         }
     }
@@ -1093,14 +1106,14 @@ impl StateBridge {
                 }
                 if d.device_type.take().is_some() {
                     if let Err(e) = self.store.upsert_device(&d).await {
-                        warn!(device_id, error = %e, "Could not take a device's type off");
+                        warn!(device_id, error = %e, "Could not remove the device type from {device_id} after its ecosystem profile stopped naming one: {e}. It keeps its old type and controls for now");
                         continue;
                     }
                     let _ = self.store.delete_device_schema(&device_id).await;
                     self.units.remove(&device_id);
                     info!(
                         device_id,
-                        "Device type taken off; its profile no longer names one"
+                        "Removed the device type from {device_id}: its ecosystem profile no longer names one, so it shows readings without controls"
                     );
                 }
             }
@@ -1115,7 +1128,7 @@ impl StateBridge {
             .unwrap_or_default();
         for device_id in gone {
             if let Err(e) = self.handle_availability(&device_id, false).await {
-                warn!(device_id, error = %e, "Could not mark a device offline");
+                warn!(device_id, error = %e, "Could not mark {device_id} offline after its ecosystem profile was turned off or deleted: {e}. It may still show as online");
             }
         }
         let Some(router) = self.router() else {
@@ -1130,7 +1143,7 @@ impl StateBridge {
             .unwrap_or_default();
         for (topic, payload) in replay {
             if let Err(e) = Box::pin(self.handle_mqtt(&topic, &payload)).await {
-                warn!(topic, error = %e, "Could not take in an earlier message");
+                warn!(topic, error = %e, "Could not take in the earlier message on {topic} for a profile just turned on or saved: {e}. Its device updates on its next report");
             }
         }
         for (_, device_id, described) in router.configured_devices() {
@@ -1138,11 +1151,13 @@ impl StateBridge {
                 Ok(Some(d)) if owned_by_plugin(&d) => {}
                 Ok(Some(_)) => {
                     if let Err(e) = self.describe_profile_device(&device_id, &described).await {
-                        warn!(device_id, error = %e, "Could not register a profile device");
+                        warn!(device_id, error = %e, "Could not apply the type and name its ecosystem profile gives {device_id}: {e}. Tried again on its next report");
                     }
                 }
                 Ok(None) => {}
-                Err(e) => warn!(device_id, error = %e, "Could not read a profile device"),
+                Err(e) => {
+                    warn!(device_id, error = %e, "Could not read {device_id} from the state store to apply its ecosystem profile: {e}. Tried again on its next report")
+                }
             }
         }
     }
@@ -1223,7 +1238,8 @@ impl StateBridge {
         let Some(instance) = owning_instance(device_id) else {
             warn!(
                 device_id,
-                plugin_id, "Registration refused: a device id is <instance>.<local id>"
+                plugin_id,
+                "Refused plugin {plugin_id}'s registration of {device_id}: a device id must be <instance>.<local id>. The device is not added; the plugin needs an update"
             );
             let _ = self.pub_bus.publish(Event::PluginRefused {
                 timestamp: Utc::now(),
@@ -1238,7 +1254,7 @@ impl StateBridge {
                 device_id,
                 plugin_id,
                 owner = instance,
-                "Registration refused: the id is another plugin's"
+                "Refused plugin {plugin_id}'s registration of {device_id}: that id belongs to instance {instance}, another plugin's. Nothing is changed"
             );
             let _ = self.pub_bus.publish(Event::PluginRefused {
                 timestamp: Utc::now(),
@@ -1287,7 +1303,7 @@ impl StateBridge {
                 match crate::rooms::place_reported(&self.store, Some(&self.pub_bus), raw).await {
                     Ok(placed) => placed,
                     Err(e) => {
-                        warn!(device_id, area = raw, error = %e, "Could not place device in a room");
+                        warn!(device_id, area = raw, error = %e, "Could not place {device_id} in the room its plugin calls \"{raw}\": {e}. It is filed under \"{normalized}\" instead");
                         Some(normalized)
                     }
                 }
@@ -1310,11 +1326,11 @@ impl StateBridge {
 
         if let (Some(raw), Some(canonical)) = (raw_device_type.as_deref(), device_type.as_deref()) {
             if raw != canonical {
-                info!(
+                debug!(
                     device_id,
                     raw_device_type = raw,
                     canonical_device_type = canonical,
-                    "Normalized device_type alias"
+                    "{device_id} registered with device type alias \"{raw}\"; stored as \"{canonical}\""
                 );
             }
         }
@@ -1362,7 +1378,7 @@ impl StateBridge {
                         device_id,
                         previous_name = %previous_name,
                         current_name  = %new_name,
-                        "Device name changed"
+                        "{device_id} renamed from \"{previous_name}\" to \"{new_name}\": plugin {plugin_id} registered it with the new name"
                     );
                     let _ = self.pub_bus.publish(Event::DeviceNameChanged {
                         timestamp: Utc::now(),
@@ -1390,7 +1406,7 @@ impl StateBridge {
                 let devices = self.store.list_devices().await?;
                 device.canonical_name = Some(ensure_unique_canonical_name(&device, &devices));
                 self.store.upsert_device(&device).await?;
-                info!(device_id, name = new_name, plugin_id, "Device registered");
+                info!(device_id, name = new_name, plugin_id, "Added new device {device_id} (\"{new_name}\"): plugin {plugin_id} registered it for the first time");
             }
         }
 
@@ -1420,7 +1436,8 @@ impl StateBridge {
                     None => {
                         warn!(
                             device_id,
-                            device_type, "Unknown device_type; no schema resolved"
+                            device_type,
+                            "{device_id} registered as device type \"{device_type}\", which the device type catalog does not know, and it has no schema of its own; the app can show its readings but no controls. Its plugin should send a schema or use a catalog type"
                         );
                     }
                 }
@@ -1476,7 +1493,7 @@ impl StateBridge {
             warn!(
                 device_id,
                 plugin_id,
-                "Unregister refused: not <instance>.<local id> in the sender's own instance"
+                "Refused plugin {plugin_id}'s request to unregister {device_id}: the id is not <instance>.<local id> in the plugin's own instance. Nothing is removed"
             );
             return Ok(());
         }
@@ -1498,7 +1515,10 @@ impl StateBridge {
             });
             info!(
                 device_id,
-                plugin_id, device_removed, schema_removed, "Device unregistered"
+                plugin_id,
+                device_removed,
+                schema_removed,
+                "Removed device {device_id}: plugin {plugin_id} unregistered it"
             );
         } else {
             debug!(
@@ -1681,14 +1701,14 @@ fn parse_plugin_alerts(payload: &[u8], plugin_id: &str) -> Vec<hc_types::alert::
             .filter_map(|v| {
                 serde_json::from_value(v)
                     .map_err(
-                        |e| warn!(plugin_id, error = %e, "Discarding an unparseable plugin alert"),
+                        |e| warn!(plugin_id, error = %e, "Dropped one alert from plugin {plugin_id}: it does not parse ({e}). Its other alerts are kept; the plugin needs a fix"),
                     )
                     .ok()
             })
             .collect(),
         Ok(serde_json::Value::Null) => Vec::new(),
         Ok(_) | Err(_) => {
-            warn!(plugin_id, "Plugin alerts must be a JSON array — ignored");
+            warn!(plugin_id, "Alerts from plugin {plugin_id} are not a JSON array, so none are taken; its alert list is treated as empty. The plugin needs a fix");
             Vec::new()
         }
     }
@@ -1707,13 +1727,13 @@ fn parse_plugin_ui(
             if ui.is_none() {
                 warn!(
                     plugin_id,
-                    "Plugin UI declares nothing the app can load; ignored"
+                    "Ignored the UI declaration in plugin {plugin_id}'s manifest: it declares nothing the app can load, so the app shows no plugin UI for it"
                 );
             }
             ui
         }
         Err(e) => {
-            warn!(plugin_id, error = %e, "Malformed plugin UI declaration; ignored");
+            warn!(plugin_id, error = %e, "Ignored the UI declaration in plugin {plugin_id}'s manifest: it does not parse ({e}). The app shows no plugin UI for it; the plugin needs a fix");
             None
         }
     }
@@ -1731,7 +1751,7 @@ fn parse_alert_kinds(
                 .filter_map(|v| {
                     serde_json::from_value(v.clone())
                         .map_err(|e| {
-                            warn!(plugin_id, error = %e, "Discarding an unparseable alert kind")
+                            warn!(plugin_id, error = %e, "Dropped one alert kind from plugin {plugin_id}'s manifest: it does not parse ({e}). Its other alert kinds are kept")
                         })
                         .ok()
                 })
@@ -1762,7 +1782,7 @@ fn parse_plugin_notices(
         .filter_map(|v| {
             serde_json::from_value::<hc_types::PluginNotice>(v.clone())
                 .map_err(
-                    |e| warn!(plugin_id, error = %e, "Discarding an unparseable plugin notice"),
+                    |e| warn!(plugin_id, error = %e, "Dropped one notice from plugin {plugin_id}'s heartbeat: it does not parse ({e}). The heartbeat and its other notices are kept"),
                 )
                 .ok()
         })

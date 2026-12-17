@@ -38,13 +38,20 @@ async fn main() {
     let cfg = match Config::load(&config_path) {
         Ok(c) => c,
         Err(e) => {
-            error!(error = %e, path = %config_path, "Failed to load config");
+            error!(error = %e, path = %config_path, "Could not load the settings file {config_path}: {e}. The plugin stops; fix the file and start it again");
             std::process::exit(1);
         }
     };
 
     for attempt in 1..=MAX_ATTEMPTS {
-        info!(attempt, max = MAX_ATTEMPTS, "Starting hc-ecowitt plugin");
+        info!(
+            attempt,
+            max = MAX_ATTEMPTS,
+            broker = %cfg.homecore.broker_host,
+            "Starting hc-ecowitt (attempt {attempt} of {MAX_ATTEMPTS}): connecting to the homeCore broker at {}:{}",
+            cfg.homecore.broker_host,
+            cfg.homecore.broker_port
+        );
         match try_start(
             &cfg,
             &config_path,
@@ -56,10 +63,10 @@ async fn main() {
             Ok(()) => return,
             Err(e) => {
                 if attempt < MAX_ATTEMPTS {
-                    error!(error = %e, attempt, "Startup failed; retrying in {RETRY_DELAY_SECS} s");
+                    error!(error = %e, attempt, "Start-up attempt {attempt} of {MAX_ATTEMPTS} failed: {e}. Trying again in {RETRY_DELAY_SECS} s");
                     tokio::time::sleep(Duration::from_secs(RETRY_DELAY_SECS)).await;
                 } else {
-                    error!(error = %e, "Startup failed after {MAX_ATTEMPTS} attempts; exiting");
+                    error!(error = %e, "Start-up failed {MAX_ATTEMPTS} times, the last with: {e}. The plugin stops; check the broker address and password in the settings file, then start it again");
                     std::process::exit(1);
                 }
             }
@@ -230,7 +237,7 @@ async fn try_start(
 
     // Publish active status.
     if let Err(e) = client.publish_plugin_status("active").await {
-        error!(error = %e, "Failed to publish plugin status");
+        error!(error = %e, "Could not tell homeCore the plugin is active: {e}. Start-up carries on");
     }
 
     // Start SDK event loop. Weather sensors are read-only: a command for one
@@ -242,7 +249,7 @@ async fn try_start(
     };
     tokio::spawn(async move {
         if let Err(e) = client.run_managed(on_command, mgmt).await {
-            error!(error = %e, "SDK event loop exited with error");
+            error!(error = %e, "The connection loop to homeCore stopped: {e}. It reconnects to the broker by itself, so this is a bug; please report it. Commands and settings requests from homeCore are no longer handled; restart the plugin");
         }
     });
 
@@ -264,7 +271,7 @@ async fn try_start(
                 allowed_source_ips.insert(addr);
             }
             Err(e) => {
-                warn!(value = %raw, error = %e, "ignoring invalid [ecowitt].allowed_source_ips entry");
+                warn!(value = %raw, error = %e, "Ignoring \"{raw}\" in [ecowitt].allowed_source_ips: it is not an IP address ({e}). Uploads from it are not allowed; correct the entry in Settings");
             }
         }
     }
@@ -281,7 +288,13 @@ async fn try_start(
         allowed_source_ips = cfg.ecowitt.allowed_source_ips.len(),
         gateway_ip = ?cfg.ecowitt.gateway_ip,
         poll_interval = cfg.ecowitt.poll_interval_secs,
-        "Ecowitt plugin started"
+        "Ecowitt plugin started: receiving gateway uploads on {}:{}, {}",
+        cfg.ecowitt.bind_addr,
+        cfg.ecowitt.listen_port,
+        match &cfg.ecowitt.gateway_ip {
+            Some(ip) => format!("polling the gateway at {ip} every {} s", cfg.ecowitt.poll_interval_secs),
+            None => "not polling (no gateway_ip set)".to_string(),
+        }
     );
 
     // Loopback + no poller is a configuration that cannot receive data from a
@@ -352,7 +365,7 @@ async fn try_start(
         tokio::spawn(async move {
             poller::run_poller(ip, interval, state).await;
         });
-        info!(gateway_ip = %gateway_ip, interval_secs = interval, "Gateway poller started");
+        info!(gateway_ip = %gateway_ip, interval_secs = interval, "Polling the gateway at {gateway_ip} for readings every {interval} s, because [ecowitt].gateway_ip is set");
     }
 
     // --- Start gateway-as-device poller ---
@@ -420,7 +433,7 @@ async fn try_start(
                     }
                     Err(e) => e,
                 };
-                warn!(ip = %ip, error = %e, "gateway-device refresh failed");
+                warn!(ip = %ip, error = %e, "Could not read the gateway's settings and details at {ip}: {e}. The gateway device is marked offline and read again in 5 minutes");
                 if let Ok(mut v) = verified.lock() {
                     *v = None;
                 }
@@ -457,16 +470,18 @@ async fn try_start(
                 last_search = Some(std::time::Instant::now());
                 match find_gateway_by_mac(&mac, &manual_hosts).await {
                     Some(found) if found != ip => {
-                        info!(mac = %mac, from = %ip, to = %found, "The gateway moved; following it");
+                        info!(mac = %mac, from = %ip, to = %found, "The gateway {mac} moved from {ip} to {found} (found by its MAC); reading it at the new address now");
                         update_cache(&gateway_cache, &cache_path, &found);
                         interval.reset_immediately();
                     }
                     Some(_) => {}
-                    None => warn!(mac = %mac, "The gateway was not found on the network"),
+                    None => {
+                        warn!(mac = %mac, ip = %ip, "The gateway {mac} did not answer as itself at {ip} and was not found elsewhere on the network by its MAC. It is looked for again within the hour; check it is powered and on the network")
+                    }
                 }
             }
         });
-        info!("Gateway-device poller started (300s cadence)");
+        info!("Reading the gateway's own settings and details every 300 s, to show the gateway as a device in homeCore");
     }
 
     // --- Retire devices whose sensors are no longer paired (retire.rs) ---
@@ -486,7 +501,7 @@ async fn try_start(
                 // Only the gateway as last confirmed by its MAC: another
                 // console's sensor list would retire this one's sensors.
                 let Some(ip) = verified.lock().ok().and_then(|v| v.clone()) else {
-                    warn!("Not checking for unpaired sensors: the gateway hasn't answered lately");
+                    warn!("Skipping this hour's check for unpaired sensors: the gateway did not answer its last settings read, so its sensor list can't be trusted. Checked again in an hour");
                     continue;
                 };
                 retire_unpaired(&publisher, &shared, &ip, &since_path).await;
@@ -976,14 +991,15 @@ async fn run_action(
     if action == "discover_gateways" {
         // UDP broadcast first — picks up everything on the same
         // broadcast domain.
-        let (mut found, udp_error) =
-            match udp_discovery::discover_gateways(Duration::from_secs(3)).await {
-                Ok(f) => (f, None),
-                Err(e) => {
-                    warn!(error = %e, "UDP gateway discovery could not run");
-                    (Vec::new(), Some(e.to_string()))
-                }
-            };
+        let (mut found, udp_error) = match udp_discovery::discover_gateways(Duration::from_secs(3))
+            .await
+        {
+            Ok(f) => (f, None),
+            Err(e) => {
+                warn!(error = %e, "Could not search for gateways by UDP broadcast: {e}. Only the manual_hosts are probed");
+                (Vec::new(), Some(e.to_string()))
+            }
+        };
 
         // Then HTTP-probe each manual_host. These are typically
         // consoles on VLANs the broadcast can't reach. Add their
@@ -1332,7 +1348,7 @@ async fn find_gateway_by_mac(mac: &str, manual_hosts: &[String]) -> Option<Strin
             .and_then(|v| v.get("ip").and_then(|s| s.as_str()))
             .map(str::to_string),
         Err(e) => {
-            warn!(error = %e, "UDP discovery for the gateway could not run");
+            warn!(mac, error = %e, "Could not search for the gateway {mac} by UDP broadcast: {e}. It is not found this time");
             None
         }
     }
@@ -1357,7 +1373,8 @@ fn update_cache(
         tracing::warn!(
             path = %cache_path.display(),
             error = %e,
-            "could not persist gateway-ip cache"
+            "Could not save the gateway address {ip} to {}: {e}. It is used until the plugin restarts, then looked up again",
+            cache_path.display()
         );
     }
 }
@@ -1736,11 +1753,11 @@ async fn retire_unpaired(
         match http_get_json(&format!("http://{ip}/get_sensors_info?page={page}")).await {
             Ok(v) if v.is_array() => pages.push(v),
             Ok(v) => {
-                warn!(page, answer = %v, "The gateway's sensor list is not a list; retiring nothing this time");
+                warn!(page, ip, answer = %v, "The gateway at {ip} answered page {page} of its sensor list with something that is not a list; retiring no devices this hour");
                 return;
             }
             Err(e) => {
-                warn!(page, error = %e, "The gateway's sensor list is unreadable; retiring nothing this time");
+                warn!(page, ip, error = %e, "Could not read page {page} of the sensor list from the gateway at {ip}: {e}. Retiring no devices this hour");
                 return;
             }
         }
@@ -1757,7 +1774,7 @@ async fn retire_unpaired(
     let mut since = retire::load(since_path);
     for id in &unbacked {
         if !since.contains_key(id) {
-            info!(device_id = %id, "No sensor is paired for this device; it is retired if that holds for a day");
+            info!(device_id = %id, "No sensor is paired for {id} on the gateway at {ip}; it is retired from homeCore if that holds for a day");
         }
     }
     let due = retire::step(&mut since, &unbacked, now);
@@ -1767,10 +1784,10 @@ async fn retire_unpaired(
             .await
         {
             Ok(()) => {
-                info!(device_id = %id, "Retired: no sensor paired for it on the gateway for a day")
+                info!(device_id = %id, "Retired {id} from homeCore: no sensor has been paired for it on the gateway for a day")
             }
             Err(e) => {
-                warn!(device_id = %id, error = %e, "Failed to retire device");
+                warn!(device_id = %id, error = %e, "Could not retire {id} from homeCore (no sensor paired for it for a day): {e}. Tried again at the next hourly check");
                 // Try again next time, without restarting the wait.
                 since.insert(id, now.saturating_sub(retire::GRACE.as_secs()));
             }
@@ -2000,7 +2017,7 @@ async fn push_custom_server(
         // Firmware without a login still takes the write; one that needs
         // it refuses below, and that refusal is the error said.
         if let Err(e) = gw_login(ip, password).await {
-            warn!(ip, error = %e, "Signing in to the gateway failed; writing anyway");
+            warn!(ip, error = %e, "Could not sign in to the gateway at {ip} before changing its custom upload settings: {e}. Writing anyway; firmware that needs the sign-in refuses the write");
         }
     }
     match dialect {

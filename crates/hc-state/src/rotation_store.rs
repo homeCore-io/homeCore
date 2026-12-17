@@ -29,10 +29,15 @@ impl RotationStore {
         let table = read_txn.open_table(ROTATIONS)?;
         let mut out = Vec::new();
         for row in table.iter()? {
-            let (_, v) = row?;
+            let (key, v) = row?;
             match serde_json::from_str::<Rotation>(v.value()) {
                 Ok(r) => out.push(r),
-                Err(e) => tracing::warn!(error = %e, "a stored rotation doesn't read; left out"),
+                Err(e) => tracing::warn!(
+                    key = key.value(),
+                    error = %e,
+                    "Leaving out rotation {} from the list: its stored record does not read ({e}). It stays in the state database unchanged and is not used while it does not read",
+                    key.value()
+                ),
             }
         }
         out.sort_by_key(|r| r.name.to_lowercase());

@@ -424,7 +424,8 @@ impl Bridge {
                 tracing::error!(
                     bridge = %api.target().bridge_id,
                     error = %format!("{e:#}"),
-                    "The Hue event stream stopped for good; changes arrive only at the resync"
+                    "Could not start Hue bridge {}'s event stream: {e:#}. Changes on this bridge are seen only at the periodic resync",
+                    api.target().bridge_id
                 );
             }
         });
@@ -507,7 +508,9 @@ impl Bridge {
             bridge_id = %target.bridge_id,
             matched = idx.is_some(),
             devices_removed,
-            "Unpair: dropped bridge and removed its devices"
+            "Removing Hue bridge {}: stopped reading it and unregistered {devices_removed} of its device(s){}",
+            target.bridge_id,
+            if idx.is_some() { "" } else { " (it was not running)" }
         );
         // Reconcile so the SDK unregisters the now-absent devices from
         // homeCore and persists the smaller published set.
@@ -621,7 +624,7 @@ impl Bridge {
             .publish_state_partial(device_id, &json!({ "live": live }))
             .await
         {
-            warn!(device_id, live, error = %e, "Could not publish whether the Hue event stream is up");
+            warn!(device_id, live, error = %e, "Could not tell homeCore that Hue bridge {device_id}'s event stream is {}: {e}. Its plugin page may show the wrong mode until the next read", if live { "up" } else { "down" });
         }
     }
 
@@ -738,7 +741,8 @@ impl Bridge {
             let bridges: Vec<&str> = unanswered.iter().map(|t| t.bridge_id.as_str()).collect();
             info!(
                 ?bridges,
-                "Keeping the devices of bridges that didn't answer; reconciling the rest"
+                "Cleaning up Hue devices that are gone, but keeping every device of bridge(s) {} because they did not answer this read (they may only be offline)",
+                bridges.join(", ")
             );
         }
         let mut kept: Vec<String> = unanswered.iter().map(|t| t.device_id()).collect();
@@ -798,12 +802,13 @@ impl Bridge {
                     info!(
                         count = report.stale_unregistered.len(),
                         devices = ?report.stale_unregistered,
-                        "Cleaned up stale Hue devices via SDK reconcile"
+                        "Removed {} Hue device(s) from homeCore that their bridges no longer have",
+                        report.stale_unregistered.len()
                     );
                 }
             }
             Err(e) => {
-                warn!(error = %e, "SDK reconcile_devices failed");
+                warn!(error = %e, "Could not clean up Hue devices that their bridges no longer have: {e}. Any such devices stay in homeCore; tried again at the next resync or Refresh devices");
             }
         }
     }
@@ -954,11 +959,11 @@ impl Bridge {
                 // One failed read with the event stream up: retried at once,
                 // and nothing said of it (no notice, no alert) unless the
                 // retry fails too.
-                warn!(bridge = %target.bridge_id, error = %format!("{e:#}"), "Hue bridge refresh failed; reading again");
+                warn!(bridge = %target.bridge_id, host = %target.host, error = %format!("{e:#}"), "Could not read Hue bridge {} at {}: {e:#}. Its event stream is up, so it is read again shortly; its devices are left as they are unless that read fails too", target.bridge_id, target.host);
                 self.refresh_owed.insert(target.bridge_id.clone());
             }
             Err(e) => {
-                warn!(bridge = %target.bridge_id, error = %format!("{e:#}"), "Hue bridge refresh failed");
+                warn!(bridge = %target.bridge_id, host = %target.host, error = %format!("{e:#}"), "Could not read Hue bridge {} at {}: {e:#}. It is shown as unreachable on the plugin's page; read again {}", target.bridge_id, target.host, if live { "shortly" } else { "at the next resync" });
                 // Its event stream still up, the bridge is there: one read
                 // failed (a 503 in a burst, a slow answer). Read again soon,
                 // not at the next resync; its devices stay as they were
@@ -1018,7 +1023,11 @@ impl Bridge {
         if crate::STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
             return std::future::pending().await;
         }
-        info!(bridges = self.apis.len(), "Hue bridge runtime started");
+        info!(
+            bridges = self.apis.len(),
+            "Hue runtime started with {} bridge(s); reading each now",
+            self.apis.len()
+        );
 
         let (event_tx, mut event_rx) = mpsc::channel::<EventstreamSignal>(128);
 
@@ -1033,7 +1042,7 @@ impl Bridge {
         let mut unanswered = Vec::new();
         for api in self.apis.clone() {
             if let Err(e) = self.refresh(&api).await {
-                warn!(bridge = %api.target().bridge_id, error = %e, "Initial bridge refresh failed");
+                warn!(bridge = %api.target().bridge_id, error = %e, "The first read of Hue bridge {} at start failed: {e:#}. Its devices are kept, not cleaned up; it is read again at the next resync", api.target().bridge_id);
                 unanswered.push(api.target().clone());
             }
         }
@@ -1079,7 +1088,7 @@ impl Bridge {
                     }
                     let waiting: Vec<String> = self.commands_waiting.drain().flat_map(|(_, d)| d).collect();
                     self.answer_dropped(&waiting, "The Hue plugin is stopping; the command was not sent.").await;
-                    info!("Stopping: no more reads or events from the Hue bridges");
+                    info!("hc-hue is stopping: no more reads or events from the Hue bridges, and {} waiting command(s) answered as not sent", waiting.len());
                     let _ = ack.send(());
                     return std::future::pending().await;
                 }
@@ -1088,11 +1097,11 @@ impl Bridge {
                 }
                 msg = hc_rx.recv() => {
                     let Some((device_id, payload)) = msg else {
-                        info!("homeCore command channel closed; stopping hc-hue runtime");
+                        info!("The command channel from homeCore closed, so the Hue runtime stops and the plugin exits");
                         break;
                     };
                     if let Err(e) = self.handle_homecore_command(&device_id, payload).await {
-                        warn!(device_id, error = %e, "Command handling failed");
+                        warn!(device_id, error = %e, "A homeCore command to Hue device {device_id} could not be carried out: {e:#}. It is not retried");
                     }
                 }
                 signal_msg = event_rx.recv() => {
@@ -1120,7 +1129,7 @@ impl Bridge {
                 sig = refresh_rx.recv() => {
                     match sig {
                         Some(req) => {
-                            info!("Manual refresh requested via manifest action");
+                            info!("Refresh devices was asked for{}; reading {} Hue bridge(s) now", if req.force_republish { " (saying every device again)" } else { "" }, self.apis.len());
                             let progress = req.progress;
                             if req.force_republish {
                                 // A person asked, so say everything again —
@@ -1172,7 +1181,7 @@ impl Bridge {
                                     unanswered.push(target.clone());
                                 }
                                 if let Err(e) = result {
-                                    warn!(bridge = %target.bridge_id, error = %e, "Manual refresh failed for bridge");
+                                    warn!(bridge = %target.bridge_id, error = %e, "Refresh devices: could not read Hue bridge {} at {}: {e:#}. Its devices are kept; it is read again at the next resync", target.bridge_id, target.host);
                                 }
                                 if let Some(p) = &progress {
                                     let _ = p
@@ -1205,7 +1214,7 @@ impl Bridge {
                 new = new_bridge_rx.recv() => {
                     match new {
                         Some(target) if self.came_back_removed(&target) => {
-                            info!(bridge_id = %target.bridge_id, "A removed Hue bridge came back with its old key; kept removed");
+                            info!(bridge_id = %target.bridge_id, "Hue bridge {} was removed, and came back with its old key; it stays removed. Pair it again to use it", target.bridge_id);
                         }
                         Some(target) => {
                             self.notices.clear("no_bridges");
@@ -1245,7 +1254,7 @@ impl Bridge {
                                 // there from now, not after a restart.
                                 let moved = !target.host.is_empty() && target.host != api.target().host;
                                 if moved {
-                                    info!(bridge_id = %target.bridge_id, from = %api.target().host, to = %target.host, "The Hue bridge is at a new address");
+                                    info!(bridge_id = %target.bridge_id, from = %api.target().host, to = %target.host, "Hue bridge {} moved from {} to {} (a new DHCP lease, probably); reads, commands and its event stream go there from now", target.bridge_id, api.target().host, target.host);
                                     api = api.moved_to(&target.host);
                                     self.apis[idx] = api.clone();
                                     if self.cfg.hue.eventstream_enabled && api.has_app_key() {
@@ -1256,7 +1265,9 @@ impl Bridge {
                                     bridge_id = %target.bridge_id,
                                     host = %target.host,
                                     newly_authorized = !was_authorized && api.has_app_key(),
-                                    "Re-paired an already-running bridge; adopted the new app key"
+                                    "Hue bridge {} at {} was paired again while running; using its new key",
+                                    target.bridge_id,
+                                    target.host
                                 );
                                 // Going unauthorized → authorized is the moment this
                                 // bridge becomes usable: start its eventstream and pull
@@ -1269,7 +1280,8 @@ impl Bridge {
                                     if let Err(e) = self.refresh(&api).await {
                                         warn!(
                                             error = %e,
-                                            "Initial refresh of newly-authorized bridge failed"
+                                            "Hue bridge {} was just paired, but the first read of it failed: {e:#}. It is read again at the next resync",
+                                            target.bridge_id
                                         );
                                     }
                                 }
@@ -1277,7 +1289,9 @@ impl Bridge {
                                 info!(
                                     bridge_id = %target.bridge_id,
                                     host = %target.host,
-                                    "New bridge added at runtime via pair action"
+                                    "Hue bridge {} at {} was paired on the plugin's page; registering it and starting to read it",
+                                    target.bridge_id,
+                                    target.host
                                 );
                                 let api = HueApiClient::new(target.clone());
                                 self.apis.push(api.clone());
@@ -1288,7 +1302,7 @@ impl Bridge {
                                     self.start_eventstream(&api, &event_tx);
                                 }
                                 if let Err(e) = self.refresh(&api).await {
-                                    warn!(error = %e, "Initial refresh of newly-paired bridge failed");
+                                    warn!(bridge = %target.bridge_id, error = %e, "Hue bridge {} was just paired, but the first read of it failed: {e:#}. It is read again at the next resync", target.bridge_id);
                                 }
                             }
                         }
@@ -1319,7 +1333,7 @@ impl Bridge {
                 }
                 _ = heartbeat_tick.tick() => {
                     if let Err(e) = self.publisher.publish_plugin_status("active").await {
-                        warn!(error = %e, "Failed to publish plugin status");
+                        warn!(error = %e, "Could not send hc-hue's heartbeat status (active) to homeCore: {e}. Tried again at the next heartbeat in {} s", self.cfg.hue.heartbeat_secs.max(5));
                     }
                     self.update_stream_notices(Instant::now());
                     self.update_diagnostics();
@@ -1391,7 +1405,7 @@ impl Bridge {
                         "eventstream_fallback_ratio_recent_pct": recent_fallback_ratio,
                     });
                     if let Err(e) = self.publisher.publish_event("plugin_metrics", &metrics).await {
-                        warn!(error = %e, "Failed to publish plugin_metrics event");
+                        warn!(error = %e, "Could not send hc-hue's event stream metrics (plugin_metrics) to homeCore: {e}. These are dropped; new ones are sent at the next heartbeat");
                     }
 
                     self.metrics.refresh_signal.reset_recent();
@@ -1404,7 +1418,7 @@ impl Bridge {
         }
 
         if let Err(e) = self.publisher.publish_plugin_status("offline").await {
-            warn!(error = %e, "Failed to publish plugin status");
+            warn!(error = %e, "hc-hue is stopping but could not tell homeCore it is offline: {e}. homeCore may show it active until it notices the plugin is gone");
         }
         Ok(())
     }
@@ -1450,7 +1464,7 @@ impl Bridge {
                         .is_some_and(|t| (chrono::Utc::now() - *t).num_seconds() < 10);
                     if live && was != Some(true) && !(was.is_none() && just_read) {
                         if let Err(e) = self.refresh(&api).await {
-                            warn!(bridge = %bridge_id, error = %e, "Refresh after the event stream came back failed");
+                            warn!(bridge = %bridge_id, error = %e, "Hue bridge {bridge_id}'s event stream is back, but reading what changed meanwhile failed: {e:#}. It is read again at the next resync");
                         }
                     }
                 }
@@ -1490,7 +1504,7 @@ impl Bridge {
                 Err(e) => {
                     // One event that could not be applied is not a reason to
                     // stop the plugin: read the bridge instead.
-                    warn!(bridge = %bridge_id, error = %format!("{e:#}"), "Could not apply a Hue event; refreshing the bridge");
+                    warn!(bridge = %bridge_id, error = %format!("{e:#}"), "Could not apply an event from Hue bridge {bridge_id}: {e:#}. The event is skipped and the whole bridge read instead");
                     EventApplyOutcome::NeedsRefresh {
                         reason: "apply_failed".into(),
                     }
@@ -1631,7 +1645,7 @@ impl Bridge {
                     .publish_command_result(device_id, &started)
                     .await
                 {
-                    warn!(device_id, error = %e, "Failed to publish command result");
+                    warn!(device_id, error = %e, "Could not send the result of a command to Hue device {device_id} back to homeCore: {e}. The caller is not told how the command went");
                 }
                 return Ok(());
             }
@@ -1837,7 +1851,7 @@ impl Bridge {
                 )
             }
             (_, other) => {
-                warn!(device_id, command = ?other, "Command not supported by this kind of Hue device");
+                warn!(device_id, command = ?other, "Hue device {device_id} does not take this command ({other:?}): its kind of device has no such command. Answered as unsupported");
                 let operation = match other {
                     PluginCommand::SetLightState(_) => "set_light_state",
                     PluginCommand::ActivateScene { .. } => "activate_scene",
@@ -1943,7 +1957,9 @@ impl Bridge {
             warn!(
                 bridge = bridge_id,
                 operation = job.sent.operation,
-                "The bridge's command task has stopped"
+                "The command queue of Hue bridge {bridge_id} has stopped, so {} to {} was not sent. It is answered as unavailable",
+                job.sent.operation,
+                job.sent.device_id
             );
             if let Some(waiting) = self.commands_waiting.get_mut(bridge_id) {
                 if let Some(i) = waiting.iter().rposition(|d| *d == job.sent.device_id) {
@@ -1958,7 +1974,7 @@ impl Bridge {
             let device_id = job.sent.device_id.clone();
             tokio::spawn(async move {
                 if let Err(e) = publisher.publish_command_result(&device_id, &result).await {
-                    warn!(device_id, error = %e, "Failed to publish command result");
+                    warn!(device_id, error = %e, "Could not send the result of a command to Hue device {device_id} back to homeCore: {e}. The caller is not told how the command went");
                 }
             });
         }
@@ -1995,7 +2011,7 @@ impl Bridge {
                 .publish_command_result(&sent.device_id, &gone)
                 .await
             {
-                warn!(device_id = %sent.device_id, error = %e, "Failed to publish command result");
+                warn!(device_id = %sent.device_id, error = %e, "Could not tell homeCore that a command to Hue device {} failed because the device is gone from its bridge: {e}. The caller is not told how the command went", sent.device_id);
             }
             return;
         }
@@ -2077,7 +2093,7 @@ impl Bridge {
                         self.refresh_owed.insert(bridge_id.to_string());
                         // Not recorded as the device's last command: that
                         // succeeded, and the next read said it had failed.
-                        warn!(device_id, error = %format!("{e:#}"), "The read after a command failed");
+                        warn!(device_id, error = %format!("{e:#}"), "A command to Hue device {device_id} went through, but reading its bridge afterwards failed: {e:#}. The bridge is read again shortly");
                     }
                 }
             }
@@ -2125,7 +2141,7 @@ impl Bridge {
     /// the link button, so it runs on its own: the runtime used to sleep in
     /// here, and every light stopped answering until somebody pressed it.
     async fn spawn_device_pairing(&mut self, device_id: &str, api: &HueApiClient) {
-        info!(device_id, bridge_id = %api.target().bridge_id, "Hue bridge pairing requested");
+        info!(device_id, bridge_id = %api.target().bridge_id, "Pairing with Hue bridge {} at {} was asked for; waiting up to 30 s for its link button to be pressed", api.target().bridge_id, api.target().host);
         self.publish_bridge_pairing_progress(
             device_id,
             &api.target().bridge_id,
@@ -2165,7 +2181,7 @@ impl Bridge {
                             )
                             .await
                         {
-                            warn!(device_id, error = %e, "Could not publish the pairing phase");
+                            warn!(device_id, error = %e, "Could not show on Hue bridge device {device_id} that pairing is waiting for its link button: {e}. Pairing goes on");
                         }
                         tokio::time::sleep(Duration::from_secs(2)).await;
                     }
@@ -2190,21 +2206,21 @@ impl Bridge {
                         )
                     });
                     if let Err(e) = writer.persist(&delta).await {
-                        warn!(error = %e, "Failed to persist bridge app_key; re-pairing will be needed after restart");
+                        warn!(device_id, error = %e, "Paired Hue bridge {}, but homeCore could not save its key: {e:#}. It runs now, but needs pairing again after the plugin restarts", api.target().bridge_id);
                     }
                     let mut paired = api.target().clone();
                     paired.app_key = Some(app_key);
                     if new_bridge_tx.send(paired).await.is_err() {
                         // The key is kept; the runtime is going away and the
                         // next start uses it.
-                        warn!(device_id, "Paired, but the Hue runtime has stopped; the bridge is used after the plugin restarts");
+                        warn!(device_id, "Paired Hue bridge {}, but the Hue runtime has stopped, so it is not used now. Its key is kept; the bridge is used after the plugin restarts", api.target().bridge_id);
                     }
                     json!({ "pairing_in_progress": false, "pairing_status": "paired",
                             "pairing_last_phase": "paired", "pairing_last_result": "success",
                             "pairing_last_error": null })
                 }
                 Err(e) => {
-                    warn!(device_id, error = %e, "Hue bridge pairing failed");
+                    warn!(device_id, error = %e, "Pairing with Hue bridge {} at {} failed: {e}. Shown on the bridge's device; pair it again to retry", api.target().bridge_id, api.target().host);
                     json!({ "pairing_in_progress": false, "pairing_status": "failed",
                             "pairing_last_phase": "failed", "pairing_last_result": "failed",
                             "pairing_last_error": e })
@@ -2214,7 +2230,7 @@ impl Bridge {
                 return;
             }
             if let Err(e) = publisher.publish_state_partial(&device_id, &patch).await {
-                warn!(device_id, error = %e, "Could not publish how pairing ended");
+                warn!(device_id, error = %e, "Could not show how pairing ended on Hue bridge device {device_id}: {e}. Its state may still say pairing is under way");
             }
         });
         // One per bridge; a Remove stops it (it re-added the bridge when the
@@ -2247,7 +2263,7 @@ impl Bridge {
                 .publish_command_result(device_id, &result)
                 .await
             {
-                warn!(device_id, error = %e, "Failed to publish command result");
+                warn!(device_id, error = %e, "Could not send the result of a command to Hue device {device_id} back to homeCore: {e}. The caller is not told how the command went");
             }
         }
     }
@@ -2267,10 +2283,10 @@ impl Bridge {
         }
         warn!(
             device_id,
-            "Command for an unmanaged Hue device — it is still registered in \
-             homeCore but this plugin has no binding for it, so the command was \
-             dropped.  Check publish_grouped_lights / publish_bridge_home, or \
-             remove the stale device."
+            "Dropped a command to Hue device {device_id}: it is still registered in \
+             homeCore, but this plugin no longer manages it (it is gone from its bridge, \
+             or publish_grouped_lights or publish_bridge_home turned it off). Remove the \
+             stale device, or check those settings"
         );
         // Not `observe_command_result`: its state patch would refresh this
         // device's `last_seen` and disguise the staleness that marks it.
@@ -2289,7 +2305,7 @@ impl Bridge {
             .publish_event("plugin_command_result", &payload)
             .await
         {
-            warn!(device_id, error = %e, "Failed to publish unrouted-command event");
+            warn!(device_id, error = %e, "Could not send the plugin_command_result event for the dropped command to unmanaged Hue device {device_id}: {e}. The event is dropped");
         }
         let result = plugin_sdk_rs::CommandResult::failed(
             "unmanaged_device",
@@ -2301,7 +2317,7 @@ impl Bridge {
             .publish_command_result(device_id, &result)
             .await
         {
-            warn!(device_id, error = %e, "Failed to publish command result");
+            warn!(device_id, error = %e, "Could not send the result of a command to Hue device {device_id} back to homeCore: {e}. The caller is not told how the command went");
         }
     }
 
@@ -2509,7 +2525,7 @@ impl Bridge {
             .publish_state_partial(device_id, &patch)
             .await
         {
-            warn!(device_id, operation, error = %e, "Failed to publish command result state patch");
+            warn!(device_id, operation, error = %e, "Could not record the result of {operation} on Hue device {device_id}'s state: {e}. Its last command result shown in homeCore is out of date until the next read");
         }
 
         // `cmd/result` goes before the older `plugin_command_result` event:
@@ -2532,7 +2548,7 @@ impl Bridge {
                 .publish_command_result(device_id, &result)
                 .await
             {
-                warn!(device_id, operation, error = %e, "Failed to publish command result");
+                warn!(device_id, operation, error = %e, "Could not send the result of {operation} on Hue device {device_id} back to homeCore: {e}. The caller is not told how the command went");
             }
         }
 
@@ -2551,7 +2567,7 @@ impl Bridge {
             .publish_event("plugin_command_result", &payload)
             .await
         {
-            warn!(device_id, operation, error = %e, "Failed to publish command result event");
+            warn!(device_id, operation, error = %e, "Could not send the plugin_command_result event for {operation} on Hue device {device_id}: {e}. The event is dropped; the command itself is not affected");
         }
     }
 
@@ -2644,7 +2660,7 @@ impl Bridge {
             .publish_event("scene_activated", &payload)
             .await
         {
-            warn!(device_id, scene_id, error = %e, "Failed to publish scene_activated event");
+            warn!(device_id, scene_id, error = %e, "Hue scene {scene_id} ({device_id}) was activated, but the scene_activated event could not be sent to homeCore: {e}. The event is dropped; the scene itself is on");
         }
     }
 
@@ -2656,7 +2672,7 @@ impl Bridge {
             .publish_event("group_action_applied", &payload)
             .await
         {
-            warn!(device_id, group_id, error = %e, "Failed to publish group_action_applied event");
+            warn!(device_id, group_id, error = %e, "A command to Hue group {group_id} ({device_id}) was applied, but the group_action_applied event could not be sent to homeCore: {e}. The event is dropped");
         }
     }
 
@@ -2679,7 +2695,7 @@ impl Bridge {
             .publish_event("entertainment_action_applied", &payload)
             .await
         {
-            warn!(device_id, config_id, error = %e, "Failed to publish entertainment_action_applied event");
+            warn!(device_id, config_id, error = %e, "Hue entertainment area {config_id} ({device_id}) was switched, but the entertainment_action_applied event could not be sent to homeCore: {e}. The event is dropped");
         }
     }
 
@@ -2714,7 +2730,7 @@ impl Bridge {
             .publish_state_partial(device_id, &patch)
             .await
         {
-            warn!(device_id, config_id, error = %e, "Failed to publish entertainment command context patch");
+            warn!(device_id, config_id, error = %e, "Could not record the last command on Hue entertainment area {config_id} ({device_id}) in its state: {e}. It shows the previous one until the next change");
         }
     }
 
@@ -2753,7 +2769,7 @@ impl Bridge {
             .publish_state_partial(device_id, &patch)
             .await
         {
-            warn!(device_id, bridge_id, error = %e, "Failed to publish bridge pairing state patch");
+            warn!(device_id, bridge_id, error = %e, "Could not show the pairing progress of Hue bridge {bridge_id} on its device {device_id}: {e}. Pairing goes on; its state may show an older step");
         }
 
         let event = translator::bridge_pairing_event(
@@ -2775,7 +2791,7 @@ impl Bridge {
             .publish_event("bridge_pairing_status", &event)
             .await
         {
-            warn!(device_id, bridge_id, error = %e, "Failed to publish bridge_pairing_status event");
+            warn!(device_id, bridge_id, error = %e, "Could not send the bridge_pairing_status event for Hue bridge {bridge_id}: {e}. The event is dropped; pairing goes on");
         }
     }
 }

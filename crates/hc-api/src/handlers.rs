@@ -133,7 +133,8 @@ pub async fn system_versions(State(s): State<AppState>) -> impl IntoResponse {
         // own version rather than 500-ing. Operator can fix the file.
         tracing::warn!(
             path = VERSIONS_PATH,
-            "versions.json present but not valid JSON; falling back to core version"
+            "{VERSIONS_PATH} is there but is not valid JSON, so GET /system/versions reports \
+             only homeCore's own version; fix or remove the file"
         );
     }
 
@@ -166,7 +167,7 @@ pub async fn get_log_level(State(s): State<AppState>) -> impl IntoResponse {
 
 pub async fn set_log_level(
     State(s): State<AppState>,
-    _: PluginsWrite,
+    PluginsWrite(claims): PluginsWrite,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     let Some(ref handle) = s.log_level_handle else {
@@ -185,7 +186,13 @@ pub async fn set_log_level(
     };
     match handle.set_level(level) {
         Ok(()) => {
-            tracing::info!(level, "Log level changed via API");
+            tracing::info!(
+                level,
+                user = %claims.sub,
+                "homeCore's log level is now {level}, set by {} through the API; it lasts until \
+                 homeCore restarts",
+                claims.sub
+            );
             (StatusCode::OK, Json(json!({ "ok": true, "level": level }))).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -317,7 +324,11 @@ pub async fn system_status(State(s): State<AppState>) -> impl IntoResponse {
     {
         Ok(rows) => rows.first().map(|e| e.ts),
         Err(e) => {
-            tracing::warn!(error = %e, "Could not read last backup time from the audit log");
+            tracing::warn!(
+                error = %e,
+                "Could not read when the last backup was made from the audit log ({e}); the \
+                 system status reports none"
+            );
             None
         }
     };
@@ -1062,7 +1073,14 @@ async fn remember_removed(s: &AppState, before: &[DeviceState], id: &str) {
         uninstalled: false,
     };
     if let Err(e) = s.store.forget_device(f).await {
-        tracing::warn!(device_id = %id, error = %e, "could not remember a removed device");
+        tracing::warn!(
+            device_id = %id,
+            plugin_id = %d.plugin_id,
+            error = %e,
+            "Could not remember that device {id} was removed ({e}); the next time {} reports \
+             it, it comes back",
+            d.plugin_id
+        );
     }
 }
 
@@ -1742,7 +1760,12 @@ pub async fn create_glue(
     if dev.device_type.as_deref() == Some("group") {
         if let Err(e) = hc_core::glue::group::recalculate(&s.store, &s.event_bus, &device_id).await
         {
-            tracing::warn!(%device_id, error = %e, "new group not recalculated");
+            tracing::warn!(
+                %device_id,
+                error = %e,
+                "Created group {device_id} but could not work out its members' state ({e}); it \
+                 shows no members active until one of them changes"
+            );
         }
     }
 
@@ -1988,7 +2011,13 @@ pub async fn update_glue(
             if let Err(e) =
                 hc_core::glue::group::recalculate(&s.store, &s.event_bus, &dev.device_id).await
             {
-                tracing::warn!(device_id = %dev.device_id, error = %e, "group not recalculated after its settings changed");
+                tracing::warn!(
+                    device_id = %dev.device_id,
+                    error = %e,
+                    "Group {}'s settings changed but its state could not be worked out again \
+                     ({e}); it is next time one of its members changes",
+                    dev.device_id
+                );
             }
         }
         // A moved line or flap guard: above or below it now, not at the next reading.
@@ -2806,11 +2835,21 @@ pub async fn delete_mode(
             .into_response();
     }
     let devices_before = s.store.list_devices().await.unwrap_or_else(|e| {
-        tracing::warn!(mode_id = %id, error = %e, "delete_mode: could not read devices");
+        tracing::warn!(
+            mode_id = %id,
+            error = %e,
+            "Deleting mode {id}: the device list can't be read ({e}), so automations naming it \
+             by name (not id) may be missed and stay on"
+        );
         Vec::new()
     });
     if let Err(e) = s.store.delete_device(&id).await {
-        tracing::warn!(mode_id = %id, error = %e, "delete_mode: failed to remove device from store");
+        tracing::warn!(
+            mode_id = %id,
+            error = %e,
+            "Deleted mode {id} from the modes file, but could not remove its device from the \
+             device store ({e}); its device may still be listed"
+        );
     }
     // Rules naming the mode are turned off and say why, as for a removed
     // device: here too, not only from the removal event, in case its device
@@ -2818,8 +2857,12 @@ pub async fn delete_mode(
     if let Some(rfs) = &s.rule_file_store {
         let off = rfs.device_removed(&id, devices_before).await;
         if !off.is_empty() {
-            tracing::warn!(mode_id = %id, rules = ?off,
-                "Automations turned off: they used a mode that was deleted");
+            tracing::warn!(
+                mode_id = %id,
+                rules = ?off,
+                "Turned off automations {off:?}: they used mode {id}, which was deleted. Point \
+                 them at another mode to turn them on"
+            );
         }
     }
     (StatusCode::NO_CONTENT, Json(json!({}))).into_response()
@@ -3619,7 +3662,11 @@ pub async fn delete_automation(
             Ok(false) => {
                 // File not found on disk — could have been manually deleted.
                 // Still remove from live handle below.
-                tracing::warn!(%id, "Rule file not found on disk during delete — removing from memory only");
+                tracing::warn!(
+                    %id,
+                    "Deleting rule {id}: its file was not in the rules directory (removed by \
+                     hand?), so it was only removed from the running rules"
+                );
             }
             Err(e) => {
                 return (
@@ -4088,12 +4135,20 @@ pub async fn repoint_automations(
                             Ok(true) => rotations_moved.push(r.name),
                             Ok(false) => {}
                             Err(e) => {
-                                tracing::warn!(rotation = %r.name, "repoint: rotation not moved: {e}")
+                                tracing::warn!(
+                                    rotation = %r.name,
+                                    "Moving rules from device {from} to {to}: rotation {:?} could \
+                                     not be moved with them ({e}); it still plays on {from}",
+                                    r.name
+                                )
                             }
                         }
                     }
                 }
-                Err(e) => tracing::warn!("repoint: rotations not read: {e}"),
+                Err(e) => tracing::warn!(
+                    "Moving rules from device {from} to {to}: the rotations could not be read \
+                     ({e}), so any playing on {from} were not moved"
+                ),
             }
             (
                 StatusCode::OK,
@@ -4824,7 +4879,10 @@ pub async fn import_automations(
                     if !rollback_failed.is_empty() {
                         tracing::error!(
                             failures = ?rollback_failed,
-                            "Import rollback could not remove every rule file"
+                            "Importing automations failed writing rule {} ({e}), and undoing the \
+                             import could not remove every rule file it had written: \
+                             {rollback_failed:?}. Remove those from the rules directory by hand",
+                            rule.id
                         );
                     }
                     return (
@@ -5163,7 +5221,12 @@ async fn remove_plugin_devices(s: &AppState, plugin_id: &str) -> (usize, Vec<Str
     let devices_before = match s.store.list_devices().await {
         Ok(d) => d,
         Err(e) => {
-            tracing::warn!(plugin_id, error = %e, "remove_plugin_devices: list_devices failed");
+            tracing::warn!(
+                plugin_id,
+                error = %e,
+                "Uninstalling {plugin_id}: the device list can't be read ({e}), so its devices \
+                 were not removed; remove them by hand under Devices"
+            );
             return (0, Vec::new(), Vec::new());
         }
     };
@@ -5184,9 +5247,13 @@ async fn remove_plugin_devices(s: &AppState, plugin_id: &str) -> (usize, Vec<Str
                     continue;
                 };
                 if let Err(e) = ph.publish_retained(&topic, Vec::new()).await {
-                    tracing::warn!(device_id = %id, topic, error = %e,
-                        "Could not clear a removed device's retained topic; it may come back \
-                         as a device with no plugin when core next starts");
+                    tracing::warn!(
+                        device_id = %id,
+                        topic,
+                        error = %e,
+                        "Uninstalling {plugin_id}: could not clear {topic} for its device {id} \
+                         ({e}); the device may come back with no plugin when homeCore next starts"
+                    );
                 }
             }
         }
@@ -5205,9 +5272,13 @@ async fn remove_plugin_devices(s: &AppState, plugin_id: &str) -> (usize, Vec<Str
                 uninstalled: true,
             };
             if let Err(e) = s.store.forget_device(f).await {
-                tracing::warn!(device_id = %id, error = %e,
-                    "Could not remember an uninstalled plugin's device; a last report from \
-                     the plugin may bring it back");
+                tracing::warn!(
+                    device_id = %id,
+                    plugin_id,
+                    error = %e,
+                    "Uninstalling {plugin_id}: could not remember its device {id} as removed \
+                     ({e}); a last report from the plugin may bring it back"
+                );
             }
         }
         match s.store.delete_device(id).await {
@@ -5232,7 +5303,13 @@ async fn remove_plugin_devices(s: &AppState, plugin_id: &str) -> (usize, Vec<Str
             }
             Ok(false) => {} // race: gone between list and delete — not an error
             Err(e) => {
-                tracing::warn!(device_id = %id, error = %e, "remove_plugin_devices: delete failed");
+                tracing::warn!(
+                    device_id = %id,
+                    plugin_id,
+                    error = %e,
+                    "Uninstalling {plugin_id}: could not delete its device {id} ({e}); remove it \
+                     by hand under Devices"
+                );
             }
         }
     }
@@ -5247,9 +5324,13 @@ pub(crate) async fn bring_back_uninstalled(s: &AppState, plugin_id: &str) {
     let forgotten = match s.store.list_forgotten().await {
         Ok(f) => f,
         Err(e) => {
-            tracing::warn!(plugin_id, error = %e,
-                "Could not read the removed devices; the plugin's devices from before its \
-                 uninstall stay removed (bring them back under Removed devices)");
+            tracing::warn!(
+                plugin_id,
+                error = %e,
+                "Installing {plugin_id} again: the removed devices list can't be read ({e}), so \
+                 its devices from before its uninstall stay removed; bring them back under \
+                 Removed devices"
+            );
             return;
         }
     };
@@ -5258,8 +5339,14 @@ pub(crate) async fn bring_back_uninstalled(s: &AppState, plugin_id: &str) {
         .filter(|f| f.uninstalled && f.plugin_id == plugin_id)
     {
         if let Err(e) = s.store.unforget_device(&f.device_id).await {
-            tracing::warn!(plugin_id, device_id = %f.device_id, error = %e,
-                "Could not bring back a device the plugin's uninstall removed");
+            tracing::warn!(
+                plugin_id,
+                device_id = %f.device_id,
+                error = %e,
+                "Installing {plugin_id} again: could not bring back its device {} that the \
+                 uninstall removed ({e}); bring it back under Removed devices",
+                f.device_id
+            );
         }
     }
 }
@@ -5306,11 +5393,21 @@ pub async fn plugin_removal_preview(
             {
                 Ok(Ok(found)) => found,
                 Ok(Err(e)) => {
-                    tracing::warn!(plugin_id = %id, error = %e, "removal preview: rules not read");
+                    tracing::warn!(
+                        plugin_id = %id,
+                        error = %format!("{e:#}"),
+                        "Previewing the uninstall of {id}: the rules can't be read ({e:#}), so \
+                         the preview lists no automations that would be turned off"
+                    );
                     Vec::new()
                 }
                 Err(e) => {
-                    tracing::warn!(plugin_id = %id, error = %e, "removal preview: rules not read");
+                    tracing::warn!(
+                        plugin_id = %id,
+                        error = %e,
+                        "Previewing the uninstall of {id}: the task reading the rules failed \
+                         ({e}), so the preview lists no automations that would be turned off"
+                    );
                     Vec::new()
                 }
             }
@@ -5401,13 +5498,23 @@ pub async fn deregister_plugin(
     }
     if removed {
         if let Err(e) = s.store.plugin_state_delete(&id).await {
-            tracing::warn!(plugin_id = %id, error = %e, "Failed to delete plugin learned state");
+            tracing::warn!(
+                plugin_id = %id,
+                error = %e,
+                "Uninstalling {id}: could not delete its learned state ({e}); installing it \
+                 again may start from that state"
+            );
         }
         if let Some(ref publish) = s.publish {
             let topic = format!("homecore/plugins/{id}/state");
             if let Err(e) = publish.publish_retained(&topic, Vec::new()).await {
-                tracing::warn!(plugin_id = %id, topic, error = %e,
-                    "Could not clear a removed plugin's retained learned state");
+                tracing::warn!(
+                    plugin_id = %id,
+                    topic,
+                    error = %e,
+                    "Uninstalling {id}: could not clear its learned state from {topic} ({e}); \
+                     installing it again may start from that state"
+                );
             }
         }
     }
@@ -5418,9 +5525,13 @@ pub async fn deregister_plugin(
     if let Some(ref publish) = s.publish {
         let topic = format!("homecore/plugins/{id}/capabilities");
         if let Err(e) = publish.publish_retained(&topic, Vec::new()).await {
-            tracing::warn!(plugin_id = %id, topic, error = %e,
-                "Could not clear a removed plugin's retained manifest; it may get a new key at \
-                 the next start");
+            tracing::warn!(
+                plugin_id = %id,
+                topic,
+                error = %e,
+                "Uninstalling {id}: could not clear its manifest from {topic} ({e}); it may be \
+                 given a new API key when homeCore next starts"
+            );
         }
     }
 
@@ -5433,19 +5544,37 @@ pub async fn deregister_plugin(
         Ok(Some(p)) => match s.store.plugin_runtimes().unplace(&p.runtime_id, &id) {
             Ok(gone) => {
                 if gone {
-                    tracing::info!(plugin_id = %id, runtime_id = %p.runtime_id, "withdrew a placement");
+                    tracing::info!(
+                        plugin_id = %id,
+                        runtime_id = %p.runtime_id,
+                        "Uninstalling {id}: took it off runtime {}, which stops it and deletes \
+                         its files",
+                        p.runtime_id
+                    );
                     crate::plugin_runtime_handlers::nudge_runtime(&s, &p.runtime_id);
                 }
                 gone
             }
             Err(e) => {
-                tracing::warn!(plugin_id = %id, error = %e, "failed to withdraw the placement");
+                tracing::warn!(
+                    plugin_id = %id,
+                    runtime_id = %p.runtime_id,
+                    error = %e,
+                    "Uninstalling {id}: could not take it off runtime {} ({e}); it keeps running \
+                     there. Try the uninstall again",
+                    p.runtime_id
+                );
                 false
             }
         },
         Ok(None) => false,
         Err(e) => {
-            tracing::warn!(plugin_id = %id, error = %e, "failed to look up the placement");
+            tracing::warn!(
+                plugin_id = %id,
+                error = %e,
+                "Uninstalling {id}: could not tell whether it runs on a runtime ({e}); if it \
+                 does, it keeps running there. Try the uninstall again"
+            );
             false
         }
     };
@@ -5463,7 +5592,12 @@ pub async fn deregister_plugin(
     //    next core restart.
     if let Some(mp) = &s.managed_plugins {
         if let Err(e) = mp.uninstall(&id) {
-            tracing::warn!(plugin_id = %id, error = %e, "Failed to record uninstall in managed store");
+            tracing::warn!(
+                plugin_id = %id,
+                error = %e,
+                "Uninstalling {id}: could not record the uninstall in the installed plugins list \
+                 ({e}); it may start again when homeCore restarts"
+            );
         }
     }
 
@@ -5477,7 +5611,13 @@ pub async fn deregister_plugin(
             match store.remove(&id) {
                 Ok(gone) => config_removed = gone,
                 Err(e) => {
-                    tracing::warn!(plugin_id = %id, error = %e, "Failed to delete plugin config")
+                    tracing::warn!(
+                        plugin_id = %id,
+                        error = %e,
+                        "Uninstalling {id}: could not delete its config file in {} ({e}); remove \
+                         it by hand",
+                        ctx.config_plugins_dir.display()
+                    )
                 }
             }
         }
@@ -5488,8 +5628,14 @@ pub async fn deregister_plugin(
             match std::fs::remove_dir_all(&dir) {
                 Ok(()) => binaries_removed = true,
                 Err(e) => {
-                    tracing::warn!(plugin_id = %id, path = %dir.display(), error = %e,
-                        "Failed to delete plugin binaries")
+                    tracing::warn!(
+                        plugin_id = %id,
+                        path = %dir.display(),
+                        error = %e,
+                        "Uninstalling {id}: could not delete its files in {} ({e}); remove the \
+                         folder by hand",
+                        dir.display()
+                    )
                 }
             }
         }
@@ -5975,10 +6121,23 @@ pub async fn install_plugin(
                         .unwrap_or_else(|| id.to_string());
                     let name = crate::plugin_install::copy_name(&package_name, &instance);
                     if let Err(e) = mp.set_name(&instance, &name) {
-                        tracing::warn!(plugin_id = %instance, error = %e, "could not record the copy's name");
+                        tracing::warn!(
+                            plugin_id = %instance,
+                            error = %e,
+                            "Placed {instance}, a copy of {id}, but could not record its name \
+                             {name:?} ({e}); it is shown by its id until someone names it"
+                        );
                     }
                 }
-                tracing::info!(plugin_id = %instance, package = %id, version = %pv.version, %runtime_id, "placed a plugin on a runtime");
+                tracing::info!(
+                    plugin_id = %instance,
+                    package = %id,
+                    version = %pv.version,
+                    %runtime_id,
+                    "Placed {instance} ({id} {}) on runtime {runtime_id}; the runtime installs \
+                     and starts it",
+                    pv.version
+                );
                 return (
                     StatusCode::ACCEPTED,
                     Json(json!({
@@ -6113,7 +6272,11 @@ pub async fn install_plugin(
             plugin_id = %record.id,
             from = %before.publisher,
             to = %record.publisher,
-            "Plugin publisher replaced on purpose; it keeps its login and devices"
+            "{} now comes from publisher {} in place of {}, as asked; it keeps its login and \
+             devices",
+            record.id,
+            record.publisher,
+            before.publisher
         );
     }
     // Reinstalling or updating a plugin someone turned off leaves it off.
@@ -6131,7 +6294,14 @@ pub async fn install_plugin(
     // A copy is shown as "Z-Wave 2" until someone names it.
     if !record.package.is_empty() && mp.name_of(&record.id).is_none() {
         if let Err(e) = mp.set_name(&record.id, &record.name) {
-            tracing::warn!(plugin_id = %record.id, error = %e, "could not record the copy's name");
+            tracing::warn!(
+                plugin_id = %record.id,
+                error = %e,
+                "Installed {} but could not record its name {:?} ({e}); it is shown by its id \
+                 until someone names it",
+                record.id,
+                record.name
+            );
         }
     }
 
@@ -6602,7 +6772,11 @@ pub async fn get_plugin_stream_sse(
                 }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!(missed = n, "Progress stream: fell behind the event bus and missed events; some progress updates were not sent");
+                    tracing::warn!(
+                        missed = n,
+                        "Progress stream: fell behind the event bus and missed {n} events; some \
+                         progress updates were not sent to the client"
+                    );
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             }
@@ -6853,7 +7027,13 @@ pub async fn patch_plugin(
             Some(mp) => match mp.set_enabled(&id, new_enabled) {
                 Ok(found) => found,
                 Err(e) => {
-                    tracing::warn!(plugin = %id, error = %e, "Failed to persist plugin enabled to managed.toml");
+                    tracing::warn!(
+                        plugin = %id,
+                        error = %e,
+                        "Turned {id} {} but could not save that in the installed plugins list \
+                         ({e}); it goes back to how it was when homeCore restarts",
+                        if new_enabled { "on" } else { "off" }
+                    );
                     true
                 }
             },
@@ -6865,15 +7045,19 @@ pub async fn patch_plugin(
                     tracing::info!(
                         plugin = %id,
                         enabled = new_enabled,
-                        "Persisted plugin enabled to homecore.toml"
+                        "Saved {id} as turned {} in {}",
+                        if new_enabled { "on" } else { "off" },
+                        path.display()
                     );
                 }
                 Err(e) => {
                     tracing::warn!(
                         plugin = %id,
                         error = %e,
-                        "Failed to persist plugin enabled (runtime change applied; \
-                         will reset on next restart)"
+                        "Turned {id} {} but could not save that in {} ({e}); it goes back to \
+                         how it was when homeCore restarts",
+                        if new_enabled { "on" } else { "off" },
+                        path.display()
                     );
                 }
             }
@@ -6926,8 +7110,8 @@ pub async fn patch_plugin(
                 tracing::warn!(
                     plugin = %id,
                     error = %e,
-                    "Failed to keep the plugin's log level in its config \
-                     (applied now; back to the file's after a restart)"
+                    "Set {id}'s log level to {level} but could not save it in {path} ({e:#}); \
+                     it applies now and goes back to the file's when {id} restarts"
                 );
             }
         }
@@ -7292,8 +7476,13 @@ pub async fn get_plugin_config(
             match parse_config_json(&content) {
                 Ok(cfg) => resp["config"] = cfg,
                 Err(e) => {
-                    tracing::warn!(plugin_id = %id, path = %path,
-                        error = %e, "Plugin config is not parseable as TOML");
+                    tracing::warn!(
+                        plugin_id = %id,
+                        path = %path,
+                        error = %e,
+                        "{id}'s config file {path} is not valid TOML ({e}); the config editor \
+                         gets the raw text and the error, not the parsed settings. Fix the file"
+                    );
                     resp["config_error"] = json!(e);
                 }
             }
@@ -8084,7 +8273,14 @@ pub async fn bulk_patch_automations(
     if let Some(fs) = &s.rule_file_store {
         for rule in &updated {
             if let Err(e) = fs.write_rule(rule) {
-                tracing::warn!(rule_id = %rule.id, error = %e, "bulk_patch: failed to write rule file");
+                tracing::warn!(
+                    rule_id = %rule.id,
+                    error = %e,
+                    "Changing rules in bulk: could not save rule {:?} ({}) to its file ({e}); the \
+                     change applies now but is lost when homeCore restarts",
+                    rule.name,
+                    rule.id
+                );
             }
         }
     }
@@ -8445,7 +8641,12 @@ pub async fn create_group(
     groups.push(group.clone());
     if let Some(gs) = &s.group_store {
         if let Err(e) = gs.save(&groups) {
-            tracing::warn!(error = %e, "create_group: failed to persist groups");
+            tracing::warn!(
+                error = %e,
+                "Created automation group {:?} but could not save the groups file ({e}); it is \
+                 lost when homeCore restarts",
+                group.name
+            );
         }
     }
     (StatusCode::CREATED, Json(json!(group))).into_response()
@@ -8518,7 +8719,12 @@ pub async fn patch_group(
     let updated = g.clone();
     if let Some(gs) = &s.group_store {
         if let Err(e) = gs.save(&groups) {
-            tracing::warn!(error = %e, "patch_group: failed to persist groups");
+            tracing::warn!(
+                error = %e,
+                "Changed automation group {:?} but could not save the groups file ({e}); the \
+                 change is lost when homeCore restarts",
+                updated.name
+            );
         }
     }
     (StatusCode::OK, Json(json!(updated))).into_response()
@@ -8549,7 +8755,11 @@ pub async fn delete_group(
     }
     if let Some(gs) = &s.group_store {
         if let Err(e) = gs.save(&groups) {
-            tracing::warn!(error = %e, "delete_group: failed to persist groups");
+            tracing::warn!(
+                error = %e,
+                "Deleted automation group {id} but could not save the groups file ({e}); it \
+                 comes back when homeCore restarts"
+            );
         }
     }
     (StatusCode::OK, Json(json!({ "deleted": true }))).into_response()
@@ -8621,7 +8831,15 @@ pub async fn set_group_enabled(
     if let Some(fs) = &s.rule_file_store {
         for rule in &updated {
             if let Err(e) = fs.write_rule(rule) {
-                tracing::warn!(rule_id = %rule.id, error = %e, "set_group_enabled: failed to write rule file");
+                tracing::warn!(
+                    rule_id = %rule.id,
+                    error = %e,
+                    "Turning an automation group's rules {}: could not save rule {:?} ({}) to its \
+                     file ({e}); the change applies now but is lost when homeCore restarts",
+                    if enabled { "on" } else { "off" },
+                    rule.name,
+                    rule.id
+                );
             }
         }
     }
@@ -9522,7 +9740,14 @@ pub async fn put_system_config(
     }
     drop(edit);
 
-    tracing::info!(path = %path.display(), "homecore.toml updated via PUT /system/config");
+    tracing::info!(
+        path = %path.display(),
+        user = %claims.sub,
+        "{} changed homeCore's settings in {} (PUT /system/config); they take effect when \
+         homeCore restarts",
+        claims.sub,
+        path.display()
+    );
 
     // Audit — record what the operator changed so the audit tab can
     // surface "who flipped X at when" without leaking secrets. We
@@ -9649,7 +9874,9 @@ pub async fn put_temperature_unit(
     hc_core::household::set_temperature_unit(unit);
     tracing::info!(
         unit = unit.map_or("unset", |u| u.symbol()),
-        "Household temperature unit changed"
+        "The household temperature unit is now {}, set by {}",
+        unit.map_or("unset", |u| u.symbol()),
+        claims.sub
     );
 
     let mut e = audit::entry_from_claims(&claims, "system.temperature_unit_updated")
@@ -9690,7 +9917,12 @@ pub async fn system_restart(
             .into_response();
     };
 
-    tracing::warn!(actor = %claims.sub, "Restart requested via /system/restart");
+    tracing::warn!(
+        actor = %claims.sub,
+        "Restarting homeCore: {} asked for it (POST /system/restart). It stops, and whatever runs it \
+         (Docker or systemd) is expected to start it again",
+        claims.sub
+    );
 
     let audit_e = audit::entry_from_claims(&claims, "system.restart_requested")
         .with_target("system", "homecore");

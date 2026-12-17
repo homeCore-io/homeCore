@@ -101,7 +101,11 @@ impl PluginConfigWatcher {
         })?;
 
         watcher.watch(&dir, RecursiveMode::NonRecursive)?;
-        info!(dir = %dir.display(), "Plugin config hot-reload watcher active");
+        info!(
+            dir = %dir.display(),
+            "Watching {} for plugin config edits; a plugin whose settings change is reloaded",
+            dir.display()
+        );
 
         tokio::spawn(async move {
             let mut fingerprints = fingerprints;
@@ -149,10 +153,19 @@ impl PluginConfigWatcher {
                     match cmds.get(&id) {
                         Some(tx) => match tx.send(PluginCommand::Reload).await {
                             Ok(()) => {
-                                info!(id = %id, "Plugin config changed on disk; reloading it if running")
+                                info!(
+                                    id = %id,
+                                    "{id}'s config file changed on disk; reloading {id} if it is \
+                                     running"
+                                )
                             }
                             Err(_) => {
-                                warn!(id = %id, "Plugin config changed but supervisor not responding")
+                                warn!(
+                                    id = %id,
+                                    "{id}'s config file changed on disk but its supervisor is gone \
+                                     (its command channel is closed), so it was not reloaded; \
+                                     restart {id} to apply the change"
+                                )
                             }
                         },
                         None => debug!(

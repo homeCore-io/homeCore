@@ -39,7 +39,7 @@ pub struct SyncConfig {
 /// says every schema again.
 fn said_schema(device_id: &str, said: anyhow::Result<()>) {
     if let Err(e) = said {
-        warn!(device_id, error = %format!("{e:#}"), "Could not send a Hue device's schema to homeCore; Refresh devices sends it again");
+        warn!(device_id, error = %format!("{e:#}"), "Could not send Hue device {device_id}'s schema to homeCore: {e:#}. Its state still goes out; Refresh devices sends the schema again");
     }
 }
 
@@ -82,7 +82,7 @@ pub async fn apply_bridge_state(
             // Its public config did not answer either: it is not there.
             if summary["integration_state"] == "unreachable" {
                 if let Err(e) = say_unreachable(publisher, registry, &device_id).await {
-                    warn!(error = %e, "Could not say the Hue bridge is offline");
+                    warn!(device_id = %device_id, host = %target.host, error = %e, "The Hue bridge at {} does not answer, and homeCore could not be told it is offline: {e}. homeCore may still show it and its devices online", target.host);
                 }
                 anyhow::bail!("the Hue bridge at {} does not answer", target.host);
             }
@@ -116,7 +116,7 @@ pub async fn apply_bridge_state(
             }
             // The read's error is the one to report, whatever saying so did.
             if let Err(said) = say_unreachable(publisher, registry, &device_id).await {
-                warn!(error = %said, "Could not say the Hue bridge is offline");
+                warn!(device_id = %device_id, host = %target.host, error = %said, "The Hue bridge at {} could not be read twice in a row, and homeCore could not be told it is offline: {said}. homeCore may still show it and its devices online", target.host);
             }
             return Err(e);
         }
@@ -626,7 +626,7 @@ pub async fn apply_bridge_state(
                 }
             }
             if let Err(e) = publisher.register_device_schema(device_id, &schema).await {
-                warn!(device_id = %device_id, error = %e, "Failed to publish aux schema");
+                warn!(device_id = %device_id, error = %e, "Could not send Hue sensor {device_id}'s schema to homeCore: {e}. It is sent again when its attributes change or on Refresh devices");
             }
         }
 

@@ -38,13 +38,23 @@ async fn main() {
     let cfg = match Config::load(&config_path) {
         Ok(c) => c,
         Err(e) => {
-            error!(error = %e, path = %config_path, "Failed to load config");
+            error!(
+                error = %e,
+                path = %config_path,
+                "Could not load the settings file {config_path}: {e}. The plugin stops; fix the file and start it again"
+            );
             std::process::exit(1);
         }
     };
 
     for attempt in 1..=MAX_ATTEMPTS {
-        info!(attempt, max = MAX_ATTEMPTS, "Starting hc-lutron plugin");
+        info!(
+            attempt,
+            max = MAX_ATTEMPTS,
+            "Starting hc-lutron (attempt {attempt} of {MAX_ATTEMPTS}) for the RadioRA 2 Main Repeater at {}:{}",
+            cfg.lutron.host,
+            cfg.lutron.port
+        );
         match try_start(
             &cfg,
             &config_path,
@@ -56,10 +66,17 @@ async fn main() {
             Ok(()) => return,
             Err(e) => {
                 if attempt < MAX_ATTEMPTS {
-                    error!(error = %e, attempt, "Startup failed; retrying in {RETRY_DELAY_SECS} s");
+                    error!(
+                        error = %e,
+                        attempt,
+                        "hc-lutron could not start (attempt {attempt} of {MAX_ATTEMPTS}): {e}. Trying again in {RETRY_DELAY_SECS} s"
+                    );
                     tokio::time::sleep(Duration::from_secs(RETRY_DELAY_SECS)).await;
                 } else {
-                    error!(error = %e, "Startup failed after {MAX_ATTEMPTS} attempts; exiting");
+                    error!(
+                        error = %e,
+                        "hc-lutron could not start after {MAX_ATTEMPTS} attempts, the last failing with: {e}. The plugin exits; homeCore starts it again after a pause that grows with each failure, up to a minute"
+                    );
                     std::process::exit(1);
                 }
             }
@@ -204,7 +221,10 @@ async fn try_start(
                             devices = found.devices.len(),
                             scenes = found.scenes.len(),
                             time_clocks = found.time_clocks.len(),
-                            "Parsed RA2 design"
+                            "Read the RadioRA 2 design: {} device(s), {} scene(s) and {} timeclock event(s) found, sent back to the editor for review before saving",
+                            found.devices.len(),
+                            found.scenes.len(),
+                            found.time_clocks.len()
                         );
                         ctx.complete(serde_json::json!({
                             "devices": found.devices,
@@ -228,7 +248,9 @@ async fn try_start(
     let (status_host, status_port) = (cfg.lutron.host.clone(), cfg.lutron.port);
     let mgmt = mgmt.with_state_handler(move |doc| {
         if learned_tx.send(doc).is_err() {
-            warn!("Learned state arrived after the bridge stopped; button names not applied");
+            warn!(
+                "homeCore sent the learned state (the household's button names) after the repeater connection loop had stopped, so the names are not applied; this only happens while the plugin is shutting down"
+            );
         }
     });
 
@@ -268,7 +290,10 @@ async fn try_start(
             )
             .await
         {
-            error!(error = %e, "SDK event loop exited with error");
+            error!(
+                error = %e,
+                "The connection to homeCore's broker stopped: {e}. It reconnects to the broker by itself, so this is a bug; please report it. Commands from homeCore no longer reach this plugin; restart the plugin"
+            );
         }
     });
 
@@ -330,13 +355,31 @@ async fn try_start(
             )
             .await
         {
-            warn!(hc_id = %dev.hc_id, error = %e, "Failed to register device");
+            warn!(
+                hc_id = %dev.hc_id,
+                error = %e,
+                "Could not register {} ({}) with homeCore: {e}. It is tried again when the repeater connects",
+                dev.config.name,
+                dev.hc_id
+            );
         }
         if let Err(e) = publisher.subscribe_commands(&dev.hc_id).await {
-            error!(hc_id = %dev.hc_id, error = %e, "Failed to subscribe commands");
+            error!(
+                hc_id = %dev.hc_id,
+                error = %e,
+                "Could not subscribe to commands for {} ({}): {e}. Commands from homeCore to it are not heard until the plugin restarts",
+                dev.config.name,
+                dev.hc_id
+            );
         }
         if let Err(e) = publisher.publish_availability(&dev.hc_id, true).await {
-            warn!(hc_id = %dev.hc_id, error = %e, "Failed to publish availability");
+            warn!(
+                hc_id = %dev.hc_id,
+                error = %e,
+                "Could not mark {} ({}) online in homeCore at start: {e}. It is tried again when the repeater connects",
+                dev.config.name,
+                dev.hc_id
+            );
         }
     }
 
@@ -346,13 +389,31 @@ async fn try_start(
             .register_device_full(&scene.hc_id, &scene.config.name, Some("scene"), None, None)
             .await
         {
-            warn!(hc_id = %scene.hc_id, error = %e, "Failed to register scene");
+            warn!(
+                hc_id = %scene.hc_id,
+                error = %e,
+                "Could not register scene {} ({}) with homeCore: {e}. It is tried again when the repeater connects",
+                scene.config.name,
+                scene.hc_id
+            );
         }
         if let Err(e) = publisher.subscribe_commands(&scene.hc_id).await {
-            error!(hc_id = %scene.hc_id, error = %e, "Failed to subscribe scene commands");
+            error!(
+                hc_id = %scene.hc_id,
+                error = %e,
+                "Could not subscribe to commands for scene {} ({}): {e}. It cannot be activated from homeCore until the plugin restarts",
+                scene.config.name,
+                scene.hc_id
+            );
         }
         if let Err(e) = publisher.publish_availability(&scene.hc_id, true).await {
-            warn!(hc_id = %scene.hc_id, error = %e, "Failed to publish scene availability");
+            warn!(
+                hc_id = %scene.hc_id,
+                error = %e,
+                "Could not mark scene {} ({}) online in homeCore at start: {e}. It is tried again when the repeater connects",
+                scene.config.name,
+                scene.hc_id
+            );
         }
     }
 
@@ -368,13 +429,31 @@ async fn try_start(
             )
             .await
         {
-            warn!(hc_id = %tc.hc_id, error = %e, "Failed to register timeclock event");
+            warn!(
+                hc_id = %tc.hc_id,
+                error = %e,
+                "Could not register timeclock event {} ({}) with homeCore: {e}. It is tried again when the repeater connects",
+                tc.config.name,
+                tc.hc_id
+            );
         }
         if let Err(e) = publisher.subscribe_commands(&tc.hc_id).await {
-            error!(hc_id = %tc.hc_id, error = %e, "Failed to subscribe timeclock commands");
+            error!(
+                hc_id = %tc.hc_id,
+                error = %e,
+                "Could not subscribe to commands for timeclock event {} ({}): {e}. It cannot be enabled, disabled or run from homeCore until the plugin restarts",
+                tc.config.name,
+                tc.hc_id
+            );
         }
         if let Err(e) = publisher.publish_availability(&tc.hc_id, true).await {
-            warn!(hc_id = %tc.hc_id, error = %e, "Failed to publish timeclock availability");
+            warn!(
+                hc_id = %tc.hc_id,
+                error = %e,
+                "Could not mark timeclock event {} ({}) online in homeCore at start: {e}. It is tried again when the repeater connects",
+                tc.config.name,
+                tc.hc_id
+            );
         }
     }
 
@@ -382,7 +461,12 @@ async fn try_start(
         devices = devices.len(),
         scenes = scenes.len(),
         time_clocks = time_clocks.len(),
-        "All devices, scenes, and timeclock events registered with homeCore"
+        "Registered {} device(s), {} scene(s) and {} timeclock event(s) with homeCore; connecting to the Main Repeater at {}:{} next",
+        devices.len(),
+        scenes.len(),
+        time_clocks.len(),
+        cfg.lutron.host,
+        cfg.lutron.port
     );
 
     // Reconcile against the SDK-tracked set: anything from a prior
@@ -390,7 +474,10 @@ async fn try_start(
     // [[time_clocks]] gets unregistered.
     let live: std::collections::HashSet<String> = current_ids.iter().cloned().collect();
     if let Err(e) = publisher.reconcile_devices(live).await {
-        warn!(error = %e, "reconcile_devices failed");
+        warn!(
+            error = %e,
+            "Could not remove devices from an earlier run that are no longer in the settings: {e}. They stay listed in homeCore until the next start tries again"
+        );
     }
 
     // Two ways to be "active" and do nothing at all, both of which used to be
@@ -450,7 +537,10 @@ fn report_skipped_devices(
         return;
     }
     for s in skipped {
-        warn!(device = %s, "Skipped a device row without a usable kind");
+        warn!(
+            device = %s,
+            "Device {s} in the settings, so it was skipped and not registered with homeCore; choose a kind for it in Settings › Devices to enable it"
+        );
     }
     notices.raise(skipped_devices_notice(skipped));
 }

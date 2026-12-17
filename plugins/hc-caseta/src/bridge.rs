@@ -196,10 +196,20 @@ impl Bridge {
                 )
                 .await
             {
-                warn!(hc_id = %hc_id, error = %e, "Failed to register device");
+                warn!(
+                    hc_id = %hc_id,
+                    error = %e,
+                    "Could not register {} ({hc_id}) with homeCore: {e}. It is tried again the next time the plugin starts",
+                    dev.config.name
+                );
             }
             if let Err(e) = self.publisher.subscribe_commands(&hc_id).await {
-                error!(hc_id = %hc_id, error = %e, "Failed to subscribe commands");
+                error!(
+                    hc_id = %hc_id,
+                    error = %e,
+                    "Could not subscribe to commands for {} ({hc_id}): {e}. Commands from homeCore to it are not heard until the plugin restarts",
+                    dev.config.name
+                );
             }
             // Names this device no longer publishes (`brightness`,
             // `occupancy`), removed from the retained state.
@@ -233,10 +243,22 @@ impl Bridge {
                 )
                 .await
             {
-                warn!(hc_id = %scene.hc_id, error = %e, "Failed to register scene");
+                warn!(
+                    hc_id = %scene.hc_id,
+                    error = %e,
+                    "Could not register scene {} ({}) with homeCore: {e}. It is tried again the next time the plugin starts",
+                    scene.config.name,
+                    scene.hc_id
+                );
             }
             if let Err(e) = self.publisher.subscribe_commands(&scene.hc_id).await {
-                error!(hc_id = %scene.hc_id, error = %e, "Failed to subscribe scene commands");
+                error!(
+                    hc_id = %scene.hc_id,
+                    error = %e,
+                    "Could not subscribe to commands for scene {} ({}): {e}. It cannot be activated from homeCore until the plugin restarts",
+                    scene.config.name,
+                    scene.hc_id
+                );
             }
             // Caséta has no LED reporting, so a scene is a trigger and nothing
             // more — but a client still needs to be told that much to offer it.
@@ -246,7 +268,13 @@ impl Bridge {
                 .register_device_schema_json(&scene.hc_id, &schema)
                 .await
             {
-                warn!(hc_id = %scene.hc_id, error = %e, "Failed to publish scene schema");
+                warn!(
+                    hc_id = %scene.hc_id,
+                    error = %e,
+                    "Could not publish the schema for scene {} ({}): {e}. Clients may not offer it until the plugin restarts",
+                    scene.config.name,
+                    scene.hc_id
+                );
             }
             self.schemas.insert(scene.hc_id.clone(), schema);
             // Activation used to leave an unconfirmed `on: true` that nothing
@@ -260,7 +288,9 @@ impl Bridge {
         info!(
             devices = self.devices.len(),
             scenes = self.scenes.len(),
-            "All devices and scenes registered with homeCore"
+            "Registered {} device(s) and {} scene(s) with homeCore; each shows offline until the Smart Bridge connects",
+            self.devices.len(),
+            self.scenes.len()
         );
         live
     }
@@ -282,7 +312,11 @@ impl Bridge {
             .register_device_schema_json(&hc_id, &schema)
             .await
         {
-            warn!(hc_id = %hc_id, error = %e, "Failed to publish device schema");
+            warn!(
+                hc_id = %hc_id,
+                error = %e,
+                "Could not publish the schema for {hc_id}: {e}. Clients may not show its controls until the schema changes or the plugin restarts"
+            );
         }
         self.schemas.insert(hc_id, schema);
     }
@@ -350,13 +384,20 @@ impl Bridge {
             }
             let why = match ended {
                 Ok(End::Shutdown) => {
-                    info!("Command channel closed — shutting down bridge");
+                    info!(
+                        host = %self.caseta_cfg.host,
+                        "homeCore's command channel closed, so the plugin is stopping; every device is marked offline"
+                    );
                     self.went_offline(LinkState::Offline, "the plugin is stopping")
                         .await;
                     return;
                 }
                 Ok(End::Reconnect) => {
-                    info!("Reconnecting to the bridge, as asked");
+                    info!(
+                        host = %self.caseta_cfg.host,
+                        "Reconnecting to the Smart Bridge at {}, as asked from the plugin page; devices show offline until it is back",
+                        self.caseta_cfg.host
+                    );
                     self.went_offline(LinkState::Connecting, "reconnecting, as asked")
                         .await;
                     delay = base;
@@ -367,7 +408,15 @@ impl Bridge {
 
             if why.downcast_ref::<BadCredentials>().is_some() {
                 delay = next_backoff(delay, BAD_LOGIN_MIN, BAD_LOGIN_MAX);
-                error!(retry_secs = delay.as_secs(), "The bridge refused the login");
+                error!(
+                    host = %self.caseta_cfg.host,
+                    username = %self.caseta_cfg.username,
+                    retry_secs = delay.as_secs(),
+                    "The Smart Bridge PRO at {} refused the integration login for user {}. Every device is marked offline; trying again in {} s. Check the username and password under Configuration",
+                    self.caseta_cfg.host,
+                    self.caseta_cfg.username,
+                    delay.as_secs()
+                );
                 self.notices.clear("bridge_unreachable");
                 self.notices.raise(
                     PluginNotice::error(
@@ -384,7 +433,16 @@ impl Bridge {
                 self.went_offline(LinkState::BadCredentials, &why.to_string())
                     .await;
             } else {
-                error!(error = %why, retry_secs = delay.as_secs(), "Bridge session error — reconnecting");
+                error!(
+                    host = %self.caseta_cfg.host,
+                    port = self.caseta_cfg.port,
+                    error = %why,
+                    retry_secs = delay.as_secs(),
+                    "Lost or could not open the session with the Smart Bridge PRO at {}:{}: {why}. Every device is marked offline; reconnecting in {} s",
+                    self.caseta_cfg.host,
+                    self.caseta_cfg.port,
+                    delay.as_secs()
+                );
                 self.notices.raise(
                     PluginNotice::error(
                         "bridge_unreachable",
@@ -472,14 +530,24 @@ impl Bridge {
     /// device is behind the room until the next one gets through.
     async fn publish_partial(&self, hc_id: &str, patch: &Value) {
         if let Err(e) = self.publisher.publish_state_partial(hc_id, patch).await {
-            warn!(hc_id, error = %e, "Failed to publish state");
+            warn!(
+                hc_id,
+                error = %e,
+                "Could not publish a state change for {hc_id} to homeCore: {e}. homeCore shows the old state until the next change gets through"
+            );
         }
     }
 
     /// An availability publish, its failure logged.
     async fn publish_up(&self, hc_id: &str, online: bool) {
         if let Err(e) = self.publisher.publish_availability(hc_id, online).await {
-            warn!(hc_id, online, error = %e, "Failed to publish availability");
+            warn!(
+                hc_id,
+                online,
+                error = %e,
+                "Could not tell homeCore that {hc_id} is {}: {e}. homeCore shows the old availability until the next update gets through",
+                if online { "online" } else { "offline" }
+            );
         }
     }
 
@@ -501,7 +569,13 @@ impl Bridge {
         reconnect_rx: &mut mpsc::Receiver<()>,
         was_up: &mut bool,
     ) -> anyhow::Result<End> {
-        info!(host = %self.caseta_cfg.host, port = self.caseta_cfg.port, "Connecting to Caseta Pro bridge");
+        info!(
+            host = %self.caseta_cfg.host,
+            port = self.caseta_cfg.port,
+            "Connecting to the Smart Bridge PRO at {}:{} and logging in; commands that arrive meanwhile are refused",
+            self.caseta_cfg.host,
+            self.caseta_cfg.port
+        );
 
         // Connecting and logging in can take the better part of a minute
         // against a bridge that is slow or gone. Commands are not left
@@ -523,7 +597,13 @@ impl Bridge {
         let crate::lip::connection::LipWriter { tx, mut dead } = writer;
         *was_up = true;
 
-        info!("Connected to Caseta Pro bridge");
+        info!(
+            host = %self.caseta_cfg.host,
+            port = self.caseta_cfg.port,
+            "Connected and logged in to the Smart Bridge PRO at {}:{}; marking devices online and asking each zone its level",
+            self.caseta_cfg.host,
+            self.caseta_cfg.port
+        );
         self.came_online().await;
         self.query_initial_states(&tx).await;
 
@@ -663,7 +743,7 @@ impl Bridge {
                         line = %raw,
                         error = %words,
                         unsure = self.in_flight.is_unsure(),
-                        "The bridge sent an error that can't be matched to anything sent"
+                        "The Smart Bridge sent an error ({words}) that cannot be matched to any line the plugin sent (raw: {raw}). Nothing is marked failed for it, since blaming the wrong line could mark a working zone offline"
                     );
                 } else {
                     debug!(line = %raw, "The bridge refused a line");
@@ -691,9 +771,21 @@ impl Bridge {
         });
         if was_missing {
             if let Some(dev) = self.devices.get(&integration_id) {
-                info!(hc_id = %dev.hc_id, "A zone taken for missing reported a level; back online");
+                info!(
+                    hc_id = %dev.hc_id,
+                    integration_id,
+                    level = value,
+                    "{} (integration ID {integration_id}) reported a level of {value:.0} % after the bridge said it had no such zone, so it is marked online again",
+                    dev.config.name
+                );
                 if let Err(e) = self.publisher.publish_availability(&dev.hc_id, true).await {
-                    warn!(hc_id = %dev.hc_id, error = %e, "Failed to publish availability");
+                    warn!(
+                        hc_id = %dev.hc_id,
+                        error = %e,
+                        "Could not tell homeCore that {} ({}) is back online: {e}. It shows offline until the next availability update gets through",
+                        dev.config.name,
+                        dev.hc_id
+                    );
                 }
             }
             self.refresh_unknown_notice();
@@ -726,7 +818,11 @@ impl Bridge {
                 s.dims.insert(hc_id.clone(), value).is_none()
             });
             if new {
-                info!(hc_id = %hc_id, level = value, "A device set up as a switch reports a part level");
+                info!(
+                    hc_id = %hc_id,
+                    level = value,
+                    "{hc_id} is set up as an on/off switch but the bridge reports a level of {value:.0} %, so it dims; a notice suggests setting it to Dimmer in Settings"
+                );
                 self.refresh_dims_notice();
             }
         }
@@ -800,7 +896,14 @@ impl Bridge {
                 // phantom button pressed by the Lutron app, or by this plugin.
                 Some(&i) => {
                     let scene = &self.scenes[i];
-                    info!(scene = %scene.hc_id, "The bridge says a scene ran");
+                    info!(
+                        scene = %scene.hc_id,
+                        bridge_id = integration_id,
+                        button = component,
+                        "Scene {} ({}) ran: the bridge reported its phantom button {component} pressed; publishing caseta_scene_activated",
+                        scene.config.name,
+                        scene.hc_id
+                    );
                     if let Err(e) = self
                         .publisher
                         .publish_event(
@@ -815,7 +918,13 @@ impl Bridge {
                         )
                         .await
                     {
-                        warn!(error = %e, "Failed to publish a scene activation");
+                        warn!(
+                            scene = %scene.hc_id,
+                            error = %e,
+                            "Could not publish the caseta_scene_activated event for scene {} ({}): {e}. Automations waiting on it do not run for this activation",
+                            scene.config.name,
+                            scene.hc_id
+                        );
                     }
                 }
                 None => self.heard(
@@ -842,7 +951,16 @@ impl Bridge {
         // A press of a button this Pico was not thought to have says what it
         // really is: a 4-button scene Pico pressing 8–11, say.
         if let Some(next) = learn_buttons(&dev.buttons, component) {
-            info!(hc_id = %dev.hc_id, from = ?dev.buttons, to = ?next, "Learned a Pico's buttons from a press");
+            info!(
+                hc_id = %dev.hc_id,
+                from = ?dev.buttons,
+                to = ?next,
+                "Pico {} ({}) reported a press of button {component}, which its layout {:?} did not have; its buttons are now {:?}, remembered across restarts",
+                dev.config.name,
+                dev.hc_id,
+                dev.buttons,
+                next
+            );
             // The buttons it turned out not to have leave its state.
             let gone: serde_json::Map<String, Value> = dev
                 .buttons
@@ -1020,7 +1138,12 @@ impl Bridge {
             // Nothing is published: Caséta has no LED reporting, so a
             // scene's `active` could only ever be an unconfirmed `true`
             // that nothing resets — the schema declares no state for it.
-            info!(scene = %hc_id, button = btn, "Scene activated");
+            info!(
+                scene = %hc_id,
+                button = btn,
+                "Activated scene {} ({hc_id}) as asked by homeCore, by pressing phantom button {btn} on the bridge",
+                scene.config.name
+            );
             return;
         }
 
@@ -1059,7 +1182,13 @@ impl Bridge {
         }
         for cmd in &cmds {
             if let Err(e) = send_cmd(tx, cmd).await {
-                warn!(error = %e, cmd, "Failed to send LIP command");
+                warn!(
+                    hc_id,
+                    error = %e,
+                    cmd,
+                    "Could not send {cmd} to the Smart Bridge for {} ({hc_id}): {e}. The connection is going down; the command is reported failed and not retried",
+                    dev.config.name
+                );
                 self.report(hc_id, &op, Err("it could not be sent to the bridge".into()))
                     .await;
                 return;
@@ -1084,7 +1213,11 @@ impl Bridge {
                 )
                 .await
             {
-                warn!(hc_id = %dev_hc, error = %e, "Failed to publish a command's echo");
+                warn!(
+                    hc_id = %dev_hc,
+                    error = %e,
+                    "Could not publish the expected state of {dev_hc} after sending it a command: {e}. homeCore shows the change once the bridge reports it"
+                );
             }
         }
     }
@@ -1117,21 +1250,37 @@ impl Bridge {
             if sent.answered {
                 // The zone's own level came back while the query waited, so
                 // the zone is there: this error is someone else's.
-                warn!(integration_id = id, error = %err, "An error matched to a query the bridge answered; not believed");
+                warn!(
+                    integration_id = id,
+                    error = %err,
+                    "An error ({err}) was matched to the level query for integration ID {id}, but that zone's level came back meanwhile, so the error is not believed and the zone stays online"
+                );
                 return;
             }
             if !err.contains("doesn't know") {
-                warn!(integration_id = id, error = %err, "The bridge refused a state query");
+                warn!(
+                    integration_id = id,
+                    error = %err,
+                    "The Smart Bridge refused the level query for integration ID {id}: {err}. Its state stays as last heard until the zone reports a change"
+                );
                 return;
             }
-            warn!(integration_id = id, error = %err, "The bridge has no zone with this ID");
+            warn!(
+                integration_id = id,
+                error = %err,
+                "The Smart Bridge has no zone with integration ID {id} ({err}), so the device set up with it is marked offline and a notice raised. Check the ID against the Lutron integration report; it comes back online if the zone ever reports a level"
+            );
             if let Some(dev) = self.devices.get(&id) {
                 let (hc_id, name) = (dev.hc_id.clone(), dev.config.name.clone());
                 ui_actions::with(&self.status, |s| {
                     s.not_on_bridge.insert(id, name);
                 });
                 if let Err(e) = self.publisher.publish_availability(&hc_id, false).await {
-                    warn!(hc_id, error = %e, "Failed to publish availability");
+                    warn!(
+                        hc_id,
+                        error = %e,
+                        "Could not tell homeCore that {hc_id} is offline: {e}. It shows as before until the next availability update gets through"
+                    );
                 }
                 self.refresh_unknown_notice();
             }
@@ -1139,7 +1288,12 @@ impl Bridge {
         }
         let Some(hc_id) = sent.hc_id.clone() else {
             if let Some(err) = &sent.error {
-                warn!(operation = %sent.operation, error = %err, "The bridge refused one of the plugin's own lines");
+                warn!(
+                    operation = %sent.operation,
+                    error = %err,
+                    "The Smart Bridge refused a line the plugin sent on its own account ({}): {err}. Nothing else is done about it",
+                    sent.operation
+                );
             }
             return;
         };
@@ -1159,14 +1313,24 @@ impl Bridge {
                             if let Err(e) =
                                 self.publisher.publish_state_partial(&hc_id, &restore).await
                             {
-                                warn!(hc_id, error = %e, "Failed to put back a refused command's state");
+                                warn!(
+                                    hc_id,
+                                    error = %e,
+                                    "The Smart Bridge refused a command for {} ({hc_id}), and the state shown for it could not be put back: {e}. The level query sent next corrects it",
+                                    dev.config.name
+                                );
                             }
                         }
                         if dev.is_output() {
                             match send_cmd(tx, &query_output(id)).await {
                                 Ok(()) => self.in_flight.push(Sent::query(id), 1, Instant::now()),
                                 Err(e) => {
-                                    warn!(hc_id, error = %e, "Could not ask a refused zone its level");
+                                    warn!(
+                                        hc_id,
+                                        error = %e,
+                                        "The Smart Bridge refused a command for {} ({hc_id}), and asking it the zone's real level failed: {e}. The connection is going down; levels are asked again on reconnect",
+                                        dev.config.name
+                                    );
                                 }
                             }
                         }
@@ -1213,7 +1377,12 @@ impl Bridge {
     /// one succeeds), as `cmd/result`, and as a `plugin_command_result` event.
     async fn report(&mut self, hc_id: &str, operation: &str, result: Result<(), String>) {
         if let Err(e) = &result {
-            warn!(hc_id, operation, error = %e, "Command failed");
+            warn!(
+                hc_id,
+                operation,
+                error = %e,
+                "Command {operation} for {hc_id} failed: {e}. Reported to homeCore as the device's last_command_error and a command result; it is not retried"
+            );
         }
         let now = result.as_ref().err().cloned();
         let before = self.last_errors.insert(hc_id.to_string(), now.clone());
@@ -1278,7 +1447,11 @@ impl Bridge {
         ids.sort_unstable();
         for id in ids {
             if let Err(e) = send_cmd(tx, &query_output(id)).await {
-                warn!(integration_id = id, error = %e, "Failed to query initial state");
+                warn!(
+                    integration_id = id,
+                    error = %e,
+                    "Could not ask integration ID {id} its level after connecting: {e}. The connection is going down, so the remaining zones are not asked either; all are asked again on reconnect"
+                );
                 return;
             }
             self.in_flight.push(Sent::query(id), 1, Instant::now());

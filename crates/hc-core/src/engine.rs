@@ -362,7 +362,7 @@ impl RuleEngine {
             for entry in rule_in_flight.iter() {
                 let id = *entry.key();
                 if !enabled.contains(&id) && entry.value().count.load(Ordering::SeqCst) > 0 {
-                    info!(rule_id = %id, "Rule switched off or deleted — stopping its runs in flight");
+                    info!(rule_id = %id, "Rule {id} was switched off or deleted while it had runs in flight; homeCore is stopping those runs and cancelling their pending delays");
                     entry.value().stop_all();
                     cancel_delays(&delay_registry, id);
                 }
@@ -450,9 +450,11 @@ impl RuleEngine {
                     self.device_cache
                         .insert(d.device_id, d.attributes.into_iter().collect());
                 }
-                info!(count, "Rule engine: device cache pre-populated");
+                info!(count, "Rule engine loaded the current state of {count} devices from the state store, so conditions see them from the start");
             }
-            Err(e) => warn!(error = %e, "Rule engine: failed to pre-populate device cache"),
+            Err(e) => {
+                warn!(error = %e, "Rule engine could not load device states from the state store at start: {e}. Conditions see a device only after its next state change")
+            }
         }
 
         let _ = self.pub_bus.publish(Event::Custom {
@@ -460,7 +462,7 @@ impl RuleEngine {
             event_type: "system_started".to_string(),
             payload: serde_json::json!({}),
         });
-        info!("Rule engine started");
+        info!("Rule engine started; it now listens for events and runs rules whose triggers match");
 
         // When no external shutdown sender was provided, `lib.rs` creates a
         // watch channel but immediately drops the sender.  A dropped sender
@@ -478,7 +480,7 @@ impl RuleEngine {
                         match changed {
                             Ok(()) => {
                                 if *shutdown.borrow() {
-                                    info!("Rule engine: shutdown signal received — stopping event loop");
+                                    info!("Rule engine received the shutdown signal; it stops taking events and waits for runs in flight to finish");
                                     break;
                                 }
                             }
@@ -493,11 +495,11 @@ impl RuleEngine {
                         match result {
                             Ok(event) => {
                                 if let Err(e) = self.handle_event(&event).await {
-                                    warn!(error = %e, "Rule engine error handling event (internal bus)");
+                                    warn!(error = %e, "Rule engine could not handle an event from the internal bus: {e}. Rules for that event may not have run; the engine carries on with the next event");
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                                warn!("Rule engine lagged by {n} events (internal bus)");
+                                warn!(skipped = n, "Rule engine fell behind and skipped {n} events on the internal bus; rules those events would have triggered did not run. The system may be overloaded");
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
@@ -506,11 +508,11 @@ impl RuleEngine {
                         match result {
                             Ok(event) => {
                                 if let Err(e) = self.handle_event(&event).await {
-                                    warn!(error = %e, "Rule engine error handling event (public bus)");
+                                    warn!(error = %e, "Rule engine could not handle an event from the public bus: {e}. Rules for that event may not have run; the engine carries on with the next event");
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                                warn!("Rule engine lagged by {n} events (public bus)");
+                                warn!(skipped = n, "Rule engine fell behind and skipped {n} events on the public bus; rules those events would have triggered did not run. The system may be overloaded");
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
@@ -523,11 +525,11 @@ impl RuleEngine {
                         match result {
                             Ok(event) => {
                                 if let Err(e) = self.handle_event(&event).await {
-                                    warn!(error = %e, "Rule engine error handling event (internal bus)");
+                                    warn!(error = %e, "Rule engine could not handle an event from the internal bus: {e}. Rules for that event may not have run; the engine carries on with the next event");
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                                warn!("Rule engine lagged by {n} events (internal bus)");
+                                warn!(skipped = n, "Rule engine fell behind and skipped {n} events on the internal bus; rules those events would have triggered did not run. The system may be overloaded");
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
@@ -536,11 +538,11 @@ impl RuleEngine {
                         match result {
                             Ok(event) => {
                                 if let Err(e) = self.handle_event(&event).await {
-                                    warn!(error = %e, "Rule engine error handling event (public bus)");
+                                    warn!(error = %e, "Rule engine could not handle an event from the public bus: {e}. Rules for that event may not have run; the engine carries on with the next event");
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                                warn!("Rule engine lagged by {n} events (public bus)");
+                                warn!(skipped = n, "Rule engine fell behind and skipped {n} events on the public bus; rules those events would have triggered did not run. The system may be overloaded");
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
@@ -559,13 +561,14 @@ impl RuleEngine {
             if Instant::now() >= deadline {
                 warn!(
                     in_flight = n,
-                    "Rule engine: shutdown drain timed out — forcing stop"
+                    "Rule engine stopped with {n} rule runs still in flight: they did not finish within the {} s shutdown wait and are cut off",
+                    self.drain_timeout_secs
                 );
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        info!("Rule engine stopped");
+        info!("Rule engine stopped; no rules run until homeCore starts again");
     }
 
     async fn handle_event(&self, event: &Event) -> Result<()> {
@@ -677,7 +680,7 @@ impl RuleEngine {
                         trigger_label: rule.trigger_label.clone(),
                         ..TriggerContext::default()
                     };
-                    info!(rule_name = %rule.name, rule_id = %rule.id, checks, "rule.run: asked to run now");
+                    info!(rule_name = %rule.name, rule_id = %rule.id, checks, "Rule \"{}\" ({}) was asked to run now (conditions checked: {checks})", rule.name, rule.id);
                     let _ = self.fire(rule, tctx, Run::Asked { checks }).await?;
                 }
                 return Ok(());
@@ -752,7 +755,8 @@ impl RuleEngine {
                 info!(
                     rule_name = %rule.name, rule_id = %rule.id,
                     trigger   = trigger_type(trigger),
-                    "rule.event: trigger matched"
+                    "Rule \"{}\" ({}): its {} trigger matched this event",
+                    rule.name, rule.id, trigger_type(trigger)
                 );
             } else {
                 debug!(
@@ -895,10 +899,12 @@ impl RuleEngine {
                     .append_rule_firing(rid.clone(), ts.clone(), json)
                     .await
                 {
-                    warn!(rule_id = %rule_id, error = %e, "failed to persist rule firing to DB");
+                    warn!(rule_id = %rule_id, error = %e, "Could not save a run of rule {rule_id} to the history database: {e}. The run stays in the in-memory history but is lost when homeCore restarts");
                 }
             }
-            Err(e) => warn!(rule_id = %rule_id, error = %e, "failed to serialize rule firing"),
+            Err(e) => {
+                warn!(rule_id = %rule_id, error = %e, "Could not encode a run of rule {rule_id} for the history database: {e}. The run is not saved there; it stays in the in-memory history only")
+            }
         }
         let positions: Vec<usize> = unsettled.iter().map(|(p, _)| *p).collect();
         let settled = crate::command_confirm::settle(unsettled).await;
@@ -925,7 +931,7 @@ impl RuleEngine {
         let json = match serde_json::to_string(&firing) {
             Ok(j) => j,
             Err(e) => {
-                warn!(rule_id = %rule_id, error = %e, "failed to serialize rule firing");
+                warn!(rule_id = %rule_id, error = %e, "Could not encode a run of rule {rule_id} for the history database: {e}. The run is not saved there; it stays in the in-memory history only");
                 return;
             }
         };
@@ -937,10 +943,12 @@ impl RuleEngine {
             // The first write failed; this one may not.
             Ok(false) => {
                 if let Err(e) = store.append_rule_firing(rid, ts, json).await {
-                    warn!(rule_id = %rule_id, error = %e, "failed to persist rule firing to DB");
+                    warn!(rule_id = %rule_id, error = %e, "Could not save a run of rule {rule_id} to the history database: {e}. The run stays in the in-memory history but is lost when homeCore restarts");
                 }
             }
-            Err(e) => warn!(rule_id = %rule_id, error = %e, "failed to update rule firing in DB"),
+            Err(e) => {
+                warn!(rule_id = %rule_id, error = %e, "Could not update a saved run of rule {rule_id} with its settled command results: {e}. The stored run keeps those steps as pending (loaded as unknown after a restart)")
+            }
         }
     }
 
@@ -952,10 +960,12 @@ impl RuleEngine {
                     let rid = rule_id.to_string();
                     let ts = firing.timestamp.to_rfc3339();
                     if let Err(e) = store.append_rule_firing(rid, ts, json).await {
-                        warn!(rule_id = %rule_id, error = %e, "failed to persist rule firing to DB");
+                        warn!(rule_id = %rule_id, error = %e, "Could not save a run of rule {rule_id} to the history database: {e}. The run stays in the in-memory history but is lost when homeCore restarts");
                     }
                 }
-                Err(e) => warn!(rule_id = %rule_id, error = %e, "failed to serialize rule firing"),
+                Err(e) => {
+                    warn!(rule_id = %rule_id, error = %e, "Could not encode a run of rule {rule_id} for the history database: {e}. The run is not saved there; it stays in the in-memory history only")
+                }
             }
         });
     }
@@ -981,13 +991,16 @@ impl RuleEngine {
                             loaded += 1;
                         }
                         Err(e) => {
-                            warn!(rule_id = %rule_id_str, error = %e, "skipping malformed fire history record");
+                            warn!(rule_id = %rule_id_str, error = %e, "Skipped a saved run of rule {rule_id_str} while loading run history from the database: it does not parse ({e}). The other runs load normally");
                         }
                     }
                 }
             }
         }
-        info!(entries = loaded, "pre-populated rule fire history from DB");
+        info!(
+            entries = loaded,
+            "Loaded {loaded} saved rule runs from the history database into the run history"
+        );
     }
 
     /// Build a minimal `RuleFiring` for an early-exit (pre-condition) case.
@@ -1200,7 +1213,8 @@ impl RuleEngine {
                 info!(
                     rule_name = %rule.name, rule_id = %rule.id, fired = false,
                     reason = "condition_failed", failed_cond = failed_idx, eval_ms,
-                    "rule.eval: conditions not met"
+                    "Rule \"{}\" ({}) did not run: its condition at position {failed_idx} (counting from 0) was not met: {reason}",
+                    rule.name, rule.id
                 );
             } else {
                 debug!(
@@ -1234,7 +1248,8 @@ impl RuleEngine {
             info!(
                 rule_name  = %rule.name, rule_id = %rule.id, fired = true,
                 conditions = rule.conditions.len(), actions = rule.actions.len(), eval_ms,
-                "rule.eval: fired"
+                "Rule \"{}\" ({}) runs: its trigger matched and all {} conditions passed; running {} actions",
+                rule.name, rule.id, rule.conditions.len(), rule.actions.len()
             );
         } else {
             debug!(
@@ -1340,10 +1355,10 @@ impl RuleEngine {
                     debug!(rule_name = %rule_name, rule_id = %rule_id, action_ms, "rule.actions: completed");
                 }
                 Ok(Err(e)) => {
-                    warn!(rule_name = %rule_name, rule_id = %rule_id, error = %e, "rule.actions: failed");
+                    warn!(rule_name = %rule_name, rule_id = %rule_id, error = %e, "Rule \"{rule_name}\" ({rule_id}): an action failed during the run: {e}. The run and its steps are recorded in the rule's history");
                 }
                 Err(e) => {
-                    warn!(rule_name = %rule_name, rule_id = %rule_id, error = %e, "rule.actions: panicked");
+                    warn!(rule_name = %rule_name, rule_id = %rule_id, error = %e, "Rule \"{rule_name}\" ({rule_id}): the run stopped unexpectedly (internal panic: {e}). The run is recorded in the rule's history as failed; the rule stays enabled");
                     panicked = Some(e.to_string());
                 }
             }

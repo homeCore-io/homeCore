@@ -131,7 +131,7 @@ fn load_metering(store: &std::path::Path) -> BTreeSet<String> {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BTreeSet::new(),
         Err(e) => {
-            warn!(path = %store.display(), error = %e, "Could not read what was learnt about the plugs; relearning");
+            warn!(path = %store.display(), error = %e, "Could not read {}, the list of plugs found to report power: {e}. Starting with none; each plug is learnt again at its next power report", store.display());
             return BTreeSet::new();
         }
     };
@@ -140,7 +140,7 @@ fn load_metering(store: &std::path::Path) -> BTreeSet<String> {
     {
         Ok(m) => m,
         Err(e) => {
-            warn!(path = %store.display(), error = %e, "What was learnt about the plugs is unreadable; relearning");
+            warn!(path = %store.display(), error = %e, "The list of plugs found to report power, {}, is not valid: {e}. Starting with none; each plug is learnt again at its next power report", store.display());
             BTreeSet::new()
         }
     }
@@ -192,7 +192,7 @@ impl Shared {
         let metering = self.registry().metering.clone();
         let body = json!({ "metering": metering });
         if let Err(e) = std::fs::write(&self.store, body.to_string()) {
-            warn!(error = %e, "Could not keep what was learnt about the plugs");
+            warn!(path = %self.store.display(), error = %e, "Could not save the list of plugs found to report power to {}: {e}. It is kept in memory; after a restart they are learnt again", self.store.display());
         }
     }
 
@@ -222,17 +222,17 @@ impl Shared {
                 }
             };
             if let Err(e) = r {
-                warn!(hc_id, error = %e, "Failed to publish state");
+                warn!(hc_id, error = %e, "Could not send {hc_id}'s new state to homeCore: {e}. Not resent; homeCore shows the earlier value until the next change");
             }
         }
         if let Some(online) = fx.availability {
             if let Err(e) = self.publisher.publish_availability(hc_id, online).await {
-                warn!(hc_id, error = %e, "Failed to publish availability");
+                warn!(hc_id, online, error = %e, "Could not mark {hc_id} {} in homeCore: {e}. Not resent until its availability changes again", if online { "online" } else { "offline" });
             }
         }
         if let Some(alerts) = fx.alerts {
             if let Err(e) = self.publisher.set_alerts(hc_id, &alerts).await {
-                warn!(hc_id, error = %e, "Failed to publish alerts");
+                warn!(hc_id, error = %e, "Could not send {hc_id}'s alerts (such as low battery) to homeCore: {e}. Sent again when they next change");
             }
         }
     }
@@ -257,7 +257,7 @@ impl Shared {
                 } else {
                     // Most likely one just paired: read the list now rather
                     // than at the next hourly inventory.
-                    info!(device_id = %yl_id, "Report from a device not in the hub's list; reading the list again");
+                    info!(device_id = %yl_id, "YoLink device {yl_id} sent a report but is not in the device list (most likely just paired); reading the device list again");
                     self.stranger.notify_one();
                 }
                 return;
@@ -275,7 +275,7 @@ impl Shared {
             (hc_id, fx, learnt)
         };
         if learnt {
-            info!(hc_id, "This plug reports power; publishing it");
+            info!(hc_id, "The plug {hc_id} reported power use for the first time; adding power readings to it in homeCore");
             self.save_store();
             self.publish_schema(yl_id).await;
         }
@@ -306,7 +306,7 @@ impl Shared {
             .register_device_schema_json(&hc_id, &value)
             .await
         {
-            warn!(hc_id, error = %e, "Failed to publish device schema");
+            warn!(hc_id, error = %e, "Could not send homeCore the attribute labels of {hc_id}: {e}. Tried again after its next report");
             if let Some(d) = self.registry().devices.get_mut(yl_id) {
                 d.schema_sent = None;
             }
@@ -342,7 +342,7 @@ impl Shared {
             .register_device_detailed(&hc_id, &name, Some(&ty), None, None, Some(&hw))
             .await
         {
-            warn!(hc_id, error = %e, "Failed to register device");
+            warn!(hc_id, name = %name, error = %e, "Could not register {name} ({hc_id}) with homeCore: {e}. Tried again after its next report");
             if let Some(d) = self.registry().devices.get_mut(yl_id) {
                 d.hardware_sent = None;
             }
@@ -367,7 +367,7 @@ impl Shared {
             let known = self.registry().devices.len();
             warn!(
                 known,
-                "The YoLink hub listed no devices; nothing to bridge until one is paired"
+                "YoLink's device list came back empty; nothing to bridge until a device is paired. The {known} device(s) already known are kept; the list is read again at the next inventory"
             );
             self.notices.raise(
                 PluginNotice::warning(
@@ -400,7 +400,8 @@ impl Shared {
                 if !kind.is_supported() {
                     if !reg.unsupported.contains_key(&info.device_id) {
                         info!(name = %info.name, device_type = %info.device_type,
-                            "A YoLink device of a kind this plugin does not bridge yet; not added");
+                            "Not adding the YoLink device {} to homeCore: its type, {}, is not one this plugin bridges yet",
+                            info.name, info.device_type);
                     }
                     reg.not_bridged.insert(info.device_id.clone());
                     unsupported.insert(
@@ -441,10 +442,10 @@ impl Shared {
                         let Some(hc_id) =
                             local_of(&id).and_then(|l| self.publisher.device_id(&l).ok())
                         else {
-                            warn!(device_id = %id, "A YoLink device id that cannot be a homeCore id; skipping");
+                            warn!(device_id = %id, name = %info.name, "Skipping the YoLink device {} ({id}): its id can't be made into a homeCore device id", info.name);
                             continue;
                         };
-                        info!(name = %info.name, device_type = %info.device_type, hc_id, "YoLink device found; registering");
+                        info!(name = %info.name, device_type = %info.device_type, hc_id, "Registering {} ({}) as {hc_id}: new in YoLink's device list", info.name, info.device_type);
                         reg.devices
                             .insert(id.clone(), Dev::new(info, kind, metering, hc_id));
                         fresh.push(id);
@@ -466,11 +467,11 @@ impl Shared {
             // Names this kind no longer publishes, removed from homeCore.
             if let Some(gone) = crate::schema::retired_state(&kind) {
                 if let Err(e) = self.publisher.publish_state_partial(&hc_id, &gone).await {
-                    warn!(hc_id, error = %e, "Could not clear the names this kind no longer uses");
+                    warn!(hc_id, error = %e, "Could not clear the old attribute names {hc_id}'s kind no longer uses: {e}. They stay on the device until it is next added");
                 }
             }
             if let Err(e) = self.publisher.subscribe_commands(&hc_id).await {
-                warn!(hc_id, error = %e, "Failed to subscribe commands");
+                warn!(hc_id, error = %e, "Could not listen for homeCore commands to {hc_id}: {e}. Commands to it go unanswered until the plugin restarts");
             }
         }
         // One found after startup (just paired) is read now, not at the
@@ -514,7 +515,7 @@ impl Shared {
                 )
             };
             if gone {
-                info!(hc_id, "No longer in the hub's list twice running; removing");
+                info!(hc_id, "Removing {hc_id} from homeCore: it was missing from YoLink's device list two reads running");
                 match self
                     .publisher
                     .unregister_device(self.publisher.plugin_id(), &hc_id)
@@ -529,13 +530,13 @@ impl Shared {
                     }
                     // Kept, and tried again at the next inventory.
                     Err(e) => {
-                        warn!(hc_id, error = %e, "Could not remove it; trying again next time")
+                        warn!(hc_id, error = %e, "Could not remove {hc_id} from homeCore (missing from YoLink's device list): {e}. Tried again at the next inventory")
                     }
                 }
             } else {
                 warn!(
                     hc_id,
-                    "Missing from the hub's list; offline until it is back"
+                    "{hc_id} is missing from YoLink's device list; marked offline until it is back. Removed if still missing at the next inventory"
                 );
                 self.emit(&hc_id, fx, None).await;
             }
@@ -554,18 +555,23 @@ impl Shared {
             match self.publisher.reconcile_devices(live).await {
                 Ok(r) => {
                     if !r.stale_unregistered.is_empty() {
-                        info!(removed = ?r.stale_unregistered, "Removed devices the hub no longer has");
+                        info!(removed = ?r.stale_unregistered, "Removed {} device(s) left from an earlier run that YoLink no longer lists: {}", r.stale_unregistered.len(), r.stale_unregistered.join(", "));
                     }
                     self.registry().reconciled = true;
                 }
                 Err(e) => {
-                    warn!(error = %e, "Could not clear leftover devices; trying again at the next inventory")
+                    warn!(error = %e, "Could not remove the devices left from an earlier run that YoLink no longer lists: {e}. Tried again at the next inventory")
                 }
             }
         }
         self.registry().inventoried = true;
         let n = self.registry().devices.len();
-        info!(devices = n, "Inventory read");
+        info!(
+            devices = n,
+            new = fresh.len(),
+            "Read YoLink's device list: {n} device(s) bridged, {} new",
+            fresh.len()
+        );
         Ok(n)
     }
 
@@ -590,7 +596,12 @@ impl Shared {
             .iter()
             .map(|(id, d)| (id.clone(), d.info.clone()))
             .collect();
-        info!(count = ids.len(), why, "Checking every device");
+        info!(
+            count = ids.len(),
+            why,
+            "Reading the state of all {} YoLink devices, one by one ({why})",
+            ids.len()
+        );
         for (i, (id, info)) in ids.iter().enumerate() {
             if i > 0 && !self.opts.poll_device_delay.is_zero() {
                 tokio::time::sleep(self.opts.poll_device_delay).await;
@@ -624,7 +635,7 @@ impl Shared {
                 if unreached {
                     debug!(device = %info.name, error = %e, "Device still unreachable");
                 } else {
-                    warn!(device = %info.name, error = %e, "Device unreachable after retries; offline");
+                    warn!(device = %info.name, device_id = %id, error = %e, "YoLink could not reach {} after retries (often a flat battery): {e}. Marked offline; tried once at each later check", info.name);
                 }
                 let fx = {
                     let mut reg = self.registry();
@@ -636,7 +647,9 @@ impl Shared {
                     self.emit(&hc_id, fx, None).await;
                 }
             }
-            Err(e) => warn!(device = %info.name, error = %e, "getState failed"),
+            Err(e) => {
+                warn!(device = %info.name, device_id = %id, error = %e, "Could not read the state of {} from YoLink: {e}. Its last known state stays; read again at the next check", info.name)
+            }
         }
     }
 
@@ -655,7 +668,7 @@ impl Shared {
             .filter(|(_, fx)| !fx.is_empty())
             .collect();
         for (hc_id, fx) in out {
-            warn!(hc_id, "No report for too long; showing it as not reporting");
+            warn!(hc_id, silent_after_mins = self.opts.silent_after.num_minutes(), "No report from {hc_id} for over {} minutes; showing it as not reporting until it is heard from", self.opts.silent_after.num_minutes());
             self.emit(&hc_id, fx, None).await;
         }
     }
@@ -938,7 +951,7 @@ fn error_changed(
 /// one succeeds), as `cmd/result`, and as a `plugin_command_result` event.
 pub async fn report(s: &Shared, hc_id: &str, operation: &str, result: Result<(), String>) {
     if let Err(e) = &result {
-        warn!(hc_id, operation, error = %e, "Command failed");
+        warn!(hc_id, operation, error = %e, "The {operation} command to {hc_id} failed: {e}. The sender is told, and the error is kept on the device");
     }
     let now = result.as_ref().err().cloned();
     let changed = error_changed(&mut lock(&s.last_errors), hc_id, &now);
@@ -952,7 +965,7 @@ pub async fn report(s: &Shared, hc_id: &str, operation: &str, result: Result<(),
     };
     if changed || now.is_some() {
         if let Err(e) = s.publisher.publish_state_partial(hc_id, &patch).await {
-            warn!(hc_id, error = %e, "Could not publish last_command_error");
+            warn!(hc_id, error = %e, "Could not record the last command error on {hc_id} in homeCore: {e}. Sent again with the next command result");
             // Not held as said, so the next result says it again.
             lock(&s.last_errors).remove(hc_id);
         }
@@ -964,7 +977,7 @@ pub async fn report(s: &Shared, hc_id: &str, operation: &str, result: Result<(),
         Err(e) => plugin_sdk_rs::CommandResult::failed(error_code(e), e.as_str()),
     };
     if let Err(e) = s.publisher.publish_command_result(hc_id, &said).await {
-        warn!(hc_id, error = %e, "Could not publish the command result");
+        warn!(hc_id, operation, error = %e, "Could not send homeCore the result of the {operation} command to {hc_id}: {e}. The sender waits until homeCore gives up on it");
     }
     let mut payload = json!({
         "plugin_id": s.publisher.plugin_id(),
@@ -981,7 +994,7 @@ pub async fn report(s: &Shared, hc_id: &str, operation: &str, result: Result<(),
         .publish_event("plugin_command_result", &payload)
         .await
     {
-        warn!(hc_id, error = %e, "Could not publish the command result");
+        warn!(hc_id, operation, error = %e, "Could not send the plugin_command_result event for the {operation} command to {hc_id}: {e}. Not resent");
     }
 }
 
@@ -1080,7 +1093,7 @@ fn check_all(s: &Arc<Shared>, why: &'static str) {
 pub async fn poll_loop(s: Arc<Shared>) {
     if !s.opts.initial_fetch_delay.is_zero() {
         tokio::time::sleep(s.opts.initial_fetch_delay).await;
-        check_all(&s, "startup");
+        check_all(&s, "start-up");
     }
     let mut poll = tokio::time::interval(s.opts.poll_interval);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1114,21 +1127,21 @@ pub async fn poll_loop(s: Arc<Shared>) {
                 stranger_at = None;
                 last_stranger = Some(Instant::now());
                 if let Err(e) = s.sync_inventory(false).await {
-                    warn!(error = %e, "Reading the hub's device list for a new device failed");
+                    warn!(error = %e, "Could not read YoLink's device list after a report from an unlisted device: {e}. Tried again at the next inventory or the next such report");
                 }
             }
-            _ = poll.tick() => check_all(&s, "hourly"),
+            _ = poll.tick() => check_all(&s, "the regular poll"),
             _ = inv.tick() => {
                 s.registry().strangers.clear();
                 if let Err(e) = s.sync_inventory(false).await {
-                    warn!(error = %e, "Reading the hub's device list failed");
+                    warn!(error = %e, "Could not read YoLink's device list at the regular inventory: {e}. Tried again at the next one");
                 }
             }
-            _ = s.poll_now.notified() => check_all(&s, "asked"),
+            _ = s.poll_now.notified() => check_all(&s, "asked for with Check every device now"),
             _ = s.rescan.notified() => {
                 s.registry().strangers.clear();
                 if let Err(e) = s.sync_inventory(true).await {
-                    warn!(error = %e, "Rescan failed");
+                    warn!(error = %e, "Rescan devices (asked for) could not read YoLink's device list: {e}. Nothing changed; press Rescan devices again or wait for the next inventory");
                 }
             }
             _ = s.sweep.notified() => {
