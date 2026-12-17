@@ -1498,7 +1498,7 @@ mod tests {
         // with the right contents.
         let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
         let names: Vec<String> = (0..zip.len())
-            .map(|i| zip.by_index(i).unwrap().name().to_string())
+            .map(|i| zip.by_index(i).unwrap().name().unwrap().to_string())
             .collect();
         assert!(names.contains(&"plugins/plugin.hue/config.toml".to_string()));
         assert!(names.contains(&"plugins/plugin.yolink/config.toml".to_string()));
@@ -1616,7 +1616,7 @@ mod tests {
         let bytes = build_zip(&paths).expect("build_zip");
         let zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
         let names: Vec<String> = (0..zip.len())
-            .map(|i| zip.clone().by_index(i).unwrap().name().to_string())
+            .map(|i| zip.clone().by_index(i).unwrap().name().unwrap().to_string())
             .collect();
         assert!(!names.iter().any(|n| n.starts_with("plugins/")));
     }

@@ -8,7 +8,10 @@ license = "MIT OR Apache-2.0"
 serde      = { workspace = true }
 serde_json = { workspace = true }
 anyhow     = { workspace = true }
-jsonwebtoken = { version = "11", features = ["rust_crypto"] }
+# aws-lc, the backend rustls already carries. RustCrypto's brings `rsa`, which
+# has an open timing advisory (Marvin) with no fixed release; homeCore signs
+# HS256 only, but the crate was still in the binary.
+jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
 bcrypt = "0.19.0"
 argon2     = { workspace = true }
 # getrandom directly, not rand/rand_core. Every use here is "give me N bytes

@@ -61,7 +61,7 @@ members = [
 reqwest       = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
 tokio             = { version = "1", features = ["full"] }
 rumqttd           = "0.20"
-rumqttc           = "0.25"
+rumqttc           = { version = "0.25", default-features = false } # no TLS: nothing connects to MQTT over TLS; its TLS brings rustls-webpki 0.102 (advisories)
 axum              = { version = "0.8", features = ["ws"] }
 redb              = "4"
 rusqlite          = { version = "0.40", features = ["bundled"] }
