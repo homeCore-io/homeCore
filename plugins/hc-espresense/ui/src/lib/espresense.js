@@ -167,17 +167,17 @@ export function dayWords(days) {
 }
 
 /** A start's time in words: `06:30`, `Sunset`, `30 min before sunset`. */
-export function atWords(start) {
-	if (start.at === 'clock') return start.time;
+export function atWords(start, timeText = (t) => t) {
+	if (start.at === 'clock') return timeText(start.time);
 	const event = start.event === 'sunrise' ? 'sunrise' : 'sunset';
 	const m = start.offset_min ?? 0;
 	if (!m) return event[0].toUpperCase() + event.slice(1);
 	return `${Math.abs(m)} min ${m < 0 ? 'before' : 'after'} ${event}`;
 }
 
-/** When a period is, in words. */
-export function periodWords(period, modeName = (id) => id) {
-	const parts = (period.starts ?? []).map((s) => `${dayWords(s.days)} ${atWords(s)}`);
+/** When a period is, in words; `timeText` shows a time in the person's clock. */
+export function periodWords(period, modeName = (id) => id, timeText = (t) => t) {
+	const parts = (period.starts ?? []).map((s) => `${dayWords(s.days)} ${atWords(s, timeText)}`);
 	if (period.mode) parts.push(`while ${modeName(period.mode)} is on`);
 	return parts.join(' · ');
 }
