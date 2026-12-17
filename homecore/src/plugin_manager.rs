@@ -237,7 +237,9 @@ async fn supervise(
             plugin_id = %entry.id,
             binary    = %binary.display(),
             config    = %config.display(),
-            "Launching plugin"
+            "Starting {} ({})",
+            entry.id,
+            binary.display()
         );
 
         let started_at = Instant::now();
@@ -352,6 +354,9 @@ async fn supervise(
         // Wait for exit, command, or shutdown.
         let mut stopped_by_command = false;
         let mut went_quiet = false;
+        // Why it ended, for the line that says it starts again.
+        let mut ended = String::new();
+        let mut asked = false;
         was_quiet = false;
         // A loop only so a Start while running is ignored without leaving
         // the wait: `continue` here used to relaunch the plugin beside the
@@ -362,7 +367,8 @@ async fn supervise(
                     let uptime = started_at.elapsed();
                     match result {
                         Ok(status) if status.success() => {
-                            info!(plugin_id = %entry.id, uptime_secs = uptime.as_secs(), "Plugin exited cleanly");
+                            ended = format!("it exited on its own (code 0) after {}", ago(uptime));
+                            info!(plugin_id = %entry.id, uptime_secs = uptime.as_secs(), "{} exited on its own after {}, with no error", entry.id, ago(uptime));
                         }
                         Ok(status) => {
                             // The tail is the point: `code Some(1)` on its own has
@@ -371,16 +377,37 @@ async fn supervise(
                                 .lock()
                                 .map(|t| t.iter().cloned().collect::<Vec<_>>().join(" | "))
                                 .unwrap_or_default();
+                            let code = match status.code() {
+                                Some(c) => format!("exit code {c}"),
+                                None => {
+                                    #[cfg(unix)]
+                                    let signal = std::os::unix::process::ExitStatusExt::signal(&status)
+                                        .map(|s| match s {
+                                            9 => "signal 9 (killed: out of memory, or by someone)".to_string(),
+                                            11 => "signal 11 (crashed)".to_string(),
+                                            6 => "signal 6 (aborted)".to_string(),
+                                            15 => "signal 15 (asked to stop by something other than homeCore)".to_string(),
+                                            s => format!("signal {s}"),
+                                        });
+                                    #[cfg(not(unix))]
+                                    let signal: Option<String> = None;
+                                    signal.unwrap_or_else(|| "a signal".to_string())
+                                }
+                            };
+                            ended = format!("it stopped with {code} after {}", ago(uptime));
                             warn!(
                                 plugin_id = %entry.id,
                                 code = ?status.code(),
                                 uptime_secs = uptime.as_secs(),
                                 output = %last,
-                                "Plugin exited with error"
+                                "{} stopped with {code} after {}. Its last lines of output are in `output`",
+                                entry.id,
+                                ago(uptime)
                             );
                         }
                         Err(e) => {
-                            error!(plugin_id = %entry.id, error = %e, "wait() failed for plugin");
+                            ended = format!("homeCore lost track of its process ({e})");
+                            error!(plugin_id = %entry.id, error = %e, "homeCore lost track of {}'s process: {e}. Starting it again", entry.id);
                         }
                     }
                     break 'wait uptime
@@ -392,10 +419,13 @@ async fn supervise(
                         .lock()
                         .map(|t| t.iter().cloned().collect::<Vec<_>>().join(" | "))
                         .unwrap_or_default();
+                    ended = format!("it {why} (after {})", ago(started_at.elapsed()));
                     warn!(
                         plugin_id = %entry.id,
                         output = %last,
-                        "Plugin {why}; restarting it"
+                        "{} {why} ({} since it started); stopping it to start it again. Its last lines of output are in `output`",
+                        entry.id,
+                        ago(started_at.elapsed())
                     );
                     set_status(&plugins, &event_bus, &entry.id, "not_responding").await;
                     kill_child(&mut child, &entry.id).await;
@@ -405,13 +435,15 @@ async fn supervise(
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         Some(PluginCommand::Stop) => {
-                            info!(plugin_id = %entry.id, "Stop command received — killing plugin");
+                            info!(plugin_id = %entry.id, "Stopping {}, as asked", entry.id);
                             kill_child(&mut child, &entry.id).await;
                             stopped_by_command = true;
                             break 'wait started_at.elapsed()
                         }
                         Some(PluginCommand::Restart | PluginCommand::Reload | PluginCommand::RestartIfRunning) => {
-                            info!(plugin_id = %entry.id, "Restart command received — killing plugin");
+                            info!(plugin_id = %entry.id, "Restarting {}, as asked (or its settings changed)", entry.id);
+                            ended = "it was asked to restart".to_string();
+                            asked = true;
                             kill_child(&mut child, &entry.id).await;
                             backoff_secs = MIN_BACKOFF;
                             break 'wait started_at.elapsed()
@@ -427,7 +459,7 @@ async fn supervise(
                     }
                 }
                 _ = wait_for_shutdown(&mut shutdown) => {
-                    info!(plugin_id = %entry.id, "Shutdown requested — stopping plugin");
+                    info!(plugin_id = %entry.id, "homeCore is shutting down; stopping {}", entry.id);
                     kill_child(&mut child, &entry.id).await;
                     set_status(&plugins, &event_bus, &entry.id, "stopped").await;
                     return;
@@ -457,7 +489,17 @@ async fn supervise(
             backoff_secs = (backoff_secs * 2).min(MAX_BACKOFF);
         }
 
-        warn!(plugin_id = %entry.id, backoff_secs, "Plugin will restart after backoff");
+        if asked {
+            info!(plugin_id = %entry.id, backoff_secs, "Starting {} again in {backoff_secs} s", entry.id);
+        } else {
+            warn!(
+                plugin_id = %entry.id,
+                backoff_secs,
+                reason = %ended,
+                "Starting {} again in {backoff_secs} s: {ended}. A plugin that keeps stopping waits longer each time, up to {MAX_BACKOFF} s",
+                entry.id
+            );
+        }
         match backoff_sleep(backoff_secs, &mut cmd_rx, &mut shutdown).await {
             Backoff::Over => {}
             Backoff::Stopped => {
@@ -500,6 +542,16 @@ async fn gone_quiet(
     }
 }
 
+/// "45 s", "3 min", "2 h": how long, for a log line.
+fn ago(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..=119 => format!("{s} s"),
+        120..=7199 => format!("{} min", s / 60),
+        _ => format!("{} h", s / 3600),
+    }
+}
+
 /// Whether a plugin launched at `launched`, last heard at `beat`, is quiet
 /// `now`, and why.
 fn quiet(
@@ -510,8 +562,10 @@ fn quiet(
     let past =
         |since: chrono::DateTime<Utc>, d: Duration| (now - since).to_std().is_ok_and(|e| e > d);
     match beat {
-        None if past(launched, CONNECT_GRACE) => Some("hasn't connected since it started"),
-        Some(t) if past(t, SILENT_AFTER) => Some("has stopped answering"),
+        None if past(launched, CONNECT_GRACE) => {
+            Some("hasn't connected to homeCore's broker since it started")
+        }
+        Some(t) if past(t, SILENT_AFTER) => Some("has stopped answering homeCore's checks"),
         _ => None,
     }
 }
@@ -780,7 +834,7 @@ mod quiet_tests {
         assert_eq!(quiet(t0, None, t0 + Span::seconds(60)), None);
         assert_eq!(
             quiet(t0, None, t0 + Span::seconds(121)),
-            Some("hasn't connected since it started")
+            Some("hasn't connected to homeCore's broker since it started")
         );
     }
 
@@ -791,7 +845,7 @@ mod quiet_tests {
         assert_eq!(quiet(t0, Some(beat), t0 + Span::seconds(200)), None);
         assert_eq!(
             quiet(t0, Some(beat), beat + Span::seconds(301)),
-            Some("has stopped answering")
+            Some("has stopped answering homeCore's checks")
         );
     }
 }

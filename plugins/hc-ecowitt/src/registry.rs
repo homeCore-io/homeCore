@@ -148,7 +148,7 @@ impl DeviceRegistry {
             warn!(device_id, error = %e, "Failed to publish availability");
         }
 
-        info!(device_id = %device_id, device_type = update.device_type, name = %update.name, "Auto-registered new device");
+        info!(device_id = %device_id, device_type = update.device_type, name = %update.name, "Registered {} ({}), first seen in the station's data", update.name, device_id);
         self.registered.insert(device_id.to_string());
     }
 

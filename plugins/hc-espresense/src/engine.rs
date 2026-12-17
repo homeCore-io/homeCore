@@ -774,7 +774,7 @@ impl Engine {
         let before = p.locator.room.clone();
         let after = p.locator.decide(now, &tuning);
         if before != after {
-            info!(id, from = ?before, to = ?after, "Moved");
+            info!(id, from = ?before, to = ?after, "{id} moved from {} to {}, by the nodes' distance readings", before.as_deref().unwrap_or("nowhere"), after.as_deref().unwrap_or("nowhere"));
             for room in [before, after.clone()].into_iter().flatten() {
                 self.reassign(&room, now).await;
             }
@@ -818,7 +818,7 @@ impl Engine {
         let holder = priority::holder(state.holder.as_deref(), &present, &arrived, &ranking);
         let changed = holder != state.holder;
         if changed {
-            info!(room, from = ?state.holder, to = ?holder, "The room changed hands");
+            info!(room, from = ?state.holder, to = ?holder, "{room} now belongs to {} (was {}), by who is there and the room's ranking", holder.as_deref().unwrap_or("nobody"), state.holder.as_deref().unwrap_or("nobody"));
             state.holder = holder.clone();
             state.holder_since = holder.as_ref().map(|_| now);
         }

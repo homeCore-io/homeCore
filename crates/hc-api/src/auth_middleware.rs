@@ -212,11 +212,16 @@ pub async fn require_auth(
     if !state.whitelist.is_empty() {
         if let Some(ip) = remote_ip {
             if state.whitelist.iter().any(|net| net.contains(&ip)) {
+                let method = request.method().clone();
+                let path = request.uri().path().to_string();
                 tracing::warn!(
                     %ip,
-                    "CIDR whitelist bypass granted Admin — deprecated. \
-                     Migrate to the UDS admin listener (auth.admin_uds) or \
-                     issue an API key via hc-cli."
+                    %method,
+                    %path,
+                    "{method} {path} from {ip} came with no credential and was let in as an \
+                     admin, because {ip} is in [auth] whitelist. That rule is going away: \
+                     give whatever runs there an API key (Settings › People › API keys), \
+                     or use the admin socket (auth.admin_uds)"
                 );
                 let claims = whitelist_claims();
                 request.extensions_mut().insert(claims);

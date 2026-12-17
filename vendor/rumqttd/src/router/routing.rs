@@ -372,7 +372,7 @@ impl Router {
         assert_eq!(self.obufs.insert(outgoing), connection_id);
 
         self.connection_map.insert(client_id.clone(), connection_id);
-        info!(connection_id, "Client connection registered");
+        debug!(connection_id, client_id, "MQTT client {client_id:?} registered as connection {connection_id}");
 
         assert_eq!(self.ackslog.insert(ackslog), connection_id);
         assert_eq!(self.scheduler.add(tracker), connection_id);
@@ -426,7 +426,9 @@ impl Router {
         let client_id = match &self.obufs.get(id) {
             Some(v) => v.client_id.clone(),
             None => {
-                error!("no-connection id {} is already gone", id);
+                // homeCore: a client that sent DISCONNECT and then closed
+                // its socket is removed on the first; the second finds it gone.
+                debug!(connection_id = id, "Disconnect for connection {id}, already removed");
                 return;
             }
         };
@@ -440,13 +442,13 @@ impl Router {
         //     self.handle_last_will(id);
         // }
 
-        info!("Disconnecting connection");
+        debug!(connection_id = id, client_id, "Removing MQTT client {client_id:?} (connection {id})");
 
         if let Some(reason_code) = reason {
             let outgoing = match self.obufs.get_mut(id) {
                 Some(v) => v,
                 None => {
-                    error!("no-connection id {} is already gone", id);
+                    debug!(connection_id = id, client_id, "Disconnect for {client_id:?} (connection {id}), already removed");
                     return;
                 }
             };
@@ -549,7 +551,7 @@ impl Router {
         let incoming = match self.ibufs.get_mut(id) {
             Some(v) => v,
             None => {
-                error!("no-connection id {} is already gone", id);
+                debug!(connection_id = id, "Data from connection {id}, which has already been removed; dropped");
                 return;
             }
         };
@@ -675,8 +677,8 @@ impl Router {
                             tracing::info_span!("subscribe", topic = f.path, pkid = subscribe.pkid);
                         let _guard = span.enter();
 
-                        info!("Adding subscription on topic {}", f.path);
                         let connection = self.connections.get_mut(id).unwrap();
+                        debug!(client_id = connection.client_id, topic = f.path, "MQTT client {:?} subscribed to {}", connection.client_id, f.path);
 
                         if let Err(e) = validate_subscription(connection, f) {
                             warn!(reason = ?e,"Subscription cannot be validated: {}", e);
@@ -1046,7 +1048,7 @@ impl Router {
         let outgoing = match self.obufs.get_mut(id) {
             Some(v) => v,
             None => {
-                error!("Connection is already disconnected");
+                debug!(connection_id = id, "Nothing sent to connection {id}: it has already disconnected");
                 return Some(());
             }
         };

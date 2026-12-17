@@ -412,11 +412,14 @@ pub async fn deliver_grant(
     for attempt in 1..=tries {
         match deliver(plugin_id.to_string(), grant.params.clone()).await {
             Ok(reply) if reply["status"].as_str() != Some("error") => {
-                info!(plugin_id, "the plugin has its REST access");
+                info!(
+                    plugin_id,
+                    "{plugin_id} has its key to homeCore's API (attempt {attempt})"
+                );
                 return true;
             }
             Ok(reply) => {
-                warn!(plugin_id, reply = %reply, "the plugin refused its REST access");
+                warn!(plugin_id, reply = %reply, "{plugin_id} refused the key to homeCore's API it was sent; the key is deleted, and its next start brings a new one");
                 break;
             }
             Err(e) => {

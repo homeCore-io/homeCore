@@ -2405,7 +2405,7 @@ impl PluginClient {
             telemetry.on_subscriptions(&event, &self.eventloop.pending, &notices);
             match event {
                 Ok(rumqttc::Event::Incoming(Packet::ConnAck(_))) => {
-                    info!("Plugin connected to broker");
+                    info!("Connected to homeCore's broker");
                     telemetry.on_connack(std::time::Instant::now(), &notices);
                     // On a task of its own, not here: everything below goes
                     // through the client's request queue (64), which only this
@@ -2669,7 +2669,7 @@ pub(crate) async fn on_connect(
     if !topics.is_empty() {
         info!(
             count = topics.len(),
-            "Re-subscribed to {} topics",
+            "Subscribed again to {} topics after connecting to homeCore's broker, so commands and settings reach this plugin",
             topics.len()
         );
     }

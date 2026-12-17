@@ -410,7 +410,7 @@ async fn connect(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
     for c in &cams {
         register(ctx, host, c).await?;
     }
-    info!(host = %e.id, model = %dev.model, cameras = cams.len(), "connected");
+    info!(host = %e.id, model = %dev.model, cameras = cams.len(), "Reolink {} ({}) answered; {} camera(s) registered", e.id, dev.model, cams.len());
     ctx.set_status(
         &e.id,
         json!({ "ok": true, "model": dev.model, "firmware": dev.firmware, "hub": dev.hub,
@@ -832,7 +832,7 @@ async fn push_loop(ctx: Arc<Ctx>, host: Arc<Host>) {
         }
         match crate::push::Push::connect(&addr, e.push_port, &e.username, &e.password).await {
             Ok(mut p) => {
-                info!(host = %e.id, "events by push");
+                info!(host = %e.id, "Reolink {} sends motion and other events by push now, so they arrive at once instead of on the next read", e.id);
                 host.pushing.store(true, Ordering::Relaxed);
                 ctx.alert("push_down", &e.id, None).await;
                 wait = Duration::from_secs(5);
