@@ -105,6 +105,42 @@ impl PluginConfigStore {
     }
 }
 
+/// Gives a plugin config with a `[homecore]` table, but no broker password
+/// there, one of its own, keeping the rest of the file as it is. `Ok(true)`
+/// when one was added.
+///
+/// A config written before installs minted passwords, or by hand, has none.
+/// While the broker is anonymous and loopback-only that never shows; the
+/// moment it asks for logins (opened to the network for ESPresense nodes, a
+/// runtime) the broker turns the plugin away, and nothing would ever give it
+/// one: a reinstall keeps the config it finds. The broker checks a plugin's
+/// login against this same file, so the new password is good at once.
+pub fn ensure_broker_password(path: &Path) -> Result<bool> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .with_context(|| format!("{} isn't valid TOML", path.display()))?;
+    let Some(hc) = doc.get_mut("homecore").and_then(|t| t.as_table_like_mut()) else {
+        return Ok(false);
+    };
+    let has = hc
+        .get("password")
+        .and_then(|p| p.as_str())
+        .is_some_and(|p| !p.is_empty());
+    if has {
+        return Ok(false);
+    }
+    let password = uuid::Uuid::new_v4().simple().to_string();
+    hc.insert("password", toml_edit::value(password));
+    write_atomic(path, doc.to_string().as_bytes())
+        .with_context(|| format!("write {}", path.display()))?;
+    Ok(true)
+}
+
 /// Collapse anything that isn't a safe filename character to `_`, guaranteeing
 /// the result stays a single path component inside the store directory.
 ///
@@ -123,6 +159,33 @@ pub(crate) fn slug(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_config_without_a_broker_password_is_given_one_once() {
+        let dir = std::env::temp_dir().join(format!("hc-cfg-pw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plugin.zwave.toml");
+        let before = "# mine\n[homecore]\nbroker_host = \"127.0.0.1\"\nplugin_id = \"plugin.zwave\"\n\n[server]\nurl = \"ws://x:3000\"\n";
+        std::fs::write(&path, before).unwrap();
+        assert!(ensure_broker_password(&path).unwrap());
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.starts_with("# mine\n"), "the rest kept: {after}");
+        assert!(after.contains("url = \"ws://x:3000\""));
+        let doc: toml::Value = toml::from_str(&after).unwrap();
+        let pw = doc["homecore"]["password"].as_str().unwrap().to_string();
+        assert_eq!(pw.len(), 32);
+        // Once: one that has a password keeps it.
+        assert!(!ensure_broker_password(&path).unwrap());
+        assert!(std::fs::read_to_string(&path).unwrap().contains(&pw));
+        // An empty one counts as none.
+        std::fs::write(&path, "[homecore]\npassword = \"\"\n").unwrap();
+        assert!(ensure_broker_password(&path).unwrap());
+        // Not a homeCore plugin config, or no file: left alone.
+        std::fs::write(&path, "[server]\nurl = \"x\"\n").unwrap();
+        assert!(!ensure_broker_password(&path).unwrap());
+        assert!(!ensure_broker_password(&dir.join("none.toml")).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn path_for_maps_dotted_id_and_sanitizes_separators() {
