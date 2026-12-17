@@ -1,3 +1,0 @@
-# Only what the proxy image copies.
-*
-!docker/proxy/

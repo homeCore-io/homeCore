@@ -195,18 +195,13 @@ jobs:
   # One image per language, the same host binary in each; only the base and
   # adapter differ (docker/Dockerfile.runtime-<kind>).
   runtime:
-    name: Image ${{ matrix.image }}
+    name: Runtime image (${{ matrix.kind }})
     needs: [resolve, core]
     if: needs.resolve.outputs.component == 'core'
     strategy:
       fail-fast: false
       matrix:
-        # The runtimes, and the https proxy (Caddy with DNS providers, which
-        # ships with the server like them).
-        include:
-          - { kind: python, image: hc-runtime-python, file: docker/Dockerfile.runtime-python }
-          - { kind: node, image: hc-runtime-node, file: docker/Dockerfile.runtime-node }
-          - { kind: proxy, image: hc-proxy, file: docker/Dockerfile.proxy }
+        kind: [python, node]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -216,7 +211,7 @@ jobs:
         id: resolve
         run: |
           set -eu
-          BASE="ghcr.io/$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')/${{ matrix.image }}"
+          BASE="ghcr.io/$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')/hc-runtime-${{ matrix.kind }}"
           if [ "${{ github.event_name }}" = "push" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME#v}"
             TAGS=$(printf '%s\n%s' "${BASE}:${TAG}" "${BASE}:latest")
@@ -254,7 +249,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: ${{ matrix.file }}
+          file: docker/Dockerfile.runtime-${{ matrix.kind }}
           platforms: linux/amd64
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
@@ -271,8 +266,8 @@ jobs:
         id: hub
         if: steps.build.outcome == 'failure'
         run: |
-          args=$(sed -n -E 's#^ARG ([A-Z0-9_]+_IMAGE)=(ghcr\.io/rust-lang/|mirror\.gcr\.io/library/)(.+)$#\1=\3#p' ${{ matrix.file }})
-          [ -n "$args" ] || { echo "::error::No base image arguments in ${{ matrix.file }}"; exit 1; }
+          args=$(sed -n -E 's#^ARG ([A-Z0-9_]+_IMAGE)=(ghcr\.io/rust-lang/|mirror\.gcr\.io/library/)(.+)$#\1=\3#p' docker/Dockerfile.runtime-${{ matrix.kind }})
+          [ -n "$args" ] || { echo "::error::No base image arguments in docker/Dockerfile.runtime-${{ matrix.kind }}"; exit 1; }
           echo "::warning::The build failed; trying again with Docker Hub's base images: $(echo $args)"
           { echo "args<<EOARGS"; echo "$args"; echo "EOARGS"; } >> "$GITHUB_OUTPUT"
 
@@ -283,7 +278,7 @@ jobs:
           build-args: |
             ${{ steps.hub.outputs.args }}
           context: .
-          file: ${{ matrix.file }}
+          file: docker/Dockerfile.runtime-${{ matrix.kind }}
           platforms: linux/amd64
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
