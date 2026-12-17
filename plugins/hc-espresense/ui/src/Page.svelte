@@ -546,7 +546,7 @@
 											</div>
 										</div>
 										<div class="grid-wrap">
-											<table class="hc-table scenes">
+											<table class="hc-table scenes" style:--cols={periods.length + 1}>
 												<thead>
 													<tr>
 														<th></th>
@@ -653,7 +653,7 @@
 										{/each}
 									</span>
 									<select aria-label="Starts by" value={st.at} onchange={(e) => startKind(st, e.currentTarget.value)}>
-										<option value="clock">At a time</option>
+										<option value="clock">Start time</option>
 										<option value="sun">By the sun</option>
 									</select>
 									{#if st.at === 'clock'}
@@ -1101,6 +1101,16 @@
 	.small {
 		font-size: 0.85em;
 	}
+	/*
+		The editor sits in a cell of the rooms table, and a cell grows to its
+		content: wide scene names stretched the table, and the page, past the
+		window. Contained, the editor and the grid take the table's width
+		instead, and only the grid scrolls when its columns don't fit.
+	*/
+	.editor,
+	.grid-wrap {
+		contain: inline-size;
+	}
 	.grid-wrap {
 		overflow-x: auto;
 		margin: 0.75rem 0 0.5rem;
@@ -1109,8 +1119,22 @@
 		text-align: left;
 		white-space: nowrap;
 	}
+	.scenes {
+		table-layout: fixed;
+		min-width: calc(6rem + var(--cols, 4) * 10rem);
+	}
+	.scenes th[scope='row'],
+	.scenes thead th:first-child {
+		width: 6rem;
+	}
+	.scenes th[scope='row'] {
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
 	.scenes select {
-		min-width: 9rem;
+		width: 100%;
+		min-width: 0;
+		text-overflow: ellipsis;
 	}
 	fieldset.choice {
 		border: 0;
