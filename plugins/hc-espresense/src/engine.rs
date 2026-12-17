@@ -214,6 +214,14 @@ pub struct Engine {
     tx: mpsc::Sender<Input>,
     dropped: Arc<AtomicU64>,
     reconciled: bool,
+    /// The lists automations choose from, as last given to homeCore: rooms
+    /// (for a person's room), people (for whose room it is), times of day.
+    room_choices: Vec<(String, String)>,
+    people_choices: Vec<(String, String)>,
+    period_choices: Option<Vec<(String, String)>>,
+    /// The time of day's device.
+    tod_hc_id: String,
+    tod_published: Map<String, Value>,
     /// The house's time of day now (a period's id), once worked out.
     period: Option<String>,
     period_known: bool,
@@ -313,6 +321,11 @@ impl Engine {
             tx,
             dropped,
             reconciled: false,
+            room_choices: Vec::new(),
+            people_choices: Vec::new(),
+            period_choices: None,
+            tod_hc_id: String::new(),
+            tod_published: Map::new(),
             period: None,
             period_known: false,
             sun: None,
@@ -883,6 +896,8 @@ impl Engine {
     async fn on_tick(&mut self, now: DateTime<Utc>) {
         self.check_period(now);
         self.check_pairing(now);
+        self.refresh_choices().await;
+        self.publish_time_of_day().await;
         let ids: Vec<String> = self.people.keys().cloned().collect();
         for id in ids {
             self.relocate(&id, now).await;
@@ -1168,6 +1183,7 @@ impl Engine {
             .map(|n| n.hc_id.clone())
             .chain(self.rooms.values().map(|r| r.hc_id.clone()))
             .chain(self.people.values().map(|p| p.hc_id.clone()))
+            .chain(std::iter::once(self.tod_hc_id.clone()))
             .filter(|id| !id.is_empty())
             .collect();
         match self.publisher.reconcile_devices(live).await {
@@ -1261,7 +1277,13 @@ impl Engine {
             return;
         }
         let ok = self
-            .register(&hc_id, &name, "presence_sensor", schema::person(), false)
+            .register(
+                &hc_id,
+                &name,
+                "presence_sensor",
+                schema::person(&self.room_choices),
+                false,
+            )
             .await;
         if let Some(p) = self.people.get_mut(id) {
             p.registered = ok;
@@ -1355,22 +1377,7 @@ impl Engine {
             n.registered = ok;
             n.published.clear();
         }
-        let Some(r) = self
-            .rooms
-            .get(room)
-            .map(|r| r.hc_id.clone())
-            .filter(|r| !r.is_empty())
-        else {
-            return;
-        };
-        let ok = self
-            .register(&r, &name, "occupancy_sensor", schema::room(), false)
-            .await;
-        if let Some(rs) = self.rooms.get_mut(room) {
-            rs.registered = ok;
-            rs.published.clear();
-        }
-        self.publish_room(room).await;
+        self.register_room(room).await;
     }
 
     async fn publish_node(&mut self, room: &str) {
@@ -1464,14 +1471,20 @@ impl Engine {
     // -----------------------------------------------------------------------
 
     async fn on_command(&mut self, hc_id: &str, cmd: &Value) {
-        let room = self
+        let node = self
             .nodes
             .iter()
             .find(|(_, n)| n.hc_id == hc_id)
             .map(|(r, _)| r.clone());
-        let result = match room {
-            None => Err("Only a node takes commands".to_string()),
-            Some(room) => self.node_command(&room, cmd).await,
+        let room = self
+            .rooms
+            .iter()
+            .find(|(_, r)| r.hc_id == hc_id)
+            .map(|(r, _)| r.clone());
+        let result = match (node, room) {
+            (Some(node), _) => self.node_command(&node, cmd).await,
+            (None, Some(room)) => self.room_command(&room, cmd, Utc::now()).await,
+            (None, None) => Err("Only a node or a room takes commands".to_string()),
         };
         let said = match &result {
             Ok(()) => CommandResult::ok(),
@@ -1483,6 +1496,201 @@ impl Engine {
         if let Err(e) = &result {
             warn!(hc_id, error = %e, "Command refused");
         }
+    }
+
+    /// What an automation asks of a room: run its scene, stop or start
+    /// following, hold or release.
+    async fn room_command(
+        &mut self,
+        room: &str,
+        cmd: &Value,
+        now: DateTime<Utc>,
+    ) -> Result<(), String> {
+        let action = cmd.get("action").and_then(Value::as_str).ok_or(
+            "A room takes an action: run_scene, stop_following, start_following, hold or release",
+        )?;
+        let name = self.node_name(room);
+        match action {
+            "run_scene" => {
+                let setup = self
+                    .doc
+                    .rooms
+                    .get(room)
+                    .ok_or_else(|| format!("{name} has no scenes chosen"))?;
+                let who = self.rooms.get(room).and_then(|r| r.holder.clone());
+                let scene = periods::scene_for(
+                    &setup.scenes,
+                    setup.empty_scene.as_ref(),
+                    &setup.by_period,
+                    self.period.as_deref(),
+                    who.as_deref(),
+                )
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    format!("{name} has no scene for who is there at this time of day")
+                })?;
+                info!(room, scene, "An automation ran the room's scene");
+                if let Some(r) = self.rooms.get_mut(room) {
+                    r.held = false;
+                }
+                self.activate(room, scene);
+            }
+            "stop_following" | "start_following" => {
+                let on = action == "start_following";
+                let setup = self.doc.rooms.entry(room.to_string()).or_default();
+                if setup.follow != on {
+                    setup.follow = on;
+                    self.save()
+                        .map_err(|e| format!("The change couldn't be saved: {e}"))?;
+                    info!(
+                        room,
+                        on, "An automation changed whether the room's scenes follow its people"
+                    );
+                }
+                // Started again: the room takes its scene for who is there.
+                if on {
+                    let holder = self.rooms.get(room).and_then(|r| r.holder.clone());
+                    self.follow(room, holder.as_deref(), now);
+                }
+                self.publish_room(room).await;
+            }
+            "hold" | "release" => {
+                let r = self
+                    .rooms
+                    .get_mut(room)
+                    .ok_or_else(|| format!("{name} isn't known yet"))?;
+                r.held = action == "hold";
+                info!(
+                    room,
+                    held = r.held,
+                    "An automation held or released the room"
+                );
+                self.publish_room(room).await;
+            }
+            other => return Err(format!("A room can't {other}")),
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // The lists automations choose from, and the time of day's device
+    // -----------------------------------------------------------------------
+
+    /// When the rooms, people or times of day change, the devices that
+    /// offer them as choices are registered again with the new lists.
+    async fn refresh_choices(&mut self) {
+        let mut rooms: Vec<(String, String)> = self
+            .nodes
+            .keys()
+            .map(|r| (r.clone(), self.node_name(r)))
+            .collect();
+        rooms.sort();
+        if rooms != self.room_choices {
+            self.room_choices = rooms;
+            let ids: Vec<String> = self
+                .people
+                .iter()
+                .filter(|(_, p)| p.registered)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ids {
+                self.register_person(&id).await;
+            }
+        }
+        let mut people: Vec<(String, String)> = self
+            .people
+            .keys()
+            .map(|id| (id.clone(), self.display_name(id)))
+            .collect();
+        people.sort();
+        if people != self.people_choices {
+            self.people_choices = people;
+            let rooms: Vec<String> = self
+                .rooms
+                .iter()
+                .filter(|(_, r)| r.registered)
+                .map(|(room, _)| room.clone())
+                .collect();
+            for room in rooms {
+                self.register_room(&room).await;
+            }
+        }
+        let periods: Vec<(String, String)> = self
+            .doc
+            .periods
+            .iter()
+            .map(|p| (p.id.clone(), p.name.clone()))
+            .collect();
+        if self.period_choices.as_ref() != Some(&periods) {
+            if self.tod_hc_id.is_empty() {
+                self.tod_hc_id = plugin_sdk_rs::local_id(&["time_of_day"])
+                    .and_then(|l| self.publisher.device_id(&l).ok())
+                    .unwrap_or_default();
+            }
+            if self.tod_hc_id.is_empty() {
+                return;
+            }
+            let tod = self.tod_hc_id.clone();
+            if self
+                .register(
+                    &tod,
+                    "Time of day",
+                    "sensor",
+                    schema::time_of_day(&periods),
+                    false,
+                )
+                .await
+            {
+                self.period_choices = Some(periods);
+                self.tod_published.clear();
+            }
+        }
+    }
+
+    /// A room's device again, with the current list of people.
+    async fn register_room(&mut self, room: &str) {
+        let Some(r) = self
+            .rooms
+            .get(room)
+            .map(|r| r.hc_id.clone())
+            .filter(|r| !r.is_empty())
+        else {
+            return;
+        };
+        let name = self.node_name(room);
+        let ok = self
+            .register(
+                &r,
+                &name,
+                "occupancy_sensor",
+                schema::room(&self.people_choices),
+                true,
+            )
+            .await;
+        if let Some(rs) = self.rooms.get_mut(room) {
+            rs.registered = ok;
+            rs.published.clear();
+        }
+        self.publish_room(room).await;
+    }
+
+    async fn publish_time_of_day(&mut self) {
+        if self.tod_hc_id.is_empty() || self.period_choices.is_none() {
+            return;
+        }
+        let name = self.period.as_ref().map(|id| {
+            self.doc
+                .periods
+                .iter()
+                .find(|p| &p.id == id)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| id.clone())
+        });
+        let mut a = Map::new();
+        a.insert("period".into(), json!(self.period));
+        a.insert("period_name".into(), json!(name));
+        let hc_id = self.tod_hc_id.clone();
+        Self::send_changes(&self.publisher, &hc_id, &mut self.tod_published, a).await;
     }
 
     /// A command for a node: a setting, or restart, update, enroll.

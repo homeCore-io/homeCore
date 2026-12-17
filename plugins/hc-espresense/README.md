@@ -15,8 +15,31 @@ thermostats stay with their own plugins.
 | Device | Type | What it says |
 |---|---|---|
 | a node per room (`node_<room>`) | `presence_node` | online, firmware, uptime, free memory, devices heard; its settings (max distance, absorption, receive offset, its own 1 m signal, update by itself) are writable; actions restart, update, enroll, stop enrolling |
-| a room per node (`room_<room>`) | `occupancy_sensor` | `occupied`, `occupancy_count`, `occupants`, `active_person` (whose room it is) and its name, `active_since`, the last scene and any problem with it |
-| a person per tracked device (`person_<id>`) | `presence_sensor` | `room`, `room_name`, `home`, `distance_m`, `last_seen` |
+| a room per node (`room_<room>`) | `occupancy_sensor` | `occupied`, `occupancy_count`, `occupants`, `active_person` (whose room it is, one of the people tracked) and its name, `active_since`, the last scene and any problem with it; actions run its scene now, stop following, start following, hold as is, release |
+| a person per tracked device (`person_<id>`) | `presence_sensor` | `room` (one of the rooms with a node), `room_name`, `home`, `distance_m`, `last_seen` |
+| the time of day (`time_of_day`) | `sensor` | `period` (one of the times of day) and its name |
+
+### In automations
+
+A person's room, whose room it is and the time of day are each a choice
+from a list with your names, so an automation picks them instead of typing
+them: *when John iPhone's room becomes Living Room (and stays so for 2
+minutes)*, *only if Living room: whose room it is is Erin iPhone*, *when the
+time of day becomes Evening*. The lists follow the house: a new node, a
+newly tracked phone or a changed time of day updates them. Automations keep
+the short value (`living_room`, a person's ESPresense id, a time of day's
+id), so renaming one breaks none of them.
+
+A room also takes orders, as steps:
+
+- **Run its scene now**: the scene its grid chooses for whose room it is at
+  this time of day, whether or not scenes follow its people. Refused, with
+  the reason, when there is none.
+- **Stop following** / **Start following**: whether its scenes follow its
+  people, the same switch as on the page. Started again, it takes its scene
+  for who is there.
+- **Hold as is** / **Release**: as if changed by hand, the time of day's
+  scenes leave it as it is until someone comes or goes.
 
 ## Who is where
 
