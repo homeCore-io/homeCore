@@ -28,6 +28,7 @@ use tracing::{debug, info, warn};
 use crate::board;
 use crate::espresense::{self, Msg, NodeSetting};
 use crate::locate::{Locator, Tuning};
+use crate::pairing::{self, Stage, Step};
 use crate::periods::{self, OnChange};
 use crate::priority;
 use crate::schema;
@@ -67,6 +68,12 @@ pub enum Input {
     /// paired it among them) that didn't take it the first time.
     ResendConfig {
         id: String,
+    },
+    /// The device configs a node holds, read from it (or why they couldn't
+    /// be).
+    NodeConfigs {
+        room: String,
+        held: Result<BTreeMap<String, Option<i64>>, String>,
     },
     /// Another device's state, followed: homeCore's modes (and the day
     /// mode's sun times).
@@ -120,6 +127,15 @@ struct Node {
     /// Taken as offline for saying nothing, not by its own status: the
     /// broker only notices a node that lost power after its keep-alive.
     silent: bool,
+    /// Whether it holds every device config: when it is next checked, if a
+    /// check is under way, what it misses, and how far fixing that went.
+    pairing_due: Option<DateTime<Utc>>,
+    pairing_busy: bool,
+    pairing_missing: BTreeSet<String>,
+    pairing_stage: Stage,
+    pairing_error: Option<String>,
+    /// When this plugin last told it to restart for a missing config.
+    pairing_restarted: Option<DateTime<Utc>>,
 }
 
 #[derive(Default)]
@@ -354,6 +370,7 @@ impl Engine {
                 }
                 Input::Tick => self.on_tick(now).await,
                 Input::ResendConfig { id } => self.resend_config(&id).await,
+                Input::NodeConfigs { room, held } => self.on_node_configs(&room, held, now).await,
                 Input::DeviceState { id, state } => self.on_device_state(&id, &state),
                 Input::Settled {
                     room,
@@ -430,7 +447,16 @@ impl Engine {
             Msg::Telemetry { room, tele } => {
                 self.node_live(&room, now).await;
                 let n = self.node_entry(&room);
-                n.uptime_s = tele.get("uptime").and_then(Value::as_i64);
+                let uptime = tele.get("uptime").and_then(Value::as_i64);
+                // Started (again), or first heard: check its configs once it
+                // has had time to take them.
+                if n.pairing_due.is_none() || uptime.zip(n.uptime_s).is_some_and(|(u, was)| u < was)
+                {
+                    let settled =
+                        Duration::seconds((pairing::SETTLE_SECS - uptime.unwrap_or(0)).max(0));
+                    n.pairing_due = Some(now + settled);
+                }
+                n.uptime_s = uptime;
                 n.free_heap = tele.get("freeHeap").and_then(Value::as_i64);
                 n.ip = tele.get("ip").and_then(Value::as_str).map(str::to_string);
                 if let Some(v) = ["ver", "version", "firm"]
@@ -508,6 +534,9 @@ impl Engine {
                 }
                 match config {
                     Some(c) => {
+                        if self.configs.get(&id) != Some(&c) {
+                            self.pairing_soon(now);
+                        }
                         self.configs.insert(id.clone(), c.clone());
                         if self.doc.configs.get(&id) != Some(&c) {
                             self.doc.configs.insert(id.clone(), c);
@@ -853,6 +882,7 @@ impl Engine {
 
     async fn on_tick(&mut self, now: DateTime<Utc>) {
         self.check_period(now);
+        self.check_pairing(now);
         let ids: Vec<String> = self.people.keys().cloned().collect();
         for id in ids {
             self.relocate(&id, now).await;
@@ -958,6 +988,151 @@ impl Engine {
                 warn!(id, error = %e, "Could not put back a device config");
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Every node holding every device config
+    // -----------------------------------------------------------------------
+
+    /// The device configs every node should hold: the enrolled devices',
+    /// not the nodes' own beacons.
+    fn expected_configs(&self) -> BTreeMap<String, Value> {
+        self.configs
+            .iter()
+            .filter(|(id, c)| {
+                !espresense::is_node_beacon(id, Some(c)) && espresense::topic_safe(id)
+            })
+            .map(|(id, c)| (id.clone(), c.clone()))
+            .collect()
+    }
+
+    /// A config changed (enrolled, renamed, calibrated): check every node
+    /// once it has had time to take it.
+    fn pairing_soon(&mut self, now: DateTime<Utc>) {
+        let at = now + Duration::seconds(pairing::SETTLE_SECS);
+        for n in self.nodes.values_mut() {
+            n.pairing_due = Some(n.pairing_due.map_or(at, |d| d.min(at)));
+        }
+    }
+
+    /// Read the configs of each online node that is due, away from this
+    /// loop.
+    fn check_pairing(&mut self, now: DateTime<Utc>) {
+        // The configs on the broker are known once its retained ones came.
+        if now - self.started < Duration::seconds(WARMUP_SECS) {
+            return;
+        }
+        for (room, n) in self.nodes.iter_mut() {
+            if n.pairing_busy || n.online != Some(true) || n.pairing_due.is_none_or(|d| d > now) {
+                continue;
+            }
+            let ip = match board::address(n.ip.as_deref()) {
+                Ok(ip) => ip,
+                Err(_) => continue,
+            };
+            n.pairing_busy = true;
+            let tx = self.tx.clone();
+            let room = room.clone();
+            tokio::spawn(async move {
+                let held = board::configs(ip).await.and_then(|b| pairing::held(&b));
+                let _ = tx.send(Input::NodeConfigs { room, held }).await;
+            });
+        }
+    }
+
+    async fn on_node_configs(
+        &mut self,
+        room: &str,
+        held: Result<BTreeMap<String, Option<i64>>, String>,
+        now: DateTime<Utc>,
+    ) {
+        let expected = self.expected_configs();
+        let name = self.node_name(room);
+        let Some(n) = self.nodes.get_mut(room) else {
+            return;
+        };
+        n.pairing_busy = false;
+        n.pairing_due = Some(now + Duration::seconds(pairing::EVERY_SECS));
+        let held = match held {
+            Ok(h) => {
+                if n.pairing_error.take().is_some() {
+                    info!(room, "The node's device configs can be read again");
+                }
+                h
+            }
+            Err(e) => {
+                if n.pairing_error.as_deref() != Some(e.as_str()) {
+                    warn!(room, error = %e, "Couldn't check which device configs the node holds");
+                }
+                n.pairing_error = Some(e);
+                return;
+            }
+        };
+        let missing = pairing::missing(&expected, &held);
+        let step = pairing::next(
+            n.pairing_stage,
+            !missing.is_empty(),
+            n.pairing_restarted,
+            now,
+        );
+        n.pairing_missing = missing.clone();
+        let code = format!("configs_missing_{room}");
+        match step {
+            Step::Fine => {
+                if n.pairing_stage != Stage::Fine {
+                    info!(room, "The node holds every device config now");
+                }
+                n.pairing_stage = Stage::Fine;
+                self.notices.clear(&code);
+            }
+            Step::Resend => {
+                n.pairing_stage = Stage::Resent;
+                n.pairing_due = Some(now + Duration::seconds(pairing::SETTLE_SECS));
+                info!(room, missing = ?missing, "The node lacks device configs; sending them again");
+                for id in missing {
+                    self.resend_config(&id).await;
+                }
+            }
+            Step::Restart => {
+                n.pairing_stage = Stage::Restarted;
+                n.pairing_restarted = Some(now);
+                n.pairing_due = Some(now + Duration::seconds(pairing::AFTER_RESTART_SECS));
+                info!(room, missing = ?missing, "The node still lacks device configs; restarting it so it takes them all");
+                if let Err(e) = self
+                    .node_command(room, &json!({ "action": "restart" }))
+                    .await
+                {
+                    warn!(room, error = %e, "Couldn't restart the node");
+                }
+            }
+            Step::Report => {
+                n.pairing_stage = Stage::Reported;
+                let names: Vec<String> = missing.iter().map(|id| self.config_name(id)).collect();
+                warn!(room, missing = ?missing, "The node doesn't take device configs, even after a restart");
+                self.notices.raise(
+                    PluginNotice::warning(
+                        code,
+                        format!(
+                            "The {name} node doesn't recognise {}: it didn't take their pairing, even after sending it again and a restart.",
+                            names.join(", ")
+                        ),
+                    )
+                    .with_remedy("Restart the node from its own page, or check that it is connected to homeCore's broker."),
+                );
+            }
+            Step::Wait => {}
+        }
+    }
+
+    /// A device config's name, for people: its `name`, else its id.
+    fn config_name(&self, id: &str) -> String {
+        self.configs
+            .get(id)
+            .and_then(|c| c.get("name"))
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| id.to_string())
     }
 
     /// An enrolled device's config, sent again as it was last heard.
@@ -1860,6 +2035,8 @@ impl Engine {
                     "update_error": n.update_error,
                     "devices_heard": n.heard.len(),
                     "settings": n.settings,
+                    "missing_configs": n.pairing_missing.iter().map(|id| self.config_name(id)).collect::<Vec<_>>(),
+                    "configs_error": n.pairing_error,
                 })
             })
             .collect();

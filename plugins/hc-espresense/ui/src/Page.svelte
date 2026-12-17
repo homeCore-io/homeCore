@@ -810,6 +810,7 @@
 									{n.online === true ? `Up ${uptime(n.uptime_s)}` : n.online === false ? 'Offline' : 'Not said'}
 									{#if nodeNote(n.room)}<div class="small {nodeNote(n.room).tone}" role="status">{nodeNote(n.room).text}</div>{/if}
 									{#if n.update_error}<div class="bad small">{n.update_error}</div>{/if}
+									{#if n.missing_configs?.length}<div class="warn small">Doesn’t recognise {n.missing_configs.join(', ')}: it is missing their pairing</div>{/if}
 								</td>
 								<td class="hc-num">{n.devices_heard}</td>
 								<td class="hc-num">{n.settings?.max_distance_m != null ? distance(n.settings.max_distance_m) : ''}</td>

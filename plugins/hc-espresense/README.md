@@ -96,6 +96,17 @@ nodes again 10 seconds later. The node it paired with doesn't always take
 the config it sent itself until it reconnects; without this, that node
 doesn't recognise the phone until it restarts.
 
+A node can also miss a config sent while it was connected (seen with
+ESPresense 5.0.1): it then hears that phone only as an unknown Apple device.
+So the plugin checks every online node's configs (`GET /json/configs` on the
+node) a minute after it comes online, a minute after any config changes
+(enrolled, renamed, calibrated), and every 5 minutes. A node missing one, or
+holding an old calibration, is sent the config again; if it still misses it
+a minute later, the plugin restarts it (at most once an hour), since a node
+takes every config when it reconnects. If even that doesn't help, the
+plugin page warns, naming the node and the device, and the node's row in
+**Nodes** says which devices it doesn't recognise.
+
 ## A node's own settings
 
 Admins can open **Settings** on a node's row: it shows every setting on the

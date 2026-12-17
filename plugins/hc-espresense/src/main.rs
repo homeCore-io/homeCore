@@ -22,6 +22,7 @@ mod config;
 mod engine;
 mod espresense;
 mod locate;
+mod pairing;
 mod periods;
 mod priority;
 mod schema;

@@ -212,6 +212,21 @@ fn client() -> reqwest::Client {
         .expect("a plain HTTP client")
 }
 
+/// The device configs the node holds (`GET /json/configs`), as it answers.
+pub async fn configs(ip: Ipv4Addr) -> Result<Value, String> {
+    let r = client()
+        .get(format!("http://{ip}/json/configs"))
+        .send()
+        .await
+        .map_err(|e| format!("The node at {ip} didn't answer: {e}"))?;
+    if !r.status().is_success() {
+        return Err(format!("The node answered {}", r.status()));
+    }
+    r.json()
+        .await
+        .map_err(|e| format!("The node's device configs couldn't be read: {e}"))
+}
+
 /// `{ values, defaults }` from the node, only the fields above.
 pub async fn read(ip: Ipv4Addr) -> Result<Value, String> {
     let url = format!("http://{ip}/wifi/extras");
