@@ -982,6 +982,27 @@ async fn main() -> Result<()> {
             info!(?removed, "Managed store: suppressing uninstalled plugin(s)");
         }
     }
+    // Every installed plugin can log in to the broker: one whose config has
+    // no password (written before installs minted one) is given its own now,
+    // before it starts. Unnoticed while the broker was anonymous; refused the
+    // moment it asks for logins.
+    for rec in managed_plugins.records() {
+        let path = std::path::Path::new(&rec.config);
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            base_dir.join(path)
+        };
+        match hc_api::plugin_config_store::ensure_broker_password(&path) {
+            Ok(true) => {
+                info!(plugin_id = %rec.id, "Gave the plugin a broker password; its config had none")
+            }
+            Ok(false) => {}
+            Err(e) => {
+                warn!(plugin_id = %rec.id, error = %format!("{e:#}"), "Couldn't check the plugin's broker password; it may be refused by the broker")
+            }
+        }
+    }
     // Branches declared in homecore.toml for plugins that aren't installed
     // packages; an installed one's record says its branches, live.
     let listed_topics: Vec<(String, Vec<String>)> = {

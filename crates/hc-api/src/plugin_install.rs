@@ -472,6 +472,12 @@ pub fn install_from_archive(
         config_store
             .write(&id, &format!("{bootstrap}{seed}"))
             .context("writing seeded operator config")?;
+    } else if crate::plugin_config_store::ensure_broker_password(&config_store.path_for(&id))
+        .context("giving the kept config a broker password")?
+    {
+        // Kept from before installs minted one: the broker would refuse it
+        // once it asks for logins.
+        tracing::info!(plugin_id = %id, "Gave the reinstalled plugin a broker password; its config had none");
     }
 
     let package_name = if manifest.name.trim().is_empty() {
