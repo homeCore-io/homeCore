@@ -774,7 +774,16 @@ impl Engine {
         let before = p.locator.room.clone();
         let after = p.locator.decide(now, &tuning);
         if before != after {
-            info!(id, from = ?before, to = ?after, "{id} moved from {} to {}, by the nodes' distance readings", before.as_deref().unwrap_or("nowhere"), after.as_deref().unwrap_or("nowhere"));
+            let why = match (&after, p.locator.last_seen()) {
+                (None, Some(at)) => format!(
+                    "no node has heard them for {} s (out of a room after {} s, kept {} s more)",
+                    (now - at).num_seconds(),
+                    tuning.timeout.num_seconds(),
+                    tuning.stay.num_seconds()
+                ),
+                _ => "by the nodes' distance readings".to_string(),
+            };
+            info!(id, from = ?before, to = ?after, "{id} moved from {} to {}, {why}", before.as_deref().unwrap_or("nowhere"), after.as_deref().unwrap_or("nowhere"));
             for room in [before, after.clone()].into_iter().flatten() {
                 self.reassign(&room, now).await;
             }
@@ -2280,6 +2289,17 @@ impl Engine {
             config["name"] = json!(self.display_name(&id));
         }
         config["rssi@1m"] = json!(rssi.round() as i64);
+        // A phone 1 m from a node is about -55 to -70 dBm. Much louder and its
+        // distances read too long, so nodes stop reporting it past their reach.
+        if !(-80.0..=-50.0).contains(&rssi) {
+            warn!(
+                id = %id,
+                rssi_at_1m = rssi,
+                "Calibrated {id} at {rssi:.0} dBm at 1 m, outside the usual -55 to -70 for a phone at 1 m; \
+                 its distances will read {} and rooms may lose it. Calibrate it again held 1 m from a node",
+                if rssi > -50.0 { "too long" } else { "too short" }
+            );
+        }
         self.own_configs.insert(id.clone(), Utc::now());
         self.publisher
             .publish_topic(
@@ -2454,6 +2474,7 @@ impl Engine {
             "scenes_access": self.api.borrow().as_ref().map(|a| a.scopes.iter().any(|s| s == "scenes:run")).unwrap_or(false),
             "tuning": {
                 "timeout_secs": self.tuning.timeout.num_seconds(),
+                "stay_secs": self.tuning.stay.num_seconds(),
                 "away_secs": self.tuning.away.num_seconds(),
                 "switch_margin_m": self.tuning.margin_m,
                 "switch_hold_secs": self.tuning.hold.num_seconds(),

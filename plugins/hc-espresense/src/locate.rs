@@ -18,6 +18,9 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Copy)]
 pub struct Tuning {
     pub timeout: Duration,
+    /// When no node hears someone any more, how much longer they stay in
+    /// the room they were last in (another room hearing them moves them).
+    pub stay: Duration,
     pub away: Duration,
     pub margin_m: f64,
     pub hold: Duration,
@@ -27,6 +30,7 @@ impl Default for Tuning {
     fn default() -> Self {
         Self {
             timeout: Duration::seconds(30),
+            stay: Duration::zero(),
             away: Duration::seconds(300),
             margin_m: 0.5,
             hold: Duration::seconds(5),
@@ -87,9 +91,18 @@ impl Locator {
         self.heard.retain(|_, h| now - h.at <= t.away);
         let fresh = self.fresh(now, t);
         let Some(&(nearest, nearest_d)) = fresh.first() else {
-            self.room = None;
             self.pending = None;
-            return None;
+            // Heard by no node now: a phone lying still goes quiet. They
+            // stay where they were last heard a while longer, not gone.
+            let kept = self
+                .room
+                .as_deref()
+                .and_then(|r| self.heard.get(r))
+                .is_some_and(|h| now - h.at <= t.timeout + t.stay && now - h.at <= t.away);
+            if !kept {
+                self.room = None;
+            }
+            return self.room.clone();
         };
         let current = self
             .room
@@ -208,5 +221,51 @@ mod tests {
         assert!(!l.home(s(301), &t));
         l.decide(s(301), &t);
         assert!(l.heard.is_empty());
+    }
+
+    #[test]
+    fn heard_by_no_node_it_stays_in_its_room_a_while() {
+        let t = Tuning {
+            stay: Duration::seconds(120),
+            ..Tuning::default()
+        };
+        let mut l = Locator::default();
+        l.hear("living_room", 4.8, s(0));
+        l.decide(s(0), &t);
+        // Quiet past the timeout, within the stay: still there.
+        assert_eq!(l.decide(s(100), &t).as_deref(), Some("living_room"));
+        // Heard again: carries on, the stay starts over.
+        l.hear("living_room", 4.9, s(140));
+        assert_eq!(l.decide(s(260), &t).as_deref(), Some("living_room"));
+        // Quiet for timeout + stay: out.
+        assert_eq!(l.decide(s(291), &t), None);
+    }
+
+    #[test]
+    fn staying_gives_way_to_a_room_that_hears_it() {
+        let t = Tuning {
+            stay: Duration::seconds(120),
+            ..Tuning::default()
+        };
+        let mut l = Locator::default();
+        l.hear("family_room", 2.0, s(0));
+        l.decide(s(0), &t);
+        assert_eq!(l.decide(s(60), &t).as_deref(), Some("family_room"));
+        l.hear("living_room", 3.0, s(61));
+        assert_eq!(l.decide(s(61), &t).as_deref(), Some("living_room"));
+    }
+
+    #[test]
+    fn staying_never_outlasts_away() {
+        let t = Tuning {
+            stay: Duration::seconds(900),
+            ..Tuning::default()
+        };
+        let mut l = Locator::default();
+        l.hear("office", 1.0, s(0));
+        l.decide(s(0), &t);
+        assert_eq!(l.decide(s(300), &t).as_deref(), Some("office"));
+        assert_eq!(l.decide(s(301), &t), None);
+        assert!(!l.home(s(301), &t));
     }
 }

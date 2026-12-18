@@ -47,7 +47,9 @@ Each person is in the room of the nearest node that heard them recently.
 Another room takes them only when its node is nearer by at least
 `switch_margin_m` for `switch_hold_secs`, so someone sitting near a wall
 doesn't flicker between two rooms. They leave a room when its node hasn't
-heard them for `timeout_secs`, and are away when no node has heard them for
+heard them for `timeout_secs` and another room's node has. When no node hears
+them at all (a phone lying still goes quiet), they stay in the room they were
+last in for `stay_secs` more. They are away when no node has heard them for
 `away_secs`.
 
 ## Whose room it is
@@ -150,6 +152,7 @@ page, which the panel links to.
 ```toml
 [espresense]
 timeout_secs     = 30    # out of a room when its node hasn't heard someone this long
+stay_secs        = 120   # heard by no node: kept in their last room this much longer
 away_secs        = 300   # not home when no node has heard someone this long
 switch_margin_m  = 0.5   # another room's node must be this much nearer to move someone
 switch_hold_secs = 5     # and stay nearer this long
