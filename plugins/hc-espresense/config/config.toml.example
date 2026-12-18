@@ -11,6 +11,7 @@ password    = ""
 
 [espresense]
 timeout_secs     = 30    # out of a room when its node hasn't heard someone this long
+stay_secs        = 120   # heard by no node: kept in their last room this much longer
 away_secs        = 300   # not home when no node has heard someone this long
 switch_margin_m  = 0.5   # another room's node must be this much nearer to move someone
 switch_hold_secs = 5     # and stay nearer this long

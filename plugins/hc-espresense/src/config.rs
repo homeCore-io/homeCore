@@ -38,6 +38,18 @@ pub fn config_descriptor() -> serde_json::Value {
                         .help("How long a room's node may not hear someone before they are no longer in it."),
                 )
                 .field(
+                    Field::duration("espresense.stay_secs")
+                        .label("When no node hears them, kept in their room for")
+                        .unit("secs")
+                        .default(120)
+                        .min(0)
+                        .help(
+                            "A phone lying still can go quiet for a minute or more. Until this runs out \
+                             they stay in the room they were last in, unless another room's node hears \
+                             them. 0 takes them out of the room at once.",
+                        ),
+                )
+                .field(
                     Field::duration("espresense.away_secs")
                         .label("Away after")
                         .unit("secs")
@@ -197,6 +209,9 @@ pub struct Settings {
     /// Out of a room when its node hasn't heard someone for this long.
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
+    /// When no node hears someone, kept in their last room this much longer.
+    #[serde(default = "default_stay")]
+    pub stay_secs: u64,
     /// Not home when no node has heard someone for this long.
     #[serde(default = "default_away")]
     pub away_secs: u64,
@@ -215,6 +230,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             timeout_secs: default_timeout(),
+            stay_secs: default_stay(),
             away_secs: default_away(),
             switch_margin_m: default_margin(),
             switch_hold_secs: default_hold(),
@@ -225,6 +241,9 @@ impl Default for Settings {
 
 fn default_timeout() -> u64 {
     30
+}
+fn default_stay() -> u64 {
+    120
 }
 fn default_away() -> u64 {
     300
@@ -244,6 +263,7 @@ impl Settings {
         use chrono::Duration;
         crate::locate::Tuning {
             timeout: Duration::seconds(self.timeout_secs.max(5) as i64),
+            stay: Duration::seconds(self.stay_secs as i64),
             away: Duration::seconds(self.away_secs.max(30).max(self.timeout_secs) as i64),
             margin_m: self.switch_margin_m.max(0.0),
             hold: Duration::seconds(self.switch_hold_secs as i64),
