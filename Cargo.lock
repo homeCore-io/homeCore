@@ -1606,7 +1606,7 @@ dependencies = [
 
 [[package]]
 name = "hc-ecowitt"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
@@ -2041,7 +2041,7 @@ dependencies = [
 
 [[package]]
 name = "hc-wled"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2065,7 +2065,7 @@ dependencies = [
 
 [[package]]
 name = "hc-yolink"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "chrono",
