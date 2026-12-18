@@ -254,7 +254,7 @@
 		<section class="sect">
 			<h2>Temperatures</h2>
 			<div class="tablebox">
-				<table>
+				<table class="hc-table">
 					<thead><tr><th>Sensor</th><th>Now</th><th>Humidity</th><th>Tells you when</th><th>Battery</th></tr></thead>
 					<tbody>
 						{#each temps as d (d.device_id)}
@@ -529,9 +529,19 @@
 	}
 	table {
 		width: 100%;
-		min-width: 640px;
 		border-collapse: collapse;
 		font-size: 15px;
+	}
+	/* On a phone the kit makes it a card per sensor, inside the box's edges. */
+	@media (min-width: 641px) {
+		table {
+			min-width: 640px;
+		}
+	}
+	@media (max-width: 640px) {
+		.tablebox .hc-table tr {
+			padding: 10px 16px;
+		}
 	}
 	th {
 		text-align: left;

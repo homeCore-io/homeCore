@@ -133,3 +133,24 @@ app loads them — the browser keeps each build for good, never a stale one.
 
 Put the built folder in the plugin's package as `ui/`, beside the program.
 Nothing else is published.
+
+## Phones
+
+A plugin's screens are used on phones (about 360 to 430 px wide). Nothing on
+them may make the page scroll sideways.
+
+- **Tables:** give them `class="hc-table"` (the kit's). On a phone each row
+  becomes a card: the first cell is its title, every other value sits under
+  its column's heading. The app labels the cells from the `<th>`s, so the
+  markup stays a plain table. A table that must stay a grid (a schedule, a
+  matrix) takes `hc-table keep` and scrolls inside its own box.
+- **Widths:** no fixed width of 400 px or more except inside
+  `@media (min-width: …)`. Use `max-width`, `min(…, 100%)`, `minmax(0, 1fr)`,
+  `flex-wrap: wrap` and the kit's `.hc-row` and `.hc-grid`.
+- **Long text** (ids, addresses, topics): `overflow-wrap: anywhere`.
+- **Rows of chips or buttons:** let them wrap.
+
+`node sdk/ui/phone-guard.js plugins/<yours>/ui/src` checks this, and core's
+CI runs it on every plugin's screens. Something that already gives way on a
+phone another way says so: `/* phone-ok: why */` after the declaration, or
+`data-phone-ok` on the table.

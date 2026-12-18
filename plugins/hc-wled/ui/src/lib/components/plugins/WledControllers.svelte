@@ -314,7 +314,7 @@
 		{/if}
 	</div>
 	<div class="scroll">
-		<table>
+		<table class="hc-table">
 			<thead>
 				<tr
 					><th>Name and room</th><th>Address</th><th>State</th><th>LEDs · signal · firmware</th><th
@@ -552,8 +552,13 @@
 	table {
 		width: 100%;
 		border-collapse: collapse;
-		min-width: 760px;
 		font-size: 14px;
+	}
+	/* On a phone the kit makes it a card per controller. */
+	@media (min-width: 641px) {
+		table {
+			min-width: 760px;
+		}
 	}
 	th {
 		text-align: left;

@@ -282,8 +282,10 @@
 	.scroll {
 		overflow-x: auto;
 	}
-	.scroll table {
-		min-width: 560px;
+	@media (min-width: 641px) {
+		.scroll table {
+			min-width: 560px;
+		}
 	}
 	.link {
 		font: inherit;
