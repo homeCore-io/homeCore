@@ -63,6 +63,8 @@ jobs:
             echo "::group::$dir"
             ( cd "$dir" && npm ci --no-audit --no-fund && npm run build )
             [ -f "$dir/dist/manifest.json" ] || { echo "::error::$dir built no dist/manifest.json"; exit 1; }
+            # Nothing on it may make a phone scroll sideways.
+            node sdk/ui/phone-guard.js "$dir/src"
             echo "::endgroup::"
           done
           [ "$found" = 1 ] || echo "No plugin carries its own screens."

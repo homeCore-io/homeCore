@@ -139,7 +139,7 @@
 				<span class="hc-quiet">{onCount} of {lights.length} on</span>
 			</div>
 			<div class="table">
-				<table>
+				<table data-phone-ok>
 					<thead>
 						<tr><th>Device</th><th class="room">Room</th><th>Now</th><th>Works as</th></tr>
 					</thead>
@@ -349,7 +349,7 @@
 	}
 	table {
 		width: 100%;
-		min-width: 560px;
+		min-width: 560px; /* phone-ok: the container query below lets it go under 520 px */
 		border-collapse: collapse;
 		font-size: 15px;
 	}
