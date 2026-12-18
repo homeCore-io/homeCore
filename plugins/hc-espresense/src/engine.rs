@@ -2280,6 +2280,17 @@ impl Engine {
             config["name"] = json!(self.display_name(&id));
         }
         config["rssi@1m"] = json!(rssi.round() as i64);
+        // A phone 1 m from a node is about -55 to -70 dBm. Much louder and its
+        // distances read too long, so nodes stop reporting it past their reach.
+        if !(-80.0..=-50.0).contains(&rssi) {
+            warn!(
+                id = %id,
+                rssi_at_1m = rssi,
+                "Calibrated {id} at {rssi:.0} dBm at 1 m, outside the usual -55 to -70 for a phone at 1 m; \
+                 its distances will read {} and rooms may lose it. Calibrate it again held 1 m from a node",
+                if rssi > -50.0 { "too long" } else { "too short" }
+            );
+        }
         self.own_configs.insert(id.clone(), Utc::now());
         self.publisher
             .publish_topic(

@@ -9,7 +9,7 @@
 	import { untrack } from 'svelte';
 	// The app's own time picker, in an app that has one (v0.1.113 on); else the browser's.
 	const appPicker = typeof customElements !== 'undefined' && !!customElements.get('hc-time-input');
-	import { DAYS, KEEP, STARTER_PERIODS, anyScene, cellOf, dayWords, periodId, periodWords, periodsProblem, withCell, adopt, ago, bySection, calibrationFrom, distance, failed, loginUser, move, nodeAfter, roomsMatching, rulesWords, sceneList, settingsChanges, settingsDraft, setupOf, signalsFor, toSend, unrank, uptime } from './lib/espresense.js';
+	import { DAYS, KEEP, STARTER_PERIODS, anyScene, cellOf, dayWords, periodId, periodWords, periodsProblem, withCell, adopt, ago, bySection, calibrationFrom, calibrationNote, distance, failed, loginUser, move, nodeAfter, roomsMatching, rulesWords, sceneList, settingsChanges, settingsDraft, setupOf, signalsFor, toSend, unrank, uptime } from './lib/espresense.js';
 
 	let { host: hc } = $props();
 	// A time of day in the person's clock (6:30 PM or 18:30), in an app that says which.
@@ -730,7 +730,7 @@
 								</td>
 								<td>{p.room ? roomName(p.room) : p.home ? 'Home, no room' : 'Away'}</td>
 								<td class="hc-num">{distance(p.distance_m)}</td>
-								<td>{ago(p.last_seen, now)}</td>
+								<td>{ago(p.last_seen, now)}{#if calibrationNote(p.rssi_at_1m)}<span class="warn" title={calibrationNote(p.rssi_at_1m)}> · check its calibration</span>{/if}</td>
 								<td class="actions">
 									{#if canAct}
 										<button class="hc-pill" onclick={() => ((renaming = p.id), (newName = p.name))}>Rename</button>
@@ -764,7 +764,7 @@
 												one reading to the next; these refresh every few seconds.
 											</p>
 											<table class="hc-table">
-												<thead><tr><th>Beside</th><th>Node</th><th>Signal</th><th>Distance now</th><th>Heard</th></tr></thead>
+												<thead><tr><th>1 m from</th><th>Node</th><th>Signal</th><th>Distance now</th><th>Heard</th></tr></thead>
 												<tbody>
 													{#each signals as s (s.room)}
 														<tr class:dim={s.rssi == null}>
@@ -772,7 +772,7 @@
 																<input
 																	type="radio"
 																	name="cal-node"
-																	aria-label={`Beside ${s.name}`}
+																	aria-label={`1 m from ${s.name}`}
 																	checked={calRoom === s.room}
 																	disabled={s.rssi == null}
 																	onchange={() => calFrom(p, s.room)}
@@ -787,7 +787,7 @@
 												</tbody>
 											</table>
 											<p class="hc-quiet">
-												{cal ? `Beside ${roomName(cal.room)}: ${cal.rssi} dBm now.` : 'Choose the node it is beside.'}
+												{cal ? `1 m from ${roomName(cal.room)}: ${cal.rssi} dBm now.` : 'Choose the node it is held 1 m from.'}
 												{p.rssi_at_1m != null ? ` Saved: ${p.rssi_at_1m} dBm.` : ''}
 											</p>
 											<div class="hc-row">
@@ -796,6 +796,7 @@
 												<button class="hc-pill go" disabled={busy === 'cal'} onclick={async () => { if (await act('cal', 'calibrate', { id: p.id, rssi_at_1m: Number(calValue) }, `${p.name} calibrated.`)) calibrating = ''; }}>Save</button>
 												<button class="hc-pill" onclick={() => (calibrating = '')}>Cancel</button>
 											</div>
+											{#if calibrationNote(Number(calValue))}<p class="warn small">{calibrationNote(Number(calValue))}</p>{/if}
 										</div>
 									</td>
 								</tr>

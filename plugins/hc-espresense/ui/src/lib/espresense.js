@@ -253,7 +253,21 @@ export function loginUser(room) {
 	return slug ? `espresense-${slug}` : '';
 }
 
-/** A node's signal to save as a device's 1 m signal: the newest heard, rounded. */
+/**
+ * What's odd about a 1 m signal, in words, or null. A phone 1 m from a node
+ * is usually about -55 to -70 dBm. Louder means it was held closer: every
+ * distance then reads too long, and a node doesn't report a device past
+ * its reach, so the person drops out of rooms. Quieter, the reverse.
+ */
+export function calibrationNote(rssi) {
+	if (typeof rssi !== 'number' || !Number.isFinite(rssi)) return null;
+	if (rssi > -50)
+		return `${rssi} dBm is louder than a phone 1 m from a node usually is (about -55 to -70). If it was held closer, its distances read too long and nodes stop reporting it past their reach.`;
+	if (rssi < -80)
+		return `${rssi} dBm is quieter than a phone 1 m from a node usually is (about -55 to -70). If it was further away or covered, its distances read too short.`;
+	return null;
+}
+
 /**
  * Every node, with what it hears of a person now, strongest first; nodes
  * that don't hear them last. `{ room, name, online, rssi, distance, at }`.

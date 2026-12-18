@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { KEEP, anyScene, atWords, cellOf, dayWords, periodId, periodWords, periodsProblem, withCell, ago, bySection, calibrationFrom, distance, loginUser, move, nodeAfter, roomsMatching, rulesWords, settingsChanges, settingsDraft, setupOf, signalsFor, toSend, unrank, uptime } from './espresense.js';
+import { KEEP, anyScene, atWords, cellOf, dayWords, periodId, periodWords, periodsProblem, withCell, ago, bySection, calibrationFrom, calibrationNote, distance, loginUser, move, nodeAfter, roomsMatching, rulesWords, settingsChanges, settingsDraft, setupOf, signalsFor, toSend, unrank, uptime } from './espresense.js';
 
 const names = { a: 'Alex', s: 'Sam', k: 'Kim' };
 const nameOf = (id) => names[id] ?? id;
@@ -55,6 +55,13 @@ describe('words', () => {
 });
 
 describe('calibrating', () => {
+	it('says when a 1 m signal is louder or quieter than a phone at 1 m', () => {
+		expect(calibrationNote(-46)).toMatch(/^-46 dBm is louder/);
+		expect(calibrationNote(-85)).toMatch(/quieter/);
+		expect(calibrationNote(-60)).toBe(null);
+		expect(calibrationNote(undefined)).toBe(null);
+	});
+
 	it('takes the node it is held beside, not the one heard last', () => {
 		const p = {
 			signal: {
