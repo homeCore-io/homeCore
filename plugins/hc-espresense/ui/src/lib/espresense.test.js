@@ -1,225 +1,489 @@
-import { describe, expect, it } from 'vitest';
-import { KEEP, anyScene, atWords, cellOf, dayWords, periodId, periodWords, periodsProblem, withCell, ago, bySection, calibrationFrom, calibrationNote, distance, loginUser, move, nodeAfter, roomsMatching, rulesWords, settingsChanges, settingsDraft, setupOf, signalsFor, toSend, unrank, uptime } from './espresense.js';
+import { describe, expect, it } from "vitest";
+import {
+  KEEP,
+  anyScene,
+  atWords,
+  cellOf,
+  dayWords,
+  periodId,
+  periodWords,
+  periodsProblem,
+  withCell,
+  ago,
+  bySection,
+  calibrationFrom,
+  calibrationNote,
+  distance,
+  loginUser,
+  move,
+  nodeAfter,
+  roomsMatching,
+  rulesWords,
+  settingsChanges,
+  settingsDraft,
+  settingsDrift,
+  setupOf,
+  signalsFor,
+  toSend,
+  unrank,
+  uptime,
+} from "./espresense.js";
 
-const names = { a: 'Alex', s: 'Sam', k: 'Kim' };
+const names = { a: "Alex", s: "Sam", k: "Kim" };
 const nameOf = (id) => names[id] ?? id;
 
-describe('a room setup', () => {
-	it('fills in what the plugin left out', () => {
-		expect(setupOf({})).toEqual({ ranks: [], overrides: [], scenes: {}, empty_scene: null, follow: false, by_period: {}, on_change: 'unless_changed' });
-	});
+describe("a room setup", () => {
+  it("fills in what the plugin left out", () => {
+    expect(setupOf({})).toEqual({
+      ranks: [],
+      overrides: [],
+      scenes: {},
+      empty_scene: null,
+      follow: false,
+      by_period: {},
+      on_change: "unless_changed",
+    });
+  });
 
-	it('moves a person up and down, and not past the ends', () => {
-		expect(move(['a', 's', 'k'], 'k', -1)).toEqual(['a', 'k', 's']);
-		expect(move(['a', 's'], 'a', -1)).toEqual(['a', 's']);
-		expect(move(['a', 's'], 's', 1)).toEqual(['a', 's']);
-	});
+  it("moves a person up and down, and not past the ends", () => {
+    expect(move(["a", "s", "k"], "k", -1)).toEqual(["a", "k", "s"]);
+    expect(move(["a", "s"], "a", -1)).toEqual(["a", "s"]);
+    expect(move(["a", "s"], "s", 1)).toEqual(["a", "s"]);
+  });
 
-	it('drops a person with their override and scene', () => {
-		const s = { ranks: ['a', 's'], overrides: ['a'], scenes: { a: 'x', s: 'y' }, empty_scene: null, follow: true };
-		expect(unrank(s, 'a')).toEqual({ ranks: ['s'], overrides: [], scenes: { s: 'y' }, empty_scene: null, follow: true, by_period: {} });
-	});
+  it("drops a person with their override and scene", () => {
+    const s = {
+      ranks: ["a", "s"],
+      overrides: ["a"],
+      scenes: { a: "x", s: "y" },
+      empty_scene: null,
+      follow: true,
+    };
+    expect(unrank(s, "a")).toEqual({
+      ranks: ["s"],
+      overrides: [],
+      scenes: { s: "y" },
+      empty_scene: null,
+      follow: true,
+      by_period: {},
+    });
+  });
 
-	it('sends no blank scenes and no override for someone unranked', () => {
-		const s = { ranks: ['a'], overrides: ['a', 's'], scenes: { a: 'x', s: '' }, empty_scene: '', follow: true };
-		expect(toSend(s)).toEqual({ ranks: ['a'], overrides: ['a'], scenes: { a: 'x' }, empty_scene: null, follow: true, by_period: {}, on_change: 'unless_changed' });
-	});
+  it("sends no blank scenes and no override for someone unranked", () => {
+    const s = {
+      ranks: ["a"],
+      overrides: ["a", "s"],
+      scenes: { a: "x", s: "" },
+      empty_scene: "",
+      follow: true,
+    };
+    expect(toSend(s)).toEqual({
+      ranks: ["a"],
+      overrides: ["a"],
+      scenes: { a: "x" },
+      empty_scene: null,
+      follow: true,
+      by_period: {},
+      on_change: "unless_changed",
+    });
+  });
 
-	it('says its rules in words', () => {
-		expect(rulesWords({ ranks: [], overrides: [] }, nameOf)).toMatch(/first has the room/);
-		expect(rulesWords({ ranks: ['a', 's'], overrides: [] }, nameOf)).toMatch(/^Alex has the room.*wait their turn/);
-		expect(rulesWords({ ranks: ['a', 's'], overrides: ['a'] }, nameOf)).toMatch(/Alex takes it from anyone ranked lower/);
-	});
+  it("says its rules in words", () => {
+    expect(rulesWords({ ranks: [], overrides: [] }, nameOf)).toMatch(
+      /first has the room/,
+    );
+    expect(rulesWords({ ranks: ["a", "s"], overrides: [] }, nameOf)).toMatch(
+      /^Alex has the room.*wait their turn/,
+    );
+    expect(rulesWords({ ranks: ["a", "s"], overrides: ["a"] }, nameOf)).toMatch(
+      /Alex takes it from anyone ranked lower/,
+    );
+  });
 });
 
-describe('words', () => {
-	it('says how long ago', () => {
-		const now = Date.parse('2026-12-15T12:00:00Z');
-		expect(ago('2026-12-15T11:59:58Z', now)).toBe('just now');
-		expect(ago('2026-12-15T11:55:00Z', now)).toBe('5 min ago');
-		expect(ago(null, now)).toBe('never');
-	});
+describe("words", () => {
+  it("says how long ago", () => {
+    const now = Date.parse("2026-12-15T12:00:00Z");
+    expect(ago("2026-12-15T11:59:58Z", now)).toBe("just now");
+    expect(ago("2026-12-15T11:55:00Z", now)).toBe("5 min ago");
+    expect(ago(null, now)).toBe("never");
+  });
 
-	it('says uptime and distance', () => {
-		expect(uptime(3 * 3600 + 20 * 60)).toBe('3 h 20 min');
-		expect(uptime(86400 * 2 + 3600 * 4)).toBe('2 days 4 h');
-		expect(uptime(42)).toBe('42 s');
-		expect(distance(1.24)).toBe('1.2 m');
-		expect(distance(1)).toBe('1.0 m');
-	});
+  it("says uptime and distance", () => {
+    expect(uptime(3 * 3600 + 20 * 60)).toBe("3 h 20 min");
+    expect(uptime(86400 * 2 + 3600 * 4)).toBe("2 days 4 h");
+    expect(uptime(42)).toBe("42 s");
+    expect(distance(1.24)).toBe("1.2 m");
+    expect(distance(1)).toBe("1.0 m");
+  });
 
-	it('makes a login user from a room', () => {
-		expect(loginUser('Living Room')).toBe('espresense-living-room');
-		expect(loginUser('')).toBe('');
-	});
+  it("makes a login user from a room", () => {
+    expect(loginUser("Living Room")).toBe("espresense-living-room");
+    expect(loginUser("")).toBe("");
+  });
 });
 
-describe('calibrating', () => {
-	it('says when a 1 m signal is louder or quieter than a phone at 1 m', () => {
-		expect(calibrationNote(-46)).toMatch(/^-46 dBm is louder/);
-		expect(calibrationNote(-85)).toMatch(/quieter/);
-		expect(calibrationNote(-60)).toBe(null);
-		expect(calibrationNote(undefined)).toBe(null);
-	});
+describe("calibrating", () => {
+  it("says when a 1 m signal is louder or quieter than a phone at 1 m", () => {
+    expect(calibrationNote(-46)).toMatch(/^-46 dBm is louder/);
+    expect(calibrationNote(-85)).toMatch(/quieter/);
+    expect(calibrationNote(-60)).toBe(null);
+    expect(calibrationNote(undefined)).toBe(null);
+  });
 
-	it('takes the node it is held beside, not the one heard last', () => {
-		const p = {
-			signal: {
-				office: { rssi: -61.6, at: '2026-12-15T12:00:01Z' },
-				kitchen: { rssi: -80, at: '2026-12-15T12:00:05Z' }
-			}
-		};
-		expect(calibrationFrom(p)).toEqual({ room: 'office', rssi: -62 });
-		expect(calibrationFrom({ signal: {} })).toBe(null);
-	});
+  it("takes the node it is held beside, not the one heard last", () => {
+    const p = {
+      signal: {
+        office: { rssi: -61.6, at: "2026-12-15T12:00:01Z" },
+        kitchen: { rssi: -80, at: "2026-12-15T12:00:05Z" },
+      },
+    };
+    expect(calibrationFrom(p)).toEqual({ room: "office", rssi: -62 });
+    expect(calibrationFrom({ signal: {} })).toBe(null);
+  });
 
-	it('takes the node chosen, when one is', () => {
-		const p = { signal: { office: { rssi: -50.4, at: 'x' }, bathroom: { rssi: -71, at: 'x' } } };
-		expect(calibrationFrom(p, 'bathroom')).toEqual({ room: 'bathroom', rssi: -71 });
-		expect(calibrationFrom(p, 'kitchen')).toBe(null);
-	});
+  it("takes the node chosen, when one is", () => {
+    const p = {
+      signal: {
+        office: { rssi: -50.4, at: "x" },
+        bathroom: { rssi: -71, at: "x" },
+      },
+    };
+    expect(calibrationFrom(p, "bathroom")).toEqual({
+      room: "bathroom",
+      rssi: -71,
+    });
+    expect(calibrationFrom(p, "kitchen")).toBe(null);
+  });
 
-	it('lists every node, strongest first, the deaf ones last', () => {
-		const p = {
-			signal: { office: { rssi: -70.2, at: 'a' }, bathroom: { rssi: -55.6, at: 'b' } },
-			distances: { bathroom: 0.6, office: 2.8 }
-		};
-		const nodes = [
-			{ room: 'kitchen', name: 'Kitchen', online: true },
-			{ room: 'office', name: 'Office', online: true },
-			{ room: 'bathroom', name: 'Bathroom', online: true }
-		];
-		expect(signalsFor(p, nodes).map((r) => [r.room, r.rssi, r.distance])).toEqual([
-			['bathroom', -56, 0.6],
-			['office', -70, 2.8],
-			['kitchen', null, null]
-		]);
-	});
+  it("lists every node, strongest first, the deaf ones last", () => {
+    const p = {
+      signal: {
+        office: { rssi: -70.2, at: "a" },
+        bathroom: { rssi: -55.6, at: "b" },
+      },
+      distances: { bathroom: 0.6, office: 2.8 },
+    };
+    const nodes = [
+      { room: "kitchen", name: "Kitchen", online: true },
+      { room: "office", name: "Office", online: true },
+      { room: "bathroom", name: "Bathroom", online: true },
+    ];
+    expect(
+      signalsFor(p, nodes).map((r) => [r.room, r.rssi, r.distance]),
+    ).toEqual([
+      ["bathroom", -56, 0.6],
+      ["office", -70, 2.8],
+      ["kitchen", null, null],
+    ]);
+  });
 
-	it('leaves out a strong signal that is old', () => {
-		const p = {
-			signal: {
-				office: { rssi: -50, at: '2026-12-15T12:00:00Z' },
-				kitchen: { rssi: -64, at: '2026-12-15T12:01:00Z' }
-			}
-		};
-		expect(calibrationFrom(p)).toEqual({ room: 'kitchen', rssi: -64 });
-	});
+  it("leaves out a strong signal that is old", () => {
+    const p = {
+      signal: {
+        office: { rssi: -50, at: "2026-12-15T12:00:00Z" },
+        kitchen: { rssi: -64, at: "2026-12-15T12:01:00Z" },
+      },
+    };
+    expect(calibrationFrom(p)).toEqual({ room: "kitchen", rssi: -64 });
+  });
 });
 
-describe('a node restarting', () => {
-	const pending = { kind: 'restart', at: 0, uptime: 600, offline: false };
-	it('waits, sees it go, and sees it back', () => {
-		expect(nodeAfter(pending, { online: true, uptime_s: 610 }, 5_000)).toEqual({ text: 'Restarting…', tone: 'warn', done: false });
-		expect(nodeAfter(pending, { online: false }, 8_000).text).toBe('Offline, restarting');
-		expect(nodeAfter({ ...pending, offline: true }, { online: true, uptime_s: 700 }, 20_000).done).toBe(true);
-	});
-	it('takes a fresh uptime as back, even if offline was missed', () => {
-		expect(nodeAfter(pending, { online: true, uptime_s: 4 }, 15_000)).toEqual({ text: 'Back up after the restart', tone: 'good', done: true });
-	});
-	it('says so when nothing happened', () => {
-		expect(nodeAfter(pending, { online: true, uptime_s: 730 }, 130_000)).toEqual({ text: 'No sign it restarted in 2 minutes', tone: 'bad', done: true });
-		expect(nodeAfter({ ...pending, kind: 'update' }, { online: true, uptime_s: 730 }, 130_000).text).toBe('No sign it updated in 2 minutes');
-	});
+describe("a node restarting", () => {
+  const pending = { kind: "restart", at: 0, uptime: 600, offline: false };
+  it("waits, sees it go, and sees it back", () => {
+    expect(nodeAfter(pending, { online: true, uptime_s: 610 }, 5_000)).toEqual({
+      text: "Restarting…",
+      tone: "warn",
+      done: false,
+    });
+    expect(nodeAfter(pending, { online: false }, 8_000).text).toBe(
+      "Offline, restarting",
+    );
+    expect(
+      nodeAfter(
+        { ...pending, offline: true },
+        { online: true, uptime_s: 700 },
+        20_000,
+      ).done,
+    ).toBe(true);
+  });
+  it("takes a fresh uptime as back, even if offline was missed", () => {
+    expect(nodeAfter(pending, { online: true, uptime_s: 4 }, 15_000)).toEqual({
+      text: "Back up after the restart",
+      tone: "good",
+      done: true,
+    });
+  });
+  it("says so when nothing happened", () => {
+    expect(
+      nodeAfter(pending, { online: true, uptime_s: 730 }, 130_000),
+    ).toEqual({
+      text: "No sign it restarted in 2 minutes",
+      tone: "bad",
+      done: true,
+    });
+    expect(
+      nodeAfter(
+        { ...pending, kind: "update" },
+        { online: true, uptime_s: 730 },
+        130_000,
+      ).text,
+    ).toBe("No sign it updated in 2 minutes");
+  });
 });
 
 describe("a node's own settings", () => {
-	const fields = [
-		{ key: 'exclude', section: 'Filtering', kind: 'words' },
-		{ key: 'max_dist', section: 'Filtering', kind: 'number', live: 'max_distance_m' },
-		{ key: 'skip_ms', section: 'Filtering', kind: 'int' },
-		{ key: 'absorption', section: 'Calibration', kind: 'number', live: 'absorption' }
-	];
-	const settings = { values: { max_dist: 5, skip_ms: 2000 }, defaults: { max_dist: 16, skip_ms: 5000, absorption: 2.7 } };
+  const fields = [
+    { key: "exclude", section: "Filtering", kind: "words" },
+    {
+      key: "max_dist",
+      section: "Filtering",
+      kind: "number",
+      live: "max_distance_m",
+    },
+    { key: "skip_ms", section: "Filtering", kind: "int" },
+    {
+      key: "absorption",
+      section: "Calibration",
+      kind: "number",
+      live: "absorption",
+    },
+  ];
+  const settings = {
+    values: { max_dist: 5, skip_ms: 2000 },
+    defaults: { max_dist: 16, skip_ms: 5000, absorption: 2.7 },
+  };
 
-	it('shows stored values, and defaults as empty', () => {
-		expect(settingsDraft(fields, settings)).toEqual({ exclude: '', max_dist: '5', skip_ms: '2000', absorption: '' });
-	});
+  it("shows stored values, and defaults as empty", () => {
+    expect(settingsDraft(fields, settings)).toEqual({
+      exclude: "",
+      max_dist: "5",
+      skip_ms: "2000",
+      absorption: "",
+    });
+  });
 
-	it('sends only what changed, live ones over MQTT too', () => {
-		const draft = { ...settingsDraft(fields, settings), max_dist: '4', skip_ms: '2000' };
-		expect(settingsChanges(fields, settings, draft)).toEqual({ live: { max_distance_m: 4 }, board: { max_dist: 4 }, errors: [], restarts: false });
-	});
+  it("sends only what changed, live ones over MQTT too", () => {
+    const draft = {
+      ...settingsDraft(fields, settings),
+      max_dist: "4",
+      skip_ms: "2000",
+    };
+    expect(settingsChanges(fields, settings, draft)).toEqual({
+      live: { max_distance_m: 4 },
+      board: { max_dist: 4 },
+      errors: [],
+      restarts: false,
+    });
+  });
 
-	it('restarts the node for a setting only its page holds', () => {
-		const draft = { ...settingsDraft(fields, settings), skip_ms: '', exclude: ' sonos:  x ' };
-		expect(settingsChanges(fields, settings, draft)).toEqual({ live: {}, board: { skip_ms: null, exclude: 'sonos:  x' }, errors: [], restarts: true });
-	});
+  it("restarts the node for a setting only its page holds", () => {
+    const draft = {
+      ...settingsDraft(fields, settings),
+      skip_ms: "",
+      exclude: " sonos:  x ",
+    };
+    expect(settingsChanges(fields, settings, draft)).toEqual({
+      live: {},
+      board: { skip_ms: null, exclude: "sonos:  x" },
+      errors: [],
+      restarts: true,
+    });
+  });
 
-	it('takes numbers and nulls as a number field gives them', () => {
-		const draft = { ...settingsDraft(fields, settings), max_dist: 5.5, skip_ms: null };
-		expect(settingsChanges(fields, settings, draft)).toEqual({ live: { max_distance_m: 5.5 }, board: { max_dist: 5.5, skip_ms: null }, errors: [], restarts: true });
-		expect(settingsChanges(fields, settings, { ...settingsDraft(fields, settings), max_dist: 5 }).board).toEqual({});
-	});
+  it("takes numbers and nulls as a number field gives them", () => {
+    const draft = {
+      ...settingsDraft(fields, settings),
+      max_dist: 5.5,
+      skip_ms: null,
+    };
+    expect(settingsChanges(fields, settings, draft)).toEqual({
+      live: { max_distance_m: 5.5 },
+      board: { max_dist: 5.5, skip_ms: null },
+      errors: [],
+      restarts: true,
+    });
+    expect(
+      settingsChanges(fields, settings, {
+        ...settingsDraft(fields, settings),
+        max_dist: 5,
+      }).board,
+    ).toEqual({});
+  });
 
-	it('puts an emptied live setting back to its default number', () => {
-		const draft = { ...settingsDraft(fields, settings), max_dist: '' };
-		expect(settingsChanges(fields, settings, draft).live).toEqual({ max_distance_m: 16 });
-	});
+  it("puts an emptied live setting back to its default number", () => {
+    const draft = { ...settingsDraft(fields, settings), max_dist: "" };
+    expect(settingsChanges(fields, settings, draft).live).toEqual({
+      max_distance_m: 16,
+    });
+  });
 
-	it('refuses what it can\'t send', () => {
-		const named = fields.map((f) => ({ ...f, label: f.key }));
-		const draft = { ...settingsDraft(named, settings), absorption: 'x', max_dist: '' };
-		const noDefault = { ...settings, defaults: { skip_ms: 5000 } };
-		expect(settingsChanges(named, noDefault, draft).errors).toEqual(['max_dist has no default to go back to; give it a value', 'absorption takes a number']);
-	});
+  it("refuses what it can't send", () => {
+    const named = fields.map((f) => ({ ...f, label: f.key }));
+    const draft = {
+      ...settingsDraft(named, settings),
+      absorption: "x",
+      max_dist: "",
+    };
+    const noDefault = { ...settings, defaults: { skip_ms: 5000 } };
+    expect(settingsChanges(named, noDefault, draft).errors).toEqual([
+      "max_dist has no default to go back to; give it a value",
+      "absorption takes a number",
+    ]);
+  });
 
-	it('groups fields by section in order', () => {
-		expect(bySection(fields).map(([s, fs]) => [s, fs.length])).toEqual([['Filtering', 3], ['Calibration', 1]]);
-	});
+  describe("with a live value the node has not saved", () => {
+    // Reach set to 3 over MQTT; the page still has 5 saved.
+    const drifted = {
+      ...settings,
+      live: { max_distance_m: 3, absorption: 2.7 },
+    };
+
+    it("shows the value in use, and says what is saved", () => {
+      expect(settingsDraft(fields, drifted)).toEqual({
+        exclude: "",
+        max_dist: "3",
+        skip_ms: "2000",
+        absorption: "",
+      });
+      expect(settingsDrift(fields, drifted)).toEqual({
+        max_dist: { inUse: 3, saved: 5 },
+      });
+    });
+
+    it("saving keeps it, though the field was not touched", () => {
+      const ch = settingsChanges(
+        fields,
+        drifted,
+        settingsDraft(fields, drifted),
+      );
+      expect(ch).toEqual({
+        live: {},
+        board: { max_dist: 3 },
+        errors: [],
+        restarts: false,
+      });
+    });
+
+    it("sends nothing live for it, and an edit wins over it", () => {
+      const draft = { ...settingsDraft(fields, drifted), max_dist: "4" };
+      expect(settingsChanges(fields, drifted, draft)).toEqual({
+        live: { max_distance_m: 4 },
+        board: { max_dist: 4 },
+        errors: [],
+        restarts: false,
+      });
+    });
+
+    it("a value in use equal to the saved one, or to the default when none is saved, is no drift", () => {
+      expect(
+        settingsDrift(fields, {
+          ...settings,
+          live: { max_distance_m: 5, absorption: 2.7 },
+        }),
+      ).toEqual({});
+      expect(
+        settingsChanges(
+          fields,
+          { ...settings, live: { max_distance_m: 5 } },
+          settingsDraft(fields, settings),
+        ).board,
+      ).toEqual({});
+    });
+  });
+
+  it("groups fields by section in order", () => {
+    expect(bySection(fields).map(([s, fs]) => [s, fs.length])).toEqual([
+      ["Filtering", 3],
+      ["Calibration", 1],
+    ]);
+  });
 });
 
-describe('finding a room', () => {
-	const rooms = [
-		{ room: 'office', name: 'Office', present: [{ id: 'a' }] },
-		{ room: 'family_room', name: 'Family Room', present: [] }
-	];
-	it('matches the name or who is in it', () => {
-		expect(roomsMatching(rooms, '', nameOf)).toHaveLength(2);
-		expect(roomsMatching(rooms, 'fam', nameOf).map((r) => r.room)).toEqual(['family_room']);
-		expect(roomsMatching(rooms, 'alex', nameOf).map((r) => r.room)).toEqual(['office']);
-	});
+describe("finding a room", () => {
+  const rooms = [
+    { room: "office", name: "Office", present: [{ id: "a" }] },
+    { room: "family_room", name: "Family Room", present: [] },
+  ];
+  it("matches the name or who is in it", () => {
+    expect(roomsMatching(rooms, "", nameOf)).toHaveLength(2);
+    expect(roomsMatching(rooms, "fam", nameOf).map((r) => r.room)).toEqual([
+      "family_room",
+    ]);
+    expect(roomsMatching(rooms, "alex", nameOf).map((r) => r.room)).toEqual([
+      "office",
+    ]);
+  });
 });
 
-describe('times of day', () => {
-	it('says days and starts in words', () => {
-		expect(dayWords([0, 1, 2, 3, 4])).toBe('Weekdays');
-		expect(dayWords([6, 5])).toBe('Weekends');
-		expect(dayWords([0, 1, 2, 3, 4, 5, 6])).toBe('Every day');
-		expect(dayWords([2, 0])).toBe('Mon, Wed');
-		expect(atWords({ at: 'clock', time: '06:30' })).toBe('06:30');
-		expect(atWords({ at: 'sun', event: 'sunset', offset_min: -30 })).toBe('30 min before sunset');
-		expect(atWords({ at: 'sun', event: 'sunrise' })).toBe('Sunrise');
-		const p = { starts: [{ days: [5, 6], at: 'clock', time: '08:00' }], mode: 'core.mode_night' };
-		expect(periodWords(p, () => 'Night Mode')).toBe('Weekends 08:00 · while Night Mode is on');
-	});
+describe("times of day", () => {
+  it("says days and starts in words", () => {
+    expect(dayWords([0, 1, 2, 3, 4])).toBe("Weekdays");
+    expect(dayWords([6, 5])).toBe("Weekends");
+    expect(dayWords([0, 1, 2, 3, 4, 5, 6])).toBe("Every day");
+    expect(dayWords([2, 0])).toBe("Mon, Wed");
+    expect(atWords({ at: "clock", time: "06:30" })).toBe("06:30");
+    expect(atWords({ at: "sun", event: "sunset", offset_min: -30 })).toBe(
+      "30 min before sunset",
+    );
+    expect(atWords({ at: "sun", event: "sunrise" })).toBe("Sunrise");
+    const p = {
+      starts: [{ days: [5, 6], at: "clock", time: "08:00" }],
+      mode: "core.mode_night",
+    };
+    expect(periodWords(p, () => "Night Mode")).toBe(
+      "Weekends 08:00 · while Night Mode is on",
+    );
+  });
 
-	it('makes ids from names', () => {
-		expect(periodId('Late night!', [])).toBe('late_night');
-		expect(periodId('Morning', ['morning'])).toBe('morning_2');
-	});
+  it("makes ids from names", () => {
+    expect(periodId("Late night!", [])).toBe("late_night");
+    expect(periodId("Morning", ["morning"])).toBe("morning_2");
+  });
 
-	it('finds what is wrong before sending', () => {
-		const ok = [{ name: 'Morning', starts: [{ days: [0], at: 'clock', time: '06:30' }] }];
-		expect(periodsProblem(ok)).toBe('');
-		expect(periodsProblem([{ name: ' ', starts: [] }])).toMatch(/name/);
-		expect(periodsProblem([{ name: 'A', starts: [] }])).toMatch(/start, or a mode/);
-		expect(periodsProblem([{ name: 'A', starts: [{ days: [], at: 'clock', time: '06:30' }] }])).toMatch(/no day/);
-		expect(periodsProblem([{ name: 'A', starts: [{ days: [1], at: 'clock', time: '6:3' }] }])).toMatch(/time/);
-		expect(periodsProblem([{ name: 'A', mode: 'core.mode_night', starts: [] }])).toBe('');
-	});
+  it("finds what is wrong before sending", () => {
+    const ok = [
+      { name: "Morning", starts: [{ days: [0], at: "clock", time: "06:30" }] },
+    ];
+    expect(periodsProblem(ok)).toBe("");
+    expect(periodsProblem([{ name: " ", starts: [] }])).toMatch(/name/);
+    expect(periodsProblem([{ name: "A", starts: [] }])).toMatch(
+      /start, or a mode/,
+    );
+    expect(
+      periodsProblem([
+        { name: "A", starts: [{ days: [], at: "clock", time: "06:30" }] },
+      ]),
+    ).toMatch(/no day/);
+    expect(
+      periodsProblem([
+        { name: "A", starts: [{ days: [1], at: "clock", time: "6:3" }] },
+      ]),
+    ).toMatch(/time/);
+    expect(
+      periodsProblem([{ name: "A", mode: "core.mode_night", starts: [] }]),
+    ).toBe("");
+  });
 
-	it('keeps a room\'s scenes by period, and sends only what is chosen', () => {
-		let s = setupOf({ setup: { ranks: ['a'], scenes: { a: 'bright' }, follow: true } });
-		expect(cellOf(s, 'evening', 'a')).toBe('');
-		s = withCell(s, 'evening', 'a', 'warm');
-		s = withCell(s, 'night', null, KEEP);
-		s = withCell(s, 'day', 'a', '');
-		expect(cellOf(s, 'evening', 'a')).toBe('warm');
-		expect(cellOf(s, null, 'a')).toBe('bright');
-		expect(toSend(s).by_period).toEqual({ evening: { scenes: { a: 'warm' } }, night: { scenes: {}, empty: KEEP } });
-		expect(toSend(unrank(s, 'a')).by_period).toEqual({ night: { scenes: {}, empty: KEEP } });
-		expect(anyScene(withCell(setupOf({}), 'night', null, KEEP))).toBe(false);
-		expect(anyScene(withCell(setupOf({}), 'night', null, 'x'))).toBe(true);
-	});
+  it("keeps a room's scenes by period, and sends only what is chosen", () => {
+    let s = setupOf({
+      setup: { ranks: ["a"], scenes: { a: "bright" }, follow: true },
+    });
+    expect(cellOf(s, "evening", "a")).toBe("");
+    s = withCell(s, "evening", "a", "warm");
+    s = withCell(s, "night", null, KEEP);
+    s = withCell(s, "day", "a", "");
+    expect(cellOf(s, "evening", "a")).toBe("warm");
+    expect(cellOf(s, null, "a")).toBe("bright");
+    expect(toSend(s).by_period).toEqual({
+      evening: { scenes: { a: "warm" } },
+      night: { scenes: {}, empty: KEEP },
+    });
+    expect(toSend(unrank(s, "a")).by_period).toEqual({
+      night: { scenes: {}, empty: KEEP },
+    });
+    expect(anyScene(withCell(setupOf({}), "night", null, KEEP))).toBe(false);
+    expect(anyScene(withCell(setupOf({}), "night", null, "x"))).toBe(true);
+  });
 });
