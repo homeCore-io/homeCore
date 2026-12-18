@@ -9,7 +9,7 @@
 	import { untrack } from 'svelte';
 	// The app's own time picker, in an app that has one (v0.1.113 on); else the browser's.
 	const appPicker = typeof customElements !== 'undefined' && !!customElements.get('hc-time-input');
-	import { DAYS, KEEP, STARTER_PERIODS, anyScene, cellOf, dayWords, periodId, periodWords, periodsProblem, withCell, adopt, ago, bySection, calibrationFrom, calibrationNote, distance, failed, loginUser, move, nodeAfter, roomsMatching, rulesWords, sceneList, settingsChanges, settingsDraft, setupOf, signalsFor, toSend, unrank, uptime } from './lib/espresense.js';
+	import { DAYS, KEEP, STARTER_PERIODS, anyScene, cellOf, dayWords, periodId, periodWords, periodsProblem, withCell, adopt, ago, bySection, calibrationFrom, calibrationNote, distance, failed, loginUser, move, nodeAfter, roomsMatching, rulesWords, sceneList, settingsChanges, settingsDraft, settingsDrift, setupOf, signalsFor, toSend, unrank, uptime } from './lib/espresense.js';
 
 	let { host: hc } = $props();
 	// A time of day in the person's clock (6:30 PM or 18:30), in an app that says which.
@@ -311,14 +311,29 @@
 		nodeSetError = '';
 	}
 	const nodeChanges = $derived(nodeSet ? settingsChanges(nodeSet.fields, nodeSet.settings, nodeDraft) : null);
+	const nodeDrift = $derived(nodeSet ? settingsDrift(nodeSet.fields, nodeSet.settings) : {});
+	// Live settings alone changed: they can be used at once without saving.
+	const canUseNow = $derived(!!nodeChanges && !nodeChanges.errors.length && !nodeChanges.restarts && Object.keys(nodeChanges.live).length > 0);
+	const canKeep = $derived(!!nodeChanges && !nodeChanges.errors.length && Object.keys(nodeChanges.board).length > 0);
+	/** A field's value with its unit, as the drift note says it. */
+	function withUnit(f, v) {
+		return v == null ? 'its default' : f.unit ? `${v} ${f.unit}` : String(v);
+	}
+	// In use at once, over MQTT; the node doesn't save it, so a restart undoes it.
+	async function useNow(n) {
+		const ch = nodeChanges;
+		if (!canUseNow || !ch) return;
+		if (await act('tune', 'node_command', { room: n.room, command: ch.live })) {
+			said = `${n.name}: in use now. Save and restart to keep it after the node restarts.`;
+			closeTune();
+		}
+	}
+	// Saved on the node's own page (it restarts to take it), live ones sent
+	// at once as well so they apply while it does.
 	async function saveTune(n) {
 		const ch = nodeChanges;
-		if (!ch || ch.errors.length || !Object.keys(ch.board).length) return;
+		if (!canKeep || !ch) return;
 		if (Object.keys(ch.live).length && !(await act('tune', 'node_command', { room: n.room, command: ch.live }))) return;
-		if (!ch.restarts) {
-			said = `${n.name}: saved, in use now.`;
-			return closeTune();
-		}
 		const pending = { kind: 'restart', at: Date.now(), uptime: n.uptime_s ?? null, offline: false };
 		if (await act('tune', 'save_node_settings', { room: n.room, settings: ch.board }, `${n.name}: saved. It restarts to take them.`)) {
 			nodeWork = { ...nodeWork, [n.room]: pending };
@@ -905,7 +920,12 @@
 																	{:else}
 																		<input type="number" step={f.kind === 'int' ? 1 : 0.1} min={f.min} max={f.max} bind:value={nodeDraft[f.key]} placeholder={def != null ? `${def} (default)` : 'Default'} />
 																	{/if}
-																	<span class="hc-quiet small">{f.help}{f.live ? ' Takes effect at once.' : ''}</span>
+																	<span class="hc-quiet small">{f.help}{f.live ? ' Can be used at once.' : ''}</span>
+																	{#if nodeDrift[f.key]}
+																		<span class="warn small">
+																			In use {withUnit(f, nodeDrift[f.key].inUse)}; the node has {withUnit(f, nodeDrift[f.key].saved)} saved and goes back to it when it restarts. Save and restart to keep {withUnit(f, nodeDrift[f.key].inUse)}.
+																		</span>
+																	{/if}
 																</label>
 															{/each}
 														</div>
@@ -916,12 +936,17 @@
 													{#if n.ip}<a href="http://{n.ip}/" target="_blank" rel="noopener noreferrer">the node’s own page</a>{:else}the node’s own page{/if}.
 												</p>
 												<div class="hc-row">
-													<button class="hc-pill go" disabled={busy === 'tune' || !!nodeChanges?.errors.length || !Object.keys(nodeChanges?.board ?? {}).length} onclick={() => saveTune(n)}>
-														{nodeChanges?.restarts ? 'Save and restart' : 'Save'}
-													</button>
+													{#if canUseNow}
+														<button class="hc-pill go" disabled={busy === 'tune'} onclick={() => useNow(n)}>Use now</button>
+													{/if}
+													<button class="hc-pill" class:go={!canUseNow} disabled={busy === 'tune' || !canKeep} onclick={() => saveTune(n)}>Save and restart</button>
 													<button class="hc-pill" onclick={closeTune}>Cancel</button>
 													{#each nodeChanges?.errors ?? [] as e (e)}<span class="bad small">{e}</span>{/each}
-													{#if nodeChanges?.restarts}<span class="hc-quiet small">The node restarts to take these, and misses about 15 seconds.</span>{/if}
+													{#if canUseNow}
+														<span class="hc-quiet small">Use now changes it at once, until the node restarts. Save and restart keeps it; the node misses about 15 seconds.</span>
+													{:else if canKeep}
+														<span class="hc-quiet small">The node restarts to take these, and misses about 15 seconds.</span>
+													{/if}
 												</div>
 											</div>
 										{/if}

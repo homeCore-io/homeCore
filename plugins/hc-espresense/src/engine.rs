@@ -2644,8 +2644,12 @@ impl BoardJob {
                     Some(Saving(Arc::clone(&self.saving), self.room.clone()))
                 }
             };
-            let now = board::read(ip).await?;
+            let mut now = board::read(ip).await?;
             let Some(changes) = self.changes else {
+                // What the node runs now, by MQTT attribute, beside what its
+                // page has saved: a live change isn't saved, and the form
+                // shows both when they differ.
+                now["live"] = Value::Object(self.live.clone());
                 return Ok(json!({ "room": self.room, "settings": now, "fields": board::schema() }));
             };
             let stored = now
