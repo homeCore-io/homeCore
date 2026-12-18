@@ -31,6 +31,7 @@ use crate::locate::{Locator, Tuning};
 use crate::pairing::{self, Stage, Step};
 use crate::periods::{self, OnChange};
 use crate::priority;
+use crate::readings::{self, Moves, Pending, Samples};
 use crate::schema;
 use crate::store::{Doc, RoomSetup, Store, Tracked};
 
@@ -138,6 +139,9 @@ struct Node {
     pairing_error: Option<String>,
     /// When this plugin last told it to restart for a missing config.
     pairing_restarted: Option<DateTime<Utc>>,
+    /// Live settings sent to it (by attribute) and not yet echoed back: a
+    /// node that has hung still looks online, and ignores them.
+    unconfirmed: BTreeMap<String, Pending>,
 }
 
 #[derive(Default)]
@@ -146,6 +150,10 @@ struct Person {
     locator: Locator,
     /// The last signal each node had, for calibrating: (rssi, rssi@1m, when).
     signal: BTreeMap<String, (Option<f64>, Option<f64>, DateTime<Utc>)>,
+    /// Each node's recent signals, for averages (`readings`).
+    samples: BTreeMap<String, Samples>,
+    /// When their room changed, for the last hour.
+    moves: Moves,
     /// The name its sightings carry.
     seen_name: Option<String>,
     registered: bool,
@@ -449,6 +457,9 @@ impl Engine {
                     p.locator.hear(&room, sighting.distance, now);
                     p.signal
                         .insert(room.clone(), (sighting.rssi, sighting.rssi_at_1m, now));
+                    if let Some(rssi) = sighting.rssi {
+                        p.samples.entry(room.clone()).or_default().push(now, rssi);
+                    }
                     if sighting.name.is_some() {
                         p.seen_name = sighting.name.clone();
                     }
@@ -501,6 +512,10 @@ impl Engine {
                     "version" | "firmware" => n.firmware = Some(text).filter(|t| !t.is_empty()),
                     k => {
                         if let Some(s) = NodeSetting::by_key(k) {
+                            // Echoed back: whatever it sends, the node is answering.
+                            if n.unconfirmed.remove(s.attr).is_some() {
+                                debug!(room, key = k, "The node confirmed a setting it was sent");
+                            }
                             match s.read(&text) {
                                 Some(v) => {
                                     n.settings.insert(s.attr.to_string(), v);
@@ -774,6 +789,7 @@ impl Engine {
         let before = p.locator.room.clone();
         let after = p.locator.decide(now, &tuning);
         if before != after {
+            p.moves.push(now);
             let why = match (&after, p.locator.last_seen()) {
                 (None, Some(at)) => format!(
                     "no node has heard them for {} s (out of a room after {} s, kept {} s more)",
@@ -970,6 +986,15 @@ impl Engine {
         let started = self.started;
         for room in &rooms {
             if let Some(n) = self.nodes.get_mut(room) {
+                n.unconfirmed.retain(|_, p| !p.expired(now));
+                for (key, p) in n
+                    .unconfirmed
+                    .iter_mut()
+                    .filter(|(_, p)| !p.warned && p.overdue(now))
+                {
+                    p.warned = true;
+                    warn!(room, key, sent = %p.sent, "The ESPresense node in {room} hasn't confirmed {key} = {} sent {} s ago; it may have hung, though it can still look online: power cycle it, then send the setting again", p.sent, (now - p.at).num_seconds());
+                }
                 let quiet_since = n.live_at.unwrap_or(started).max(started);
                 if n.online == Some(true) && now - quiet_since > Duration::seconds(SILENT_SECS) {
                     info!(
@@ -1804,6 +1829,8 @@ impl Engine {
             return Err("A command is a JSON object".into());
         };
         let mut sends: Vec<(String, String)> = Vec::new();
+        // The live settings among them, by attribute, to see them echoed back.
+        let mut pending: Vec<(String, Value)> = Vec::new();
         // Some(true) to start enrolling, Some(false) to stop, once sent.
         let mut enroll: Option<bool> = None;
         if let Some(action) = obj.get("action").and_then(Value::as_str) {
@@ -1832,6 +1859,7 @@ impl Engine {
             let s =
                 NodeSetting::by_attr(k).ok_or_else(|| format!("{k} isn't a setting of a node"))?;
             sends.push((s.key.to_string(), s.write(v)?));
+            pending.push((s.attr.to_string(), v.clone()));
         }
         if sends.is_empty() {
             return Err("Nothing to do".into());
@@ -1849,6 +1877,16 @@ impl Engine {
                 )
                 .await
                 .map_err(|e| format!("Couldn't send it to the node: {e:#}"))?;
+        }
+        let now = Utc::now();
+        if let Some(n) = self.nodes.get_mut(room) {
+            for (attr, v) in pending {
+                // A value it already runs may not be echoed again: nothing to wait for.
+                if n.settings.get(&attr) == Some(&v) {
+                    continue;
+                }
+                n.unconfirmed.insert(attr, Pending::new(v, now));
+            }
         }
         match enroll {
             Some(true) => self.enrolling = Some((room.to_string(), Utc::now())),
@@ -2109,6 +2147,7 @@ impl Engine {
             .unwrap_or_default();
         let r: Result<Value, String> = match action {
             "status" => Ok(self.status(now)),
+            "readings" => self.readings(cmd, now),
             "track" => self.track(cmd).await,
             "untrack" => self.untrack(cmd, now).await,
             "rename" => self.rename(cmd).await,
@@ -2363,6 +2402,86 @@ impl Engine {
         Ok(json!({}))
     }
 
+    /// What tuning needs: each person's average signal at each node over a
+    /// window, how often their room changed, and each node's settings and
+    /// the ones it hasn't confirmed.
+    fn readings(&self, cmd: &Value, now: DateTime<Utc>) -> Result<Value, String> {
+        let window = readings::window(cmd.get("window_secs"));
+        let only = cmd.get("id").and_then(Value::as_str);
+        if let Some(id) = only {
+            if !self.people.contains_key(id) {
+                return Err(format!("No one tracked is {id}"));
+            }
+        }
+        let fresh = |p: &Person| -> BTreeMap<String, f64> {
+            p.locator
+                .fresh(now, &self.tuning)
+                .into_iter()
+                .map(|(r, d)| (r.to_string(), round1(d)))
+                .collect()
+        };
+        let people: Vec<Value> = self
+            .people
+            .iter()
+            .filter(|(id, _)| only.is_none_or(|o| o == id.as_str()))
+            .map(|(id, p)| {
+                let distances = fresh(p);
+                let nodes: BTreeMap<&String, Value> = p
+                    .samples
+                    .iter()
+                    .filter_map(|(room, s)| {
+                        let w = s.summary(now, window)?;
+                        let last = p.signal.get(room).map(|(_, _, at)| iso(*at));
+                        Some((
+                            room,
+                            json!({
+                                "avg_rssi": round1(w.avg),
+                                "min": round1(w.min),
+                                "max": round1(w.max),
+                                "count": w.count,
+                                "distance_m": distances.get(room.as_str()),
+                                "last_heard": last,
+                            }),
+                        ))
+                    })
+                    .collect();
+                json!({
+                    "id": id,
+                    "name": self.display_name(id),
+                    "room": p.locator.room,
+                    "rssi_at_1m": self.configs.get(id).and_then(|c| c.get("rssi@1m")).cloned(),
+                    "moves_last_hour": p.moves.last_hour(now),
+                    "nodes": nodes,
+                })
+            })
+            .collect();
+        let nodes: Vec<Value> = self
+            .nodes
+            .iter()
+            .map(|(room, n)| {
+                json!({
+                    "room": room,
+                    "online": n.online,
+                    "uptime_s": n.uptime_s,
+                    "settings": n.settings,
+                    "unconfirmed": n.unconfirmed.iter().map(|(k, p)| p.view(k, now)).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "window_secs": window,
+            "tuning": {
+                "timeout_secs": self.tuning.timeout.num_seconds(),
+                "stay_secs": self.tuning.stay.num_seconds(),
+                "away_secs": self.tuning.away.num_seconds(),
+                "switch_margin_m": self.tuning.margin_m,
+                "switch_hold_secs": self.tuning.hold.num_seconds(),
+            },
+            "people": people,
+            "nodes": nodes,
+        }))
+    }
+
     /// Everything, for the page.
     fn status(&self, now: DateTime<Utc>) -> Value {
         let nodes: Vec<Value> = self
@@ -2381,6 +2500,7 @@ impl Engine {
                     "update_error": n.update_error,
                     "devices_heard": n.heard.len(),
                     "settings": n.settings,
+                    "unconfirmed": n.unconfirmed.iter().map(|(k, p)| p.view(k, now)).collect::<Vec<_>>(),
                     "missing_configs": n.pairing_missing.iter().map(|id| self.config_name(id)).collect::<Vec<_>>(),
                     "configs_error": n.pairing_error,
                 })

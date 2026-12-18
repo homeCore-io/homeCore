@@ -147,6 +147,36 @@ The plugin reaches a node only at a private IPv4 address, and never reads or
 changes its Wi-Fi, broker login or room name: those stay on the node's own
 page, which the panel links to.
 
+## Tuning, and its actions
+
+What the page does is also there as actions, for the Assistant and scripts:
+
+| Action | Role | What it does |
+|---|---|---|
+| `status` | read-only | Nodes (live settings, `unconfirmed`), people (room, distance by node, latest signal by node, calibration), rooms, locator tuning, devices nearby |
+| `readings` | read-only | Each person's signal at each node averaged over `window_secs` (default 30, 5 to 300; `id` for one person): avg, min, max, count, distance, last heard; `moves_last_hour`; each node's live and `unconfirmed` settings |
+| `calibrate` | user | A phone's signal at 1 m (`id`, `rssi_at_1m`) |
+| `node_command` | user | A node's live settings (`max_distance_m`, `rx_offset_rssi`, `absorption`, `tx_ref_rssi`), at once but not saved; or restart, update, enroll |
+| `node_settings` / `save_node_settings` | admin | Read or save the node's own Settings page (`max_dist`, `rx_offset_rssi`, …); saving restarts it |
+
+The way to tune a house:
+
+1. **Calibrate each phone:** hold it 1 m from a node, in the open, for half
+   a minute, and save that node's average (`readings`) as its signal at 1 m.
+2. **Even out the nodes:** boards differ in how well they hear, often by 5
+   dB or more, which reads as a node seeming 1.5 times closer or farther
+   than it is. With one node as the reference, hold a calibrated phone 1 m
+   from each other node; the difference between the average it reads and the
+   phone's calibration is that node's receiver offset (`rx_offset_rssi`, + for
+   a node that reads weak).
+3. **Then reach:** about 3 m per node once the nodes agree.
+4. **Keep it:** live settings are lost when a node restarts until they are
+   saved on it (`save_node_settings`, or Save and restart on its panel).
+
+A setting sent to a node and not echoed back within 20 s is listed as
+`unconfirmed`, and the log says so once: a node can hang and still look
+online. Power cycle it and send the setting again.
+
 ## Settings
 
 ```toml
