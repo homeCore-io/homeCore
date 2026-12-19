@@ -25,6 +25,7 @@ mod locate;
 mod pairing;
 mod periods;
 mod priority;
+mod readings;
 mod schema;
 mod store;
 

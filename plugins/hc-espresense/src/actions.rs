@@ -1,7 +1,7 @@
 //! The plugin's actions, for its page.
 
 use plugin_sdk_rs::types::{Action, Capabilities, Concurrency, RequiresRole};
-use serde_json::json;
+use serde_json::{json, Value};
 
 fn action(id: &str, label: &str, description: &str, role: RequiresRole) -> Action {
     Action {
@@ -22,8 +22,9 @@ fn action(id: &str, label: &str, description: &str, role: RequiresRole) -> Actio
 }
 
 /// Every action [`crate::engine`] answers.
-pub const ACTIONS: [&str; 11] = [
+pub const ACTIONS: [&str; 12] = [
     "status",
+    "readings",
     "track",
     "untrack",
     "rename",
@@ -41,8 +42,26 @@ pub fn manifest() -> Capabilities {
         action(
             "status",
             "Status",
-            "The nodes, who is tracked and where, each room's people and who holds it, \
-             and the Bluetooth devices seen nearby. From memory: it asks the nodes nothing.",
+            "The nodes (online, uptime, live `settings`: max_distance_m, rx_offset_rssi, \
+             absorption, tx_ref_rssi; `unconfirmed`: settings sent that the node hasn't echoed \
+             back, a sign it hung), each tracked person (`room`, `distances` by node in m, \
+             `signal` by node: latest rssi and rssi_at_1m, their calibration `rssi_at_1m`), \
+             each room's people and who holds it, the locator `tuning` (timeout_secs, \
+             stay_secs, away_secs, switch_margin_m: how much closer another node must read \
+             to move someone, switch_hold_secs), and Bluetooth devices seen nearby. From \
+             memory: it asks the nodes nothing.",
+            RequiresRole::ReadOnly,
+        ),
+        action(
+            "readings",
+            "Readings for tuning",
+            "Each tracked person's signal at each node averaged over the last `window_secs` \
+             (default 30, 5 to 300; optional `id` for one person): avg_rssi, min, max, count, \
+             distance_m, last_heard, with the node's rx offset already in; their room, \
+             calibration rssi_at_1m, and `moves_last_hour` (room changes: many means they \
+             flip between rooms). Also each node's online, uptime_s, live settings and \
+             `unconfirmed` settings. Use this, not one `status` reading, to calibrate or \
+             compare nodes: a single reading swings by a few dBm.",
             RequiresRole::ReadOnly,
         ),
         action(
@@ -75,13 +94,22 @@ pub fn manifest() -> Capabilities {
             "calibrate",
             "Calibrate a device",
             "Save a device's signal at 1 m (`id`, `rssi_at_1m`) with the nodes, so its \
-             distance reads true.",
+             distance reads true. Have the phone held 1 m from a node, in the open, for \
+             about 30 s, then use that node's avg_rssi from `readings`; typical is -50 to \
+             -80 dBm (about -60 for a phone). A value louder than -50 usually means it was \
+             held against the node, quieter than -80 that it was far or blocked.",
             RequiresRole::User,
         ),
         action(
             "node_command",
             "Command a node",
-            "Restart, update, enroll, or change a setting of one node (`room`, `command`).",
+            "One node (`room`), `command` an object: `action` restart, update, enroll or \
+             cancel_enroll; and/or live settings by attribute: `max_distance_m` (devices \
+             farther aren't reported), `rx_offset_rssi` (dB added to every signal it hears: \
+             + for a deaf node, - for a hot one), `absorption`, `tx_ref_rssi`. Live settings \
+             take effect at once but are NOT saved on the node: a restart brings back its \
+             saved value. Use save_node_settings to keep them. One the node doesn't echo \
+             back shows in `unconfirmed` (it may have hung: power cycle it).",
             RequiresRole::User,
         ),
         action(
@@ -101,7 +129,11 @@ pub fn manifest() -> Capabilities {
             "save_node_settings",
             "Save a node's settings",
             "Change settings on a node's own Settings page (`room`, `settings`: key to value, \
-             null or empty for the default). The node restarts to take them.",
+             null or empty for the default), so they last across restarts. Keys are the \
+             page's, not the live attributes: `max_dist`, `rx_offset_rssi`, `absorption`, \
+             `tx_ref_rssi`, `rssi_window_ms`, `ref_rssi`, `skip_dist`, `skip_ms`, `include`, \
+             `exclude`, … (node_settings lists them all). Live values the node runs but \
+             hasn't saved are saved too. The node restarts to take them, about 15 s away.",
             RequiresRole::Admin,
         ),
         action(
@@ -112,20 +144,33 @@ pub fn manifest() -> Capabilities {
             RequiresRole::User,
         ),
     ];
-    actions[1].params = Some(json!({ "id": { "type": "string" }, "name": { "type": "string" } }));
-    actions[2].params = Some(json!({ "id": { "type": "string" } }));
-    actions[3].params = Some(json!({ "id": { "type": "string" }, "name": { "type": "string" } }));
-    actions[4].params =
-        Some(json!({ "room": { "type": "string" }, "setup": { "type": "object" } }));
-    actions[5].params =
-        Some(json!({ "id": { "type": "string" }, "rssi_at_1m": { "type": "number" } }));
-    actions[6].params =
-        Some(json!({ "room": { "type": "string" }, "command": { "type": "object" } }));
-    actions[7].params = Some(json!({ "room": { "type": "string" } }));
-    actions[8].params = Some(json!({ "room": { "type": "string" } }));
-    actions[9].params =
-        Some(json!({ "room": { "type": "string" }, "settings": { "type": "object" } }));
-    actions[10].params = Some(json!({ "periods": { "type": "array" } }));
+    let params = |id: &str| -> Option<Value> {
+        Some(match id {
+            "readings" => {
+                json!({ "window_secs": { "type": "number" }, "id": { "type": "string" } })
+            }
+            "track" | "rename" => {
+                json!({ "id": { "type": "string" }, "name": { "type": "string" } })
+            }
+            "untrack" => json!({ "id": { "type": "string" } }),
+            "set_room" => json!({ "room": { "type": "string" }, "setup": { "type": "object" } }),
+            "calibrate" => {
+                json!({ "id": { "type": "string" }, "rssi_at_1m": { "type": "number" } })
+            }
+            "node_command" => {
+                json!({ "room": { "type": "string" }, "command": { "type": "object" } })
+            }
+            "forget_node" | "node_settings" => json!({ "room": { "type": "string" } }),
+            "save_node_settings" => {
+                json!({ "room": { "type": "string" }, "settings": { "type": "object" } })
+            }
+            "set_periods" => json!({ "periods": { "type": "array" } }),
+            _ => return None,
+        })
+    };
+    for a in &mut actions {
+        a.params = params(&a.id);
+    }
     Capabilities {
         spec: "1".into(),
         plugin_id: String::new(),
