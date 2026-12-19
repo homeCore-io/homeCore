@@ -44,6 +44,10 @@ pub enum EcpError {
     /// Endpoint absent on this model or OS version (e.g. TV queries on a
     /// streaming stick, `query/media-player` before Roku OS 9.4).
     NotSupported,
+    /// The request never got an answer: the Roku is off the network, or
+    /// still starting up after PowerOn (it says it is on before its ECP
+    /// server takes requests again). The text is the whole message.
+    Unreachable(String),
 }
 
 impl std::fmt::Display for EcpError {
@@ -59,6 +63,7 @@ impl std::fmt::Display for EcpError {
                 f,
                 "this Roku model / OS version does not implement that ECP endpoint"
             ),
+            EcpError::Unreachable(why) => f.write_str(why),
         }
     }
 }
@@ -543,7 +548,7 @@ impl EcpClient {
         let resp = req
             .send()
             .await
-            .map_err(|e| anyhow!("ECP request to {url} failed: {e}"))?;
+            .map_err(|e| EcpError::Unreachable(format!("ECP request to {url} failed: {e}")))?;
         match resp.status() {
             s if s.is_success() => Ok(resp),
             StatusCode::FORBIDDEN => Err(EcpError::Forbidden.into()),
