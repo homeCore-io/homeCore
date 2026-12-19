@@ -8,6 +8,11 @@
 //! - **a margin**: the new room's node is nearer by at least `margin_m`, and
 //! - **a hold**: it has stayed nearer for `hold`,
 //!
+//! Distances are compared smoothed: each node's median over the last
+//! `smooth` of readings, so a single reading a metre off (a phone's signal
+//! jumps that much sitting still) doesn't move someone sitting where two
+//! nodes hear them, and back a few seconds later.
+//!
 //! unless the current room's node has stopped hearing the device (`timeout`),
 //! when the nearest other room takes over at once. With no node hearing it
 //! for `timeout` the device is in no room; for `away` it is not home.
@@ -19,7 +24,7 @@
 //! them from the room they walked into, for the whole timeout.
 
 use chrono::{DateTime, Duration, Utc};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Tuning {
@@ -32,7 +37,15 @@ pub struct Tuning {
     pub hold: Duration,
     /// How long a reading near its node's reach counts; zero: like any other.
     pub edge: Duration,
+    /// Distances compared are each node's median over this long; zero: the
+    /// latest reading alone.
+    pub smooth: Duration,
 }
+
+/// Smoothing by default: nodes report about every 2 s, so a median of three.
+pub const SMOOTH_SECS: i64 = 6;
+/// Readings kept per node for smoothing, at most.
+const KEPT: usize = 16;
 
 /// A reading at or past this share of its node's reach is near the edge.
 pub const EDGE_SHARE: f64 = 0.8;
@@ -46,6 +59,7 @@ impl Default for Tuning {
             margin_m: 0.5,
             hold: Duration::seconds(5),
             edge: Duration::seconds(5),
+            smooth: Duration::seconds(SMOOTH_SECS),
         }
     }
 }
@@ -84,6 +98,8 @@ pub struct Locator {
     pub room: Option<String>,
     /// A nearer room waiting out the hold: (room, since).
     pending: Option<(String, DateTime<Utc>)>,
+    /// Each node's recent readings, oldest first, for smoothing.
+    recent: BTreeMap<String, VecDeque<(DateTime<Utc>, f64)>>,
 }
 
 impl Locator {
@@ -96,11 +112,46 @@ impl Locator {
                 reach,
             },
         );
+        let recent = self.recent.entry(room.to_string()).or_default();
+        recent.push_back((at, distance));
+        while recent.len() > KEPT {
+            recent.pop_front();
+        }
+    }
+
+    /// A node's distance to compare: the median of its readings within
+    /// `smooth` of its latest (the latest alone with smoothing off).
+    pub fn smoothed(&self, room: &str, t: &Tuning) -> Option<f64> {
+        let h = self.heard.get(room)?;
+        if t.smooth <= Duration::zero() {
+            return Some(h.distance);
+        }
+        let mut v: Vec<f64> = self
+            .recent
+            .get(room)
+            .map(|r| {
+                r.iter()
+                    .filter(|(at, _)| *at <= h.at && h.at - *at < t.smooth)
+                    .map(|(_, d)| *d)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if v.is_empty() {
+            return Some(h.distance);
+        }
+        v.sort_by(f64::total_cmp);
+        let n = v.len();
+        Some(if n % 2 == 1 {
+            v[n / 2]
+        } else {
+            (v[n / 2 - 1] + v[n / 2]) / 2.0
+        })
     }
 
     /// A node is gone: what it heard no longer counts.
     pub fn forget_room(&mut self, room: &str) {
         self.heard.remove(room);
+        self.recent.remove(room);
     }
 
     pub fn last_seen(&self) -> Option<DateTime<Utc>> {
@@ -112,13 +163,13 @@ impl Locator {
     }
 
     /// The rooms whose node heard it within `timeout` (`edge` for a reading
-    /// near the node's reach), nearest first.
+    /// near the node's reach), nearest first by smoothed distance.
     pub fn fresh(&self, now: DateTime<Utc>, t: &Tuning) -> Vec<(&str, f64)> {
         let mut v: Vec<(&str, f64)> = self
             .heard
             .iter()
             .filter(|(_, h)| h.counts(now, t))
-            .map(|(r, h)| (r.as_str(), h.distance))
+            .map(|(r, h)| (r.as_str(), self.smoothed(r, t).unwrap_or(h.distance)))
             .collect();
         v.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(b.0)));
         v
@@ -128,6 +179,8 @@ impl Locator {
     pub fn decide(&mut self, now: DateTime<Utc>, t: &Tuning) -> Option<String> {
         // Sightings older than `away` serve nothing any more.
         self.heard.retain(|_, h| now - h.at <= t.away);
+        let heard = &self.heard;
+        self.recent.retain(|r, _| heard.contains_key(r));
         let fresh = self.fresh(now, t);
         let Some(&(nearest, nearest_d)) = fresh.first() else {
             self.pending = None;
@@ -325,6 +378,97 @@ mod tests {
         // 6 s on, the bathroom's reading no longer counts: the office, at once.
         l.hear("office", 1.9, Some(3.0), s(16));
         assert_eq!(l.decide(s(16), &t).as_deref(), Some("office"));
+    }
+
+    /// Sitting where two nodes hear them (Erin's seat: 1.7 m from the
+    /// living room node, 2 to 3 m from the family room's): one reading a
+    /// metre off now and then doesn't move them.
+    #[test]
+    fn a_one_off_nearer_reading_does_not_move_them() {
+        let t = Tuning {
+            hold: Duration::seconds(2),
+            ..Tuning::default()
+        };
+        let mut l = Locator::default();
+        let family = [2.3, 2.6, 0.9, 2.4, 2.2, 1.0, 2.6, 2.5, 0.8, 2.1];
+        let mut room = Vec::new();
+        for (i, f) in family.iter().enumerate() {
+            let at = s(2 * i as i64);
+            l.hear("living_room", 1.7, Some(3.0), at);
+            l.hear("family_room", *f, Some(3.0), s(2 * i as i64 + 1));
+            room.push(l.decide(s(2 * i as i64 + 1), &t));
+            room.push(l.decide(s(2 * i as i64 + 2), &t));
+        }
+        assert!(
+            room.iter().all(|r| r.as_deref() == Some("living_room")),
+            "{room:?}"
+        );
+        // Without smoothing the same readings move them.
+        let raw = Tuning {
+            smooth: Duration::zero(),
+            ..t
+        };
+        let mut l = Locator::default();
+        let mut moved = false;
+        for (i, f) in family.iter().enumerate() {
+            l.hear("living_room", 1.7, Some(3.0), s(2 * i as i64));
+            l.hear("family_room", *f, Some(3.0), s(2 * i as i64 + 1));
+            l.decide(s(2 * i as i64 + 1), &raw);
+            moved |= l.decide(s(2 * i as i64 + 3), &raw).as_deref() == Some("family_room");
+        }
+        assert!(moved);
+    }
+
+    /// Walking into a room both nodes still hear: the move comes a reading
+    /// or two later than it would unsmoothed, not more.
+    #[test]
+    fn walking_into_a_room_still_moves_them_soon() {
+        let t = Tuning {
+            hold: Duration::seconds(2),
+            ..Tuning::default()
+        };
+        let mut l = Locator::default();
+        l.hear("family_room", 1.0, Some(3.0), s(0));
+        l.decide(s(0), &t);
+        let walk = [
+            (2, 1.4, 2.6),
+            (4, 1.9, 1.8),
+            (6, 2.3, 1.2),
+            (8, 2.6, 0.8),
+            (10, 2.8, 0.7),
+        ];
+        let mut moved_at = None;
+        for (sec, fam, liv) in walk {
+            l.hear("family_room", fam, Some(3.0), s(sec));
+            l.hear("living_room", liv, Some(3.0), s(sec));
+            for at in [sec, sec + 1] {
+                if moved_at.is_none() && l.decide(s(at), &t).as_deref() == Some("living_room") {
+                    moved_at = Some(at);
+                }
+            }
+        }
+        let at = moved_at.expect("never moved");
+        // Unsmoothed they move at 8 s; smoothed, one reading (2 s) later.
+        assert!(at <= 10, "moved at {at} s");
+    }
+
+    #[test]
+    fn the_median_of_the_window() {
+        let t = Tuning::default();
+        let mut l = Locator::default();
+        l.hear("office", 9.0, None, s(0));
+        l.hear("office", 1.0, None, s(10));
+        l.hear("office", 3.0, None, s(12));
+        l.hear("office", 2.0, None, s(14));
+        // 9.0 is older than the window; median of 1, 2, 3.
+        assert_eq!(l.smoothed("office", &t), Some(2.0));
+        l.hear("office", 4.0, None, s(15));
+        assert_eq!(l.smoothed("office", &t), Some(2.5));
+        let off = Tuning {
+            smooth: Duration::zero(),
+            ..t
+        };
+        assert_eq!(l.smoothed("office", &off), Some(4.0));
     }
 
     #[test]

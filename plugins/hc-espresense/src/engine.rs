@@ -2667,6 +2667,7 @@ impl Engine {
                 "switch_margin_m": self.tuning.margin_m,
                 "switch_hold_secs": self.tuning.hold.num_seconds(),
                 "edge_timeout_secs": self.tuning.edge.num_seconds(),
+                "smoothing_secs": self.tuning.smooth.num_seconds(),
             },
             "people": people,
             "nodes": nodes,
@@ -2793,6 +2794,7 @@ impl Engine {
                 "switch_margin_m": self.tuning.margin_m,
                 "switch_hold_secs": self.tuning.hold.num_seconds(),
                 "edge_timeout_secs": self.tuning.edge.num_seconds(),
+                "smoothing_secs": self.tuning.smooth.num_seconds(),
             },
         })
     }

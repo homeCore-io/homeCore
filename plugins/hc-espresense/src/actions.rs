@@ -48,7 +48,7 @@ pub fn manifest() -> Capabilities {
              `signal` by node: latest rssi and rssi_at_1m, their calibration `rssi_at_1m`), \
              each room's people and who holds it, the locator `tuning` (timeout_secs, \
              stay_secs, away_secs, switch_margin_m: how much closer another node must read \
-             to move someone, switch_hold_secs), and Bluetooth devices seen nearby. From \
+             to move someone, switch_hold_secs, smoothing_secs: each node's distance is its median over this long), and Bluetooth devices seen nearby. From \
              memory: it asks the nodes nothing.",
             RequiresRole::ReadOnly,
         ),

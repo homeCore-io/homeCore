@@ -87,6 +87,19 @@ pub fn config_descriptor() -> serde_json::Value {
                         .help("And stay nearer this long."),
                 )
                 .field(
+                    Field::duration("espresense.smoothing_secs")
+                        .label("Smooth distances over")
+                        .unit("secs")
+                        .default(6)
+                        .min(0)
+                        .max(60)
+                        .help(
+                            "Rooms are compared by each node's middle reading over this long, so one \
+                             reading a metre off doesn't move someone sitting where two nodes hear \
+                             them. 0 compares the latest reading alone.",
+                        ),
+                )
+                .field(
                     Field::number("espresense.distance_step_m")
                         .label("Report distance changes of")
                         .unit("m")
@@ -238,6 +251,10 @@ pub struct Settings {
     /// And stay nearer for this long.
     #[serde(default = "default_hold")]
     pub switch_hold_secs: u64,
+    /// Distances compared are each node's median over this long. 0: the
+    /// latest reading alone.
+    #[serde(default = "default_smoothing")]
+    pub smoothing_secs: u64,
     /// Distance changes smaller than this aren't published.
     #[serde(default = "default_step")]
     pub distance_step_m: f64,
@@ -252,6 +269,7 @@ impl Default for Settings {
             switch_margin_m: default_margin(),
             switch_hold_secs: default_hold(),
             edge_timeout_secs: default_edge(),
+            smoothing_secs: default_smoothing(),
             distance_step_m: default_step(),
         }
     }
@@ -275,6 +293,9 @@ fn default_hold() -> u64 {
 fn default_edge() -> u64 {
     5
 }
+fn default_smoothing() -> u64 {
+    crate::locate::SMOOTH_SECS as u64
+}
 fn default_step() -> f64 {
     0.5
 }
@@ -289,6 +310,7 @@ impl Settings {
             margin_m: self.switch_margin_m.max(0.0),
             hold: Duration::seconds(self.switch_hold_secs as i64),
             edge: Duration::seconds(self.edge_timeout_secs as i64),
+            smooth: Duration::seconds(self.smoothing_secs.min(60) as i64),
         }
     }
 

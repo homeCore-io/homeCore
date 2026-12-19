@@ -52,6 +52,12 @@ them at all (a phone lying still goes quiet), they stay in the room they were
 last in for `stay_secs` more. They are away when no node has heard them for
 `away_secs`.
 
+Distances are compared smoothed: each node's median reading over the last
+`smoothing_secs` (6 s, about three readings). A phone's signal jumps a metre
+or so while it lies still, and someone sitting where two nodes hear them
+would otherwise move to the other room on one such reading and back a few
+seconds later.
+
 A node stops reporting someone beyond its reach (max distance). When its last
 reading was near that reach (80 % of it or more), they walked out of it, so
 that reading counts for only `edge_timeout_secs` (5 s), not `timeout_secs`:
@@ -216,6 +222,7 @@ away_secs        = 300   # not home when no node has heard someone this long
 switch_margin_m  = 0.5   # another room's node must be this much nearer to move someone
 switch_hold_secs = 5     # and stay nearer this long
 edge_timeout_secs = 5    # a last reading near a node's reach counts this long (0: the timeout)
+smoothing_secs   = 6     # rooms compared by each node's median over this long (0: latest reading)
 distance_step_m  = 0.5   # smaller distance changes aren't published
 ```
 
