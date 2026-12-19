@@ -109,7 +109,7 @@ fails doesn't stop the others; each failure is said in `last_command_error`.
 | Navigation | `home`, `back`, `select`, `up`, `down`, `left`, `right`, `info`, `enter`, `backspace`, `find_remote` (where the Roku has one) |
 | Volume | `volume_up`, `volume_down` (both take `count`), `set_mute` (`muted`), `mute` (toggles) |
 | Live TV (TVs) | `channel_up`, `channel_down`, `tune` (`channel: "14.3"`) |
-| Channels and inputs | `launch_app` (`app`, `content_id`, `media_type`, `params`), `select_source`, `install_app` |
+| Channels and inputs | `launch_app` (`app`, `content_id`, `media_type`, `params`), `play_youtube` (`video`, `media_type`), `select_source`, `install_app` |
 | Raw input | `key` (`key`, `count`, `hold_ms` up to 10 000), `key_hold`, `key_down`, `key_up`, `text` (`text` up to 200 characters, `submit`) |
 
 Each Roku is offered only what it has: a soundbar no tuner, channel or input
@@ -120,6 +120,17 @@ keys, `find_remote` only where the Roku can find its remote.
   event (with an `error_code`: `control_disabled`, `unreachable`,
   `not_found`, `unsupported`, `invalid_params`, `stale`, `rejected`).
 - **Opening a channel on a Roku that is off turns it on first.**
+- **Play a YouTube video** (`play_youtube`) opens YouTube on one video. Give
+  `video` as its link (`youtube.com/watch?v=…`, `youtu.be/…`, a Shorts, live
+  or embed link, on www., m. or music.) or its 11-character id; other parts
+  of the link (a playlist, a start time) are ignored. It uses the channel
+  named exactly YouTube (never YouTube TV or YouTube Kids), or YouTube's
+  store id 837 when the Roku's list hasn't been read. In an automation:
+  Roku › Play a YouTube video, and paste the link.
+- **Deep links into other channels:** Open a channel takes an optional
+  "Content id (deep link)" and "Media type" (`content_id`, `media_type`,
+  sent as Roku's `contentID` and `MediaType`). Which ids a channel accepts is
+  up to the channel.
 - `play` and `pause` are idempotent — Roku's Play key toggles, so both check
   what it is doing first. `play_pause` toggles.
 - `rewind` and `fast_forward` scan (each press faster); a Roku has no "next".
@@ -136,6 +147,11 @@ curl -X PATCH localhost:8080/api/v1/devices/roku.yk00xf435811/state \
 curl -X PATCH localhost:8080/api/v1/devices/roku.yk00xf435811/state \
   -H "Authorization: Bearer $TOKEN" \
   -d '{"action": "select_source", "source": "HDMI 1"}'
+
+# Play a YouTube video (turns the TV on first)
+curl -X PATCH localhost:8080/api/v1/devices/roku.yk00xf435811/state \
+  -H "Authorization: Bearer $TOKEN" \
+  -d '{"action": "play_youtube", "video": "https://youtu.be/dQw4w9WgXcQ"}'
 
 # Type into a search box and submit
 curl -X PATCH localhost:8080/api/v1/devices/roku.yn00ab123456/state \

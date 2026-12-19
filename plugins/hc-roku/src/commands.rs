@@ -385,6 +385,19 @@ async fn run_action(
             client.launch(&app_id, &params).await?;
             Ok(json!({ "launched": app_id, "params": params_to_json(&params) }))
         }
+        "play_youtube" => {
+            let given = string_param(cmd, &["video", "url", "link", "video_id", "content_id"])
+                .ok_or_else(|| anyhow!("play_youtube requires 'video' (a YouTube link or id)"))?;
+            let video = youtube_video_id(&given)?;
+            let app_id = youtube_app_id(ctx.apps);
+            let mut params = vec![("contentID".to_string(), video.clone())];
+            if let Some(v) = string_param(cmd, &["media_type", "MediaType", "mediaType"]) {
+                params.push(("MediaType".to_string(), v));
+            }
+            ensure_on(client, ctx).await?;
+            client.launch(&app_id, &params).await?;
+            Ok(json!({ "launched": app_id, "video": video }))
+        }
         "select_source" | "select_input" | "set_source" => {
             let wanted = string_param(cmd, &["source", "input", "app", "name"])
                 .ok_or_else(|| anyhow!("select_source requires 'source'"))?;
@@ -742,6 +755,71 @@ fn string_param(cmd: &Value, names: &[&str]) -> Option<String> {
 /// looking at it in the picker.
 fn fold_name(s: &str) -> String {
     crate::ecp::plain_name(s).to_lowercase()
+}
+
+/// YouTube's channel id in the Roku Channel Store, used when the Roku's own
+/// list hasn't been read yet or names it differently.
+const YOUTUBE_APP_ID: &str = "837";
+
+/// The installed YouTube channel: the app named exactly "YouTube" (not
+/// YouTube TV or YouTube Kids, which can't open a video by its id), else
+/// the store's id for it.
+fn youtube_app_id(apps: &[App]) -> String {
+    apps.iter()
+        .find(|a| fold_name(&a.name) == "youtube")
+        .map(|a| a.id.clone())
+        .unwrap_or_else(|| YOUTUBE_APP_ID.to_string())
+}
+
+/// A YouTube video id from what someone pasted: the id itself, or a link
+/// (`youtube.com/watch?v=`, `youtu.be/`, `/shorts/`, `/live/`, `/embed/`,
+/// on www., m. or music.). Other query parameters (a playlist, a start
+/// time) are ignored: the Roku opens the video itself.
+fn youtube_video_id(given: &str) -> Result<String> {
+    let s = given.trim();
+    let is_id = |v: &str| {
+        v.len() == 11
+            && v.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
+    if is_id(s) {
+        return Ok(s.to_string());
+    }
+    let rest = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+        .unwrap_or(s);
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = host.to_ascii_lowercase();
+    let host = host
+        .strip_prefix("www.")
+        .or_else(|| host.strip_prefix("m."))
+        .or_else(|| host.strip_prefix("music."))
+        .unwrap_or(&host);
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let path = path.split('#').next().unwrap_or("");
+    let found = match host {
+        "youtu.be" => path.split('/').next().map(str::to_string),
+        "youtube.com" | "youtube-nocookie.com" => {
+            let mut parts = path.split('/');
+            match parts.next() {
+                Some("watch") => query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("v="))
+                    .map(|v| v.split('#').next().unwrap_or(v).to_string()),
+                Some("shorts" | "live" | "embed" | "v") => parts.next().map(str::to_string),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    match found {
+        Some(v) if is_id(&v) => Ok(v),
+        _ => bail!(
+            "'{given}' isn't a YouTube video: give its link (youtube.com/watch?v=…, \
+             youtu.be/…, a Shorts or live link) or its 11-character id"
+        ),
+    }
 }
 
 /// Resolve an app reference to an ECP app id.
@@ -1315,6 +1393,117 @@ mod http_tests {
         execute(&client, &json!({"action": "pause"}), &ctx(&apps, "idle"))
             .await
             .unwrap();
+        assert!(paths(&log).is_empty());
+    }
+
+    fn youtube_apps(youtube_id: Option<&str>) -> Vec<App> {
+        let main = youtube_id
+            .map(|id| format!(r#"<app id="{id}" type="appl" version="2.0">YouTube</app>"#))
+            .unwrap_or_default();
+        ecp::parse_apps(&format!(
+            r#"<apps>
+                <app id="195316" type="appl" version="1.0">YouTube TV</app>
+                {main}
+                <app id="12" type="appl" version="4.1">Netflix</app>
+                <app id="99999" type="appl" version="1.0">YouTube Kids</app>
+            </apps>"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn youtube_links_give_the_video_id() {
+        let id = "dQw4w9WgXcQ";
+        for given in [
+            "dQw4w9WgXcQ",
+            " dQw4w9WgXcQ ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://youtube.com/watch?feature=share&v=dQw4w9WgXcQ&t=42s",
+            "http://m.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123",
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ&si=abc",
+            "youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://youtu.be/dQw4w9WgXcQ",
+            "https://youtu.be/dQw4w9WgXcQ?si=xyz&t=10",
+            "https://www.youtube.com/shorts/dQw4w9WgXcQ",
+            "https://www.youtube.com/live/dQw4w9WgXcQ?feature=shared",
+            "https://www.youtube.com/embed/dQw4w9WgXcQ",
+            "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ",
+            "https://WWW.YouTube.com/watch?v=dQw4w9WgXcQ#comments",
+        ] {
+            assert_eq!(youtube_video_id(given).unwrap(), id, "{given}");
+        }
+    }
+
+    #[test]
+    fn what_is_not_a_youtube_video_is_refused_plainly() {
+        for given in [
+            "",
+            "dQw4w9WgXc",
+            "dQw4w9WgXcQQ",
+            "dQw4w9WgX!Q",
+            "https://vimeo.com/dQw4w9WgXcQ",
+            "https://www.youtube.com/channel/UC1234567890",
+            "https://www.youtube.com/watch?list=PL123",
+            "https://www.youtube.com/watch?v=short",
+            "https://youtu.be/",
+        ] {
+            let e = youtube_video_id(given).unwrap_err().to_string();
+            assert!(e.contains("isn't a YouTube video"), "{given}: {e}");
+        }
+    }
+
+    #[test]
+    fn the_youtube_channel_is_found_by_name_and_never_youtube_tv_or_kids() {
+        assert_eq!(youtube_app_id(&youtube_apps(Some("837"))), "837");
+        assert_eq!(youtube_app_id(&youtube_apps(Some("4242"))), "4242");
+        assert_eq!(youtube_app_id(&youtube_apps(None)), "837");
+        assert_eq!(youtube_app_id(&[]), "837");
+    }
+
+    #[tokio::test]
+    async fn play_youtube_deep_links_the_video_into_youtube() {
+        let (client, log) = stub(1, 200, "").await;
+        let apps = youtube_apps(Some("837"));
+        let r = execute(
+            &client,
+            &json!({"action": "play_youtube", "video": "https://youtu.be/dQw4w9WgXcQ?si=x"}),
+            &ctx(&apps, "playing"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(paths(&log), vec!["/launch/837?contentID=dQw4w9WgXcQ"]);
+        assert_eq!(r["video"], "dQw4w9WgXcQ");
+    }
+
+    #[tokio::test]
+    async fn play_youtube_passes_a_media_type_and_uses_the_installed_id() {
+        let (client, log) = stub(1, 200, "").await;
+        let apps = youtube_apps(Some("4242"));
+        execute(
+            &client,
+            &json!({"action": "play_youtube", "video": "dQw4w9WgXcQ", "media_type": "live"}),
+            &ctx(&apps, "idle"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            paths(&log),
+            vec!["/launch/4242?contentID=dQw4w9WgXcQ&MediaType=live"]
+        );
+    }
+
+    #[tokio::test]
+    async fn play_youtube_with_a_bad_link_sends_nothing() {
+        let (client, log) = stub(0, 200, "").await;
+        let apps = youtube_apps(Some("837"));
+        let e = execute(
+            &client,
+            &json!({"action": "play_youtube", "video": "https://vimeo.com/123"}),
+            &ctx(&apps, "idle"),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("isn't a YouTube video"), "{e}");
         assert!(paths(&log).is_empty());
     }
 

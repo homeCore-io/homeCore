@@ -168,6 +168,50 @@ pub fn device_actions(caps: &Caps) -> Vec<Action> {
                             .label_key("name")
                             .value_key("id"),
                     ),
+            )
+            .param(Param::string("content_id").label("Content id (deep link)"))
+            .param(
+                Param::enum_("media_type")
+                    .label("Media type")
+                    .labelled_options([
+                        ("movie", "Movie"),
+                        ("episode", "Episode"),
+                        ("season", "Season"),
+                        ("series", "Series"),
+                        ("shortFormVideo", "Short video"),
+                        ("tvSpecial", "TV special"),
+                        ("special", "Special"),
+                        ("live", "Live"),
+                    ]),
+            ),
+        Action::new("play_youtube")
+            .label("Play a YouTube video")
+            .category("Apps")
+            .icon("apps")
+            .writes("source")
+            .description(
+                "Opens YouTube on this video: paste its link or its id. Turns the Roku on \
+                 first if it is off.",
+            )
+            .sentence("play YouTube {video} on {device}")
+            .param(
+                Param::string("video")
+                    .label("Video (link or id)")
+                    .required(),
+            )
+            .param(
+                Param::enum_("media_type")
+                    .label("Media type")
+                    .labelled_options([
+                        ("movie", "Movie"),
+                        ("episode", "Episode"),
+                        ("season", "Season"),
+                        ("series", "Series"),
+                        ("shortFormVideo", "Short video"),
+                        ("tvSpecial", "TV special"),
+                        ("special", "Special"),
+                        ("live", "Live"),
+                    ]),
             ),
         Action::new("select_source")
             .label(if caps.is_tv {
