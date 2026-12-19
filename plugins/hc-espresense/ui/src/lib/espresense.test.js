@@ -39,6 +39,8 @@ describe("a room setup", () => {
       overrides: [],
       scenes: {},
       empty_scene: null,
+      rotations: {},
+      empty_rotation: null,
       follow: false,
       by_period: {},
       on_change: "unless_changed",
@@ -485,5 +487,37 @@ describe("times of day", () => {
     });
     expect(anyScene(withCell(setupOf({}), "night", null, KEEP))).toBe(false);
     expect(anyScene(withCell(setupOf({}), "night", null, "x"))).toBe(true);
+  });
+
+  it("keeps a rotation beside each scene, and sends it only when chosen", () => {
+    let s = setupOf({
+      setup: { ranks: ["a"], scenes: { a: "bright" }, follow: true },
+    });
+    // A setup saved before rotations sends none.
+    expect(toSend(s).rotations).toBeUndefined();
+    expect(toSend(s).empty_rotation).toBeUndefined();
+    s = withCell(s, null, "a", "jazz", "rotation");
+    s = withCell(s, null, null, "radio", "rotation");
+    s = withCell(s, "evening", "a", "news", "rotation");
+    expect(cellOf(s, null, "a", "rotation")).toBe("jazz");
+    expect(cellOf(s, null, "a")).toBe("bright", "the scene is its own");
+    expect(cellOf(s, "evening", "a", "rotation")).toBe("news");
+    expect(cellOf(s, "evening", "a")).toBe("");
+    const sent = toSend(s);
+    expect(sent.rotations).toEqual({ a: "jazz" });
+    expect(sent.empty_rotation).toBe("radio");
+    expect(sent.by_period).toEqual({
+      evening: { scenes: {}, rotations: { a: "news" } },
+    });
+    // A rotation alone counts as something chosen.
+    expect(
+      anyScene(withCell(setupOf({}), null, null, "radio", "rotation")),
+    ).toBe(true);
+    // Unranked, their rotations go with their scenes.
+    const gone = toSend(unrank(s, "a"));
+    expect(gone.rotations).toBeUndefined();
+    expect(gone.by_period).toEqual({});
+    // Read back from the plugin as it was sent.
+    expect(toSend(setupOf({ setup: sent }))).toEqual(sent);
   });
 });

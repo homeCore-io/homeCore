@@ -88,6 +88,11 @@ pub struct PeriodScenes {
     pub scenes: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub empty: Option<String>,
+    /// Rotations, the same way: by person, and for empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rotations: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_rotation: Option<String>,
 }
 
 fn clock(t: &str) -> Option<NaiveTime> {
@@ -218,6 +223,30 @@ pub fn scene_for<'a>(
             .or_else(|| any_time.get(id)),
         None => in_period
             .and_then(|ps| ps.empty.as_ref())
+            .or(any_time_empty),
+    };
+    chosen
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && *s != KEEP)
+}
+
+/// A room's rotation for `who` in `period`, chosen as [`scene_for`] chooses
+/// a scene: the period's own, else the room's any-time one. `None` plays
+/// nothing, and so does [`KEEP`].
+pub fn rotation_for<'a>(
+    any_time: &'a BTreeMap<String, String>,
+    any_time_empty: Option<&'a String>,
+    by_period: &'a BTreeMap<String, PeriodScenes>,
+    period: Option<&str>,
+    who: Option<&str>,
+) -> Option<&'a str> {
+    let in_period = period.and_then(|p| by_period.get(p));
+    let chosen = match who {
+        Some(id) => in_period
+            .and_then(|ps| ps.rotations.get(id))
+            .or_else(|| any_time.get(id)),
+        None => in_period
+            .and_then(|ps| ps.empty_rotation.as_ref())
             .or(any_time_empty),
     };
     chosen
@@ -448,7 +477,7 @@ mod tests {
                 "evening".into(),
                 PeriodScenes {
                     scenes: [("alex".into(), "warm".into())].into(),
-                    empty: None,
+                    ..Default::default()
                 },
             ),
             (
@@ -456,6 +485,7 @@ mod tests {
                 PeriodScenes {
                     scenes: [("alex".into(), KEEP.into())].into(),
                     empty: Some(KEEP.into()),
+                    ..Default::default()
                 },
             ),
         ]
@@ -468,6 +498,38 @@ mod tests {
         assert_eq!(s(Some("night"), Some("alex")), None, "keep runs nothing");
         assert_eq!(s(Some("night"), None), None);
         assert_eq!(s(Some("evening"), Some("sam")), None);
+    }
+
+    #[test]
+    fn a_rooms_rotation_is_chosen_like_its_scene_and_apart_from_it() {
+        let any: BTreeMap<String, String> = [("alex".into(), "jazz".into())].into();
+        let empty = "radio".to_string();
+        let by: BTreeMap<String, PeriodScenes> = [(
+            "evening".into(),
+            PeriodScenes {
+                // A scene for the evening but no rotation: the any-time one plays.
+                scenes: [("alex".into(), "warm".into())].into(),
+                rotations: [("sam".into(), "news".into())].into(),
+                empty_rotation: Some(KEEP.into()),
+                ..Default::default()
+            },
+        )]
+        .into();
+        let r = |p: Option<&str>, w: Option<&str>| rotation_for(&any, Some(&empty), &by, p, w);
+        assert_eq!(r(Some("evening"), Some("alex")), Some("jazz"));
+        assert_eq!(r(Some("evening"), Some("sam")), Some("news"));
+        assert_eq!(r(None, Some("sam")), None);
+        assert_eq!(r(None, None), Some("radio"));
+        assert_eq!(r(Some("evening"), None), None, "keep plays nothing");
+        let none = BTreeMap::new();
+        assert_eq!(
+            rotation_for(&none, None, &none_by(), None, Some("alex")),
+            None
+        );
+    }
+
+    fn none_by() -> BTreeMap<String, PeriodScenes> {
+        BTreeMap::new()
     }
 
     #[test]

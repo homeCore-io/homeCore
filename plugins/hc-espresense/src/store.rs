@@ -29,6 +29,13 @@ pub struct RoomSetup {
     /// Activated when the room empties.
     #[serde(default)]
     pub empty_scene: Option<String>,
+    /// Each person's rotation (a homeCore rotation id), played after their
+    /// scene (or alone): music, a playlist, the TV's next pick.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rotations: BTreeMap<String, String>,
+    /// Played when the room empties, after its empty scene.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_rotation: Option<String>,
     /// Scenes follow the room's people. Off: the room only says who is there.
     #[serde(default)]
     pub follow: bool,
@@ -149,8 +156,36 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600, "phones' keys are for this user only");
         }
+        // Rotations beside the scenes survive too.
+        let room = doc.rooms.get_mut("office").unwrap();
+        room.rotations.insert("irk:ab".into(), "r-jazz".into());
+        room.empty_rotation = Some("r-radio".into());
+        store.save(&doc).unwrap();
+        assert_eq!(store.load().unwrap(), doc);
         std::fs::write(store.path(), "not json").unwrap();
         assert!(store.load().is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_setup_saved_before_rotations_loads_as_it_was() {
+        let old = serde_json::json!({
+            "rooms": { "office": {
+                "ranks": ["irk:ab"], "overrides": [], "follow": true,
+                "scenes": { "irk:ab": "s-alex" }, "empty_scene": "s-off",
+                "by_period": { "evening": { "scenes": { "irk:ab": "s-warm" }, "empty": "s-dim" } }
+            } }
+        });
+        let doc: Doc = serde_json::from_value(old).unwrap();
+        let room = &doc.rooms["office"];
+        assert_eq!(room.scenes["irk:ab"], "s-alex");
+        assert_eq!(room.empty_scene.as_deref(), Some("s-off"));
+        assert!(room.rotations.is_empty() && room.empty_rotation.is_none());
+        let ev = &room.by_period["evening"];
+        assert_eq!(ev.empty.as_deref(), Some("s-dim"));
+        assert!(ev.rotations.is_empty() && ev.empty_rotation.is_none());
+        // Saved again, nothing about rotations is written.
+        let saved = serde_json::to_string(&doc).unwrap();
+        assert!(!saved.contains("rotation"), "{saved}");
     }
 }

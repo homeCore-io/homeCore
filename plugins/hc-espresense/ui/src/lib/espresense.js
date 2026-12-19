@@ -63,11 +63,18 @@ export function setupOf(room) {
     overrides: [...(s.overrides ?? [])],
     scenes: { ...(s.scenes ?? {}) },
     empty_scene: s.empty_scene ?? null,
+    rotations: { ...(s.rotations ?? {}) },
+    empty_rotation: s.empty_rotation ?? null,
     follow: !!s.follow,
     by_period: Object.fromEntries(
       Object.entries(s.by_period ?? {}).map(([p, v]) => [
         p,
-        { scenes: { ...(v.scenes ?? {}) }, empty: v.empty ?? null },
+        {
+          scenes: { ...(v.scenes ?? {}) },
+          empty: v.empty ?? null,
+          rotations: { ...(v.rotations ?? {}) },
+          empty_rotation: v.empty_rotation ?? null,
+        },
       ]),
     ),
     on_change: s.on_change ?? "unless_changed",
@@ -86,30 +93,41 @@ export function move(ranks, id, by) {
 
 /** The setup with `id` taken out of the ranking (and its override and scene). */
 export function unrank(setup, id) {
-  const scenes = { ...setup.scenes };
-  delete scenes[id];
+  const without = (m) => {
+    const out = { ...(m ?? {}) };
+    delete out[id];
+    return out;
+  };
   const by_period = Object.fromEntries(
     Object.entries(setup.by_period ?? {}).map(([p, v]) => {
-      const s = { ...v.scenes };
-      delete s[id];
-      return [p, { ...v, scenes: s }];
+      const next = { ...v, scenes: without(v.scenes) };
+      if (v.rotations) next.rotations = without(v.rotations);
+      return [p, next];
     }),
   );
-  return {
+  const out = {
     ...setup,
     ranks: setup.ranks.filter((r) => r !== id),
     overrides: setup.overrides.filter((r) => r !== id),
-    scenes,
+    scenes: without(setup.scenes),
     by_period,
   };
+  if (setup.rotations) out.rotations = without(setup.rotations);
+  return out;
 }
 
 /** The setup to send: scenes that are blank are left out. */
 export function toSend(setup) {
+  const chosen = (m) =>
+    Object.fromEntries(
+      Object.entries(m ?? {}).filter(
+        ([id, v]) => v && setup.ranks.includes(id),
+      ),
+    );
   const scenes = Object.fromEntries(
     Object.entries(setup.scenes).filter(([, v]) => v),
   );
-  return {
+  const out = {
     ranks: setup.ranks,
     overrides: setup.overrides.filter((o) => setup.ranks.includes(o)),
     scenes,
@@ -118,57 +136,102 @@ export function toSend(setup) {
     by_period: Object.fromEntries(
       Object.entries(setup.by_period ?? {})
         .map(([p, v]) => {
-          const scenes = Object.fromEntries(
-            Object.entries(v.scenes ?? {}).filter(
-              ([id, s]) => s && setup.ranks.includes(id),
-            ),
-          );
-          const out = { scenes };
+          const out = { scenes: chosen(v.scenes) };
           if (v.empty) out.empty = v.empty;
+          const rotations = chosen(v.rotations);
+          if (Object.keys(rotations).length) out.rotations = rotations;
+          if (v.empty_rotation) out.empty_rotation = v.empty_rotation;
           return [p, out];
         })
-        .filter(([, v]) => Object.keys(v.scenes).length || v.empty),
+        .filter(
+          ([, v]) =>
+            Object.keys(v.scenes).length ||
+            v.empty ||
+            v.rotations ||
+            v.empty_rotation,
+        ),
     ),
     on_change: setup.on_change ?? "unless_changed",
   };
+  const rotations = chosen(setup.rotations);
+  if (Object.keys(rotations).length) out.rotations = rotations;
+  if (setup.empty_rotation) out.empty_rotation = setup.empty_rotation;
+  return out;
 }
 
 /** A room scene that leaves things as they are. */
 export const KEEP = "keep";
 
+/** Where each kind of choice lives: by person, and for empty. */
+const KINDS = {
+  scene: {
+    any: "scenes",
+    anyEmpty: "empty_scene",
+    by: "scenes",
+    byEmpty: "empty",
+  },
+  rotation: {
+    any: "rotations",
+    anyEmpty: "empty_rotation",
+    by: "rotations",
+    byEmpty: "empty_rotation",
+  },
+};
+
 /**
- * A room's scene choice for `who` (a person's id, or `null` for empty) in
- * `period` (`null`: any time). In a period, `''` means as at any time.
+ * A room's choice for `who` (a person's id, or `null` for empty) in
+ * `period` (`null`: any time): its scene, or with `kind` "rotation" its
+ * rotation. In a period, `''` means as at any time.
  */
-export function cellOf(setup, period, who) {
-  if (!period) return (who ? setup.scenes[who] : setup.empty_scene) ?? "";
+export function cellOf(setup, period, who, kind = "scene") {
+  const k = KINDS[kind];
+  if (!period) return (who ? setup[k.any]?.[who] : setup[k.anyEmpty]) ?? "";
   const p = setup.by_period?.[period];
-  return (who ? p?.scenes?.[who] : p?.empty) ?? "";
+  return (who ? p?.[k.by]?.[who] : p?.[k.byEmpty]) ?? "";
 }
 
 /** The setup with that choice made. */
-export function withCell(setup, period, who, value) {
+export function withCell(setup, period, who, value, kind = "scene") {
+  const k = KINDS[kind];
   if (!period) {
-    if (who) return { ...setup, scenes: { ...setup.scenes, [who]: value } };
-    return { ...setup, empty_scene: value || null };
+    if (who)
+      return { ...setup, [k.any]: { ...(setup[k.any] ?? {}), [who]: value } };
+    return { ...setup, [k.anyEmpty]: value || null };
   }
-  const p = setup.by_period?.[period] ?? { scenes: {}, empty: null };
+  const p = setup.by_period?.[period] ?? {
+    scenes: {},
+    empty: null,
+    rotations: {},
+    empty_rotation: null,
+  };
   const next = who
-    ? { ...p, scenes: { ...p.scenes, [who]: value } }
-    : { ...p, empty: value || null };
+    ? { ...p, [k.by]: { ...(p[k.by] ?? {}), [who]: value } }
+    : { ...p, [k.byEmpty]: value || null };
   return {
     ...setup,
     by_period: { ...(setup.by_period ?? {}), [period]: next },
   };
 }
 
-/** Whether any scene is chosen in the room, at any time or in a period. */
+/**
+ * Whether any scene (or any rotation) is chosen in the room, at any time or
+ * in a period.
+ */
 export function anyScene(setup) {
   const real = (v) => !!v && v !== KEEP;
-  if (real(setup.empty_scene) || Object.values(setup.scenes ?? {}).some(real))
+  if (
+    real(setup.empty_scene) ||
+    real(setup.empty_rotation) ||
+    Object.values(setup.scenes ?? {}).some(real) ||
+    Object.values(setup.rotations ?? {}).some(real)
+  )
     return true;
   return Object.values(setup.by_period ?? {}).some(
-    (p) => real(p.empty) || Object.values(p.scenes ?? {}).some(real),
+    (p) =>
+      real(p.empty) ||
+      real(p.empty_rotation) ||
+      Object.values(p.scenes ?? {}).some(real) ||
+      Object.values(p.rotations ?? {}).some(real),
   );
 }
 
