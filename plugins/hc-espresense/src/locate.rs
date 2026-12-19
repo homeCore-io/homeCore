@@ -44,6 +44,14 @@ pub struct Tuning {
 
 /// Smoothing by default: nodes report about every 2 s, so a median of three.
 pub const SMOOTH_SECS: i64 = 6;
+/// A node quiet for this many of its usual gaps between readings, while
+/// another node hears them, has stopped hearing them.
+const QUIET_GAPS: i32 = 4;
+/// ...and for at least this long.
+const QUIET_MIN_SECS: i64 = 6;
+/// Gaps needed to know a node's usual one.
+const QUIET_LEAST: usize = 4;
+
 /// Readings kept per node for smoothing (up to 60 s of them), at most.
 const KEPT: usize = 64;
 
@@ -175,30 +183,59 @@ impl Locator {
         if t.edge <= Duration::zero() {
             return t.edge;
         }
-        let Some(r) = self.recent.get(room) else {
-            return t.edge;
-        };
+        // Two gaps at least: one alone may be someone sitting, then getting
+        // up to leave.
+        match self.usual_gap(room, 2) {
+            Some(usual) => t.edge.max(usual * 2).min(t.edge * 3).min(t.timeout),
+            None => t.edge,
+        }
+    }
+
+    /// The node's usual (median) gap between readings of it, from at least
+    /// `least` gaps.
+    fn usual_gap(&self, room: &str, least: usize) -> Option<Duration> {
+        let r = self.recent.get(room)?;
         let mut gaps: Vec<Duration> = r
             .iter()
             .zip(r.iter().skip(1))
             .map(|(a, b)| b.0 - a.0)
             .filter(|g| *g > Duration::zero())
             .collect();
-        // Two gaps at least: one alone may be someone sitting, then getting
-        // up to leave.
-        if gaps.len() < 2 {
-            return t.edge;
+        if gaps.len() < least {
+            return None;
         }
         gaps.sort();
-        let usual = gaps[gaps.len() / 2];
-        t.edge.max(usual * 2).min(t.edge * 3).min(t.timeout)
+        Some(gaps[gaps.len() / 2])
+    }
+
+    /// The node stopped reporting it while another node goes on hearing it:
+    /// quiet for `QUIET_GAPS` of its usual gaps (at least `QUIET_MIN_SECS`),
+    /// with a reading from another node since. Walking out of a node's
+    /// reach, its last reading can be anywhere inside it (a phone's distance
+    /// jumps), so the edge rule alone left that reading counting for the
+    /// whole timeout and kept them in the room they had left.
+    pub fn went_quiet(&self, room: &str, now: DateTime<Utc>, t: &Tuning) -> bool {
+        let Some(h) = self.heard.get(room) else {
+            return false;
+        };
+        let Some(usual) = self.usual_gap(room, QUIET_LEAST) else {
+            return false;
+        };
+        let quiet = (usual * QUIET_GAPS)
+            .max(Duration::seconds(QUIET_MIN_SECS))
+            .min(t.timeout);
+        now - h.at > quiet
+            && self
+                .heard
+                .iter()
+                .any(|(r, o)| r != room && o.at > h.at && o.counts(now, t, self.edge_for(r, t)))
     }
 
     /// Whether a room's last reading still counts for choosing a room.
     pub fn counts(&self, room: &str, now: DateTime<Utc>, t: &Tuning) -> bool {
-        self.heard
-            .get(room)
-            .is_some_and(|h| h.counts(now, t, self.edge_for(room, t)))
+        self.heard.get(room).is_some_and(|h| {
+            h.counts(now, t, self.edge_for(room, t)) && !self.went_quiet(room, now, t)
+        })
     }
 
     /// The rooms whose node heard it within `timeout` (`edge` for a reading
@@ -207,7 +244,7 @@ impl Locator {
         let mut v: Vec<(&str, f64)> = self
             .heard
             .iter()
-            .filter(|(r, h)| h.counts(now, t, self.edge_for(r, t)))
+            .filter(|(r, _)| self.counts(r, now, t))
             .map(|(r, h)| (r.as_str(), self.smoothed(r, t).unwrap_or(h.distance)))
             .collect();
         v.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(b.0)));
@@ -521,6 +558,55 @@ mod tests {
             "{rooms:?}"
         );
         assert_eq!(l.edge_for("living_room", &t), Duration::seconds(14));
+    }
+
+    /// John's walk from the bathroom (1 m reach) to the office: the
+    /// bathroom node's last reading was 0.4 m, nowhere near its reach, then
+    /// nothing; the office node goes on hearing him at about 2 m. He was
+    /// kept in the bathroom for the whole 30 s timeout; now he moves once
+    /// the bathroom node has been quiet for 4 of its usual 2 s gaps.
+    #[test]
+    fn a_node_gone_quiet_while_another_hears_them_lets_go() {
+        let t = Tuning {
+            hold: Duration::seconds(2),
+            stay: Duration::seconds(120),
+            ..Tuning::default()
+        };
+        let mut l = Locator::default();
+        // Sitting in the bathroom for 20 s, both nodes reporting every 2 s.
+        for i in 0..10 {
+            l.hear("bathroom", 0.4, Some(1.0), s(2 * i));
+            l.hear("office", 2.6, Some(3.0), s(2 * i + 1));
+            l.decide(s(2 * i + 1), &t);
+        }
+        assert_eq!(l.room.as_deref(), Some("bathroom"));
+        // Walks out at 20 s: the bathroom node goes quiet.
+        let mut moved = None;
+        for at in 20..60 {
+            if at % 2 == 1 {
+                l.hear("office", 2.2, Some(3.0), s(at));
+            }
+            if moved.is_none() && l.decide(s(at), &t).as_deref() == Some("office") {
+                moved = Some(at);
+            }
+        }
+        let at = moved.expect("never moved");
+        assert!(at <= 28, "moved at {at} s");
+    }
+
+    /// Sitting still in a room whose node hears them every 2 s, with one
+    /// reading missed: they stay.
+    #[test]
+    fn one_missed_reading_keeps_them() {
+        let t = Tuning::default();
+        let mut l = Locator::default();
+        for i in 0..10 {
+            if i != 6 {
+                l.hear("office", 1.0, Some(3.0), s(2 * i));
+            }
+            l.hear("bedroom", 2.6, Some(3.0), s(2 * i + 1));
+            assert_eq!(l.decide(s(2 * i + 1), &t).as_deref(), Some("office"));
+        }
     }
 
     #[test]

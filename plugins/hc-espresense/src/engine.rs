@@ -875,6 +875,11 @@ impl Engine {
         let unheard = before
             .as_deref()
             .is_some_and(|r| !p.locator.counts(r, now, &tuning));
+        let quiet_secs = before
+            .as_deref()
+            .and_then(|r| p.locator.heard.get(r))
+            .map(|h| (now - h.at).num_seconds())
+            .unwrap_or_default();
         // Their room's last reading, if it was at the edge of its node's reach
         // and has stopped counting for that reason alone.
         let left_reach = before
@@ -902,9 +907,8 @@ impl Engine {
                 ),
                 (Some(r), _) if before.is_none() => format!("the {r} node heard them nearest"),
                 (Some(_), _) if unheard => format!(
-                    "the {} node stopped hearing them (nothing for {} s) and another node hears them",
+                    "the {} node stopped hearing them (nothing for {quiet_secs} s) and another node hears them",
                     before.as_deref().unwrap_or("room"),
-                    tuning.timeout.num_seconds()
                 ),
                 _ => format!(
                     "another node has read nearer by {} m or more, over {} s",

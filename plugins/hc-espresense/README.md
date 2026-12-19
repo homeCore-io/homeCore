@@ -68,6 +68,12 @@ gap instead, up to three times `edge_timeout_secs`, so someone sitting still
 near its reach isn't dropped between two readings. Someone no other node
 hears still stays for `stay_secs`, as above.
 
+Walking out of a node's reach, its last reading can be anywhere inside it
+(a phone's distance jumps), so the edge rule doesn't always see them go. A
+node that usually reports someone every couple of seconds and then goes
+quiet for four of those gaps (6 s at least), while another node still hears
+them, has stopped hearing them: they move at once, not after `timeout_secs`.
+
 A node is remembered once heard. One unplugged while homeCore restarts
 leaves nothing on the broker to say it exists; it is kept and shown offline
 until it comes back, or until it is forgotten on the plugin page.
