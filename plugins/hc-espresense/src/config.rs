@@ -50,6 +50,19 @@ pub fn config_descriptor() -> serde_json::Value {
                         ),
                 )
                 .field(
+                    Field::duration("espresense.edge_timeout_secs")
+                        .label("Left a node's reach after")
+                        .unit("secs")
+                        .default(5)
+                        .min(0)
+                        .help(
+                            "A node stops reporting someone beyond its reach. When its last reading was \
+                             near that reach, they walked out of it: it counts this long, not the full \
+                             time above, so the room they walk into takes them sooner. 0 treats it \
+                             like any other reading.",
+                        ),
+                )
+                .field(
                     Field::duration("espresense.away_secs")
                         .label("Away after")
                         .unit("secs")
@@ -218,6 +231,10 @@ pub struct Settings {
     /// Another room's node must be nearer by this much to move someone.
     #[serde(default = "default_margin")]
     pub switch_margin_m: f64,
+    /// A last reading near a node's reach counts this long, not the
+    /// timeout: they walked out of it. 0: like any other reading.
+    #[serde(default = "default_edge")]
+    pub edge_timeout_secs: u64,
     /// And stay nearer for this long.
     #[serde(default = "default_hold")]
     pub switch_hold_secs: u64,
@@ -234,6 +251,7 @@ impl Default for Settings {
             away_secs: default_away(),
             switch_margin_m: default_margin(),
             switch_hold_secs: default_hold(),
+            edge_timeout_secs: default_edge(),
             distance_step_m: default_step(),
         }
     }
@@ -254,6 +272,9 @@ fn default_margin() -> f64 {
 fn default_hold() -> u64 {
     5
 }
+fn default_edge() -> u64 {
+    5
+}
 fn default_step() -> f64 {
     0.5
 }
@@ -267,6 +288,7 @@ impl Settings {
             away: Duration::seconds(self.away_secs.max(30).max(self.timeout_secs) as i64),
             margin_m: self.switch_margin_m.max(0.0),
             hold: Duration::seconds(self.switch_hold_secs as i64),
+            edge: Duration::seconds(self.edge_timeout_secs as i64),
         }
     }
 

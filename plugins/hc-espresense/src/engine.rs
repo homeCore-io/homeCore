@@ -453,8 +453,15 @@ impl Engine {
                     self.publish_node(&room).await;
                 }
                 if self.is_tracked(&id) {
+                    // Its reach now: a reading near it that isn't followed by
+                    // another means they walked out of it.
+                    let reach = self
+                        .nodes
+                        .get(&room)
+                        .and_then(|n| n.settings.get("max_distance_m"))
+                        .and_then(Value::as_f64);
                     let p = self.person_entry(&id);
-                    p.locator.hear(&room, sighting.distance, now);
+                    p.locator.hear(&room, sighting.distance, reach, now);
                     p.signal
                         .insert(room.clone(), (sighting.rssi, sighting.rssi_at_1m, now));
                     if let Some(rssi) = sighting.rssi {
@@ -787,10 +794,24 @@ impl Engine {
             return;
         };
         let before = p.locator.room.clone();
+        // Their room's last reading, if it was at the edge of its node's reach
+        // and has stopped counting for that reason alone.
+        let left_reach = before
+            .as_deref()
+            .and_then(|r| p.locator.heard.get(r))
+            .filter(|h| h.at_edge() && !h.counts(now, &tuning) && now - h.at <= tuning.timeout)
+            .copied();
         let after = p.locator.decide(now, &tuning);
         if before != after {
             p.moves.push(now);
             let why = match (&after, p.locator.last_seen()) {
+                (Some(_), _) if let Some(h) = left_reach => format!(
+                    "the {} node's last reading ({:.1} m of its {:.1} m reach) is {} s old, so they left its reach",
+                    before.as_deref().unwrap_or("room"),
+                    h.distance,
+                    h.reach.unwrap_or(0.0),
+                    (now - h.at).num_seconds()
+                ),
                 (None, Some(at)) => format!(
                     "no node has heard them for {} s (out of a room after {} s, kept {} s more)",
                     (now - at).num_seconds(),
@@ -2476,6 +2497,7 @@ impl Engine {
                 "away_secs": self.tuning.away.num_seconds(),
                 "switch_margin_m": self.tuning.margin_m,
                 "switch_hold_secs": self.tuning.hold.num_seconds(),
+                "edge_timeout_secs": self.tuning.edge.num_seconds(),
             },
             "people": people,
             "nodes": nodes,
@@ -2598,6 +2620,7 @@ impl Engine {
                 "away_secs": self.tuning.away.num_seconds(),
                 "switch_margin_m": self.tuning.margin_m,
                 "switch_hold_secs": self.tuning.hold.num_seconds(),
+                "edge_timeout_secs": self.tuning.edge.num_seconds(),
             },
         })
     }
