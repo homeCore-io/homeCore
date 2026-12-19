@@ -2319,12 +2319,20 @@ mod worker_tests {
             )
             .await;
         }
+        // From the first press on: a regular poll can land before the burst
+        // on a slow machine, which is no poll in the middle of it.
+        let from_burst = |all: Vec<String>| -> Vec<String> {
+            let first = all.iter().position(|p| p.starts_with("/keypress/"));
+            first.map(|i| all[i..].to_vec()).unwrap_or_default()
+        };
         until("the re-poll", || async {
-            paths(&log).iter().any(|p| p == "/query/device-info")
+            from_burst(paths(&log))
+                .iter()
+                .any(|p| p == "/query/device-info")
         })
         .await;
         tokio::time::sleep(POST_COMMAND_SETTLE).await;
-        let seen = paths(&log);
+        let seen = from_burst(paths(&log));
         let keys: Vec<&String> = seen
             .iter()
             .filter(|p| p.starts_with("/keypress/"))
