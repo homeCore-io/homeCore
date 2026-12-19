@@ -8,6 +8,9 @@ import {
   cellOf,
   dayWords,
   dayPlan,
+  initials,
+  nearness,
+  personColor,
   periodColor,
   startMinute,
   periodId,
@@ -632,5 +635,26 @@ describe("the day's plan", () => {
     expect(periodColor("Bedtime")).toBe("#9a94e8");
     expect(periodColor("Weekday nights")).toBe("#86a2ec");
     expect(periodColor("Movie", 0)).not.toBe(periodColor("Movie", 1));
+  });
+});
+
+describe("avatars and bars", () => {
+  it("initials", () => {
+    expect(initials("John iPhone")).toBe("J");
+    expect(initials("Mary Jane")).toBe("MJ");
+    expect(initials("erin")).toBe("E");
+    expect(initials("iPhone")).toBe("I");
+    expect(initials("Alex’s phone")).toBe("A");
+    expect(initials("")).toBe("?");
+  });
+  it("a person's colour stays theirs", () => {
+    expect(personColor("irk:abc")).toBe(personColor("irk:abc"));
+    expect(personColor("irk:abc")).toMatch(/^#/);
+  });
+  it("nearness", () => {
+    expect(nearness(0)).toBe(1);
+    expect(nearness(3)).toBe(0.5);
+    expect(nearness(9)).toBe(0);
+    expect(nearness(null)).toBe(0);
   });
 });

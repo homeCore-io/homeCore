@@ -723,3 +723,34 @@ export function roomsMatching(rooms, filter, nameOf) {
       r.present.some((p) => nameOf(p.id).toLowerCase().includes(q)),
   );
 }
+
+const DEVICE_WORDS = /^(i?phone|ipad|watch|pixel|galaxy|tag|airtag|tile|tablet|band|android)$/i;
+
+/** A name's initials for an avatar: "John iPhone" → "JI", "erin" → "ER". */
+export function initials(name) {
+  const words = String(name ?? "")
+    .trim()
+    .split(/[\s_-]+/)
+    .filter(Boolean);
+  // A device word says nothing of whose it is: "John iPhone" is J.
+  const own = words.filter((w) => !DEVICE_WORDS.test(w));
+  if (own.length && own.length < words.length) words.splice(0, words.length, ...own);
+  if (!words.length) return "?";
+  if (words.length === 1) return words[0][0].toUpperCase();
+  return (words[0][0] + words[1][0]).toUpperCase();
+}
+
+const PEOPLE = ["#5aa9e6", "#f28f6b", "#8bd17c", "#c38ce0", "#f2c14e", "#5fc9b8", "#e57fa8", "#9aa5ff"];
+
+/** A colour of a person's own, the same on every visit: from their id. */
+export function personColor(id) {
+  let h = 0;
+  for (const c of String(id ?? "")) h = (h * 31 + c.codePointAt(0)) >>> 0;
+  return PEOPLE[h % PEOPLE.length];
+}
+
+/** How near, 0 to 1, for a bar: 1 at the node, 0 at `far` metres or more. */
+export function nearness(m, far = 6) {
+  if (m == null || !Number.isFinite(Number(m))) return 0;
+  return Math.max(0, Math.min(1, 1 - Number(m) / far));
+}
