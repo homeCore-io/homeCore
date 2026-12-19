@@ -267,6 +267,77 @@ export function periodWords(
   return parts.join(" · ");
 }
 
+/** Minutes after midnight a start falls at, given today's `sun` ({rise, set}
+ *  as `HH:MM`); null for a sun start while the sun isn't known. */
+export function startMinute(start, sun) {
+  const hm = (t) => {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(t ?? "");
+    return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+  };
+  if (start.at === "clock") return hm(start.time);
+  const base = hm(start.event === "sunrise" ? sun?.rise : sun?.set);
+  if (base == null) return null;
+  const m = base + Math.round(Number(start.offset_min) || 0);
+  return Math.min(1439, Math.max(0, m));
+}
+
+/** One day's times of day by the clock, as segments of minutes
+ *  `[{ id, from, to }]` covering 0 to 1440. Each lasts until the next start,
+ *  across midnight and the week; at the same minute the first listed wins.
+ *  `weekday` is 0 Monday to 6 Sunday. Times that only follow a mode aren't on
+ *  the clock, so they aren't shown. Other days' sun starts use today's sun. */
+export function dayPlan(periods, weekday, sun) {
+  const events = [];
+  periods.forEach((p, order) => {
+    for (const st of p.starts ?? []) {
+      const m = startMinute(st, sun);
+      if (m == null) continue;
+      for (let back = 7; back >= 0; back--) {
+        const day = (weekday - back + 7) % 7;
+        if ((st.days ?? []).includes(day))
+          events.push({ id: p.id, at: m - back * 1440, order });
+      }
+    }
+  });
+  events.sort((a, b) => a.at - b.at || a.order - b.order);
+  const starts = events.filter((e, i) => i === 0 || events[i - 1].at !== e.at);
+  const before = starts.filter((e) => e.at <= 0).at(-1);
+  const today = starts.filter((e) => e.at > 0);
+  const out = [];
+  const push = (id, from) => {
+    if (out.length && out.at(-1).id === id) return;
+    if (out.length) out.at(-1).to = from;
+    out.push({ id, from, to: 1440 });
+  };
+  if (before) push(before.id, 0);
+  else if (today.length) push(null, 0);
+  for (const e of today) push(e.id, e.at);
+  return out;
+}
+
+const HUES = [
+  [/morn|dawn|wake|sunrise/i, "#f2b25c"],
+  [/after/i, "#d9a24a"],
+  [/even|dusk|sunset|dinner/i, "#e07a5f"],
+  [/bed|sleep|late/i, "#9a94e8"],
+  [/night|dark/i, "#86a2ec"],
+  [/day|noon|work/i, "#e6cf62"],
+];
+const MORE = ["#5fb3a1", "#c77dba", "#8fbf5a", "#5aa9d6", "#d68a5a"];
+
+/** A colour for a time of day: by its name when it says (morning, evening,
+ *  night), else by its place in the list. */
+export function periodColor(name, i = 0) {
+  for (const [re, c] of HUES) if (re.test(name ?? "")) return c;
+  return MORE[i % MORE.length];
+}
+
+/** Minutes after midnight as `HH:MM`. */
+export function minuteTime(m) {
+  const h = Math.floor(m / 60) % 24;
+  return `${String(h).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+}
+
 /** A period id from its name, not one of `taken`. */
 export function periodId(name, taken) {
   const base = (

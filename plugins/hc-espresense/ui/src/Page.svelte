@@ -9,7 +9,7 @@
 	import { untrack } from 'svelte';
 	// The app's own time picker, in an app that has one (v0.1.113 on); else the browser's.
 	const appPicker = typeof customElements !== 'undefined' && !!customElements.get('hc-time-input');
-	import { DAYS, KEEP, STARTER_PERIODS, anyScene, cellOf, dayWords, periodId, periodWords, periodsProblem, withCell, adopt, ago, bySection, calibrationFrom, calibrationNote, distance, failed, loginUser, move, nodeAfter, roomsMatching, rulesWords, sceneList, settingsChanges, settingsDraft, settingsDrift, setupOf, signalsFor, toSend, unrank, uptime, appliesNow, calibrationOk } from './lib/espresense.js';
+	import { DAYS, KEEP, STARTER_PERIODS, anyScene, atWords, cellOf, dayPlan, dayWords, minuteTime, periodColor, periodId, periodsProblem, withCell, adopt, ago, bySection, calibrationFrom, calibrationNote, distance, failed, loginUser, move, nodeAfter, roomsMatching, rulesWords, sceneList, settingsChanges, settingsDraft, settingsDrift, setupOf, signalsFor, toSend, unrank, uptime, appliesNow, calibrationOk } from './lib/espresense.js';
 
 	let { host: hc } = $props();
 	// A time of day in the person's clock (6:30 PM or 18:30), in an app that says which.
@@ -107,11 +107,19 @@
 
 	const periods = $derived(status?.periods ?? []);
 	const periodName = (id) => periods.find((p) => p.id === id)?.name ?? id;
+	// Today, Monday 0, and the minute of the day, for the timeline.
+	const weekday = $derived((new Date(now).getDay() + 6) % 7);
+	const nowMinute = $derived(new Date(now).getHours() * 60 + new Date(now).getMinutes());
+	const hourText = (h) => timeText(minuteTime(h * 60)).replace(':00', '');
 	// The times of day being edited, or null.
 	let periodsDraft = $state(null);
 	const periodsIssue = $derived(periodsDraft ? periodsProblem(periodsDraft) : '');
 	function editPeriods(start) {
-		periodsDraft = $state.snapshot(start ?? periods).map((p) => ({ ...p, mode: p.mode ?? '' }));
+		periodsDraft = $state.snapshot(start ?? periods).map((p) => ({
+			...p,
+			mode: p.mode ?? '',
+			starts: p.starts.map((st) => (st.at === 'sun' ? { ...st, before: Number(st.offset_min) < 0 } : st))
+		}));
 	}
 	function addPeriod() {
 		const taken = periodsDraft.map((p) => p.id);
@@ -135,6 +143,7 @@
 			start.at = 'sun';
 			start.event = start.event ?? 'sunset';
 			start.offset_min = start.offset_min ?? 0;
+			start.before = Number(start.offset_min) < 0;
 		}
 	}
 	async function savePeriods() {
@@ -673,6 +682,44 @@
 			{/if}
 		</section>
 
+		{#snippet sunIcon()}
+			<svg class="sun" viewBox="0 0 16 16" aria-hidden="true"
+				><circle cx="8" cy="8" r="3" /><path d="M8 1.5v1.8M8 12.7v1.8M1.5 8h1.8M12.7 8h1.8M3.4 3.4l1.3 1.3M11.3 11.3l1.3 1.3M3.4 12.6l1.3-1.3M11.3 4.7l1.3-1.3" /></svg
+			>
+		{/snippet}
+		{#snippet timeline(list, live)}
+			{@const plan = dayPlan(list, weekday, status?.sun)}
+			{#if plan.length}
+				<div
+					class="tl"
+					role="img"
+					aria-label={`Today: ${plan.map((g) => `${list.find((p) => p.id === g.id)?.name || 'none'} from ${timeText(minuteTime(g.from))}`).join(', ')}`}
+				>
+					<div class="tl-bar">
+						{#each plan as g (g.from)}
+							{@const i = list.findIndex((p) => p.id === g.id)}
+							{@const name = list[i]?.name || ''}
+							<span
+								class="tl-seg"
+								class:none={i < 0}
+								class:now={live && nowMinute >= g.from && nowMinute < g.to}
+								style:left={`${(g.from / 1440) * 100}%`}
+								style:width={`${((g.to - g.from) / 1440) * 100}%`}
+								style:--tod={i < 0 ? 'transparent' : periodColor(name, i)}
+								title={`${name || 'None'}: ${timeText(minuteTime(g.from))} to ${timeText(minuteTime(g.to))}`}
+							>
+								{#if g.to - g.from >= 100}<span class="tl-label">{name}</span>{/if}
+							</span>
+						{/each}
+						{#if live}<span class="tl-now" style:left={`${(nowMinute / 1440) * 100}%`}></span>{/if}
+					</div>
+					<div class="tl-ticks" aria-hidden="true">
+						{#each [0, 6, 12, 18, 24] as h (h)}<span style:left={`${(h / 24) * 100}%`}>{hourText(h)}</span>{/each}
+					</div>
+				</div>
+			{/if}
+		{/snippet}
+
 		<!-- Times of day -->
 		<section>
 			<div class="hc-row between">
@@ -685,12 +732,24 @@
 				{#if !periods.length}
 					<p class="hc-quiet">Rooms use the same scenes at any hour. Set up times of day (morning, evening, night) to give each its own scenes.</p>
 				{:else}
+					{@render timeline(periods, true)}
 					<ul class="periods">
-						{#each periods as p (p.id)}
-							<li class:now={status.period === p.id}>
-								<strong>{p.name}</strong>
-								{#if status.period === p.id}<span class="hc-tag good">Now</span>{/if}
-								<span class="hc-quiet small">{periodWords(p, modeName, timeText)}</span>
+						{#each periods as p, i (p.id)}
+							<li class:now={status.period === p.id} style:--tod={periodColor(p.name, i)}>
+								<span class="swatch" aria-hidden="true"></span>
+								<span class="tod-name">
+									<strong>{p.name}</strong>
+									{#if status.period === p.id}<span class="hc-tag good">Now</span>{/if}
+								</span>
+								<span class="tod-starts">
+									{#each p.starts as st, k (k)}
+										<span class="tod-start">
+											<span class="hc-quiet">{dayWords(st.days)}</span>
+											<span class="tod-at">{#if st.at === 'sun'}{@render sunIcon()}{/if}{atWords(st, timeText)}</span>
+										</span>
+									{/each}
+									{#if p.mode}<span class="tod-start mode"><span class="hc-quiet">While</span> <span class="tod-at">{modeName(p.mode)}</span> <span class="hc-quiet">is on</span></span>{/if}
+								</span>
 							</li>
 						{/each}
 					</ul>
@@ -708,52 +767,82 @@
 							<button class="hc-pill" onclick={() => editPeriods(STARTER_PERIODS)}>Start with Morning, Day, Evening and Night</button>
 						</p>
 					{/if}
+					{#if periodsDraft.length}
+						{@render timeline(periodsDraft, false)}
+						<p class="hc-quiet small">
+							Each time of day lasts until the next one starts, across midnight and the week. Starts can differ by day: a later morning at
+							weekends, say. A time that follows a mode takes over while the mode is on, whatever the clock says; the first in the list wins if
+							several are on.
+						</p>
+					{/if}
 					{#each periodsDraft as p, i (i)}
-						<div class="hc-card period">
-							<div class="hc-row between wrap">
-								<label class="hc-field">
-									<span class="hc-label">Name</span>
-									<input type="text" maxlength="40" bind:value={p.name} placeholder="Morning" />
-								</label>
-								<span class="hc-row">
-									<button class="hc-pill" disabled={i === 0} onclick={() => movePeriod(i, -1)} aria-label={`Move ${p.name || 'this time of day'} up`}>↑</button>
-									<button class="hc-pill" disabled={i === periodsDraft.length - 1} onclick={() => movePeriod(i, 1)} aria-label={`Move ${p.name || 'this time of day'} down`}>↓</button>
-									<button class="hc-pill" aria-label={`Remove ${p.name || 'this time of day'}`} onclick={() => (periodsDraft = periodsDraft.filter((_, j) => j !== i))}>Remove</button>
+						{@const label = p.name || 'this time of day'}
+						<div class="hc-card period" style:--tod={periodColor(p.name, i)}>
+							<div class="period-head">
+								<span class="swatch" aria-hidden="true"></span>
+								<input class="period-name" type="text" maxlength="40" bind:value={p.name} placeholder="Name, like Morning" aria-label="Name" />
+								<span class="period-tools">
+									<button class="icon" disabled={i === 0} onclick={() => movePeriod(i, -1)} aria-label={`Move ${label} up`} title="Move up">↑</button>
+									<button class="icon" disabled={i === periodsDraft.length - 1} onclick={() => movePeriod(i, 1)} aria-label={`Move ${label} down`} title="Move down">↓</button>
+									<button class="icon remove" aria-label={`Remove ${label}`} title="Remove" onclick={() => (periodsDraft = periodsDraft.filter((_, j) => j !== i))}>✕</button>
 								</span>
 							</div>
-							{#each p.starts as st, k (k)}
-								<div class="hc-row wrap start">
-									<span class="days" role="group" aria-label="Days">
-										{#each DAYS as d, n (d)}
-											<button class="hc-pill day" class:on={st.days.includes(n)} aria-pressed={st.days.includes(n)} onclick={() => toggleDay(st, n)}>{d}</button>
-										{/each}
-									</span>
-									<select aria-label="Starts by" value={st.at} onchange={(e) => startKind(st, e.currentTarget.value)}>
-										<option value="clock">Start time</option>
-										<option value="sun">By the sun</option>
-									</select>
-									{#if st.at === 'clock'}
-										{#if appPicker}
-											<hc-time-input value={st.time} label="Time" step="5" onchange={(e) => (st.time = e.currentTarget.value)}></hc-time-input>
-										{:else}
-											<input type="time" aria-label="Time" bind:value={st.time} />
-										{/if}
-									{:else}
-										<input class="mins" type="number" min="-240" max="240" step="5" aria-label="Minutes" bind:value={st.offset_min} />
-										<span class="small">min from</span>
-										<select aria-label="Sun" bind:value={st.event}>
-											<option value="sunrise">sunrise</option>
-											<option value="sunset">sunset</option>
-										</select>
-									{/if}
-									<span class="hc-quiet small">{dayWords(st.days)}</span>
-									<button class="hc-pill" onclick={() => (p.starts = p.starts.filter((_, j) => j !== k))}>Remove</button>
-								</div>
-							{/each}
-							<div class="hc-row wrap">
-								<button class="hc-pill" onclick={() => (p.starts = [...p.starts, { days: [5, 6], at: 'clock', time: '08:00' }])}>Add a start</button>
-								<label class="hc-field">
-									<span class="hc-label">Or while a mode is on</span>
+							<div class="starts">
+								<span class="hc-label">Starts</span>
+								{#each p.starts as st, k (k)}
+									<div class="start">
+										<span class="days" role="group" aria-label={`Days: ${dayWords(st.days) || 'none'}`}>
+											{#each DAYS as d, n (d)}
+												<button class="day" class:on={st.days.includes(n)} aria-pressed={st.days.includes(n)} aria-label={d} onclick={() => toggleDay(st, n)}>{d.slice(0, 2)}</button>
+											{/each}
+										</span>
+										<span class="seg" role="group" aria-label="Starts by">
+											<button class:on={st.at === 'clock'} aria-pressed={st.at === 'clock'} onclick={() => startKind(st, 'clock')}>At a time</button>
+											<button class:on={st.at === 'sun'} aria-pressed={st.at === 'sun'} onclick={() => startKind(st, 'sun')}>{@render sunIcon()}By the sun</button>
+										</span>
+										<span class="when">
+											{#if st.at === 'clock'}
+												{#if appPicker}
+													<hc-time-input value={st.time} label="Time" step="5" onchange={(e) => (st.time = e.currentTarget.value)}></hc-time-input>
+												{:else}
+													<input type="time" aria-label="Time" bind:value={st.time} />
+												{/if}
+											{:else}
+												<input
+													class="mins"
+													type="number"
+													min="0"
+													max="240"
+													step="5"
+													aria-label="Minutes"
+													value={Math.abs(Number(st.offset_min) || 0)}
+													oninput={(e) => (st.offset_min = (st.before ? -1 : 1) * Math.abs(Number(e.currentTarget.value) || 0))}
+												/>
+												<select
+													aria-label="Before or after"
+													value={st.before ? 'before' : 'after'}
+													onchange={(e) => {
+														st.before = e.currentTarget.value === 'before';
+														st.offset_min = (st.before ? -1 : 1) * Math.abs(Number(st.offset_min) || 0);
+													}}
+												>
+													<option value="before">min before</option>
+													<option value="after">min after</option>
+												</select>
+												<select aria-label="Sun" bind:value={st.event}>
+													<option value="sunrise">sunrise</option>
+													<option value="sunset">sunset</option>
+												</select>
+											{/if}
+										</span>
+										<button class="icon remove" aria-label={`Remove this start of ${label}`} title="Remove this start" onclick={() => (p.starts = p.starts.filter((_, j) => j !== k))}>✕</button>
+									</div>
+								{/each}
+							</div>
+							<div class="period-mode">
+								<button class="add" onclick={() => (p.starts = [...p.starts, { days: [5, 6], at: 'clock', time: '08:00' }])}>+ Add a start</button>
+								<label class="mode-pick">
+									<span class="hc-quiet small">Or while a mode is on</span>
 									<select bind:value={p.mode}>
 										<option value="">No mode</option>
 										{#if p.mode && !modes.some((m) => m.id === p.mode)}<option value={p.mode}>{p.mode}</option>{/if}
@@ -764,15 +853,11 @@
 							</div>
 						</div>
 					{/each}
-					<p class="hc-quiet small">
-						Each time of day lasts until the next one starts, across midnight and the week. Starts can differ by day: a later morning at weekends,
-						say. A time that follows a mode takes over while the mode is on, whatever the clock says; the first in the list wins if several are on.
-					</p>
+					<button class="add big" onclick={addPeriod}>+ Add a time of day</button>
 					{#if periodsIssue}<p class="warn small">{periodsIssue}</p>{/if}
-					<div class="hc-row">
-						<button class="hc-pill" onclick={addPeriod}>Add a time of day</button>
-						<button class="hc-pill go" disabled={busy === 'periods' || !!periodsIssue} onclick={savePeriods}>Save</button>
+					<div class="hc-row end">
 						<button class="hc-pill" onclick={() => (periodsDraft = null)}>Cancel</button>
+						<button class="hc-pill go" disabled={busy === 'periods' || !!periodsIssue} onclick={savePeriods}>Save</button>
 					</div>
 				</div>
 			{/if}
@@ -1292,46 +1377,289 @@
 		display: grid;
 		gap: 0.3rem;
 	}
+	/* Times of day: a timeline of today, then each with its starts. */
+	.tl {
+		margin: 0.25rem 0 1rem;
+	}
+	.tl-bar {
+		position: relative;
+		height: 2.1rem;
+		border-radius: 10px;
+		overflow: hidden;
+		background: color-mix(in srgb, var(--ink) 6%, transparent);
+		border: 1px solid var(--line);
+	}
+	.tl-seg {
+		position: absolute;
+		top: 0;
+		bottom: 0;
+		display: flex;
+		align-items: center;
+		padding: 0 0.5rem;
+		overflow: hidden;
+		background: color-mix(in srgb, var(--tod) 78%, var(--surface));
+		border-right: 1px solid color-mix(in srgb, var(--surface) 70%, transparent);
+	}
+	.tl-seg.none {
+		background: transparent;
+	}
+	.tl-label {
+		font-size: 0.78rem;
+		font-weight: 600;
+		color: #15171c;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+	.tl-now {
+		position: absolute;
+		top: 0;
+		bottom: 0;
+		width: 2px;
+		margin-left: -1px;
+		background: #15171c;
+	}
+	.tl-now::before {
+		content: '';
+		position: absolute;
+		top: -1px;
+		left: -3px;
+		width: 8px;
+		height: 8px;
+		border-radius: 50%;
+		background: #15171c;
+	}
+	.tl-ticks {
+		position: relative;
+		height: 1.1rem;
+		margin-top: 0.25rem;
+		font-size: 0.72rem;
+		color: var(--ink-muted);
+	}
+	.tl-ticks span {
+		position: absolute;
+		transform: translateX(-50%);
+		white-space: nowrap;
+	}
+	.tl-ticks span:first-child {
+		transform: none;
+	}
+	.tl-ticks span:last-child {
+		transform: translateX(-100%);
+	}
+	.swatch {
+		flex: none;
+		width: 0.7rem;
+		height: 0.7rem;
+		border-radius: 50%;
+		background: var(--tod);
+	}
 	ul.periods {
 		list-style: none;
 		margin: 0;
 		padding: 0;
 		display: grid;
-		gap: 0.35rem;
+		border-top: 1px solid var(--line);
 	}
 	ul.periods li {
-		display: flex;
-		gap: 0.6rem;
-		align-items: baseline;
-		flex-wrap: wrap;
+		display: grid;
+		grid-template-columns: auto minmax(8rem, 12rem) 1fr;
+		gap: 0.75rem;
+		align-items: center;
+		padding: 0.6rem 0.5rem;
+		border-bottom: 1px solid var(--line);
 	}
+	ul.periods li.now {
+		background: color-mix(in srgb, var(--tod) 10%, transparent);
+	}
+	.tod-name {
+		display: flex;
+		gap: 0.5rem;
+		align-items: center;
+	}
+	.tod-starts {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.4rem;
+	}
+	.tod-start {
+		display: inline-flex;
+		gap: 0.4rem;
+		align-items: center;
+		padding: 0.2rem 0.6rem;
+		border-radius: 999px;
+		border: 1px solid var(--line);
+		font-size: 0.85rem;
+		white-space: nowrap;
+	}
+	.tod-start.mode {
+		border-style: dashed;
+		gap: 0.25rem;
+	}
+	.tod-at {
+		display: inline-flex;
+		gap: 0.25rem;
+		align-items: center;
+		font-weight: 600;
+		font-variant-numeric: tabular-nums;
+	}
+	svg.sun {
+		width: 0.95rem;
+		height: 0.95rem;
+		fill: none;
+		stroke: currentColor;
+		stroke-width: 1.4;
+		stroke-linecap: round;
+		vertical-align: -0.15rem;
+	}
+	/* The editor. */
 	.periods-edit {
 		display: grid;
 		gap: 0.75rem;
 	}
 	.period {
 		display: grid;
-		gap: 0.5rem;
+		gap: 0.75rem;
+		border-left: 4px solid var(--tod);
+	}
+	.period-head {
+		display: flex;
+		gap: 0.6rem;
+		align-items: center;
+	}
+	.period-head .swatch {
+		display: none;
+	}
+	input.period-name {
+		flex: 1;
+		min-width: 0;
+		max-width: 22rem;
+		font-size: 1.05rem;
+		font-weight: 600;
+	}
+	.period-tools {
+		margin-left: auto;
+		display: inline-flex;
+		gap: 0.25rem;
+	}
+	button.icon {
+		width: 2rem;
+		height: 2rem;
+		border-radius: 8px;
+		border: 1px solid transparent;
+		background: transparent;
+		color: var(--ink-muted);
+	}
+	button.icon:hover:not(:disabled) {
+		border-color: var(--line);
+		color: var(--ink);
+	}
+	button.icon.remove:hover:not(:disabled) {
+		color: var(--alert);
+	}
+	button.icon:disabled {
+		opacity: 0.3;
+		cursor: default;
+	}
+	.starts {
+		display: grid;
+		gap: 0.4rem;
 	}
 	.start {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.5rem 0.75rem;
+		align-items: center;
+		padding: 0.5rem 0.6rem;
+		border-radius: 10px;
+		background: color-mix(in srgb, var(--ink) 4%, transparent);
+	}
+	.start > button.icon {
+		margin-left: auto;
+	}
+	.days,
+	.seg {
+		display: inline-flex;
+		border: 1px solid var(--line);
+		border-radius: 9px;
+		overflow: hidden;
+	}
+	.days button,
+	.seg button {
+		border: 0;
+		background: var(--surface);
+		color: var(--ink-muted);
+		padding: 0.35rem 0.55rem;
+		font-size: 0.85rem;
+		display: inline-flex;
+		gap: 0.3rem;
+		align-items: center;
+	}
+	.days button + button,
+	.seg button + button {
+		border-left: 1px solid var(--line);
+	}
+	.days button {
+		min-width: 2.3rem;
+		justify-content: center;
+	}
+	.days button.on,
+	.seg button.on {
+		background: color-mix(in srgb, var(--accent) 22%, var(--surface));
+		color: var(--ink);
+		font-weight: 600;
+	}
+	.when {
+		display: inline-flex;
+		flex-wrap: wrap;
 		gap: 0.4rem;
 		align-items: center;
 	}
-	.days {
-		display: inline-flex;
-		flex-wrap: wrap;
-		gap: 0.15rem;
+	.mins {
+		width: 4.5rem;
 	}
-	.day {
-		min-width: 2.6rem;
-		opacity: 0.55;
+	.when hc-time-input {
+		min-width: 8.5rem;
 	}
-	.day.on {
-		opacity: 1;
+	button.add {
+		justify-self: start;
+		border: 0;
+		background: transparent;
+		color: var(--accent);
+		padding: 0.25rem 0;
 		font-weight: 600;
 	}
-	.mins {
-		width: 5rem;
+	button.add.big {
+		justify-self: stretch;
+		padding: 0.6rem;
+		border: 1px dashed var(--line);
+		border-radius: 12px;
+	}
+	.period-mode {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.5rem 1rem;
+		align-items: center;
+		justify-content: space-between;
+	}
+	.mode-pick {
+		display: inline-flex;
+		gap: 0.5rem;
+		align-items: center;
+	}
+	.hc-row.end {
+		justify-content: flex-end;
+	}
+	@media (max-width: 600px) {
+		ul.periods li {
+			grid-template-columns: auto 1fr;
+		}
+		.tod-starts {
+			grid-column: 2;
+		}
+		.tod-start {
+			white-space: normal;
+		}
 	}
 	.actions {
 		text-align: right;
