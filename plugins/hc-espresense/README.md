@@ -52,6 +52,13 @@ them at all (a phone lying still goes quiet), they stay in the room they were
 last in for `stay_secs` more. They are away when no node has heard them for
 `away_secs`.
 
+A node stops reporting someone beyond its reach (max distance). When its last
+reading was near that reach (80 % of it or more), they walked out of it, so
+that reading counts for only `edge_timeout_secs` (5 s), not `timeout_secs`:
+leaving a small room with a short reach doesn't hold someone there, or keep
+them from the room they walked into, for the whole timeout. Someone no other
+node hears still stays for `stay_secs`, as above.
+
 ## Whose room it is
 
 Each room can rank its people. The first in the ranking is its primary
@@ -186,6 +193,7 @@ stay_secs        = 120   # heard by no node: kept in their last room this much l
 away_secs        = 300   # not home when no node has heard someone this long
 switch_margin_m  = 0.5   # another room's node must be this much nearer to move someone
 switch_hold_secs = 5     # and stay nearer this long
+edge_timeout_secs = 5    # a last reading near a node's reach counts this long (0: the timeout)
 distance_step_m  = 0.5   # smaller distance changes aren't published
 ```
 
