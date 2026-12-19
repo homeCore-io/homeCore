@@ -16,6 +16,7 @@ away_secs        = 300   # not home when no node has heard someone this long
 switch_margin_m  = 0.5   # another room's node must be this much nearer to move someone
 switch_hold_secs = 5     # and stay nearer this long
 edge_timeout_secs = 5    # a last reading near a node's reach counts this long (0: the timeout)
+smoothing_secs   = 6     # rooms compared by each node's median over this long (0: latest reading)
 distance_step_m  = 0.5   # smaller distance changes aren't published
 
 [logging]
