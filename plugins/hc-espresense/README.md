@@ -15,8 +15,8 @@ thermostats stay with their own plugins.
 | Device | Type | What it says |
 |---|---|---|
 | a node per room (`node_<room>`) | `presence_node` | online, firmware, uptime, free memory, devices heard; its settings (max distance, absorption, receive offset, its own 1 m signal, update by itself) are writable; actions restart, update, enroll, stop enrolling |
-| a room per node (`room_<room>`) | `occupancy_sensor` | `occupied`, `occupancy_count`, `occupants`, `active_person` (whose room it is, one of the people tracked) and its name, `active_since`, the last scene and any problem with it; actions run its scene (and rotation) now, stop following, start following, hold as is, release |
-| a person per tracked device (`person_<id>`) | `presence_sensor` | `room` (one of the rooms with a node), `room_name`, `home`, `distance_m`, `last_seen` |
+| a room per node (`room_<room>`) | `occupancy_sensor` | `occupied`, `occupancy_count`, `occupants`, `active_person` (whose room it is, one of the people tracked) and its name, `active_since`, the last scene and rotation and any problem with them; actions run its scene (and rotation) now, stop following, start following, hold as is, release |
+| a person per tracked device (`person_<id>`) | `presence_sensor` | `room` (one of the rooms with a node), `room_name`, `home`, `distance_m` (smoothed, as rooms are compared), `last_seen` (kept once they are away) |
 | the time of day (`time_of_day`) | `sensor` | `period` (one of the times of day) and its name |
 
 ### In automations
@@ -62,8 +62,15 @@ A node stops reporting someone beyond its reach (max distance). When its last
 reading was near that reach (80 % of it or more), they walked out of it, so
 that reading counts for only `edge_timeout_secs` (5 s), not `timeout_secs`:
 leaving a small room with a short reach doesn't hold someone there, or keep
-them from the room they walked into, for the whole timeout. Someone no other
-node hears still stays for `stay_secs`, as above.
+them from the room they walked into, for the whole timeout. A node that
+reports someone less often than that (every 7 s, say) gets twice its usual
+gap instead, up to three times `edge_timeout_secs`, so someone sitting still
+near its reach isn't dropped between two readings. Someone no other node
+hears still stays for `stay_secs`, as above.
+
+A node is remembered once heard. One unplugged while homeCore restarts
+leaves nothing on the broker to say it exists; it is kept and shown offline
+until it comes back, or until it is forgotten on the plugin page.
 
 ## Whose room it is
 

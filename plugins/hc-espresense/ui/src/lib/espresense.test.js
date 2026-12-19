@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  appliesNow,
+  calibrationOk,
   KEEP,
   anyScene,
   atWords,
@@ -519,5 +521,51 @@ describe("times of day", () => {
     expect(gone.by_period).toEqual({});
     // Read back from the plugin as it was sent.
     expect(toSend(setupOf({ setup: sent }))).toEqual(sent);
+  });
+});
+
+describe("bug hunt 0.1.14", () => {
+  it("refuses an empty or impossible 1 m signal", () => {
+    expect(calibrationOk(null)).toBe(false);
+    expect(calibrationOk(0)).toBe(false);
+    expect(calibrationOk(-101)).toBe(false);
+    expect(calibrationOk(-59)).toBe(true);
+  });
+
+  it("runs a room's choice on save only when it newly follows or its choices changed", () => {
+    const was = setupOf({ setup: { ranks: ["a", "b"], follow: true, scenes: { a: "s1" } } });
+    const reranked = { ...setupOf({ setup: { ranks: ["b", "a"], follow: true, scenes: { a: "s1" } } }) };
+    expect(appliesNow(was, reranked)).toBe(false);
+    const rescened = setupOf({ setup: { ranks: ["a", "b"], follow: true, scenes: { a: "s2" } } });
+    expect(appliesNow(was, rescened)).toBe(true);
+    const off = setupOf({ setup: { ranks: ["a"], follow: false } });
+    expect(appliesNow(off, { ...off, follow: true })).toBe(true);
+    expect(appliesNow(was, { ...was, follow: false })).toBe(false);
+  });
+
+  it("checks node settings against their range and whole numbers", () => {
+    const fields = [
+      { key: "skip_ms", label: "Report every", kind: "int", min: 0, max: 60000, unit: "ms" },
+    ];
+    const settings = { values: { skip_ms: 2000 }, defaults: { skip_ms: 5000 } };
+    expect(settingsChanges(fields, settings, { skip_ms: 90000 }).errors).toEqual([
+      "Report every takes 0 to 60000 ms",
+    ]);
+    expect(settingsChanges(fields, settings, { skip_ms: 1.5 }).errors).toEqual([
+      "Report every takes a whole number",
+    ]);
+  });
+
+  it("says when two times of day start at the same time", () => {
+    const at = (time) => ({ days: ["mon"], at: "clock", time });
+    expect(
+      periodsProblem([
+        { name: "Morning", starts: [at("07:00")] },
+        { name: "Early", starts: [at("07:00")] },
+      ]),
+    ).toMatch(/both start at 07:00/);
+    expect(
+      periodsProblem([{ name: "Dusk", starts: [{ days: ["mon"], at: "sun", event: "sunset", offset_min: 2.5 }] }]),
+    ).toMatch(/whole minutes/);
   });
 });

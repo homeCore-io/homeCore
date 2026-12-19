@@ -153,17 +153,22 @@ struct Node {
     pairing_error: Option<String>,
     /// When this plugin last told it to restart for a missing config.
     pairing_restarted: Option<DateTime<Utc>>,
+    /// Restarts for the configs missing now, since it last held them all.
+    pairing_restarts: u32,
     /// Live settings sent to it (by attribute) and not yet echoed back: a
     /// node that has hung still looks online, and ignores them.
     unconfirmed: BTreeMap<String, Pending>,
 }
+
+/// A node's last signal from someone: (rssi, rssi@1m, when).
+type Signal = (Option<f64>, Option<f64>, DateTime<Utc>);
 
 #[derive(Default)]
 struct Person {
     hc_id: String,
     locator: Locator,
     /// The last signal each node had, for calibrating: (rssi, rssi@1m, when).
-    signal: BTreeMap<String, (Option<f64>, Option<f64>, DateTime<Utc>)>,
+    signal: BTreeMap<String, Signal>,
     /// Each node's recent signals, for averages (`readings`).
     samples: BTreeMap<String, Samples>,
     /// When their room changed, for the last hour.
@@ -262,6 +267,10 @@ pub struct Engine {
     /// The house's time of day now (a period's id), once worked out.
     period: Option<String>,
     period_known: bool,
+    /// The latest local time seen: when clocks go back, times of day are
+    /// judged from it until the clock passes it again, so the repeated hour
+    /// doesn't change them back and forth.
+    local_high: Option<chrono::NaiveDateTime>,
     /// Today's sunrise and sunset, from homeCore's day mode.
     sun: Option<periods::Sun>,
     /// homeCore's modes that are on, of those followed.
@@ -367,6 +376,7 @@ impl Engine {
             tod_published: Map::new(),
             period: None,
             period_known: false,
+            local_high: None,
             sun: None,
             modes_on: HashSet::new(),
             followed: HashSet::new(),
@@ -450,7 +460,7 @@ impl Engine {
                     room,
                     rotation,
                     result,
-                } => self.on_rotation_done(&room, &rotation, result, now),
+                } => self.on_rotation_done(&room, &rotation, result, now).await,
             }
         }
     }
@@ -472,7 +482,7 @@ impl Engine {
                 // A node that reports before its status arrives is published
                 // now, not at the next tick.
                 let new = !self.nodes.contains_key(&room);
-                self.node_live(&room, now).await;
+                self.node_live(&room, now, true).await;
                 self.node_entry(&room).heard.insert(id.clone(), now);
                 if new {
                     self.publish_node(&room).await;
@@ -507,13 +517,15 @@ impl Engine {
                 if online {
                     n.live_at = Some(now);
                 }
-                if !online {
+                if !online && retained {
+                    debug!(room, "The ESPresense node in {room} was offline when it was last heard (its kept status message); shown offline until it is heard again");
+                } else if !online {
                     info!(room, "The ESPresense node in {room} said it went offline (its status message); shown offline until it is heard again");
                 }
                 self.publish_node(&room).await;
             }
             Msg::Telemetry { room, tele } => {
-                self.node_live(&room, now).await;
+                self.node_live(&room, now, !retained).await;
                 let n = self.node_entry(&room);
                 let uptime = tele.get("uptime").and_then(Value::as_i64);
                 // Started (again), or first heard: check its configs once it
@@ -526,7 +538,12 @@ impl Engine {
                 }
                 n.uptime_s = uptime;
                 n.free_heap = tele.get("freeHeap").and_then(Value::as_i64);
-                n.ip = tele.get("ip").and_then(Value::as_str).map(str::to_string);
+                let ip = tele.get("ip").and_then(Value::as_str).map(str::to_string);
+                if ip != n.ip && n.pairing_error.is_some() {
+                    // Its address was the trouble: checked at once, not in 5 minutes.
+                    n.pairing_due = Some(now);
+                }
+                n.ip = ip;
                 if let Some(v) = ["ver", "version", "firm"]
                     .iter()
                     .find_map(|k| tele.get(*k).and_then(Value::as_str))
@@ -538,8 +555,23 @@ impl Engine {
             Msg::Setting { room, key, text } => {
                 let n = self.node_entry(&room);
                 n.keys.insert(key.clone());
+                let mut renamed = false;
+                let mut first_name = false;
                 match key.as_str() {
-                    "name" => n.name = Some(text).filter(|t| !t.is_empty()),
+                    "name" => {
+                        let name = Some(text).filter(|t| !t.is_empty());
+                        if name != n.name {
+                            // Registered before its name arrived (the broker
+                            // replays in no order), or renamed on its page:
+                            // its devices take the name again.
+                            renamed = n.registered;
+                            first_name = n.name.is_none();
+                            n.name = name;
+                            if renamed {
+                                n.registered = false;
+                            }
+                        }
+                    }
                     "update_error" => n.update_error = Some(text).filter(|t| !t.is_empty()),
                     "version" | "firmware" => n.firmware = Some(text).filter(|t| !t.is_empty()),
                     k => {
@@ -557,6 +589,16 @@ impl Engine {
                                 }
                             }
                         }
+                    }
+                }
+                if renamed {
+                    if let Some(r) = self.rooms.get_mut(&room) {
+                        r.registered = false;
+                    }
+                    if first_name {
+                        debug!(room, name = %self.node_name(&room), "The ESPresense node in {room} is named {} (its name came after it was registered); its node and room devices take the name", self.node_name(&room));
+                    } else {
+                        info!(room, name = %self.node_name(&room), "The ESPresense node in {room} is named {} now; its node and room devices take the name", self.node_name(&room));
                     }
                 }
                 self.publish_node(&room).await;
@@ -816,17 +858,30 @@ impl Engine {
     // -----------------------------------------------------------------------
 
     async fn relocate(&mut self, id: &str, now: DateTime<Utc>) {
+        for room in self.locate(id, now).await {
+            self.reassign(&room, now).await;
+        }
+    }
+
+    /// Where someone is now; the rooms they left and entered, to reassign.
+    async fn locate(&mut self, id: &str, now: DateTime<Utc>) -> Vec<String> {
         let tuning = self.tuning;
+        let name = self.display_name(id);
         let Some(p) = self.people.get_mut(id) else {
-            return;
+            return Vec::new();
         };
         let before = p.locator.room.clone();
+        // Their room's node stopped hearing them (past the timeout).
+        let unheard = before
+            .as_deref()
+            .is_some_and(|r| !p.locator.counts(r, now, &tuning));
         // Their room's last reading, if it was at the edge of its node's reach
         // and has stopped counting for that reason alone.
         let left_reach = before
             .as_deref()
+            .filter(|r| !p.locator.counts(r, now, &tuning))
             .and_then(|r| p.locator.heard.get(r))
-            .filter(|h| h.at_edge() && !h.counts(now, &tuning) && now - h.at <= tuning.timeout)
+            .filter(|h| h.at_edge() && now - h.at <= tuning.timeout)
             .copied();
         let after = p.locator.decide(now, &tuning);
         if before != after {
@@ -845,14 +900,24 @@ impl Engine {
                     tuning.timeout.num_seconds(),
                     tuning.stay.num_seconds()
                 ),
-                _ => "by the nodes' distance readings".to_string(),
+                (Some(r), _) if before.is_none() => format!("the {r} node heard them nearest"),
+                (Some(_), _) if unheard => format!(
+                    "the {} node stopped hearing them (nothing for {} s) and another node hears them",
+                    before.as_deref().unwrap_or("room"),
+                    tuning.timeout.num_seconds()
+                ),
+                _ => format!(
+                    "another node has read nearer by {} m or more, over {} s",
+                    tuning.margin_m,
+                    tuning.hold.num_seconds()
+                ),
             };
-            info!(id, from = ?before, to = ?after, "{id} moved from {} to {}, {why}", before.as_deref().unwrap_or("nowhere"), after.as_deref().unwrap_or("nowhere"));
-            for room in [before, after.clone()].into_iter().flatten() {
-                self.reassign(&room, now).await;
-            }
+            info!(id, from = ?before, to = ?after, "{name} moved from {} to {}, {why}", before.as_deref().unwrap_or("nowhere"), after.as_deref().unwrap_or("nowhere"));
+            self.publish_person(id, now).await;
+            return [before, after].into_iter().flatten().collect();
         }
         self.publish_person(id, now).await;
+        Vec::new()
     }
 
     /// Who is in `room` now, and whose room it is.
@@ -890,12 +955,18 @@ impl Engine {
         let present: Vec<String> = state.present.iter().map(|(id, _)| id.clone()).collect();
         let holder = priority::holder(state.holder.as_deref(), &present, &arrived, &ranking);
         let changed = holder != state.holder;
+        let was = state.holder.clone();
         if changed {
-            info!(room, from = ?state.holder, to = ?holder, "{room} now belongs to {} (was {}), by who is there and the room's ranking", holder.as_deref().unwrap_or("nobody"), state.holder.as_deref().unwrap_or("nobody"));
             state.holder = holder.clone();
             state.holder_since = holder.as_ref().map(|_| now);
         }
         if changed {
+            let name = |id: &Option<String>| {
+                id.as_deref()
+                    .map(|i| self.display_name(i))
+                    .unwrap_or_else(|| "nobody".into())
+            };
+            info!(room, from = ?was, to = ?holder, "{room} now belongs to {} (was {}), by who is there and the room's ranking", name(&holder), name(&was));
             self.follow(room, holder.as_deref(), now);
         }
         self.publish_room(room).await;
@@ -906,6 +977,9 @@ impl Engine {
     fn follow(&mut self, room: &str, holder: Option<&str>, now: DateTime<Utc>) {
         if let Some(r) = self.rooms.get_mut(room) {
             r.held = false;
+            // A rotation queued behind an earlier choice's scene is that
+            // choice's: it mustn't play after the room has moved on.
+            r.pending_rotation = None;
         }
         let scene = self.scene_now(room, holder);
         let rotation = self.rotation_now(room, holder);
@@ -951,6 +1025,9 @@ impl Engine {
             None => {
                 if let Some(r) = self.rooms.get_mut(room) {
                     r.pending_rotation = None;
+                    // An earlier scene still running is superseded: it mustn't
+                    // be recorded as this room's last scene when it ends.
+                    r.scene_seq += 1;
                 }
                 if let Some(rotation) = rotation {
                     self.play(room, rotation);
@@ -988,7 +1065,13 @@ impl Engine {
         });
     }
 
-    fn on_rotation_done(&mut self, room: &str, rotation: &str, result: Played, now: DateTime<Utc>) {
+    async fn on_rotation_done(
+        &mut self,
+        room: &str,
+        rotation: &str,
+        result: Played,
+        now: DateTime<Utc>,
+    ) {
         let Some(state) = self.rooms.get_mut(room) else {
             return;
         };
@@ -1020,6 +1103,7 @@ impl Engine {
                 );
             }
         }
+        self.publish_room(room).await;
     }
 
     /// The scene a following room wants now for `who` (`None`: empty), in
@@ -1123,13 +1207,25 @@ impl Engine {
 
     /// A live message from a node: one taken as offline for saying nothing
     /// is back.
-    async fn node_live(&mut self, room: &str, now: DateTime<Utc>) {
+    /// A message from the node. `fresh`: sent just now, not a retained one
+    /// replayed; it brings back a node that said it went offline too (an
+    /// offline will can be delivered after the node is back, so it would
+    /// otherwise stay offline while reporting).
+    async fn node_live(&mut self, room: &str, now: DateTime<Utc>, fresh: bool) {
         let n = self.node_entry(room);
+        if !fresh {
+            return;
+        }
         n.live_at = Some(now);
-        if n.silent {
+        if n.silent || n.online == Some(false) {
+            let said = !n.silent;
             n.silent = false;
             n.online = Some(true);
-            info!(room, "The ESPresense node in {room} is heard again after being taken as offline; shown online");
+            if said {
+                info!(room, "The ESPresense node in {room} is reporting again after its status said it went offline; shown online");
+            } else {
+                info!(room, "The ESPresense node in {room} is heard again after being taken as offline; shown online");
+            }
             self.publish_node(room).await;
         }
     }
@@ -1139,9 +1235,19 @@ impl Engine {
         self.check_pairing(now);
         self.refresh_choices().await;
         self.publish_time_of_day().await;
+        // Configs this plugin sent that no node echoed within 30 s.
+        self.own_configs
+            .retain(|_, at| now - *at <= Duration::seconds(30));
+        // Everyone first, then each room once: two leaving a room together
+        // empty it, rather than handing it to the second for a moment (and
+        // running their scene) on the way.
         let ids: Vec<String> = self.people.keys().cloned().collect();
+        let mut changed = BTreeSet::new();
         for id in ids {
-            self.relocate(&id, now).await;
+            changed.extend(self.locate(&id, now).await);
+        }
+        for room in changed {
+            self.reassign(&room, now).await;
         }
         let rooms: Vec<String> = self.nodes.keys().cloned().collect();
         let started = self.started;
@@ -1192,9 +1298,11 @@ impl Engine {
             if !self.configs_restored {
                 self.configs_restored = true;
                 self.restore_configs().await;
+                self.unheard_nodes().await;
             }
             self.reconcile().await;
         }
+        self.remember_nodes();
     }
 
     /// The device configs the broker no longer holds (it restarted), put
@@ -1209,11 +1317,14 @@ impl Engine {
         // heard at all, the broker lost them, and all are put back.
         let kept = broker_kept_configs(&self.configs_heard, &self.configs);
         if kept {
+            // Someone tracked here keeps theirs: a config missed at the start
+            // (a dropped message) mustn't untrack them or clear their rooms.
+            // It goes back on the broker below instead.
             let gone: Vec<String> = self
                 .doc
                 .configs
                 .keys()
-                .filter(|id| !self.configs_heard.contains(*id))
+                .filter(|id| !self.configs_heard.contains(*id) && !self.is_tracked(id))
                 .cloned()
                 .collect();
             if !gone.is_empty() {
@@ -1224,12 +1335,9 @@ impl Engine {
                 }
                 let _ = self.save();
                 for id in gone {
-                    if !self.is_tracked(&id) {
-                        self.drop_person(&id, Utc::now()).await;
-                    }
+                    self.drop_person(&id, Utc::now()).await;
                 }
             }
-            return;
         }
         let missing: Vec<(String, Value)> = self
             .doc
@@ -1239,10 +1347,17 @@ impl Engine {
             .map(|(id, c)| (id.clone(), c.clone()))
             .collect();
         for (id, config) in missing {
-            info!(
-                id,
-                "Putting back the ESPresense device config for {id} on the broker: the broker lost its retained configs (it restarted), and this plugin kept a copy"
-            );
+            if kept {
+                info!(
+                    id,
+                    "Putting back the ESPresense device config for {id} on the broker: it wasn't heard at the start though the others were, and {id} is tracked here, so it is kept"
+                );
+            } else {
+                info!(
+                    id,
+                    "Putting back the ESPresense device config for {id} on the broker: the broker lost its retained configs (it restarted), and this plugin kept a copy"
+                );
+            }
             self.own_configs.insert(id.clone(), Utc::now());
             if let Err(e) = self
                 .publisher
@@ -1351,11 +1466,19 @@ impl Engine {
         let stage = if n.pairing_stage == Stage::Reported
             && missing.iter().any(|id| !n.pairing_missing.contains(id))
         {
+            n.pairing_restarts = 0;
             Stage::Fine
         } else {
             n.pairing_stage
         };
-        let step = pairing::next(stage, !missing.is_empty(), n.pairing_restarted, now);
+        let mut step = pairing::next(stage, !missing.is_empty(), n.pairing_restarted, now);
+        if stage == Stage::Reported
+            && step == Step::Resend
+            && n.pairing_restarts >= pairing::MAX_RESTARTS
+        {
+            // Tried enough: the notice stays, the node isn't restarted again.
+            step = Step::Wait;
+        }
         n.pairing_missing = missing.clone();
         let code = format!("configs_missing_{room}");
         match step {
@@ -1367,6 +1490,7 @@ impl Engine {
                     );
                 }
                 n.pairing_stage = Stage::Fine;
+                n.pairing_restarts = 0;
                 self.notices.clear(&code);
             }
             Step::Resend => {
@@ -1380,6 +1504,7 @@ impl Engine {
             Step::Restart => {
                 n.pairing_stage = Stage::Restarted;
                 n.pairing_restarted = Some(now);
+                n.pairing_restarts += 1;
                 n.pairing_due = Some(now + Duration::seconds(pairing::AFTER_RESTART_SECS));
                 info!(room, missing = ?missing, "The {room} node still lacks the configs of {} after they were sent again; restarting it so it takes them all, and checking in {} s", missing.iter().cloned().collect::<Vec<_>>().join(", "), pairing::AFTER_RESTART_SECS);
                 if let Err(e) = self
@@ -1442,6 +1567,44 @@ impl Engine {
             .await
         {
             warn!(id, error = %e, "Could not send the config of the enrolled device {id} again: {e}. Restart the node that paired it if it doesn't find the device");
+        }
+    }
+
+    /// Nodes known from before that said nothing since the start (unplugged
+    /// while homeCore restarted): kept, and shown offline, not removed.
+    async fn unheard_nodes(&mut self) {
+        let unheard: Vec<String> = self
+            .doc
+            .nodes
+            .iter()
+            .filter(|r| !self.nodes.contains_key(*r) && espresense::topic_safe(r))
+            .cloned()
+            .collect();
+        for room in unheard {
+            info!(room, "The ESPresense node in {room} hasn't been heard since homeCore started (it left nothing on the broker); kept and shown offline until it comes back. Forget it on the plugin page if it is gone for good");
+            self.node_entry(&room).online = Some(false);
+            self.publish_node(&room).await;
+            self.publish_room(&room).await;
+        }
+    }
+
+    /// Notes every node heard, so it outlives a start it isn't heard at.
+    fn remember_nodes(&mut self) {
+        let new: Vec<String> = self
+            .nodes
+            .keys()
+            .filter(|r| !self.doc.nodes.contains(*r))
+            .cloned()
+            .collect();
+        if new.is_empty() {
+            return;
+        }
+        self.doc.nodes.extend(new.iter().cloned());
+        if let Err(e) = self.save() {
+            warn!(error = %e, "Could not save the list of nodes ({}): {e}. Tried again in a second", new.join(", "));
+            for r in &new {
+                self.doc.nodes.remove(r);
+            }
         }
     }
 
@@ -1601,15 +1764,19 @@ impl Engine {
             .and_then(Value::as_str)
             .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
             .map(|t| t.with_timezone(&Utc));
+        // Not heard since this start: homeCore keeps the last one it has.
         let last_seen = match (seen, shown) {
             (Some(s), Some(o)) if !roomed && !homed && s - o < Duration::seconds(60) => {
-                json!(iso(o))
+                Some(json!(iso(o)))
             }
-            (s, _) => json!(s.map(iso)),
+            (Some(s), _) => Some(json!(iso(s))),
+            (None, _) => None,
         };
-        a.insert("last_seen".into(), last_seen);
+        if let Some(v) = last_seen {
+            a.insert("last_seen".into(), v);
+        }
         // Distance in steps, so a person standing still writes no history.
-        let d = p.locator.distance();
+        let d = p.locator.distance(&tuning);
         let old = p.published.get("distance_m").and_then(Value::as_f64);
         let distance = match (d, old) {
             (Some(d), Some(o)) if !roomed && (d - o).abs() < step => json!(o),
@@ -1740,6 +1907,12 @@ impl Engine {
         a.insert("last_scene".into(), json!(r.last_scene));
         a.insert("last_scene_at".into(), json!(r.last_scene_at.map(iso)));
         a.insert("scene_error".into(), json!(r.scene_error));
+        a.insert("last_rotation".into(), json!(r.last_rotation));
+        a.insert(
+            "last_rotation_at".into(),
+            json!(r.last_rotation_at.map(iso)),
+        );
+        a.insert("rotation_error".into(), json!(r.rotation_error));
         let hc_id = r.hc_id.clone();
         Self::send_changes(&self.publisher, &hc_id, &mut r.published, a).await;
     }
@@ -1831,7 +2004,8 @@ impl Engine {
             "stop_following" | "start_following" => {
                 let on = action == "start_following";
                 let setup = self.doc.rooms.entry(room.to_string()).or_default();
-                if setup.follow != on {
+                let changed = setup.follow != on;
+                if changed {
                     setup.follow = on;
                     self.save()
                         .map_err(|e| format!("The change couldn't be saved: {e}"))?;
@@ -1843,9 +2017,15 @@ impl Engine {
                     );
                 }
                 // Started again: the room takes its scene for who is there.
-                if on {
+                // Already following, nothing changes (run_scene re-runs it).
+                if on && changed {
                     let holder = self.rooms.get(room).and_then(|r| r.holder.clone());
                     self.follow(room, holder.as_deref(), now);
+                }
+                if !on {
+                    if let Some(r) = self.rooms.get_mut(room) {
+                        r.pending_rotation = None;
+                    }
                 }
                 self.publish_room(room).await;
             }
@@ -2029,11 +2209,27 @@ impl Engine {
             }
             let s =
                 NodeSetting::by_attr(k).ok_or_else(|| format!("{k} isn't a setting of a node"))?;
-            sends.push((s.key.to_string(), s.write(v)?));
-            pending.push((s.attr.to_string(), v.clone()));
+            let text = s.write(v)?;
+            // As the node will hold it (3 sent is 3.0 read back), so a value
+            // it already runs compares equal below.
+            pending.push((
+                s.attr.to_string(),
+                s.read(&text).unwrap_or_else(|| v.clone()),
+            ));
+            sends.push((s.key.to_string(), text));
         }
         if sends.is_empty() {
             return Err("Nothing to do".into());
+        }
+        if !pending.is_empty()
+            && self
+                .nodes
+                .get(room)
+                .is_some_and(|n| n.online == Some(false))
+        {
+            return Err(format!(
+                "The {room} node is offline, so it can't take settings now; send them once it is back"
+            ));
         }
         if !espresense::topic_safe(room) {
             return Err("This node's name can't be written to".into());
@@ -2113,7 +2309,7 @@ impl Engine {
     /// The period now; when it changes, the rooms that follow it take its
     /// scenes.
     fn check_period(&mut self, now: DateTime<Utc>) {
-        let local = hc_time::now_local().naive_local();
+        let local = periods::judged_at(&mut self.local_high, hc_time::now_local().naive_local());
         let period = periods::current(&self.doc.periods, local, self.sun, &self.modes_on)
             .map(|p| p.id.clone());
         if self.period_known && period == self.period {
@@ -2465,6 +2661,7 @@ impl Engine {
             .ranking
             .ranks
             .iter()
+            .chain(setup.ranking.overrides.iter())
             .chain(setup.scenes.keys())
             .chain(setup.rotations.keys())
             .chain(setup.by_period.values().flat_map(|p| p.scenes.keys()))
@@ -2502,9 +2699,22 @@ impl Engine {
         let rssi = cmd
             .get("rssi_at_1m")
             .and_then(Value::as_f64)
-            .filter(|r| (-100.0..=0.0).contains(r))
-            .ok_or_else(|| "rssi_at_1m is a signal from -100 to 0".to_string())?;
-        let mut config = self.configs.get(&id).cloned().unwrap_or_else(|| json!({}));
+            .filter(|r| (-100.0..=-10.0).contains(r))
+            .ok_or_else(|| "rssi_at_1m is a signal from -100 to -10 dBm".to_string())?;
+        // Only a device this plugin knows: a typo would otherwise put a
+        // config on every node for a device that doesn't exist.
+        if !self.is_tracked(&id)
+            && !self.configs.contains_key(&id)
+            && !self.nearby.contains_key(&id)
+        {
+            return Err(format!("{id} isn't a device the nodes have seen"));
+        }
+        let mut config = self
+            .configs
+            .get(&id)
+            .cloned()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
         // `id` in ESPresense's config is the alias the nodes report it
         // under: an enrolled phone's, kept; the device's own id otherwise.
         if config
@@ -2556,6 +2766,9 @@ impl Engine {
         let Some(node) = self.nodes.remove(&room) else {
             return Err("No such node".into());
         };
+        if self.doc.nodes.remove(&room) {
+            let _ = self.save();
+        }
         let room_dev = self.rooms.remove(&room);
         for hc_id in [Some(node.hc_id), room_dev.map(|r| r.hc_id)]
             .into_iter()
@@ -2584,6 +2797,8 @@ impl Engine {
         }
         for p in self.people.values_mut() {
             p.locator.forget_room(&room);
+            p.signal.remove(&room);
+            p.samples.remove(&room);
         }
         self.notices.clear(&format!("configs_missing_{room}"));
         if self.enrolling.as_ref().is_some_and(|(r, _)| r == &room) {
@@ -2727,7 +2942,7 @@ impl Engine {
                     "enrolled": self.configs.contains_key(id),
                     "by_hand": self.doc.tracked.contains_key(id),
                     "room": p.locator.room,
-                    "distance_m": p.locator.distance().map(round1),
+                    "distance_m": p.locator.distance(&self.tuning).map(round1),
                     "distances": distances,
                     "home": p.locator.home(now, &self.tuning),
                     "last_seen": p.locator.last_seen().map(iso),

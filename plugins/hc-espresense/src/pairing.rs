@@ -23,6 +23,18 @@ pub const SETTLE_SECS: i64 = 60;
 pub const AFTER_RESTART_SECS: i64 = 90;
 /// A node is restarted for a missing config at most this often.
 pub const RESTART_EVERY_MINS: i64 = 60;
+/// Restarts for the same missing configs before it stops trying (and only
+/// says so): a config a node can't hold would restart it every hour.
+pub const MAX_RESTARTS: u32 = 3;
+
+/// A config's 1 m signal in whole dBm, written as an integer or not.
+fn calibration(config: &Value) -> Option<i64> {
+    config
+        .get("rssi@1m")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .map(|v| v.round() as i64)
+}
 
 /// The configs a node holds, from its `GET /json/configs`: id → its
 /// calibration (`rssi@1m`), if it has one.
@@ -35,7 +47,7 @@ pub fn held(body: &Value) -> Result<BTreeMap<String, Option<i64>>, String> {
         .iter()
         .filter_map(|c| {
             let id = c.get("id")?.as_str()?;
-            Some((id.to_string(), c.get("rssi@1m").and_then(Value::as_i64)))
+            Some((id.to_string(), calibration(c)))
         })
         .collect())
 }
@@ -51,7 +63,7 @@ pub fn missing(
         .filter(|(id, config)| match held.get(*id) {
             None => true,
             Some(cal) => {
-                let want = config.get("rssi@1m").and_then(Value::as_i64);
+                let want = calibration(config);
                 want.is_some() && want != *cal
             }
         })
@@ -112,6 +124,14 @@ pub fn next(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_calibration_written_as_a_decimal_matches() {
+        let expected: BTreeMap<String, Value> =
+            [("irk:a".to_string(), json!({ "rssi@1m": -59.0 }))].into();
+        let held = held(&json!({ "configs": [{ "id": "irk:a", "rssi@1m": -59 }] })).unwrap();
+        assert!(missing(&expected, &held).is_empty());
+    }
     use serde_json::json;
 
     fn expected() -> BTreeMap<String, Value> {

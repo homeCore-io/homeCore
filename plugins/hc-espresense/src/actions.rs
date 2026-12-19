@@ -48,8 +48,9 @@ pub fn manifest() -> Capabilities {
              `signal` by node: latest rssi and rssi_at_1m, their calibration `rssi_at_1m`), \
              each room's people and who holds it, the locator `tuning` (timeout_secs, \
              stay_secs, away_secs, switch_margin_m: how much closer another node must read \
-             to move someone, switch_hold_secs, smoothing_secs: each node's distance is its median over this long), and Bluetooth devices seen nearby. From \
-             memory: it asks the nodes nothing.",
+             to move someone, switch_hold_secs, edge_timeout_secs: how long a reading near a \
+             node's reach counts, smoothing_secs: each node's distance is its median over this \
+             long), and Bluetooth devices seen nearby. From memory: it asks the nodes nothing.",
             RequiresRole::ReadOnly,
         ),
         action(
@@ -97,7 +98,8 @@ pub fn manifest() -> Capabilities {
              distance reads true. Have the phone held 1 m from a node, in the open, for \
              about 30 s, then use that node's avg_rssi from `readings`; typical is -50 to \
              -80 dBm (about -60 for a phone). A value louder than -50 usually means it was \
-             held against the node, quieter than -80 that it was far or blocked.",
+             held against the node, quieter than -80 that it was far or blocked. Takes -100 \
+             to -10, for a device the nodes have seen.",
             RequiresRole::User,
         ),
         action(

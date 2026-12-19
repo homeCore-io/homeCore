@@ -303,14 +303,23 @@ fn default_step() -> f64 {
 impl Settings {
     pub fn tuning(&self) -> crate::locate::Tuning {
         use chrono::Duration;
+        // A week at most: far past any use, and well inside what a Duration
+        // holds (a huge value in the file would otherwise panic at start).
+        const WEEK: u64 = 7 * 24 * 3600;
+        let secs = |s: u64| Duration::seconds(s.min(WEEK) as i64);
+        let timeout = self.timeout_secs.clamp(5, WEEK);
         crate::locate::Tuning {
-            timeout: Duration::seconds(self.timeout_secs.max(5) as i64),
-            stay: Duration::seconds(self.stay_secs as i64),
-            away: Duration::seconds(self.away_secs.max(30).max(self.timeout_secs) as i64),
-            margin_m: self.switch_margin_m.max(0.0),
-            hold: Duration::seconds(self.switch_hold_secs as i64),
-            edge: Duration::seconds(self.edge_timeout_secs as i64),
-            smooth: Duration::seconds(self.smoothing_secs.min(60) as i64),
+            timeout: secs(timeout),
+            stay: secs(self.stay_secs),
+            away: secs(self.away_secs.max(30).max(timeout)),
+            margin_m: if self.switch_margin_m.is_finite() {
+                self.switch_margin_m.max(0.0)
+            } else {
+                0.5
+            },
+            hold: secs(self.switch_hold_secs),
+            edge: secs(self.edge_timeout_secs),
+            smooth: secs(self.smoothing_secs.min(60)),
         }
     }
 

@@ -124,6 +124,18 @@ pub fn room(people: &Choices) -> DeviceSchema {
         "scene_error".into(),
         diagnostic(ro(AttributeKind::String, "Scene problem")),
     );
+    a.insert(
+        "last_rotation".into(),
+        diagnostic(ro(AttributeKind::String, "Last rotation")),
+    );
+    a.insert(
+        "last_rotation_at".into(),
+        diagnostic(ro(AttributeKind::String, "Last rotation at")),
+    );
+    a.insert(
+        "rotation_error".into(),
+        diagnostic(ro(AttributeKind::String, "Rotation problem")),
+    );
     DeviceSchema {
         attributes: a,
         primary: vec![

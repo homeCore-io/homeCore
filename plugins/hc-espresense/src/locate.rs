@@ -44,8 +44,8 @@ pub struct Tuning {
 
 /// Smoothing by default: nodes report about every 2 s, so a median of three.
 pub const SMOOTH_SECS: i64 = 6;
-/// Readings kept per node for smoothing, at most.
-const KEPT: usize = 16;
+/// Readings kept per node for smoothing (up to 60 s of them), at most.
+const KEPT: usize = 64;
 
 /// A reading at or past this share of its node's reach is near the edge.
 pub const EDGE_SHARE: f64 = 0.8;
@@ -79,10 +79,11 @@ impl Heard {
             .is_some_and(|r| r > 0.0 && self.distance >= r * EDGE_SHARE)
     }
 
-    /// Whether it still counts for choosing a room.
-    pub fn counts(&self, now: DateTime<Utc>, t: &Tuning) -> bool {
+    /// Whether it still counts for choosing a room; `edge`: how long a
+    /// reading near the reach counts (see [`Locator::edge_for`]).
+    pub fn counts(&self, now: DateTime<Utc>, t: &Tuning, edge: Duration) -> bool {
         let age = now - self.at;
-        if t.edge > Duration::zero() && self.at_edge() && age > t.edge {
+        if edge > Duration::zero() && self.at_edge() && age > edge {
             return false;
         }
         age <= t.timeout
@@ -100,6 +101,8 @@ pub struct Locator {
     pending: Option<(String, DateTime<Utc>)>,
     /// Each node's recent readings, oldest first, for smoothing.
     recent: BTreeMap<String, VecDeque<(DateTime<Utc>, f64)>>,
+    /// When any node last heard it; kept after `heard` empties (away).
+    seen: Option<DateTime<Utc>>,
 }
 
 impl Locator {
@@ -112,6 +115,7 @@ impl Locator {
                 reach,
             },
         );
+        self.seen = self.seen.max(Some(at));
         let recent = self.recent.entry(room.to_string()).or_default();
         recent.push_back((at, distance));
         while recent.len() > KEPT {
@@ -154,12 +158,47 @@ impl Locator {
         self.recent.remove(room);
     }
 
+    /// When a node last heard it, even once it is away.
     pub fn last_seen(&self) -> Option<DateTime<Utc>> {
-        self.heard.values().map(|h| h.at).max()
+        self.seen
     }
 
     pub fn home(&self, now: DateTime<Utc>, t: &Tuning) -> bool {
         self.last_seen().is_some_and(|at| now - at <= t.away)
+    }
+
+    /// How long a reading near this node's reach counts: `edge`, or twice
+    /// the node's usual gap between readings of it if longer. A node that
+    /// reports every 7 s would otherwise drop someone sitting still near its
+    /// reach after 5 s, between two readings, and move them next door.
+    pub fn edge_for(&self, room: &str, t: &Tuning) -> Duration {
+        if t.edge <= Duration::zero() {
+            return t.edge;
+        }
+        let Some(r) = self.recent.get(room) else {
+            return t.edge;
+        };
+        let mut gaps: Vec<Duration> = r
+            .iter()
+            .zip(r.iter().skip(1))
+            .map(|(a, b)| b.0 - a.0)
+            .filter(|g| *g > Duration::zero())
+            .collect();
+        // Two gaps at least: one alone may be someone sitting, then getting
+        // up to leave.
+        if gaps.len() < 2 {
+            return t.edge;
+        }
+        gaps.sort();
+        let usual = gaps[gaps.len() / 2];
+        t.edge.max(usual * 2).min(t.edge * 3).min(t.timeout)
+    }
+
+    /// Whether a room's last reading still counts for choosing a room.
+    pub fn counts(&self, room: &str, now: DateTime<Utc>, t: &Tuning) -> bool {
+        self.heard
+            .get(room)
+            .is_some_and(|h| h.counts(now, t, self.edge_for(room, t)))
     }
 
     /// The rooms whose node heard it within `timeout` (`edge` for a reading
@@ -168,7 +207,7 @@ impl Locator {
         let mut v: Vec<(&str, f64)> = self
             .heard
             .iter()
-            .filter(|(_, h)| h.counts(now, t))
+            .filter(|(r, h)| h.counts(now, t, self.edge_for(r, t)))
             .map(|(r, h)| (r.as_str(), self.smoothed(r, t).unwrap_or(h.distance)))
             .collect();
         v.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(b.0)));
@@ -210,6 +249,11 @@ impl Locator {
             self.pending = None;
             return self.room.clone();
         }
+        if t.hold <= Duration::zero() {
+            self.room = Some(nearest.to_string());
+            self.pending = None;
+            return self.room.clone();
+        }
         match &self.pending {
             Some((p, since)) if p == nearest => {
                 if now - *since >= t.hold {
@@ -222,12 +266,10 @@ impl Locator {
         self.room.clone()
     }
 
-    /// Distance to the node of the room it is in.
-    pub fn distance(&self) -> Option<f64> {
-        self.room
-            .as_ref()
-            .and_then(|r| self.heard.get(r))
-            .map(|h| h.distance)
+    /// Distance to the node of the room it is in, smoothed as rooms are
+    /// compared.
+    pub fn distance(&self, t: &Tuning) -> Option<f64> {
+        self.room.as_deref().and_then(|r| self.smoothed(r, t))
     }
 }
 
@@ -251,7 +293,7 @@ mod tests {
         assert_eq!(l.decide(s(0), &t), None);
         l.hear("office", 2.0, None, s(0));
         assert_eq!(l.decide(s(0), &t).as_deref(), Some("office"));
-        assert_eq!(l.distance(), Some(2.0));
+        assert_eq!(l.distance(&t), Some(2.0));
         assert!(l.home(s(0), &t));
     }
 
@@ -450,6 +492,60 @@ mod tests {
         let at = moved_at.expect("never moved");
         // Unsmoothed they move at 8 s; smoothed, one reading (2 s) later.
         assert!(at <= 10, "moved at {at} s");
+    }
+
+    /// A node reporting every 7 s, someone sitting still near its reach:
+    /// the 5 s edge time would drop them between readings and move them
+    /// next door; it stretches to twice the node's gap instead (three times
+    /// the edge time at most).
+    #[test]
+    fn a_slow_node_near_its_reach_keeps_them() {
+        let t = Tuning {
+            hold: Duration::seconds(2),
+            stay: Duration::seconds(120),
+            ..Tuning::default()
+        };
+        let mut l = Locator::default();
+        let mut rooms = Vec::new();
+        for i in 0..10 {
+            l.hear("living_room", 2.5, Some(3.0), s(7 * i));
+            l.hear("family_room", 3.2, Some(6.0), s(7 * i + 1));
+            for at in 7 * i..7 * i + 7 {
+                rooms.push(l.decide(s(at), &t));
+            }
+        }
+        assert!(
+            rooms[16..]
+                .iter()
+                .all(|r| r.as_deref() == Some("living_room")),
+            "{rooms:?}"
+        );
+        assert_eq!(l.edge_for("living_room", &t), Duration::seconds(14));
+    }
+
+    #[test]
+    fn last_seen_outlasts_away() {
+        let t = Tuning::default();
+        let mut l = Locator::default();
+        l.hear("office", 1.0, None, s(0));
+        l.decide(s(0), &t);
+        l.decide(s(400), &t);
+        assert!(!l.home(s(400), &t));
+        assert_eq!(l.last_seen(), Some(s(0)));
+    }
+
+    #[test]
+    fn a_zero_hold_moves_at_once() {
+        let t = Tuning {
+            hold: Duration::zero(),
+            smooth: Duration::zero(),
+            ..Tuning::default()
+        };
+        let mut l = Locator::default();
+        l.hear("office", 2.0, None, s(0));
+        l.decide(s(0), &t);
+        l.hear("bedroom", 0.5, None, s(1));
+        assert_eq!(l.decide(s(1), &t).as_deref(), Some("bedroom"));
     }
 
     #[test]
