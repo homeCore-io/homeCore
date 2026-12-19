@@ -15,7 +15,7 @@ thermostats stay with their own plugins.
 | Device | Type | What it says |
 |---|---|---|
 | a node per room (`node_<room>`) | `presence_node` | online, firmware, uptime, free memory, devices heard; its settings (max distance, absorption, receive offset, its own 1 m signal, update by itself) are writable; actions restart, update, enroll, stop enrolling |
-| a room per node (`room_<room>`) | `occupancy_sensor` | `occupied`, `occupancy_count`, `occupants`, `active_person` (whose room it is, one of the people tracked) and its name, `active_since`, the last scene and any problem with it; actions run its scene now, stop following, start following, hold as is, release |
+| a room per node (`room_<room>`) | `occupancy_sensor` | `occupied`, `occupancy_count`, `occupants`, `active_person` (whose room it is, one of the people tracked) and its name, `active_since`, the last scene and any problem with it; actions run its scene (and rotation) now, stop following, start following, hold as is, release |
 | a person per tracked device (`person_<id>`) | `presence_sensor` | `room` (one of the rooms with a node), `room_name`, `home`, `distance_m`, `last_seen` |
 | the time of day (`time_of_day`) | `sensor` | `period` (one of the times of day) and its name |
 
@@ -76,6 +76,28 @@ With "scenes follow" on, the room activates that person's scene when it
 changes hands, and the empty-room scene when the last person leaves. For the
 first 35 seconds after a start, while it learns who is where, it activates
 none.
+
+### A rotation beside the scene
+
+Each choice (a person's, the empty room's, any time or in a period) can also
+play a homeCore rotation: music, a playlist, the TV's next pick. Under each
+scene in a room's grid, **Also play** picks one. When the choice runs, the
+scene goes first and the rotation plays its pick for now once the scene is
+done (or at once, with no scene). A rotation with nothing for this time of
+day plays nothing, and that's logged as information, not a problem. A
+failure shows on the room and on the plugin page.
+
+In a period, a rotation left as "as any time" uses the room's any-time one,
+and "nothing" plays none then. When the period changes, a new rotation plays
+as a new scene would (by the room's "when the time of day changes" rule).
+Whether the room was changed by hand is still judged by its scene alone.
+
+To run an automation when someone arrives, trigger it on their room (their
+person device's `room`) instead: the room's page links to a new automation.
+
+Playing a rotation commands its device, so the plugin asks homeCore for the
+`devices:command` permission too; until it's granted, rotations fail with a
+note saying so.
 
 ## Times of day
 

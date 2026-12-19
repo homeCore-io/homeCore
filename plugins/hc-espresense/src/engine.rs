@@ -102,6 +102,20 @@ pub enum Input {
         seq: u64,
         result: Result<(), String>,
     },
+    RotationDone {
+        room: String,
+        rotation: String,
+        result: Played,
+    },
+}
+
+/// How playing a room's rotation went.
+#[derive(Debug)]
+pub enum Played {
+    Ok,
+    /// The rotation has nothing for this time of day: not a fault.
+    NothingForNow(String),
+    Failed(String),
 }
 
 #[derive(Default)]
@@ -187,6 +201,12 @@ struct RoomState {
     /// Its activations so far, so a slow one's result never overwrites a
     /// later one's.
     scene_seq: u64,
+    /// The rotation to play once the scene asked for with `scene_seq` is
+    /// done: a scene first, then its rotation.
+    pending_rotation: Option<String>,
+    last_rotation: Option<String>,
+    last_rotation_at: Option<DateTime<Utc>>,
+    rotation_error: Option<String>,
     registered: bool,
     published: Map<String, Value>,
 }
@@ -426,6 +446,11 @@ impl Engine {
                     seq,
                     result,
                 } => self.on_scene_done(&room, &scene, seq, result, now).await,
+                Input::RotationDone {
+                    room,
+                    rotation,
+                    result,
+                } => self.on_rotation_done(&room, &rotation, result, now),
             }
         }
     }
@@ -754,8 +779,10 @@ impl Engine {
             changed |= room.ranking.ranks.len() != ranked;
             changed |= room.ranking.overrides.remove(id);
             changed |= room.scenes.remove(id).is_some();
+            changed |= room.rotations.remove(id).is_some();
             for ps in room.by_period.values_mut() {
                 changed |= ps.scenes.remove(id).is_some();
+                changed |= ps.rotations.remove(id).is_some();
             }
         }
         if changed {
@@ -880,14 +907,119 @@ impl Engine {
         if let Some(r) = self.rooms.get_mut(room) {
             r.held = false;
         }
-        let Some(scene) = self.scene_now(room, holder) else {
-            return;
-        };
-        if now - self.started < Duration::seconds(WARMUP_SECS) {
-            debug!(room, scene, "Still learning who is where; no scene yet");
+        let scene = self.scene_now(room, holder);
+        let rotation = self.rotation_now(room, holder);
+        if scene.is_none() && rotation.is_none() {
             return;
         }
-        self.activate(room, scene);
+        if now - self.started < Duration::seconds(WARMUP_SECS) {
+            debug!(
+                room,
+                ?scene,
+                ?rotation,
+                "Still learning who is where; no scene yet"
+            );
+            return;
+        }
+        self.run_choice(room, scene, rotation);
+    }
+
+    /// The rotation a following room wants now for `who` (`None`: empty),
+    /// in the current period.
+    fn rotation_now(&self, room: &str, who: Option<&str>) -> Option<String> {
+        let setup = self.doc.rooms.get(room).filter(|s| s.follow)?;
+        periods::rotation_for(
+            &setup.rotations,
+            setup.empty_rotation.as_ref(),
+            &setup.by_period,
+            self.period.as_deref(),
+            who,
+        )
+        .map(str::to_string)
+    }
+
+    /// A choice: its scene first, then its rotation once the scene is done
+    /// (or at once, with no scene).
+    fn run_choice(&mut self, room: &str, scene: Option<String>, rotation: Option<String>) {
+        match scene {
+            Some(scene) => {
+                if let Some(r) = self.rooms.get_mut(room) {
+                    r.pending_rotation = rotation;
+                }
+                self.activate(room, scene);
+            }
+            None => {
+                if let Some(r) = self.rooms.get_mut(room) {
+                    r.pending_rotation = None;
+                }
+                if let Some(rotation) = rotation {
+                    self.play(room, rotation);
+                }
+            }
+        }
+    }
+
+    /// Plays a rotation's pick for now, off the loop; the answer comes back
+    /// as [`Input::RotationDone`].
+    fn play(&self, room: &str, rotation: String) {
+        let access = self.api.borrow().clone();
+        let tx = self.tx.clone();
+        let http = self.http.clone();
+        let room = room.to_string();
+        info!(room, rotation, "Playing the rotation {rotation} in {room}");
+        tokio::spawn(async move {
+            let result = match access {
+                None => Played::Failed(
+                    "homeCore hasn't given this plugin access to its rotations yet".to_string(),
+                ),
+                Some(a) if !a.scopes.iter().any(|s| s == "devices:command") => Played::Failed(
+                    "homeCore gave this plugin no permission to play rotations (devices:command)"
+                        .to_string(),
+                ),
+                Some(a) => play_rotation(&http, &a, &rotation).await,
+            };
+            let _ = tx
+                .send(Input::RotationDone {
+                    room,
+                    rotation,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    fn on_rotation_done(&mut self, room: &str, rotation: &str, result: Played, now: DateTime<Utc>) {
+        let Some(state) = self.rooms.get_mut(room) else {
+            return;
+        };
+        match result {
+            Played::Ok => {
+                state.last_rotation = Some(rotation.to_string());
+                state.last_rotation_at = Some(now);
+                state.rotation_error = None;
+                self.notices.clear("rotations_failing");
+            }
+            Played::NothingForNow(why) => {
+                info!(room, rotation, "The rotation {rotation} for {room} played nothing: {why}. That is how it was set up for this time of day");
+                state.last_rotation = Some(rotation.to_string());
+                state.last_rotation_at = Some(now);
+                state.rotation_error = None;
+            }
+            Played::Failed(e) => {
+                warn!(room, rotation, error = %e, "Could not play the rotation {rotation} in {room}: {e}. The error is shown on the room and on the plugin page");
+                state.rotation_error = Some(e.clone());
+                self.notices.raise(
+                    PluginNotice::warning(
+                        "rotations_failing",
+                        format!("A room's rotation could not be played: {e}"),
+                    )
+                    .with_remedy(
+                        "Check the rotation still exists, and that the plugin's access to homeCore \
+                         includes commanding devices (Plugins › ESPresense).",
+                    ),
+                );
+            }
+        }
     }
 
     /// The scene a following room wants now for `who` (`None`: empty), in
@@ -954,6 +1086,14 @@ impl Engine {
             }
             return;
         }
+        // The scene is done (or failed, which shouldn't hold back the music):
+        // now its rotation.
+        if let Some(rotation) = state.pending_rotation.take() {
+            self.play(room, rotation);
+        }
+        let Some(state) = self.rooms.get_mut(room) else {
+            return;
+        };
         match &result {
             Ok(()) => {
                 state.last_scene = Some(scene.to_string());
@@ -1668,15 +1808,25 @@ impl Engine {
                     self.period.as_deref(),
                     who.as_deref(),
                 )
-                .map(str::to_string)
-                .ok_or_else(|| {
-                    format!("{name} has no scene for who is there at this time of day")
-                })?;
-                info!(room, scene, "An automation asked {room} to run its scene; running {scene}, the one for who is there at this time of day");
+                .map(str::to_string);
+                let rotation = periods::rotation_for(
+                    &setup.rotations,
+                    setup.empty_rotation.as_ref(),
+                    &setup.by_period,
+                    self.period.as_deref(),
+                    who.as_deref(),
+                )
+                .map(str::to_string);
+                if scene.is_none() && rotation.is_none() {
+                    return Err(format!(
+                        "{name} has no scene or rotation for who is there at this time of day"
+                    ));
+                }
+                info!(room, ?scene, ?rotation, "An automation asked {room} to run its scene; running the scene and rotation for who is there at this time of day");
                 if let Some(r) = self.rooms.get_mut(room) {
                     r.held = false;
                 }
-                self.activate(room, scene);
+                self.run_choice(room, scene, rotation);
             }
             "stop_following" | "start_following" => {
                 let on = action == "start_following";
@@ -2014,12 +2164,26 @@ impl Engine {
             return;
         };
         let holder = state.holder.clone();
-        let Some(scene) = self.scene_now(room, holder.as_deref()) else {
+        let held = state.held;
+        // The period's rotation, when it isn't the one playing.
+        let rotation = self
+            .rotation_now(room, holder.as_deref())
+            .filter(|r| state.last_rotation.as_deref() != Some(r.as_str()));
+        let scene = self
+            .scene_now(room, holder.as_deref())
+            .filter(|s| state.last_scene.as_deref() != Some(s.as_str()));
+        let Some(scene) = scene else {
+            // No new scene: a new rotation plays by itself, as a scene would.
+            if let Some(rotation) = rotation {
+                if on_change != OnChange::OnArrival && !held {
+                    self.play(room, rotation);
+                }
+            }
             return;
         };
-        if state.last_scene.as_deref() == Some(scene.as_str()) {
+        let Some(state) = self.rooms.get(room) else {
             return;
-        }
+        };
         let settled = state
             .settled
             .clone()
@@ -2034,12 +2198,12 @@ impl Engine {
                 )
             }
             (OnChange::Follow, false, _) | (OnChange::UnlessChanged, false, None) => {
-                self.activate(room, scene)
+                self.run_choice(room, Some(scene), rotation)
             }
             (OnChange::UnlessChanged, false, Some(_)) => match settled {
                 Some(devices) => self.check_by_hand(room, devices, scene),
                 // How it left them was never read: it can't be told.
-                None => self.activate(room, scene),
+                None => self.run_choice(room, Some(scene), rotation),
             },
         }
     }
@@ -2130,7 +2294,10 @@ impl Engine {
             );
             return;
         }
-        self.activate(room, scene);
+        let rotation = self
+            .rotation_now(room, holder.as_deref())
+            .filter(|r| state.last_rotation.as_deref() != Some(r.as_str()));
+        self.run_choice(room, Some(scene), rotation);
     }
 
     async fn set_periods(&mut self, cmd: &Value, now: DateTime<Utc>) -> Result<Value, String> {
@@ -2299,7 +2466,9 @@ impl Engine {
             .ranks
             .iter()
             .chain(setup.scenes.keys())
+            .chain(setup.rotations.keys())
             .chain(setup.by_period.values().flat_map(|p| p.scenes.keys()))
+            .chain(setup.by_period.values().flat_map(|p| p.rotations.keys()))
             .find(|id| !self.is_tracked(id))
         {
             return Err(format!("{stranger} isn't tracked"));
@@ -2580,6 +2749,9 @@ impl Engine {
                     "last_scene": r.last_scene,
                     "last_scene_at": r.last_scene_at.map(iso),
                     "scene_error": r.scene_error,
+                    "last_rotation": r.last_rotation,
+                    "last_rotation_at": r.last_rotation_at.map(iso),
+                    "rotation_error": r.rotation_error,
                     "held": r.held,
                     "setup": self.doc.rooms.get(room).cloned().unwrap_or_default(),
                 })
@@ -2730,6 +2902,47 @@ async fn activate_scene(http: &reqwest::Client, a: &ApiAccess, scene: &str) -> R
     })
 }
 
+/// `POST /rotations/{id}/play` with the plugin's key: plays the rotation's
+/// pick for now, as an automation's step does.
+async fn play_rotation(http: &reqwest::Client, a: &ApiAccess, rotation: &str) -> Played {
+    let mut url = match reqwest::Url::parse(&format!("{}/", a.url.trim_end_matches('/'))) {
+        Ok(url) => url,
+        Err(e) => return Played::Failed(format!("homeCore's address is not a URL: {e}")),
+    };
+    match url.path_segments_mut() {
+        Ok(mut p) => {
+            p.pop_if_empty().extend(["rotations", rotation, "play"]);
+        }
+        Err(()) => return Played::Failed("homeCore's address can't take a path".into()),
+    }
+    let resp = match http.post(url).bearer_auth(&a.key).send().await {
+        Ok(r) => r,
+        Err(e) => return Played::Failed(format!("homeCore didn't answer: {e}")),
+    };
+    let status = resp.status();
+    if status.is_success() {
+        return Played::Ok;
+    }
+    let body = resp.text().await.unwrap_or_default();
+    let why = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| body.chars().take(200).collect());
+    played_from(status.as_u16(), why)
+}
+
+/// What homeCore's answer to playing a rotation means.
+fn played_from(status: u16, why: String) -> Played {
+    match status {
+        409 => Played::NothingForNow(why),
+        404 => Played::Failed("That rotation no longer exists".into()),
+        401 | 403 => Played::Failed(format!(
+            "homeCore refused this plugin playing rotations ({status})"
+        )),
+        _ => Played::Failed(format!("homeCore said {status}: {why}")),
+    }
+}
+
 /// `living_room` → `Living room`.
 fn title(room: &str) -> String {
     let words = room.replace(['_', '-'], " ");
@@ -2863,6 +3076,21 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_rotation_with_nothing_for_now_is_not_a_fault() {
+        assert!(matches!(
+            played_from(409, "none of Evening's choices is for now".into()),
+            Played::NothingForNow(w) if w.contains("for now")
+        ));
+        assert!(
+            matches!(played_from(404, String::new()), Played::Failed(w) if w.contains("no longer exists"))
+        );
+        assert!(
+            matches!(played_from(403, String::new()), Played::Failed(w) if w.contains("refused"))
+        );
+        assert!(matches!(played_from(500, "boom".into()), Played::Failed(w) if w.contains("boom")));
+    }
+
     #[test]
     fn only_a_phones_config_says_the_broker_kept_its_configs() {
         let beacon = "iBeacon:e5ca1ade-f007-ba11-0000-000000000000-64-39032".to_string();

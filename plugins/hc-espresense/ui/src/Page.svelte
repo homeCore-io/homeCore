@@ -59,6 +59,23 @@
 		if (hc) void readScenes();
 	});
 
+	// Rotations a room can also play, beside its scene.
+	let rotations = $state([]);
+	let rotationsError = $state('');
+	async function readRotations() {
+		try {
+			const r = await hc.fetch('/rotations');
+			if (!r.ok) throw new Error(`HTTP ${r.status}`);
+			rotations = sceneList(await r.json());
+			rotationsError = '';
+		} catch (e) {
+			rotationsError = `The rotations couldn’t be read (${e?.message || 'it failed'}), so none can be chosen.`;
+		}
+	}
+	$effect(() => {
+		if (hc) void readRotations();
+	});
+
 	// homeCore's modes, for a time of day that follows one.
 	let modes = $state([]);
 	let modesError = $state('');
@@ -139,8 +156,8 @@
 		['follow', 'Always change to the new time’s scene'],
 		['on_arrival', 'Leave it; the new scenes apply when someone next comes in']
 	];
-	function setCell(period, who, value) {
-		draft = withCell(draft, period, who, value);
+	function setCell(period, who, value, kind = 'scene') {
+		draft = withCell(draft, period, who, value, kind);
 		if (value && value !== KEEP && !draft.follow) draft.follow = true;
 	}
 
@@ -574,6 +591,7 @@
 															<th scope="row">{period ? periodName(period) : 'Any time'}</th>
 															{#each [...draft.ranks, null] as who (who ?? '')}
 																{@const value = cellOf(draft, period, who)}
+																{@const rotationOf = cellOf(draft, period, who, 'rotation')}
 																<td data-who={who ? nameOf(who) : 'Empty'}>
 																	<select
 																		aria-label="{period ? periodName(period) : 'Any time'}, {who ? nameOf(who) : 'empty'}"
@@ -589,6 +607,23 @@
 																		{#if value && value !== KEEP && !scenes.some((s) => s.id === value)}<option {value}>A scene that no longer exists</option>{/if}
 																		{#each scenes as s (s.id)}<option value={s.id}>{s.name}</option>{/each}
 																	</select>
+																	{#if rotations.length || rotationOf}
+																		<select
+																			class="also"
+																			aria-label="{period ? periodName(period) : 'Any time'}, {who ? nameOf(who) : 'empty'}, also play"
+																			value={rotationOf}
+																			onchange={(e) => setCell(period, who, e.currentTarget.value, 'rotation')}
+																		>
+																			{#if period}
+																				<option value="">Also play: as any time</option>
+																				<option value={KEEP}>Also play: nothing</option>
+																			{:else}
+																				<option value="">Also play: nothing</option>
+																			{/if}
+																			{#if rotationOf && rotationOf !== KEEP && !rotations.some((x) => x.id === rotationOf)}<option value={rotationOf}>A rotation that no longer exists</option>{/if}
+																			{#each rotations as x (x.id)}<option value={x.id}>Also play {x.name}</option>{/each}
+																		</select>
+																	{/if}
 																</td>
 															{/each}
 														</tr>
@@ -598,6 +633,11 @@
 										</div>
 										{#if !periods.length}<p class="hc-quiet small">Add times of day below to choose different scenes for mornings, evenings and nights.</p>{/if}
 										{#if scenesError}<p class="bad">{scenesError}</p>{/if}
+										{#if rotationsError}<p class="bad">{rotationsError}</p>{/if}
+										<p class="hc-quiet small">
+											A rotation plays after the scene: music, a playlist, the TV’s next pick. To run an automation when someone arrives, trigger it on their room.
+											<button class="link" onclick={() => hc.ui.navigate('/settings/automations/new')}>New automation</button>
+										</p>
 										<div class="hc-row">
 											<button class="hc-pill go" disabled={busy === 'room'} onclick={saveRoom}>Save</button>
 											<button class="hc-pill" onclick={() => ((editing = ''), (draft = null))}>Cancel</button>
@@ -1163,6 +1203,18 @@
 		min-width: 0;
 		text-overflow: ellipsis;
 	}
+	.scenes select.also {
+		margin-top: 0.25rem;
+		font-size: 0.9em;
+	}
+	.link {
+		border: none;
+		background: none;
+		padding: 0;
+		color: var(--accent);
+		font: inherit;
+		cursor: pointer;
+	}
 	/* Narrow (a phone): each time of day is a block, its choices labelled. */
 	@container (max-width: 34rem) {
 		.scenes {
@@ -1193,6 +1245,11 @@
 			gap: 0.5rem;
 			padding: 0.2rem 0;
 			border: 0;
+		}
+		/* The rotation sits under the scene, beside the same name. */
+		.scenes select.also {
+			grid-column: 2;
+			margin-top: 0;
 		}
 		.scenes td::before {
 			content: attr(data-who);

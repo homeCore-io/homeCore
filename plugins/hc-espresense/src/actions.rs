@@ -177,11 +177,13 @@ pub fn manifest() -> Capabilities {
         actions,
         // Room scenes are activated through homeCore's API.
         // Running room scenes; reading a scene and its devices, to tell
-        // whether the room was changed by hand since its scene ran.
+        // whether the room was changed by hand since its scene ran; playing
+        // a room's rotation (which commands its device).
         api_scopes: vec![
             "scenes:run".into(),
             "scenes:read".into(),
             "devices:read".into(),
+            "devices:command".into(),
         ],
     }
 }
@@ -199,7 +201,8 @@ mod tests {
             vec![
                 "scenes:run".to_string(),
                 "scenes:read".into(),
-                "devices:read".into()
+                "devices:read".into(),
+                "devices:command".into()
             ]
         );
     }
