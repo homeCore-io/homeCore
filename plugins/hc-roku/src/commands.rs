@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::discovery;
 use crate::ecp::{App, EcpClient, EcpError};
@@ -382,7 +382,7 @@ async fn run_action(
             let app_id = resolve_app_id(&wanted, ctx.apps)?;
             let params = launch_params(cmd);
             ensure_on(client, ctx).await?;
-            client.launch(&app_id, &params).await?;
+            launch(client, &app_id, &params).await?;
             Ok(json!({ "launched": app_id, "params": params_to_json(&params) }))
         }
         "play_youtube" => {
@@ -395,7 +395,7 @@ async fn run_action(
                 params.push(("MediaType".to_string(), v));
             }
             ensure_on(client, ctx).await?;
-            client.launch(&app_id, &params).await?;
+            launch(client, &app_id, &params).await?;
             Ok(json!({ "launched": app_id, "video": video }))
         }
         "select_source" | "select_input" | "set_source" => {
@@ -409,7 +409,7 @@ async fn run_action(
             }
             let app_id = resolve_app_id(&wanted, ctx.apps)?;
             ensure_on(client, ctx).await?;
-            client.launch(&app_id, &[]).await?;
+            launch(client, &app_id, &[]).await?;
             Ok(json!({ "launched": app_id }))
         }
         "install_app" | "install" => {
@@ -631,6 +631,42 @@ fn refuse_tracked_hold(key: &str, how: &str) -> Result<()> {
         bail!("{key} cannot be sent as a {how}: use {instead}, or press it");
     }
     Ok(())
+}
+
+/// Gaps between tries of a launch the Roku didn't answer: about 10 s in all.
+const LAUNCH_RETRIES: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(3),
+    Duration::from_secs(5),
+];
+
+/// Launch a channel, trying again when the Roku doesn't answer at all. Just
+/// after PowerOn a Roku TV says it is on before its ECP server takes
+/// requests again (the office TV dropped a launch this way, on HDMI 1 at
+/// boot); a refusal or an HTTP error is an answer, and is not retried.
+async fn launch(client: &EcpClient, app_id: &str, params: &[(String, String)]) -> Result<()> {
+    launch_with(client, app_id, params, &LAUNCH_RETRIES).await
+}
+
+async fn launch_with(
+    client: &EcpClient,
+    app_id: &str,
+    params: &[(String, String)],
+    gaps: &[Duration],
+) -> Result<()> {
+    let mut gaps = gaps.iter();
+    loop {
+        match client.launch(app_id, params).await {
+            Err(e) if matches!(e.downcast_ref::<EcpError>(), Some(EcpError::Unreachable(_))) => {
+                let Some(gap) = gaps.next() else {
+                    return Err(e);
+                };
+                info!(app_id, error = %e, "The Roku didn't answer the launch of channel {app_id} ({e}); it may still be starting up. Trying again in {} s", gap.as_secs());
+                tokio::time::sleep(*gap).await;
+            }
+            other => return other,
+        }
+    }
 }
 
 /// Wait for the Roku to say it is on, then a moment more for its home screen.
@@ -1505,6 +1541,69 @@ mod http_tests {
         .unwrap_err();
         assert!(e.to_string().contains("isn't a YouTube video"), "{e}");
         assert!(paths(&log).is_empty());
+    }
+
+    /// A launch the Roku drops (as just after PowerOn) is tried again and
+    /// goes through; one it answers with an error is not.
+    #[tokio::test]
+    async fn a_launch_the_roku_drops_is_tried_again() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&tries);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                // The first is dropped unanswered; the next is answered.
+                if seen.fetch_add(1, Relaxed) == 0 {
+                    drop(sock);
+                    continue;
+                }
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let client =
+            EcpClient::new(&addr.ip().to_string(), addr.port(), Duration::from_secs(5)).unwrap();
+        launch_with(&client, "837", &[], &[Duration::ZERO, Duration::ZERO])
+            .await
+            .unwrap();
+        assert_eq!(tries.load(Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn a_launch_answered_with_an_error_is_not_tried_again() {
+        let (client, log) = stub(1, 404, "").await;
+        let e = launch_with(&client, "837", &[], &[Duration::ZERO, Duration::ZERO])
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            e.downcast_ref::<EcpError>(),
+            Some(EcpError::NotSupported)
+        ));
+        assert_eq!(paths(&log), vec!["/launch/837"]);
+    }
+
+    #[tokio::test]
+    async fn a_roku_that_never_answers_fails_after_the_last_try() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let client = EcpClient::new("127.0.0.1", port, Duration::from_secs(2)).unwrap();
+        let e = launch_with(&client, "837", &[], &[Duration::ZERO, Duration::ZERO])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(e.downcast_ref::<EcpError>(), Some(EcpError::Unreachable(_))),
+            "{e}"
+        );
     }
 
     #[tokio::test]
