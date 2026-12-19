@@ -124,9 +124,7 @@ export function toSend(setup) {
         ([id, v]) => v && setup.ranks.includes(id),
       ),
     );
-  const scenes = Object.fromEntries(
-    Object.entries(setup.scenes).filter(([, v]) => v),
-  );
+  const scenes = chosen(setup.scenes);
   const out = {
     ranks: setup.ranks,
     overrides: setup.overrides.filter((o) => setup.ranks.includes(o)),
@@ -323,10 +321,51 @@ export function periodsProblem(periods) {
       if (s.at === "clock" && !/^([01]\d|2[0-3]):[0-5]\d$/.test(s.time ?? ""))
         return `${name} needs a time for each start.`;
       if (s.at === "sun" && !(Math.abs(Number(s.offset_min ?? 0)) <= 240))
-        return `${name}'s start is more than 4 hours from the sun.`;
+        return `${name}’s start is more than 4 hours from the sun.`;
+      if (s.at === "sun" && !Number.isInteger(Number(s.offset_min ?? 0)))
+        return `${name}’s start takes whole minutes from the sun.`;
     }
   }
+  // Two starting at the same clock time on a day: the first listed always
+  // wins, so the other never applies.
+  const seen = new Map();
+  for (const p of periods)
+    for (const s of p.starts)
+      if (s.at === "clock")
+        for (const d of s.days) {
+          const k = `${d} ${s.time}`;
+          const other = seen.get(k);
+          if (other && other !== p.name.trim())
+            return `${other} and ${p.name.trim()} both start at ${s.time} on the same day; move one.`;
+          seen.set(k, p.name.trim());
+        }
   return "";
+}
+
+/** A 1 m signal that can be saved: a whole or decimal dBm from -100 to -10. */
+export function calibrationOk(v) {
+  return typeof v === "number" && Number.isFinite(v) && v >= -100 && v <= -10;
+}
+
+/**
+ * Whether saving a room should run its choice now: it was just set to
+ * follow its people, or what it chooses changed while it follows. Changing
+ * only who ranks first doesn't (a change of holder runs it anyway).
+ */
+export function appliesNow(before, after) {
+  if (!after.follow) return false;
+  if (!before?.follow) return true;
+  const choices = (s) => {
+    const t = toSend(s);
+    return JSON.stringify([
+      t.scenes,
+      t.empty_scene,
+      t.rotations ?? {},
+      t.empty_rotation ?? null,
+      t.by_period,
+    ]);
+  };
+  return choices(before) !== choices(after);
 }
 
 /**
@@ -550,9 +589,24 @@ export function settingsChanges(fields, settings, draft) {
     let value = null;
     if (is !== "") {
       value = f.kind === "words" ? is : Number(is);
-      if (typeof value === "number" && !Number.isFinite(value)) {
-        errors.push(`${f.label} takes a number`);
-        continue;
+      if (typeof value === "number") {
+        if (!Number.isFinite(value)) {
+          errors.push(`${f.label} takes a number`);
+          continue;
+        }
+        if (f.kind === "int" && !Number.isInteger(value)) {
+          errors.push(`${f.label} takes a whole number`);
+          continue;
+        }
+        if (
+          (f.min != null && value < f.min) ||
+          (f.max != null && value > f.max)
+        ) {
+          errors.push(
+            `${f.label} takes ${f.min ?? "any"} to ${f.max ?? "any"}${f.unit ? ` ${f.unit}` : ""}`,
+          );
+          continue;
+        }
       }
     }
     board[f.key] = value;

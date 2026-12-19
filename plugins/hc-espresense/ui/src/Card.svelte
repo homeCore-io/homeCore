@@ -31,13 +31,18 @@
 	const name = $derived(dev ? hc.devices.label(dev) : '');
 	const who = $derived(Array.isArray(a.occupants) ? a.occupants : []);
 	const off = $derived(dev?.available === false);
+	// Everyone but the one who has the room: only one of them, if two share a name.
+	function others(all, name) {
+		const i = all.indexOf(name);
+		return i < 0 ? all : [...all.slice(0, i), ...all.slice(i + 1)];
+	}
 	const line = $derived(
 		off
 			? 'Its node is offline'
 			: !who.length
 				? 'Empty'
 				: a.active_person_name && who.length > 1
-					? `${a.active_person_name}’s, with ${who.filter((w) => w !== a.active_person_name).join(', ')}`
+					? `${a.active_person_name}’s, with ${others(who, a.active_person_name).join(', ')}`
 					: who.join(', ')
 	);
 </script>

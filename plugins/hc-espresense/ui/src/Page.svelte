@@ -9,7 +9,7 @@
 	import { untrack } from 'svelte';
 	// The app's own time picker, in an app that has one (v0.1.113 on); else the browser's.
 	const appPicker = typeof customElements !== 'undefined' && !!customElements.get('hc-time-input');
-	import { DAYS, KEEP, STARTER_PERIODS, anyScene, cellOf, dayWords, periodId, periodWords, periodsProblem, withCell, adopt, ago, bySection, calibrationFrom, calibrationNote, distance, failed, loginUser, move, nodeAfter, roomsMatching, rulesWords, sceneList, settingsChanges, settingsDraft, settingsDrift, setupOf, signalsFor, toSend, unrank, uptime } from './lib/espresense.js';
+	import { DAYS, KEEP, STARTER_PERIODS, anyScene, cellOf, dayWords, periodId, periodWords, periodsProblem, withCell, adopt, ago, bySection, calibrationFrom, calibrationNote, distance, failed, loginUser, move, nodeAfter, roomsMatching, rulesWords, sceneList, settingsChanges, settingsDraft, settingsDrift, setupOf, signalsFor, toSend, unrank, uptime, appliesNow, calibrationOk } from './lib/espresense.js';
 
 	let { host: hc } = $props();
 	// A time of day in the person's clock (6:30 PM or 18:30), in an app that says which.
@@ -26,9 +26,16 @@
 	// Reads can overlap (the poll, and one after each action): only the
 	// newest one asked for is shown.
 	let statusAsked = 0;
+	// The poll waits for its last read: a plugin that answers slower than
+	// the poll would otherwise have every answer, failures too, replaced by
+	// a newer read before it is shown, and the page would freeze silently.
+	let reading = false;
 	async function readStatus() {
 		const n = ++statusAsked;
-		const r = await hc.query('status');
+		reading = true;
+		const r = await hc.query('status').finally(() => {
+			if (n === statusAsked) reading = false;
+		});
 		if (n !== statusAsked) return;
 		statusError = failed(r);
 		if (!statusError) status = r.data;
@@ -38,7 +45,7 @@
 		void readStatus();
 		const t = setInterval(() => {
 			now = Date.now();
-			void readStatus();
+			if (!reading) void readStatus();
 		}, 3000);
 		return () => clearInterval(t);
 	});
@@ -140,7 +147,7 @@
 				id,
 				name: p.name.trim(),
 				starts: p.starts.map((st) =>
-					st.at === 'clock' ? { days: st.days, at: 'clock', time: st.time } : { days: st.days, at: 'sun', event: st.event, offset_min: Number(st.offset_min) || 0 }
+					st.at === 'clock' ? { days: st.days, at: 'clock', time: st.time } : { days: st.days, at: 'sun', event: st.event, offset_min: Math.round(Number(st.offset_min)) || 0 }
 				),
 				...(p.mode ? { mode: p.mode } : {})
 			};
@@ -224,15 +231,19 @@
 	let roomFilter = $state('');
 	const shownRooms = $derived(roomsMatching(rooms, roomFilter, nameOf));
 	let draft = $state(null);
+	// The setup as it was when editing began, to tell what changed.
+	let draftWas = null;
+	let adding = $state('');
 	function edit(room) {
 		editing = room.room;
 		draft = setupOf(room);
+		draftWas = setupOf(room);
 	}
 	// Said in the room's own card, where it was edited.
 	let roomSaved = $state(null);
 	async function saveRoom() {
 		const room = editing;
-		if (await act('room', 'set_room', { room, setup: toSend(draft), apply_now: draft.follow })) {
+		if (await act('room', 'set_room', { room, setup: toSend(draft), apply_now: appliesNow(draftWas, draft) })) {
 			roomSaved = { room, at: Date.now() };
 			editing = '';
 			draft = null;
@@ -267,6 +278,10 @@
 
 	// Enrolling: on which node, and for whom.
 	let enrollRoom = $state('');
+	// The chosen node went offline: choose again, rather than send to it.
+	$effect(() => {
+		if (enrollRoom && enrollLeft <= 0 && !nodes.some((n) => n.room === enrollRoom && n.online)) enrollRoom = '';
+	});
 	let enrollName = $state('');
 	let enrollStarted = $state(0);
 	// The node pairing is open on, which the select may have moved off.
@@ -341,7 +356,11 @@
 		const ch = nodeChanges;
 		if (!canUseNow || !ch) return;
 		if (await act('tune', 'node_command', { room: n.room, command: ch.live })) {
-			said = `${n.name}: in use now. Save and restart to keep it after the node restarts.`;
+			const words = `${n.name}: sent. It shows under the node once the node confirms it; Save and restart keeps it after a restart.`;
+			said = words;
+			setTimeout(() => {
+				if (said === words) said = '';
+			}, 8000);
 			closeTune();
 		}
 	}
@@ -508,6 +527,7 @@
 										<span class="hc-quiet">Off</span>
 									{/if}
 									{#if r.scene_error}<div class="bad small">{r.scene_error}</div>{/if}
+									{#if r.rotation_error}<div class="bad small">{r.rotation_error}</div>{/if}
 									{#if roomSaved?.room === r.room && now - roomSaved.at < 8000}<div class="good small" role="status">Saved.</div>{/if}
 								</td>
 								<td class="actions">
@@ -551,17 +571,19 @@
 												{#if unranked.length}
 													<label class="hc-field">
 														<span class="hc-label">Add a person</span>
-														<select
-															value=""
-															onchange={(e) => {
-																const id = e.currentTarget.value;
-																if (id) draft.ranks = [...draft.ranks, id];
-																e.currentTarget.value = '';
-															}}
-														>
-															<option value="">Choose…</option>
-															{#each unranked as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
-														</select>
+														<span class="hc-row">
+															<select bind:value={adding}>
+																<option value="">Choose…</option>
+																{#each unranked as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
+															</select>
+															<button
+																class="hc-pill"
+																disabled={!adding}
+																onclick={() => {
+																	if (adding && !draft.ranks.includes(adding)) draft.ranks = [...draft.ranks, adding];
+																	adding = '';
+																}}>Add</button>
+														</span>
 													</label>
 												{/if}
 											</div>
@@ -773,6 +795,7 @@
 											bind:value={newName}
 											aria-label={`New name for ${p.name}`}
 											onkeydown={async (e) => {
+												if (e.key === 'Escape') renaming = '';
 												if (e.key === 'Enter' && busy !== 'rename' && (await act('rename', 'rename', { id: p.id, name: newName }))) renaming = '';
 											}}
 										/>
@@ -848,10 +871,11 @@
 											<div class="hc-row">
 												<label class="hc-field"><span class="hc-label">Signal at 1 m (dBm)</span><input type="number" min="-100" max="0" bind:value={calValue} /></label>
 												{#if cal}<button class="hc-pill" onclick={() => calFrom(p, calRoom)}>Use {roomName(cal.room)} now</button>{/if}
-												<button class="hc-pill go" disabled={busy === 'cal'} onclick={async () => { if (await act('cal', 'calibrate', { id: p.id, rssi_at_1m: Number(calValue) }, `${p.name} calibrated.`)) calibrating = ''; }}>Save</button>
+												<button class="hc-pill go" disabled={busy === 'cal' || !calibrationOk(calValue)} onclick={async () => { if (calibrationOk(calValue) && (await act('cal', 'calibrate', { id: p.id, rssi_at_1m: calValue }, `${p.name} calibrated.`))) calibrating = ''; }}>Save</button>
 												<button class="hc-pill" onclick={() => (calibrating = '')}>Cancel</button>
 											</div>
-											{#if calibrationNote(Number(calValue))}<p class="warn small">{calibrationNote(Number(calValue))}</p>{/if}
+											{#if !calibrationOk(calValue)}<p class="warn small">Give the signal at 1 m, from -100 to -10 dBm.</p>
+											{:else if calibrationNote(calValue)}<p class="warn small">{calibrationNote(calValue)}</p>{/if}
 										</div>
 									</td>
 								</tr>
@@ -917,6 +941,7 @@
 									{n.online === true ? `Up ${uptime(n.uptime_s)}` : n.online === false ? 'Offline' : 'Not said'}
 									{#if nodeNote(n.room)}<div class="small {nodeNote(n.room).tone}" role="status">{nodeNote(n.room).text}</div>{/if}
 									{#if n.update_error}<div class="bad small">{n.update_error}</div>{/if}
+									{#if n.unconfirmed?.length}<div class="warn small">Hasn’t confirmed {n.unconfirmed.join(', ')}: it may have hung. Power cycle it, then send again.</div>{/if}
 									{#if n.configs_error}<div class="bad small">Couldn’t check its pairings: {n.configs_error}</div>
 									{:else if n.missing_configs?.length}<div class="warn small">Doesn’t recognise {n.missing_configs.join(', ')}: it is missing their pairing</div>{/if}
 								</td>
@@ -928,7 +953,7 @@
 										{#if admin}<button class="hc-pill" aria-expanded={tuning === n.room} onclick={() => tune(n)}>{tuning === n.room ? 'Close' : 'Settings'}</button>{/if}
 										<button class="hc-pill" disabled={busy === 'node' || !!nodeWork[n.room]} aria-label={`Restart ${n.name}`} onclick={() => nodeDo(n, 'restart')}>Restart</button>
 										<button class="hc-pill" disabled={busy === 'node' || !!nodeWork[n.room]} aria-label={`Update ${n.name}`} onclick={() => nodeDo(n, 'update')}>Update</button>
-									{:else if admin && n.online !== true}
+									{:else if admin && n.online !== true && !nodeWork[n.room]}
 										<button
 											class="hc-pill danger"
 											onclick={async () => {
@@ -1294,6 +1319,7 @@
 	}
 	.days {
 		display: inline-flex;
+		flex-wrap: wrap;
 		gap: 0.15rem;
 	}
 	.day {

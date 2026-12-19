@@ -197,6 +197,8 @@ pub fn parse(topic: &str, payload: &[u8]) -> Msg {
                 },
             }
         }
+        // `*` is every node's setting at once, never a node itself.
+        [BRANCH, "rooms", "*", _] => Msg::Ignored("a setting for every node"),
         [BRANCH, "rooms", room, "status"] => match text(payload).as_str() {
             "online" => Msg::Status {
                 room: (*room).to_string(),
@@ -218,7 +220,6 @@ pub fn parse(topic: &str, payload: &[u8]) -> Msg {
         // An empty retained message clears a node's value (forgetting a
         // node does it): never a node that is there.
         [BRANCH, "rooms", _, _] if payload.is_empty() => Msg::Ignored("a node's value, cleared"),
-        [BRANCH, "rooms", "*", _] => Msg::Ignored("a setting for every node"),
         [BRANCH, "rooms", room, key] => Msg::Setting {
             room: (*room).to_string(),
             key: (*key).to_string(),

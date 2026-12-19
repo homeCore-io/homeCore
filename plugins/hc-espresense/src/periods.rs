@@ -303,8 +303,42 @@ pub fn changed(
         })
 }
 
+/// The local time to judge times of day by: `now`, or the latest seen
+/// while the clock is behind it by up to 2 hours (clocks going back for
+/// daylight saving). A bigger step back (the time zone or clock changed) is
+/// taken as it is.
+pub fn judged_at(high: &mut Option<NaiveDateTime>, now: NaiveDateTime) -> NaiveDateTime {
+    match *high {
+        Some(h) if now < h && h - now <= chrono::Duration::hours(2) => h,
+        _ => {
+            *high = Some(now);
+            now
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_repeated_hour_when_clocks_go_back_is_judged_once() {
+        use chrono::NaiveDate;
+        let at = |h, m| {
+            NaiveDate::from_ymd_opt(2026, 11, 1)
+                .unwrap()
+                .and_hms_opt(h, m, 0)
+                .unwrap()
+        };
+        let mut high = None;
+        assert_eq!(super::judged_at(&mut high, at(1, 50)), at(1, 50));
+        // 02:00 summer time is 01:00 again: held at 01:50 until it passes.
+        assert_eq!(super::judged_at(&mut high, at(1, 0)), at(1, 50));
+        assert_eq!(super::judged_at(&mut high, at(1, 40)), at(1, 50));
+        assert_eq!(super::judged_at(&mut high, at(1, 51)), at(1, 51));
+        // A clock set back three hours is taken as it is.
+        let before = at(1, 51) - chrono::Duration::hours(3);
+        assert_eq!(super::judged_at(&mut high, before), before);
+    }
+
     use super::*;
     use chrono::NaiveDate;
 

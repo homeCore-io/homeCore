@@ -67,6 +67,11 @@ pub struct Doc {
     /// The house's times of day, in the order they are shown.
     #[serde(default)]
     pub periods: Vec<Period>,
+    /// Every node (by room) heard since it was set up, until it is
+    /// forgotten: one unplugged while homeCore restarts left nothing on the
+    /// broker to say it exists, and its devices would have been removed.
+    #[serde(default)]
+    pub nodes: BTreeSet<String>,
 }
 
 pub struct Store {
