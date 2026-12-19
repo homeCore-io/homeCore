@@ -111,10 +111,12 @@ mod tests {
 
     #[tokio::test]
     async fn nothing_listening_says_so() {
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        // A port held, bound but not listening: a connection is refused, and
+        // no other test's stand-in broker can take the port meanwhile (a
+        // freed port could be, and then the login was refused instead).
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = held.local_addr().unwrap().port();
         let err = broker_login("127.0.0.1", port, "u", "p").await.unwrap_err();
         assert!(
             err.to_string().contains("couldn't reach the broker"),

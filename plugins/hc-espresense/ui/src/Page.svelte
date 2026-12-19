@@ -9,7 +9,7 @@
 	import { untrack } from 'svelte';
 	// The app's own time picker, in an app that has one (v0.1.113 on); else the browser's.
 	const appPicker = typeof customElements !== 'undefined' && !!customElements.get('hc-time-input');
-	import { DAYS, KEEP, STARTER_PERIODS, anyScene, cellOf, dayWords, periodId, periodWords, periodsProblem, withCell, adopt, ago, bySection, calibrationFrom, calibrationNote, distance, failed, loginUser, move, nodeAfter, roomsMatching, rulesWords, sceneList, settingsChanges, settingsDraft, settingsDrift, setupOf, signalsFor, toSend, unrank, uptime, appliesNow, calibrationOk } from './lib/espresense.js';
+	import { DAYS, KEEP, STARTER_PERIODS, anyScene, atWords, cellOf, dayPlan, dayWords, initials, minuteTime, nearness, periodColor, personColor, periodId, periodsProblem, withCell, adopt, ago, bySection, calibrationFrom, calibrationNote, distance, failed, loginUser, move, nodeAfter, roomsMatching, rulesWords, sceneList, settingsChanges, settingsDraft, settingsDrift, setupOf, signalsFor, toSend, unrank, uptime, appliesNow, calibrationOk } from './lib/espresense.js';
 
 	let { host: hc } = $props();
 	// A time of day in the person's clock (6:30 PM or 18:30), in an app that says which.
@@ -107,11 +107,19 @@
 
 	const periods = $derived(status?.periods ?? []);
 	const periodName = (id) => periods.find((p) => p.id === id)?.name ?? id;
+	// Today, Monday 0, and the minute of the day, for the timeline.
+	const weekday = $derived((new Date(now).getDay() + 6) % 7);
+	const nowMinute = $derived(new Date(now).getHours() * 60 + new Date(now).getMinutes());
+	const hourText = (h) => timeText(minuteTime(h * 60)).replace(':00', '');
 	// The times of day being edited, or null.
 	let periodsDraft = $state(null);
 	const periodsIssue = $derived(periodsDraft ? periodsProblem(periodsDraft) : '');
 	function editPeriods(start) {
-		periodsDraft = $state.snapshot(start ?? periods).map((p) => ({ ...p, mode: p.mode ?? '' }));
+		periodsDraft = $state.snapshot(start ?? periods).map((p) => ({
+			...p,
+			mode: p.mode ?? '',
+			starts: p.starts.map((st) => (st.at === 'sun' ? { ...st, before: Number(st.offset_min) < 0 } : st))
+		}));
 	}
 	function addPeriod() {
 		const taken = periodsDraft.map((p) => p.id);
@@ -135,6 +143,7 @@
 			start.at = 'sun';
 			start.event = start.event ?? 'sunset';
 			start.offset_min = start.offset_min ?? 0;
+			start.before = Number(start.offset_min) < 0;
 		}
 	}
 	async function savePeriods() {
@@ -172,6 +181,9 @@
 	const people = $derived(status?.people ?? []);
 	const rooms = $derived(status?.rooms ?? []);
 	const nearby = $derived(status?.nearby ?? []);
+	// Seen nearby can run to dozens: the nearest few, unless asked for all.
+	const NEARBY_SHOWN = 12;
+	let allNearby = $state(false);
 	const nameOf = (id) => people.find((p) => p.id === id)?.name ?? id;
 	const roomName = (r) => rooms.find((x) => x.room === r)?.name ?? nodes.find((n) => n.room === r)?.name ?? r;
 	const sceneName = (id) => scenes.find((s) => s.id === id)?.name ?? id;
@@ -470,15 +482,41 @@
 	{:else if !status}
 		<p class="hc-quiet">Asking the plugin…</p>
 	{:else}
-		<header class="hc-row sum">
-			<span class="hc-tag {online === nodes.length && nodes.length ? 'good' : nodes.length ? 'warn' : ''}">
-				{nodes.length ? `${online} of ${nodes.length} node${nodes.length === 1 ? '' : 's'} online` : 'No nodes yet'}
-			</span>
-			<span class="hc-tag">{people.length ? `${home} of ${people.length} home` : 'Nobody tracked yet'}</span>
-			{#if !status.scenes_access}
-				<span class="hc-tag warn">homeCore hasn’t given the plugin access to scenes yet</span>
-			{/if}
+		{@const nowPeriod = periods.findIndex((p) => p.id === status.period)}
+		{@const inUse = rooms.filter((r) => r.present.length).length}
+		<header class="sum">
+			<div class="stat">
+				<span class="stat-label">Home</span>
+				<span class="stat-value">{home}<small>/{people.length}</small></span>
+				<span class="faces">
+					{#each people.filter((p) => p.home) as p (p.id)}
+						<span class="avatar xs" style:--who={personColor(p.id)} title={p.name}>{initials(p.name)}</span>
+					{:else}
+						<span class="hc-quiet small">{people.length ? 'Everyone’s away' : 'Nobody tracked yet'}</span>
+					{/each}
+				</span>
+			</div>
+			<div class="stat">
+				<span class="stat-label">Rooms in use</span>
+				<span class="stat-value">{inUse}<small>/{rooms.length}</small></span>
+				<span class="hc-quiet small">{inUse ? rooms.filter((r) => r.present.length).map((r) => r.name).join(', ') : 'All empty'}</span>
+			</div>
+			<div class="stat" class:alert={nodes.length && online < nodes.length}>
+				<span class="stat-label">Nodes online</span>
+				<span class="stat-value">{online}<small>/{nodes.length}</small></span>
+				<span class="hc-quiet small">
+					{#if !nodes.length}No nodes yet{:else if online === nodes.length}<span class="pulse" aria-hidden="true"></span>All listening{:else}{nodes.length - online} not answering{/if}
+				</span>
+			</div>
+			<div class="stat" style:--tod={nowPeriod >= 0 ? periodColor(periods[nowPeriod].name, nowPeriod) : 'var(--line)'}>
+				<span class="stat-label">Time of day</span>
+				<span class="stat-value tod">{nowPeriod >= 0 ? periods[nowPeriod].name : 'Any time'}</span>
+				<span class="hc-quiet small">{periods.length ? `${periods.length} set up` : 'None set up'}</span>
+			</div>
 		</header>
+		{#if !status.scenes_access}
+			<p class="hc-tag warn">homeCore hasn’t given the plugin access to scenes yet</p>
+		{/if}
 		{#if statusError}<p class="bad">Last read failed: {statusError}</p>{/if}
 		{#if problem || said}
 			<!-- Kept in view: an action's answer, from a row far down the page. -->
@@ -491,7 +529,10 @@
 		<!-- Rooms -->
 		<section>
 			<div class="hc-row between">
-				<h2 class="hc-head">Rooms</h2>
+				<div class="sec-head">
+					<h2 class="hc-head">Rooms</h2>
+					{#if rooms.length}<span class="count">{rooms.length}</span>{/if}
+				</div>
 				{#if rooms.length > 8 || roomFilter}
 					<input class="filter" type="search" placeholder="Find a room or person" aria-label="Find a room or person" bind:value={roomFilter} />
 				{/if}
@@ -501,177 +542,217 @@
 			{:else if !shownRooms.length}
 				<p class="hc-quiet">No room matches.</p>
 			{:else}
-				<table class="hc-table rooms">
-					<thead><tr><th>Room</th><th>Here</th><th>Scenes</th><th></th></tr></thead>
-					<tbody>
-						{#each shownRooms as r (r.room)}
-							{@const setup = setupOf(r)}
-							<tr class:open={editing === r.room}>
-								<td><strong>{r.name}</strong></td>
-								<td>
-									{#if r.present.length}
-										{#each r.present as p, i (p.id)}{i ? ', ' : ''}<span class:holder={p.id === r.holder}>{nameOf(p.id)}</span>{/each}
-										{#if r.holder}<div class="hc-quiet small">Follows {nameOf(r.holder)} since {ago(r.holder_since, now)}</div>{/if}
-									{:else}
-										<span class="hc-quiet">Empty</span>
-									{/if}
-								</td>
-								<td>
-									{#if setup.follow}
-										{r.last_scene ? sceneName(r.last_scene) : 'On'}
-										{#if r.last_scene}<div class="hc-quiet small">{ago(r.last_scene_at, now)}</div>{/if}
-										{#if r.held}<div class="hc-quiet small">Changed by hand; kept until someone comes or goes</div>{/if}
-									{:else if hasScenes(setup)}
-										<span class="warn">Chosen, but off</span>
-									{:else}
-										<span class="hc-quiet">Off</span>
-									{/if}
-									{#if r.scene_error}<div class="bad small">{r.scene_error}</div>{/if}
-									{#if r.rotation_error}<div class="bad small">{r.rotation_error}</div>{/if}
-									{#if roomSaved?.room === r.room && now - roomSaved.at < 8000}<div class="good small" role="status">Saved.</div>{/if}
-								</td>
-								<td class="actions">
-									{#if canAct}
-										<button class="hc-pill" aria-expanded={editing === r.room} onclick={() => (editing === r.room ? ((editing = ''), (draft = null)) : edit(r))}>
-											{editing === r.room ? 'Close' : 'People and scenes'}
-										</button>
-									{/if}
-								</td>
-							</tr>
-							{#if editing === r.room && draft}
-								<tr class="editing">
-									<td colspan="4">
-										<div class="editor">
-											<div class="col">
-												<label class="hc-row">
-													<input type="checkbox" bind:checked={draft.follow} />
-													Scenes follow the room’s people
-												</label>
-												{#if hasScenes(draft) && !draft.follow}<p class="warn small">Scenes are chosen but don’t run while this is off.</p>{/if}
-												<h3 class="hc-label">People, first has the room</h3>
-												{#if !draft.ranks.length}<p class="hc-quiet">No one ranked: whoever comes in first has the room.</p>{/if}
-												<ol>
-													{#each draft.ranks as id, i (id)}
-														<li>
-															<div class="hc-row between">
-																<span>{nameOf(id)}</span>
-																<span class="hc-row">
-																	<button class="hc-pill" disabled={i === 0} onclick={() => (draft.ranks = move(draft.ranks, id, -1))} aria-label={`Move ${nameOf(id)} up`}>↑</button>
-																	<button class="hc-pill" disabled={i === draft.ranks.length - 1} onclick={() => (draft.ranks = move(draft.ranks, id, 1))} aria-label={`Move ${nameOf(id)} down`}>↓</button>
-																	<button class="hc-pill" aria-label={`Remove ${nameOf(id)}`} onclick={() => (draft = unrank(draft, id))}>Remove</button>
-																</span>
-															</div>
-															<label class="hc-row small">
-																<input type="checkbox" checked={draft.overrides.includes(id)} onchange={() => toggleOverride(id)} />
-																Takes the room from anyone ranked lower
-															</label>
-														</li>
-													{/each}
-												</ol>
-												{#if unranked.length}
-													<label class="hc-field">
-														<span class="hc-label">Add a person</span>
-														<span class="hc-row">
-															<select bind:value={adding}>
-																<option value="">Choose…</option>
-																{#each unranked as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
-															</select>
-															<button
-																class="hc-pill"
-																disabled={!adding}
-																onclick={() => {
-																	if (adding && !draft.ranks.includes(adding)) draft.ranks = [...draft.ranks, adding];
-																	adding = '';
-																}}>Add</button>
-														</span>
-													</label>
-												{/if}
-											</div>
-											<div class="col">
-												<p class="hc-quiet">{rulesWords(draft, nameOf)}</p>
-												{#if periods.length}
-													<fieldset class="choice">
-														<legend class="hc-label">When the time of day changes with someone here</legend>
-														{#each ON_CHANGE as [value, words] (value)}
-															<label class="hc-row small"><input type="radio" name="on_change_{r.room}" {value} bind:group={draft.on_change} />{words}</label>
-														{/each}
-													</fieldset>
-												{/if}
-											</div>
-										</div>
-										<div class="grid-wrap">
-											<table class="hc-table scenes" style:--cols={draft.ranks.length + 1}>
-												<thead>
-													<tr>
-														<th>Time of day</th>
-														{#each [...draft.ranks, null] as who (who ?? '')}<th>{who ? nameOf(who) : 'Empty'}</th>{/each}
-													</tr>
-												</thead>
-												<tbody>
-													{#each [null, ...periods.map((p) => p.id)] as period (period ?? '')}
-														<tr>
-															<th scope="row">{period ? periodName(period) : 'Any time'}</th>
-															{#each [...draft.ranks, null] as who (who ?? '')}
-																{@const value = cellOf(draft, period, who)}
-																{@const rotationOf = cellOf(draft, period, who, 'rotation')}
-																<td data-who={who ? nameOf(who) : 'Empty'}>
-																	<select
-																		aria-label="{period ? periodName(period) : 'Any time'}, {who ? nameOf(who) : 'empty'}"
-																		{value}
-																		onchange={(e) => setCell(period, who, e.currentTarget.value)}
-																	>
-																		{#if period}
-																			<option value="">As any time</option>
-																			<option value={KEEP}>Leave as is</option>
-																		{:else}
-																			<option value="">No scene</option>
-																		{/if}
-																		{#if value && value !== KEEP && !scenes.some((s) => s.id === value)}<option {value}>A scene that no longer exists</option>{/if}
-																		{#each scenes as s (s.id)}<option value={s.id}>{s.name}</option>{/each}
-																	</select>
-																	{#if rotations.length || rotationOf}
-																		<select
-																			class="also"
-																			aria-label="{period ? periodName(period) : 'Any time'}, {who ? nameOf(who) : 'empty'}, also play"
-																			value={rotationOf}
-																			onchange={(e) => setCell(period, who, e.currentTarget.value, 'rotation')}
-																		>
-																			{#if period}
-																				<option value="">Also play: as any time</option>
-																				<option value={KEEP}>Also play: nothing</option>
-																			{:else}
-																				<option value="">Also play: nothing</option>
-																			{/if}
-																			{#if rotationOf && rotationOf !== KEEP && !rotations.some((x) => x.id === rotationOf)}<option value={rotationOf}>A rotation that no longer exists</option>{/if}
-																			{#each rotations as x (x.id)}<option value={x.id}>Also play {x.name}</option>{/each}
-																		</select>
-																	{/if}
-																</td>
-															{/each}
-														</tr>
-													{/each}
-												</tbody>
-											</table>
-										</div>
-										{#if !periods.length}<p class="hc-quiet small">Add times of day below to choose different scenes for mornings, evenings and nights.</p>{/if}
-										{#if scenesError}<p class="bad">{scenesError}</p>{/if}
-										{#if rotationsError}<p class="bad">{rotationsError}</p>{/if}
-										<p class="hc-quiet small">
-											A rotation plays after the scene: music, a playlist, the TV’s next pick. To run an automation when someone arrives, trigger it on their room.
-											<button class="link" onclick={() => hc.ui.navigate('/settings/automations/new')}>New automation</button>
-										</p>
-										<div class="hc-row">
-											<button class="hc-pill go" disabled={busy === 'room'} onclick={saveRoom}>Save</button>
-											<button class="hc-pill" onclick={() => ((editing = ''), (draft = null))}>Cancel</button>
-										</div>
-									</td>
-								</tr>
+				<div class="room-grid">
+					{#each shownRooms as r (r.room)}
+						{@const setup = setupOf(r)}
+						{@const lit = setup.follow && r.present.length}
+						<article class="room" class:occupied={r.present.length} class:open={editing === r.room}>
+							<div class="room-top">
+								<h3>{r.name}</h3>
+								{#if setup.follow}
+									<span class="chip" class:on={lit} title={r.last_scene ? `Last scene ${ago(r.last_scene_at, now)}` : 'Scenes follow the room’s people'}>
+										<span class="bulb" aria-hidden="true"></span>{r.last_scene ? sceneName(r.last_scene) : 'Scenes on'}
+									</span>
+								{:else if hasScenes(setup)}
+									<span class="chip warn">Chosen, but off</span>
+								{:else}
+									<span class="chip">Scenes off</span>
+								{/if}
+							</div>
+							<div class="who">
+								{#each r.present as p (p.id)}
+									<span class="person-chip" class:holder={p.id === r.holder} style:--who={personColor(p.id)}>
+										<span class="avatar xs">{initials(nameOf(p.id))}</span>{nameOf(p.id)}
+									</span>
+								{:else}
+									<span class="hc-quiet">Empty</span>
+								{/each}
+							</div>
+							<div class="room-notes">
+								{#if r.holder}<div class="hc-quiet small">Follows {nameOf(r.holder)} since {ago(r.holder_since, now)}</div>{/if}
+								{#if r.held}<div class="hc-quiet small">Changed by hand; kept until someone comes or goes</div>{/if}
+								{#if r.scene_error}<div class="bad small">{r.scene_error}</div>{/if}
+								{#if r.rotation_error}<div class="bad small">{r.rotation_error}</div>{/if}
+								{#if roomSaved?.room === r.room && now - roomSaved.at < 8000}<div class="good small" role="status">Saved.</div>{/if}
+							</div>
+							{#if canAct}
+								<button class="card-action" aria-expanded={editing === r.room} onclick={() => (editing === r.room ? ((editing = ''), (draft = null)) : edit(r))}>
+									{editing === r.room ? 'Close' : 'People and scenes'}
+								</button>
 							{/if}
-						{/each}
-					</tbody>
-				</table>
+						</article>
+						{#if editing === r.room && draft}
+							<div class="hc-card panel">
+								<h3 class="panel-head">{r.name}: people and scenes</h3>
+								<div class="editor">
+							<div class="col">
+								<label class="hc-row">
+									<input type="checkbox" bind:checked={draft.follow} />
+									Scenes follow the room’s people
+								</label>
+								{#if hasScenes(draft) && !draft.follow}<p class="warn small">Scenes are chosen but don’t run while this is off.</p>{/if}
+								<h3 class="hc-label">People, first has the room</h3>
+								{#if !draft.ranks.length}<p class="hc-quiet">No one ranked: whoever comes in first has the room.</p>{/if}
+								<ol class="ranks">
+									{#each draft.ranks as id, i (id)}
+										<li>
+											<div class="hc-row between">
+												<span class="rank-who" style:--who={personColor(id)}><span class="avatar xs">{initials(nameOf(id))}</span>{nameOf(id)}</span>
+												<span class="rank-tools">
+													<button class="icon" disabled={i === 0} onclick={() => (draft.ranks = move(draft.ranks, id, -1))} aria-label={`Move ${nameOf(id)} up`}>↑</button>
+													<button class="icon" disabled={i === draft.ranks.length - 1} onclick={() => (draft.ranks = move(draft.ranks, id, 1))} aria-label={`Move ${nameOf(id)} down`}>↓</button>
+													<button class="icon remove" aria-label={`Remove ${nameOf(id)}`} title="Remove" onclick={() => (draft = unrank(draft, id))}>✕</button>
+												</span>
+											</div>
+											<label class="hc-row small">
+												<input type="checkbox" checked={draft.overrides.includes(id)} onchange={() => toggleOverride(id)} />
+												Takes the room from anyone ranked lower
+											</label>
+										</li>
+									{/each}
+								</ol>
+								{#if unranked.length}
+									<label class="hc-field">
+										<span class="hc-label">Add a person</span>
+										<span class="hc-row">
+											<select bind:value={adding}>
+												<option value="">Choose…</option>
+												{#each unranked as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
+											</select>
+											<button
+												class="hc-pill"
+												disabled={!adding}
+												onclick={() => {
+													if (adding && !draft.ranks.includes(adding)) draft.ranks = [...draft.ranks, adding];
+													adding = '';
+												}}>Add</button>
+										</span>
+									</label>
+								{/if}
+							</div>
+							<div class="col">
+								<p class="hc-quiet">{rulesWords(draft, nameOf)}</p>
+								{#if periods.length}
+									<fieldset class="choice">
+										<legend class="hc-label">When the time of day changes with someone here</legend>
+										{#each ON_CHANGE as [value, words] (value)}
+											<label class="hc-row small"><input type="radio" name="on_change_{r.room}" {value} bind:group={draft.on_change} />{words}</label>
+										{/each}
+									</fieldset>
+								{/if}
+							</div>
+						</div>
+						<div class="grid-wrap">
+							<table class="hc-table scenes" style:--cols={draft.ranks.length + 1}>
+								<thead>
+									<tr>
+										<th>Time of day</th>
+										{#each [...draft.ranks, null] as who (who ?? '')}<th>{who ? nameOf(who) : 'Empty'}</th>{/each}
+									</tr>
+								</thead>
+								<tbody>
+									{#each [null, ...periods.map((p) => p.id)] as period (period ?? '')}
+										<tr>
+											<th scope="row">
+															{#if period}{@const pi = periods.findIndex((x) => x.id === period)}<span class="swatch inline" style:--tod={periodColor(periodName(period), pi)}></span>{/if}{period ? periodName(period) : 'Any time'}
+														</th>
+											{#each [...draft.ranks, null] as who (who ?? '')}
+												{@const value = cellOf(draft, period, who)}
+												{@const rotationOf = cellOf(draft, period, who, 'rotation')}
+												<td data-who={who ? nameOf(who) : 'Empty'}>
+													<select
+														aria-label="{period ? periodName(period) : 'Any time'}, {who ? nameOf(who) : 'empty'}"
+														{value}
+														onchange={(e) => setCell(period, who, e.currentTarget.value)}
+													>
+														{#if period}
+															<option value="">As any time</option>
+															<option value={KEEP}>Leave as is</option>
+														{:else}
+															<option value="">No scene</option>
+														{/if}
+														{#if value && value !== KEEP && !scenes.some((s) => s.id === value)}<option {value}>A scene that no longer exists</option>{/if}
+														{#each scenes as s (s.id)}<option value={s.id}>{s.name}</option>{/each}
+													</select>
+													{#if rotations.length || rotationOf}
+														<select
+															class="also"
+															aria-label="{period ? periodName(period) : 'Any time'}, {who ? nameOf(who) : 'empty'}, also play"
+															value={rotationOf}
+															onchange={(e) => setCell(period, who, e.currentTarget.value, 'rotation')}
+														>
+															{#if period}
+																<option value="">Also play: as any time</option>
+																<option value={KEEP}>Also play: nothing</option>
+															{:else}
+																<option value="">Also play: nothing</option>
+															{/if}
+															{#if rotationOf && rotationOf !== KEEP && !rotations.some((x) => x.id === rotationOf)}<option value={rotationOf}>A rotation that no longer exists</option>{/if}
+															{#each rotations as x (x.id)}<option value={x.id}>Also play {x.name}</option>{/each}
+														</select>
+													{/if}
+												</td>
+											{/each}
+										</tr>
+									{/each}
+								</tbody>
+							</table>
+						</div>
+						{#if !periods.length}<p class="hc-quiet small">Add times of day below to choose different scenes for mornings, evenings and nights.</p>{/if}
+						{#if scenesError}<p class="bad">{scenesError}</p>{/if}
+						{#if rotationsError}<p class="bad">{rotationsError}</p>{/if}
+						<p class="hc-quiet small">
+							A rotation plays after the scene: music, a playlist, the TV’s next pick. To run an automation when someone arrives, trigger it on their room.
+							<button class="link" onclick={() => hc.ui.navigate('/settings/automations/new')}>New automation</button>
+						</p>
+						<div class="hc-row">
+							<button class="hc-pill go" disabled={busy === 'room'} onclick={saveRoom}>Save</button>
+							<button class="hc-pill" onclick={() => ((editing = ''), (draft = null))}>Cancel</button>
+						</div>
+							</div>
+						{/if}
+					{/each}
+				</div>
 			{/if}
 		</section>
+
+		{#snippet sunIcon()}
+			<svg class="sun" viewBox="0 0 16 16" aria-hidden="true"
+				><circle cx="8" cy="8" r="3" /><path d="M8 1.5v1.8M8 12.7v1.8M1.5 8h1.8M12.7 8h1.8M3.4 3.4l1.3 1.3M11.3 11.3l1.3 1.3M3.4 12.6l1.3-1.3M11.3 4.7l1.3-1.3" /></svg
+			>
+		{/snippet}
+		{#snippet timeline(list, live)}
+			{@const plan = dayPlan(list, weekday, status?.sun)}
+			{#if plan.length}
+				<div
+					class="tl"
+					role="img"
+					aria-label={`Today: ${plan.map((g) => `${list.find((p) => p.id === g.id)?.name || 'none'} from ${timeText(minuteTime(g.from))}`).join(', ')}`}
+				>
+					<div class="tl-bar">
+						{#each plan as g (g.from)}
+							{@const i = list.findIndex((p) => p.id === g.id)}
+							{@const name = list[i]?.name || ''}
+							<span
+								class="tl-seg"
+								class:none={i < 0}
+								class:now={live && nowMinute >= g.from && nowMinute < g.to}
+								style:left={`${(g.from / 1440) * 100}%`}
+								style:width={`${((g.to - g.from) / 1440) * 100}%`}
+								style:--tod={i < 0 ? 'transparent' : periodColor(name, i)}
+								title={`${name || 'None'}: ${timeText(minuteTime(g.from))} to ${timeText(minuteTime(g.to))}`}
+							>
+								{#if g.to - g.from >= 100}<span class="tl-label">{name}</span>{/if}
+							</span>
+						{/each}
+						{#if live}<span class="tl-now" style:left={`${(nowMinute / 1440) * 100}%`}></span>{/if}
+					</div>
+					<div class="tl-ticks" aria-hidden="true">
+						{#each [0, 6, 12, 18, 24] as h (h)}<span style:left={`${(h / 24) * 100}%`}>{hourText(h)}</span>{/each}
+					</div>
+				</div>
+			{/if}
+		{/snippet}
 
 		<!-- Times of day -->
 		<section>
@@ -685,12 +766,24 @@
 				{#if !periods.length}
 					<p class="hc-quiet">Rooms use the same scenes at any hour. Set up times of day (morning, evening, night) to give each its own scenes.</p>
 				{:else}
+					{@render timeline(periods, true)}
 					<ul class="periods">
-						{#each periods as p (p.id)}
-							<li class:now={status.period === p.id}>
-								<strong>{p.name}</strong>
-								{#if status.period === p.id}<span class="hc-tag good">Now</span>{/if}
-								<span class="hc-quiet small">{periodWords(p, modeName, timeText)}</span>
+						{#each periods as p, i (p.id)}
+							<li class:now={status.period === p.id} style:--tod={periodColor(p.name, i)}>
+								<span class="swatch" aria-hidden="true"></span>
+								<span class="tod-name">
+									<strong>{p.name}</strong>
+									{#if status.period === p.id}<span class="hc-tag good">Now</span>{/if}
+								</span>
+								<span class="tod-starts">
+									{#each p.starts as st, k (k)}
+										<span class="tod-start">
+											<span class="hc-quiet">{dayWords(st.days)}</span>
+											<span class="tod-at">{#if st.at === 'sun'}{@render sunIcon()}{/if}{atWords(st, timeText)}</span>
+										</span>
+									{/each}
+									{#if p.mode}<span class="tod-start mode"><span class="hc-quiet">While</span> <span class="tod-at">{modeName(p.mode)}</span> <span class="hc-quiet">is on</span></span>{/if}
+								</span>
 							</li>
 						{/each}
 					</ul>
@@ -708,52 +801,82 @@
 							<button class="hc-pill" onclick={() => editPeriods(STARTER_PERIODS)}>Start with Morning, Day, Evening and Night</button>
 						</p>
 					{/if}
+					{#if periodsDraft.length}
+						{@render timeline(periodsDraft, false)}
+						<p class="hc-quiet small">
+							Each time of day lasts until the next one starts, across midnight and the week. Starts can differ by day: a later morning at
+							weekends, say. A time that follows a mode takes over while the mode is on, whatever the clock says; the first in the list wins if
+							several are on.
+						</p>
+					{/if}
 					{#each periodsDraft as p, i (i)}
-						<div class="hc-card period">
-							<div class="hc-row between wrap">
-								<label class="hc-field">
-									<span class="hc-label">Name</span>
-									<input type="text" maxlength="40" bind:value={p.name} placeholder="Morning" />
-								</label>
-								<span class="hc-row">
-									<button class="hc-pill" disabled={i === 0} onclick={() => movePeriod(i, -1)} aria-label={`Move ${p.name || 'this time of day'} up`}>↑</button>
-									<button class="hc-pill" disabled={i === periodsDraft.length - 1} onclick={() => movePeriod(i, 1)} aria-label={`Move ${p.name || 'this time of day'} down`}>↓</button>
-									<button class="hc-pill" aria-label={`Remove ${p.name || 'this time of day'}`} onclick={() => (periodsDraft = periodsDraft.filter((_, j) => j !== i))}>Remove</button>
+						{@const label = p.name || 'this time of day'}
+						<div class="hc-card period" style:--tod={periodColor(p.name, i)}>
+							<div class="period-head">
+								<span class="swatch" aria-hidden="true"></span>
+								<input class="period-name" type="text" maxlength="40" bind:value={p.name} placeholder="Name, like Morning" aria-label="Name" />
+								<span class="period-tools">
+									<button class="icon" disabled={i === 0} onclick={() => movePeriod(i, -1)} aria-label={`Move ${label} up`} title="Move up">↑</button>
+									<button class="icon" disabled={i === periodsDraft.length - 1} onclick={() => movePeriod(i, 1)} aria-label={`Move ${label} down`} title="Move down">↓</button>
+									<button class="icon remove" aria-label={`Remove ${label}`} title="Remove" onclick={() => (periodsDraft = periodsDraft.filter((_, j) => j !== i))}>✕</button>
 								</span>
 							</div>
-							{#each p.starts as st, k (k)}
-								<div class="hc-row wrap start">
-									<span class="days" role="group" aria-label="Days">
-										{#each DAYS as d, n (d)}
-											<button class="hc-pill day" class:on={st.days.includes(n)} aria-pressed={st.days.includes(n)} onclick={() => toggleDay(st, n)}>{d}</button>
-										{/each}
-									</span>
-									<select aria-label="Starts by" value={st.at} onchange={(e) => startKind(st, e.currentTarget.value)}>
-										<option value="clock">Start time</option>
-										<option value="sun">By the sun</option>
-									</select>
-									{#if st.at === 'clock'}
-										{#if appPicker}
-											<hc-time-input value={st.time} label="Time" step="5" onchange={(e) => (st.time = e.currentTarget.value)}></hc-time-input>
-										{:else}
-											<input type="time" aria-label="Time" bind:value={st.time} />
-										{/if}
-									{:else}
-										<input class="mins" type="number" min="-240" max="240" step="5" aria-label="Minutes" bind:value={st.offset_min} />
-										<span class="small">min from</span>
-										<select aria-label="Sun" bind:value={st.event}>
-											<option value="sunrise">sunrise</option>
-											<option value="sunset">sunset</option>
-										</select>
-									{/if}
-									<span class="hc-quiet small">{dayWords(st.days)}</span>
-									<button class="hc-pill" onclick={() => (p.starts = p.starts.filter((_, j) => j !== k))}>Remove</button>
-								</div>
-							{/each}
-							<div class="hc-row wrap">
-								<button class="hc-pill" onclick={() => (p.starts = [...p.starts, { days: [5, 6], at: 'clock', time: '08:00' }])}>Add a start</button>
-								<label class="hc-field">
-									<span class="hc-label">Or while a mode is on</span>
+							<div class="starts">
+								<span class="hc-label">Starts</span>
+								{#each p.starts as st, k (k)}
+									<div class="start">
+										<span class="days" role="group" aria-label={`Days: ${dayWords(st.days) || 'none'}`}>
+											{#each DAYS as d, n (d)}
+												<button class="day" class:on={st.days.includes(n)} aria-pressed={st.days.includes(n)} aria-label={d} onclick={() => toggleDay(st, n)}>{d.slice(0, 2)}</button>
+											{/each}
+										</span>
+										<span class="seg" role="group" aria-label="Starts by">
+											<button class:on={st.at === 'clock'} aria-pressed={st.at === 'clock'} onclick={() => startKind(st, 'clock')}>At a time</button>
+											<button class:on={st.at === 'sun'} aria-pressed={st.at === 'sun'} onclick={() => startKind(st, 'sun')}>{@render sunIcon()}By the sun</button>
+										</span>
+										<span class="when">
+											{#if st.at === 'clock'}
+												{#if appPicker}
+													<hc-time-input value={st.time} label="Time" step="5" onchange={(e) => (st.time = e.currentTarget.value)}></hc-time-input>
+												{:else}
+													<input type="time" aria-label="Time" bind:value={st.time} />
+												{/if}
+											{:else}
+												<input
+													class="mins"
+													type="number"
+													min="0"
+													max="240"
+													step="5"
+													aria-label="Minutes"
+													value={Math.abs(Number(st.offset_min) || 0)}
+													oninput={(e) => (st.offset_min = (st.before ? -1 : 1) * Math.abs(Number(e.currentTarget.value) || 0))}
+												/>
+												<select
+													aria-label="Before or after"
+													value={st.before ? 'before' : 'after'}
+													onchange={(e) => {
+														st.before = e.currentTarget.value === 'before';
+														st.offset_min = (st.before ? -1 : 1) * Math.abs(Number(st.offset_min) || 0);
+													}}
+												>
+													<option value="before">min before</option>
+													<option value="after">min after</option>
+												</select>
+												<select aria-label="Sun" bind:value={st.event}>
+													<option value="sunrise">sunrise</option>
+													<option value="sunset">sunset</option>
+												</select>
+											{/if}
+										</span>
+										<button class="icon remove" aria-label={`Remove this start of ${label}`} title="Remove this start" onclick={() => (p.starts = p.starts.filter((_, j) => j !== k))}>✕</button>
+									</div>
+								{/each}
+							</div>
+							<div class="period-mode">
+								<button class="add" onclick={() => (p.starts = [...p.starts, { days: [5, 6], at: 'clock', time: '08:00' }])}>+ Add a start</button>
+								<label class="mode-pick">
+									<span class="hc-quiet small">Or while a mode is on</span>
 									<select bind:value={p.mode}>
 										<option value="">No mode</option>
 										{#if p.mode && !modes.some((m) => m.id === p.mode)}<option value={p.mode}>{p.mode}</option>{/if}
@@ -764,15 +887,11 @@
 							</div>
 						</div>
 					{/each}
-					<p class="hc-quiet small">
-						Each time of day lasts until the next one starts, across midnight and the week. Starts can differ by day: a later morning at weekends,
-						say. A time that follows a mode takes over while the mode is on, whatever the clock says; the first in the list wins if several are on.
-					</p>
+					<button class="add big" onclick={addPeriod}>+ Add a time of day</button>
 					{#if periodsIssue}<p class="warn small">{periodsIssue}</p>{/if}
-					<div class="hc-row">
-						<button class="hc-pill" onclick={addPeriod}>Add a time of day</button>
-						<button class="hc-pill go" disabled={busy === 'periods' || !!periodsIssue} onclick={savePeriods}>Save</button>
+					<div class="hc-row end">
 						<button class="hc-pill" onclick={() => (periodsDraft = null)}>Cancel</button>
+						<button class="hc-pill go" disabled={busy === 'periods' || !!periodsIssue} onclick={savePeriods}>Save</button>
 					</div>
 				</div>
 			{/if}
@@ -780,16 +899,20 @@
 
 		<!-- People -->
 		<section>
-			<h2 class="hc-head">People and things tracked</h2>
+			<div class="sec-head">
+				<h2 class="hc-head">People and things tracked</h2>
+				{#if people.length}<span class="count">{people.length}</span>{/if}
+			</div>
 			{#if !people.length}
 				<p class="hc-quiet">Enroll a phone or watch below, or track something from Seen nearby.</p>
 			{:else}
-				<table class="hc-table">
-					<thead><tr><th>Name</th><th>Where</th><th>Distance</th><th>Last heard</th><th></th></tr></thead>
-					<tbody>
-						{#each people as p (p.id)}
-							<tr>
-								<td>
+				<div class="people-grid">
+					{#each people as p (p.id)}
+						{@const near = nearness(p.distance_m)}
+						<article class="person" class:away={!p.home} style:--who={personColor(p.id)}>
+							<div class="person-top">
+								<span class="avatar">{initials(p.name)}</span>
+								<div class="person-name">
 									{#if renaming === p.id}
 										<input
 											bind:value={newName}
@@ -801,15 +924,24 @@
 										/>
 										<button class="hc-pill go" disabled={busy === 'rename'} onclick={async () => { if (await act('rename', 'rename', { id: p.id, name: newName })) renaming = ''; }}>Save</button>
 										<button class="hc-pill" onclick={() => (renaming = '')}>Cancel</button>
-									{:else}
-										<strong>{p.name}</strong>
-										<div class="hc-quiet small">{p.kind}</div>
-									{/if}
-								</td>
-								<td>{p.room ? roomName(p.room) : p.home ? 'Home, no room' : 'Away'}</td>
-								<td class="hc-num">{distance(p.distance_m)}</td>
-								<td>{ago(p.last_seen, now)}{#if calibrationNote(p.rssi_at_1m)}<span class="warn" title={calibrationNote(p.rssi_at_1m)}> · check its calibration</span>{/if}</td>
-								<td class="actions">
+										{:else}
+											<strong>{p.name}</strong>
+											<span class="hc-quiet small">{p.kind}</span>
+										{/if}
+								</div>
+							</div>
+							<div class="where">
+								<span class="where-room">{p.room ? roomName(p.room) : p.home ? 'Home, no room' : 'Away'}</span>
+								<span class="hc-quiet small">heard {ago(p.last_seen, now)}</span>
+							</div>
+							{#if p.distance_m != null}
+								<div class="meter" title="Distance to the nearest node">
+									<span class="meter-bar"><span style:width={`${Math.round(near * 100)}%`}></span></span>
+									<span class="meter-value">{distance(p.distance_m)}</span>
+								</div>
+							{/if}
+							{#if calibrationNote(p.rssi_at_1m)}<span class="warn small">{calibrationNote(p.rssi_at_1m)}</span>{/if}
+							<div class="card-actions">
 									{#if canAct}
 										<button class="hc-pill" onclick={() => ((renaming = p.id), (newName = p.name))}>Rename</button>
 										<button
@@ -828,14 +960,13 @@
 													await act('untrack', 'untrack', { id: p.id });
 											}}>Stop tracking</button>
 									{/if}
-								</td>
-							</tr>
-							{#if calibrating === p.id}
-								{@const signals = inCalOrder(signalsFor(p, nodes))}
-								{@const cal = calRoom ? calibrationFrom(p, calRoom) : null}
-								<tr>
-									<td colspan="5">
-										<div class="hc-card calib">
+							</div>
+						</article>
+						{#if calibrating === p.id}
+							{@const signals = inCalOrder(signalsFor(p, nodes))}
+							{@const cal = calRoom ? calibrationFrom(p, calRoom) : null}
+							<div class="hc-card panel calib">
+								<h3 class="panel-head">Calibrate {p.name}</h3>
 											<p>
 												Hold {p.name} 1 m (about 3 ft) from a node, in the open, for half a minute, and choose that node below.
 												Its signal there is saved with every node, so its distance reads true. Signals change by a few dBm from
@@ -877,12 +1008,9 @@
 											{#if !calibrationOk(calValue)}<p class="warn small">Give the signal at 1 m, from -100 to -10 dBm.</p>
 											{:else if calibrationNote(calValue)}<p class="warn small">{calibrationNote(calValue)}</p>{/if}
 										</div>
-									</td>
-								</tr>
-							{/if}
-						{/each}
-					</tbody>
-				</table>
+						{/if}
+					{/each}
+				</div>
 			{/if}
 		</section>
 
@@ -890,11 +1018,13 @@
 		{#if canAct && nodes.length}
 			<section>
 				<h2 class="hc-head">Enroll a phone or watch</h2>
-				<p class="hc-quiet">
-					An iPhone or Apple Watch hides its address; enrolling lets the nodes know it. For two minutes the node offers
-					to pair as a heart rate monitor: open Bluetooth on the phone near that node and pair with it. Android phones
-					are tracked by the beacon the homeCore or Home Assistant companion app sends: find it in Seen nearby.
-				</p>
+				<div class="hc-card howto">
+				<p class="hc-quiet">An iPhone or Apple Watch hides its address; enrolling lets the nodes know it.</p>
+				<ol class="steps">
+					<li><strong>Choose the node</strong> nearest the phone or watch, and name it.</li>
+					<li><strong>Start enrolling.</strong> For two minutes the node offers to pair as a heart rate monitor.</li>
+					<li><strong>Pair on the phone:</strong> open Bluetooth near that node and pair with it.</li>
+				</ol>
 				<div class="hc-row wrap">
 					<label class="hc-field">
 						<span class="hc-label">Node</span>
@@ -921,34 +1051,44 @@
 						node in its Bluetooth settings and enroll again.
 					</p>
 				{/if}
+				<p class="hc-quiet small">Android phones are tracked by the beacon the homeCore or Home Assistant companion app sends: find it in Seen nearby.</p>
+				</div>
 			</section>
 		{/if}
 
 		<!-- Nodes -->
 		<section>
-			<h2 class="hc-head">Nodes</h2>
+			<div class="sec-head">
+				<h2 class="hc-head">Nodes</h2>
+				{#if nodes.length}<span class="count">{nodes.length}</span>{/if}
+			</div>
 			{#if !nodes.length}
 				<p class="hc-quiet">No node has signed in yet. Set one up below.</p>
 			{:else}
-				<table class="hc-table">
-					<thead><tr><th>Node</th><th>Status</th><th>Hears</th><th>Max distance</th><th>Firmware</th><th></th></tr></thead>
-					<tbody>
-						{#each nodes as n (n.room)}
-							<tr>
-								<td><strong>{n.name}</strong><div class="hc-quiet small">{n.room}</div></td>
-								<td>
-									<span class="hc-dot {n.online === true ? 'good' : n.online === false ? 'bad' : ''}"></span>
-									{n.online === true ? `Up ${uptime(n.uptime_s)}` : n.online === false ? 'Offline' : 'Not said'}
+				<div class="node-grid">
+					{#each nodes as n (n.room)}
+						<article class="node" class:off={n.online === false}>
+							<div class="node-top">
+								<span class="hc-dot {n.online === true ? 'good live' : n.online === false ? 'bad' : ''}" aria-hidden="true"></span>
+								<div class="node-name">
+									<strong>{n.name}</strong>
+									<span class="hc-quiet small">{n.online === true ? `Up ${uptime(n.uptime_s)}` : n.online === false ? 'Offline' : 'Not said'}</span>
+								</div>
+								{#if n.firmware}<span class="chip">{n.firmware}</span>{/if}
+							</div>
+							<dl class="node-stats">
+								<div><dt>Hears</dt><dd>{n.devices_heard ?? 0}</dd></div>
+								<div><dt>Reach</dt><dd>{n.settings?.max_distance_m != null ? distance(n.settings.max_distance_m) : 'Any'}</dd></div>
+								<div><dt>Here</dt><dd>{rooms.find((r) => r.room === n.room)?.present.length ?? 0}</dd></div>
+							</dl>
+							<div class="room-notes">
 									{#if nodeNote(n.room)}<div class="small {nodeNote(n.room).tone}" role="status">{nodeNote(n.room).text}</div>{/if}
 									{#if n.update_error}<div class="bad small">{n.update_error}</div>{/if}
 									{#if n.unconfirmed?.length}<div class="warn small">Hasn’t confirmed {n.unconfirmed.join(', ')}: it may have hung. Power cycle it, then send again.</div>{/if}
 									{#if n.configs_error}<div class="bad small">Couldn’t check its pairings: {n.configs_error}</div>
 									{:else if n.missing_configs?.length}<div class="warn small">Doesn’t recognise {n.missing_configs.join(', ')}: it is missing their pairing</div>{/if}
-								</td>
-								<td class="hc-num">{n.devices_heard}</td>
-								<td class="hc-num">{n.settings?.max_distance_m != null ? distance(n.settings.max_distance_m) : ''}</td>
-								<td>{n.firmware ?? ''}</td>
-								<td class="actions">
+							</div>
+							<div class="card-actions">
 									{#if canAct && n.online}
 										{#if admin}<button class="hc-pill" aria-expanded={tuning === n.room} onclick={() => tune(n)}>{tuning === n.room ? 'Close' : 'Settings'}</button>{/if}
 										<button class="hc-pill" disabled={busy === 'node' || !!nodeWork[n.room]} aria-label={`Restart ${n.name}`} onclick={() => nodeDo(n, 'restart')}>Restart</button>
@@ -961,11 +1101,11 @@
 													await act('forget', 'forget_node', { room: n.room });
 											}}>Forget</button>
 									{/if}
-								</td>
-							</tr>
-							{#if tuning === n.room}
-								<tr class="editing">
-									<td colspan="6">
+							</div>
+						</article>
+						{#if tuning === n.room}
+							<div class="hc-card panel">
+								<h3 class="panel-head">{n.name}: settings</h3>
 										{#if nodeSetError}
 											<p class="bad">{nodeSetError}</p>
 										{:else if !nodeSet}
@@ -1015,12 +1155,10 @@
 												</div>
 											</div>
 										{/if}
-									</td>
-								</tr>
-							{/if}
-						{/each}
-					</tbody>
-				</table>
+							</div>
+						{/if}
+					{/each}
+				</div>
 			{/if}
 		</section>
 
@@ -1028,12 +1166,16 @@
 		{#if admin}
 			<section>
 				<h2 class="hc-head">Set up a node</h2>
-				<p class="hc-quiet">
-					Flash ESPresense onto an ESP32 from espresense.com, join it to your Wi-Fi, and open its page. Under MQTT give
-					it the address of the computer homeCore runs on ({brokerHost}), homeCore’s MQTT port ({status?.broker_port ?? 1883}) and a login made here; under Room, the room it is in. Each
-					node gets its own login. There is no topic to set, as ESPresense always uses its own. Turn off Home Assistant
-					discovery: homeCore doesn’t read it.
-				</p>
+				<div class="hc-card howto">
+				<ol class="steps">
+					<li><strong>Flash ESPresense</strong> onto an ESP32 from espresense.com, join it to your Wi-Fi, and open its page.</li>
+					<li><strong>Make a login</strong> below for the room it is in. Each node gets its own.</li>
+					<li>
+						<strong>On the node’s page,</strong> under MQTT give server <code>{brokerHost}</code>, port <code>{status?.broker_port ?? 1883}</code>
+						and the login; under Room, the room. There is no topic to set, as ESPresense always uses its own. Turn off Home Assistant
+						discovery: homeCore doesn’t read it.
+					</li>
+				</ol>
 				{#if brokerAsks === false}
 					<p class="warn">homeCore’s broker doesn’t ask for logins yet, so a node signs in without one.</p>
 				{/if}
@@ -1059,46 +1201,54 @@
 					<button class="hc-pill go" disabled={!loginUser(newLoginRoom)} onclick={makeLogin}>Make a login</button>
 					{#if loginUser(newLoginRoom)}<span class="hc-quiet small">{loginUser(newLoginRoom)}</span>{/if}
 				</div>
+				</div>
 				{#if logins.length}
-					<table class="hc-table">
-						<thead><tr><th>Login</th><th>For</th><th>Last signed in</th><th></th></tr></thead>
-						<tbody>
-							{#each logins as l (l.user)}
-								<tr>
-									<td>{l.user}</td>
-									<td>{l.label}</td>
-									<td>{l.last_login ? ago(l.last_login, now) : 'Not since homeCore started'}</td>
-									<td class="actions"><button class="hc-pill danger" aria-label={`Remove ${l.user}`} onclick={() => removeLogin(l.user)}>Remove</button></td>
-								</tr>
-							{/each}
-						</tbody>
-					</table>
+					<ul class="rows">
+						{#each logins as l (l.user)}
+							<li>
+								<span class="key-icon" aria-hidden="true">
+									<svg viewBox="0 0 16 16"><circle cx="5" cy="8" r="3" /><path d="M8 8h6M12 8v2.5M14 8v2" /></svg>
+								</span>
+								<span class="row-main"><code>{l.user}</code><span class="hc-quiet small">{l.label}</span></span>
+								<span class="hc-quiet small row-when">{l.last_login ? `Signed in ${ago(l.last_login, now)}` : 'Not since homeCore started'}</span>
+								<button class="hc-pill danger" aria-label={`Remove ${l.user}`} onclick={() => removeLogin(l.user)}>Remove</button>
+							</li>
+						{/each}
+					</ul>
 				{/if}
 			</section>
 		{/if}
 
 		<!-- Seen nearby -->
 		<section>
-			<h2 class="hc-head">Seen nearby</h2>
+			<div class="sec-head">
+				<h2 class="hc-head">Seen nearby</h2>
+				{#if nearby.length}<span class="count">{nearby.length}</span>{/if}
+			</div>
 			{#if !nearby.length}
 				<p class="hc-quiet">Nothing untracked heard in the last ten minutes.</p>
 			{:else}
-				<table class="hc-table">
-					<thead><tr><th>Device</th><th>Nearest</th><th>Distance</th><th>Heard</th><th></th></tr></thead>
-					<tbody>
-						{#each nearby as d (d.id)}
-							<tr>
-								<td>{d.name ?? d.kind}<div class="hc-quiet small">{d.id}</div></td>
-								<td>{roomName(d.room)}</td>
-								<td class="hc-num">{distance(d.distance_m)}</td>
-								<td>{ago(d.last_seen, now)}</td>
-								<td class="actions">
-									{#if canAct}<button class="hc-pill" aria-label={`Track ${d.name ?? d.id}`} disabled={busy === 'track'} onclick={() => act('track', 'track', { id: d.id }, `Tracked ${d.name ?? d.id}.`)}>Track</button>{/if}
-								</td>
-							</tr>
-						{/each}
-					</tbody>
-				</table>
+				<p class="hc-quiet small">Bluetooth devices the nodes hear that aren’t tracked, nearest first. Track one to give it a room.</p>
+				<ul class="rows nearby">
+					{#each allNearby ? nearby : nearby.slice(0, NEARBY_SHOWN) as d (d.id)}
+						<li>
+							<span class="row-main">
+								<span>{d.name ?? d.kind}</span>
+								<code class="hc-quiet small">{d.id}</code>
+							</span>
+							<span class="row-room">{roomName(d.room)}</span>
+							<span class="meter small-meter" title="Distance to the nearest node">
+								<span class="meter-bar"><span style:width={`${Math.round(nearness(d.distance_m) * 100)}%`}></span></span>
+								<span class="meter-value">{distance(d.distance_m)}</span>
+							</span>
+							<span class="hc-quiet small row-when">{ago(d.last_seen, now)}</span>
+							{#if canAct}<button class="hc-pill" aria-label={`Track ${d.name ?? d.id}`} disabled={busy === 'track'} onclick={() => act('track', 'track', { id: d.id }, `Tracked ${d.name ?? d.id}.`)}>Track</button>{/if}
+						</li>
+					{/each}
+				</ul>
+				{#if nearby.length > NEARBY_SHOWN}
+					<button class="add big" onclick={() => (allNearby = !allNearby)}>{allNearby ? 'Show fewer' : `Show all ${nearby.length}`}</button>
+				{/if}
 			{/if}
 		</section>
 	{/if}
@@ -1120,10 +1270,6 @@
 		display: grid;
 		gap: 0.5rem;
 	}
-	.sum {
-		flex-wrap: wrap;
-		gap: 0.5rem;
-	}
 	.between {
 		justify-content: space-between;
 	}
@@ -1134,18 +1280,6 @@
 	}
 	.filter {
 		max-width: 16rem;
-	}
-	tr.editing > td {
-		background: var(--hc-surface-2, rgba(127, 127, 127, 0.06));
-	}
-	tr.open > td {
-		border-bottom-color: transparent;
-	}
-	.rooms td {
-		vertical-align: top;
-	}
-	.holder {
-		font-weight: 600;
 	}
 	.editor {
 		display: grid;
@@ -1290,48 +1424,341 @@
 		margin: 0;
 		padding: 0;
 		display: grid;
+		gap: 0.45rem;
+	}
+	fieldset.choice label {
+		display: flex;
+		flex-wrap: nowrap;
+		align-items: flex-start;
+		gap: 0.5rem;
+	}
+	fieldset.choice input {
+		flex: none;
+		margin-top: 0.2rem;
+	}
+	fieldset.choice legend {
+		margin-bottom: 0.4rem;
+	}
+	ol.ranks {
+		list-style: none;
+		padding: 0;
+		counter-reset: rank;
+	}
+	ol.ranks li {
+		counter-increment: rank;
+		display: grid;
 		gap: 0.3rem;
+		padding: 0.5rem 0.6rem;
+		border-radius: 10px;
+		background: color-mix(in srgb, var(--ink) 4%, transparent);
+	}
+	.rank-who {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.5rem;
+		font-weight: 600;
+	}
+	.rank-who::before {
+		content: counter(rank);
+		color: var(--ink-muted);
+		font-variant-numeric: tabular-nums;
+		min-width: 0.8rem;
+	}
+	.rank-who .avatar.xs {
+		background: var(--who);
+	}
+	.rank-tools {
+		display: inline-flex;
+		gap: 0.15rem;
+	}
+	.swatch.inline {
+		display: inline-block;
+		margin-right: 0.45rem;
+		vertical-align: 0.05rem;
+	}
+	/* Times of day: a timeline of today, then each with its starts. */
+	.tl {
+		margin: 0.25rem 0 1rem;
+	}
+	.tl-bar {
+		position: relative;
+		height: 2.1rem;
+		border-radius: 10px;
+		overflow: hidden;
+		background: color-mix(in srgb, var(--ink) 6%, transparent);
+		border: 1px solid var(--line);
+	}
+	.tl-seg {
+		position: absolute;
+		top: 0;
+		bottom: 0;
+		display: flex;
+		align-items: center;
+		padding: 0 0.5rem;
+		overflow: hidden;
+		background: color-mix(in srgb, var(--tod) 78%, var(--surface));
+		border-right: 1px solid color-mix(in srgb, var(--surface) 70%, transparent);
+	}
+	.tl-seg.none {
+		background: transparent;
+	}
+	.tl-label {
+		font-size: 0.78rem;
+		font-weight: 600;
+		color: #15171c;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+	.tl-now {
+		position: absolute;
+		top: 0;
+		bottom: 0;
+		width: 2px;
+		margin-left: -1px;
+		background: #15171c;
+	}
+	.tl-now::before {
+		content: '';
+		position: absolute;
+		top: -1px;
+		left: -3px;
+		width: 8px;
+		height: 8px;
+		border-radius: 50%;
+		background: #15171c;
+	}
+	.tl-ticks {
+		position: relative;
+		height: 1.1rem;
+		margin-top: 0.25rem;
+		font-size: 0.72rem;
+		color: var(--ink-muted);
+	}
+	.tl-ticks span {
+		position: absolute;
+		transform: translateX(-50%);
+		white-space: nowrap;
+	}
+	.tl-ticks span:first-child {
+		transform: none;
+	}
+	.tl-ticks span:last-child {
+		transform: translateX(-100%);
+	}
+	.swatch {
+		flex: none;
+		width: 0.7rem;
+		height: 0.7rem;
+		border-radius: 50%;
+		background: var(--tod);
 	}
 	ul.periods {
 		list-style: none;
 		margin: 0;
 		padding: 0;
 		display: grid;
-		gap: 0.35rem;
+		border-top: 1px solid var(--line);
 	}
 	ul.periods li {
-		display: flex;
-		gap: 0.6rem;
-		align-items: baseline;
-		flex-wrap: wrap;
+		display: grid;
+		grid-template-columns: auto minmax(8rem, 12rem) 1fr;
+		gap: 0.75rem;
+		align-items: center;
+		padding: 0.6rem 0.5rem;
+		border-bottom: 1px solid var(--line);
 	}
+	ul.periods li.now {
+		background: color-mix(in srgb, var(--tod) 10%, transparent);
+	}
+	.tod-name {
+		display: flex;
+		gap: 0.5rem;
+		align-items: center;
+	}
+	.tod-starts {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.4rem;
+	}
+	.tod-start {
+		display: inline-flex;
+		gap: 0.4rem;
+		align-items: center;
+		padding: 0.2rem 0.6rem;
+		border-radius: 999px;
+		border: 1px solid var(--line);
+		font-size: 0.85rem;
+		white-space: nowrap;
+	}
+	.tod-start.mode {
+		border-style: dashed;
+		gap: 0.25rem;
+	}
+	.tod-at {
+		display: inline-flex;
+		gap: 0.25rem;
+		align-items: center;
+		font-weight: 600;
+		font-variant-numeric: tabular-nums;
+	}
+	svg.sun {
+		width: 0.95rem;
+		height: 0.95rem;
+		fill: none;
+		stroke: currentColor;
+		stroke-width: 1.4;
+		stroke-linecap: round;
+		vertical-align: -0.15rem;
+	}
+	/* The editor. */
 	.periods-edit {
 		display: grid;
 		gap: 0.75rem;
 	}
 	.period {
 		display: grid;
-		gap: 0.5rem;
+		gap: 0.75rem;
+		border-left: 4px solid var(--tod);
+	}
+	.period-head {
+		display: flex;
+		gap: 0.6rem;
+		align-items: center;
+	}
+	.period-head .swatch {
+		display: none;
+	}
+	input.period-name {
+		flex: 1;
+		min-width: 0;
+		max-width: 22rem;
+		font-size: 1.05rem;
+		font-weight: 600;
+	}
+	.period-tools {
+		margin-left: auto;
+		display: inline-flex;
+		gap: 0.25rem;
+	}
+	button.icon {
+		width: 2rem;
+		height: 2rem;
+		border-radius: 8px;
+		border: 1px solid transparent;
+		background: transparent;
+		color: var(--ink-muted);
+	}
+	button.icon:hover:not(:disabled) {
+		border-color: var(--line);
+		color: var(--ink);
+	}
+	button.icon.remove:hover:not(:disabled) {
+		color: var(--alert);
+	}
+	button.icon:disabled {
+		opacity: 0.3;
+		cursor: default;
+	}
+	.starts {
+		display: grid;
+		gap: 0.4rem;
 	}
 	.start {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.5rem 0.75rem;
+		align-items: center;
+		padding: 0.5rem 0.6rem;
+		border-radius: 10px;
+		background: color-mix(in srgb, var(--ink) 4%, transparent);
+	}
+	.start > button.icon {
+		margin-left: auto;
+	}
+	.days,
+	.seg {
+		display: inline-flex;
+		border: 1px solid var(--line);
+		border-radius: 9px;
+		overflow: hidden;
+	}
+	.days button,
+	.seg button {
+		border: 0;
+		background: var(--surface);
+		color: var(--ink-muted);
+		padding: 0.35rem 0.55rem;
+		font-size: 0.85rem;
+		display: inline-flex;
+		gap: 0.3rem;
+		align-items: center;
+	}
+	.days button + button,
+	.seg button + button {
+		border-left: 1px solid var(--line);
+	}
+	.days button {
+		min-width: 2.3rem;
+		justify-content: center;
+	}
+	.days button.on,
+	.seg button.on {
+		background: color-mix(in srgb, var(--accent) 22%, var(--surface));
+		color: var(--ink);
+		font-weight: 600;
+	}
+	.when {
+		display: inline-flex;
+		flex-wrap: wrap;
 		gap: 0.4rem;
 		align-items: center;
 	}
-	.days {
-		display: inline-flex;
-		flex-wrap: wrap;
-		gap: 0.15rem;
+	.mins {
+		width: 4.5rem;
 	}
-	.day {
-		min-width: 2.6rem;
-		opacity: 0.55;
+	.when hc-time-input {
+		min-width: 8.5rem;
 	}
-	.day.on {
-		opacity: 1;
+	button.add {
+		justify-self: start;
+		border: 0;
+		background: transparent;
+		color: var(--accent);
+		padding: 0.25rem 0;
 		font-weight: 600;
 	}
-	.mins {
-		width: 5rem;
+	button.add.big {
+		justify-self: stretch;
+		padding: 0.6rem;
+		border: 1px dashed var(--line);
+		border-radius: 12px;
+	}
+	.period-mode {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.5rem 1rem;
+		align-items: center;
+		justify-content: space-between;
+	}
+	.mode-pick {
+		display: inline-flex;
+		gap: 0.5rem;
+		align-items: center;
+	}
+	.hc-row.end {
+		justify-content: flex-end;
+	}
+	@media (max-width: 600px) {
+		ul.periods li {
+			grid-template-columns: auto 1fr;
+		}
+		.tod-starts {
+			grid-column: 2;
+		}
+		.tod-start {
+			white-space: normal;
+		}
 	}
 	.actions {
 		text-align: right;
@@ -1400,5 +1827,504 @@
 	}
 	.calib p {
 		margin: 0 0 0.4rem;
+	}
+
+	/* ── The look: a summary strip, then cards. ─────────────────────── */
+	.page {
+		gap: 2rem;
+	}
+	.sec-head {
+		display: flex;
+		align-items: center;
+		gap: 0.6rem;
+	}
+	.count {
+		font-size: 0.75rem;
+		font-weight: 600;
+		padding: 0.1rem 0.5rem;
+		border-radius: 999px;
+		background: color-mix(in srgb, var(--ink) 9%, transparent);
+		color: var(--ink-muted);
+	}
+	header.sum {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+		gap: 0.75rem;
+	}
+	.stat {
+		position: relative;
+		display: grid;
+		gap: 0.2rem;
+		align-content: start;
+		padding: 0.9rem 1rem;
+		border-radius: var(--radius, 14px);
+		border: 1px solid var(--card-line, var(--line));
+		background:
+			radial-gradient(120% 140% at 100% 0%, color-mix(in srgb, var(--tod, var(--accent)) 16%, transparent), transparent 60%),
+			var(--surface);
+		overflow: hidden;
+	}
+	.stat.alert {
+		--tod: var(--alert);
+		border-color: color-mix(in srgb, var(--alert) 45%, var(--line));
+	}
+	.stat-label {
+		font-size: 0.72rem;
+		font-weight: 600;
+		letter-spacing: 0.06em;
+		text-transform: uppercase;
+		color: var(--ink-muted);
+	}
+	.stat-value {
+		font-size: 1.9rem;
+		font-weight: 700;
+		line-height: 1.1;
+		font-variant-numeric: tabular-nums;
+	}
+	.stat-value small {
+		font-size: 0.55em;
+		font-weight: 500;
+		color: var(--ink-muted);
+	}
+	.stat-value.tod {
+		font-size: 1.45rem;
+		padding: 0.15rem 0;
+		color: color-mix(in srgb, var(--tod) 75%, var(--ink));
+	}
+	.faces {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.25rem;
+		min-height: 1.4rem;
+		align-items: center;
+	}
+	.pulse,
+	.hc-dot.live {
+		position: relative;
+	}
+	.pulse {
+		display: inline-block;
+		width: 0.5rem;
+		height: 0.5rem;
+		margin-right: 0.4rem;
+		border-radius: 50%;
+		background: var(--good, #4caf50);
+		vertical-align: 0.05rem;
+	}
+	.pulse::after,
+	.hc-dot.live::after {
+		content: '';
+		position: absolute;
+		inset: 0;
+		border-radius: 50%;
+		background: inherit;
+		animation: ping 2.4s ease-out infinite;
+	}
+	@keyframes ping {
+		0% {
+			transform: scale(1);
+			opacity: 0.6;
+		}
+		80%,
+		100% {
+			transform: scale(2.6);
+			opacity: 0;
+		}
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.pulse::after,
+		.hc-dot.live::after {
+			animation: none;
+		}
+	}
+
+	/* Avatars: a person's initials in their own colour. */
+	.avatar {
+		flex: none;
+		display: inline-grid;
+		place-items: center;
+		width: 2.6rem;
+		height: 2.6rem;
+		border-radius: 50%;
+		font-weight: 700;
+		font-size: 0.95rem;
+		color: #11131a;
+		background: linear-gradient(140deg, color-mix(in srgb, var(--who) 70%, white), var(--who));
+		box-shadow: 0 0 0 3px color-mix(in srgb, var(--who) 22%, transparent);
+	}
+	.avatar.xs {
+		width: 1.5rem;
+		height: 1.5rem;
+		font-size: 0.62rem;
+		box-shadow: none;
+	}
+	.faces .avatar.xs {
+		box-shadow: 0 0 0 2px var(--surface);
+	}
+
+	/* Card grids. A card's panel spans the grid under its row; the cards
+	   after it fill the row first (dense). */
+	.room-grid,
+	.people-grid,
+	.node-grid {
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(15.5rem, 1fr));
+		grid-auto-flow: row dense;
+		gap: 0.85rem;
+	}
+	.room,
+	.person,
+	.node {
+		position: relative;
+		display: flex;
+		flex-direction: column;
+		gap: 0.6rem;
+		padding: 1rem;
+		border-radius: var(--radius, 14px);
+		border: 1px solid var(--card-line, var(--line));
+		background: var(--surface);
+		transition:
+			border-color 0.2s,
+			box-shadow 0.2s,
+			transform 0.2s;
+	}
+	.room:hover,
+	.person:hover,
+	.node:hover {
+		border-color: color-mix(in srgb, var(--accent) 35%, var(--line));
+	}
+	.room.open {
+		border-color: var(--accent);
+		box-shadow: 0 0 0 1px var(--accent);
+	}
+	.room.occupied {
+		background:
+			radial-gradient(130% 110% at 0% 0%, color-mix(in srgb, var(--accent) 13%, transparent), transparent 55%),
+			var(--surface);
+	}
+	.room-top,
+	.person-top,
+	.node-top {
+		display: flex;
+		align-items: center;
+		gap: 0.6rem;
+	}
+	.room-top {
+		justify-content: space-between;
+		align-items: flex-start;
+	}
+	.room h3 {
+		margin: 0;
+		font-size: 1.05rem;
+	}
+	.chip {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.35rem;
+		max-width: 60%;
+		padding: 0.15rem 0.55rem;
+		border-radius: 999px;
+		font-size: 0.75rem;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		border: 1px solid var(--line);
+		color: var(--ink-muted);
+	}
+	.chip.on {
+		color: var(--ink);
+		border-color: color-mix(in srgb, var(--accent) 50%, var(--line));
+		background: color-mix(in srgb, var(--accent) 14%, transparent);
+	}
+	.chip.warn {
+		color: var(--hc-warn, #b26a00);
+	}
+	.bulb {
+		flex: none;
+		width: 0.5rem;
+		height: 0.5rem;
+		border-radius: 50%;
+		background: var(--ink-muted);
+		opacity: 0.5;
+	}
+	.chip.on .bulb {
+		background: var(--accent);
+		opacity: 1;
+		box-shadow: 0 0 8px var(--accent);
+	}
+	.who {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.4rem;
+		min-height: 1.9rem;
+		align-items: center;
+	}
+	.person-chip {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.4rem;
+		padding: 0.15rem 0.6rem 0.15rem 0.2rem;
+		border-radius: 999px;
+		font-size: 0.85rem;
+		background: color-mix(in srgb, var(--who) 16%, transparent);
+	}
+	.person-chip .avatar.xs {
+		background: var(--who);
+	}
+	.person-chip.holder {
+		font-weight: 600;
+		box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--who) 60%, transparent);
+	}
+	.room-notes {
+		display: grid;
+		gap: 0.15rem;
+	}
+	.room-notes:empty {
+		display: none;
+	}
+	.card-action {
+		margin-top: auto;
+		align-self: stretch;
+		padding: 0.45rem 0.75rem;
+		border-radius: var(--radius-chip, 11px);
+		border: 1px solid var(--line);
+		background: transparent;
+		color: var(--ink);
+		font-weight: 500;
+	}
+	.card-action:hover,
+	.card-action[aria-expanded='true'] {
+		border-color: var(--accent);
+		color: var(--accent);
+	}
+	.card-actions {
+		margin-top: auto;
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.35rem;
+	}
+	.card-actions .hc-pill {
+		flex: 1 1 auto;
+		padding: 0.3rem 0.55rem;
+		font-size: 0.82rem;
+		white-space: nowrap;
+	}
+	.panel {
+		grid-column: 1 / -1;
+		display: grid;
+		gap: 0.75rem;
+		border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+		animation: open 0.18s ease-out;
+	}
+	@keyframes open {
+		from {
+			opacity: 0;
+			transform: translateY(-4px);
+		}
+	}
+	.panel-head {
+		margin: 0;
+		font-size: 1rem;
+	}
+
+	/* People */
+	.person.away {
+		opacity: 0.7;
+	}
+	.person-name {
+		display: grid;
+		min-width: 0;
+	}
+	.person-name input {
+		min-width: 0;
+	}
+	.where {
+		display: grid;
+		gap: 0.1rem;
+	}
+	.where-room {
+		font-size: 1.35rem;
+		font-weight: 700;
+		line-height: 1.15;
+		color: color-mix(in srgb, var(--who) 55%, var(--ink));
+	}
+	.person.away .where-room {
+		color: var(--ink-muted);
+	}
+	.meter {
+		display: flex;
+		align-items: center;
+		gap: 0.6rem;
+	}
+	.meter-bar {
+		flex: 1;
+		height: 0.4rem;
+		border-radius: 999px;
+		background: color-mix(in srgb, var(--ink) 10%, transparent);
+		overflow: hidden;
+	}
+	.meter-bar > span {
+		display: block;
+		height: 100%;
+		border-radius: inherit;
+		background: linear-gradient(90deg, color-mix(in srgb, var(--who, var(--accent)) 55%, transparent), var(--who, var(--accent)));
+		transition: width 0.6s ease;
+	}
+	.meter-value {
+		font-variant-numeric: tabular-nums;
+		font-size: 0.85rem;
+		min-width: 3.2rem;
+		text-align: right;
+	}
+
+	/* Nodes */
+	.node.off {
+		border-style: dashed;
+		opacity: 0.75;
+	}
+	.node-top .hc-dot {
+		width: 0.65rem;
+		height: 0.65rem;
+	}
+	.node-name {
+		flex: 1;
+		display: grid;
+		min-width: 0;
+	}
+	.node-stats {
+		display: grid;
+		grid-template-columns: repeat(3, 1fr);
+		gap: 0.4rem;
+		margin: 0;
+	}
+	.node-stats div {
+		padding: 0.45rem 0.55rem;
+		border-radius: 10px;
+		background: color-mix(in srgb, var(--ink) 5%, transparent);
+	}
+	.node-stats dt {
+		font-size: 0.68rem;
+		letter-spacing: 0.05em;
+		text-transform: uppercase;
+		color: var(--ink-muted);
+	}
+	.node-stats dd {
+		margin: 0;
+		font-weight: 700;
+		font-size: 1.05rem;
+		font-variant-numeric: tabular-nums;
+	}
+
+	/* How-to cards with numbered steps. */
+	.howto {
+		display: grid;
+		gap: 0.75rem;
+	}
+	.howto p {
+		margin: 0;
+	}
+	ol.steps {
+		list-style: none;
+		counter-reset: step;
+		margin: 0;
+		padding: 0;
+		display: grid;
+		gap: 0.6rem;
+	}
+	ol.steps li {
+		counter-increment: step;
+		position: relative;
+		padding-left: 2.3rem;
+		min-height: 1.6rem;
+		line-height: 1.45;
+	}
+	ol.steps li::before {
+		content: counter(step);
+		position: absolute;
+		left: 0;
+		top: 0;
+		display: grid;
+		place-items: center;
+		width: 1.6rem;
+		height: 1.6rem;
+		border-radius: 50%;
+		font-size: 0.8rem;
+		font-weight: 700;
+		color: var(--accent-ink, #111);
+		background: var(--accent);
+	}
+	ol.steps code,
+	.rows code {
+		font-size: 0.9em;
+	}
+
+	/* Plain lists: logins, Seen nearby. */
+	ul.rows {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		border: 1px solid var(--card-line, var(--line));
+		border-radius: var(--radius, 14px);
+		background: var(--surface);
+		overflow: hidden;
+	}
+	ul.rows li {
+		display: grid;
+		grid-template-columns: auto 1fr auto auto;
+		gap: 0.75rem;
+		align-items: center;
+		padding: 0.6rem 0.9rem;
+	}
+	ul.rows li + li {
+		border-top: 1px solid var(--line);
+	}
+	ul.rows li:hover {
+		background: color-mix(in srgb, var(--ink) 3%, transparent);
+	}
+	ul.nearby li {
+		grid-template-columns: minmax(0, 1.6fr) minmax(6rem, 1fr) minmax(8rem, 1fr) 5.5rem auto;
+	}
+	.row-main {
+		display: grid;
+		min-width: 0;
+	}
+	.row-main > * {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.row-when {
+		text-align: right;
+		white-space: nowrap;
+	}
+	.key-icon svg {
+		width: 1.2rem;
+		height: 1.2rem;
+		fill: none;
+		stroke: var(--accent);
+		stroke-width: 1.5;
+		stroke-linecap: round;
+		vertical-align: middle;
+	}
+	@media (max-width: 600px) {
+		ul.rows li,
+		ul.nearby li {
+			grid-template-columns: 1fr auto;
+		}
+		ul.rows .key-icon {
+			display: none;
+		}
+		ul.nearby .row-room,
+		ul.nearby .meter {
+			grid-column: 1;
+		}
+		ul.nearby .row-when {
+			grid-row: 1;
+			grid-column: 2;
+		}
+		ul.nearby button {
+			grid-column: 2;
+			grid-row: 2 / 4;
+		}
 	}
 </style>

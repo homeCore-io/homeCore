@@ -7,6 +7,12 @@ import {
   atWords,
   cellOf,
   dayWords,
+  dayPlan,
+  initials,
+  nearness,
+  personColor,
+  periodColor,
+  startMinute,
   periodId,
   periodWords,
   periodsProblem,
@@ -567,5 +573,88 @@ describe("bug hunt 0.1.14", () => {
     expect(
       periodsProblem([{ name: "Dusk", starts: [{ days: ["mon"], at: "sun", event: "sunset", offset_min: 2.5 }] }]),
     ).toMatch(/whole minutes/);
+  });
+});
+
+describe("the day's plan", () => {
+  const sun = { rise: "07:27", set: "16:52" };
+  const ALL = [0, 1, 2, 3, 4, 5, 6];
+  const P = [
+    {
+      id: "morning",
+      name: "Morning",
+      starts: [
+        { days: [0, 1, 2, 3, 4], at: "clock", time: "06:30" },
+        { days: [5, 6], at: "clock", time: "08:00" },
+      ],
+    },
+    { id: "day", name: "Day", starts: [{ days: ALL, at: "clock", time: "09:00" }] },
+    {
+      id: "evening",
+      name: "Evening",
+      starts: [{ days: ALL, at: "sun", event: "sunset", offset_min: -30 }],
+    },
+    { id: "night", name: "Night", starts: [{ days: ALL, at: "clock", time: "21:00" }] },
+    { id: "away", name: "Away", starts: [], mode: "away" },
+  ];
+  it("a start by the sun", () => {
+    expect(startMinute(P[2].starts[0], sun)).toBe(16 * 60 + 22);
+    expect(startMinute(P[2].starts[0], null)).toBe(null);
+  });
+  it("a weekday carries the night over from midnight", () => {
+    expect(dayPlan(P, 0, sun)).toEqual([
+      { id: "night", from: 0, to: 390 },
+      { id: "morning", from: 390, to: 540 },
+      { id: "day", from: 540, to: 982 },
+      { id: "evening", from: 982, to: 1260 },
+      { id: "night", from: 1260, to: 1440 },
+    ]);
+  });
+  it("a weekend morning starts later", () => {
+    expect(dayPlan(P, 5, sun)[1]).toEqual({ id: "morning", from: 480, to: 540 });
+  });
+  it("a start on one day only lasts across the week", () => {
+    const once = [
+      { id: "a", name: "A", starts: [{ days: [2], at: "clock", time: "10:00" }] },
+      { id: "b", name: "B", starts: [{ days: [4], at: "clock", time: "10:00" }] },
+    ];
+    expect(dayPlan(once, 3, sun)).toEqual([{ id: "a", from: 0, to: 1440 }]);
+    expect(dayPlan(once, 4, sun)).toEqual([
+      { id: "a", from: 0, to: 600 },
+      { id: "b", from: 600, to: 1440 },
+    ]);
+  });
+  it("sun starts wait for the sun", () => {
+    expect(dayPlan(P, 0, null).map((s) => s.id)).toEqual(["night", "morning", "day", "night"]);
+  });
+  it("nothing on the clock is nothing", () => {
+    expect(dayPlan([P[4]], 0, sun)).toEqual([]);
+  });
+  it("colours by name, then by place", () => {
+    expect(periodColor("Morning")).toBe("#f2b25c");
+    expect(periodColor("Bedtime")).toBe("#9a94e8");
+    expect(periodColor("Weekday nights")).toBe("#86a2ec");
+    expect(periodColor("Movie", 0)).not.toBe(periodColor("Movie", 1));
+  });
+});
+
+describe("avatars and bars", () => {
+  it("initials", () => {
+    expect(initials("John iPhone")).toBe("J");
+    expect(initials("Mary Jane")).toBe("MJ");
+    expect(initials("erin")).toBe("E");
+    expect(initials("iPhone")).toBe("I");
+    expect(initials("Alex’s phone")).toBe("A");
+    expect(initials("")).toBe("?");
+  });
+  it("a person's colour stays theirs", () => {
+    expect(personColor("irk:abc")).toBe(personColor("irk:abc"));
+    expect(personColor("irk:abc")).toMatch(/^#/);
+  });
+  it("nearness", () => {
+    expect(nearness(0)).toBe(1);
+    expect(nearness(3)).toBe(0.5);
+    expect(nearness(9)).toBe(0);
+    expect(nearness(null)).toBe(0);
   });
 });

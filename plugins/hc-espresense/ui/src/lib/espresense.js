@@ -267,6 +267,77 @@ export function periodWords(
   return parts.join(" · ");
 }
 
+/** Minutes after midnight a start falls at, given today's `sun` ({rise, set}
+ *  as `HH:MM`); null for a sun start while the sun isn't known. */
+export function startMinute(start, sun) {
+  const hm = (t) => {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(t ?? "");
+    return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+  };
+  if (start.at === "clock") return hm(start.time);
+  const base = hm(start.event === "sunrise" ? sun?.rise : sun?.set);
+  if (base == null) return null;
+  const m = base + Math.round(Number(start.offset_min) || 0);
+  return Math.min(1439, Math.max(0, m));
+}
+
+/** One day's times of day by the clock, as segments of minutes
+ *  `[{ id, from, to }]` covering 0 to 1440. Each lasts until the next start,
+ *  across midnight and the week; at the same minute the first listed wins.
+ *  `weekday` is 0 Monday to 6 Sunday. Times that only follow a mode aren't on
+ *  the clock, so they aren't shown. Other days' sun starts use today's sun. */
+export function dayPlan(periods, weekday, sun) {
+  const events = [];
+  periods.forEach((p, order) => {
+    for (const st of p.starts ?? []) {
+      const m = startMinute(st, sun);
+      if (m == null) continue;
+      for (let back = 7; back >= 0; back--) {
+        const day = (weekday - back + 7) % 7;
+        if ((st.days ?? []).includes(day))
+          events.push({ id: p.id, at: m - back * 1440, order });
+      }
+    }
+  });
+  events.sort((a, b) => a.at - b.at || a.order - b.order);
+  const starts = events.filter((e, i) => i === 0 || events[i - 1].at !== e.at);
+  const before = starts.filter((e) => e.at <= 0).at(-1);
+  const today = starts.filter((e) => e.at > 0);
+  const out = [];
+  const push = (id, from) => {
+    if (out.length && out.at(-1).id === id) return;
+    if (out.length) out.at(-1).to = from;
+    out.push({ id, from, to: 1440 });
+  };
+  if (before) push(before.id, 0);
+  else if (today.length) push(null, 0);
+  for (const e of today) push(e.id, e.at);
+  return out;
+}
+
+const HUES = [
+  [/morn|dawn|wake|sunrise/i, "#f2b25c"],
+  [/after/i, "#d9a24a"],
+  [/even|dusk|sunset|dinner/i, "#e07a5f"],
+  [/bed|sleep|late/i, "#9a94e8"],
+  [/night|dark/i, "#86a2ec"],
+  [/day|noon|work/i, "#e6cf62"],
+];
+const MORE = ["#5fb3a1", "#c77dba", "#8fbf5a", "#5aa9d6", "#d68a5a"];
+
+/** A colour for a time of day: by its name when it says (morning, evening,
+ *  night), else by its place in the list. */
+export function periodColor(name, i = 0) {
+  for (const [re, c] of HUES) if (re.test(name ?? "")) return c;
+  return MORE[i % MORE.length];
+}
+
+/** Minutes after midnight as `HH:MM`. */
+export function minuteTime(m) {
+  const h = Math.floor(m / 60) % 24;
+  return `${String(h).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+}
+
 /** A period id from its name, not one of `taken`. */
 export function periodId(name, taken) {
   const base = (
@@ -651,4 +722,35 @@ export function roomsMatching(rooms, filter, nameOf) {
       r.room.includes(q) ||
       r.present.some((p) => nameOf(p.id).toLowerCase().includes(q)),
   );
+}
+
+const DEVICE_WORDS = /^(i?phone|ipad|watch|pixel|galaxy|tag|airtag|tile|tablet|band|android)$/i;
+
+/** A name's initials for an avatar: "John iPhone" → "JI", "erin" → "ER". */
+export function initials(name) {
+  const words = String(name ?? "")
+    .trim()
+    .split(/[\s_-]+/)
+    .filter(Boolean);
+  // A device word says nothing of whose it is: "John iPhone" is J.
+  const own = words.filter((w) => !DEVICE_WORDS.test(w));
+  if (own.length && own.length < words.length) words.splice(0, words.length, ...own);
+  if (!words.length) return "?";
+  if (words.length === 1) return words[0][0].toUpperCase();
+  return (words[0][0] + words[1][0]).toUpperCase();
+}
+
+const PEOPLE = ["#5aa9e6", "#f28f6b", "#8bd17c", "#c38ce0", "#f2c14e", "#5fc9b8", "#e57fa8", "#9aa5ff"];
+
+/** A colour of a person's own, the same on every visit: from their id. */
+export function personColor(id) {
+  let h = 0;
+  for (const c of String(id ?? "")) h = (h * 31 + c.codePointAt(0)) >>> 0;
+  return PEOPLE[h % PEOPLE.length];
+}
+
+/** How near, 0 to 1, for a bar: 1 at the node, 0 at `far` metres or more. */
+export function nearness(m, far = 6) {
+  if (m == null || !Number.isFinite(Number(m))) return 0;
+  return Math.max(0, Math.min(1, 1 - Number(m) / far));
 }
