@@ -45,11 +45,11 @@
 # official image there too, the same digest as on Docker Hub, and Docker Hub
 # limits anonymous pulls. For Docker Hub's copy instead, build with
 # --build-arg RUST_IMAGE=rust:1.100-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915
-ARG RUST_IMAGE=ghcr.io/rust-lang/rust:1.100-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915
+ARG RUST_IMAGE=ghcr.io/rust-lang/rust:1.100-alpine3.24@sha256:8dff9d92dbf2ec89a5f1dca2cc9f1e8fff245268023e8697a1c219c5c175f31d
 # alpine comes from Google's mirror of Docker Hub (mirror.gcr.io), the same
 # image and digest, without Docker Hub's pull limits. For Docker Hub's copy,
 # build with --build-arg ALPINE_IMAGE=alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
-ARG ALPINE_IMAGE=mirror.gcr.io/library/alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+ARG ALPINE_IMAGE=mirror.gcr.io/library/alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 FROM ${RUST_IMAGE} AS builder
 
 RUN apk upgrade --no-cache && apk add --no-cache musl-dev openssl-dev pkgconfig
