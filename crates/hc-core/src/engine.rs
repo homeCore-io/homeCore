@@ -608,6 +608,34 @@ impl RuleEngine {
             self.device_cache.remove(device_id);
             self.attr_changed_at.remove(device_id);
         }
+        // A device added while core runs is in what rules read from the start.
+        // A helper made through the API is written straight to the store with
+        // no state change behind it, so a check on a new switch failed with
+        // "not found" until the switch first changed or core restarted. A
+        // state report that got here first is newer, so it is kept.
+        if let Event::DeviceAdded { device, .. } = event {
+            if self.device_cache.get(device.device_id.as_str()).is_none() {
+                let baseline = device.last_seen;
+                let ts_map: HashMap<String, DateTime<Utc>> = device
+                    .attributes
+                    .keys()
+                    .map(|k| {
+                        let at = device
+                            .attributes_changed_at
+                            .get(k)
+                            .copied()
+                            .unwrap_or(baseline);
+                        (k.clone(), at)
+                    })
+                    .collect();
+                self.attr_changed_at
+                    .insert(device.device_id.clone(), ts_map);
+                self.device_cache.insert(
+                    device.device_id.clone(),
+                    device.attributes.clone().into_iter().collect(),
+                );
+            }
+        }
         if let Event::DeviceAvailabilityChanged {
             device_id,
             available,
@@ -4253,5 +4281,60 @@ mod tests {
         assert!(engine.device_cache.get("core.mode_guest").is_none());
         assert!(!engine.snapshot_from_cache().contains_key("core.mode_guest"));
         assert!(engine.attr_changed_at.get("core.mode_guest").is_none());
+    }
+
+    /// A helper made while core ran was "not found" by every condition on it
+    /// until its first change: creating it raised `DeviceAdded`, which the
+    /// engine ignored.
+    #[tokio::test]
+    async fn a_device_added_is_in_what_rules_read_at_once() {
+        let (engine, _dir) = an_engine(&[]).await;
+        let mut dev = hc_types::device::DeviceState::new(
+            "core.switch_tv_lights_override",
+            "TV lights override",
+            "core.glue",
+        );
+        dev.attributes.insert("on".into(), json!(false));
+        engine
+            .handle_event(&Event::DeviceAdded {
+                timestamp: Utc::now(),
+                device: Box::new(dev.clone()),
+            })
+            .await
+            .unwrap();
+        let on = engine
+            .device_cache
+            .get("core.switch_tv_lights_override")
+            .and_then(|a| a.get("on").cloned());
+        assert_eq!(on, Some(json!(false)));
+        assert!(engine
+            .attr_changed_at
+            .get("core.switch_tv_lights_override")
+            .is_some());
+
+        // A state report that arrived first is newer: the add does not undo it.
+        engine
+            .handle_event(&dsc_event(
+                "core.switch_kept",
+                "on",
+                json!(false),
+                json!(true),
+            ))
+            .await
+            .unwrap();
+        let mut late = dev;
+        late.device_id = "core.switch_kept".into();
+        engine
+            .handle_event(&Event::DeviceAdded {
+                timestamp: Utc::now(),
+                device: Box::new(late),
+            })
+            .await
+            .unwrap();
+        let on = engine
+            .device_cache
+            .get("core.switch_kept")
+            .and_then(|a| a.get("on").cloned());
+        assert_eq!(on, Some(json!(true)));
     }
 }
