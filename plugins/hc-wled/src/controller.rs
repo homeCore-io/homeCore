@@ -114,9 +114,9 @@ pub async fn apply_settings(host: &str, patch: &Value) -> Result<()> {
         .send()
         .await
         .context("POST /json/cfg")?;
-    if !resp.status().is_success() {
-        bail!("the controller said {}", resp.status());
-    }
+    crate::wled::status_ok(resp)
+        .await
+        .context("POST /json/cfg")?;
     Ok(())
 }
 
@@ -140,11 +140,16 @@ pub async fn upload_file(host: &str, name: &str, contents: Vec<u8>) -> Result<()
         .await
         .context("POST /upload")?;
     if !resp.status().is_success() {
+        let code = resp.status().as_u16();
         let text = resp.text().await.unwrap_or_default();
         if text.contains("PIN") || text.contains("unlock") {
             bail!("the controller's settings are locked with a PIN");
         }
-        bail!("the controller wouldn't take {name}");
+        // As a status, so a busy controller (503) is tried again.
+        return Err(
+            anyhow::Error::new(crate::retry::Status { code, body: text })
+                .context(format!("the controller wouldn't take {name}")),
+        );
     }
     Ok(())
 }

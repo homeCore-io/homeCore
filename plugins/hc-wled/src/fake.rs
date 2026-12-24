@@ -23,6 +23,9 @@ impl Request {
 #[derive(Default)]
 struct State {
     answers: HashMap<(String, String), (u16, String)>,
+    /// What the next requests to a path meet before its answer: `None`
+    /// closes the connection unanswered, `Some(status)` answers that.
+    trouble: HashMap<(String, String), std::collections::VecDeque<Option<u16>>>,
     got: Vec<Request>,
 }
 
@@ -53,6 +56,28 @@ impl FakeWled {
             (method.to_string(), path.to_string()),
             (status, body.to_string()),
         );
+    }
+
+    /// The next `n` requests to `method path` are read and then dropped
+    /// unanswered, as a controller on weak Wi-Fi does ("connection closed
+    /// before message completed"). They are still counted in [`Self::got`].
+    pub fn drop_next(&self, method: &str, path: &str, n: usize) {
+        self.trouble_next(method, path, n, None);
+    }
+
+    /// The next `n` requests to `method path` are answered `status`, with
+    /// WLED's busy body.
+    pub fn fail_next(&self, method: &str, path: &str, n: usize, status: u16) {
+        self.trouble_next(method, path, n, Some(status));
+    }
+
+    fn trouble_next(&self, method: &str, path: &str, n: usize, what: Option<u16>) {
+        let mut s = self.state.lock().unwrap();
+        let q = s
+            .trouble
+            .entry((method.to_string(), path.to_string()))
+            .or_default();
+        q.extend(std::iter::repeat_n(what, n));
     }
 
     /// Every request taken, in order.
@@ -109,10 +134,17 @@ async fn serve(mut sock: TcpStream, st: Arc<Mutex<State>>) {
             path: path.clone(),
             body,
         });
-        s.answers
-            .get(&(method, path))
-            .cloned()
-            .unwrap_or((404, "{\"error\":\"not here\"}".into()))
+        let key = (method, path);
+        match s.trouble.get_mut(&key).and_then(|q| q.pop_front()) {
+            // Read, then closed without a word.
+            Some(None) => return,
+            Some(Some(status)) => (status, "{\"error\":3}".to_string()),
+            None => s
+                .answers
+                .get(&key)
+                .cloned()
+                .unwrap_or((404, "{\"error\":\"not here\"}".into())),
+        }
     };
     let reply = format!(
         "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",

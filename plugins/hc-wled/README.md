@@ -140,6 +140,11 @@ homeCore's home directory — and restarts the plugin when that file changes.
   keeps, refreshed when firmware changes); per controller, `devices[].catalog`
 - `[wled] backups_dir` — backups, relative to this file's folder
 - `[wled] discovery_hosts` — addresses on other subnets to ask for peers
+- `[wled] command_retries` (3, at most 10) and `command_retry_delay_ms` (500,
+  doubling each retry up to 10 s) — a command the controller dropped, refused
+  the connection for, or answered busy (503) is sent again. A toggle or a
+  relative step is sent again only when it never reached the controller.
+  Commands to one controller go one at a time, in order.
 - `[[devices]]` — `host`, `hc_id`, `name`, optional `area`,
   `poll_interval_secs`, `catalog`. `hc_id` is the controller's full MAC
   (12 hex digits, `20500d54366c`), as `/json/info` reports it; its device id

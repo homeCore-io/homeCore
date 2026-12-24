@@ -10,6 +10,8 @@ plugin_id   = "plugin.wled"
 [wled]
 # Fallback poll interval when a device doesn't expose WebSocket.
 poll_interval_secs = 30
+# command_retries = 3          # resend a command the controller dropped or was busy for (0-10)
+# command_retry_delay_ms = 500 # wait before the first resend; doubles each time, up to 10 s
 
 # Optional: extra hosts the manifest's `discover_devices` action
 # probes via `/json/nodes` alongside the configured [[devices]] hosts.

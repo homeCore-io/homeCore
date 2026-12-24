@@ -20,6 +20,7 @@ use tracing::{debug, info, warn};
 
 use crate::command::{self, Strip};
 use crate::config::DeviceConfig;
+use crate::retry::{self, Repeat, Retry};
 use crate::runtime::Runtime;
 use crate::wled::WledClient;
 use crate::{controller, firmware, presets, state};
@@ -46,6 +47,12 @@ pub async fn run(rt: Runtime, mut cmd_rx: mpsc::Receiver<(String, Value)>) {
         rt.cfg.devices.len()
     );
 
+    // One queue per controller: its commands are sent one after another, in
+    // the order they came. A command being tried again must not land after a
+    // later one ("on" retried after an "off" that went through would leave it
+    // on). Different controllers still take commands side by side.
+    let mut queues: std::collections::HashMap<String, mpsc::UnboundedSender<Queued>> =
+        std::collections::HashMap::new();
     while let Some((hc_id, cmd)) = cmd_rx.recv().await {
         let Some(dev) = rt.device(&hc_id).cloned() else {
             warn!(hc_id, "homeCore sent a command for {hc_id}, which is not a WLED controller in this plugin's settings; it is answered as not found");
@@ -58,14 +65,57 @@ pub async fn run(rt: Runtime, mut cmd_rx: mpsc::Receiver<(String, Value)>) {
             }
             continue;
         };
-        let rt = rt.clone();
-        tokio::spawn(async move {
+        let queue = queues.entry(dev.device_id.clone()).or_insert_with(|| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            tokio::spawn(run_queue(rt.clone(), dev.clone(), rx));
+            tx
+        });
+        let queued = Queued {
+            cmd,
+            came: tokio::time::Instant::now(),
+        };
+        if let Err(mpsc::error::SendError(queued)) = queue.send(queued) {
+            // Only if its queue's task ended, which it doesn't on its own:
+            // a fresh one takes this command.
+            warn!(hc_id = %dev.device_id, "The command queue for WLED {} had stopped; starting a new one for this command", dev.name);
+            let (tx, rx) = mpsc::unbounded_channel();
+            tokio::spawn(run_queue(rt.clone(), dev.clone(), rx));
+            let _ = tx.send(queued);
+            queues.insert(dev.device_id.clone(), tx);
+        }
+    }
+}
+
+/// A command waiting its turn, and when it came.
+struct Queued {
+    cmd: Value,
+    came: tokio::time::Instant,
+}
+
+/// One controller's commands, one at a time, in order.
+///
+/// A command that waited past [`retry::COMMAND_DEADLINE`] behind earlier ones
+/// (the controller wasn't answering) is not sent: played late, a backlog of
+/// old on/offs would leave the lights as the last stale one said. And a
+/// command's `cmd/result` is sent only within [`retry::RESULT_WINDOW`]: core
+/// has stopped waiting by then (it shows the command as not confirmed), and a
+/// late result would settle the next command it holds instead.
+async fn run_queue(rt: Runtime, dev: DeviceConfig, mut rx: mpsc::UnboundedReceiver<Queued>) {
+    while let Some(Queued { cmd, came }) = rx.recv().await {
+        let waited = came.elapsed();
+        if waited > retry::COMMAND_DEADLINE {
+            warn!(hc_id = %dev.device_id, host = %dev.host, waited_s = waited.as_secs(), cmd = %cmd, "Not sending a command to WLED {} at {}: it waited {} s behind earlier commands the controller didn't answer, and sent now it could undo what came after. homeCore has already stopped waiting for it", dev.name, dev.host, waited.as_secs());
+            continue;
+        }
+        {
             debug!(hc_id = %dev.device_id, cmd = ?cmd, "Executing command");
             // Said, so the rule run or person that sent it learns now. A
             // command that worked is confirmed by the state published for it
             // (`publish_now`) where there is one; once this plugin has sent a
             // `cmd/result`, core waits for one of the two for every command.
-            let said = match handle_command(&rt, &dev, &cmd).await {
+            let said = match handle_command_until(&rt, &dev, &cmd, came + retry::COMMAND_DEADLINE)
+                .await
+            {
                 Ok(Done::Echoed) => None,
                 Ok(Done::Unsaid) => Some(plugin_sdk_rs::CommandResult::ok()),
                 Err(e) => {
@@ -76,7 +126,11 @@ pub async fn run(rt: Runtime, mut cmd_rx: mpsc::Receiver<(String, Value)>) {
                     ))
                 }
             };
-            if let Some(said) = said {
+            let took = came.elapsed();
+            if said.is_some() && took > retry::RESULT_WINDOW {
+                // Its outcome is in the log above (a failure is a warning).
+                info!(hc_id = %dev.device_id, took_ms = took.as_millis() as u64, "Not sending the result of a command to WLED {} to homeCore: it took {} s, so homeCore has stopped waiting and shows it as not confirmed, and a result now could settle a later command instead", dev.name, took.as_secs());
+            } else if let Some(said) = said {
                 if let Err(e) = rt
                     .publisher
                     .publish_command_result(&dev.device_id, &said)
@@ -85,7 +139,7 @@ pub async fn run(rt: Runtime, mut cmd_rx: mpsc::Receiver<(String, Value)>) {
                     debug!(hc_id = %dev.device_id, error = %e, "Could not publish the command result");
                 }
             }
-        });
+        }
     }
 }
 
@@ -169,8 +223,21 @@ async fn publish_now(rt: &Runtime, dev: &DeviceConfig, cause: Option<&Value>) ->
 }
 
 /// One command, of any kind.
+#[cfg(test)]
 async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result<Done> {
+    let until = tokio::time::Instant::now() + retry::COMMAND_DEADLINE;
+    handle_command_until(rt, dev, cmd, until).await
+}
+
+/// One command, tried again (as the settings say) until `until` at most.
+async fn handle_command_until(
+    rt: &Runtime,
+    dev: &DeviceConfig,
+    cmd: &Value,
+    until: tokio::time::Instant,
+) -> Result<Done> {
     let client = WledClient::new(&dev.host);
+    let retry = Retry::from_config(&rt.cfg.wled).until(until);
     let action = cmd.get("action").and_then(Value::as_str);
     let slot = |k: &str| cmd.get(k).and_then(Value::as_u64);
 
@@ -195,10 +262,11 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
         Some("save_playlist") => {
             // The whole file is written back: one that couldn't be read
             // would be written back as only this playlist.
-            let mut file = client
-                .get_presets()
-                .await
-                .context("the controller's presets couldn't be read, so nothing was saved")?;
+            let mut file = retry::run(retry, dev, "GET /presets.json", Repeat::Safe, || {
+                client.get_presets()
+            })
+            .await
+            .context("the controller's presets couldn't be read, so nothing was saved")?;
             let at = match cmd.get("slot").filter(|v| !v.is_null()) {
                 Some(v) => v
                     .as_u64()
@@ -215,10 +283,14 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
                 presets::playlist_wire(view).context("a playlist needs at least one step")?;
             let start = cmd.get("start").and_then(Value::as_bool) == Some(true);
             file[at.to_string()] = json!({ "n": name, "on": true, "playlist": wire });
-            match rewrite_presets(dev, &file).await {
+            match rewrite_presets(retry, dev, &file).await {
                 Ok(()) => {
                     if start {
-                        client.post_state(&json!({ "ps": at })).await?;
+                        let body = json!({ "ps": at });
+                        retry::run(retry, dev, "POST /json/state", Repeat::Safe, || {
+                            client.post_state(&body)
+                        })
+                        .await?;
                     }
                     let echoed = publish_now(rt, dev, Some(cmd)).await;
                     rt.wake(&dev.device_id);
@@ -233,7 +305,10 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
         }
         Some("rename_preset") => {
             let at = slot("preset_id").context("which preset: `preset_id`")?;
-            let mut file = client.get_presets().await?;
+            let mut file = retry::run(retry, dev, "GET /presets.json", Repeat::Safe, || {
+                client.get_presets()
+            })
+            .await?;
             let existing = file
                 .get(at.to_string())
                 .filter(|p| p.as_object().is_some_and(|o| !o.is_empty()))
@@ -256,7 +331,7 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
                 None => {}
             }
             file[at.to_string()] = renamed;
-            match rewrite_presets(dev, &file).await {
+            match rewrite_presets(retry, dev, &file).await {
                 Ok(()) => {
                     rt.wake(&dev.device_id);
                     return Ok(Done::Unsaid);
@@ -274,7 +349,7 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
             if let Some(on) = cmd.get("on").and_then(Value::as_bool) {
                 def["on"] = json!(on);
             }
-            controller::apply_settings(&dev.host, &json!({ "def": def })).await?;
+            apply_settings(retry, dev, &json!({ "def": def })).await?;
             rt.wake(&dev.device_id);
             return Ok(Done::Unsaid);
         }
@@ -314,7 +389,7 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
                 }
             }
             if !def.is_empty() {
-                controller::apply_settings(&dev.host, &json!({ "def": def })).await?;
+                apply_settings(retry, dev, &json!({ "def": def })).await?;
                 let mut said = json!({});
                 if let Some(ps) = def.get("ps").and_then(Value::as_u64) {
                     said["power_on_preset_id"] = if ps > 0 { json!(ps) } else { Value::Null };
@@ -346,16 +421,17 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
             // would reach none, and a new segment would take id 0 and
             // replace the first one. So a failed read fails the command.
             let strip = if command::needs_state(cmd) || is_identify(cmd) {
-                client
-                    .get_state()
-                    .await
-                    .map(|s| Strip::from_state(&s))
-                    .context("couldn't read its segments, which this command needs")?
+                retry::run(retry, dev, "GET /json/state", Repeat::Safe, || {
+                    client.get_state()
+                })
+                .await
+                .map(|s| Strip::from_state(&s))
+                .context("couldn't read its segments, which this command needs")?
             } else {
                 Strip::default()
             };
             if is_identify(cmd) {
-                return identify(rt, dev, &client, &strip, cmd).await;
+                return identify(rt, dev, &client, retry, &strip, cmd).await;
             }
             match command::build(cmd, &strip) {
                 Some(b) => b,
@@ -381,7 +457,14 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
     };
 
     let presets_changed = body.get("psave").is_some() || body.get("pdel").is_some();
-    client.post_state(&body).await?;
+    retry::run(
+        retry,
+        dev,
+        "POST /json/state",
+        Repeat::of_state(&body),
+        || client.post_state(&body),
+    )
+    .await?;
     if body.get("rb").is_some() {
         return Ok(Done::Unsaid);
     }
@@ -394,9 +477,23 @@ async fn handle_command(rt: &Runtime, dev: &DeviceConfig, cmd: &Value) -> Result
     Ok(Done::from_echo(echoed))
 }
 
-/// Replace the controller's presets file.
-async fn rewrite_presets(dev: &DeviceConfig, file: &Value) -> Result<()> {
-    controller::upload_file(&dev.host, "presets.json", serde_json::to_vec(file)?).await
+/// Replace the controller's presets file. The whole file each time, so
+/// sending it again does no harm.
+async fn rewrite_presets(retry: Retry, dev: &DeviceConfig, file: &Value) -> Result<()> {
+    let bytes = serde_json::to_vec(file)?;
+    retry::run(retry, dev, "POST /upload", Repeat::Safe, || {
+        controller::upload_file(&dev.host, "presets.json", bytes.clone())
+    })
+    .await
+}
+
+/// Merge settings into the controller's own. Plain values, so sending them
+/// again does no harm.
+async fn apply_settings(retry: Retry, dev: &DeviceConfig, patch: &Value) -> Result<()> {
+    retry::run(retry, dev, "POST /json/cfg", Repeat::Safe, || {
+        controller::apply_settings(&dev.host, patch)
+    })
+    .await
 }
 
 fn is_identify(cmd: &Value) -> bool {
@@ -411,17 +508,27 @@ async fn identify(
     rt: &Runtime,
     dev: &DeviceConfig,
     client: &WledClient,
+    retry: Retry,
     strip: &Strip,
     cmd: &Value,
 ) -> Result<Done> {
     // Without what it shows now it couldn't be put back: no flash.
-    let now = client
-        .get_state()
-        .await
-        .context("couldn't read what it shows, to put it back after the flash")?;
+    let now = retry::run(retry, dev, "GET /json/state", Repeat::Safe, || {
+        client.get_state()
+    })
+    .await
+    .context("couldn't read what it shows, to put it back after the flash")?;
     let flash = command::build(&json!({ "identify": true }), strip).context("identify")?;
     let turn = rt.identify_begin(&dev.device_id, now);
-    if let Err(e) = client.post_state(&flash).await {
+    let sent = retry::run(
+        retry,
+        dev,
+        "POST /json/state",
+        Repeat::of_state(&flash),
+        || client.post_state(&flash),
+    )
+    .await;
+    if let Err(e) = sent {
         // Not flashed, as far as is known. An earlier identify may still be
         // flashing and now leaves the putting back to this one: do it now.
         if let Some(before) = rt.identify_end(&dev.device_id, turn) {
@@ -436,10 +543,16 @@ async fn identify(
     }
     tokio::time::sleep(Duration::from_secs(3)).await;
     if let Some(before) = rt.identify_end(&dev.device_id, turn) {
-        client
-            .post_state(&command::restore_after_identify(&before))
-            .await
-            .context("flashed, but couldn't put back what it showed")?;
+        let back = command::restore_after_identify(&before);
+        retry::run(
+            retry,
+            dev,
+            "POST /json/state",
+            Repeat::of_state(&back),
+            || client.post_state(&back),
+        )
+        .await
+        .context("flashed, but couldn't put back what it showed")?;
     }
     Ok(Done::from_echo(publish_now(rt, dev, Some(cmd)).await))
 }
@@ -696,8 +809,11 @@ async fn run_websocket(rt: Runtime, dev: DeviceConfig, poll_secs: u64) {
                 };
                 warn!(hc_id = %dev.device_id, why, "WebSocket to WLED {} at {} lost ({why}). It is polled to see if it is still there (marked offline if not), and reconnected in {poll_secs} s", dev.name, dev.host);
                 // Not unavailable yet: a poll says whether it is really gone.
-                if client.get_state().await.is_err() {
-                    rt.mark(&dev, false).await;
+                // Busy (503) is there, just occupied.
+                if let Err(e) = client.get_state().await {
+                    if !retry::is_busy(&e) {
+                        rt.mark(&dev, false).await;
+                    }
                 }
             }
             Err(e) => {
@@ -801,7 +917,7 @@ mod tests {
     /// A runtime with one controller, at `host`.
     fn one_controller(host: &str) -> (Runtime, DeviceConfig) {
         let mut cfg: crate::config::WledConfig = toml::from_str(&format!(
-            "[[devices]]\nhost = \"{host}\"\nhc_id = \"20500d54366c\"\nname = \"Porch\"\n"
+            "[wled]\ncommand_retry_delay_ms = 10\n[[devices]]\nhost = \"{host}\"\nhc_id = \"20500d54366c\"\nname = \"Porch\"\n"
         ))
         .unwrap();
         cfg.devices[0].device_id = "wled.20500d54366c".into();
@@ -1020,6 +1136,192 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error_code(&e), "unreachable", "{e}");
+    }
+
+    /// The house's front controller, 2026-12-23: it took the sunset command's
+    /// connection and closed it unanswered, and the lights stayed off. A
+    /// command that meets that is sent again, as often as the settings say.
+    #[tokio::test]
+    async fn a_command_the_controller_drops_is_sent_again() {
+        let wled = crate::fake::FakeWled::start().await;
+        wled.answer("POST", "/json/state", 200, "{\"success\":true}");
+        wled.drop_next("POST", "/json/state", 2);
+        let (rt, dev) = one_controller(&wled.host);
+        handle_command(&rt, &dev, &json!({"on": true, "preset_id": 4}))
+            .await
+            .expect("sent on the third try");
+        let sent = wled.got_at("POST", "/json/state");
+        assert_eq!(sent.len(), 3);
+        assert!(sent.iter().all(|r| r.text() == sent[0].text()));
+
+        // More drops than retries: it fails, and says how often it tried.
+        wled.drop_next("POST", "/json/state", 4);
+        let e = handle_command(&rt, &dev, &json!({"on": true}))
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("4 times"), "{e:#}");
+        assert_eq!(error_code(&e), "unreachable", "{e:#}");
+        assert_eq!(wled.got_at("POST", "/json/state").len(), 3 + 4);
+    }
+
+    /// Busy (503, WLED's `{"error":3}`) is tried again; turned down (400) is
+    /// not: that answer wouldn't change.
+    #[tokio::test]
+    async fn busy_is_tried_again_and_turned_down_is_not() {
+        let wled = crate::fake::FakeWled::start().await;
+        wled.answer("POST", "/json/state", 200, "{\"success\":true}");
+        wled.fail_next("POST", "/json/state", 1, 503);
+        let (rt, dev) = one_controller(&wled.host);
+        handle_command(&rt, &dev, &json!({"on": true}))
+            .await
+            .unwrap();
+        assert_eq!(wled.got_at("POST", "/json/state").len(), 2);
+
+        wled.fail_next("POST", "/json/state", 1, 400);
+        let e = handle_command(&rt, &dev, &json!({"on": true}))
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&e), "rejected", "{e:#}");
+        assert_eq!(wled.got_at("POST", "/json/state").len(), 3);
+    }
+
+    /// A toggle whose answer was lost may have been applied: sent again it
+    /// could flip the lights back. It fails instead of guessing.
+    #[tokio::test]
+    async fn a_dropped_toggle_is_not_sent_twice() {
+        let wled = crate::fake::FakeWled::start().await;
+        wled.answer("POST", "/json/state", 200, "{\"success\":true}");
+        wled.drop_next("POST", "/json/state", 1);
+        let (rt, dev) = one_controller(&wled.host);
+        assert!(handle_command(&rt, &dev, &json!({"on": "toggle"}))
+            .await
+            .is_err());
+        assert_eq!(wled.got_at("POST", "/json/state").len(), 1);
+    }
+
+    /// `command_retries = 0` sends each command once.
+    #[tokio::test]
+    async fn no_retries_sends_once() {
+        let wled = crate::fake::FakeWled::start().await;
+        wled.answer("POST", "/json/state", 200, "{\"success\":true}");
+        wled.drop_next("POST", "/json/state", 1);
+        let (mut rt, dev) = one_controller(&wled.host);
+        rt.cfg.wled.command_retries = 0;
+        assert!(handle_command(&rt, &dev, &json!({"on": true}))
+            .await
+            .is_err());
+        assert_eq!(wled.got_at("POST", "/json/state").len(), 1);
+    }
+
+    /// Commands to one controller go in the order they came, even when the
+    /// first is being tried again: an "on" retried after the "off" that
+    /// followed it would leave the lights on.
+    #[tokio::test]
+    async fn a_retried_command_does_not_land_after_a_later_one() {
+        let wled = crate::fake::FakeWled::start().await;
+        wled.answer("POST", "/json/state", 200, "{\"success\":true}");
+        wled.drop_next("POST", "/json/state", 2);
+        let (rt, dev) = one_controller(&wled.host);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let queue = tokio::spawn(run_queue(rt, dev, rx));
+        for on in [true, false] {
+            tx.send(Queued {
+                cmd: json!({ "on": on }),
+                came: tokio::time::Instant::now(),
+            })
+            .unwrap();
+        }
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(5), queue)
+            .await
+            .expect("the queue finished")
+            .unwrap();
+        let bodies: Vec<Value> = wled
+            .got_at("POST", "/json/state")
+            .iter()
+            .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap()["on"].clone())
+            .collect();
+        assert_eq!(
+            bodies,
+            [json!(true), json!(true), json!(true), json!(false)]
+        );
+    }
+
+    /// A command that waited past its deadline behind others the controller
+    /// didn't answer is not sent: played late, it would undo what came after.
+    #[tokio::test]
+    async fn a_command_that_waited_too_long_is_not_sent() {
+        let wled = crate::fake::FakeWled::start().await;
+        wled.answer("POST", "/json/state", 200, "{\"success\":true}");
+        let (rt, dev) = one_controller(&wled.host);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let queue = tokio::spawn(run_queue(rt, dev, rx));
+        let now = tokio::time::Instant::now();
+        tx.send(Queued {
+            cmd: json!({"on": true}),
+            came: now - retry::COMMAND_DEADLINE - Duration::from_secs(1),
+        })
+        .unwrap();
+        tx.send(Queued {
+            cmd: json!({"on": false}),
+            came: now,
+        })
+        .unwrap();
+        drop(tx);
+        queue.await.unwrap();
+        let sent = wled.got_at("POST", "/json/state");
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].text().contains("false"), "{}", sent[0].text());
+    }
+
+    /// No retry starts past the command's deadline, however many are left.
+    #[tokio::test]
+    async fn retries_stop_at_the_deadline() {
+        let wled = crate::fake::FakeWled::start().await;
+        wled.answer("POST", "/json/state", 200, "{\"success\":true}");
+        wled.drop_next("POST", "/json/state", 5);
+        let (mut rt, dev) = one_controller(&wled.host);
+        rt.cfg.wled.command_retries = 5;
+        rt.cfg.wled.command_retry_delay_ms = 300;
+        let until = tokio::time::Instant::now() + Duration::from_millis(500);
+        let e = handle_command_until(&rt, &dev, &json!({"on": true}), until)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("gave up after 1 of 5"), "{e:#}");
+        assert_eq!(wled.got_at("POST", "/json/state").len(), 2);
+    }
+
+    /// Busy while its presets are read (503): read again, then saved.
+    #[tokio::test]
+    async fn busy_reading_presets_is_tried_again() {
+        let wled = crate::fake::FakeWled::start().await;
+        wled.answer("GET", "/presets.json", 200, "{\"0\":{}}");
+        wled.fail_next("GET", "/presets.json", 1, 503);
+        wled.answer("POST", "/upload", 200, "");
+        let (rt, dev) = one_controller(&wled.host);
+        let cmd = json!({
+            "action": "save_playlist", "slot": 2, "name": "Evening",
+            "playlist": {"steps": [{"preset_id": 1}]}
+        });
+        handle_command(&rt, &dev, &cmd).await.unwrap();
+        assert_eq!(wled.got_at("GET", "/presets.json").len(), 2);
+        assert_eq!(wled.got_at("POST", "/upload").len(), 1);
+    }
+
+    /// Busy is there: a controller that answers 503 when its WebSocket drops
+    /// is not taken for gone.
+    #[tokio::test]
+    async fn busy_is_reachable() {
+        let wled = crate::fake::FakeWled::start().await;
+        wled.fail_next("GET", "/json/state", 1, 503);
+        let e = WledClient::new(&wled.host).get_state().await.unwrap_err();
+        assert!(retry::is_busy(&e), "{e:#}");
+        let gone = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().to_string()
+        };
+        let e = WledClient::new(&gone).get_state().await.unwrap_err();
+        assert!(!retry::is_busy(&e), "{e:#}");
     }
 
     #[tokio::test]
