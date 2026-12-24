@@ -399,11 +399,13 @@ command callback that queues with `try_send` must not discard a failure.
 let dropped = client.dropped_commands();
 let busy = client.device_publisher();
 // in the run_managed callback:
+// The command's own id, read before the queue takes the payload.
+let command_id = plugin_sdk_rs::command_id(&payload).map(str::to_string);
 if let Err(e) = cmd_tx.try_send((device_id.clone(), payload)) {
     dropped.record(&device_id, &e.to_string()); // counted, and logged at warn (rate-limited)
     if matches!(e, mpsc::error::TrySendError::Full(_)) {
         // cmd/result failed, code "busy": "My plugin was too busy to take this command"
-        busy.report_busy(&device_id, "My plugin");
+        busy.report_busy(&device_id, "My plugin", command_id.as_deref());
     }
 }
 ```
@@ -421,17 +423,26 @@ your plugin has sent a command result since core started. It has 5 s, plus
 1 s for each command to your plugin already waiting (30 s at most), so a
 plugin that works one command at a time isn't blamed for a burst. It is
 confirmed by a command result, by a state report carrying the command's
-correlation id (`publish_state_for_command` echoes it), or by state reports
+id (`publish_state_partial_for_command` echoes it), or by state reports
 carrying every attribute the command changes — booleans and strings at the
 commanded value, numbers merely present, since you may round or convert. A
 report of other attributes (`connection`, `last_seen`, a position, …)
-confirms nothing, and nor does one with `last_command_error` set. Results
-settle a device's commands oldest first, so act on them in order.
+confirms nothing, and nor does one with `last_command_error` set.
+
+**Name the command you answer.** Core stamps each command with its own id
+(`_hc.command_id`). A result carrying it (`command_id`, top level) settles
+exactly that command; one for a command core no longer waits on (already
+confirmed, or its time ran out) settles nothing. A result without one settles
+the device's oldest waiting command, so a late answer can settle the next
+command instead. Build results with `CommandResult::ok().for_command(&cmd)`
+(Python `command=cmd`, Node.js `{ command }`, .NET
+`commandId: PluginClient.CommandId(cmd)`), and read the id with
+`command_id(&cmd)` before a queue takes the payload.
 
 When state can't show the outcome — the command failed, or it changed
 nothing — say so with
 `publisher.publish_command_result(device_id, &CommandResult::ok())` or
-`CommandResult::failed(code, message)`. It goes to
+`CommandResult::failed(code, message)`, each `.for_command(&cmd)`. It goes to
 `homecore/devices/<instance>/<local id>/cmd/result` (QoS 1, not retained), once per command,
 after acting on it. The message is shown on the rule run that sent the
 command, so write it for the person running the house. hc-hue publishes one

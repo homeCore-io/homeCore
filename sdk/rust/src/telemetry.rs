@@ -519,11 +519,13 @@ fn replaced_notice() -> PluginNotice {
 /// let dropped = client.dropped_commands();
 /// let busy = client.device_publisher();
 /// client.run_managed(move |device_id, payload| {
+///     // Read before the payload moves into the queue.
+///     let command_id = plugin_sdk_rs::command_id(&payload).map(str::to_string);
 ///     if let Err(e) = cmd_tx.try_send((device_id.clone(), payload)) {
 ///         dropped.record(&device_id, &e.to_string());
 ///         // Queue full: tell the sender now (`cmd/result`, code "busy").
 ///         if matches!(e, mpsc::error::TrySendError::Full(_)) {
-///             busy.report_busy(&device_id, "My plugin");
+///             busy.report_busy(&device_id, "My plugin", command_id.as_deref());
 ///         }
 ///     }
 /// }, mgmt).await
@@ -601,7 +603,12 @@ impl PluginDiagnostics {
 /// `homecore/devices/<instance>/<local>/cmd/result` with
 /// [`DevicePublisher::publish_command_result`](crate::DevicePublisher::publish_command_result).
 ///
-/// Core matches it to the most recent unconfirmed command to that device.
+/// Name the command it answers with [`CommandResult::for_command`]: core then
+/// settles exactly that command, and an answer that comes after core stopped
+/// waiting settles nothing. Without it, core settles the *oldest* command it
+/// holds for the device, so a late answer, or one sent after state already
+/// confirmed the command, lands on the next command instead.
+///
 /// `ok: false` marks the command failed with `message`, which a rule run then
 /// shows; `ok: true` confirms it even when the device's state did not change
 /// (setting a light to the level it already had).
@@ -612,6 +619,9 @@ pub struct CommandResult {
     pub code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// The command it answers: `_hc.command_id` of the command's payload.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_id: Option<String>,
 }
 
 impl CommandResult {
@@ -621,7 +631,16 @@ impl CommandResult {
             ok: true,
             code: None,
             message: None,
+            command_id: None,
         }
+    }
+
+    /// Naming the command it answers, from the command's payload as the
+    /// plugin received it. A payload without an id (a core from before
+    /// command ids) leaves it unnamed.
+    pub fn for_command(mut self, command: &serde_json::Value) -> Self {
+        self.command_id = hc_types::device::command_id(command).map(str::to_string);
+        self
     }
 
     /// The command could not be carried out. `message` is shown to people:
@@ -631,6 +650,7 @@ impl CommandResult {
             ok: false,
             code: Some(code.into()),
             message: Some(message.into()),
+            command_id: None,
         }
     }
 }

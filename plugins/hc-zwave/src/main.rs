@@ -214,10 +214,11 @@ async fn try_start(
                 move |device_id, payload| {
                     // Handed straight to the bridge, which sends it now or
                     // says it couldn't — never later.
+                    let command_id = plugin_sdk_rs::command_id(&payload).map(str::to_string);
                     if let Err(e) = cmd_tx.try_send((device_id.clone(), payload)) {
                         dropped.record(&device_id, &e.to_string());
                         if matches!(e, mpsc::error::TrySendError::Full(_)) {
-                            busy.report_busy(&device_id, "Z-Wave");
+                            busy.report_busy(&device_id, "Z-Wave", command_id.as_deref());
                         }
                     }
                 },

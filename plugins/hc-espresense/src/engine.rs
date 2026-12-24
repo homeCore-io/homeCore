@@ -1949,7 +1949,8 @@ impl Engine {
         let said = match &result {
             Ok(()) => CommandResult::ok(),
             Err(e) => CommandResult::failed("rejected", e.as_str()),
-        };
+        }
+        .for_command(cmd);
         if let Err(e) = self.publisher.publish_command_result(hc_id, &said).await {
             warn!(hc_id, action, error = %e, "Could not send homeCore the result of the {action} command to {hc_id}: {e}. The sender waits until homeCore gives up on it");
         }

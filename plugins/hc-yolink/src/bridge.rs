@@ -780,7 +780,7 @@ impl Shared {
 
     pub async fn run_command(&self, hc_id: &str, cmd: &Value) {
         let result = self.command(hc_id, cmd).await;
-        report(self, hc_id, &operation_of(cmd), result).await;
+        report(self, hc_id, &operation_of(cmd), cmd, result).await;
     }
 
     async fn command(&self, hc_id: &str, cmd: &Value) -> Result<(), String> {
@@ -949,7 +949,14 @@ fn error_changed(
 
 /// Say how a command went: on the device (`last_command_error`, null once
 /// one succeeds), as `cmd/result`, and as a `plugin_command_result` event.
-pub async fn report(s: &Shared, hc_id: &str, operation: &str, result: Result<(), String>) {
+/// `cmd` is the command answered: the answer names it (`_hc.command_id`).
+pub async fn report(
+    s: &Shared,
+    hc_id: &str,
+    operation: &str,
+    cmd: &Value,
+    result: Result<(), String>,
+) {
     if let Err(e) = &result {
         warn!(hc_id, operation, error = %e, "The {operation} command to {hc_id} failed: {e}. The sender is told, and the error is kept on the device");
     }
@@ -975,7 +982,8 @@ pub async fn report(s: &Shared, hc_id: &str, operation: &str, result: Result<(),
     let said = match &result {
         Ok(()) => plugin_sdk_rs::CommandResult::ok(),
         Err(e) => plugin_sdk_rs::CommandResult::failed(error_code(e), e.as_str()),
-    };
+    }
+    .for_command(cmd);
     if let Err(e) = s.publisher.publish_command_result(hc_id, &said).await {
         warn!(hc_id, operation, error = %e, "Could not send homeCore the result of the {operation} command to {hc_id}: {e}. The sender waits until homeCore gives up on it");
     }
@@ -1064,6 +1072,7 @@ pub async fn command_worker(s: Arc<Shared>, mut rx: mpsc::Receiver<(String, Valu
                     &s,
                     &hc_id,
                     &operation_of(&cmd),
+                    &cmd,
                     Err("Too many commands waiting for this device; this one was not sent".into()),
                 )
                 .await;
@@ -1182,6 +1191,7 @@ pub fn enqueue(s: &Arc<Shared>, tx: &mpsc::Sender<(String, Value)>, hc_id: Strin
                 &s,
                 &hc_id,
                 &operation_of(&cmd),
+                &cmd,
                 Err("Too many commands waiting for the hub; this one was not sent".into()),
             )
             .await;

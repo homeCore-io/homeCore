@@ -516,6 +516,7 @@ impl Bridge {
                 self.report(
                     &hc_id,
                     &sent.operation,
+                    sent.command_id.as_deref(),
                     Err("the connection to the bridge dropped before it confirmed this".into()),
                 )
                 .await;
@@ -1104,6 +1105,7 @@ impl Bridge {
         at: Instant,
         tx: &mpsc::Sender<String>,
     ) {
+        let cid = plugin_sdk_rs::command_id(payload).map(str::to_string);
         let payload = &normalise_action_style(payload);
         let op = operation_of(payload);
         if !self.hc_to_scene.contains_key(hc_id) && !self.hc_to_id.contains_key(hc_id) {
@@ -1114,6 +1116,7 @@ impl Bridge {
             self.report(
                 hc_id,
                 &op,
+                cid.as_deref(),
                 Err("it waited while the Smart Bridge was offline, so it was not sent late".into()),
             )
             .await;
@@ -1123,18 +1126,26 @@ impl Bridge {
         // Scenes first — a phantom button is pressed, not levelled.
         if let Some(&scene_idx) = self.hc_to_scene.get(hc_id) {
             if payload["activate"].as_bool() != Some(true) {
-                self.report(hc_id, &op, Err("a scene only takes activate".into()))
-                    .await;
+                self.report(
+                    hc_id,
+                    &op,
+                    cid.as_deref(),
+                    Err("a scene only takes activate".into()),
+                )
+                .await;
                 return;
             }
             let scene = &self.scenes[scene_idx];
             let (bridge_id, btn) = (scene.config.bridge_id, scene.config.button_component);
             if let Err(e) = self.press(tx, bridge_id, btn).await {
-                self.report(hc_id, &op, Err(e)).await;
+                self.report(hc_id, &op, cid.as_deref(), Err(e)).await;
                 return;
             }
-            self.in_flight
-                .push(Sent::command(hc_id, "activate", None), 2, Instant::now());
+            self.in_flight.push(
+                Sent::command(hc_id, "activate", None).naming(cid.clone()),
+                2,
+                Instant::now(),
+            );
             // Nothing is published: Caséta has no LED reporting, so a
             // scene's `active` could only ever be an unconfirmed `true`
             // that nothing resets — the schema declares no state for it.
@@ -1156,28 +1167,36 @@ impl Bridge {
 
         if dev.kind == DeviceKind::Pico {
             let Some(button) = payload["press"].as_u64().map(|b| b as u32) else {
-                self.report(hc_id, &op, Err("a Pico only takes press".into()))
-                    .await;
+                self.report(
+                    hc_id,
+                    &op,
+                    cid.as_deref(),
+                    Err("a Pico only takes press".into()),
+                )
+                .await;
                 return;
             };
             if !dev.buttons.contains(&button) {
                 let words = format!("{} has no button {button}", dev.config.name);
-                self.report(hc_id, &op, Err(words)).await;
+                self.report(hc_id, &op, cid.as_deref(), Err(words)).await;
                 return;
             }
             if let Err(e) = self.press(tx, integration_id, button).await {
-                self.report(hc_id, &op, Err(e)).await;
+                self.report(hc_id, &op, cid.as_deref(), Err(e)).await;
                 return;
             }
-            self.in_flight
-                .push(Sent::command(hc_id, "press", None), 2, Instant::now());
+            self.in_flight.push(
+                Sent::command(hc_id, "press", None).naming(cid.clone()),
+                2,
+                Instant::now(),
+            );
             return;
         }
 
         let cmds = dev.translate_command(payload, self.global_fade);
         if cmds.is_empty() {
             let words = format!("{} doesn't take that ({op})", dev.config.name);
-            self.report(hc_id, &op, Err(words)).await;
+            self.report(hc_id, &op, cid.as_deref(), Err(words)).await;
             return;
         }
         for cmd in &cmds {
@@ -1189,8 +1208,13 @@ impl Bridge {
                     "Could not send {cmd} to the Smart Bridge for {} ({hc_id}): {e}. The connection is going down; the command is reported failed and not retried",
                     dev.config.name
                 );
-                self.report(hc_id, &op, Err("it could not be sent to the bridge".into()))
-                    .await;
+                self.report(
+                    hc_id,
+                    &op,
+                    cid.as_deref(),
+                    Err("it could not be sent to the bridge".into()),
+                )
+                .await;
                 return;
             }
         }
@@ -1198,7 +1222,7 @@ impl Bridge {
         let echo = optimistic_state(payload, dev);
         let dev_hc = dev.hc_id.clone();
         self.in_flight.push(
-            Sent::command(hc_id, &op, restore),
+            Sent::command(hc_id, &op, restore).naming(cid.clone()),
             cmds.len(),
             Instant::now(),
         );
@@ -1298,7 +1322,10 @@ impl Bridge {
             return;
         };
         match sent.error {
-            None => self.report(&hc_id, &sent.operation, Ok(())).await,
+            None => {
+                self.report(&hc_id, &sent.operation, sent.command_id.as_deref(), Ok(()))
+                    .await
+            }
             Some(err) => {
                 // Refused: the echo published for it is put back, and the
                 // zone asked what it really is. Not put back when the
@@ -1341,7 +1368,13 @@ impl Bridge {
                 } else {
                     err
                 };
-                self.report(&hc_id, &sent.operation, Err(err)).await;
+                self.report(
+                    &hc_id,
+                    &sent.operation,
+                    sent.command_id.as_deref(),
+                    Err(err),
+                )
+                .await;
             }
         }
     }
@@ -1375,7 +1408,14 @@ impl Bridge {
 
     /// Say how a command went: on the device (`last_command_error`, null once
     /// one succeeds), as `cmd/result`, and as a `plugin_command_result` event.
-    async fn report(&mut self, hc_id: &str, operation: &str, result: Result<(), String>) {
+    /// `command_id` names the command answered (`_hc.command_id`).
+    async fn report(
+        &mut self,
+        hc_id: &str,
+        operation: &str,
+        command_id: Option<&str>,
+        result: Result<(), String>,
+    ) {
         if let Err(e) = &result {
             warn!(
                 hc_id,
@@ -1398,10 +1438,11 @@ impl Bridge {
         }
         // `cmd/result` first: homeCore then ignores this plugin's older
         // `plugin_command_result` events, which any plugin could send.
-        let said = match &result {
+        let mut said = match &result {
             Ok(()) => plugin_sdk_rs::CommandResult::ok(),
             Err(e) => plugin_sdk_rs::CommandResult::failed(error_code(e), e.as_str()),
         };
+        said.command_id = command_id.map(str::to_string);
         if let Err(e) = self.publisher.publish_command_result(hc_id, &said).await {
             debug!(hc_id, error = %e, "Could not publish the command result");
         }
@@ -1430,7 +1471,8 @@ impl Bridge {
             return;
         }
         let op = operation_of(&normalise_action_style(payload));
-        self.report(hc_id, &op, Err(why.to_string())).await;
+        let cid = plugin_sdk_rs::command_id(payload);
+        self.report(hc_id, &op, cid, Err(why.to_string())).await;
     }
 
     // -----------------------------------------------------------------------

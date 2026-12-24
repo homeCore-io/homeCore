@@ -590,7 +590,8 @@ impl Runtime {
     /// `cmd/result`: refused with why, or done. Returns what it said.
     #[cfg(test)]
     pub async fn apply(&self, device_id: &str, payload: &Value) -> CommandResult {
-        self.apply_merged(device_id, payload, 1).await
+        let id = plugin_sdk_rs::command_id(payload).map(str::to_string);
+        self.apply_merged(device_id, payload, &[id]).await
     }
 
     /// [`Self::apply`] for `commands` commands merged into one: each is
@@ -600,16 +601,19 @@ impl Runtime {
         &self,
         device_id: &str,
         payload: &Value,
-        commands: usize,
+        commands: &[Option<String>],
     ) -> CommandResult {
-        let commands = commands.max(1);
+        let answer = |said: &CommandResult, id: &Option<String>| CommandResult {
+            command_id: id.clone(),
+            ..said.clone()
+        };
         let said = match self.carry_out(device_id, payload).await {
             Ok(read_back) => {
                 // Said before the read-back's state, which carries the
-                // command's correlation id: each settles this command, and a
-                // result after it would settle the next one instead.
-                for _ in 0..commands {
-                    self.say(device_id, CommandResult::ok()).await;
+                // command's correlation id: a result naming no command,
+                // sent after it, would settle the next one instead.
+                for id in commands {
+                    self.say(device_id, answer(&CommandResult::ok(), id)).await;
                 }
                 if let Some((d, s)) = read_back {
                     if let Err(e) = self.publish(&d, Some(&s), Some(payload)).await {
@@ -624,8 +628,8 @@ impl Runtime {
             }
             Err(said) => said,
         };
-        for _ in 0..commands {
-            self.say(device_id, said.clone()).await;
+        for id in commands {
+            self.say(device_id, answer(&said, id)).await;
         }
         said
     }

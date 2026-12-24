@@ -99,6 +99,8 @@ pub enum Effect {
     CommandResult {
         device_id: String,
         operation: String,
+        /// The command's own id (`_hc.command_id`), so core settles it.
+        command_id: Option<String>,
         error: Option<String>,
     },
     /// Runtime changes, to core's learned state.
@@ -319,6 +321,8 @@ struct Hold {
 struct Candidate {
     thermostat: String,
     deadline: DateTime<Utc>,
+    /// The `set_actuator` command answered when it settles.
+    command_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1445,6 +1449,7 @@ impl Controller {
                 self.report(
                     &c.thermostat,
                     "set_actuator",
+                    c.command_id.clone(),
                     Err(format!(
                         "{id} didn't report a state in {CANDIDATE_SECS} s. Is it a plug or switch?"
                     )),
@@ -1512,7 +1517,13 @@ impl Controller {
     // ── Commands ─────────────────────────────────────────────────────────
 
     /// Say how a command went: on the device and as an event.
-    fn report(&mut self, id: &str, operation: &str, result: Result<(), String>) {
+    fn report(
+        &mut self,
+        id: &str,
+        operation: &str,
+        command_id: Option<String>,
+        result: Result<(), String>,
+    ) {
         let Some(t) = self.therms.get_mut(id) else {
             return;
         };
@@ -1523,6 +1534,7 @@ impl Controller {
         self.fx.push(Effect::CommandResult {
             device_id: t.device_id.clone(),
             operation: operation.to_string(),
+            command_id,
             error: result.err(),
         });
     }
@@ -1538,24 +1550,33 @@ impl Controller {
             self.fx.push(Effect::CommandResult {
                 device_id: device_id.to_string(),
                 operation: operation_of(payload),
+                command_id: plugin_sdk_rs::command_id(payload).map(str::to_string),
                 error: Some(format!("no thermostat {device_id} here")),
             });
             return;
         };
         let op = operation_of(payload);
         let cmd = command_of(payload).to_string();
+        let command_id = plugin_sdk_rs::command_id(payload).map(str::to_string);
         let before = self.used_ids();
         let result = self.apply_command(&id, &cmd, payload, now);
         match result {
-            // Reported when the chosen switch shows itself (or doesn't).
-            Ok(Outcome::Later) => {}
+            // Reported when the chosen switch shows itself (or doesn't),
+            // naming this command.
+            Ok(Outcome::Later) => {
+                for c in self.candidates.values_mut() {
+                    if c.thermostat == id && c.command_id.is_none() {
+                        c.command_id = command_id.clone();
+                    }
+                }
+            }
             Ok(Outcome::Done { changed }) => {
-                self.report(&id, &op, Ok(()));
+                self.report(&id, &op, command_id, Ok(()));
                 if changed {
                     self.keep_runtime_changes();
                 }
             }
-            Err(e) => self.report(&id, &op, Err(e)),
+            Err(e) => self.report(&id, &op, command_id, Err(e)),
         }
         self.resubscribe(&before);
         self.evaluate(&id, now);
@@ -1833,6 +1854,7 @@ impl Controller {
                     Candidate {
                         thermostat: id.to_string(),
                         deadline: now + Duration::seconds(CANDIDATE_SECS),
+                        command_id: None,
                     },
                 );
                 Ok(Outcome::Later)
@@ -1851,12 +1873,13 @@ impl Controller {
         let before = self.used_ids_with(device_id);
         if s.has_on && !s.lockish {
             self.switch_to(&c.thermostat, device_id.to_string(), now);
-            self.report(&c.thermostat, "set_actuator", Ok(()));
+            self.report(&c.thermostat, "set_actuator", c.command_id.clone(), Ok(()));
             self.keep_runtime_changes();
         } else {
             self.report(
                 &c.thermostat,
                 "set_actuator",
+                c.command_id.clone(),
                 Err(format!("{device_id} is a lock, not a plug or switch")),
             );
         }

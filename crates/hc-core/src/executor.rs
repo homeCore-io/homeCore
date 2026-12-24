@@ -282,6 +282,8 @@ async fn publish_device_command(
     if let Some(ph) = &ctx.publish {
         Box::pin(ph.wait_connected()).await?;
     }
+    // Stamped first: the held command keeps the id the plugin answers with.
+    let stamped = with_command_change_metadata(payload.clone(), &change);
     // Held for confirmation before it goes, so a quick echo isn't missed —
     // the command as the step wrote it, against the device's state now.
     if let Some(commands) = ctx.alerts.as_ref().map(|a| a.commands()) {
@@ -305,6 +307,7 @@ async fn publish_device_command(
                     .correlation_id
                     .clone()
                     .or_else(|| ctx.correlation_id.clone()),
+                command_id: hc_types::device::command_id(&stamped).map(str::to_string),
             };
             if let Some(rx) = commands.track(sent, Some(&device.attributes)) {
                 ctx.confirm.sent(crate::command_confirm::Tracked {
@@ -315,7 +318,7 @@ async fn publish_device_command(
             }
         }
     }
-    let payload = with_command_change_metadata(payload, &change);
+    let payload = stamped;
     match &ctx.publish {
         Some(ph) => {
             ph.publish_command(device_id, serde_json::to_vec(&payload)?)

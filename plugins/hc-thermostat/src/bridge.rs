@@ -421,15 +421,17 @@ impl Bridge {
             Effect::CommandResult {
                 device_id,
                 operation,
+                command_id,
                 error,
             } => {
                 // `cmd/result` first: homeCore then ignores this plugin's
                 // older `plugin_command_result` events, which any plugin
                 // could send.
-                let said = match &error {
+                let mut said = match &error {
                     None => plugin_sdk_rs::CommandResult::ok(),
                     Some(e) => plugin_sdk_rs::CommandResult::failed(error_code(e), e.as_str()),
                 };
+                said.command_id = command_id.clone();
                 if let Err(e) = p.publish_command_result(&device_id, &said).await {
                     warn!(device_id = %device_id, operation = %operation, error = %e, "Could not send the result of the {operation} command for {device_id}: {e}. The plugin_command_result event is still sent, so homeCore can learn it from that");
                 }

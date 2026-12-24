@@ -362,10 +362,11 @@ fn take_command(
 ) {
     // Stamped with when it arrived, so one that waits out a
     // reconnect is refused rather than sent late.
+    let command_id = plugin_sdk_rs::command_id(&payload).map(str::to_string);
     if let Err(e) = tx.try_send((device_id.clone(), payload, Instant::now())) {
         dropped.record(&device_id, &e.to_string());
         if matches!(e, mpsc::error::TrySendError::Full(_)) {
-            busy.report_busy(&device_id, "Caséta");
+            busy.report_busy(&device_id, "Caséta", command_id.as_deref());
         }
     }
 }

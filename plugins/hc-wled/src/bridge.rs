@@ -59,7 +59,8 @@ pub async fn run(rt: Runtime, mut cmd_rx: mpsc::Receiver<(String, Value)>) {
             let said = plugin_sdk_rs::CommandResult::failed(
                 "not_found",
                 "This WLED isn't one the plugin looks after any more.",
-            );
+            )
+            .for_command(&cmd);
             if let Err(e) = rt.publisher.publish_command_result(&hc_id, &said).await {
                 warn!(hc_id, error = %e, "Could not send the not found answer for the command to {hc_id}: {e}. homeCore gets no answer for that command");
             }
@@ -117,17 +118,21 @@ async fn run_queue(rt: Runtime, dev: DeviceConfig, mut rx: mpsc::UnboundedReceiv
                 .await
             {
                 Ok(Done::Echoed) => None,
-                Ok(Done::Unsaid) => Some(plugin_sdk_rs::CommandResult::ok()),
+                Ok(Done::Unsaid) => Some(plugin_sdk_rs::CommandResult::ok().for_command(&cmd)),
                 Err(e) => {
                     warn!(hc_id = %dev.device_id, host = %dev.host, error = %e, "Command to WLED {} at {} failed: {e:#}. The failure is sent back to homeCore", dev.name, dev.host);
-                    Some(plugin_sdk_rs::CommandResult::failed(
-                        error_code(&e),
-                        format!("{e:#}"),
-                    ))
+                    Some(
+                        plugin_sdk_rs::CommandResult::failed(error_code(&e), format!("{e:#}"))
+                            .for_command(&cmd),
+                    )
                 }
             };
             let took = came.elapsed();
-            if said.is_some() && took > retry::RESULT_WINDOW {
+            // A late answer naming its command settles only that one (core
+            // logs it); one naming none (a core from before command ids)
+            // would settle the next command, so it isn't sent.
+            let unnamed = said.as_ref().is_some_and(|s| s.command_id.is_none());
+            if unnamed && took > retry::RESULT_WINDOW {
                 // Its outcome is in the log above (a failure is a warning).
                 info!(hc_id = %dev.device_id, took_ms = took.as_millis() as u64, "Not sending the result of a command to WLED {} to homeCore: it took {} s, so homeCore has stopped waiting and shows it as not confirmed, and a result now could settle a later command instead", dev.name, took.as_secs());
             } else if let Some(said) = said {

@@ -1570,6 +1570,7 @@ async fn command_intake(s: Arc<Shared>, mut cmd_rx: mpsc::Receiver<(String, Valu
                 &s,
                 &device_id,
                 "set",
+                &cmd,
                 Err("this is not one of this Z-Wave network's devices".into()),
             )
             .await;
@@ -1581,23 +1582,25 @@ async fn command_intake(s: Arc<Shared>, mut cmd_rx: mpsc::Receiver<(String, Valu
             tx
         });
         if let Err(e) = tx.try_send((device_id, cmd)) {
-            let (device_id, why) = match e {
-                mpsc::error::TrySendError::Full((id, _)) => (
+            let (device_id, cmd, why) = match e {
+                mpsc::error::TrySendError::Full((id, cmd)) => (
                     id,
+                    cmd,
                     "too many commands are waiting for this device; this one was not sent",
                 ),
                 // The worker never ends while its sender is held; said all
                 // the same rather than dropped.
-                mpsc::error::TrySendError::Closed((id, _)) => {
+                mpsc::error::TrySendError::Closed((id, cmd)) => {
                     workers.remove(&node_id);
                     (
                         id,
+                        cmd,
                         "the device's command worker stopped; this one was not sent",
                     )
                 }
             };
             s.publisher.dropped_commands().record(&device_id, why);
-            report(&s, &device_id, "set", Err(why.into())).await;
+            report(&s, &device_id, "set", &cmd, Err(why.into())).await;
         }
     }
     warn!("hc-zwave's command channel from homeCore closed (its connection to homeCore's broker ended), so no more device commands are taken. Restart hc-zwave to take commands again");
@@ -1684,6 +1687,7 @@ async fn execute_command(s: &Shared, device_id: &str, cmd: &Value) {
             s,
             device_id,
             "set",
+            cmd,
             Err("this is not one of this Z-Wave network's devices".into()),
         )
         .await;
@@ -1694,12 +1698,12 @@ async fn execute_command(s: &Shared, device_id: &str, cmd: &Value) {
     // the next one's.
     const NOTHING: &str = "the command needs an attribute to set or an action";
     let Some(obj) = cmd.as_object() else {
-        report(s, device_id, "set", Err(NOTHING.into())).await;
+        report(s, device_id, "set", cmd, Err(NOTHING.into())).await;
         return;
     };
     if let Some(action) = obj.get("action").and_then(Value::as_str) {
         let r = device_action(s, node_id, action, obj).await;
-        report(s, device_id, action, r).await;
+        report(s, device_id, action, cmd, r).await;
         return;
     }
     let (writes, unrecognised) = s.translator.commands(node_id, obj);
@@ -1716,7 +1720,7 @@ async fn execute_command(s: &Shared, device_id: &str, cmd: &Value) {
             );
             format!("this device can't be set to {}", unrecognised.join(", "))
         };
-        report(s, device_id, "set", Err(why)).await;
+        report(s, device_id, "set", cmd, Err(why)).await;
         return;
     }
     let operation = writes
@@ -1730,6 +1734,7 @@ async fn execute_command(s: &Shared, device_id: &str, cmd: &Value) {
             s,
             device_id,
             &operation,
+            cmd,
             Err("Z-Wave JS is not connected, so it was not sent".into()),
         )
         .await;
@@ -1760,7 +1765,7 @@ async fn execute_command(s: &Shared, device_id: &str, cmd: &Value) {
             unrecognised.join(", ")
         ));
     }
-    report(s, device_id, &operation, result).await;
+    report(s, device_id, &operation, cmd, result).await;
 }
 
 /// A device action (`{"action": …}`) on a node.
@@ -1809,14 +1814,22 @@ pub fn error_code(e: &str) -> &'static str {
 
 /// Say how a command went: on the device (`last_command_error`, null once
 /// one succeeds), as `cmd/result`, and as a `plugin_command_result` event.
-pub async fn report(s: &Shared, device_id: &str, operation: &str, result: Result<(), String>) {
+/// `cmd` is the command answered: the answer names it (`_hc.command_id`).
+pub async fn report(
+    s: &Shared,
+    device_id: &str,
+    operation: &str,
+    cmd: &Value,
+    result: Result<(), String>,
+) {
     note_on_device(s, device_id, operation, &result).await;
     // `cmd/result` first: homeCore then ignores this plugin's older
     // `plugin_command_result` events, which any plugin could send.
     let said = match &result {
         Ok(()) => plugin_sdk_rs::CommandResult::ok(),
         Err(e) => plugin_sdk_rs::CommandResult::failed(error_code(e), e.as_str()),
-    };
+    }
+    .for_command(cmd);
     if let Err(e) = s.publisher.publish_command_result(device_id, &said).await {
         warn!(
             device_id,

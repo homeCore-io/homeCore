@@ -201,10 +201,11 @@ async fn try_start(
         if let Err(e) = client
             .run_managed(
                 move |device_id, payload| {
+                    let command_id = plugin_sdk_rs::command_id(&payload).map(str::to_string);
                     if let Err(e) = cmd_tx_clone.try_send((device_id.clone(), payload)) {
                         dropped.record(&device_id, &e.to_string());
                         if matches!(e, mpsc::error::TrySendError::Full(_)) {
-                            busy.report_busy(&device_id, "ISY");
+                            busy.report_busy(&device_id, "ISY", command_id.as_deref());
                         }
                     }
                 },

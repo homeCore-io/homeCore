@@ -548,7 +548,8 @@ impl Runtime {
                 // Said before the read-back's state, which carries the
                 // command's correlation id: each settles this command, and a
                 // result after it would settle the next one instead.
-                self.say(device_id, CommandResult::ok()).await;
+                self.say(device_id, CommandResult::ok().for_command(payload))
+                    .await;
                 if let Some(t) = read_back {
                     if let Err(e) = self.publish(&t, Some(payload)).await {
                         warn!(
@@ -562,7 +563,7 @@ impl Runtime {
             }
             Err(said) => said,
         };
-        self.say(device_id, said.clone()).await;
+        self.say(device_id, said.clone().for_command(payload)).await;
         said
     }
 

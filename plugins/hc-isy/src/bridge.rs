@@ -734,7 +734,7 @@ async fn handle_command(
             }
         }
     };
-    report(publisher, device_id, &result).await;
+    report(publisher, device_id, &result.for_command(payload)).await;
 }
 
 /// Say how a command went on the device's `cmd/result`.

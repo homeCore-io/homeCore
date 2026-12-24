@@ -177,6 +177,8 @@ enum AfterCommand {
 /// A command handed to a bridge's command task.
 struct SentCommand {
     device_id: String,
+    /// The command's own id (`_hc.command_id`), named in its answer.
+    command_id: Option<String>,
     bridge_id: String,
     operation: &'static str,
     started: Instant,
@@ -184,6 +186,9 @@ struct SentCommand {
     /// Read the bridge after it, when its event stream is down.
     read_after: bool,
 }
+
+/// A command queued on a bridge: its device, and its id (`_hc.command_id`).
+type Waiting = (String, Option<String>);
 
 struct CommandJob {
     sent: SentCommand,
@@ -209,6 +214,9 @@ pub struct Bridge {
     had_bridges: bool,
     registry: HueRegistry,
     command_started_at: Option<Instant>,
+    /// The id (`_hc.command_id`) of the command being answered, set with
+    /// `command_started_at`.
+    command_now: Option<String>,
     metrics: EventstreamMetrics,
     /// Core's durable learned-state view + writer, for persisting app_keys
     /// discovered by the device-command-triggered pairing path (D8) — the same
@@ -230,7 +238,7 @@ pub struct Bridge {
     refresh_owed: std::collections::HashSet<String>,
     /// Devices with a command waiting in a bridge's task, by bridge id: what
     /// is answered when the task is stopped with them in it.
-    commands_waiting: HashMap<String, Vec<String>>,
+    commands_waiting: HashMap<String, Vec<Waiting>>,
     /// Pairings on a bridge device, by lower-case bridge id.
     pairing_tasks: HashMap<String, tokio::task::JoinHandle<()>>,
     /// Reads running in the background, by bridge id (see
@@ -324,7 +332,7 @@ impl Drop for Bridge {
         for (_, read) in self.background_reads.drain() {
             read.task.abort();
         }
-        let waiting: Vec<String> = self.commands_waiting.drain().flat_map(|(_, d)| d).collect();
+        let waiting: Vec<Waiting> = self.commands_waiting.drain().flat_map(|(_, d)| d).collect();
         if waiting.is_empty() {
             return;
         }
@@ -337,8 +345,12 @@ impl Drop for Bridge {
                 "unavailable",
                 "The Hue plugin is stopping; the command was not sent.",
             );
-            for device_id in waiting {
-                let _ = publisher.publish_command_result(&device_id, &result).await;
+            for (device_id, command_id) in waiting {
+                let said = plugin_sdk_rs::CommandResult {
+                    command_id,
+                    ..result.clone()
+                };
+                let _ = publisher.publish_command_result(&device_id, &said).await;
             }
         });
     }
@@ -374,6 +386,7 @@ impl Bridge {
             apis,
             registry: HueRegistry::default(),
             command_started_at: None,
+            command_now: None,
             metrics: EventstreamMetrics::default(),
             learned_state,
             state_writer,
@@ -1086,7 +1099,7 @@ impl Bridge {
                     for (_, read) in self.background_reads.drain() {
                         read.task.abort();
                     }
-                    let waiting: Vec<String> = self.commands_waiting.drain().flat_map(|(_, d)| d).collect();
+                    let waiting: Vec<Waiting> = self.commands_waiting.drain().flat_map(|(_, d)| d).collect();
                     self.answer_dropped(&waiting, "The Hue plugin is stopping; the command was not sent.").await;
                     info!("hc-hue is stopping: no more reads or events from the Hue bridges, and {} waiting command(s) answered as not sent", waiting.len());
                     let _ = ack.send(());
@@ -1536,6 +1549,7 @@ impl Bridge {
     }
 
     async fn handle_homecore_command(&mut self, device_id: &str, payload: Value) -> Result<()> {
+        self.command_now = plugin_sdk_rs::command_id(&payload).map(str::to_string);
         let cmd = parse_homecore_command(payload);
         self.command_started_at = Some(Instant::now());
 
@@ -1639,7 +1653,8 @@ impl Bridge {
                 self.spawn_device_pairing(device_id, &api).await;
                 // Answered now: the button can take 30 s, past homeCore's wait.
                 // How it goes is in the bridge's pairing state.
-                let started = plugin_sdk_rs::CommandResult::ok();
+                let mut started = plugin_sdk_rs::CommandResult::ok();
+                started.command_id = self.command_now.clone();
                 if let Err(e) = self
                     .publisher
                     .publish_command_result(device_id, &started)
@@ -1896,6 +1911,7 @@ impl Bridge {
         let job = CommandJob {
             sent: SentCommand {
                 device_id: device_id.to_string(),
+                command_id: self.command_now.clone(),
                 bridge_id: bridge_id.to_string(),
                 operation,
                 started: self.command_started_at.unwrap_or_else(Instant::now),
@@ -1949,7 +1965,7 @@ impl Bridge {
         self.commands_waiting
             .entry(bridge_id.to_string())
             .or_default()
-            .push(device_id.to_string());
+            .push((device_id.to_string(), self.command_now.clone()));
         if let Err(mpsc::error::SendError(job)) = tx.send(job) {
             if let Some(n) = self.commands_pending.get_mut(bridge_id) {
                 *n = n.saturating_sub(1);
@@ -1962,14 +1978,15 @@ impl Bridge {
                 job.sent.device_id
             );
             if let Some(waiting) = self.commands_waiting.get_mut(bridge_id) {
-                if let Some(i) = waiting.iter().rposition(|d| *d == job.sent.device_id) {
+                if let Some(i) = waiting.iter().rposition(|(d, _)| *d == job.sent.device_id) {
                     waiting.remove(i);
                 }
             }
-            let result = plugin_sdk_rs::CommandResult::failed(
+            let mut result = plugin_sdk_rs::CommandResult::failed(
                 "unavailable",
                 "The Hue bridge's command queue has stopped; the command was not sent.",
             );
+            result.command_id = job.sent.command_id.clone();
             let publisher = self.publisher.clone();
             let device_id = job.sent.device_id.clone();
             tokio::spawn(async move {
@@ -1994,7 +2011,11 @@ impl Bridge {
             return;
         }
         if let Some(waiting) = self.commands_waiting.get_mut(&sent.bridge_id) {
-            if let Some(i) = waiting.iter().position(|d| *d == sent.device_id) {
+            if let Some(i) = waiting
+                .iter()
+                .position(|(d, id)| *d == sent.device_id && *id == sent.command_id)
+                .or_else(|| waiting.iter().position(|(d, _)| *d == sent.device_id))
+            {
                 waiting.remove(i);
             }
         }
@@ -2002,10 +2023,11 @@ impl Bridge {
         // command still gets an answer, or homeCore says nobody answered.
         if self.target_of(&sent.device_id).is_none() {
             debug!(device_id = %sent.device_id, operation = sent.operation, "A command answered for a device that is gone");
-            let gone = plugin_sdk_rs::CommandResult::failed(
+            let mut gone = plugin_sdk_rs::CommandResult::failed(
                 "not_found",
                 "That Hue device is gone from its bridge.",
             );
+            gone.command_id = sent.command_id.clone();
             if let Err(e) = self
                 .publisher
                 .publish_command_result(&sent.device_id, &gone)
@@ -2016,6 +2038,7 @@ impl Bridge {
             return;
         }
         self.command_started_at = Some(sent.started);
+        self.command_now = sent.command_id.clone();
         let device_id = sent.device_id.as_str();
         match &sent.after {
             AfterCommand::Nothing => {}
@@ -2255,12 +2278,16 @@ impl Bridge {
     }
 
     /// Commands dropped with their bridge's task: each still answered.
-    async fn answer_dropped(&self, device_ids: &[String], why: &str) {
+    async fn answer_dropped(&self, waiting: &[Waiting], why: &str) {
         let result = plugin_sdk_rs::CommandResult::failed("unavailable", why);
-        for device_id in device_ids {
+        for (device_id, command_id) in waiting {
+            let said = plugin_sdk_rs::CommandResult {
+                command_id: command_id.clone(),
+                ..result.clone()
+            };
             if let Err(e) = self
                 .publisher
-                .publish_command_result(device_id, &result)
+                .publish_command_result(device_id, &said)
                 .await
             {
                 warn!(device_id, error = %e, "Could not send the result of a command to Hue device {device_id} back to homeCore: {e}. The caller is not told how the command went");
@@ -2307,11 +2334,12 @@ impl Bridge {
         {
             warn!(device_id, error = %e, "Could not send the plugin_command_result event for the dropped command to unmanaged Hue device {device_id}: {e}. The event is dropped");
         }
-        let result = plugin_sdk_rs::CommandResult::failed(
+        let mut result = plugin_sdk_rs::CommandResult::failed(
             "unmanaged_device",
             "This Hue device is no longer managed by the plugin, so the command was not sent. \
              Remove the stale device or check the grouped-light settings.",
         );
+        result.command_id = self.command_now.clone();
         if let Err(e) = self
             .publisher
             .publish_command_result(device_id, &result)
@@ -2535,7 +2563,7 @@ impl Bridge {
         // The catch-up read after a command is not the command: its outcome
         // must not confirm or fail what the person asked for.
         if operation != "refresh_after_command" {
-            let result = if success {
+            let mut result = if success {
                 plugin_sdk_rs::CommandResult::ok()
             } else {
                 plugin_sdk_rs::CommandResult::failed(
@@ -2543,6 +2571,7 @@ impl Bridge {
                     error.unwrap_or("The Hue bridge did not accept the command."),
                 )
             };
+            result.command_id = self.command_now.clone();
             if let Err(e) = self
                 .publisher
                 .publish_command_result(device_id, &result)

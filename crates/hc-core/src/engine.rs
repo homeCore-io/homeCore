@@ -3729,6 +3729,7 @@ mod tests {
                         source: "rule".into(),
                         source_id: None,
                         correlation_id: None,
+                        command_id: None,
                     },
                     Some(&off),
                 )

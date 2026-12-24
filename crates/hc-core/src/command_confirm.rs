@@ -63,7 +63,7 @@ use hc_types::event::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use tokio::sync::{oneshot, Notify};
-use tracing::warn;
+use tracing::{debug, info, warn};
 
 use crate::alerts::PluginAlerts;
 use crate::EventBus;
@@ -105,6 +105,10 @@ pub struct Sent {
     pub source: String,
     pub source_id: Option<String>,
     pub correlation_id: Option<String>,
+    /// Its own id, `_hc.command_id` in the payload sent
+    /// ([`hc_types::device::command_id`]). An answer or a state report
+    /// carrying it settles this command and no other.
+    pub command_id: Option<String>,
 }
 
 /// How a command settled.
@@ -224,6 +228,12 @@ fn reported_as(commanded: &JsonValue, reported: &JsonValue) -> bool {
         JsonValue::String(c) => reported.as_str().is_some_and(|r| r.eq_ignore_ascii_case(c)),
         _ => true,
     }
+}
+
+/// The command id a state report carries: `_hc.command_id`, put there by a
+/// plugin publishing state for a command.
+fn report_command_id(incoming: &JsonValue) -> Option<&str> {
+    hc_types::device::command_id(incoming)
 }
 
 /// The correlation id a state report carries: `_hc.change.correlation_id`,
@@ -422,15 +432,22 @@ impl CommandConfirm {
             return;
         };
         let correlation = report_correlation(incoming);
+        let command_id = report_command_id(incoming);
         let settled: Vec<Pending> = {
             let mut pending = self.inner.pending.lock().unwrap();
             let Some(q) = pending.get_mut(device_id) else {
                 return;
             };
-            let mut by_id = correlation.and_then(|c| {
-                q.iter()
-                    .position(|p| p.sent.correlation_id.as_deref() == Some(c))
-            });
+            // Its own command by id, else the oldest of its run.
+            let mut by_id = match command_id {
+                Some(c) => q
+                    .iter()
+                    .position(|p| p.sent.command_id.as_deref() == Some(c)),
+                None => correlation.and_then(|c| {
+                    q.iter()
+                        .position(|p| p.sent.correlation_id.as_deref() == Some(c))
+                }),
+            };
             let mut settled = Vec::new();
             let mut kept = VecDeque::with_capacity(q.len());
             for (i, mut p) in q.drain(..).enumerate() {
@@ -474,19 +491,66 @@ impl CommandConfirm {
 
     /// A `cmd/result` from the device. From then on its plugin's
     /// `plugin_command_result` events are ignored, for every device.
-    pub fn cmd_result(
-        &self,
-        device_id: &str,
-        ok: bool,
-        code: Option<String>,
-        message: Option<String>,
-    ) {
+    pub fn cmd_result(&self, device_id: &str, answer: CmdResult) {
         if let Some(plugin) = self.plugin_of(device_id) {
             let mut seen = self.inner.seen.lock().unwrap();
             seen.answer.insert(plugin.clone());
             seen.speak_result.insert(plugin);
         }
-        self.result(device_id, ok, code, message);
+        match answer.command_id.as_deref() {
+            Some(id) => self.result_for(device_id, id, answer.ok, answer.code, answer.message),
+            None => self.result(device_id, answer.ok, answer.code, answer.message),
+        }
+    }
+
+    /// An answer naming its command: it settles that command, if it is
+    /// still held. One no longer held (already confirmed by its state, or
+    /// its window over) settles nothing: before command ids, it would have
+    /// settled the next command instead.
+    fn result_for(
+        &self,
+        device_id: &str,
+        command_id: &str,
+        ok: bool,
+        code: Option<String>,
+        message: Option<String>,
+    ) {
+        let p = {
+            let mut pending = self.inner.pending.lock().unwrap();
+            let Some(q) = pending.get_mut(device_id) else {
+                return self.unheld_answer(device_id, command_id, ok, message.as_deref());
+            };
+            let Some(at) = q
+                .iter()
+                .position(|p| p.sent.command_id.as_deref() == Some(command_id))
+            else {
+                return self.unheld_answer(device_id, command_id, ok, message.as_deref());
+            };
+            let p = q.remove(at);
+            if q.is_empty() {
+                pending.remove(device_id);
+            }
+            p
+        };
+        if let Some(p) = p {
+            let r = if ok {
+                Resolution::Confirmed
+            } else {
+                Resolution::Failed { code, message }
+            };
+            self.finish(p, r);
+        }
+    }
+
+    /// An answer for a command not held now. Said, so a late failure still
+    /// reaches the log; it changes nothing.
+    fn unheld_answer(&self, device_id: &str, command_id: &str, ok: bool, message: Option<&str>) {
+        if ok {
+            debug!(device_id, command_id, "An answer for command {command_id} to {device_id}, which is no longer waited on (confirmed already, or its time was up): it worked. Nothing else is settled by it");
+        } else {
+            let why = message.unwrap_or("no reason given");
+            info!(device_id, command_id, why, "A late answer for command {command_id} to {device_id}, which is no longer waited on: it failed ({why}). The command already shows as not confirmed; nothing else is settled by it");
+        }
     }
 
     /// A `plugin_command_result` event for the device, ignored when the
@@ -667,11 +731,27 @@ impl CommandConfirm {
 }
 
 /// Read `cmd/result`'s payload: `{"ok": bool, "code"?: string, "message"?: string}`.
-pub fn parse_cmd_result(payload: &[u8]) -> Option<(bool, Option<String>, Option<String>)> {
+pub fn parse_cmd_result(payload: &[u8]) -> Option<CmdResult> {
     let v: JsonValue = serde_json::from_slice(payload).ok()?;
     let ok = v.get("ok")?.as_bool()?;
     let text = |k: &str| v.get(k).and_then(JsonValue::as_str).map(str::to_string);
-    Some((ok, text("code"), text("message")))
+    Some(CmdResult {
+        ok,
+        code: text("code"),
+        message: text("message"),
+        command_id: text(hc_types::device::COMMAND_ID),
+    })
+}
+
+/// A `cmd/result`: `{"ok", "code"?, "message"?, "command_id"?}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CmdResult {
+    pub ok: bool,
+    pub code: Option<String>,
+    pub message: Option<String>,
+    /// The command it answers (`_hc.command_id` of the command sent). Without
+    /// one, it settles the device's oldest held command.
+    pub command_id: Option<String>,
 }
 
 /// Read a `plugin_command_result` event (hc-hue, hc-caseta, hc-sonos and
@@ -821,6 +901,16 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A `cmd/result` naming no command, as plugins sent before command ids.
+    fn plain(ok: bool, code: Option<String>, message: Option<String>) -> CmdResult {
+        CmdResult {
+            ok,
+            code,
+            message,
+            command_id: None,
+        }
+    }
+
     const WINDOW: Duration = Duration::from_millis(300);
 
     fn tracker() -> (CommandConfirm, Arc<RwLock<PluginAlerts>>, EventBus) {
@@ -840,7 +930,87 @@ mod tests {
             source: "rule".into(),
             source_id: Some("r1".into()),
             correlation_id: Some("c1".into()),
+            command_id: None,
         }
+    }
+
+    /// `sent(device)` with its own command id.
+    fn sent_as(device: &str, id: &str) -> Sent {
+        Sent {
+            command_id: Some(id.into()),
+            ..sent(device)
+        }
+    }
+
+    fn answer(ok: bool, id: &str) -> CmdResult {
+        CmdResult {
+            ok,
+            code: None,
+            message: (!ok).then(|| "it failed".to_string()),
+            command_id: Some(id.into()),
+        }
+    }
+
+    /// An answer naming its command settles that one, even when an older
+    /// command is held: the older one stays held.
+    #[tokio::test]
+    async fn an_answer_settles_the_command_it_names() {
+        let (c, _, _) = tracker();
+        let first = c.track(sent_as("hue_1", "a"), Some(&off())).unwrap();
+        let second = c.track(sent_as("hue_1", "b"), Some(&off())).unwrap();
+        c.cmd_result("hue_1", answer(false, "b"));
+        assert!(matches!(
+            second.await.unwrap(),
+            Resolution::Failed { message: Some(m), .. } if m == "it failed"
+        ));
+        assert_eq!(c.pending_count(), 1, "the first is still held");
+        c.cmd_result("hue_1", answer(true, "a"));
+        assert_eq!(first.await.unwrap(), Resolution::Confirmed);
+    }
+
+    /// The 2026-12 failure: a plugin answered a command after core stopped
+    /// waiting, and the late answer settled the next command. Named, a late
+    /// answer settles nothing.
+    #[tokio::test]
+    async fn a_late_answer_settles_no_other_command() {
+        let (c, _, _) = tracker();
+        let late = c.track(sent_as("roku_1", "a"), Some(&off())).unwrap();
+        assert!(matches!(
+            late.await.unwrap(),
+            Resolution::Unconfirmed { .. }
+        ));
+        let next = c.track(sent_as("roku_1", "b"), Some(&off())).unwrap();
+        c.cmd_result("roku_1", answer(false, "a"));
+        assert_eq!(c.pending_count(), 1, "the next is untouched");
+        c.cmd_result("roku_1", answer(true, "b"));
+        assert_eq!(next.await.unwrap(), Resolution::Confirmed);
+    }
+
+    /// State carrying the command's id confirms it; the answer that follows
+    /// (hc-yolink, hc-zwave send both) then settles no second command.
+    #[tokio::test]
+    async fn state_then_answer_settles_one_command() {
+        let (c, _, _) = tracker();
+        let a = c.track(sent_as("yo_1", "a"), Some(&off())).unwrap();
+        let b = c.track(sent_as("yo_1", "b"), Some(&off())).unwrap();
+        c.state_seen("yo_1", &json!({"rssi": -50, "_hc": {"command_id": "a"}}));
+        assert_eq!(a.await.unwrap(), Resolution::Confirmed);
+        c.cmd_result("yo_1", answer(true, "a"));
+        assert_eq!(c.pending_count(), 1, "b is still held");
+        c.cmd_result("yo_1", answer(true, "b"));
+        assert_eq!(b.await.unwrap(), Resolution::Confirmed);
+    }
+
+    /// An answer without an id (a plugin from before command ids) settles
+    /// the oldest held command, as before.
+    #[tokio::test]
+    async fn an_answer_without_an_id_settles_the_oldest() {
+        let (c, _, _) = tracker();
+        let first = c.track(sent_as("hue_1", "a"), Some(&off())).unwrap();
+        let _second = c.track(sent_as("hue_1", "b"), Some(&off())).unwrap();
+        c.cmd_result("hue_1", plain(true, None, None));
+        assert_eq!(first.await.unwrap(), Resolution::Confirmed);
+        assert_eq!(c.pending_count(), 1);
     }
 
     /// A device that is off, so `{"on": true}` changes it.
@@ -903,7 +1073,7 @@ mod tests {
         let (c, _plugins, _bus) = tracker();
         let first = c.track(sent("hue_1"), Some(&off())).unwrap();
         let second = c.track(sent("hue_1"), Some(&off())).unwrap();
-        c.cmd_result("hue_1", true, None, None);
+        c.cmd_result("hue_1", plain(true, None, None));
         // The same command's plugin_command_result must not settle `second`.
         c.legacy_result("hue_1", true, None, None);
         assert_eq!(first.await.unwrap(), Resolution::Confirmed);
@@ -915,11 +1085,11 @@ mod tests {
         // started: the event that comes with `cmd/result` settles nothing.
         let a = c.track(sent("hue_2"), Some(&off())).unwrap();
         let b = c.track(sent("hue_2"), Some(&off())).unwrap();
-        c.cmd_result("hue_2", false, None, Some("bridge gone".into()));
+        c.cmd_result("hue_2", plain(false, None, Some("bridge gone".into())));
         c.legacy_result("hue_2", false, None, Some("bridge gone".into()));
         assert!(matches!(a.await.unwrap(), Resolution::Failed { .. }));
         assert_eq!(c.pending_count(), 1);
-        c.cmd_result("hue_2", true, None, None);
+        c.cmd_result("hue_2", plain(true, None, None));
         assert_eq!(b.await.unwrap(), Resolution::Confirmed);
 
         // A plugin that only sends the event is still heard.
@@ -958,14 +1128,14 @@ mod tests {
         // It would change the device: held.
         assert!(c.track(s.clone(), Some(&off())).is_some());
         assert_eq!(c.pending_count(), 1);
-        c.cmd_result("matter_1", true, None, None);
+        c.cmd_result("matter_1", plain(true, None, None));
         // Once the plugin is heard answering, even no-change commands are held,
         assert!(c.answers("plugin.matter"));
         let rx = c.track(act, Some(&on)).unwrap();
         // and no state report confirms one by its keys.
         c.state_seen("matter_1", &json!({"on": true, "action": "identify"}));
         assert_eq!(c.pending_count(), 1);
-        c.cmd_result("matter_1", true, None, None);
+        c.cmd_result("matter_1", plain(true, None, None));
         assert_eq!(rx.await.unwrap(), Resolution::Confirmed);
     }
 
@@ -1173,7 +1343,16 @@ mod tests {
         );
         assert_eq!(
             parse_cmd_result(br#"{"ok":true}"#),
-            Some((true, None, None))
+            Some(plain(true, None, None))
+        );
+        assert_eq!(
+            parse_cmd_result(br#"{"ok":false,"message":"gone","command_id":"c-7"}"#),
+            Some(CmdResult {
+                ok: false,
+                code: None,
+                message: Some("gone".into()),
+                command_id: Some("c-7".into()),
+            })
         );
         assert_eq!(parse_cmd_result(br#"{"code":"x"}"#), None);
     }

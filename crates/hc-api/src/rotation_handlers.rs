@@ -342,8 +342,8 @@ pub async fn play_rotation(
     let change = DeviceChange::homecore("rotation")
         .with_actor(Some(claims.uid.clone()), Some(claims.sub.clone()))
         .with_correlation_id(Some(Uuid::new_v4().to_string()));
-    crate::handlers::track_command(&s, &c.device_id, &c.command, &change).await;
     let payload = with_command_change_metadata(c.command.clone(), &change);
+    crate::handlers::track_command(&s, &c.device_id, &c.command, &change, &payload).await;
     if let Some(ph) = &s.publish {
         let bytes = serde_json::to_vec(&payload).unwrap_or_default();
         if let Err(e) = ph.publish_command(&c.device_id, bytes).await {

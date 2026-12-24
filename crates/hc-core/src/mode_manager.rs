@@ -740,7 +740,7 @@ impl ModeManager {
             Ok(v) => self.handle_mode_cmd(mode_id, &v, modes).await,
             Err(e) => Err(CmdFailure::bad_payload(format!("not JSON: {e}"))),
         };
-        self.answers.answer(mode_id, done);
+        self.answers.answer(mode_id, payload, done);
     }
 
     /// Handle commands arriving on the event bus.

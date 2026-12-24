@@ -123,6 +123,7 @@ use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
 pub use api_access::{ApiAccess, Caller};
+pub use hc_types::device::command_id;
 pub use hc_types::device_id::local_id;
 pub use not_answering::NotAnswering;
 pub use session::{command_of, Manifest, MqttDriver, Session};
@@ -504,6 +505,24 @@ pub fn change_from_command(command_payload: &Value, fallback_source: &str) -> De
     change_from_command_payload(command_payload, fallback_source)
 }
 
+/// `patch` with the command's own id (`_hc.command_id`) added, so core
+/// confirms exactly that command with this state.
+fn with_command_id(patch: &Value, command_payload: &Value) -> Value {
+    let mut patch = patch.clone();
+    if let (Some(id), Some(obj)) = (command_id(command_payload), patch.as_object_mut()) {
+        let hc = obj
+            .entry("_hc")
+            .or_insert_with(|| Value::Object(Default::default()));
+        if let Some(hc) = hc.as_object_mut() {
+            hc.insert(
+                hc_types::device::COMMAND_ID.to_string(),
+                Value::String(id.to_string()),
+            );
+        }
+    }
+    patch
+}
+
 impl DevicePublisher {
     /// Return the plugin ID this publisher was created with.
     pub fn plugin_id(&self) -> &str {
@@ -601,7 +620,8 @@ impl DevicePublisher {
         fallback_source: &str,
     ) -> Result<()> {
         let change = change_from_command(command_payload, fallback_source);
-        self.publish_state_partial_with_change(device_id, patch, Some(&change))
+        let patch = with_command_id(patch, command_payload);
+        self.publish_state_partial_with_change(device_id, &patch, Some(&change))
             .await
     }
 
@@ -789,19 +809,23 @@ impl DevicePublisher {
     /// inside the client's event loop, and a publish waits on the request
     /// queue only that loop drains, so the publish goes out on a task of its
     /// own.
-    pub fn report_busy(&self, device_id: &str, plugin_name: &str) {
+    ///
+    /// `command_id` is the dropped command's own id ([`command_id`] of its
+    /// payload): the answer then settles that command and no other.
+    pub fn report_busy(&self, device_id: &str, plugin_name: &str, command_id: Option<&str>) {
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
         };
         let publisher = self.clone();
         let device_id = device_id.to_string();
-        let result = CommandResult::failed(
+        let mut result = CommandResult::failed(
             "busy",
             format!("{plugin_name} was too busy to take this command"),
         );
+        result.command_id = command_id.map(str::to_string);
         rt.spawn(async move {
             if let Err(e) = publisher.publish_command_result(&device_id, &result).await {
-                debug!(device_id, error = %e, "Could not say a command was dropped");
+                warn!(device_id, error = %e, "Could not tell homeCore that a command to {device_id} was dropped because the plugin was busy: {e}. homeCore shows it as not confirmed when its wait ends");
             }
         });
     }
@@ -1996,7 +2020,8 @@ impl PluginClient {
         fallback_source: &str,
     ) -> Result<()> {
         let change = change_from_command(command_payload, fallback_source);
-        self.publish_state_partial_with_change(device_id, patch, Some(&change))
+        let patch = with_command_id(patch, command_payload);
+        self.publish_state_partial_with_change(device_id, &patch, Some(&change))
             .await
     }
 
@@ -4846,7 +4871,7 @@ mod robustness_tests {
         let (tx, rx) = flume::unbounded();
         let mut p = DevicePublisher::test_instance("plugin.test");
         p.client = AsyncClient::from_senders(tx);
-        p.report_busy("light.a", "Hue");
+        p.report_busy("light.a", "Hue", None);
         let req = tokio::time::timeout(Duration::from_secs(2), rx.recv_async())
             .await
             .expect("published")

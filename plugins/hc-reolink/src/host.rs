@@ -1259,10 +1259,10 @@ fn ir_auto(mode: &Value) -> Result<bool> {
 /// Say how a command went when it failed, on `cmd/result`, so the rule run
 /// or person that sent it learns now rather than after core's wait. One that
 /// worked is confirmed by the state published for it.
-pub async fn report_failure(ctx: &Ctx, device_id: &str, e: &anyhow::Error) {
+pub async fn report_failure(ctx: &Ctx, device_id: &str, command: &Value, e: &anyhow::Error) {
     let why = crate::redact::redact(&format!("{e:#}"));
     warn!(device_id = %device_id, error = %why, "A command for {device_id} failed: {why}. The reason is sent back to homeCore; nothing is retried");
-    let said = plugin_sdk_rs::CommandResult::failed(error_code(&why), why);
+    let said = plugin_sdk_rs::CommandResult::failed(error_code(&why), why).for_command(command);
     if let Err(e) = ctx.publisher.publish_command_result(device_id, &said).await {
         tracing::debug!(device_id = %device_id, error = %crate::redact::redact(&e.to_string()), "command result not published");
     }

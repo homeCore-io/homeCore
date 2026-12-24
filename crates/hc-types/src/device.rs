@@ -131,6 +131,11 @@ fn classify_legacy_source(source: &str) -> DeviceChangeKind {
 /// Existing command shapes remain intact. Metadata is nested under `_hc.command`
 /// and the top-level `correlation_id` is populated when absent for ecosystem
 /// integrations that already understand that field.
+///
+/// Each command also gets its own id, `_hc.command_id` (kept when the payload
+/// already has one). A rule run's commands share one correlation id; the
+/// command id names one command, so a plugin's `cmd/result` carrying it
+/// settles that command and no other ([`command_id`]).
 pub fn with_command_change_metadata(payload: JsonValue, change: &DeviceChange) -> JsonValue {
     let mut payload = match payload {
         JsonValue::Object(map) => map,
@@ -145,6 +150,12 @@ pub fn with_command_change_metadata(payload: JsonValue, change: &DeviceChange) -
         "command".to_string(),
         serde_json::to_value(change).unwrap_or(JsonValue::Null),
     );
+    if !hc.get(COMMAND_ID).is_some_and(JsonValue::is_string) {
+        hc.insert(
+            COMMAND_ID.to_string(),
+            JsonValue::String(Uuid::new_v4().to_string()),
+        );
+    }
     payload.insert("_hc".to_string(), JsonValue::Object(hc));
 
     if !payload.contains_key("correlation_id") {
@@ -157,6 +168,21 @@ pub fn with_command_change_metadata(payload: JsonValue, change: &DeviceChange) -
     }
 
     JsonValue::Object(payload)
+}
+
+/// The key, inside `_hc`, of a command's own id: in the command core sends,
+/// in the `cmd/result` that answers it (top level there), and in state
+/// published for it.
+pub const COMMAND_ID: &str = "command_id";
+
+/// A command's own id, `_hc.command_id`, as core stamped it
+/// ([`with_command_change_metadata`]). `None` for a command from a core that
+/// didn't stamp one, or one not sent by core.
+pub fn command_id(payload: &JsonValue) -> Option<&str> {
+    payload
+        .get("_hc")
+        .and_then(|h| h.get(COMMAND_ID))
+        .and_then(JsonValue::as_str)
 }
 
 /// Add reserved homeCore state-change metadata to a state payload.
@@ -801,6 +827,21 @@ mod tests {
         );
         assert_eq!(payload.get("on"), Some(&json!(true)));
         assert_eq!(payload.get("correlation_id"), Some(&json!("corr-123")));
+    }
+
+    /// Every command gets an id of its own, even two in one rule run (one
+    /// correlation id), and stamping again keeps the first.
+    #[test]
+    fn each_command_gets_its_own_id() {
+        let change = DeviceChange::homecore("rule").with_correlation_id(Some("run-1".into()));
+        let a = with_command_change_metadata(json!({ "on": true }), &change);
+        let b = with_command_change_metadata(json!({ "on": true }), &change);
+        let (ia, ib) = (command_id(&a).unwrap(), command_id(&b).unwrap());
+        assert_ne!(ia, ib);
+        assert!(Uuid::parse_str(ia).is_ok());
+        let again = with_command_change_metadata(a.clone(), &change);
+        assert_eq!(command_id(&again), Some(ia));
+        assert_eq!(command_id(&json!({ "on": true })), None);
     }
 
     #[test]
