@@ -545,9 +545,9 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
     tokio::spawn(async move {
         // Nothing here takes commands; the weather is read, not set. A
         // command for a place is refused at once, never left to time out.
-        let on_command = move |device_id: String, _payload: Value| {
+        let on_command = move |device_id: String, payload: Value| {
             let p = cmd_publisher.clone();
-            tokio::spawn(async move { refuse_command(&p, &device_id).await });
+            tokio::spawn(async move { refuse_command(&p, &device_id, &payload).await });
         };
         if let Err(e) = client.run_managed(on_command, mgmt).await {
             error!(
@@ -842,7 +842,7 @@ async fn start_place(shared: &Shared, p: &Place) -> Result<()> {
 /// What a command for a place gets: the weather is read, not set. Said at
 /// once on the device's `cmd/result`, rather than the command waiting
 /// unanswered until homeCore gives up on it.
-async fn refuse_command(publisher: &DevicePublisher, device_id: &str) {
+async fn refuse_command(publisher: &DevicePublisher, device_id: &str, command: &Value) {
     warn!(
         device_id,
         "Refused a command for {device_id}: it is a weather place, which only reports the weather and has nothing to set"
@@ -850,7 +850,8 @@ async fn refuse_command(publisher: &DevicePublisher, device_id: &str) {
     let refusal = plugin_sdk_rs::CommandResult::failed(
         "read_only",
         "A weather place only reports the weather; there is nothing to set on it.",
-    );
+    )
+    .for_command(command);
     if let Err(e) = publisher.publish_command_result(device_id, &refusal).await {
         warn!(
             device_id,
@@ -1192,7 +1193,7 @@ mod place_tests {
             "{sent:?}"
         );
 
-        refuse_command(&publisher, "weather.home").await;
+        refuse_command(&publisher, "weather.home", &json!({})).await;
         let results = recorder.published_on("homecore/devices/weather/home/cmd/result");
         assert_eq!(results.len(), 1, "{results:?}");
         assert_eq!(results[0]["ok"], false, "{}", results[0]);

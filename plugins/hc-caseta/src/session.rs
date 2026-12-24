@@ -99,6 +99,8 @@ pub struct Sent {
     pub hc_id: Option<String>,
     /// What it asked, for `plugin_command_result` (`"on"`, `"activate"`).
     pub operation: String,
+    /// The command's own id (`_hc.command_id`), named in its answer.
+    pub command_id: Option<String>,
     /// A `?OUTPUT` for this integration ID: an error means the bridge has no
     /// such zone.
     pub query: Option<u32>,
@@ -120,6 +122,12 @@ impl Sent {
             restore,
             ..Default::default()
         }
+    }
+
+    /// Naming the command it answers (its `_hc.command_id`, if any).
+    pub fn naming(mut self, command_id: Option<String>) -> Self {
+        self.command_id = command_id;
+        self
     }
 
     pub fn query(integration_id: u32) -> Self {

@@ -91,7 +91,7 @@ homecore/devices/{instance}/{local_id}/state/partial    # partial update: only t
 
 # Commands  (core → broker → adapter), and how each went
 homecore/devices/{instance}/{local_id}/cmd              # {"brightness_pct":50} or {"action":"start",…}
-homecore/devices/{instance}/{local_id}/cmd/result       # {"ok":bool,"code"?,"message"?}
+homecore/devices/{instance}/{local_id}/cmd/result       # {"ok":bool,"code"?,"message"?,"command_id"?}  (command_id = the cmd's _hc.command_id)
 
 # Availability  (adapter heartbeat, retained)
 homecore/devices/{instance}/{local_id}/availability     # "online" | "offline"

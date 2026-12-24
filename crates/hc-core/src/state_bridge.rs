@@ -457,9 +457,9 @@ impl StateBridge {
                 // The plugin saying how a command went (added in 0.1.133).
                 "cmd/result" => {
                     match crate::command_confirm::parse_cmd_result(payload) {
-                        Some((ok, code, message)) => {
+                        Some(answer) => {
                             if let Some(c) = &self.commands {
-                                c.cmd_result(device_id, ok, code, message);
+                                c.cmd_result(device_id, answer);
                             }
                         }
                         None => debug!(device_id, "Malformed cmd/result ignored"),
@@ -2867,6 +2867,7 @@ mod alert_tests {
                     source: "rule".into(),
                     source_id: None,
                     correlation_id: None,
+                    command_id: None,
                 },
                 Some(&now.attributes),
             )
@@ -3737,6 +3738,7 @@ mod management_response_tests {
             source: "api".into(),
             source_id: None,
             correlation_id: None,
+            command_id: None,
         }
     }
 

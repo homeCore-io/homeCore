@@ -190,13 +190,17 @@ pub fn command_refusal() -> CommandResult {
 }
 
 /// Refuse a command for `device_id` (see [`command_refusal`]).
-pub async fn refuse_command(publisher: &DevicePublisher, device_id: &str) {
+pub async fn refuse_command(
+    publisher: &DevicePublisher,
+    device_id: &str,
+    command: &serde_json::Value,
+) {
     warn!(
         device_id,
         "Refused a command for {device_id}: Ecowitt sensors only report readings, nothing on them can be set. The sender is told so"
     );
     if let Err(e) = publisher
-        .publish_command_result(device_id, &command_refusal())
+        .publish_command_result(device_id, &command_refusal().for_command(command))
         .await
     {
         warn!(device_id, error = %e, "Could not send homeCore the refusal of a command for {device_id}: {e}. The command waits until homeCore gives up on it");
@@ -210,7 +214,7 @@ mod tests {
     #[tokio::test]
     async fn a_command_is_refused_as_read_only() {
         let (publisher, recorder) = DevicePublisher::recording("plugin.ecowitt");
-        super::refuse_command(&publisher, "ecowitt.temp_1").await;
+        super::refuse_command(&publisher, "ecowitt.temp_1", &serde_json::json!({})).await;
         let results = recorder.published_on("homecore/devices/ecowitt/temp_1/cmd/result");
         assert_eq!(results.len(), 1, "{results:?}");
         assert_eq!(results[0]["ok"], false, "{}", results[0]);

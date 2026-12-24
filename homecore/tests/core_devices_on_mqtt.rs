@@ -393,6 +393,7 @@ async fn a_command_to_a_core_device_is_confirmed() -> Result<()> {
         source: "rule".into(),
         source_id: None,
         correlation_id: None,
+        command_id: None,
     };
     let heat = h.store.get_device("core.switch_heat").await?.unwrap();
 
@@ -423,5 +424,38 @@ async fn a_command_to_a_core_device_is_confirmed() -> Result<()> {
         other => panic!("{other:?}"),
     }
     assert_eq!(commands.pending_count(), 0);
+
+    // Named by its id, an answer settles its own command even with an older
+    // one held: the older one is left alone.
+    let older = commands
+        .track(
+            Sent {
+                command_id: Some("older".into()),
+                ..sent("core.switch_heat", json!({ "action": "off" }))
+            },
+            Some(&heat.attributes),
+        )
+        .expect("held");
+    let named = commands
+        .track(
+            Sent {
+                command_id: Some("named".into()),
+                ..sent("core.switch_heat", json!({ "action": "on" }))
+            },
+            Some(&heat.attributes),
+        )
+        .expect("held");
+    h.core_publish
+        .publish_command(
+            "core.switch_heat",
+            br#"{"action":"on","_hc":{"command_id":"named"}}"#.to_vec(),
+        )
+        .await?;
+    assert_eq!(
+        tokio::time::timeout(WAIT, named).await??,
+        Resolution::Confirmed
+    );
+    assert_eq!(commands.pending_count(), 1, "the older one is still held");
+    drop(older);
     Ok(())
 }

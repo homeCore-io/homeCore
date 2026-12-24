@@ -199,6 +199,7 @@ impl GlueManager {
         {
             return;
         }
+        let raw = payload;
         let payload = action_as_command(payload);
         let (state, bus, id, p) = (&self.state, &self.pub_bus, device_id.as_str(), &*payload);
         let kind = |prefix: &str| crate::core_ids::is_core_kind(id, prefix);
@@ -227,7 +228,7 @@ impl GlueManager {
                 ))),
             }
         };
-        self.answers.answer(id, outcome);
+        self.answers.answer(id, raw, outcome);
     }
 
     /// Drive the glue device event loop. Dispatches commands to type-specific handlers

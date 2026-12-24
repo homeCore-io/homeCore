@@ -331,9 +331,9 @@ async fn try_start(
             queued.push(next);
         }
         for (device_id, payload, commands) in coalesce(queued) {
-            // Each command merged into this one is answered: core holds
-            // each for its own cmd/result and settles them oldest first.
-            rt.apply_merged(&device_id, &payload, commands).await;
+            // Each command merged into this one is answered, by its own id:
+            // core holds each for its own cmd/result.
+            rt.apply_merged(&device_id, &payload, &commands).await;
         }
     }
     Ok(())
@@ -351,10 +351,11 @@ fn take_command(
     device_id: String,
     payload: serde_json::Value,
 ) {
+    let command_id = plugin_sdk_rs::command_id(&payload).map(str::to_string);
     if let Err(e) = tx.try_send((device_id.clone(), payload)) {
         dropped.record(&device_id, &e.to_string());
         if matches!(e, mpsc::error::TrySendError::Full(_)) {
-            busy.report_busy(&device_id, "Mysa");
+            busy.report_busy(&device_id, "Mysa", command_id.as_deref());
         }
     }
 }
@@ -362,9 +363,13 @@ fn take_command(
 /// Attribute writes for one thermostat merged, later values winning, in the
 /// order each thermostat was first asked; actions kept as they came. Each
 /// carries how many commands went into it, so each can be answered.
-fn coalesce(queued: Vec<(String, serde_json::Value)>) -> Vec<(String, serde_json::Value, usize)> {
-    let mut out: Vec<(String, serde_json::Value, usize)> = Vec::new();
+/// Each entry keeps the ids (`_hc.command_id`) of the commands merged into it.
+type Merged = (String, serde_json::Value, Vec<Option<String>>);
+
+fn coalesce(queued: Vec<(String, serde_json::Value)>) -> Vec<Merged> {
+    let mut out: Vec<Merged> = Vec::new();
     for (id, payload) in queued {
+        let command_id = plugin_sdk_rs::command_id(&payload).map(str::to_string);
         let is_action = payload.get("action").is_some();
         let merge_into = (!is_action)
             .then(|| {
@@ -382,9 +387,9 @@ fn coalesce(queued: Vec<(String, serde_json::Value)>) -> Vec<(String, serde_json
                 for (k, v) in fields {
                     target.insert(k.clone(), v.clone());
                 }
-                *commands += 1;
+                commands.push(command_id);
             }
-            _ => out.push((id, payload, 1)),
+            _ => out.push((id, payload, vec![command_id])),
         }
     }
     out
@@ -568,8 +573,12 @@ mod tests {
             ("a".to_string(), json!({ "fan_mode": "auto" })),
         ];
         let out = coalesce(q);
+        let shape: Vec<(String, serde_json::Value, usize)> = out
+            .iter()
+            .map(|(d, p, ids)| (d.clone(), p.clone(), ids.len()))
+            .collect();
         assert_eq!(
-            out,
+            shape,
             vec![
                 ("a".to_string(), json!({ "heat_setpoint": 21.0 }), 2),
                 ("b".to_string(), json!({ "hvac_mode": "cool" }), 1),
@@ -577,6 +586,24 @@ mod tests {
                 ("a".to_string(), json!({ "fan_mode": "auto" }), 1),
             ]
         );
+    }
+
+    /// Merged commands keep each one's id, so each is answered by name.
+    #[test]
+    fn merged_commands_keep_their_ids() {
+        let q = vec![
+            (
+                "a".to_string(),
+                json!({ "heat_setpoint": 20.0, "_hc": {"command_id": "one"} }),
+            ),
+            (
+                "a".to_string(),
+                json!({ "heat_setpoint": 21.0, "_hc": {"command_id": "two"} }),
+            ),
+        ];
+        let out = coalesce(q);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].2, vec![Some("one".into()), Some("two".into())]);
     }
 
     #[test]

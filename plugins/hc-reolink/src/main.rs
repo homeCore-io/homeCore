@@ -328,12 +328,12 @@ async fn run(
             match host::command(&ctx, &device_id, &payload).await {
                 Ok(host::Done::Echoed) => {}
                 Ok(host::Done::Unsaid) => {
-                    let ok = plugin_sdk_rs::CommandResult::ok();
+                    let ok = plugin_sdk_rs::CommandResult::ok().for_command(&payload);
                     if let Err(e) = ctx.publisher.publish_command_result(&device_id, &ok).await {
                         tracing::warn!(device = %device_id, error = %e, "Carried out a command for {device_id} but could not send its result: {e}. homeCore counts it as unconfirmed unless the device's state shows the change");
                     }
                 }
-                Err(e) => host::report_failure(&ctx, &device_id, &e).await,
+                Err(e) => host::report_failure(&ctx, &device_id, &payload, &e).await,
             }
         });
     }
@@ -350,10 +350,11 @@ fn queue(
     device_id: String,
     payload: Value,
 ) {
+    let command_id = plugin_sdk_rs::command_id(&payload).map(str::to_string);
     if let Err(e) = tx.try_send((device_id.clone(), payload)) {
         dropped.record(&device_id, &e.to_string());
         if matches!(e, mpsc::error::TrySendError::Full(_)) {
-            busy.report_busy(&device_id, "Reolink");
+            busy.report_busy(&device_id, "Reolink", command_id.as_deref());
         }
     }
 }

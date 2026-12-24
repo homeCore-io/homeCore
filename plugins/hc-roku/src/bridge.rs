@@ -448,6 +448,7 @@ impl Bridge {
     ) {
         let tx = self.devices.read().await.get(hc_id).map(|d| d.tx.clone());
         let op = operation_of(&cmd);
+        let cid = plugin_sdk_rs::command_id(&cmd).map(str::to_string);
         let Some(tx) = tx else {
             // Answered on cmd/result too, so the sender is not left waiting.
             let why = format!("unknown device '{hc_id}'");
@@ -455,7 +456,7 @@ impl Bridge {
                 // The asker may have stopped waiting; nothing to tell then.
                 let _ = r.send(Err(why.clone()));
             }
-            self.report(hc_id, &op, Err(why)).await;
+            self.report(hc_id, &op, cid.as_deref(), Err(why)).await;
             return;
         };
         let job = Job::Command {
@@ -468,7 +469,8 @@ impl Bridge {
             if let mpsc::error::TrySendError::Full(Job::Command { reply: Some(r), .. }) = e {
                 let _ = r.send(Err(why.into()));
             }
-            self.report(hc_id, &op, Err(why.to_string())).await;
+            self.report(hc_id, &op, cid.as_deref(), Err(why.to_string()))
+                .await;
         }
     }
 
@@ -793,6 +795,7 @@ impl Bridge {
         reply: Option<oneshot::Sender<Result<Value, String>>>,
     ) {
         let op = operation_of(cmd);
+        let cid = plugin_sdk_rs::command_id(cmd).map(str::to_string);
         if at.elapsed() > STALE_AFTER {
             let why = format!(
                 "not sent: it waited more than {}s for the Roku",
@@ -801,7 +804,7 @@ impl Bridge {
             if let Some(r) = reply {
                 let _ = r.send(Err(why.clone()));
             }
-            self.report(hc_id, &op, Err(why)).await;
+            self.report(hc_id, &op, cid.as_deref(), Err(why)).await;
             return;
         }
         let Some(c) = self.context_for(hc_id).await else {
@@ -810,7 +813,7 @@ impl Bridge {
             if let Some(r) = reply {
                 let _ = r.send(Err(why.clone()));
             }
-            self.report(hc_id, &op, Err(why)).await;
+            self.report(hc_id, &op, cid.as_deref(), Err(why)).await;
             return;
         };
         let ctx = CommandContext {
@@ -881,7 +884,7 @@ impl Bridge {
             Some(e) => Err(e),
             None => Ok(()),
         };
-        self.report(hc_id, &op, outcome).await;
+        self.report(hc_id, &op, cid.as_deref(), outcome).await;
         self.refresh_alerts(hc_id).await;
     }
 
@@ -912,7 +915,14 @@ impl Bridge {
 
     /// Say how a command went: on the device (`last_command_error`, null once
     /// one succeeds), as `cmd/result`, and as a `plugin_command_result` event.
-    async fn report(&self, hc_id: &str, operation: &str, result: Result<(), String>) {
+    /// `command_id` names the command answered (`_hc.command_id`).
+    async fn report(
+        &self,
+        hc_id: &str,
+        operation: &str,
+        command_id: Option<&str>,
+        result: Result<(), String>,
+    ) {
         if let Err(e) = &result {
             warn!(hc_id, operation, error = %e, "Command {operation} to Roku {hc_id} failed: {e}. The failure is sent back to homeCore and shown on the device as its last command error");
         }
@@ -935,10 +945,11 @@ impl Bridge {
         }
         // `cmd/result` first: homeCore then ignores this plugin's older
         // `plugin_command_result` events, which any plugin could send.
-        let said = match &result {
+        let mut said = match &result {
             Ok(()) => plugin_sdk_rs::CommandResult::ok(),
             Err(e) => plugin_sdk_rs::CommandResult::failed(error_code(e), e.as_str()),
         };
+        said.command_id = command_id.map(str::to_string);
         if let Err(e) = self.publisher.publish_command_result(hc_id, &said).await {
             warn!(hc_id, operation, error = %e, "Could not send the result of command {operation} for Roku {hc_id} to homeCore: {e}. The plugin_command_result event is still sent");
         }

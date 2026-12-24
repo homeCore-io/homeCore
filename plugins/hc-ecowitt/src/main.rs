@@ -243,9 +243,9 @@ async fn try_start(
     // Start SDK event loop. Weather sensors are read-only: a command for one
     // is answered at once with a refusal, never left unanswered.
     let cmd_publisher = publisher.clone();
-    let on_command = move |device_id: String, _payload: serde_json::Value| {
+    let on_command = move |device_id: String, payload: serde_json::Value| {
         let p = cmd_publisher.clone();
-        tokio::spawn(async move { registry::refuse_command(&p, &device_id).await });
+        tokio::spawn(async move { registry::refuse_command(&p, &device_id, &payload).await });
     };
     tokio::spawn(async move {
         if let Err(e) = client.run_managed(on_command, mgmt).await {

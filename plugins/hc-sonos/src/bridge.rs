@@ -286,8 +286,8 @@ pub struct Bridge {
     refresh_tx: mpsc::Sender<Option<oneshot::Sender<()>>>,
     refresh_rx: Option<mpsc::Receiver<Option<oneshot::Sender<()>>>>,
     /// A `group` device action, finished: `(device id, result)`.
-    done_tx: mpsc::Sender<(String, Result<(), String>)>,
-    done_rx: Option<mpsc::Receiver<(String, Result<(), String>)>>,
+    done_tx: mpsc::Sender<GroupDone>,
+    done_rx: Option<mpsc::Receiver<GroupDone>>,
     /// One warning naming every known speaker that is not answering.
     not_answering: plugin_sdk_rs::NotAnswering,
 }
@@ -427,8 +427,8 @@ impl Bridge {
                     if let Some(done) = done { let _ = done.send(()); }
                 }
 
-                Some((hc_id, result)) = done_rx.recv() =>
-                    self.report(&hc_id, "group", result).await,
+                Some((hc_id, command_id, result)) = done_rx.recv() =>
+                    self.report(&hc_id, "group", command_id.as_deref(), result).await,
 
                 _ = heartbeat.tick() =>
                     self.heartbeat().await,
@@ -1589,8 +1589,8 @@ impl Bridge {
                 Reply::Action(r) => {
                     let _ = r.send(result);
                 }
-                Reply::Device(hc_id) => {
-                    let _ = done.send((hc_id, group_outcome(&result))).await;
+                Reply::Device(hc_id, command_id) => {
+                    let _ = done.send((hc_id, command_id, group_outcome(&result))).await;
                 }
             }
         });
@@ -1600,12 +1600,13 @@ impl Bridge {
 
     async fn handle_command(&mut self, hc_id: String, cmd: Value) {
         let action = cmd["action"].as_str().unwrap_or("").to_string();
+        let cid = plugin_sdk_rs::command_id(&cmd).map(str::to_string);
         let Some(uuid) = self.hc_to_uuid.get(&hc_id).cloned() else {
             // Known from before and not found since starting, or not ours:
             // said, so the command doesn't wait on a result that never comes.
             let why = self.unreachable(&hc_id);
             let label = if action.is_empty() { "write" } else { &action };
-            self.report(&hc_id, label, Err(why)).await;
+            self.report(&hc_id, label, cid.as_deref(), Err(why)).await;
             return;
         };
 
@@ -1614,7 +1615,7 @@ impl Bridge {
         // it finishes.
         if BRIDGE_ACTIONS.contains(&action.as_str()) {
             let members = members_of(&cmd);
-            self.start_group(hc_id.clone(), members, Reply::Device(hc_id));
+            self.start_group(hc_id.clone(), members, Reply::Device(hc_id, cid));
             return;
         }
 
@@ -1624,8 +1625,13 @@ impl Bridge {
         } else {
             action.as_str()
         };
-        self.report(&hc_id, label, result.map_err(|e| format!("{e:#}")))
-            .await;
+        self.report(
+            &hc_id,
+            label,
+            cid.as_deref(),
+            result.map_err(|e| format!("{e:#}")),
+        )
+        .await;
     }
 
     /// Why a command to a speaker not found this run can't be carried out.
@@ -1761,7 +1767,14 @@ impl Bridge {
 
     /// Say how a command went: on the speaker (`last_command_error`) and as a
     /// `plugin_command_result` event.
-    async fn report(&mut self, hc_id: &str, operation: &str, result: Result<(), String>) {
+    /// `command_id` names the command answered (`_hc.command_id`).
+    async fn report(
+        &mut self,
+        hc_id: &str,
+        operation: &str,
+        command_id: Option<&str>,
+        result: Result<(), String>,
+    ) {
         if let Err(e) = &result {
             warn!(hc_id, operation, error = %e, "Command {operation} to speaker {hc_id} failed: {e}. Shown on the speaker as its last command error and sent to homeCore as the command's result");
         }
@@ -1782,10 +1795,11 @@ impl Bridge {
         }
         // `cmd/result` first: homeCore then ignores this plugin's older
         // `plugin_command_result` events, which any plugin could send.
-        let said = match &result {
+        let mut said = match &result {
             Ok(()) => plugin_sdk_rs::CommandResult::ok(),
             Err(e) => plugin_sdk_rs::CommandResult::failed(error_code(e), e.as_str()),
         };
+        said.command_id = command_id.map(str::to_string);
         if let Err(e) = self.publisher.publish_command_result(hc_id, &said).await {
             debug!(hc_id, error = %e, "Could not publish the command result");
         }
@@ -1865,8 +1879,12 @@ impl Bridge {
 /// Where a finished `group` goes.
 enum Reply {
     Action(oneshot::Sender<Value>),
-    Device(String),
+    /// A device command: the speaker, and the command's id.
+    Device(String, Option<String>),
 }
+
+/// A `group` command finished: the speaker, the command's id, how it went.
+type GroupDone = (String, Option<String>, Result<(), String>);
 
 /// A `group`'s answer as a command result: ok, or what went wrong in words.
 pub fn group_outcome(result: &Value) -> Result<(), String> {

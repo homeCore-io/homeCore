@@ -134,16 +134,28 @@ impl std::error::Error for CmdFailure {}
 /// How a command to a core device went.
 pub type CmdOutcome = Result<(), CmdFailure>;
 
-/// The `cmd/result` payload for an outcome.
-pub fn result_payload(outcome: &CmdOutcome) -> serde_json::Value {
-    match outcome {
+/// The `cmd/result` payload for an outcome, naming the command it answers
+/// when that had an id.
+pub fn result_payload(outcome: &CmdOutcome, command_id: Option<&str>) -> serde_json::Value {
+    let mut v = match outcome {
         Ok(()) => json!({ "ok": true }),
         Err(f) => json!({ "ok": false, "code": f.code, "message": f.message }),
+    };
+    if let Some(id) = command_id {
+        v[hc_types::device::COMMAND_ID] = json!(id);
     }
+    v
+}
+
+/// The id of a command as it came on the broker, if it has one.
+fn command_id_in(command: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(command).ok()?;
+    hc_types::device::command_id(&v).map(str::to_string)
 }
 
 struct Answer {
     device_id: String,
+    command_id: Option<String>,
     outcome: CmdOutcome,
 }
 
@@ -161,9 +173,10 @@ impl CoreAnswers {
         Self { tx: None }
     }
 
-    /// A command to `device_id` went as `outcome`: a failure is logged at
-    /// warn, and either is published on the device's `cmd/result`.
-    pub fn answer(&self, device_id: &str, outcome: CmdOutcome) {
+    /// A command to `device_id` (`command`, as it came on the broker) went as
+    /// `outcome`: a failure is logged at warn, and either is published on the
+    /// device's `cmd/result`, naming the command.
+    pub fn answer(&self, device_id: &str, command: &[u8], outcome: CmdOutcome) {
         match &outcome {
             Ok(()) => debug!(device_id, "core device command carried out"),
             Err(f) => warn!(
@@ -178,6 +191,7 @@ impl CoreAnswers {
         let Some(tx) = &self.tx else { return };
         let answer = Answer {
             device_id: device_id.to_string(),
+            command_id: command_id_in(command),
             outcome,
         };
         match tx.try_send(answer) {
@@ -475,7 +489,11 @@ impl Publisher {
             };
             if let Err(e) = self
                 .publish
-                .publish_json(&topic, &result_payload(&a.outcome), false)
+                .publish_json(
+                    &topic,
+                    &result_payload(&a.outcome, a.command_id.as_deref()),
+                    false,
+                )
                 .await
             {
                 warn!(topic, error = %e, "Could not publish the command result on {topic}: {e}. It is not sent again; the sender sees no result");
@@ -503,10 +521,24 @@ mod tests {
 
     #[test]
     fn a_result_says_ok_or_why_not() {
-        assert_eq!(result_payload(&Ok(())), json!({ "ok": true }));
+        assert_eq!(result_payload(&Ok(()), None), json!({ "ok": true }));
         assert_eq!(
-            result_payload(&Err(CmdFailure::unsupported("no"))),
+            result_payload(&Err(CmdFailure::unsupported("no")), None),
             json!({ "ok": false, "code": "unsupported", "message": "no" })
         );
+    }
+
+    /// An answer names the command it answers, so core settles that one.
+    #[test]
+    fn a_result_names_its_command() {
+        let cmd = br#"{"action":"on","_hc":{"command_id":"c-9"}}"#;
+        let id = command_id_in(cmd);
+        assert_eq!(id.as_deref(), Some("c-9"));
+        assert_eq!(
+            result_payload(&Ok(()), id.as_deref()),
+            json!({ "ok": true, "command_id": "c-9" })
+        );
+        assert_eq!(command_id_in(br#"{"action":"on"}"#), None);
+        assert_eq!(command_id_in(b"not json"), None);
     }
 }

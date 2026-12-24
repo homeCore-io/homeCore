@@ -778,11 +778,13 @@ fn command_warning(s: &AppState, device: &hc_types::device::DeviceState) -> Opti
 /// lights, alert actions, rotations. `CommandConfirm` decides whether it is
 /// one it can expect to see answered (not the Matter controller's, not one
 /// that changes nothing core can see on a plugin that never answers).
+/// `stamped` is the payload as it goes out (with its `_hc.command_id`).
 pub(crate) async fn track_command(
     s: &AppState,
     device_id: &str,
     body: &Value,
     change: &DeviceChange,
+    stamped: &Value,
 ) {
     let Some(alerts) = &s.alerts else { return };
     let Ok(Some(device)) = s.store.get_device(device_id).await else {
@@ -796,6 +798,7 @@ pub(crate) async fn track_command(
         source: change.source.clone().unwrap_or_else(|| "api".into()),
         source_id: change.actor_id.clone(),
         correlation_id: change.correlation_id.clone(),
+        command_id: hc_types::device::command_id(stamped).map(str::to_string),
     };
     // Nobody waits on the answer here; the event and health carry it.
     let _ = alerts.commands().track(sent, Some(&device.attributes));
@@ -827,8 +830,9 @@ pub(crate) async fn publish_device_command(
     if let Some(ph) = &s.publish {
         ph.wait_connected().await?;
     }
-    track_command(s, device_id, &body, &change).await;
-    let body = with_command_change_metadata(body, &change);
+    let stamped = with_command_change_metadata(body.clone(), &change);
+    track_command(s, device_id, &body, &change, &stamped).await;
+    let body = stamped;
     let payload = serde_json::to_vec(&body)?;
 
     if let Some(ph) = &s.publish {
@@ -3863,10 +3867,10 @@ pub async fn activate_scene(
         for (device_id, desired) in &scene.states {
             // If payload is {"actions":[...]}, publish each item in sequence.
             for item in hc_core::executor::scene_commands(desired) {
-                track_command(&s, device_id, item, &change).await;
+                let stamped = with_command_change_metadata(item.clone(), &change);
+                track_command(&s, device_id, item, &change, &stamped).await;
                 let payload =
-                    serde_json::to_vec(&with_command_change_metadata(item.clone(), &change))
-                        .unwrap_or_else(|_| item.to_string().into_bytes());
+                    serde_json::to_vec(&stamped).unwrap_or_else(|_| item.to_string().into_bytes());
                 if let Err(e) = ph.publish_command(device_id, payload).await {
                     return (command_status(&e), Json(json!({ "error": e.to_string() })));
                 }

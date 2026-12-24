@@ -160,9 +160,9 @@ impl TimerManager {
             match rx.recv().await {
                 Ok(Event::MqttMessage { topic, payload, .. }) => {
                     if let Some(device_id) = parse_timer_cmd_topic(&topic) {
-                        let payload = crate::glue::action_as_command(&payload);
-                        let outcome = self.handle_cmd(&device_id, &payload).await;
-                        self.answers.answer(&device_id, outcome);
+                        let command = crate::glue::action_as_command(&payload);
+                        let outcome = self.handle_cmd(&device_id, &command).await;
+                        self.answers.answer(&device_id, &payload, outcome);
                     }
                 }
                 Ok(_) => {}

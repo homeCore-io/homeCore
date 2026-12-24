@@ -54,6 +54,23 @@ enum Revert {
     Scene(usize, bool),
 }
 
+/// A command from homeCore being answered: its device, and its own id
+/// (`_hc.command_id`), which the answer names.
+#[derive(Debug, Clone)]
+struct Asked {
+    hc_id: String,
+    command_id: Option<String>,
+}
+
+impl Asked {
+    fn of(hc_id: String, payload: &serde_json::Value) -> Self {
+        Self {
+            command_id: plugin_sdk_rs::command_id(payload).map(str::to_string),
+            hc_id,
+        }
+    }
+}
+
 /// A `?SYSTEM,1` sent after some lines, and what it is for.
 ///
 /// The repeater says nothing about a line that worked, and `~ERROR,N` for one
@@ -66,7 +83,7 @@ enum Revert {
 #[derive(Debug)]
 struct Fence {
     /// The command it closes; `None` for the plugin's own lines.
-    hc_id: Option<String>,
+    asked: Option<Asked>,
     sent: std::time::Instant,
     /// The repeater's first `~ERROR` against these lines.
     error: Option<Failure>,
@@ -237,12 +254,13 @@ impl Bridge {
             // Commands still waiting for the repeater's word: it will not
             // come now, and the next session starts with nothing in flight.
             for f in std::mem::take(&mut self.fences) {
-                if let Some(hc_id) = f.hc_id {
+                if let Some(asked) = f.asked {
+                    let hc_id = asked.hc_id.as_str();
                     warn!(
                         hc_id,
                         "The session with the Main Repeater ended before it confirmed a command for {hc_id}; the command is reported to homeCore as unreachable and not retried"
                     );
-                    self.answer(&hc_id, Err(("unreachable", DROPPED.into())))
+                    self.answer(&asked, Err(("unreachable", DROPPED.into())))
                         .await;
                 }
             }
@@ -328,7 +346,9 @@ impl Bridge {
             tokio::select! {
                 r = &mut connecting => return Some(r),
                 cmd = homecore_rx.recv() => match cmd {
-                    Some((hc_id, _)) => self.refuse(&hc_id, REPEATER_AWAY).await,
+                    Some((hc_id, payload)) => {
+                        self.refuse(&Asked::of(hc_id, &payload), REPEATER_AWAY).await
+                    }
                     None => return None,
                 },
             }
@@ -348,7 +368,9 @@ impl Bridge {
             tokio::select! {
                 _ = &mut until => return false,
                 cmd = homecore_rx.recv() => match cmd {
-                    Some((hc_id, _)) => self.refuse(&hc_id, REPEATER_AWAY).await,
+                    Some((hc_id, payload)) => {
+                        self.refuse(&Asked::of(hc_id, &payload), REPEATER_AWAY).await
+                    }
                     None => return true,
                 },
             }
@@ -356,25 +378,28 @@ impl Bridge {
     }
 
     /// A command not sent: say so on `cmd/result`, for one of ours.
-    async fn refuse(&self, hc_id: &str, why: &str) {
+    async fn refuse(&self, asked: &Asked, why: &str) {
+        let hc_id = asked.hc_id.as_str();
         warn!(
             hc_id,
             why,
             "Refused a command for {hc_id}: {why}. Reported to homeCore as unreachable; it is not retried"
         );
-        self.answer(hc_id, Err(("unreachable", why.to_string())))
+        self.answer(asked, Err(("unreachable", why.to_string())))
             .await;
     }
 
     /// Say how a command went on `cmd/result`, once, for one of ours.
-    async fn answer(&self, hc_id: &str, outcome: Result<(), Failure>) {
+    async fn answer(&self, asked: &Asked, outcome: Result<(), Failure>) {
+        let hc_id = asked.hc_id.as_str();
         if !self.knows(hc_id) {
             return;
         }
-        let result = match &outcome {
+        let mut result = match &outcome {
             Ok(()) => plugin_sdk_rs::CommandResult::ok(),
             Err((code, words)) => plugin_sdk_rs::CommandResult::failed(*code, words.as_str()),
         };
+        result.command_id = asked.command_id.clone();
         if let Err(e) = self.publisher.publish_command_result(hc_id, &result).await {
             warn!(
                 hc_id,
@@ -389,30 +414,30 @@ impl Bridge {
     async fn fence(
         &mut self,
         write_tx: &mpsc::Sender<String>,
-        hc_id: Option<String>,
+        asked: Option<Asked>,
         revert: Option<Revert>,
     ) {
         if self.no_fences {
             // Nothing will say how it went: sent is as far as can be known.
-            if let Some(hc_id) = hc_id {
-                self.answer(&hc_id, Ok(())).await;
+            if let Some(asked) = &asked {
+                self.answer(asked, Ok(())).await;
             }
             return;
         }
         if let Err(e) = send_cmd(write_tx, QUERY_TIME).await {
             warn!(
-                hc_id = ?hc_id,
+                hc_id = ?asked.as_ref().map(|a| &a.hc_id),
                 error = %e,
                 "Could not send the time query (?SYSTEM,1) that tells whether the Main Repeater took the lines just sent: {e}. The connection is going down; any command waiting on it is reported unreachable"
             );
-            if let Some(hc_id) = hc_id {
-                self.answer(&hc_id, Err(("unreachable", DROPPED.into())))
+            if let Some(asked) = &asked {
+                self.answer(asked, Err(("unreachable", DROPPED.into())))
                     .await;
             }
             return;
         }
         self.fences.push_back(Fence {
-            hc_id,
+            asked,
             sent: std::time::Instant::now(),
             error: None,
             revert,
@@ -433,14 +458,14 @@ impl Bridge {
         );
         self.no_fences = true;
         for f in std::mem::take(&mut self.fences) {
-            if let Some(hc_id) = f.hc_id {
+            if let Some(asked) = f.asked {
                 match f.error {
-                    None => self.answer(&hc_id, Ok(())).await,
+                    None => self.answer(&asked, Ok(())).await,
                     Some(failure) => {
                         if let Some(r) = f.revert {
                             self.revert(r).await;
                         }
-                        self.answer(&hc_id, Err(failure)).await;
+                        self.answer(&asked, Err(failure)).await;
                     }
                 }
             }
@@ -466,7 +491,7 @@ impl Bridge {
             debug!("A time answer with no fence waiting");
             return;
         };
-        let Some(hc_id) = f.hc_id else {
+        let Some(asked) = f.asked else {
             if let Some((_, words)) = f.error {
                 warn!(
                     error = %words,
@@ -475,8 +500,9 @@ impl Bridge {
             }
             return;
         };
+        let hc_id = asked.hc_id.as_str();
         match f.error {
-            None => self.answer(&hc_id, Ok(())).await,
+            None => self.answer(&asked, Ok(())).await,
             Some(failure) => {
                 warn!(
                     hc_id,
@@ -487,7 +513,7 @@ impl Bridge {
                 if let Some(r) = f.revert {
                     self.revert(r).await;
                 }
-                self.answer(&hc_id, Err(failure)).await;
+                self.answer(&asked, Err(failure)).await;
             }
         }
     }
@@ -636,12 +662,13 @@ impl Bridge {
                 cmd = homecore_rx.recv() => {
                     match cmd {
                         Some((hc_id, payload)) => {
+                            let asked = Asked::of(hc_id.clone(), &payload);
                             match self.handle_homecore_command(&hc_id, payload, &write_tx).await {
                                 Ok(Reply::Sent(revert)) => {
-                                    self.fence(&write_tx, Some(hc_id), revert).await;
+                                    self.fence(&write_tx, Some(asked), revert).await;
                                 }
-                                Ok(Reply::Done) => self.answer(&hc_id, Ok(())).await,
-                                Err(failure) => self.answer(&hc_id, Err(failure)).await,
+                                Ok(Reply::Done) => self.answer(&asked, Ok(())).await,
+                                Err(failure) => self.answer(&asked, Err(failure)).await,
                             }
                         }
                         None => return Ok(()), // homeCore channel closed
@@ -694,7 +721,7 @@ impl Bridge {
                         } else {
                             send_keepalive(&write_tx).await?;
                             self.fences.push_back(Fence {
-                                hc_id: None,
+                                asked: None,
                                 sent: now,
                                 error: None,
                                 revert: None,
@@ -791,7 +818,7 @@ impl Bridge {
                 let (kind, words) = error_words(&code);
                 match self.fences.front_mut() {
                     Some(f) => {
-                        debug!(lip_error = %code, for_command = ?f.hc_id, "The repeater refused a line");
+                        debug!(lip_error = %code, for_command = ?f.asked.as_ref().map(|a| &a.hc_id), "The repeater refused a line");
                         f.error.get_or_insert((kind, words));
                     }
                     None => {
