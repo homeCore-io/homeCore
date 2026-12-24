@@ -92,6 +92,26 @@ pub fn config_descriptor() -> serde_json::Value {
                 ),
         )
         .section(
+            Section::new("commands", "Commands")
+                .field(
+                    Field::int("wled.command_retries")
+                        .label("Retries")
+                        .default(3)
+                        .min(0)
+                        .max(crate::retry::MAX_RETRIES)
+                        .help("How many more times a command is sent when a controller drops it or is busy. A controller on weak Wi-Fi may need more. 0 sends each command once."),
+                )
+                .field(
+                    Field::int("wled.command_retry_delay_ms")
+                        .label("First retry after")
+                        .unit("ms")
+                        .default(500)
+                        .min(0)
+                        .max(10_000)
+                        .help("Each retry after the first waits twice as long as the one before, up to 10 seconds. A toggle is sent again only when it never reached the controller, so it can't flip twice."),
+                ),
+        )
+        .section(
             Section::new("devices", "Devices").field(
                 Field::table("devices")
                     .label("WLED devices")
@@ -264,6 +284,14 @@ pub struct WledGlobalConfig {
     /// Where backups go, relative to this file's folder unless absolute.
     #[serde(default = "default_backups")]
     pub backups_dir: String,
+    /// How many more times a command is sent when the controller drops it,
+    /// refuses the connection or answers busy (at most 10). 0 sends once.
+    #[serde(default = "default_retries")]
+    pub command_retries: u32,
+    /// The wait before the first retry, in milliseconds; each later retry
+    /// waits twice as long as the one before (at most 10 s).
+    #[serde(default = "default_retry_delay_ms")]
+    pub command_retry_delay_ms: u64,
 }
 
 fn default_poll() -> u64 {
@@ -281,6 +309,12 @@ fn default_catalog() -> String {
 fn default_backups() -> String {
     "backups".into()
 }
+fn default_retries() -> u32 {
+    3
+}
+fn default_retry_delay_ms() -> u64 {
+    500
+}
 
 impl Default for WledGlobalConfig {
     fn default() -> Self {
@@ -291,6 +325,8 @@ impl Default for WledGlobalConfig {
             firmware_check_hours: default_check_hours(),
             catalog: default_catalog(),
             backups_dir: default_backups(),
+            command_retries: default_retries(),
+            command_retry_delay_ms: default_retry_delay_ms(),
         }
     }
 }

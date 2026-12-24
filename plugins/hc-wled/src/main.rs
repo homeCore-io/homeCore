@@ -12,6 +12,7 @@ mod firmware;
 mod firmware_check;
 mod identity;
 mod presets;
+mod retry;
 mod runtime;
 mod schema;
 mod state;

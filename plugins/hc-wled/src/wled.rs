@@ -48,6 +48,17 @@ fn neg_one() -> i32 {
     -1
 }
 
+/// The response when it is a success, else its status and body as a
+/// [`crate::retry::Status`], which says whether it is worth trying again.
+pub(crate) async fn status_ok(resp: reqwest::Response) -> Result<reqwest::Response> {
+    if resp.status().is_success() {
+        return Ok(resp);
+    }
+    let code = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    Err(crate::retry::Status { code, body }.into())
+}
+
 // ── HTTP client ───────────────────────────────────────────────────────────
 
 #[derive(Clone)]
@@ -84,15 +95,17 @@ impl WledClient {
     }
 
     /// `/json/state`, as WLED says it.
+    /// A busy controller's `{"error":3}` (503) is an error, not a state
+    /// with no segments.
     pub async fn get_state(&self) -> Result<Value> {
-        self.http
+        let resp = self
+            .http
             .get(format!("{}/json/state", self.base))
             .send()
             .await
-            .context("GET /json/state")?
-            .json()
-            .await
-            .context("parse /json/state")
+            .context("GET /json/state")?;
+        let resp = status_ok(resp).await.context("GET /json/state")?;
+        resp.json().await.context("parse /json/state")
     }
 
     /// `/json/si`: the state and the info in one request.
@@ -120,12 +133,8 @@ impl WledClient {
             .send()
             .await
             .context("POST /json/state")?;
-        if resp.status().is_success() {
-            return Ok(());
-        }
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        anyhow::bail!("WLED {status}: {text}");
+        status_ok(resp).await.context("POST /json/state")?;
+        Ok(())
     }
 
     /// Any JSON the controller serves, by path.
@@ -136,9 +145,9 @@ impl WledClient {
             .send()
             .await
             .with_context(|| format!("GET {path}"))?;
-        if !resp.status().is_success() {
-            anyhow::bail!("{path}: {}", resp.status());
-        }
+        let resp = status_ok(resp)
+            .await
+            .with_context(|| format!("GET {path}"))?;
         resp.json().await.with_context(|| format!("parse {path}"))
     }
 
