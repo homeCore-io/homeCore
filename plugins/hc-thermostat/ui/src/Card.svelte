@@ -250,13 +250,14 @@
 		font-weight: 600;
 	}
 	.temp {
+		/* style-guard: ok a display numeral */
 		font-size: 30px;
 		font-weight: 600;
 		line-height: 1;
 		font-family: var(--font);
 	}
 	.compact .temp {
-		font-size: 22px;
+		font-size: var(--text-section);
 	}
 	.temp.dim {
 		color: var(--ink-muted);
@@ -283,14 +284,14 @@
 		border: 1px solid var(--line);
 		background: var(--surface);
 		color: var(--ink);
-		font-size: 18px;
+		font-size: var(--text-section);
 	}
 	.tv {
 		flex: 1;
 		text-align: center;
 		font-weight: 600;
 		font-family: var(--font);
-		font-size: 16px;
+		font-size: var(--text-row);
 	}
 	.mode select {
 		min-height: 44px;
@@ -338,7 +339,7 @@
 			white-space: normal;
 		}
 		.temp {
-			font-size: 24px;
+			font-size: var(--text-section);
 		}
 		.mode {
 			display: none;

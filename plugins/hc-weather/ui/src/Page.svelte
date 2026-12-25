@@ -356,6 +356,7 @@
 		gap: 0 var(--space-3);
 	}
 	.temp {
+		/* style-guard: ok a display numeral */
 		font-size: 60px;
 		line-height: 64px;
 		font-weight: 700;
@@ -456,6 +457,7 @@
 			height: 64px;
 		}
 		.temp {
+			/* style-guard: ok a display numeral */
 			font-size: 44px;
 			line-height: 48px;
 		}

@@ -229,7 +229,7 @@
 	}
 	.bar {
 		height: 9px;
-		border-radius: 5px;
+		border-radius: var(--r-s);
 		background: color-mix(in srgb, var(--ink) 10%, transparent);
 		overflow: hidden;
 		margin-top: auto;
@@ -237,7 +237,7 @@
 	.bar span {
 		display: block;
 		height: 100%;
-		border-radius: 5px;
+		border-radius: var(--r-s);
 	}
 	.stripe {
 		display: flex;
@@ -277,6 +277,7 @@
 		border-radius: 50%;
 		background: var(--surface);
 		/* As the app's own switch, so it reads the same in dark mode (#123). */
+		/* style-guard: ok a shadow has no named value */
 		box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
 	}
 	.tog.off {

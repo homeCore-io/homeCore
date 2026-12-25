@@ -58,7 +58,7 @@
 {#if loaded}
 	<div class="auto">
 		<label class="c">
-			<input
+			<input class="hc-switch" role="switch"
 				type="checkbox"
 				checked={on}
 				disabled={busy}
@@ -91,11 +91,6 @@
 		align-items: center;
 		gap: 8px;
 		min-height: 40px;
-	}
-	.c input {
-		width: 18px;
-		height: 18px;
-		accent-color: var(--accent);
 	}
 	.quiet {
 		margin: 0;

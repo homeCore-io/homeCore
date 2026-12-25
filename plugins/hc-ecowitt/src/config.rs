@@ -32,10 +32,10 @@ pub fn config_descriptor() -> serde_json::Value {
                 )
                 .field(
                     Field::host("ecowitt.bind_addr")
-                        .label("Bind address")
+                        .label("Who can reach it")
                         .default("127.0.0.1")
                         .help(
-                            "Loopback by default, on purpose. Ecowitt's upload \
+                            "This machine only (127.0.0.1) by default, on purpose. Ecowitt's upload \
                              protocol has no real authentication: the PASSKEY is \
                              just the gateway's MAC, sent in cleartext, so a \
                              LAN-reachable listener would accept forged readings \

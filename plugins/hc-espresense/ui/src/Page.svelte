@@ -1427,7 +1427,7 @@
 	.avatar.xs {
 		width: 24px;
 		height: 24px;
-		font-size: 10px;
+		font-size: var(--text-label);
 		box-shadow: inset 0 0 0 1.5px var(--who);
 	}
 
@@ -1930,7 +1930,7 @@
 		gap: 2px;
 	}
 	.where-room {
-		font-size: 22px;
+		font-size: var(--text-section);
 		line-height: 28px;
 		font-weight: 700;
 	}

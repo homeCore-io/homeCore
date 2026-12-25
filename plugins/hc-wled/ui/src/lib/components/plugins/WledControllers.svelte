@@ -445,7 +445,9 @@
 										aria-hidden="true"
 									></span>
 									<span class="who">
-										<a class="name" href={deviceHref(d.device_id, page.url)}>{displayName(d)}</a>
+										<a class="name" href={deviceHref(d.device_id, page.url)} title={displayName(d)}
+											>{displayName(d)}</a
+										>
 										<span class="hc-small">{roomOf(d, rooms.list)?.name ?? 'Not in a room'}</span>
 									</span>
 								</div>
@@ -745,10 +747,14 @@
 		min-width: 0;
 	}
 	.name {
+		display: block;
+		max-width: 22ch;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
 		color: inherit;
 		font-weight: 600;
 		text-decoration: none;
-		overflow-wrap: anywhere;
 	}
 	.name:hover {
 		text-decoration: underline;

@@ -196,10 +196,10 @@
 	<p class="say">{sentence}</p>
 
 	<div class="row">
-		<span class="label">On</span>
+		<span class="label hc-label">On</span>
 		<div class="chips">
 			{#each all as d (d.device_id)}
-				<button
+				<button class="hc-btn small"
 					type="button"
 					aria-pressed={ids.includes(d.device_id)}
 					onclick={() => toggle(d.device_id)}
@@ -218,10 +218,10 @@
 	{/if}
 
 	<div class="row">
-		<span class="label">Do</span>
+		<span class="label hc-label">Do</span>
 		<div class="chips">
 			{#each MODES as [k, label] (k)}
-				<button type="button" aria-pressed={step.kind === k} onclick={() => kindTo(k)}
+				<button class="hc-btn small" type="button" aria-pressed={step.kind === k} onclick={() => kindTo(k)}
 					>{label}</button
 				>
 			{/each}
@@ -244,8 +244,8 @@
 		</div>
 	{:else if step.kind === 'playlist' && first}
 		<label class="field">
-			<span class="label">Playlist</span>
-			<select
+			<span class="label hc-label">Playlist</span>
+			<select class="hc-select"
 				value={step.playlist_id}
 				onchange={(e) => patch({ playlist_id: Number(e.currentTarget.value) })}
 			>
@@ -258,8 +258,8 @@
 	{:else if step.kind === 'look'}
 		<div class="grid">
 			<label class="field">
-				<span class="label">Segments</span>
-				<select
+				<span class="label hc-label">Segments</span>
+				<select class="hc-select"
 					value={String(step.segment ?? 'all')}
 					onchange={(e) => {
 						const v = e.currentTarget.value;
@@ -274,8 +274,8 @@
 				</select>
 			</label>
 			<label class="field">
-				<span class="label">Effect</span>
-				<select
+				<span class="label hc-label">Effect</span>
+				<select class="hc-select"
 					value={look.effect_id ?? ''}
 					onchange={(e) =>
 						setLook(
@@ -289,8 +289,8 @@
 			</label>
 			{#if !fx || fx.palette !== null}
 				<label class="field">
-					<span class="label">Palette</span>
-					<select
+					<span class="label hc-label">Palette</span>
+					<select class="hc-select"
 						value={look.palette_id ?? ''}
 						onchange={(e) =>
 							setLook(
@@ -305,7 +305,7 @@
 			{/if}
 			{#each sliders as s (s.key)}
 				<label class="field">
-					<span class="label">{s.label} · <span class="num">{look[s.key] ?? 'as it is'}</span></span
+					<span class="label hc-label">{s.label} · <span class="num">{look[s.key] ?? 'as it is'}</span></span
 					>
 					<input
 						type="range"
@@ -321,7 +321,7 @@
 			<div class="chips">
 				{#each fx.options as o (o.key)}
 					<label class="check"
-						><input
+						><input class="hc-switch" role="switch"
 							type="checkbox"
 							checked={look[o.key] === true}
 							onchange={(e) => setLook(o.key, e.currentTarget.checked)}
@@ -332,11 +332,11 @@
 			</div>
 		{/if}
 		<div class="colours">
-			<span class="label">Colors</span>
+			<span class="label hc-label">Colors</span>
 			{#each fx?.colors ?? [{ slot: 0, label: 'Primary' }, { slot: 1, label: 'Background' }, { slot: 2, label: 'Third' }] as c (c.slot)}
 				{@const k = COLOUR_KEY[c.slot]!}
 				<label class="check">
-					<input
+					<input class="hc-switch" role="switch"
 						type="checkbox"
 						checked={look[k] !== undefined}
 						onchange={(e) =>
@@ -358,8 +358,8 @@
 		{@const n = step.nightlight ?? { on: true, duration_min: 30, mode: 'fade', target_pct: 0 }}
 		<div class="grid">
 			<label class="field"
-				><span class="label">Nightlight</span>
-				<select
+				><span class="label hc-label">Nightlight</span>
+				<select class="hc-select"
 					value={n.on ? 'on' : 'off'}
 					onchange={(e) => patch({ nightlight: { ...n, on: e.currentTarget.value === 'on' } })}
 				>
@@ -368,8 +368,8 @@
 			>
 			{#if n.on}
 				<label class="field"
-					><span class="label">For (min)</span>
-					<input
+					><span class="label hc-label">For (min)</span>
+					<input class="hc-input"
 						type="number"
 						min="1"
 						max="255"
@@ -379,8 +379,8 @@
 					/></label
 				>
 				<label class="field"
-					><span class="label">Down to (%)</span>
-					<input
+					><span class="label hc-label">Down to (%)</span>
+					<input class="hc-input"
 						type="number"
 						min="0"
 						max="100"
@@ -390,8 +390,8 @@
 					/></label
 				>
 				<label class="field"
-					><span class="label">How</span>
-					<select
+					><span class="label hc-label">How</span>
+					<select class="hc-select"
 						value={n.mode}
 						onchange={(e) => patch({ nightlight: { ...n, mode: e.currentTarget.value } })}
 					>
@@ -405,7 +405,7 @@
 	{:else if step.kind === 'power'}
 		<div class="chips">
 			{#each [[true, 'Turn on'], [false, 'Turn off'], ['toggle', 'Flip']] as [v, label] (String(v))}
-				<button
+				<button class="hc-btn small"
 					type="button"
 					aria-pressed={step.power === v}
 					onclick={() => patch({ power: v as boolean | 'toggle' })}>{label}</button
@@ -417,8 +417,8 @@
 		<div class="grid">
 			{#each [['send', 'Send changes to other WLEDs'], ['receive', 'Follow other WLEDs']] as [k, label] (k)}
 				<label class="field"
-					><span class="label">{label}</span>
-					<select
+					><span class="label hc-label">{label}</span>
+					<select class="hc-select"
 						value={sy[k as 'send' | 'receive'] === undefined
 							? ''
 							: String(sy[k as 'send' | 'receive'])}
@@ -434,8 +434,8 @@
 				>
 			{/each}
 			<label class="field"
-				><span class="label">While live data streams</span>
-				<select
+				><span class="label hc-label">While live data streams</span>
+				<select class="hc-select"
 					value={sy.live_override === undefined ? '' : String(sy.live_override)}
 					onchange={(e) => {
 						const v = e.currentTarget.value;
@@ -453,8 +453,8 @@
 	{#if step.kind === 'preset' || step.kind === 'playlist' || step.kind === 'look'}
 		<div class="grid">
 			<label class="field"
-				><span class="label">Brightness</span>
-				<select
+				><span class="label hc-label">Brightness</span>
+				<select class="hc-select"
 					value={step.brightness_pct === undefined ? '' : 'set'}
 					onchange={(e) =>
 						patch({
@@ -469,7 +469,7 @@
 			>
 			{#if step.brightness_pct !== undefined}
 				<label class="field"
-					><span class="label">Brightness · <span class="num">{step.brightness_pct}%</span></span>
+					><span class="label hc-label">Brightness · <span class="num">{step.brightness_pct}%</span></span>
 					<input
 						type="range"
 						min="1"
@@ -480,8 +480,8 @@
 				>
 			{/if}
 			<label class="field"
-				><span class="label">Fade over</span>
-				<select
+				><span class="label hc-label">Fade over</span>
+				<select class="hc-select"
 					value={step.transition_ms === undefined ? '' : String(step.transition_ms)}
 					onchange={(e) =>
 						patch({
@@ -499,8 +499,8 @@
 				</select></label
 			>
 			<label class="field"
-				><span class="label">Power</span>
-				<select
+				><span class="label hc-label">Power</span>
+				<select class="hc-select"
 					value={step.on ? 'on' : ''}
 					onchange={(e) => patch({ on: e.currentTarget.value === 'on' ? true : undefined })}
 				>
@@ -542,11 +542,6 @@
 		flex-direction: column;
 		gap: 6px;
 	}
-	.label {
-		font-size: 12px;
-		font-weight: 600;
-		color: var(--ink-muted);
-	}
 	.num {
 		font-family: var(--font-num);
 	}
@@ -554,16 +549,6 @@
 		display: flex;
 		flex-wrap: wrap;
 		gap: 6px;
-	}
-	.chips button {
-		font: inherit;
-		font-size: 14px;
-		min-height: 38px;
-		padding: 0 12px;
-		border-radius: var(--radius-chip);
-		border: 1px solid var(--line);
-		background: var(--surface);
-		color: var(--ink);
 	}
 	.chips button[aria-pressed='true'] {
 		border-color: var(--accent);
@@ -600,7 +585,7 @@
 	.sw {
 		display: block;
 		height: 14px;
-		border-radius: 4px;
+		border-radius: var(--r-s);
 	}
 	.grid {
 		display: grid;
@@ -613,18 +598,6 @@
 		gap: 4px;
 		min-width: 0;
 	}
-	select,
-	input[type='number'] {
-		height: 40px;
-		padding: 0 8px;
-		border-radius: 10px;
-		border: 1px solid var(--line);
-		background: var(--surface);
-		color: var(--ink);
-		font: inherit;
-		font-size: 15px;
-		min-width: 0;
-	}
 	input[type='range'] {
 		accent-color: var(--track-on);
 	}
@@ -634,11 +607,6 @@
 		gap: 8px;
 		min-height: 38px;
 		font-size: 14px;
-	}
-	.check input[type='checkbox'] {
-		width: 18px;
-		height: 18px;
-		accent-color: var(--accent);
 	}
 	.check input[type='color'] {
 		width: 40px;
@@ -666,7 +634,7 @@
 	.stored pre {
 		margin: 6px 0 0;
 		padding: 10px;
-		border-radius: 9px;
+		border-radius: var(--r-m);
 		background: var(--sheet);
 		font-family: var(--font-num);
 		font-size: 12px;

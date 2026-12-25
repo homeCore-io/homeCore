@@ -195,7 +195,7 @@
 		gap: var(--space-2);
 	}
 	code {
-		font-family: var(--font-num, monospace);
+		font-family: var(--font-num);
 		font-size: 13px;
 		padding: var(--space-3);
 		border-radius: var(--r-m);

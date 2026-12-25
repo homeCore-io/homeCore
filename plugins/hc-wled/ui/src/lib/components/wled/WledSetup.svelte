@@ -163,12 +163,12 @@
 	<h4>LED outputs</h4>
 	{#each outputs as o, i (i)}
 		<div class="cols">
-			<div class="f">
-				<span class="label">Pin</span><span class="num">{(o.pin ?? []).join(', ')}</span>
+			<div class="f hc-field">
+				<span class="label hc-label">Pin</span><span class="num">{(o.pin ?? []).join(', ')}</span>
 			</div>
-			<label class="f"
-				><span class="label">LEDs</span>
-				<input
+			<label class="f hc-field"
+				><span class="label hc-label">LEDs</span>
+				<input class="hc-input"
 					type="number"
 					min="1"
 					value={o.len ?? 0}
@@ -176,9 +176,9 @@
 					onchange={(e) => setOutput(i, { len: Number(e.currentTarget.value) })}
 				/></label
 			>
-			<label class="f"
-				><span class="label">Starts at</span>
-				<input
+			<label class="f hc-field"
+				><span class="label hc-label">Starts at</span>
+				<input class="hc-input"
 					type="number"
 					min="0"
 					value={o.start ?? 0}
@@ -186,9 +186,9 @@
 					onchange={(e) => setOutput(i, { start: Number(e.currentTarget.value) })}
 				/></label
 			>
-			<label class="f"
-				><span class="label">Color order</span>
-				<select
+			<label class="f hc-field"
+				><span class="label hc-label">Color order</span>
+				<select class="hc-select"
 					value={o.order ?? 0}
 					disabled={busy}
 					onchange={(e) => setOutput(i, { order: Number(e.currentTarget.value) })}
@@ -197,7 +197,7 @@
 				</select></label
 			>
 			<label class="c"
-				><input
+				><input class="hc-switch" role="switch"
 					type="checkbox"
 					checked={o.rev === true}
 					disabled={busy}
@@ -207,9 +207,9 @@
 		</div>
 	{/each}
 	<div class="cols">
-		<label class="f"
-			><span class="label">Power limit (mA, 0 for none)</span>
-			<input
+		<label class="f hc-field"
+			><span class="label hc-label">Power limit (mA, 0 for none)</span>
+			<input class="hc-input"
 				type="number"
 				min="0"
 				step="50"
@@ -226,16 +226,16 @@
 	<h4>At power-on</h4>
 	<div class="cols">
 		<label class="c"
-			><input
+			><input class="hc-switch" role="switch"
 				type="checkbox"
 				checked={def.on === true}
 				disabled={busy}
 				onchange={(e) => put({ def: { on: e.currentTarget.checked } })}
 			/>Comes on by itself</label
 		>
-		<label class="f"
-			><span class="label">With</span>
-			<select
+		<label class="f hc-field"
+			><span class="label hc-label">With</span>
+			<select class="hc-select"
 				value={def.ps ?? 0}
 				disabled={busy}
 				onchange={(e) => put({ def: { ps: Number(e.currentTarget.value) } })}
@@ -244,8 +244,8 @@
 				{#each presets as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
 			</select></label
 		>
-		<label class="f"
-			><span class="label"
+		<label class="f hc-field"
+			><span class="label hc-label"
 				>Brightness · <span class="num">{Math.round(((def.bri ?? 128) / 255) * 100)}%</span></span
 			>
 			<input
@@ -263,9 +263,9 @@
 	{#each buttons as b, i (i)}
 		<div class="item">
 			<div class="cols">
-				<label class="f"
-					><span class="label">Kind</span>
-					<select
+				<label class="f hc-field"
+					><span class="label hc-label">Kind</span>
+					<select class="hc-select"
 						value={b.type ?? 0}
 						disabled={busy}
 						onchange={(e) => setButton(i, { type: Number(e.currentTarget.value) })}
@@ -273,9 +273,9 @@
 						{#each BUTTONS as [v, name] (v)}<option value={v}>{name}</option>{/each}
 					</select></label
 				>
-				<label class="f"
-					><span class="label">Pin</span>
-					<input
+				<label class="f hc-field"
+					><span class="label hc-label">Pin</span>
+					<input class="hc-input"
 						type="number"
 						min="-1"
 						max="48"
@@ -285,9 +285,9 @@
 					/></label
 				>
 				{#each ACTS as act, n (act)}
-					<label class="f"
-						><span class="label">{act}</span>
-						<select
+					<label class="f hc-field"
+						><span class="label hc-label">{act}</span>
+						<select class="hc-select"
 							value={(b.macros ?? [0, 0, 0])[n] ?? 0}
 							disabled={busy}
 							onchange={(e) =>
@@ -323,9 +323,9 @@
 		>
 	</div>
 	<div class="cols">
-		<label class="f"
-			><span class="label">IR remote</span>
-			<select
+		<label class="f hc-field"
+			><span class="label hc-label">IR remote</span>
+			<select class="hc-select"
 				value={ir.type ?? 0}
 				disabled={busy}
 				onchange={(e) =>
@@ -337,9 +337,9 @@
 			</select></label
 		>
 		{#if (ir.type ?? 0) !== 0}
-			<label class="f"
-				><span class="label">Receiver pin</span>
-				<input
+			<label class="f hc-field"
+				><span class="label hc-label">Receiver pin</span>
+				<input class="hc-input"
 					type="number"
 					min="-1"
 					max="48"
@@ -356,9 +356,9 @@
 
 	<h4>Network</h4>
 	<div class="cols">
-		<label class="f"
-			><span class="label">Name on the network</span>
-			<input
+		<label class="f hc-field"
+			><span class="label hc-label">Name on the network</span>
+			<input class="hc-input"
 				type="text"
 				value={ident.mdns ?? ''}
 				disabled={busy}
@@ -369,8 +369,8 @@
 					)}
 			/></label
 		>
-		<div class="f">
-			<span class="label">Wi-Fi now</span>
+		<div class="f hc-field">
+			<span class="label hc-label">Wi-Fi now</span>
 			<span class="num"
 				>{wifi.ssid ?? 'Not joined'}{typeof attrs.wifi_signal_pct === 'number'
 					? ` · ${attrs.wifi_signal_pct}%`
@@ -379,17 +379,17 @@
 		</div>
 	</div>
 	<div class="cols">
-		<label class="f"
-			><span class="label">Fixed address (empty: from DHCP)</span>
-			<input type="text" bind:value={ip} placeholder="from DHCP" disabled={busy} /></label
+		<label class="f hc-field"
+			><span class="label hc-label">Fixed address (empty: from DHCP)</span>
+			<input class="hc-input" type="text" bind:value={ip} placeholder="from DHCP" disabled={busy} /></label
 		>
-		<label class="f"
-			><span class="label">Gateway</span>
-			<input type="text" bind:value={gw} disabled={busy || !ip.trim()} /></label
+		<label class="f hc-field"
+			><span class="label hc-label">Gateway</span>
+			<input class="hc-input" type="text" bind:value={gw} disabled={busy || !ip.trim()} /></label
 		>
-		<label class="f"
-			><span class="label">Subnet mask</span>
-			<input type="text" bind:value={sn} disabled={busy || !ip.trim()} /></label
+		<label class="f hc-field"
+			><span class="label hc-label">Subnet mask</span>
+			<input class="hc-input" type="text" bind:value={sn} disabled={busy || !ip.trim()} /></label
 		>
 	</div>
 	<div class="buttons">
@@ -400,17 +400,17 @@
 		>
 	</div>
 	<details>
-		<summary class="label">Move it to another Wi-Fi network</summary>
+		<summary class="label hc-label">Move it to another Wi-Fi network</summary>
 		<div class="cols">
-			<label class="f"
-				><span class="label">Network</span><input
+			<label class="f hc-field"
+				><span class="label hc-label">Network</span><input class="hc-input"
 					type="text"
 					bind:value={ssid}
 					disabled={busy}
 				/></label
 			>
-			<label class="f"
-				><span class="label">Password</span><input
+			<label class="f hc-field"
+				><span class="label hc-label">Password</span><input class="hc-input"
 					type="password"
 					autocomplete="new-password"
 					bind:value={psk}
@@ -425,9 +425,9 @@
 		</div>
 	</details>
 	<div class="cols">
-		<label class="f"
-			><span class="label">Its own access point</span>
-			<select
+		<label class="f hc-field"
+			><span class="label hc-label">Its own access point</span>
+			<select class="hc-select"
 				value={ap.behav ?? 0}
 				disabled={busy}
 				onchange={(e) => put({ ap: { behav: Number(e.currentTarget.value) } })}
@@ -435,9 +435,9 @@
 				{#each AP as label, n (label)}<option value={n}>{label}</option>{/each}
 			</select></label
 		>
-		<label class="f"
-			><span class="label">Its name</span>
-			<input
+		<label class="f hc-field"
+			><span class="label hc-label">Its name</span>
+			<input class="hc-input"
 				type="text"
 				value={ap.ssid ?? ''}
 				disabled={busy}
@@ -445,7 +445,7 @@
 			/></label
 		>
 		<label class="c"
-			><input
+			><input class="hc-switch" role="switch"
 				type="checkbox"
 				checked={ap.hide === 1}
 				disabled={busy}
@@ -457,25 +457,25 @@
 	<h4>Clock</h4>
 	<div class="cols">
 		<label class="c"
-			><input
+			><input class="hc-switch" role="switch"
 				type="checkbox"
 				checked={ntp.en === true}
 				disabled={busy}
 				onchange={(e) => put({ if: { ntp: { en: e.currentTarget.checked } } })}
 			/>Set from the internet</label
 		>
-		<label class="f"
-			><span class="label">Time server</span>
-			<input
+		<label class="f hc-field"
+			><span class="label hc-label">Time server</span>
+			<input class="hc-input"
 				type="text"
 				value={ntp.host ?? ''}
 				disabled={busy || !ntp.en}
 				onchange={(e) => put({ if: { ntp: { host: e.currentTarget.value.trim() } } })}
 			/></label
 		>
-		<label class="f"
-			><span class="label">Time zone</span>
-			<select
+		<label class="f hc-field"
+			><span class="label hc-label">Time zone</span>
+			<select class="hc-select"
 				value={ntp.tz ?? 0}
 				disabled={busy}
 				onchange={(e) => put({ if: { ntp: { tz: Number(e.currentTarget.value) } } })}
@@ -485,7 +485,7 @@
 			</select></label
 		>
 		<label class="c"
-			><input
+			><input class="hc-switch" role="switch"
 				type="checkbox"
 				checked={ntp.ampm === true}
 				disabled={busy}
@@ -494,9 +494,9 @@
 		>
 	</div>
 	<div class="cols">
-		<label class="f"
-			><span class="label">Latitude (for sunrise and sunset)</span>
-			<input
+		<label class="f hc-field"
+			><span class="label hc-label">Latitude (for sunrise and sunset)</span>
+			<input class="hc-input"
 				type="number"
 				step="0.01"
 				min="-90"
@@ -506,9 +506,9 @@
 				onchange={(e) => put({ if: { ntp: { lt: Number(e.currentTarget.value) } } })}
 			/></label
 		>
-		<label class="f"
-			><span class="label">Longitude</span>
-			<input
+		<label class="f hc-field"
+			><span class="label hc-label">Longitude</span>
+			<input class="hc-input"
 				type="number"
 				step="0.01"
 				min="-180"

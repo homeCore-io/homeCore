@@ -149,7 +149,7 @@
 	}
 	.strip {
 		height: 10px;
-		border-radius: 5px;
+		border-radius: var(--r-s);
 	}
 	.strip.dim {
 		opacity: 0.35;
@@ -181,6 +181,6 @@
 	.sw {
 		width: 18px;
 		height: 18px;
-		border-radius: 5px;
+		border-radius: var(--r-s);
 	}
 </style>

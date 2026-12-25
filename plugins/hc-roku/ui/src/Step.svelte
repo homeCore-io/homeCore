@@ -324,7 +324,7 @@
 		font-size: 12px;
 	}
 	code {
-		font-family: var(--font-num, monospace);
+		font-family: var(--font-num);
 		font-size: 13px;
 		padding: 10px 12px;
 		border-radius: 10px;

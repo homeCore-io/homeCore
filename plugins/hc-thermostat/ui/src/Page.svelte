@@ -383,6 +383,7 @@
 	}
 	/* The reading is the tile's headline. */
 	.big-temp {
+		/* style-guard: ok a display numeral */
 		font-size: 34px;
 		font-weight: 600;
 		line-height: 1;

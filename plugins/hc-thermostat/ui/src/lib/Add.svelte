@@ -302,7 +302,7 @@
 		gap: 4px;
 	}
 	.h {
-		font-size: 22px;
+		font-size: var(--text-section);
 		font-weight: 600;
 	}
 	section {
@@ -334,7 +334,7 @@
 		text-align: left;
 		min-height: 72px;
 		padding: 12px 14px;
-		border-radius: 12px;
+		border-radius: var(--radius-chip);
 		background: var(--surface);
 		color: var(--ink);
 		border: 1px solid var(--line);
@@ -353,7 +353,7 @@
 		font-size: 15px;
 	}
 	.kinds .opt b {
-		font-size: 16px;
+		font-size: var(--text-row);
 	}
 	.opt:disabled {
 		opacity: 0.6;

@@ -43,7 +43,7 @@
 				<span class="hc-num big-c">{value(s, 'temperature')}{deg}</span>
 			</span>
 			<span class="hc-tile-state"
-				>{fmt(s.humidity, 0)}% · wind {value(s, 'wind_speed')} {unitFor(s, 'wind_speed')} {compass(s.wind_direction)}{raining
+				>{fmt(s.humidity, 0, '%')} · wind {value(s, 'wind_speed')} {unitFor(s, 'wind_speed')} {compass(s.wind_direction)}{raining
 					? ' · raining'
 					: ''}</span
 			>
@@ -55,7 +55,7 @@
 			<span class="body" class:wide={form === 'large'}>
 				<span class="now">
 					<span class="temp"><b class="hc-num">{value(s, 'temperature')}</b><i>{deg}</i></span>
-					<span class="hc-tile-state">{fmt(s.humidity, 0)}% humidity</span>
+					<span class="hc-tile-state">{fmt(s.humidity, 0, '%')} humidity</span>
 				</span>
 				{#if form === 'large'}
 					<span class="dial"
@@ -76,7 +76,7 @@
 						>
 					{/if}
 					<span class:wet={raining}
-						>{raining ? 'Raining · ' : ''}<span class="hc-num">{n(today, 'mm')}</span> {u('mm')} today</span
+						>{raining ? 'Raining · ' : ''}<span class="hc-num">{n(today, 'mm', 1, ' ' + u('mm') + ' today')}</span></span
 					>
 					{#if form === 'large'}
 						<span>UV <span class="hc-num">{fmt(s.uvi, 0)}</span> · <span class="hc-num">{value(s, 'pressure', unitFor(s, 'pressure') === 'hPa' ? 0 : 2)}</span> {unitFor(s, 'pressure')}</span>
@@ -106,7 +106,7 @@
 		min-width: 0;
 	}
 	.big-c {
-		font-size: 18px;
+		font-size: var(--text-section);
 		font-weight: 600;
 	}
 	.body {
@@ -128,6 +128,7 @@
 		line-height: 1;
 	}
 	.temp b {
+		/* style-guard: ok a display numeral */
 		font-size: 34px;
 		font-weight: 600;
 	}

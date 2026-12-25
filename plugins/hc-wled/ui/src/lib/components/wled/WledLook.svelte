@@ -137,13 +137,13 @@
 <div class="look">
 	{#if segs.length > 1}
 		<div class="targets" role="radiogroup" aria-label="Changes go to">
-			<span class="label">Changes go to</span>
+			<span class="label hc-label">Changes go to</span>
 			{#each segs as s (s.id)}
-				<button role="radio" aria-checked={chosen === s.id} onclick={() => (target = s.id)}
+				<button class="hc-btn small" role="radio" aria-checked={chosen === s.id} onclick={() => (target = s.id)}
 					>{s.id} · {s.name ?? `LEDs ${s.start}–${s.stop - 1}`}</button
 				>
 			{/each}
-			<button role="radio" aria-checked={chosen === 'all'} onclick={() => (target = 'all')}
+			<button class="hc-btn small" role="radio" aria-checked={chosen === 'all'} onclick={() => (target = 'all')}
 				>Every segment</button
 			>
 		</div>
@@ -155,21 +155,21 @@
 				<h3>Effect</h3>
 				<span class="num">{effects.length || ''}</span>
 			</div>
-			<input
+			<input class="hc-input"
 				type="search"
 				placeholder="twinkle, fire, chase"
 				aria-label="Find an effect"
 				bind:value={q}
 			/>
 			<div class="chips">
-				<button aria-pressed={filter === 'all'} onclick={() => (filter = 'all')}>All</button>
-				<button aria-pressed={filter === 'palette'} onclick={() => (filter = 'palette')}
+				<button class="hc-btn small" aria-pressed={filter === 'all'} onclick={() => (filter = 'all')}>All</button>
+				<button class="hc-btn small" aria-pressed={filter === 'palette'} onclick={() => (filter = 'palette')}
 					>Uses palette</button
 				>
-				{#if hasSound}<button aria-pressed={filter === 'sound'} onclick={() => (filter = 'sound')}
+				{#if hasSound}<button class="hc-btn small" aria-pressed={filter === 'sound'} onclick={() => (filter = 'sound')}
 						>Sound</button
 					>{/if}
-				<button aria-pressed={filter === 'favourites'} onclick={() => (filter = 'favourites')}
+				<button class="hc-btn small" aria-pressed={filter === 'favourites'} onclick={() => (filter = 'favourites')}
 					>Favorites</button
 				>
 			</div>
@@ -215,7 +215,7 @@
 				<div class="sliders">
 					{#each sliders as s (s.key)}
 						<label>
-							<span class="label">{s.label} · <span class="num">{value(s.key)}</span></span>
+							<span class="label hc-label">{s.label} · <span class="num">{value(s.key)}</span></span>
 							<input
 								type="range"
 								min="0"
@@ -232,7 +232,7 @@
 				<div class="options">
 					{#each fx.options as o (o.key)}
 						<label class="check">
-							<input
+							<input class="hc-switch" role="switch"
 								type="checkbox"
 								checked={flag(o.key)}
 								{disabled}
@@ -245,7 +245,7 @@
 			{/if}
 			{#if colourSlots.length}
 				<div class="colours">
-					<span class="label">Colors</span>
+					<span class="label hc-label">Colors</span>
 					<div class="slots">
 						{#each colourSlots as c (c.slot)}
 							<label class="slot" class:active={slot === c.slot}>
@@ -279,7 +279,7 @@
 			{/if}
 			{#if device.attributes.led_cct === true}
 				<label>
-					<span class="label"
+					<span class="label hc-label"
 						>White temperature · <span class="num">{seg?.color_temp ?? 4000} K</span></span
 					>
 					<input
@@ -318,7 +318,7 @@
 				{/each}
 			</div>
 			{#if !allPalettes && catalog.palettes.length > 18}
-				<button class="link" onclick={() => (allPalettes = true)}
+				<button class="link hc-btn quiet small" onclick={() => (allPalettes = true)}
 					>All {catalog.palettes.length} palettes</button
 				>
 			{/if}
@@ -328,7 +328,7 @@
 	<section class="save">
 		{#if naming}
 			<form class="name-row" onsubmit={(e) => (e.preventDefault(), saveNew())}>
-				<input
+				<input class="hc-input"
 					placeholder="Name the preset"
 					aria-label="Preset name"
 					bind:value={newName}
@@ -399,13 +399,7 @@
 	}
 	h3 {
 		margin: 0;
-		font-size: 17px;
-	}
-	.label {
-		font-size: 12px;
-		font-weight: 600;
-		color: var(--ink-muted);
-		letter-spacing: 0.02em;
+		font-size: var(--text-row);
 	}
 	.num {
 		font-family: var(--font-num);
@@ -419,34 +413,12 @@
 		color: var(--ink-muted);
 		margin: 0;
 	}
-	input[type='search'],
-	.name-row input {
-		font: inherit;
-		min-height: 40px;
-		border-radius: var(--radius-chip);
-		border: 1px solid var(--line);
-		background: var(--surface);
-		color: var(--ink);
-		padding: 0 12px;
-		min-width: 0;
-	}
 	.chips,
 	.targets {
 		display: flex;
 		flex-wrap: wrap;
 		gap: 6px;
 		align-items: center;
-	}
-	.chips button,
-	.targets button {
-		font: inherit;
-		font-size: 14px;
-		min-height: 36px;
-		padding: 0 12px;
-		border-radius: var(--radius-chip);
-		border: 1px solid var(--line);
-		background: var(--surface);
-		color: var(--ink);
 	}
 	.chips button[aria-pressed='true'],
 	.targets button[aria-checked='true'] {
@@ -509,7 +481,8 @@
 	.paldot {
 		width: 16px;
 		height: 8px;
-		border-radius: 3px;
+		border-radius: var(--r-s);
+		/* style-guard: data */
 		background: linear-gradient(90deg, #ff0000, #ffd500, #00ff00, #0066ff, #b000ff);
 		flex: none;
 	}
@@ -519,7 +492,7 @@
 		border: none;
 		background: none;
 		color: var(--accent);
-		font-size: 17px;
+		font-size: var(--text-row);
 	}
 	.sliders {
 		display: grid;
@@ -537,6 +510,7 @@
 		min-height: 28px;
 	}
 	input.warm {
+		/* style-guard: data */
 		accent-color: #e0b070;
 	}
 	.options {
@@ -549,11 +523,6 @@
 		align-items: center;
 		gap: 8px;
 		min-height: var(--target);
-	}
-	.check input {
-		width: 18px;
-		height: 18px;
-		accent-color: var(--accent);
 	}
 	.colours {
 		display: flex;
@@ -624,7 +593,7 @@
 	.sw {
 		display: block;
 		height: 22px;
-		border-radius: 5px;
+		border-radius: var(--r-s);
 	}
 	.pname {
 		font-size: 13px;
@@ -645,16 +614,6 @@
 	}
 	.name-row input {
 		flex: 1 1 200px;
-	}
-	.link {
-		font: inherit;
-		font-size: 14px;
-		border: none;
-		background: none;
-		color: var(--accent);
-		padding: 0;
-		align-self: flex-start;
-		text-decoration: underline;
 	}
 	button:disabled {
 		opacity: 0.55;

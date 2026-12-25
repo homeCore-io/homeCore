@@ -511,7 +511,7 @@
 		align-items: center;
 		gap: 14px;
 		padding: 22px;
-		border-radius: 18px;
+		border-radius: var(--r-l);
 	}
 	.ring {
 		width: 240px;
@@ -541,6 +541,7 @@
 		font-size: 13px;
 	}
 	.room {
+		/* style-guard: ok a display numeral */
 		font-size: 64px;
 		font-weight: 600;
 		line-height: 1;
@@ -558,7 +559,7 @@
 		border: 1px solid var(--line);
 		background: var(--surface);
 		color: var(--ink);
-		font-size: 24px;
+		font-size: var(--text-section);
 	}
 	.tv {
 		display: flex;
@@ -567,6 +568,7 @@
 		min-width: 120px;
 	}
 	.tv b {
+		/* style-guard: ok a display numeral */
 		font-size: 30px;
 		font-weight: 600;
 		font-family: var(--font);
@@ -719,6 +721,7 @@
 			margin-bottom: 6px;
 		}
 		.room {
+			/* style-guard: ok a display numeral */
 			font-size: 54px;
 		}
 	}

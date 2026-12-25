@@ -139,7 +139,7 @@
 		align-items: center;
 		justify-content: center;
 		padding: 16px;
-		background: var(--scrim, rgba(0, 0, 0, 0.35));
+		background: var(--scrim);
 	}
 	.sheet {
 		width: min(560px, 100%);
@@ -152,6 +152,7 @@
 		border-radius: var(--radius-sheet, 18px);
 		background: var(--surface);
 		border: 1px solid var(--card-line);
+		/* style-guard: ok a shadow has no named value */
 		box-shadow: 0 8px 30px rgba(0, 0, 0, 0.12);
 		color: var(--ink);
 		outline: none;
@@ -237,7 +238,7 @@
 		flex-direction: column;
 		gap: 4px;
 		padding: 12px 14px;
-		border-radius: 12px;
+		border-radius: var(--radius-chip);
 		font-size: 14px;
 		background: var(--surface-2);
 		border: 1px solid var(--line);

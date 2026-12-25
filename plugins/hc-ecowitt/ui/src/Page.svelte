@@ -401,7 +401,7 @@
 	}
 	.bars i {
 		width: 4px;
-		border-radius: 1px;
+		border-radius: var(--r-s);
 		background: var(--track-off);
 	}
 	.bars i.on {

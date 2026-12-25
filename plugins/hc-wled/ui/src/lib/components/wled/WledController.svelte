@@ -219,8 +219,8 @@
 			<p class="quiet small">Dims down by itself, on the controller.</p>
 			<div class="two">
 				<label
-					><span class="label">For (min)</span>
-					<input
+					><span class="label hc-label">For (min)</span>
+					<input class="hc-input"
 						type="number"
 						min="1"
 						max="255"
@@ -230,8 +230,8 @@
 					/></label
 				>
 				<label
-					><span class="label">Down to (%)</span>
-					<input
+					><span class="label hc-label">Down to (%)</span>
+					<input class="hc-input"
 						type="number"
 						min="0"
 						max="100"
@@ -243,7 +243,7 @@
 			</div>
 			<div class="chips" role="radiogroup" aria-label="How">
 				{#each [['instant', 'All at once'], ['fade', 'Fade'], ['color', 'Fade the color'], ['sunrise', 'Sunrise']] as [m, label] (m)}
-					<button
+					<button class="hc-btn small"
 						role="radio"
 						aria-checked={(nlMode ?? nl.mode ?? 'fade') === m}
 						{disabled}
@@ -267,7 +267,7 @@
 			</div>
 			<label class="check row"
 				><span>Send changes</span>
-				<input
+				<input class="hc-switch" role="switch"
 					type="checkbox"
 					checked={sync.send === true}
 					{disabled}
@@ -276,7 +276,7 @@
 			>
 			<label class="check row"
 				><span>Follow changes from others</span>
-				<input
+				<input class="hc-switch" role="switch"
 					type="checkbox"
 					checked={sync.receive === true}
 					{disabled}
@@ -286,9 +286,9 @@
 			{#each [['Sends to groups', 'send_groups', 'sync_send_groups'], ['Follows groups', 'receive_groups', 'sync_receive_groups']] as [label, key, word] (key)}
 				{@const mask = sync[key as keyof Sync] as number | undefined}
 				<div class="groups">
-					<span class="label">{label}</span>
+					<span class="label hc-label">{label}</span>
 					{#each [1, 2, 3, 4, 5, 6, 7, 8] as g (g)}
-						<button
+						<button class="hc-btn small"
 							aria-pressed={groupOn(mask, g)}
 							{disabled}
 							onclick={() => commands.send(id, { [word as string]: flip(mask, g) })}>{g}</button
@@ -297,7 +297,7 @@
 				</div>
 			{/each}
 			{#if peers === undefined}
-				<button class="link" onclick={loadPeers}>Which WLEDs it sees</button>
+				<button class="link hc-btn quiet small" onclick={loadPeers}>Which WLEDs it sees</button>
 				{#if peersError}<p class="quiet small" role="alert">Couldn't ask it: {peersError}</p>{/if}
 			{:else if peers.length === 0}
 				<p class="quiet small">It sees no other WLED on WLED-Sync.</p>
@@ -321,8 +321,8 @@
 				E1.31, Art-Net, DDP and Hyperion can take over the strip while they stream.
 			</p>
 			<label
-				><span class="label">While something streams</span>
-				<select
+				><span class="label hc-label">While something streams</span>
+				<select class="hc-select"
 					value={Number(a.live_override ?? 0)}
 					{disabled}
 					onchange={(e) =>
@@ -345,7 +345,7 @@
 				<div class="head"><h3>Sound</h3></div>
 				<label class="check row"
 					><span>Listening</span>
-					<input
+					<input class="hc-switch" role="switch"
 						type="checkbox"
 						checked={a.audio_reactive === true}
 						{disabled}
@@ -371,7 +371,7 @@
 				</label>
 			{/each}
 			{#if catalogStorage(device) === 'app'}<button
-					class="link"
+					class="link hc-btn quiet small"
 					onclick={() => wledCatalogs.load(device, String(device.sw_version ?? ''), true)}
 					>Copy it again now</button
 				>{/if}
@@ -405,15 +405,15 @@
 			</div>
 			<div class="facts">
 				<div>
-					<span class="label">Installed</span><b>{fw?.installed ?? device.sw_version ?? 'Not known'}</b>
+					<span class="label hc-label">Installed</span><b>{fw?.installed ?? device.sw_version ?? 'Not known'}</b>
 				</div>
 				<div>
-					<span class="label">Newest {channel === 'stable' ? 'stable' : channel}</span><b
+					<span class="label hc-label">Newest {channel === 'stable' ? 'stable' : channel}</span><b
 						>{a.firmware_latest ?? 'Not known'}</b
 					><span class="num small">checked {fmt(a.firmware_checked_at as string)}</span>
 				</div>
 				<div>
-					<span class="label">Build for this board</span><b>{a.firmware_build ?? 'Not known'}</b><span
+					<span class="label hc-label">Build for this board</span><b>{a.firmware_build ?? 'Not known'}</b><span
 						class="num small">from {a.firmware_source ?? 'an unknown source'}</span
 					>
 				</div>
@@ -427,7 +427,7 @@
 					>{/if}
 				<button class="hc-btn small" onclick={checkNow}>Look now</button>
 				{#if older.length}
-					<select bind:value={pickVersion} aria-label="Another version">
+					<select class="hc-select" bind:value={pickVersion} aria-label="Another version">
 						<option value="">Another version</option>
 						{#each older as o (o.version)}<option value={o.version}
 								>{o.version}{o.prerelease ? ' (pre-release)' : ''}</option
@@ -540,12 +540,7 @@
 	}
 	h3 {
 		margin: 0;
-		font-size: 16px;
-	}
-	.label {
-		font-size: 12px;
-		font-weight: 600;
-		color: var(--ink-muted);
+		font-size: var(--text-row);
 	}
 	.num {
 		font-family: var(--font-num);
@@ -574,17 +569,6 @@
 		grid-template-columns: 1fr 1fr;
 		gap: 10px;
 	}
-	input[type='number'],
-	select {
-		font: inherit;
-		min-height: 38px;
-		border-radius: 9px;
-		border: 1px solid var(--line);
-		background: var(--surface);
-		color: var(--ink);
-		padding: 0 8px;
-		min-width: 0;
-	}
 	.check {
 		flex-direction: row;
 		align-items: center;
@@ -594,7 +578,6 @@
 	.check.row {
 		justify-content: space-between;
 	}
-	.check input,
 	.choice input {
 		width: 18px;
 		height: 18px;
@@ -606,18 +589,6 @@
 		flex-wrap: wrap;
 		gap: 6px;
 		align-items: center;
-	}
-	.chips button,
-	.groups button {
-		font: inherit;
-		font-size: 14px;
-		min-height: 36px;
-		min-width: 36px;
-		padding: 0 10px;
-		border-radius: var(--radius-chip);
-		border: 1px solid var(--line);
-		background: var(--surface);
-		color: var(--ink);
 	}
 	.chips button[aria-checked='true'],
 	.groups button[aria-pressed='true'] {
@@ -657,7 +628,7 @@
 		gap: 2px;
 	}
 	.facts b {
-		font-size: 18px;
+		font-size: var(--text-section);
 	}
 	.row-buttons {
 		display: flex;
@@ -673,16 +644,6 @@
 		position: absolute;
 		inset: 0;
 		opacity: 0;
-	}
-	.link {
-		font: inherit;
-		font-size: 14px;
-		border: none;
-		background: none;
-		color: var(--accent);
-		padding: 0;
-		align-self: flex-start;
-		text-decoration: underline;
 	}
 	button:disabled {
 		opacity: 0.55;

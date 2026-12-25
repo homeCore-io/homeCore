@@ -180,7 +180,7 @@
 		font-size: 12px;
 	}
 	.name {
-		font-size: 18px;
+		font-size: var(--text-section);
 		font-weight: 600;
 		overflow-wrap: anywhere;
 	}

@@ -86,7 +86,7 @@ describe('temperatures', () => {
 	it('reads in the person’s unit, targets whole °F or half °C', () => {
 		expect(tempText(21.5, F)).toBe('70.7°');
 		expect(tempText(21.5, C)).toBe('21.5°');
-		expect(tempText(null, F)).toBe('—');
+		expect(tempText(null, F)).toBe('No reading');
 		expect(targetText(20, F)).toBe('68°');
 		expect(targetText(20.4, C)).toBe('20.5°');
 		expect(diffText(0.5, F)).toBe('0.9°');

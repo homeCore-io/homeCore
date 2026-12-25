@@ -8,10 +8,13 @@
 
 export const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
 
-/** `52.3`, or a dash. */
-export function fmt(v, digits = 1) {
+/** What a reading that isn't there reads as. */
+export const NONE = 'Not reported';
+
+/** `52.3`, with `after` (its unit) straight behind it; absent, "Not reported" alone. */
+export function fmt(v, digits = 1, after = '') {
 	const n = num(v);
-	return n === undefined ? '—' : n.toFixed(digits).replace(/\.0+$/, '');
+	return n === undefined ? NONE : n.toFixed(digits).replace(/\.0+$/, '') + after;
 }
 
 /** The person's choice, read so a screen redraws when they change it. */
@@ -36,13 +39,13 @@ function shown(v, unit) {
 	return given?.show(v, unit);
 }
 
-/** A reading's number as the person reads it — "70.7", "29.92" — or a dash. */
-export function n(v, unit, digits = 1) {
+/** A reading's number as the person reads it ("70.7", "29.92") with `after` behind it; absent, "Not reported" alone. */
+export function n(v, unit, digits = 1, after = '') {
 	const x = num(v);
-	if (x === undefined) return '—';
+	if (x === undefined) return NONE;
 	const s = shown(x, unit);
 	// Converted, it comes rounded as its unit reads; else the screen's own way.
-	return s && s.unit !== unit ? String(s.value) : fmt(x, digits);
+	return (s && s.unit !== unit ? String(s.value) : fmt(x, digits)) + after;
 }
 
 /** The unit a reading in `unit` is shown in: "°F" for "°C", "inHg" for "hPa". */

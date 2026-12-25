@@ -179,7 +179,7 @@
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		border-radius: 12px;
+		border-radius: var(--radius-chip);
 		color: var(--state-bad-ink);
 		background: color-mix(in srgb, var(--state-bad-bg) 80%, var(--surface));
 	}
@@ -231,6 +231,7 @@
 		color: var(--state-bad-ink);
 	}
 	.reading {
+		/* style-guard: ok a display numeral */
 		font-size: 30px;
 		font-weight: 600;
 		line-height: 1.15;

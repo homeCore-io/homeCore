@@ -513,7 +513,7 @@
 	.bar {
 		width: 16px;
 		height: 4px;
-		border-radius: 2px;
+		border-radius: var(--r-s);
 		background: var(--line);
 	}
 	.pico,
@@ -522,7 +522,7 @@
 		width: 18px;
 		height: 24px;
 		margin: 0 8px;
-		border-radius: 9px;
+		border-radius: var(--r-m);
 		background: var(--surface-2);
 		border: 1px solid var(--line);
 	}

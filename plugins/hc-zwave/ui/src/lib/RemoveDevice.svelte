@@ -123,10 +123,11 @@
 		color: var(--ink);
 		width: min(560px, calc(100vw - 32px));
 		max-height: calc(100vh - 48px);
+		/* style-guard: ok a shadow has no named value */
 		box-shadow: 0 8px 30px rgba(0, 0, 0, 0.18);
 	}
 	.sheet::backdrop {
-		background: var(--scrim, rgba(0, 0, 0, 0.35));
+		background: var(--scrim);
 	}
 	.body {
 		display: flex;

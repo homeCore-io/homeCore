@@ -516,7 +516,7 @@
 	.bars span {
 		width: 5px;
 		height: 14px;
-		border-radius: 2px;
+		border-radius: var(--r-s);
 		background: var(--track-off);
 	}
 	.bars span.on {

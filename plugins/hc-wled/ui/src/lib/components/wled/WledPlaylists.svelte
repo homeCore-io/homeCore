@@ -103,8 +103,8 @@
 		{#if editing !== undefined}
 			<section class="editor">
 				<label>
-					<span class="label">Name</span>
-					<input bind:value={name} maxlength="32" {disabled} />
+					<span class="label hc-label">Name</span>
+					<input class="hc-input" bind:value={name} maxlength="32" {disabled} />
 				</label>
 				<div class="steps">
 					<div class="step head label">
@@ -112,13 +112,13 @@
 					</div>
 					{#each draft.steps as s, i (i)}
 						<div class="step">
-							<select bind:value={s.preset_id} aria-label="Preset" {disabled}>
+							<select class="hc-select" bind:value={s.preset_id} aria-label="Preset" {disabled}>
 								{#each looks as l (l.id)}<option value={l.id}>{l.id} · {l.name}</option>{/each}
 								{#if !looks.some((l) => l.id === s.preset_id)}<option value={s.preset_id}
 										>{nameOf(s.preset_id)}</option
 									>{/if}
 							</select>
-							<input
+							<input class="hc-input"
 								aria-label="Stays for"
 								value={minutes(s.duration_s)}
 								{disabled}
@@ -127,7 +127,7 @@
 									if (v !== undefined) s.duration_s = v;
 								}}
 							/>
-							<input
+							<input class="hc-input"
 								aria-label="Fade in (seconds)"
 								value={`${s.transition_ms / 1000} s`}
 								{disabled}
@@ -154,8 +154,8 @@
 				</div>
 				<div class="opts">
 					<label>
-						<span class="label">Play it</span>
-						<select bind:value={draft.repeat} {disabled}>
+						<span class="label hc-label">Play it</span>
+						<select class="hc-select" bind:value={draft.repeat} {disabled}>
 							<option value={0}>Forever</option>
 							{#each [1, 2, 3, 5, 10] as n (n)}<option value={n}
 									>{n === 1 ? 'Once' : `${n} times`}</option
@@ -163,15 +163,15 @@
 						</select>
 					</label>
 					<label>
-						<span class="label">When it ends</span>
-						<select bind:value={draft.end_preset_id} {disabled}>
+						<span class="label hc-label">When it ends</span>
+						<select class="hc-select" bind:value={draft.end_preset_id} {disabled}>
 							<option value={0}>Stay on the last preset</option>
 							<option value={255}>Go back to what ran before</option>
 							{#each looks as l (l.id)}<option value={l.id}>Apply {l.name}</option>{/each}
 						</select>
 					</label>
 					<label class="check"
-						><input type="checkbox" bind:checked={draft.shuffle} {disabled} /> Shuffle the order</label
+						><input class="hc-switch" role="switch" type="checkbox" bind:checked={draft.shuffle} {disabled} /> Shuffle the order</label
 					>
 				</div>
 				<div class="row-buttons">
@@ -265,17 +265,6 @@
 		flex-direction: column;
 		gap: 4px;
 	}
-	input,
-	select {
-		font: inherit;
-		min-height: 38px;
-		border-radius: 9px;
-		border: 1px solid var(--line);
-		background: var(--surface);
-		color: var(--ink);
-		padding: 0 8px;
-		min-width: 0;
-	}
 	.steps {
 		display: flex;
 		flex-direction: column;
@@ -290,7 +279,7 @@
 	.x {
 		font: inherit;
 		min-height: 38px;
-		border-radius: 9px;
+		border-radius: var(--r-m);
 		border: 1px solid var(--line);
 		background: var(--surface);
 		color: var(--ink);
@@ -308,17 +297,6 @@
 		align-items: center;
 		gap: 8px;
 		min-height: var(--target);
-	}
-	.check input {
-		width: 18px;
-		height: 18px;
-		min-height: 0;
-		accent-color: var(--accent);
-	}
-	.label {
-		font-size: 12px;
-		font-weight: 600;
-		color: var(--ink-muted);
 	}
 	.num {
 		font-family: var(--font-num);

@@ -189,12 +189,12 @@
 
 <div class="presets">
 	<div class="tools">
-		<input type="search" placeholder="Find a preset" aria-label="Find a preset" bind:value={q} />
+		<input class="hc-input" type="search" placeholder="Find a preset" aria-label="Find a preset" bind:value={q} />
 		<div class="chips" role="radiogroup" aria-label="Order">
-			<button role="radio" aria-checked={order === 'slot'} onclick={() => (order = 'slot')}
+			<button class="hc-btn small" role="radio" aria-checked={order === 'slot'} onclick={() => (order = 'slot')}
 				>By slot</button
 			>
-			<button role="radio" aria-checked={order === 'name'} onclick={() => (order = 'name')}
+			<button class="hc-btn small" role="radio" aria-checked={order === 'name'} onclick={() => (order = 'name')}
 				>By name</button
 			>
 		</div>
@@ -242,8 +242,8 @@
 				>
 				{#key p.id}
 					<label>
-						<span class="label">Name</span>
-						<input
+						<span class="label hc-label">Name</span>
+						<input class="hc-input"
 							value={p.name}
 							maxlength="32"
 							{disabled}
@@ -251,8 +251,8 @@
 						/>
 					</label>
 					<label>
-						<span class="label">Quick label</span>
-						<input
+						<span class="label hc-label">Quick label</span>
+						<input class="hc-input"
 							value={p.quick_label ?? ''}
 							maxlength="2"
 							placeholder="2 letters or an emoji"
@@ -262,7 +262,7 @@
 					</label>
 				{/key}
 				<div class="holds">
-					<span class="label">What it holds · slot {p.id}</span>
+					<span class="label hc-label">What it holds · slot {p.id}</span>
 					{#if p.kind === 'command'}
 						<span>A command, not a look</span>
 					{:else}
@@ -274,13 +274,13 @@
 						>
 					{/if}
 					<label class="check"
-						><input type="checkbox" bind:checked={includeBri} /> Include brightness</label
+						><input class="hc-switch" role="switch" type="checkbox" bind:checked={includeBri} /> Include brightness</label
 					>
 					<label class="check"
-						><input type="checkbox" bind:checked={includeSegs} /> Include segment layout</label
+						><input class="hc-switch" role="switch" type="checkbox" bind:checked={includeSegs} /> Include segment layout</label
 					>
 					<label class="check"
-						><input type="checkbox" bind:checked={selectedOnly} /> Only the selected segments</label
+						><input class="hc-switch" role="switch" type="checkbox" bind:checked={selectedOnly} /> Only the selected segments</label
 					>
 					<button
 						class="hc-btn small"
@@ -297,7 +297,7 @@
 					>
 				</div>
 				<label class="check">
-					<input
+					<input class="hc-switch" role="switch"
 						type="checkbox"
 						checked={p.id === powerOn}
 						{disabled}
@@ -309,13 +309,13 @@
 					Start with this when the controller powers on
 				</label>
 				<div class="used">
-					<span class="label">Used by</span>
+					<span class="label hc-label">Used by</span>
 					{#if usedBy.length === 0}<span class="quiet small">No automation applies it.</span>{/if}
 					{#each usedBy as r (r.id)}<a href={`/settings/automations/${r.id}`}>{r.name}</a>{/each}
 				</div>
 				<div class="row-buttons">
 					{#if session.isAdmin}
-						<select bind:value={oneTo} aria-label="Copy this preset">
+						<select class="hc-select" bind:value={oneTo} aria-label="Copy this preset">
 							<option value="">Copy it</option>
 							<option value={id}>Duplicate it here</option>
 							{#each others as o (o.device_id)}<option value={o.device_id}
@@ -333,7 +333,7 @@
 
 	{#if session.isAdmin}
 		<section class="admin">
-			<span class="label">All of this controller's presets</span>
+			<span class="label hc-label">All of this controller's presets</span>
 			<div class="row-buttons">
 				<button class="hc-btn small" onclick={backup}>Back up</button>
 				<label class="hc-btn small file"
@@ -348,7 +348,7 @@
 					/></label
 				>
 				{#if others.length}
-					<select bind:value={copyTo} aria-label="Copy them to">
+					<select class="hc-select" bind:value={copyTo} aria-label="Copy them to">
 						<option value="">Copy them to</option>
 						{#each others as o (o.device_id)}<option value={o.device_id}
 								>{o.name_override ?? o.name}</option
@@ -374,31 +374,9 @@
 		gap: 8px;
 		align-items: center;
 	}
-	.tools input,
-	.editor input,
-	select {
-		font: inherit;
-		min-height: 40px;
-		border-radius: 9px;
-		border: 1px solid var(--line);
-		background: var(--surface);
-		color: var(--ink);
-		padding: 0 10px;
-		min-width: 0;
-	}
 	.chips {
 		display: flex;
 		gap: 4px;
-	}
-	.chips button {
-		font: inherit;
-		font-size: 14px;
-		min-height: 36px;
-		padding: 0 12px;
-		border-radius: var(--radius-chip);
-		border: 1px solid var(--line);
-		background: var(--surface);
-		color: var(--ink);
 	}
 	.chips button[aria-checked='true'] {
 		border-color: var(--accent);
@@ -454,7 +432,7 @@
 	.sw {
 		display: block;
 		height: 30px;
-		border-radius: 8px;
+		border-radius: var(--r-m);
 	}
 	.sw.big {
 		height: 44px;
@@ -509,16 +487,6 @@
 		gap: 8px;
 		min-height: 36px;
 		font-size: 14px;
-	}
-	.check input {
-		width: 18px;
-		height: 18px;
-		accent-color: var(--accent);
-	}
-	.label {
-		font-size: 12px;
-		font-weight: 600;
-		color: var(--ink-muted);
 	}
 	.num {
 		font-family: var(--font-num);
