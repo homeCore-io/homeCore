@@ -255,6 +255,7 @@
 		box-shadow: 0 8px 30px rgba(0, 0, 0, 0.18);
 	}
 	.sheet::backdrop {
+		/* style-guard: ok ::backdrop has no tokens before Safari 17.4 */
 		background: var(--scrim, rgb(0 0 0 / 0.45));
 	}
 	.body {
