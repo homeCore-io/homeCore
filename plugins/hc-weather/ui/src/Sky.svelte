@@ -290,7 +290,9 @@
 		overflow: hidden;
 		isolation: isolate;
 		border-radius: var(--radius, 18px);
+		/* style-guard: data */
 		color: #fff;
+		/* style-guard: data */
 		box-shadow:
 			0 1px 2px rgba(0, 0, 0, 0.08),
 			0 8px 24px rgba(20, 30, 50, 0.12);
@@ -318,6 +320,7 @@
 		content: '';
 		position: absolute;
 		inset: 0;
+		/* style-guard: data */
 		background: linear-gradient(100deg, rgba(10, 20, 35, 0.3) 0%, rgba(10, 20, 35, 0.14) 38%, transparent 66%);
 	}
 	.body {
@@ -349,6 +352,7 @@
 		display: flex;
 		flex-direction: column;
 		gap: 2px;
+		/* style-guard: data */
 		text-shadow: 0 1px 12px rgba(0, 0, 0, 0.28);
 	}
 	.place {
@@ -360,20 +364,24 @@
 		align-self: flex-start;
 	}
 	.place:focus-visible {
+		/* style-guard: data */
 		outline: 2px solid #fff;
 		outline-offset: 2px;
-		border-radius: 4px;
+		border-radius: var(--r-s);
 	}
 	.temp {
+		/* style-guard: ok a display numeral */
 		font-size: 54px;
 		font-weight: 500;
 		line-height: 1;
 		letter-spacing: -0.04em;
 	}
 	.compact .temp {
+		/* style-guard: ok a display numeral */
 		font-size: 42px;
 	}
 	.large .temp {
+		/* style-guard: ok a display numeral */
 		font-size: 72px;
 	}
 	.sky {
@@ -381,7 +389,7 @@
 		font-weight: 700;
 	}
 	.large .sky {
-		font-size: 18px;
+		font-size: var(--text-section);
 	}
 	.range {
 		font-size: 13px;
@@ -394,6 +402,7 @@
 		gap: 6px;
 		font-size: 12px;
 		text-align: right;
+		/* style-guard: data */
 		text-shadow:
 			0 1px 3px rgba(0, 0, 0, 0.45),
 			0 0 14px rgba(0, 0, 0, 0.35);
@@ -435,13 +444,17 @@
 		gap: 6px;
 		padding: 4px 10px 4px 8px;
 		border-radius: 999px;
+		/* style-guard: data */
 		background: #c62828;
+		/* style-guard: data */
 		color: #fff;
 		font-size: 12px;
 		font-weight: 700;
+		/* style-guard: data */
 		box-shadow: 0 2px 8px rgba(120, 0, 0, 0.35);
 	}
 	.ribbon.watch {
+		/* style-guard: data */
 		background: #b86a00;
 	}
 	.ribbon span {
@@ -515,7 +528,8 @@
 	}
 	.bar {
 		height: 5px;
-		border-radius: 9px;
+		border-radius: var(--r-m);
+		/* style-guard: data */
 		background: rgba(255, 255, 255, 0.22);
 		position: relative;
 	}
@@ -523,7 +537,8 @@
 		position: absolute;
 		top: 0;
 		bottom: 0;
-		border-radius: 9px;
+		border-radius: var(--r-m);
+		/* style-guard: data */
 		background: linear-gradient(90deg, #8fd3ff, #ffd36b, #ff9a4d);
 	}
 
@@ -551,7 +566,9 @@
 		position: absolute;
 		inset: 0;
 		border-radius: 50%;
+		/* style-guard: data */
 		background: radial-gradient(circle at 40% 38%, #fffbe0, #ffe37a 55%, #ffc93c);
+		/* style-guard: data */
 		box-shadow: 0 0 46px 16px rgba(255, 214, 90, 0.5);
 	}
 	.rays {
@@ -562,6 +579,7 @@
 		animation: spin 70s linear infinite;
 	}
 	.rays path {
+		/* style-guard: data */
 		stroke: rgba(255, 236, 170, 0.55);
 		stroke-width: 1.6;
 	}
@@ -572,7 +590,9 @@
 		width: 40px;
 		height: 40px;
 		border-radius: 50%;
+		/* style-guard: data */
 		box-shadow: 10px 7px 0 0 #f3eed8;
+		/* style-guard: data */
 		filter: drop-shadow(0 0 10px rgba(243, 238, 216, 0.45));
 	}
 	.compact .moon {
@@ -588,6 +608,7 @@
 	.star {
 		position: absolute;
 		border-radius: 50%;
+		/* style-guard: data */
 		background: #fff;
 		animation: twinkle 3.4s ease-in-out infinite;
 	}
@@ -620,12 +641,15 @@
 		width: var(--s);
 		height: var(--s);
 		border-radius: 50%;
+		/* style-guard: data */
 		background: #fff;
+		/* style-guard: data */
 		box-shadow: 0 0 4px rgba(255, 255, 255, 0.8);
 	}
 	.flash {
 		position: absolute;
 		inset: 0;
+		/* style-guard: data */
 		background: #ebe6ff;
 		opacity: 0;
 		animation: flash 7s infinite;
@@ -637,9 +661,11 @@
 		width: 26px;
 		opacity: 0;
 		animation: bolt 7s infinite;
+		/* style-guard: data */
 		filter: drop-shadow(0 0 8px rgba(255, 240, 150, 0.9));
 	}
 	.bolt path {
+		/* style-guard: data */
 		fill: #fff6b3;
 		stroke: none;
 	}
@@ -647,6 +673,7 @@
 		position: absolute;
 		left: -40%;
 		width: 180%;
+		/* style-guard: data */
 		background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.45) 30%, rgba(255, 255, 255, 0.25) 60%, transparent);
 		filter: blur(8px);
 		animation: mist ease-in-out infinite alternate;

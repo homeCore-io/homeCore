@@ -61,7 +61,7 @@
 	}
 	button {
 		min-height: 44px;
-		border-radius: 8px;
+		border-radius: var(--r-m);
 		border: 1px solid color-mix(in srgb, var(--line) 80%, var(--ink) 8%);
 		background: var(--sheet, var(--surface));
 		color: var(--ink);

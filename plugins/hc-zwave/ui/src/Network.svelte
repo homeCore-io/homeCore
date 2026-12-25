@@ -88,6 +88,7 @@
 		gap: 8px;
 	}
 	.n {
+		/* style-guard: ok a display numeral */
 		font-size: 32px;
 		font-weight: 600;
 		line-height: 1.1;
@@ -101,7 +102,7 @@
 		color: var(--state-bad-ink);
 	}
 	.big {
-		font-size: 22px;
+		font-size: var(--text-section);
 		font-weight: 600;
 	}
 	.list {

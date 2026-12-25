@@ -152,7 +152,7 @@
 <div class="segs">
 	<section>
 		<div class="head">
-			<span class="label">The strip, LED 0 to {leds - 1}</span>
+			<span class="label hc-label">The strip, LED 0 to {leds - 1}</span>
 			<span class="num">{segs.length} of {max}</span>
 		</div>
 		<div class="map" bind:this={mapEl}>
@@ -228,7 +228,7 @@
 		<section class="card">
 			<div class="title-row">
 				<input
-					class="name"
+					class="name hc-input"
 					aria-label="Segment name"
 					value={s.name ?? ''}
 					placeholder={`Segment ${s.id}`}
@@ -236,7 +236,7 @@
 					onchange={(e) => one(s, { name: e.currentTarget.value })}
 				/>
 				<label class="check">
-					<input
+					<input class="hc-switch" role="switch"
 						type="checkbox"
 						checked={s.on}
 						{disabled}
@@ -247,7 +247,7 @@
 			</div>
 			<div class="grid2">
 				<label>
-					<span class="label"
+					<span class="label hc-label"
 						>Brightness · <span class="num">{Math.round(s.brightness_pct)}%</span></span
 					>
 					<input
@@ -261,7 +261,7 @@
 				</label>
 				{#if device.attributes.led_cct === true}
 					<label>
-						<span class="label"
+						<span class="label hc-label"
 							>White temperature · <span class="num">{s.color_temp} K</span></span
 						>
 						<input
@@ -278,13 +278,13 @@
 				{/if}
 			</div>
 			<div class="span">
-				<span class="label">Which LEDs</span>
+				<span class="label hc-label">Which LEDs</span>
 				<div class="grid5">
 					{#each [['From LED', 'start', s.start], ['To LED', 'stop', s.stop], ['Group', 'grouping', s.grouping], ['Skip', 'spacing', s.spacing], ['Shift', 'offset', s.offset]] as [label, key, v] (key)}
 						<label>
-							<span class="label">{label}</span>
+							<span class="label hc-label">{label}</span>
 							<input
-								class="n"
+								class="n hc-input"
 								type="number"
 								min="0"
 								value={key === 'stop' ? Number(v) - 1 : v}
@@ -308,7 +308,7 @@
 			<div class="flags">
 				{#each [['Run backwards', 'reverse', s.reverse], ['Mirror from the middle', 'mirror', s.mirror], ['Freeze the effect', 'freeze', s.freeze], ['Selected', 'selected', s.selected]] as [label, key, v] (key)}
 					<label class="check">
-						<input
+						<input class="hc-switch" role="switch"
 							type="checkbox"
 							checked={v as boolean}
 							{disabled}
@@ -319,8 +319,8 @@
 				{/each}
 			</div>
 			<label>
-				<span class="label">Blend with the segments below</span>
-				<select
+				<span class="label hc-label">Blend with the segments below</span>
+				<select class="hc-select"
 					value={s.blend_mode}
 					{disabled}
 					onchange={(e) => one(s, { blend_mode: Number(e.currentTarget.value) })}
@@ -336,7 +336,7 @@
 				{/if}
 				<form class="inline" onsubmit={(e) => (e.preventDefault(), split(s))}>
 					<input
-						class="n"
+						class="n hc-input"
 						type="number"
 						placeholder="at LED"
 						aria-label="Split at LED"
@@ -381,11 +381,6 @@
 		justify-content: space-between;
 		align-items: baseline;
 	}
-	.label {
-		font-size: 12px;
-		font-weight: 600;
-		color: var(--ink-muted);
-	}
 	.num {
 		font-family: var(--font-num);
 		font-size: 13px;
@@ -401,7 +396,7 @@
 	.map {
 		position: relative;
 		height: 40px;
-		border-radius: 8px;
+		border-radius: var(--r-m);
 		border: 1px solid var(--line);
 		background: var(--surface-2);
 		overflow: hidden;
@@ -432,7 +427,7 @@
 		top: 6px;
 		bottom: 6px;
 		width: 4px;
-		border-radius: 2px;
+		border-radius: var(--r-s);
 		background: var(--sheet);
 		box-shadow: 0 0 0 1px var(--ink-muted);
 	}
@@ -448,7 +443,7 @@
 		top: 2px;
 		left: 14px;
 		padding: 0 4px;
-		border-radius: 4px;
+		border-radius: var(--r-s);
 		background: var(--sheet);
 		color: var(--ink);
 		font-size: 11px;
@@ -484,7 +479,7 @@
 	.sw {
 		width: 34px;
 		height: 18px;
-		border-radius: 4px;
+		border-radius: var(--r-s);
 		flex: none;
 	}
 	.what {
@@ -500,10 +495,10 @@
 	.name {
 		flex: 1 1 200px;
 		font: inherit;
-		font-size: 18px;
+		font-size: var(--text-section);
 		font-weight: 700;
 		min-height: 40px;
-		border-radius: 9px;
+		border-radius: var(--r-m);
 		border: 1px solid var(--line);
 		background: var(--surface);
 		color: var(--ink);
@@ -524,12 +519,11 @@
 		flex-direction: column;
 		gap: 4px;
 	}
-	.n,
-	select {
+	.n {
 		font: inherit;
 		font-family: var(--font-num);
 		min-height: 38px;
-		border-radius: 9px;
+		border-radius: var(--r-m);
 		border: 1px solid var(--line);
 		background: var(--surface);
 		color: var(--ink);
@@ -544,6 +538,7 @@
 		accent-color: var(--track-on);
 	}
 	input.warm {
+		/* style-guard: data */
 		accent-color: #e0b070;
 	}
 	.flags {
@@ -556,11 +551,6 @@
 		align-items: center;
 		gap: 8px;
 		min-height: var(--target);
-	}
-	.check input {
-		width: 18px;
-		height: 18px;
-		accent-color: var(--accent);
 	}
 	.row-buttons {
 		display: flex;

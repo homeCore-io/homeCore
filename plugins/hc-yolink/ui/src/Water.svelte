@@ -158,12 +158,12 @@
 		flex-wrap: wrap;
 	}
 	.big {
-		font-size: 26px;
+		font-size: var(--text-title);
 		font-weight: 600;
 		line-height: 1.15;
 	}
 	.wet .big {
-		font-size: 22px;
+		font-size: var(--text-section);
 	}
 	.good {
 		color: var(--state-good-ink);

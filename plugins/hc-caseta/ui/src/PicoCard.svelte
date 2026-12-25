@@ -101,7 +101,7 @@
 	.key {
 		width: 22px;
 		height: 8px;
-		border-radius: 3px;
+		border-radius: var(--r-s);
 		background: var(--line);
 	}
 	.key.small {

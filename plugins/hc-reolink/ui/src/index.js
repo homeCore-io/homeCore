@@ -428,7 +428,7 @@ class CameraPanel extends Screen {
 						${a.stream_hd ? `<div class="q"><button class="hc-btn small sd" aria-pressed="${!this.hd}">SD</button><button class="hc-btn small hd" aria-pressed="${this.hd}">HD</button></div>` : ''}
 						${this.hasPtz ? `<div class="pad">
 							<span></span><button data-dir="up" aria-label="Up">▲</button><span></span>
-							<button data-dir="left" aria-label="Left">◀</button><span style="font-size:10px;color:rgb(255 255 255 / .8)">PTZ</span><button data-dir="right" aria-label="Right">▶</button>
+							<button data-dir="left" aria-label="Left">◀</button><span style="font-size: var(--text-label);color: white; opacity: 0.8">PTZ</span><button data-dir="right" aria-label="Right">▶</button>
 							<span></span><button data-dir="down" aria-label="Down">▼</button><span></span></div>` : ''}
 					</div>
 					<div class="hc-notice bad err" role="alert" hidden></div>

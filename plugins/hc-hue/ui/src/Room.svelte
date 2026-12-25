@@ -307,6 +307,7 @@
 		border: 1px solid var(--card-line);
 	}
 	.rainbow {
+		/* style-guard: data */
 		background: conic-gradient(#f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00);
 	}
 	.edit {

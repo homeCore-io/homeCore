@@ -110,6 +110,34 @@ pub async fn put_alert_rule(
     Json(rule).into_response()
 }
 
+/// `POST /alert-rules/try` — try a rule, saved or not, against the house as
+/// it is now. Raises nothing and saves nothing: one answer per device.
+pub async fn try_alert_rule(
+    State(s): State<AppState>,
+    _: AutomationsRead,
+    Json(mut rule): Json<AlertRule>,
+) -> impl IntoResponse {
+    // A draft has no name yet; the answer doesn't need one.
+    if rule.name.trim().is_empty() {
+        rule.name = "draft".into();
+    }
+    if let Err(msg) = rule.validate() {
+        return invalid(msg);
+    }
+    let devices = match s.store.list_devices().await {
+        Ok(d) => d,
+        Err(e) => return failed(e),
+    };
+    let devices = hc_core::alerts::try_rule(
+        &rule,
+        &devices,
+        chrono::Utc::now(),
+        hc_time::now_local().time(),
+    );
+    let would_raise = devices.iter().any(|d| d.outcome == "raises");
+    Json(json!({ "would_raise": would_raise, "devices": devices })).into_response()
+}
+
 /// What becomes of the automations a deleted rule started.
 #[derive(serde::Deserialize, Default)]
 pub struct DeleteRuleQuery {
@@ -476,6 +504,7 @@ pub async fn list_alert_kinds(State(s): State<AppState>, _: DevicesRead) -> impl
                     None => None,
                 },
                 "notify_by_default": k.notify_by_default,
+                "quiet": setting.and_then(|t| t.quiet).unwrap_or(false),
             }));
         }
     }
@@ -490,6 +519,9 @@ pub struct TopicSettingBody {
     enabled: Option<bool>,
     #[serde(default)]
     notify: Option<String>,
+    /// Listed, but not counted, not on Home and not sent.
+    #[serde(default)]
+    quiet: Option<bool>,
 }
 
 /// `PUT /alerts/kinds/{plugin_id}/{topic}` — on or off, and where it's sent.
@@ -504,6 +536,7 @@ pub async fn put_alert_kind(
         .map(|n| n.trim().to_string())
         .filter(|n| !n.is_empty());
     let setting = AlertTopicSetting {
+        quiet: body.quiet.filter(|q| *q),
         plugin_id,
         topic,
         enabled: body.enabled,

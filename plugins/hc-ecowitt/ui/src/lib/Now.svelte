@@ -34,7 +34,7 @@
 			</div>
 			<div class="temp"><b class="hc-num">{value(s, 'temperature')}</b><span>{deg}</span></div>
 			<div class="facts">
-				<span><span class="hc-label">Humidity</span> <b class="hc-num">{fmt(s.humidity, 0)}%</b></span>
+				<span><span class="hc-label">Humidity</span> <b class="hc-num">{fmt(s.humidity, 0, '%')}</b></span>
 				{#if num(s.feels_like) !== undefined}<span
 						><span class="hc-label">Feels like</span> <b class="hc-num">{value(s, 'feels_like')}{deg}</b></span
 					>{/if}
@@ -42,7 +42,7 @@
 						><span class="hc-label">Dew point</span> <b class="hc-num">{value(s, 'dewpoint')}{deg}</b></span
 					>{/if}
 				{#if num(s.vpd) !== undefined}<span
-						><span class="hc-label">VPD</span> <b class="hc-num">{fmt(s.vpd, 2)} kPa</b></span
+						><span class="hc-label">VPD</span> <b class="hc-num">{fmt(s.vpd, 2, ' kPa')}</b></span
 					>{/if}
 			</div>
 		</div></section>
@@ -67,13 +67,13 @@
 				{#if rain}<span class="hc-state tag {raining ? 'info' : 'good'}">{raining ? 'Raining' : 'Dry'}</span>{/if}
 			</div>
 			{#if rain}
-				<div class="temp small"><b class="hc-num">{n(r.rain_daily_mm, 'mm')}</b><span>{rainUnit} today</span></div>
+				<div class="temp small"><b class="hc-num">{n(r.rain_daily_mm, 'mm')}</b>{#if typeof r.rain_daily_mm === 'number'}<span>{rainUnit} today</span>{/if}</div>
 				<dl>
-					<dt>Now</dt><dd>{n(r.rain_rate_mm_hr, 'mm/h')} {u('mm/h')}</dd>
-					<dt>This storm</dt><dd>{n(r.rain_event_mm, 'mm')} {rainUnit}</dd>
-					<dt>Week</dt><dd>{n(r.rain_weekly_mm, 'mm')} {rainUnit}</dd>
-					<dt>Month</dt><dd>{n(r.rain_monthly_mm, 'mm')} {rainUnit}</dd>
-					<dt>Year</dt><dd>{n(r.rain_yearly_mm, 'mm')} {rainUnit}</dd>
+					<dt>Now</dt><dd>{n(r.rain_rate_mm_hr, 'mm/h', 1, ` ${u('mm/h')}`)}</dd>
+					<dt>This storm</dt><dd>{n(r.rain_event_mm, 'mm', 1, ` ${rainUnit}`)}</dd>
+					<dt>Week</dt><dd>{n(r.rain_weekly_mm, 'mm', 1, ` ${rainUnit}`)}</dd>
+					<dt>Month</dt><dd>{n(r.rain_monthly_mm, 'mm', 1, ` ${rainUnit}`)}</dd>
+					<dt>Year</dt><dd>{n(r.rain_yearly_mm, 'mm', 1, ` ${rainUnit}`)}</dd>
 				</dl>
 			{:else}
 				<span class="hc-small">No rain gauge.</span>
@@ -86,18 +86,18 @@
 				<dt>Pressure</dt>
 				<dd>{value(s, 'pressure', unitFor(s, 'pressure') === 'hPa' ? 0 : 2)} {unitFor(s, 'pressure')}{pressureTrend ? ` · ${pressureTrend}` : ''}</dd>
 				<dt>UV index</dt><dd>{fmt(s.uvi, 0)} {uvWords(s.uvi)}</dd>
-				<dt>Sunlight</dt><dd>{fmt(s.solar_radiation, 0)} W/m²</dd>
+				<dt>Sunlight</dt><dd>{fmt(s.solar_radiation, 0, ' W/m²')}</dd>
 				{#if lightning}
 					<dt>Lightning</dt>
 					<dd>
-						{fmt(lightning.attributes.strike_count, 0)} strikes{Number.isFinite(strikeAt)
-							? ` · last ${ago(new Date(strikeAt).toISOString())}, ${n(lightning.attributes.distance_km, 'km', 0)} ${u('km')}`
+						{fmt(lightning.attributes.strike_count, 0, ' strikes')}{Number.isFinite(strikeAt)
+							? ` · last ${ago(new Date(strikeAt).toISOString())}, ${n(lightning.attributes.distance_km, 'km', 0, ' ' + u('km'))}`
 							: ''}
 					</dd>
 				{/if}
 				{#if indoor}
 					<dt>Inside</dt>
-					<dd>{value(indoor.attributes, 'temperature')}{inDeg} · {fmt(indoor.attributes.humidity, 0)}%</dd>
+					<dd>{value(indoor.attributes, 'temperature')}{inDeg} · {fmt(indoor.attributes.humidity, 0, '%')}</dd>
 				{/if}
 			</dl>
 		</div></section>
@@ -130,6 +130,7 @@
 		line-height: 1;
 	}
 	.temp b {
+		/* style-guard: ok a display numeral */
 		font-size: 56px;
 		font-weight: 600;
 	}
@@ -139,6 +140,7 @@
 		margin-top: 6px;
 	}
 	.temp.small b {
+		/* style-guard: ok a display numeral */
 		font-size: 34px;
 	}
 	.temp.small span {

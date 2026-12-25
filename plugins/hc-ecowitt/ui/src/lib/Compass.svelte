@@ -7,7 +7,7 @@
 	const at = (deg) => `rotate(${num(deg) ?? 0} 50 50)`;
 </script>
 
-<figure class="compass" aria-label={`Wind from ${compass(dir)} at ${n(speed, unit)} ${u(unit)}, gusting ${n(gust, unit)}`}>
+<figure class="compass" aria-label={`Wind from ${compass(dir)} at ${n(speed, unit, 1, ' ' + u(unit))}, gusting ${n(gust, unit)}`}>
 	<svg viewBox="0 0 100 100" aria-hidden="true">
 		<circle cx="50" cy="50" r="44" class="ring" />
 		{#each Array.from({ length: 36 }, (_, i) => i * 10) as d (d)}
@@ -25,7 +25,7 @@
 		{/if}
 	</svg>
 	<figcaption>
-		<b class="hc-num">{n(speed, unit)}</b><span>{u(unit)}</span>
+		<b class="hc-num">{n(speed, unit)}</b>{#if typeof speed === 'number'}<span>{u(unit)}</span>{/if}
 		<small>{compass(dir)} · gust {n(gust, unit)}</small>
 	</figcaption>
 </figure>
@@ -51,7 +51,7 @@
 		stroke-width: 0.6;
 	}
 	.pt {
-		font-size: 8px;
+		font-size: var(--text-label);
 		font-weight: 700;
 		fill: var(--ink-muted);
 		text-anchor: middle;
@@ -74,7 +74,7 @@
 		line-height: 1.1;
 	}
 	b {
-		font-size: 26px;
+		font-size: var(--text-title);
 	}
 	span {
 		font-size: 12px;

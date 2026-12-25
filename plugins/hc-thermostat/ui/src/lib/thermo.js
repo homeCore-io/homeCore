@@ -73,17 +73,17 @@ const tidy = (v, places) => {
 	return Math.round(v * k) / k || 0;
 };
 
-/** A reading: "70.7°" (one place). Absent: "—". */
+/** A reading: "70.7°" (one place). Absent: "No reading". */
 export function tempText(c, units) {
 	const v = num(c);
-	if (v === undefined) return '—';
+	if (v === undefined) return 'No reading';
 	return `${tidy(isF(units) ? cToF(v) : v, 1)}°`;
 }
 
 /** A target: "68°" in °F (whole degrees), "20.5°" in °C (half degrees). */
 export function targetText(c, units) {
 	const v = num(c);
-	if (v === undefined) return '—';
+	if (v === undefined) return 'No reading';
 	return isF(units) ? `${Math.round(cToF(v))}°` : `${tidy(Math.round(v * 2) / 2, 1)}°`;
 }
 

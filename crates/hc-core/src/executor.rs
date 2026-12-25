@@ -2842,6 +2842,7 @@ mod alert_step_tests {
                 confirm: true,
             }),
             device_plugin_id: Some("plugin.wled".into()),
+            quiet: false,
         }
     }
 

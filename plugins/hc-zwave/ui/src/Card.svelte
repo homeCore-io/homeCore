@@ -139,7 +139,7 @@
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		border-radius: 12px;
+		border-radius: var(--radius-chip);
 		color: var(--state-bad-ink);
 		background: var(--state-bad-bg);
 	}

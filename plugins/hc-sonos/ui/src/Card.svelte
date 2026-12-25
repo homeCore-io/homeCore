@@ -160,7 +160,7 @@
 	.bar {
 		display: block;
 		height: 4px;
-		border-radius: 2px;
+		border-radius: var(--r-s);
 		background: color-mix(in srgb, var(--track-off) 45%, var(--surface));
 		overflow: hidden;
 		pointer-events: none;

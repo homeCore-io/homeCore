@@ -446,7 +446,7 @@
 		align-items: center;
 		justify-content: center;
 		aspect-ratio: 4 / 3;
-		border-radius: 8px;
+		border-radius: var(--r-m);
 		font-size: 12px;
 		font-weight: 700;
 		text-align: center;
@@ -474,7 +474,7 @@
 	.bar {
 		flex: 1;
 		height: 4px;
-		border-radius: 2px;
+		border-radius: var(--r-s);
 		background: color-mix(in srgb, var(--track-off) 45%, var(--surface));
 		overflow: hidden;
 	}
@@ -549,7 +549,7 @@
 		min-height: 44px;
 		min-width: 76px;
 		padding: 0 12px;
-		border-radius: 12px;
+		border-radius: var(--radius-chip);
 		border: 1px solid var(--line);
 		background: var(--surface);
 		color: var(--ink);

@@ -103,10 +103,10 @@ pub fn config_descriptor() -> serde_json::Value {
                 )
                 .field(
                     Field::host("api.host")
-                        .label("Bind address")
+                        .label("Who can reach it")
                         .default("0.0.0.0")
                         .help(
-                            "The address the API listens on. Speakers on the network \
+                            "The address this plugin answers on. Speakers on the network \
                              deliver their events here, so keep it reachable from the \
                              LAN. The control routes answer only this machine unless \
                              the setting below allows others.",

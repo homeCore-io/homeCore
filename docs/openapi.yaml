@@ -2,7 +2,7 @@ openapi: "3.1.0"
 
 info:
   title: homeCore API
-  version: "0.3.17"
+  version: "0.3.18"
   description: |
     homeCore home automation platform REST + WebSocket API.
     All endpoints are under `/api/v1/`.
@@ -202,6 +202,78 @@ paths:
           description: Ended
         "404":
           description: No such session of yours — always, for an API key
+
+  /auth/sessions/all:
+    get:
+      operationId: listAllSessions
+      summary: Where everyone is signed in
+      description: |
+        Every person's sessions, newest first: the record of
+        `GET /auth/sessions` with whose it is. Admin only. Since 0.3.18.
+      tags: [auth]
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Newest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [id, user_id, username, user_agent, last_active, expires_at]
+                  properties:
+                    id:
+                      type: string
+                      format: uuid
+                    user_id:
+                      type: string
+                      format: uuid
+                    username:
+                      type: string
+                    current:
+                      type: boolean
+                      description: This request's own session
+                    user_agent:
+                      type: string
+                    started_at:
+                      type: [string, "null"]
+                      format: date-time
+                    last_active:
+                      type: string
+                      format: date-time
+                    expires_at:
+                      type: string
+                      format: date-time
+        "403":
+          description: Not an admin
+
+  /auth/sessions/all/{id}:
+    delete:
+      operationId: endAnySession
+      summary: End anyone's session
+      description: |
+        An admin signs a browser or app out, whoever's it is: it can't
+        refresh again and its access tokens stop working at once. Audited
+        as `auth.session_ended`, with whose it was. Admin only. Since 0.3.18.
+      tags: [auth]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Ended
+        "403":
+          description: Not an admin
+        "404":
+          description: No such session
 
   /auth/sessions/end-all:
     post:
@@ -2672,6 +2744,12 @@ paths:
                 notify:
                   type: [string, "null"]
                   description: A notification channel, `all` for every one
+                quiet:
+                  type: [boolean, "null"]
+                  description: |
+                    `true` (since 0.3.18): its alerts are listed, but not
+                    counted, not on Home and not sent. `false` or left out:
+                    not quiet.
       responses:
         "200":
           description: The setting as saved
@@ -2689,6 +2767,8 @@ paths:
                     type: boolean
                   notify:
                     type: string
+                  quiet:
+                    type: boolean
 
   /alert-ignores:
     get:
@@ -2797,6 +2877,69 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AlertRule"
+        "400":
+          description: The rule isn't valid; `error` says why
+
+  /alert-rules/try:
+    post:
+      operationId: tryAlertRule
+      summary: Try an alert rule against the house as it is
+      description: |
+        Takes a rule, saved or not (an empty `name` is allowed), and says
+        what each of its devices would do now. Raises nothing, saves nothing
+        and sends nothing; a rule that is off is tried as if on. How long a
+        state has lasted is known for an equality rule; a reading above or
+        below a line counts from now. Needs `automations:read`. Since 0.3.18.
+      tags: [alerts]
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AlertRule"
+      responses:
+        "200":
+          description: What it found
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [would_raise, devices]
+                properties:
+                  would_raise:
+                    type: boolean
+                    description: At least one device would be an alert now.
+                  devices:
+                    type: array
+                    items:
+                      type: object
+                      required: [device_id, outcome]
+                      properties:
+                        device_id:
+                          type: string
+                        name:
+                          type: [string, "null"]
+                          description: Null when the house has no such device.
+                        outcome:
+                          type: string
+                          enum: [raises, waiting, outside, "no", missing]
+                          description: |
+                            `raises`: an alert now. `waiting`: the state
+                            counts but hasn't lasted `for_minutes`.
+                            `outside`: the state counts but the time of day
+                            or the mode rules it out. `no`: the state doesn't
+                            count. `missing`: no such device.
+                        value:
+                          description: The device's value for the rule's attribute.
+                        minutes_left:
+                          type: integer
+                          description: With `waiting`.
+                        why:
+                          type: string
+                          enum: [time, mode, time and mode]
+                          description: With `outside`.
         "400":
           description: The rule isn't valid; `error` says why
 
@@ -4839,6 +4982,51 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+
+  /automations/runs-per-day:
+    get:
+      operationId: getAutomationRunsPerDay
+      summary: Automation runs for each of the last days
+      description: |
+        Counted from the run history homeCore keeps (the newest 500 per
+        automation, so one that ran more than that in the window is
+        undercounted), by day in the house's time zone, oldest first and
+        today last. A run is an automation whose checks passed; `failed`
+        counts runs with a step that failed. Needs `automations:read`.
+        Since 0.3.18.
+      tags: [automations]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: days
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 60
+            default: 14
+      responses:
+        "200":
+          description: One entry per day
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [days]
+                properties:
+                  days:
+                    type: array
+                    items:
+                      type: object
+                      required: [day, total, failed]
+                      properties:
+                        day:
+                          type: string
+                          format: date
+                        total:
+                          type: integer
+                        failed:
+                          type: integer
 
   /automations/{id}/history:
     get:
@@ -11146,6 +11334,13 @@ components:
         device_plugin_id:
           type: string
           description: The plugin the alert's device belongs to, for every kind — what an `AlertFilter`'s `plugin_id` matches for homeCore's own kinds.
+        quiet:
+          type: boolean
+          description: |
+            A plugin's alert of a kind set to quiet (`PUT /alerts/kinds/…`,
+            since 0.3.18): listed, but a client leaves it out of its counts
+            and off Home, and homeCore never sends it to a channel. Omitted
+            when false.
         action:
           type: object
           required: [label, id]
@@ -11297,6 +11492,9 @@ components:
         severity:
           type: string
           enum: [info, warning, error]
+        quiet:
+          type: boolean
+          description: Listed, but not counted, not on Home and not sent (since 0.3.18).
         default_on:
           type: boolean
           description: Shown unless turned off (true), or only once turned on (false).
@@ -11397,6 +11595,17 @@ components:
           type: [integer, "null"]
           minimum: 1
           description: Only once the state has lasted this long.
+        mode:
+          type: [string, "null"]
+          example: core.mode_night
+          description: |
+            Only while this mode is on (since 0.3.18): the mode's device id.
+            Left out, the modes don't matter. A rule naming a mode that is
+            gone raises nothing.
+        mode_on:
+          type: boolean
+          default: true
+          description: With `mode` — `false` means only while the mode is off.
         severity:
           type: string
           enum: [warning, critical]

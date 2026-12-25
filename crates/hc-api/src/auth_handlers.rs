@@ -337,6 +337,110 @@ pub async fn end_session(
     StatusCode::NO_CONTENT.into_response()
 }
 
+/// `GET /api/v1/auth/sessions/all` — where everyone is signed in. Admin only.
+/// The same record as [`list_sessions`], with whose it is.
+pub async fn list_all_sessions(
+    State(s): State<AppState>,
+    AuthUser(claims): AuthUser,
+) -> impl IntoResponse {
+    if !claims.is_admin() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "admin role required" })),
+        )
+            .into_response();
+    }
+    let users = match s.store.list_users().await {
+        Ok(u) => u,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+    let now = chrono::Utc::now();
+    let mut out = Vec::new();
+    for user in &users {
+        let list = match s.store.list_refresh_by_user(user.id).await {
+            Ok(l) => l,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "error": format!("could not read {}'s sessions: {e}", user.username)
+                    })),
+                )
+                    .into_response()
+            }
+        };
+        for r in list.iter().filter(|r| r.is_usable(now)) {
+            out.push((
+                r.created_at,
+                json!({
+                    "id": r.id,
+                    "user_id": user.id,
+                    "username": user.username,
+                    "current": claims.sid == Some(r.session()),
+                    "user_agent": r.user_agent,
+                    "started_at": r.session_started,
+                    "last_active": r.created_at,
+                    "expires_at": r.expires_at,
+                }),
+            ));
+        }
+    }
+    out.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    Json(out.into_iter().map(|(_, v)| v).collect::<Vec<_>>()).into_response()
+}
+
+/// `DELETE /api/v1/auth/sessions/all/{id}` — an admin signs anyone's browser
+/// or app out, at once. Audited as `auth.session_ended`, naming whose it was.
+pub async fn end_any_session(
+    State(s): State<AppState>,
+    AuthUser(claims): AuthUser,
+    Path(id): Path<Uuid>,
+) -> impl IntoResponse {
+    if !claims.is_admin() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "admin role required" })),
+        )
+            .into_response();
+    }
+    let rec = match s.store.get_refresh_by_id(id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "no such session" })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+    if let Err(e) = s.store.revoke_refresh(id).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+    s.end_session(rec.session());
+    let mut e = audit::entry_from_claims(&claims, "auth.session_ended")
+        .with_target("session", id.to_string());
+    e.detail = json!({ "user_id": rec.user_id, "by_admin": true });
+    audit::emit(&s, e).await;
+    StatusCode::NO_CONTENT.into_response()
+}
+
 /// `POST /api/v1/auth/logout` — sign this browser or app out: its refresh
 /// token is retired and its session ended, so its access tokens stop working
 /// now. Needs no bearer — holding the refresh token is the proof — and says

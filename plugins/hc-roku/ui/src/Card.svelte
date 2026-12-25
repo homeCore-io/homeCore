@@ -222,7 +222,7 @@
 		align-items: center;
 		justify-content: center;
 		aspect-ratio: 4 / 3;
-		border-radius: 8px;
+		border-radius: var(--r-m);
 		background: var(--surface-2);
 		font-size: 11px;
 		font-weight: 600;
@@ -259,7 +259,7 @@
 	.bar {
 		flex: 1;
 		height: 4px;
-		border-radius: 2px;
+		border-radius: var(--r-s);
 		background: color-mix(in srgb, var(--track-off) 45%, var(--surface));
 		overflow: hidden;
 	}
@@ -299,7 +299,7 @@
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		font-size: 18px;
+		font-size: var(--text-section);
 	}
 	.compact .sq {
 		min-height: 40px;

@@ -106,7 +106,7 @@
 		<div class="item">
 			<div class="cols">
 				<label class="c"
-					><input
+					><input class="hc-switch" role="switch"
 						type="checkbox"
 						checked={t.en === 1}
 						disabled={busy}
@@ -115,9 +115,9 @@
 					></label
 				>
 				{#if isSun(t)}
-					<label class="f"
-						><span class="label">Minutes {t.min < 0 ? 'before' : 'after'}</span>
-						<input
+					<label class="f hc-field"
+						><span class="label hc-label">Minutes {t.min < 0 ? 'before' : 'after'}</span>
+						<input class="hc-input"
 							type="number"
 							min="-59"
 							max="59"
@@ -128,8 +128,8 @@
 						/></label
 					>
 				{:else}
-					<label class="f"
-						><span class="label">Time</span>
+					<label class="f hc-field"
+						><span class="label hc-label">Time</span>
 						{#if appPicker}
 							<hc-time-input
 								value={hhmm(t)}
@@ -139,7 +139,7 @@
 								onchange={(e: Event) => setTime(i, (e.currentTarget as HTMLInputElement).value)}
 							></hc-time-input>
 						{:else}
-							<input
+							<input class="hc-input"
 								type="time"
 								value={hhmm(t)}
 								disabled={busy}
@@ -148,9 +148,9 @@
 						{/if}</label
 					>
 				{/if}
-				<label class="f"
-					><span class="label">Preset</span>
-					<select
+				<label class="f hc-field"
+					><span class="label hc-label">Preset</span>
+					<select class="hc-select"
 						value={t.macro}
 						disabled={busy}
 						onchange={(e) => change(i, { macro: Number(e.currentTarget.value) })}
@@ -162,7 +162,7 @@
 			</div>
 			<div class="days" role="group" aria-label="Days">
 				{#each DAYS as d, n (d)}
-					<button
+					<button class="hc-btn small"
 						aria-pressed={dayOn(t, n)}
 						disabled={busy}
 						onclick={() => change(i, { dow: (t.dow ?? 127) ^ (1 << n) })}>{d}</button
@@ -173,9 +173,9 @@
 				{#each [['From', 'start', { mon: 1, day: 1 }], ['Until', 'end', { mon: 12, day: 31 }]] as const as [label, key, dflt] (key)}
 					{@const v = t[key] ?? dflt}
 					<div class="cols">
-						<label class="f"
-							><span class="label">{label}</span>
-							<select
+						<label class="f hc-field"
+							><span class="label hc-label">{label}</span>
+							<select class="hc-select"
 								value={v.mon}
 								disabled={busy}
 								onchange={(e) => change(i, { [key]: { ...v, mon: Number(e.currentTarget.value) } })}
@@ -183,9 +183,9 @@
 								{#each MONTHS as m, n (m)}<option value={n + 1}>{m}</option>{/each}
 							</select></label
 						>
-						<label class="f"
-							><span class="label">Day</span>
-							<input
+						<label class="f hc-field"
+							><span class="label hc-label">Day</span>
+							<input class="hc-input"
 								type="number"
 								min="1"
 								max="31"

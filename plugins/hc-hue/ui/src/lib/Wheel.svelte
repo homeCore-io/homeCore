@@ -107,6 +107,7 @@
 		border-radius: 50%;
 		touch-action: none;
 		cursor: crosshair;
+		/* style-guard: data */
 		background:
 			radial-gradient(circle, #fff 0%, rgba(255, 255, 255, 0) 70%),
 			conic-gradient(#ff0000, #ffff00, #00ff00, #00ffff, #0000ff, #ff00ff, #ff0000);
@@ -117,7 +118,9 @@
 		height: 26px;
 		margin: -13px 0 0 -13px;
 		border-radius: 50%;
+		/* style-guard: data */
 		border: 3px solid #fff;
+		/* style-guard: data */
 		box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
 		pointer-events: none;
 	}

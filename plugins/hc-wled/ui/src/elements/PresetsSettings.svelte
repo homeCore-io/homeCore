@@ -49,7 +49,7 @@
 <div class="settings">
 	<label class="hc-field"
 		><span class="hc-label">Title</span>
-		<input
+		<input class="hc-input"
 			value={draft.title ?? ''}
 			placeholder="Lights"
 			onchange={(e) => save({ title: e.currentTarget.value.trim() })}
@@ -59,7 +59,7 @@
 		<legend class="hc-label">Controllers</legend>
 		{#each all as d (d.device_id)}
 			<label class="check"
-				><input
+				><input class="hc-switch" role="switch"
 					type="checkbox"
 					checked={ids.includes(d.device_id)}
 					onchange={() => save({ device_ids: flip(ids, d.device_id) })}
@@ -128,6 +128,6 @@
 	.sw {
 		width: 18px;
 		height: 18px;
-		border-radius: 5px;
+		border-radius: var(--r-s);
 	}
 </style>

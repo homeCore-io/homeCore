@@ -115,6 +115,10 @@ pub struct Alert {
     /// and time rules' too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_plugin_id: Option<String>,
+    /// A plugin's alert of a kind the house set to quiet: listed with the
+    /// rest, but left out of counts, off Home, and never sent to a channel.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quiet: bool,
 }
 
 /// The button on a plugin's alert: one of the device's own actions, or one of
@@ -252,6 +256,10 @@ pub struct AlertTopicSetting {
     /// A notification channel (`all` for every one); None: shown, not sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify: Option<String>,
+    /// Quiet: its alerts are listed, but not counted, not on Home and not
+    /// sent. None: not quiet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet: Option<bool>,
 }
 
 /// Which alerts an automation means — for a trigger, a check, or a step that
@@ -394,6 +402,14 @@ pub struct AlertRule {
     /// Only once the state has lasted this many minutes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub for_minutes: Option<u32>,
+    /// Only while this mode is on (or off, see `mode_on`): the mode's device
+    /// id, `core.mode_night`. Left out: whatever the modes are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// With `mode`: `true` (the default) means while the mode is on, `false`
+    /// while it is off.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub mode_on: bool,
     #[serde(default = "warning")]
     pub severity: AlertSeverity,
     /// A notification channel to tell when one of its alerts is raised
@@ -497,6 +513,9 @@ impl AlertIgnore {
     }
 }
 
+fn is_yes(b: &bool) -> bool {
+    *b
+}
 fn yes() -> bool {
     true
 }
@@ -542,7 +561,21 @@ impl AlertRule {
         if self.notify.as_deref().is_some_and(|n| n.trim().is_empty()) {
             return Err("`notify` names a channel, or is left out".into());
         }
+        if self.mode.as_deref().is_some_and(|m| m.trim().is_empty()) {
+            return Err("`mode` names a mode's device, or is left out".into());
+        }
         Ok(())
+    }
+
+    /// Whether the rule's mode allows it now. `mode_is_on` is what the mode's
+    /// device says, None when there is no such device: a rule tied to a mode
+    /// that is gone raises nothing.
+    pub fn in_mode(&self, mode_is_on: Option<bool>) -> bool {
+        match (&self.mode, mode_is_on) {
+            (None, _) => true,
+            (Some(_), Some(on)) => on == self.mode_on,
+            (Some(_), None) => false,
+        }
     }
 
     /// Whether a device's value is the state that counts.
@@ -645,6 +678,8 @@ mod tests {
             after: after.map(Into::into),
             until: until.map(Into::into),
             for_minutes: None,
+            mode: None,
+            mode_on: true,
             severity: AlertSeverity::Warning,
             op: AlertOp::Eq,
             notify: None,
@@ -738,6 +773,7 @@ mod tests {
             key: None,
             action: None,
             device_plugin_id: None,
+            quiet: false,
         }
     }
 
@@ -841,6 +877,7 @@ mod tests {
     fn a_plugin_filter_means_its_devices_for_homecores_own_kinds_too() {
         let leak = |plugin: &str| Alert {
             device_plugin_id: Some(plugin.into()),
+            quiet: false,
             ..alert(AlertKind::Wet, "dishwasher", None)
         };
         let any_yolink_leak = AlertFilter {

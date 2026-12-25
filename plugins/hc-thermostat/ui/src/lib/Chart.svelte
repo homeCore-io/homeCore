@@ -92,7 +92,7 @@
 		overflow: hidden;
 	}
 	.chart.small {
-		border-radius: 8px;
+		border-radius: var(--r-m);
 	}
 	svg {
 		position: absolute;

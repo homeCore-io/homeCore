@@ -60,8 +60,8 @@
 		<span class="num">AudioReactive</span>
 	</div>
 	<div class="cols">
-		<label class="f"
-			><span class="label">Gain · <span class="num">{cfg.gain ?? 'not set'}</span></span>
+		<label class="f hc-field"
+			><span class="label hc-label">Gain · <span class="num">{cfg.gain ?? 'not set'}</span></span>
 			<input
 				type="range"
 				min="1"
@@ -71,8 +71,8 @@
 				onchange={(e) => put({ config: { gain: Number(e.currentTarget.value) } })}
 			/></label
 		>
-		<label class="f"
-			><span class="label">Ignore sound below · <span class="num">{cfg.squelch ?? 'not set'}</span></span>
+		<label class="f hc-field"
+			><span class="label hc-label">Ignore sound below · <span class="num">{cfg.squelch ?? 'not set'}</span></span>
 			<input
 				type="range"
 				min="0"
@@ -82,9 +82,9 @@
 				onchange={(e) => put({ config: { squelch: Number(e.currentTarget.value) } })}
 			/></label
 		>
-		<label class="f"
-			><span class="label">Adjust the gain by itself</span>
-			<select
+		<label class="f hc-field"
+			><span class="label hc-label">Adjust the gain by itself</span>
+			<select class="hc-select"
 				value={cfg.AGC ?? 0}
 				disabled={busy}
 				onchange={(e) => put({ config: { AGC: Number(e.currentTarget.value) } })}
@@ -95,9 +95,9 @@
 				<option value={3}>Yes, lazy</option>
 			</select></label
 		>
-		<label class="f"
-			><span class="label">Sound from other WLEDs</span>
-			<select
+		<label class="f hc-field"
+			><span class="label hc-label">Sound from other WLEDs</span>
+			<select class="hc-select"
 				value={audio.sync?.mode ?? 0}
 				disabled={busy}
 				onchange={(e) => put({ sync: { mode: Number(e.currentTarget.value) } })}
@@ -110,7 +110,7 @@
 	</div>
 	<div class="cols">
 		<label class="c"
-			><input
+			><input class="hc-switch" role="switch"
 				type="checkbox"
 				checked={dyn.limiter === true}
 				disabled={busy}
@@ -118,9 +118,9 @@
 			/>Smooth the levels</label
 		>
 		{#if dyn.limiter}
-			<label class="f"
-				><span class="label">Rise (ms)</span>
-				<input
+			<label class="f hc-field"
+				><span class="label hc-label">Rise (ms)</span>
+				<input class="hc-input"
 					type="number"
 					min="0"
 					max="5000"
@@ -129,9 +129,9 @@
 					onchange={(e) => put({ dynamics: { rise: Number(e.currentTarget.value) } })}
 				/></label
 			>
-			<label class="f"
-				><span class="label">Fall (ms)</span>
-				<input
+			<label class="f hc-field"
+				><span class="label hc-label">Fall (ms)</span>
+				<input class="hc-input"
 					type="number"
 					min="0"
 					max="5000"
@@ -144,9 +144,9 @@
 	</div>
 	<h4>Microphone <span class="num">· changes restart the controller</span></h4>
 	<div class="cols">
-		<label class="f"
-			><span class="label">Kind</span>
-			<select
+		<label class="f hc-field"
+			><span class="label hc-label">Kind</span>
+			<select class="hc-select"
 				value={mic.type ?? 0}
 				disabled={busy}
 				onchange={(e) => setMic({ type: Number(e.currentTarget.value) })}
@@ -155,9 +155,9 @@
 			</select></label
 		>
 		{#if (mic.type ?? 0) === 0}
-			<label class="f"
-				><span class="label">Pin</span>
-				<input
+			<label class="f hc-field"
+				><span class="label hc-label">Pin</span>
+				<input class="hc-input"
 					type="number"
 					min="-1"
 					max="48"
@@ -179,9 +179,9 @@
 		{:else}
 			{#each PIN_NAMES as name, n (name)}
 				{#if n < 3 || mic.type === 4 || mic.type === 6}
-					<label class="f"
-						><span class="label">{name}</span>
-						<input
+					<label class="f hc-field"
+						><span class="label hc-label">{name}</span>
+						<input class="hc-input"
 							type="number"
 							min="-1"
 							max="48"

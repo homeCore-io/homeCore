@@ -54,7 +54,7 @@
 			{#each chosen as p (p.id)}
 				<button class="preset" class:on={running(p.id)} disabled={!may} onclick={() => apply(p.id)}>
 					<span class="sw" style:background={presetCss(p)}></span>
-					<span class="label">{p.name}</span>
+					<span class="label hc-label">{p.name}</span>
 				</button>
 			{/each}
 			<button
@@ -97,7 +97,7 @@
 	}
 	.sw {
 		height: 14px;
-		border-radius: 4px;
+		border-radius: var(--r-s);
 	}
 	/* One column wide: slim rows, a swatch beside each name. */
 	.presets:not(.large) {

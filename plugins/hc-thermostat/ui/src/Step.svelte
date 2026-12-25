@@ -216,10 +216,10 @@
 	.said {
 		margin: 0;
 		padding: 12px 14px;
-		border-radius: 12px;
+		border-radius: var(--radius-chip);
 		background: var(--lit-bg);
 		color: var(--lit-ink, var(--ink));
-		font-size: 16px;
+		font-size: var(--text-row);
 		font-weight: 600;
 	}
 	.seg {
@@ -291,7 +291,7 @@
 		font-size: 12px;
 	}
 	code {
-		font-family: var(--font-num, monospace);
+		font-family: var(--font-num);
 		font-size: 13px;
 		padding: 10px 12px;
 		border-radius: 10px;

@@ -151,7 +151,7 @@
 		align-items: center;
 		gap: 10px;
 		min-height: 36px;
-		border-radius: 8px;
+		border-radius: var(--r-m);
 	}
 	li.over {
 		box-shadow: inset 0 2px 0 var(--accent);

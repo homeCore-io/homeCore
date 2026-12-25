@@ -126,6 +126,7 @@
 		flex: none;
 		width: 84px;
 		padding: 16px 10px;
+		/* style-guard: ok a drawn shape */
 		border-radius: 42px;
 		background: color-mix(in srgb, var(--bg) 60%, var(--surface));
 		border: 1px solid var(--line);
@@ -164,7 +165,7 @@
 		display: flex;
 		flex-direction: column;
 		border: 1px solid var(--line);
-		border-radius: 12px;
+		border-radius: var(--radius-chip);
 		overflow: hidden;
 		font-size: 14px;
 	}
@@ -180,7 +181,7 @@
 	}
 	.box {
 		border: 1px solid var(--line);
-		border-radius: 12px;
+		border-radius: var(--radius-chip);
 	}
 	.box .hc-quiet {
 		font-size: 14px;

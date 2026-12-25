@@ -8424,6 +8424,59 @@ pub async fn automation_history(
     (StatusCode::OK, Json(json!(history))).into_response()
 }
 
+/// How many days `GET /automations/runs-per-day` counts unless asked.
+const RUN_DAYS: i64 = 14;
+
+#[derive(serde::Deserialize, Default)]
+pub struct RunDaysQuery {
+    #[serde(default)]
+    days: Option<i64>,
+}
+
+/// `GET /api/v1/automations/runs-per-day[?days=14]` — automation runs for
+/// each of the last days, in the house's time zone, oldest first, today
+/// last: `total` and how many had a step that `failed`.
+pub async fn automation_runs_per_day(
+    State(s): State<AppState>,
+    _: AutomationsRead,
+    Query(q): Query<RunDaysQuery>,
+) -> impl IntoResponse {
+    let days = q.days.unwrap_or(RUN_DAYS).clamp(1, 60);
+    let tz = hc_time::configured_tz();
+    let today = hc_time::now_local().date_naive();
+    let first = today - chrono::Duration::days(days - 1);
+    // A day early in UTC covers any time zone's first local day.
+    let cutoff = (chrono::Utc::now() - chrono::Duration::days(days + 1)).to_rfc3339();
+    let runs = match s.store.rule_runs_since(cutoff).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(error = %e, "Could not count automation runs per day from the run history: {e}. The Automations page shows no chart until this reads");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let mut counts: std::collections::BTreeMap<chrono::NaiveDate, (u64, u64)> = (0..days)
+        .map(|i| (first + chrono::Duration::days(i), (0, 0)))
+        .collect();
+    for (at, failed) in runs {
+        let Ok(at) = chrono::DateTime::parse_from_rfc3339(&at) else {
+            continue;
+        };
+        if let Some(c) = counts.get_mut(&at.with_timezone(&tz).date_naive()) {
+            c.0 += 1;
+            c.1 += u64::from(failed);
+        }
+    }
+    let out: Vec<_> = counts
+        .into_iter()
+        .map(|(day, (total, failed))| json!({ "day": day.to_string(), "total": total, "failed": failed }))
+        .collect();
+    Json(json!({ "days": out })).into_response()
+}
+
 // ---------- Clone automation ----------
 
 /// `POST /api/v1/automations/{id}/clone`

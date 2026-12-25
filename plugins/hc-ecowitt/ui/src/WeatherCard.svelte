@@ -50,18 +50,18 @@
 		<div class="glance" class:narrow={form !== 'large'}>
 			<span class="temp"><b class="hc-num">{value(s, 'temperature')}</b><i>{deg}</i></span>
 			<dl>
-				<dt>Humidity</dt><dd>{fmt(s.humidity, 0)}%</dd>
+				<dt>Humidity</dt><dd>{fmt(s.humidity, 0, '%')}</dd>
 				<dt>Wind</dt>
 				<dd>
 					<span class="arrow" style:transform={`rotate(${(num(s.wind_direction) ?? 0) + 180}deg)`}>↑</span>
 					{value(s, 'wind_speed')} {unitFor(s, 'wind_speed')} {compass(s.wind_direction)}
 				</dd>
-				<dt>Rain</dt><dd>{n(r.rain_daily_mm, 'mm')} {u('mm')} today</dd>
+				<dt>Rain</dt><dd>{n(r.rain_daily_mm, 'mm', 1, ` ${u('mm')}`)} today</dd>
 				<dt>Pressure</dt><dd>{value(s, 'pressure', unitFor(s, 'pressure') === 'hPa' ? 0 : 2)} {unitFor(s, 'pressure')}{trend(pressure) ? ` · ${trend(pressure)}` : ''}</dd>
 				{#if indoor}<dt>Inside</dt><dd>{value(indoor.attributes, 'temperature')}{unitFor(indoor.attributes, 'temperature')}</dd>{/if}
 				{#if form === 'large'}
 					<dt>UV</dt><dd>{fmt(s.uvi, 0)} {uvWords(s.uvi)}</dd>
-					{#if lightning}<dt>Lightning</dt><dd>{fmt(lightning.attributes.strike_count, 0)} strikes today, nearest {n(lightning.attributes.distance_km, 'km', 0)} {u('km')}</dd>{/if}
+					{#if lightning}<dt>Lightning</dt><dd>{fmt(lightning.attributes.strike_count, 0, ' strikes today')}, nearest {n(lightning.attributes.distance_km, 'km', 0, ' ' + u('km'))}</dd>{/if}
 				{/if}
 			</dl>
 		</div>
@@ -108,6 +108,7 @@
 		line-height: 1;
 	}
 	.temp b {
+		/* style-guard: ok a display numeral */
 		font-size: 40px;
 		font-weight: 600;
 	}

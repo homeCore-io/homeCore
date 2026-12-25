@@ -388,7 +388,7 @@
 		height: 6px;
 		padding: 0;
 		border: none;
-		border-radius: 3px;
+		border-radius: var(--r-s);
 		background: color-mix(in srgb, var(--track-off) 45%, var(--surface));
 		overflow: hidden;
 		cursor: pointer;
@@ -435,7 +435,7 @@
 		position: absolute;
 		right: 7px;
 		bottom: 6px;
-		font-size: 9px;
+		font-size: var(--text-label);
 		font-weight: 700;
 	}
 	.main {
