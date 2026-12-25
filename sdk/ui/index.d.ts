@@ -313,6 +313,19 @@ export interface Host {
 	 * `hc-table`, `hc-tag` (+ `good`, `warn`, `bad`), `hc-dot` (+ the same);
 	 * for a card, `hc-tile` (+ `compact`, `lit`) with `hc-tile-name` and
 	 * `hc-tile-state` — the app's own card frame.
+	 *
+	 * The shared parts (the app after 0.1.117), which the app's own settings
+	 * pages are built from: `hc-btn` (+ `go`, `quiet`, `danger`, `small`,
+	 * `large`, `icon`), `hc-state` (+ `good`, `on`, `off`, `bad`, `info`,
+	 * `media`; with `tag` beside a title), `hc-panel` with `hc-panel-head`
+	 * and `hc-panel-body`, `hc-stats` of `hc-stat` (`hc-stat-value`),
+	 * `hc-notice` (`hc-notice-text`; + `bad`), `hc-list` of `hc-item`
+	 * (`hc-item-icon`, `hc-item-body`), `hc-toolbar`, `hc-chip` (+ `on`; a
+	 * count in `.n`), `hc-data` beside `hc-table` for the table's look,
+	 * `hc-kv` on a `<dl>`, `hc-empty`, `hc-switch` on a checkbox, `hc-tabs`
+	 * of `hc-tab`, and for words `hc-title`, `hc-section-title`,
+	 * `hc-eyebrow`, `hc-small`. Sizes, corners and state colors are the
+	 * custom properties `--text-*`, `--r-*` and `--state-*`.
 	 */
 	readonly theme: {
 		readonly sheet: CSSStyleSheet;
