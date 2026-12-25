@@ -98,9 +98,9 @@
 
 {#if dev}
 	<div class="panel" class:off={dev.available === false}>
-		<div class="seg" role="tablist" aria-label="Z-Wave">
+		<div class="hc-tabs" role="tablist" aria-label="Z-Wave">
 			{#each tabs as [id, name] (id)}
-				<button role="tab" class:on={tab === id} aria-selected={tab === id} onclick={() => (picked = id)}>{name}</button>
+				<button role="tab" class="hc-tab" class:on={tab === id} aria-selected={tab === id} onclick={() => (picked = id)}>{name}</button>
 			{/each}
 		</div>
 		{#if tab === 'lock'}
@@ -121,29 +121,6 @@
 	.panel {
 		display: flex;
 		flex-direction: column;
-		gap: 18px;
-	}
-	.seg {
-		display: flex;
-		gap: 6px;
-		padding: 4px;
-		border-radius: 12px;
-		background: var(--nav-on, var(--line));
-	}
-	.seg button {
-		flex: 1;
-		min-height: 40px;
-		border: none;
-		background: none;
-		border-radius: 9px;
-		font-weight: 600;
-		font-size: 14px;
-		color: var(--ink-muted);
-		padding: 0 4px;
-	}
-	.seg button.on {
-		background: var(--surface);
-		color: var(--ink);
-		box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+		gap: var(--space-4);
 	}
 </style>

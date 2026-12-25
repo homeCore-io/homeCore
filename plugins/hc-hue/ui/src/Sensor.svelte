@@ -124,194 +124,153 @@
 
 {#if dev}
 	<div class="panel">
-		<header class="titles">
-			<span class="hc-quiet"
-				>{[dev.room, battery !== undefined ? `battery ${Math.round(battery)} %${low ? ', replace soon' : ''}` : '', dev.available ? '' : 'not answering']
-					.filter(Boolean)
-					.join(' · ')}</span
-			>
-		</header>
-		{#if error}<p class="err" role="alert">{error}</p>{/if}
-
-		{#if kind === 'motion_sensor'}
-			<section class="hc-card">
-				<div class="tiles">
-					<div class="tile" class:now={a.motion === true}>
-						<span class="hc-label">Motion</span>
-						<b class="hc-num">{a.motion === true ? 'Now' : 'None'}</b>
-						<span class="hc-quiet">{a.motion === true ? 'right now' : motions.length ? `last ${ago(motions.at(-1).at, now)}` : 'none since midnight'}</span>
-					</div>
-					{#if temp}
-						<div class="tile">
-							<span class="hc-label">Temperature</span>
-							<b class="hc-num">{temp.n}°</b>
-							<span class="hc-quiet">{temp.unit}</span>
-						</div>
-					{/if}
-					{#if num(a.illuminance) !== undefined}
-						<div class="tile">
-							<span class="hc-label">Light level</span>
-							<b class="hc-num">{Math.round(num(a.illuminance))}</b>
-							<span class="hc-quiet">lux{num(a.illuminance) < 20 ? ' · dark' : num(a.illuminance) < 200 ? ' · dim' : ''}</span>
-						</div>
-					{/if}
-				</div>
-				<div class="hc-head"><span class="hc-label">Motion today</span><span class="hc-num">{times}</span></div>
-				<div class="day" aria-label={`Motion ${times} today`}>
-					{#each motions as m, i (i)}<span style:left={`${dayFraction(m.at) * 100}%`}></span>{/each}
-					<i style:left={`${dayFraction(now.toISOString()) * 100}%`}></i>
-				</div>
-				<div class="hc-head"><span class="hc-quiet">midnight</span><span class="hc-quiet">noon</span><span class="hc-quiet">now</span></div>
-			</section>
-
-			<section class="hc-card">
-				<h3>How it senses</h3>
-				{#if num(a.motion_sensitivity) !== undefined}
-					<div class="hc-head">
-						<span>Sensitivity</span>
-						<span class="hc-row"
-							>{#each sens as label, i (i)}<button class="hc-pill" class:go={a.motion_sensitivity === i} aria-pressed={a.motion_sensitivity === i} onclick={() => send({ motion_sensitivity: i })}>{label}</button>{/each}</span
-						>
-					</div>
-				{/if}
-				<div class="hc-head">
-					<span>Motion sensing</span>
-					<span class="hc-row">
-						<button class="hc-pill" class:go={a.enabled !== false} aria-pressed={a.enabled !== false} onclick={() => send({ enabled: true })}>On</button>
-						<button class="hc-pill" class:go={a.enabled === false} aria-pressed={a.enabled === false} onclick={() => send({ enabled: false })}>Paused</button>
-					</span>
-				</div>
-				<p class="hc-quiet">Pausing stops its motion, temperature and light level together, as the Hue app does.</p>
-			</section>
-		{:else if kind === 'button'}
-			<section class="hc-card">
-				<div class="hc-head"><h3>Its buttons</h3><span class="hc-quiet">{a.last_pressed_at ? `last pressed ${ago(a.last_pressed_at, now)}` : ''}</span></div>
-				<div class="buttons">
-					{#each buttons as b (b)}
-						<div class="btn" class:last={a.last_button === b}>
-							<b>{b}</b>
-							<span class="hc-quiet">{lastOf[b] ? `${lastOf[b].how} · ${ago(lastOf[b].at, now)}` : '—'}</span>
-						</div>
-					{/each}
-				</div>
-				<p class="hc-quiet">
-					Each button is told apart, so an automation can start on “{buttons[1] ?? 'a button'} held” rather than on any press.
-				</p>
-			</section>
-		{:else}
-			<section class="hc-card">
-				<div class="tiles">
-					<div class="tile" class:now={a.open === true}>
-						<span class="hc-label">Door</span>
-						<b>{a.open === true ? 'Open' : a.open === false ? 'Closed' : '—'}</b>
-						{#if a.tampered}<span class="hc-quiet">tampered with</span>{/if}
-					</div>
-				</div>
-			</section>
+		<div class="hc-toolbar">
+			{#if dev.room}<span class="hc-small">{dev.room}</span>{/if}
+			<span class="hc-state {dev.available ? 'good' : 'bad'}">{dev.available ? 'Answering' : 'Not answering'}</span>
+			{#if battery !== undefined}
+				<span class="hc-state {low ? 'bad' : ''}">Battery {Math.round(battery)}%{low ? ', replace soon' : ''}</span>
+			{/if}
+		</div>
+		{#if error}
+			<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>
+		{/if}
+		{#if low}
+			<div class="hc-notice bad">
+				<span class="hc-notice-text"
+					>Battery low{battery !== undefined ? ` (${Math.round(battery)}%)` : ''}. Hue switches take a CR2032 coin cell; motion sensors take two AAA.</span
+				>
+			</div>
 		{/if}
 
-		{#if low}
-			<section class="hc-card warn">
-				<h3>Battery low</h3>
-				<p>{battery !== undefined ? `${Math.round(battery)} %. ` : ''}Hue switches take a CR2032 coin cell; motion sensors take two AAA.</p>
+		{#if kind === 'motion_sensor'}
+			<div class="hc-stats">
+				<div class="hc-stat">
+					<span class="hc-eyebrow">Motion</span>
+					<span class="hc-stat-value">{a.motion === true ? 'Now' : 'None'}</span>
+					<span class="hc-small"
+						>{#if a.motion === true}<span class="hc-state on">Right now</span>{:else}{motions.length ? `Last ${ago(motions.at(-1).at, now)}` : 'None since midnight'}{/if}</span
+					>
+				</div>
+				{#if temp}
+					<div class="hc-stat">
+						<span class="hc-eyebrow">Temperature</span>
+						<span class="hc-stat-value hc-num">{temp.n}°</span>
+						<span class="hc-small">{temp.unit}</span>
+					</div>
+				{/if}
+				{#if num(a.illuminance) !== undefined}
+					<div class="hc-stat">
+						<span class="hc-eyebrow">Light level</span>
+						<span class="hc-stat-value hc-num">{Math.round(num(a.illuminance))}</span>
+						<span class="hc-small">lux{num(a.illuminance) < 20 ? ' · dark' : num(a.illuminance) < 200 ? ' · dim' : ''}</span>
+					</div>
+				{/if}
+			</div>
+
+			<section class="hc-panel">
+				<div class="hc-panel-head"><h3>Motion today</h3><span class="hc-small hc-num">{times}</span></div>
+				<div class="hc-panel-body">
+					<div class="hc-day">
+						<div class="hc-day-bar" role="img" aria-label={`Motion ${times} today`}>
+							{#each motions as m, i (i)}<span style:left={`${dayFraction(m.at) * 100}%`}></span>{/each}
+							<i style:left={`${dayFraction(now.toISOString()) * 100}%`}></i>
+						</div>
+						<div class="hc-day-ticks"><span>Midnight</span><span>Noon</span><span>Midnight</span></div>
+					</div>
+				</div>
 			</section>
+
+			<section class="hc-panel">
+				<div class="hc-panel-head"><h3>How it senses</h3></div>
+				<ul class="hc-list">
+					{#if num(a.motion_sensitivity) !== undefined}
+						<li class="hc-item">
+							<span class="hc-item-body">Sensitivity</span>
+							<span class="hc-seg" role="group" aria-label="Sensitivity"
+								>{#each sens as label, i (i)}<button aria-pressed={a.motion_sensitivity === i} onclick={() => send({ motion_sensitivity: i })}>{label}</button>{/each}</span
+							>
+						</li>
+					{/if}
+					<li class="hc-item">
+						<span class="hc-item-body"
+							>Motion sensing<span class="hc-small">Pausing stops its motion, temperature and light level together, as the Hue app does.</span></span
+						>
+						<span class="hc-seg" role="group" aria-label="Motion sensing">
+							<button aria-pressed={a.enabled !== false} onclick={() => send({ enabled: true })}>On</button>
+							<button aria-pressed={a.enabled === false} onclick={() => send({ enabled: false })}>Paused</button>
+						</span>
+					</li>
+				</ul>
+			</section>
+		{:else if kind === 'button'}
+			<section class="hc-panel">
+				<div class="hc-panel-head">
+					<h3>Its buttons</h3>
+					{#if a.last_pressed_at}<span class="hc-small">Last pressed {ago(a.last_pressed_at, now)}</span>{/if}
+				</div>
+				<div class="hc-panel-body stack">
+					<div class="buttons">
+						{#each buttons as b (b)}
+							<div class="btn" class:last={a.last_button === b}>
+								<b>{b}</b>
+								<span class="hc-small">{lastOf[b] ? `${lastOf[b].how} · ${ago(lastOf[b].at, now)}` : 'Not pressed yet'}</span>
+							</div>
+						{/each}
+					</div>
+					<p class="hc-small">
+						Each button is told apart, so an automation can start on “{buttons[1] ?? 'a button'} held” rather than on any press.
+					</p>
+				</div>
+			</section>
+		{:else}
+			<div class="hc-stats">
+				<div class="hc-stat" class:bad={!!a.tampered}>
+					<span class="hc-eyebrow">Door</span>
+					<span class="hc-stat-value">{a.open === true ? 'Open' : a.open === false ? 'Closed' : 'Not known yet'}</span>
+					{#if a.tampered}<span class="hc-small">Tampered with</span>{:else if a.open === true}<span class="hc-small"
+							><span class="hc-state on">Open now</span></span
+						>{/if}
+				</div>
+			</div>
 		{/if}
 	</div>
 {/if}
 
 <style>
-	.panel {
+	.panel,
+	.stack {
 		display: flex;
 		flex-direction: column;
-		gap: 16px;
+		gap: var(--space-4);
 	}
-	.titles {
-		display: flex;
-		flex-direction: column;
-		gap: 2px;
+	.stack {
+		gap: var(--space-3);
 	}
-	h2 {
-		margin: 0;
-		font-size: 22px;
+	.hc-item-body .hc-small {
+		display: block;
 	}
-	h3 {
-		margin: 0;
-		font-size: 16px;
-	}
-	.err {
-		margin: 0;
-		color: var(--alert);
-	}
-	.tiles {
-		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
-		gap: 10px;
-	}
-	.tile {
-		display: flex;
-		flex-direction: column;
-		gap: 4px;
-		padding: 12px;
-		border-radius: 12px;
-		border: 1px solid var(--card-line);
-	}
-	.tile b {
-		font-size: 30px;
-		font-weight: 500;
-		line-height: 1.1;
-	}
-	.tile.now {
-		background: var(--lit-bg);
-		border-color: var(--lit-card-line, var(--card-line));
-		color: var(--lit-ink, var(--ink));
-	}
-	.day {
-		position: relative;
-		height: 40px;
-		border-radius: 8px;
-		background: var(--bg);
-	}
-	.day span {
-		position: absolute;
-		top: 7px;
-		bottom: 7px;
+	/* A moment of motion is a mark, not a span of time. */
+	.hc-day-bar > span {
 		width: 4px;
 		margin-left: -2px;
-		border-radius: 2px;
-		background: var(--track-on, var(--accent));
-	}
-	.day i {
-		position: absolute;
-		top: 2px;
-		bottom: 2px;
-		width: 2px;
-		background: var(--ink-muted);
+		border: 0;
+		background: var(--state-on);
 	}
 	.buttons {
 		display: grid;
 		grid-template-columns: repeat(2, minmax(0, 1fr));
-		gap: 10px;
+		gap: var(--space-3);
 	}
 	.btn {
 		display: flex;
 		flex-direction: column;
-		gap: 3px;
-		padding: 12px;
-		border-radius: 12px;
+		gap: var(--space-1);
+		padding: var(--space-3);
+		border-radius: var(--r-m);
 		border: 1px solid var(--line);
 	}
 	.btn.last {
-		border-color: var(--accent);
-		box-shadow: inset 0 0 0 1px var(--accent);
-	}
-	.warn {
-		background: var(--alert-bg);
-		border-color: var(--alert-line);
-	}
-	.warn h3 {
-		color: var(--alert);
-	}
-	.warn p {
-		margin: 0;
+		border-color: var(--ink);
+		box-shadow: inset 0 0 0 1px var(--ink);
 	}
 </style>

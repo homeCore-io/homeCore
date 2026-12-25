@@ -181,97 +181,113 @@
 {#if light}
 	<div class="panel">
 		<!-- The app's panel above has its name, power, brightness and warmth. -->
-		<div class="hc-head intro">
-			<span class="hc-quiet">{[a.product_name, stateLine].filter(Boolean).join(' · ')}</span>
+		<div class="hc-toolbar">
+			<span class="hc-small grow">{[a.product_name, stateLine].filter(Boolean).join(' · ')}</span>
 			{#if a.supports_identify}
-				<button class="hc-pill" onclick={() => send({ action: 'identify' })}>Identify</button>
+				<button class="hc-btn small" onclick={() => send({ action: 'identify' })}>Identify</button>
 			{/if}
 		</div>
-		{#if error}<p class="err" role="alert">{error}</p>{/if}
+		{#if error}
+			<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>
+		{/if}
 
 		<div class="cols">
 			<div class="main">
 				{#if (canWhite && canColour) || points > 1 || canColour}
-					<section class="hc-card">
-						<div class="hc-head">
+					<section class="hc-panel">
+						<div class="hc-panel-head">
 							<h3>Light</h3>
 							{#if canColour}
-								<span class="seg" role="group" aria-label="Kind of light">
-									{#if canWhite}<button class:on={tab === 'white'} aria-pressed={tab === 'white'} onclick={() => (chosen = 'white')}>White</button>{/if}
-									<button class:on={tab === 'colour'} aria-pressed={tab === 'colour'} onclick={() => (chosen = 'colour')}>Colour</button>
-									{#if points > 1}<button class:on={tab === 'gradient'} aria-pressed={tab === 'gradient'} onclick={() => (chosen = 'gradient')}>Gradient</button>{/if}
+								<span class="hc-seg" role="group" aria-label="Kind of light">
+									{#if canWhite}<button aria-pressed={tab === 'white'} onclick={() => (chosen = 'white')}>White</button>{/if}
+									<button aria-pressed={tab === 'colour'} onclick={() => (chosen = 'colour')}>Color</button>
+									{#if points > 1}<button aria-pressed={tab === 'gradient'} onclick={() => (chosen = 'gradient')}>Gradient</button>{/if}
 								</span>
 							{/if}
 						</div>
-
-						{#if tab === 'white' && canWhite}
-							<span class="hc-quiet">From {kMin} K, warm, to {kMax} K, cool, or one of these:</span>
-							<span class="hc-row">
-								{#each whites as [label, k] (k)}
-									<button class="hc-pill" class:go={Math.abs(kelvin - k) < 150} aria-pressed={Math.abs(kelvin - k) < 150} onclick={() => white(Math.min(kMax, Math.max(kMin, k)))}
-										><span class="dot" style:background={kelvinToHex(k)}></span>{label}</button
-									>
-								{/each}
-							</span>
-						{:else if tab === 'colour'}
-							<div class="colour">
-								<Wheel value={colourNow} onpick={colour} />
-								<div class="swatches">
-									<span class="hc-label">From its room's scenes</span>
-									<span class="grid">
-										{#each [...new Set(scenes.flatMap((s) => s.attributes.palette ?? []))].slice(0, 12) as hex (hex)}
-											<button class="sw" style:background={hex} aria-label={`Colour ${colourName(hex)}`} onclick={() => colour(hex)}></button>
-										{/each}
-									</span>
+						<div class="hc-panel-body stack">
+							{#if tab === 'white' && canWhite}
+								<span class="hc-small">From {kMin} K, warm, to {kMax} K, cool, or one of these:</span>
+								<span class="hc-toolbar">
+									{#each whites as [label, k] (k)}
+										<button class="hc-chip" class:on={Math.abs(kelvin - k) < 150} aria-pressed={Math.abs(kelvin - k) < 150} onclick={() => white(Math.min(kMax, Math.max(kMin, k)))}
+											><span class="dot" style:background={kelvinToHex(k)}></span>{label}</button
+										>
+									{/each}
+								</span>
+							{:else if tab === 'colour'}
+								<div class="colour">
+									<Wheel value={colourNow} onpick={colour} />
+									<div class="swatches">
+										<span class="hc-eyebrow">From its room's scenes</span>
+										<span class="grid">
+											{#each [...new Set(scenes.flatMap((s) => s.attributes.palette ?? []))].slice(0, 12) as hex (hex)}
+												<button class="sw" style:background={hex} aria-label={`Color ${colourName(hex)}`} onclick={() => colour(hex)}></button>
+											{/each}
+										</span>
+									</div>
 								</div>
-							</div>
-						{:else if tab === 'gradient'}
-							<div class="strip" style:background={`linear-gradient(90deg, ${gradient.join(', ')})`}></div>
-							<span class="points">
-								{#each gradient as hex, i (i)}
-									<button class="point" class:on={point === i} aria-pressed={point === i} onclick={() => (point = i)}>
-										<span style:background={hex}></span>
-										<span class="hc-quiet">Point {i + 1}</span>
-									</button>
-								{/each}
-							</span>
-							<Wheel value={gradient[point]} onpick={gradientColour} />
-							<p class="hc-quiet">This lamp shows up to {points} colours along its length. Tap a point, then its colour.</p>
-						{/if}
+							{:else if tab === 'gradient'}
+								<div class="strip" style:background={`linear-gradient(90deg, ${gradient.join(', ')})`}></div>
+								<span class="points">
+									{#each gradient as hex, i (i)}
+										<button class="point" class:on={point === i} aria-pressed={point === i} onclick={() => (point = i)}>
+											<span style:background={hex}></span>
+											<span class="hc-small">Point {i + 1}</span>
+										</button>
+									{/each}
+								</span>
+								<Wheel value={gradient[point]} onpick={gradientColour} />
+								<p class="hc-small">This lamp shows up to {points} colors along its length. Tap a point, then its color.</p>
+							{/if}
+						</div>
 					</section>
 				{/if}
 
 				{#if effects.length}
-					<section class="hc-card">
-						<div class="hc-head"><h3>Effects</h3></div>
-						<span class="hc-row">
-							<button class="hc-pill" class:go={!running} aria-pressed={!running} onclick={() => send({ effect: 'no_effect' })}>None</button>
-							{#each effects as e (e)}
-								<button class="hc-pill" class:go={effect === e} aria-pressed={effect === e} onclick={() => send({ on: true, effect: e })}>{effectName(e)}</button>
-							{/each}
-						</span>
-						{#if running}
-							<div class="hc-head"><span class="hc-label">Speed</span><span class="hc-num">{speed}%</span></div>
-							<input type="range" min="0" max="100" value={speed} aria-label="Effect speed" oninput={(e) => setSpeed(+e.currentTarget.value)} />
-						{/if}
+					<section class="hc-panel">
+						<div class="hc-panel-head">
+							<h3>Effects</h3>
+							{#if running}<span class="hc-state on">{effectName(effect)}</span>{/if}
+						</div>
+						<div class="hc-panel-body stack">
+							<span class="hc-toolbar">
+								<button class="hc-chip" class:on={!running} aria-pressed={!running} onclick={() => send({ effect: 'no_effect' })}>None</button>
+								{#each effects as e (e)}
+									<button class="hc-chip" class:on={effect === e} aria-pressed={effect === e} onclick={() => send({ on: true, effect: e })}>{effectName(e)}</button>
+								{/each}
+							</span>
+							{#if running}
+								<label class="hc-field">
+									<span class="speed"><span class="hc-label">Speed</span><span class="hc-small hc-num">{speed}%</span></span>
+									<input type="range" min="0" max="100" value={speed} aria-label="Effect speed" oninput={(e) => setSpeed(+e.currentTarget.value)} />
+								</label>
+							{/if}
+						</div>
 					</section>
 				{/if}
 			</div>
 
 			<div class="side">
 				{#if scenes.length}
-					<section class="hc-card">
-						<div class="hc-head"><h3>{a.room_name ?? 'Its room'}'s scenes</h3></div>
-						<Scenes {hc} {scenes} onstart={() => (error = '')} onerror={sceneError(deviceId)} />
+					<section class="hc-panel">
+						<div class="hc-panel-head"><h3>{a.room_name ?? 'Its room'}'s scenes</h3></div>
+						<div class="hc-panel-body">
+							<Scenes {hc} {scenes} onstart={() => (error = '')} onerror={sceneError(deviceId)} />
+						</div>
 					</section>
 				{/if}
-				<section class="hc-card">
-					<h3>About it</h3>
-					<dl>
+				<section class="hc-panel">
+					<div class="hc-panel-head"><h3>About it</h3></div>
+					<dl class="hc-kv">
 						{#if a.product_name}<dt>Model</dt><dd>{a.product_name}{a.model_id ? ` · ${a.model_id}` : ''}</dd>{/if}
 						{#if bridge}<dt>Bridge</dt><dd>{hc.devices.label(bridge)}</dd>{/if}
-						<dt>Signal</dt><dd>{light.available ? 'Connected' : 'Not answering. Switched off at the wall?'}</dd>
-						{#if a.sw_version}<dt>Software</dt><dd>{a.sw_version}{update ? ` · ${update}` : ''}</dd>{/if}
+						<dt>Signal</dt>
+						<dd>
+							<span class="hc-state {light.available ? 'good' : 'bad'}">{light.available ? 'Connected' : 'Not answering'}</span>
+							{#if !light.available}<span class="hc-small">Switched off at the wall?</span>{/if}
+						</dd>
+						{#if a.sw_version}<dt>Software</dt><dd class="hc-num">{a.sw_version}{update ? ` · ${update}` : ''}</dd>{/if}
 					</dl>
 				</section>
 			</div>
@@ -283,44 +299,13 @@
 	.panel {
 		display: flex;
 		flex-direction: column;
-		gap: 16px;
+		gap: var(--space-4);
 		container-type: inline-size;
-	}
-	.who {
-		display: flex;
-		gap: 14px;
-		align-items: center;
-		min-width: 0;
-	}
-	.glow {
-		width: 56px;
-		height: 56px;
-		border-radius: 16px;
-		flex: none;
-		border: 1px solid var(--card-line);
-	}
-	.titles {
-		display: flex;
-		flex-direction: column;
-		gap: 2px;
-		min-width: 0;
-	}
-	h2 {
-		margin: 0;
-		font-size: 22px;
-	}
-	h3 {
-		margin: 0;
-		font-size: 16px;
-	}
-	.err {
-		margin: 0;
-		color: var(--alert);
 	}
 	.cols {
 		display: grid;
 		grid-template-columns: minmax(0, 1fr);
-		gap: 16px;
+		gap: var(--space-4);
 	}
 	@container (min-width: 760px) {
 		.cols {
@@ -329,40 +314,27 @@
 		}
 	}
 	.main,
-	.side {
+	.side,
+	.stack {
 		display: flex;
 		flex-direction: column;
-		gap: 16px;
+		gap: var(--space-4);
+		min-width: 0;
+	}
+	.stack {
+		gap: var(--space-3);
+	}
+	.grow {
+		flex: 1;
 		min-width: 0;
 	}
 	input[type='range'] {
 		width: 100%;
 	}
-	.track {
-		appearance: none;
-		height: 40px;
-		border-radius: 12px;
-		background: linear-gradient(90deg, #2a2620, var(--fill, #ffd8a3));
-		border: 1px solid var(--card-line);
-	}
-	.track::-webkit-slider-thumb {
-		appearance: none;
-		width: 30px;
-		height: 34px;
-		border-radius: 9px;
-		background: #fff;
-		box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
-	}
-	.track::-moz-range-thumb {
-		width: 30px;
-		height: 34px;
-		border-radius: 9px;
-		background: #fff;
-		border: none;
-		box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
-	}
-	.ends {
+	.speed {
+		display: flex;
 		justify-content: space-between;
+		align-items: baseline;
 	}
 	.dot {
 		width: 14px;
@@ -370,85 +342,56 @@
 		border-radius: 50%;
 		border: 1px solid var(--card-line);
 	}
-	.seg {
-		display: inline-flex;
-		padding: 3px;
-		gap: 3px;
-		border-radius: 11px;
-		background: var(--nav-on, var(--line));
-	}
-	.seg button {
-		border: none;
-		background: none;
-		padding: 7px 14px;
-		border-radius: 8px;
-		font-weight: 600;
-	}
-	.seg button.on {
-		background: var(--surface);
-		box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1);
-	}
 	.colour {
 		display: flex;
 		flex-wrap: wrap;
-		gap: 20px;
+		gap: var(--space-5, 20px);
 		align-items: center;
 	}
 	.swatches {
 		display: flex;
 		flex-direction: column;
-		gap: 8px;
+		gap: var(--space-2);
 		flex: 1;
 		min-width: 200px;
 	}
 	.grid {
 		display: grid;
 		grid-template-columns: repeat(6, minmax(0, 1fr));
-		gap: 8px;
+		gap: var(--space-2);
 	}
 	.sw {
-		height: 38px;
-		border-radius: 10px;
+		height: var(--control);
+		border-radius: var(--r-m);
 		border: 1px solid var(--card-line);
+		cursor: pointer;
 	}
 	.strip {
 		height: 52px;
-		border-radius: 12px;
+		border-radius: var(--r-m);
 	}
 	.points {
 		display: grid;
 		grid-template-columns: repeat(auto-fit, minmax(90px, 1fr));
-		gap: 8px;
+		gap: var(--space-2);
 	}
 	.point {
 		display: flex;
 		flex-direction: column;
 		gap: 6px;
-		padding: 8px;
-		border-radius: 12px;
-		border: 1px solid var(--card-line);
+		padding: var(--space-2);
+		border-radius: var(--r-m);
+		border: 1px solid var(--line);
 		background: var(--surface);
 		text-align: left;
+		cursor: pointer;
 	}
 	.point.on {
-		border-color: var(--accent);
-		box-shadow: inset 0 0 0 1px var(--accent);
+		border-color: var(--ink);
+		box-shadow: inset 0 0 0 1px var(--ink);
 	}
 	.point span:first-child {
 		height: 28px;
-		border-radius: 8px;
-	}
-	dl {
-		display: grid;
-		grid-template-columns: auto minmax(0, 1fr);
-		gap: 6px 14px;
-		margin: 0;
-		font-size: 14px;
-	}
-	dt {
-		color: var(--ink-muted);
-	}
-	dd {
-		margin: 0;
+		border-radius: var(--r-s);
 	}
 </style>

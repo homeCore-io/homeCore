@@ -1,8 +1,8 @@
 <svelte:options customElement={{ tag: 'hc-hue-page', props: { host: { type: 'Object' } } }} />
 
-<!-- Hue's plugin page: its bridges and adding one, its rooms and zones (and
-     which are devices of their own), what needs a look, and its main
-     settings. -->
+<!-- Hue's plugin page, inside the frame the app draws (title, state, version,
+     tabs): the figures, its bridges and adding one, its rooms and zones (and
+     which are devices of their own), what needs a look, and upkeep. -->
 <script>
 	import Pair from './lib/Pair.svelte';
 	import { adopt, batteryLow, configuredBridge, num, refreshProblem, roomsRead, roomSwitch, runStreaming } from './lib/hue.js';
@@ -205,10 +205,13 @@
 			.filter((d) => d.device_type !== 'bridge' && d.device_type !== 'scene')
 			.flatMap((d) => {
 				const out = [];
-				if (!d.available && d.device_type === 'light') out.push({ d, why: 'not answering. Switched off at the wall?' });
+				if (!d.available && d.device_type === 'light')
+					out.push({ d, tone: 'bad', word: 'Not answering', why: 'Switched off at the wall?' });
 				const bat = num(d.attributes.battery_pct);
-				if (batteryLow(d, alerts)) out.push({ d, why: bat === undefined ? 'battery low' : `battery ${Math.round(bat)} %` });
-				if (d.attributes.update_state === 'ready_to_install') out.push({ d, why: 'an update is ready in the Hue app' });
+				if (batteryLow(d, alerts))
+					out.push({ d, tone: 'bad', word: 'Battery low', why: bat === undefined ? 'Its battery needs changing' : `Battery at ${Math.round(bat)}%` });
+				if (d.attributes.update_state === 'ready_to_install')
+					out.push({ d, tone: 'info', word: 'Update ready', why: 'Install it from the Hue app' });
 				return out;
 			})
 	);
@@ -216,25 +219,78 @@
 		!b.available || b.attributes.online === false
 			? { tone: 'bad', word: 'Not answering' }
 			: b.attributes.integration_state === 'auth_required'
-				? { tone: 'warn', word: 'Needs pairing' }
+				? { tone: 'info', word: 'Needs pairing' }
 				: b.attributes.live
 					? { tone: 'good', word: 'Live' }
-					: { tone: 'warn', word: `Checked every ${hue.resync_interval_secs ?? 60} s` };
+					: { tone: 'info', word: `Checked every ${hue.resync_interval_secs ?? 60} s` };
+	const model = (b) =>
+		b.attributes.model_id === 'BSB002' ? 'Bridge v2' : b.attributes.model_id === 'BSB003' ? 'Bridge Pro' : (b.attributes.model_id ?? 'Bridge');
+	const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+	// What a bridge has, leaving out a figure it has not counted yet.
+	const has = (b) =>
+		[
+			[num(b.attributes.light_count), 'light'],
+			[num(b.attributes.sensor_count), 'sensor'],
+			[num(b.attributes.scene_count), 'scene']
+		]
+			.filter(([n]) => n !== undefined)
+			.map(([n, w]) => plural(n, w))
+			.join(' · ');
+
+	// homeCore's other alerts on Hue's devices (an alert rule, a plugin
+	// alert), which the lines above do not already say.
+	const others = $derived((alerts ?? []).filter((x) => !['low_battery', 'offline'].includes(x.kind) && !x.acknowledged));
+
+	// The figures the page opens with, each with what is wrong under it.
+	const silentBridges = $derived(bridges.filter((b) => conn(b).tone === 'bad').length);
+	const silentLights = $derived(devices.filter((d) => d.device_type === 'light' && !d.available).length);
+	const lowBatteries = $derived(
+		devices.filter((d) => d.device_type !== 'bridge' && d.device_type !== 'scene' && batteryLow(d, alerts)).length
+	);
+	const sceneRooms = $derived(rooms.filter((r) => r.scenes > 0).length);
+	const stats = $derived([
+		{
+			label: 'Bridges',
+			value: bridges.length,
+			bad: silentBridges > 0,
+			note: !bridges.length
+				? 'None added yet'
+				: silentBridges
+					? `${silentBridges} not answering`
+					: bridges.every((b) => b.attributes.live)
+						? 'Live'
+						: 'Answering'
+		},
+		{
+			label: 'Lights',
+			value: count('light'),
+			bad: silentLights > 0,
+			note: silentLights ? `${silentLights} not answering` : count('light') ? 'All answering' : 'None yet'
+		},
+		{
+			label: 'Sensors and switches',
+			value: sensors,
+			bad: lowBatteries > 0,
+			note: lowBatteries ? `${plural(lowBatteries, 'battery', 'batteries')} low` : 'No battery is low'
+		},
+		{ label: 'Scenes', value: count('scene'), bad: false, note: sceneRooms ? `In ${plural(sceneRooms, 'room')}` : 'From the Hue app' }
+	]);
 </script>
 
 <div class="page">
-	<header class="hc-head top">
-		<span class="hc-quiet hc-num"
-			>{bridges.length} bridge{bridges.length === 1 ? '' : 's'} · {count('light')} lights · {sensors} sensors and switches · {count('scene')} scenes</span
-		>
-		{#if admin}
-			<span class="hc-row">
-				<button class="hc-pill go" onclick={() => (adding = !adding)}>{adding ? 'Close' : 'Add a bridge'}</button>
-				<button class="hc-pill" onclick={refresh} disabled={refreshing}>{refreshing ? 'Refreshing…' : 'Refresh everything'}</button>
-			</span>
-		{/if}
-	</header>
-	{#if error}<p class="err" role="alert">{error}</p>{/if}
+	{#if error}
+		<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>
+	{/if}
+
+	<div class="hc-stats">
+		{#each stats as s (s.label)}
+			<div class="hc-stat" class:bad={s.bad}>
+				<span class="hc-eyebrow">{s.label}</span>
+				<span class="hc-stat-value hc-num">{s.value}</span>
+				<span class="hc-small">{s.note}</span>
+			</div>
+		{/each}
+	</div>
 
 	{#if adding}
 		<Pair {hc} ondone={() => {
@@ -243,160 +299,203 @@
 		}} />
 	{/if}
 
-	<section class="hc-card">
-		<div class="hc-head"><h2>Bridges</h2><span class="hc-quiet">live = changes arrive the moment they happen</span></div>
-		{#if bridges.length}
-			<div class="scroll">
-				<table class="hc-table">
-					<thead><tr><th>Bridge</th><th>Address</th><th>Connection</th><th>Has</th><th></th></tr></thead>
-					<tbody>
-						{#each bridges as b (b.device_id)}
-							{@const c = conn(b)}
-							<tr>
-								<td
-									><b>{hc.devices.label(b)}</b><br /><span class="hc-quiet hc-num"
-										>{b.attributes.model_id === 'BSB002' ? 'Bridge v2' : b.attributes.model_id === 'BSB003' ? 'Bridge Pro' : (b.attributes.model_id ?? 'Bridge')} · {b.attributes.bridge_id}</span
-									></td
-								>
-								<td>
-									{#if admin}
-										<form
-											class="addr"
-											onsubmit={(e) => {
-												e.preventDefault();
-												const v = new FormData(e.currentTarget).get('host');
-												void move(b, String(v ?? ''));
-											}}
-										>
-											<input name="host" value={b.attributes.host} aria-label={`Address of ${hc.devices.label(b)}`} />
-											{#if moving === b.device_id}<span class="hc-quiet">Checking…</span>{:else}<button class="hc-pill" type="submit">Save</button>{/if}
-										</form>
-									{:else}<span class="hc-num">{b.attributes.host}</span>{/if}
-								</td>
-								<td><span class="hc-dot {c.tone}"></span> {c.word}</td>
-								<td class="hc-quiet hc-num"
-									>{num(b.attributes.light_count) ?? '—'} lights · {num(b.attributes.sensor_count) ?? '—'} sensors · {num(b.attributes.scene_count) ?? '—'} scenes{b.attributes
-										.update_state === 'ready_to_install'
-										? ' · update waiting in the Hue app'
-										: ''}</td
-								>
-								<td class="actions">
-									<button class="hc-pill" disabled={!!refreshingBridges[b.device_id]} onclick={() => refreshBridge(b)}
-										>{refreshingBridges[b.device_id] ? 'Refreshing…' : 'Refresh'}</button
-									>
-									{#if admin}<button class="hc-pill danger" disabled={!!removing[b.device_id]} onclick={() => remove(b)}
-										>{removing[b.device_id] ? 'Removing…' : 'Remove'}</button
-									>{/if}
-								</td>
-							</tr>
-							{#if bridgeErrors[b.device_id]}
-								<tr><td colspan="5"><p class="err" role="alert">{bridgeErrors[b.device_id]}</p></td></tr>
-							{/if}
-						{/each}
-					</tbody>
-				</table>
+	<section class="hc-panel">
+		<div class="hc-panel-head">
+			<div>
+				<h2>Bridges</h2>
+				<p class="hc-small">Live means changes arrive the moment they happen</p>
 			</div>
+			{#if admin}
+				<button class="hc-btn" class:go={!adding} onclick={() => (adding = !adding)}>{adding ? 'Close' : 'Add a bridge'}</button>
+			{/if}
+		</div>
+		{#if bridges.length}
+			<table class="hc-table hc-data">
+				<thead><tr><th>Bridge</th><th>Address</th><th>Connection</th><th>Has</th><th></th></tr></thead>
+				<tbody>
+					{#each bridges as b (b.device_id)}
+						{@const c = conn(b)}
+						<tr>
+							<td
+								><span class="name">{hc.devices.label(b)}</span><span class="hc-small hc-num">{model(b)} · {b.attributes.bridge_id}</span></td
+							>
+							<td>
+								{#if admin}
+									<form
+										class="addr"
+										onsubmit={(e) => {
+											e.preventDefault();
+											const v = new FormData(e.currentTarget).get('host');
+											void move(b, String(v ?? ''));
+										}}
+									>
+										<input class="hc-input hc-num" name="host" value={b.attributes.host} aria-label={`Address of ${hc.devices.label(b)}`} />
+										{#if moving === b.device_id}<span class="hc-small">Checking</span>{:else}<button class="hc-btn small" type="submit">Save</button>{/if}
+									</form>
+								{:else}<span class="hc-num">{b.attributes.host}</span>{/if}
+							</td>
+							<td><span class="hc-state {c.tone}">{c.word}</span></td>
+							<td
+								>{has(b) || 'Not counted yet'}{#if b.attributes.update_state === 'ready_to_install'}<span class="hc-small"
+										>An update is waiting in the Hue app</span
+									>{/if}</td
+							>
+							<td class="end">
+								<button class="hc-btn small" disabled={!!refreshingBridges[b.device_id]} onclick={() => refreshBridge(b)}
+									>{refreshingBridges[b.device_id] ? 'Refreshing' : 'Refresh'}</button
+								>
+							</td>
+						</tr>
+						{#if bridgeErrors[b.device_id]}
+							<tr
+								><td colspan="5"
+									><div class="hc-notice bad" role="alert"><span class="hc-notice-text">{bridgeErrors[b.device_id]}</span></div></td
+								></tr
+							>
+						{/if}
+					{/each}
+				</tbody>
+			</table>
 		{:else}
-			<p class="hc-quiet">No bridge yet. Add one: homeCore looks for it on the network, and you press its button.</p>
+			<div class="hc-empty">
+				<strong>No bridge yet</strong>
+				<span>Add one: homeCore looks for it on the network, and you press its button.</span>
+			</div>
 		{/if}
 	</section>
 
 	<div class="cols">
-		<section class="hc-card">
-			<div class="hc-head"><h2>Rooms and zones</h2><span class="hc-quiet">as set up in the Hue app</span></div>
-			<p class="hc-quiet">
-				Each room or zone can be a device of its own in homeCore: one switch and one dimmer for all its lights, a card, and its
-				scenes in automations. Changing it restarts the plugin.
+		<section class="hc-panel">
+			<div class="hc-panel-head">
+				<h2>Rooms and zones</h2>
+				<span class="hc-small">As set up in the Hue app</span>
+			</div>
+			<p class="hc-small lede">
+				A room or zone can be a homeCore device of its own: one switch and one dimmer for all its lights, a card, and its scenes
+				in automations. Changing this restarts the plugin.
 			</p>
-			<table class="hc-table">
-				<thead><tr><th>Room or zone</th><th>Lights · scenes</th><th>As a device</th></tr></thead>
-				<tbody>
-					{#each rooms as r (r.id)}
-						<tr>
-							<td
-								>{#if published(r)}<button class="link" onclick={() => hc.ui.openDevice(r.device_id)}>{r.name}</button>{:else}{r.name}{/if}
-								{#if r.kind === 'zone'}<span class="hc-quiet">zone</span>{/if}
-								{#if bridges.length > 1}<span class="hc-quiet">· {bridgeLabel(r)}</span>{/if}
-							</td>
-							<td class="hc-num">{r.lights} · {r.scenes}</td>
-							<td>
-								<button
-									class="tog"
-									class:off={!published(r)}
-									role="switch"
-									aria-checked={published(r)}
-									aria-label={`${r.name} as a device`}
-									disabled={!admin || saving !== '' || !config}
-									onclick={() => toggleRoom(r)}
-								></button>
-							</td>
-						</tr>
-					{/each}
-				</tbody>
-			</table>
+			{#if saving}<p class="hc-small lede" role="status">Saving, and restarting the plugin</p>{/if}
+			{#if rooms.length}
+				<table class="hc-table hc-data">
+					<thead><tr><th>Room or zone</th><th class="end">Lights</th><th class="end">Scenes</th><th class="end">As a device</th></tr></thead>
+					<tbody>
+						{#each rooms as r (r.id)}
+							<tr>
+								<td
+									>{#if published(r)}<button class="link" onclick={() => hc.ui.openDevice(r.device_id)}>{r.name}</button>{:else}<span
+											class="name">{r.name}</span
+										>{/if}
+									{#if r.kind === 'zone' || bridges.length > 1}
+										<span class="hc-small">{[r.kind === 'zone' ? 'Zone' : '', bridges.length > 1 ? bridgeLabel(r) : ''].filter(Boolean).join(' · ')}</span>
+									{/if}
+								</td>
+								<td class="end hc-num">{r.lights}</td>
+								<td class="end hc-num">{r.scenes}</td>
+								<td class="end">
+									<input
+										type="checkbox"
+										role="switch"
+										class="hc-switch"
+										checked={published(r)}
+										aria-label={`${r.name} as a device`}
+										disabled={!admin || saving !== '' || !config}
+										onchange={(e) => {
+											// The switch shows what the plugin says, not the click.
+											e.currentTarget.checked = published(r);
+											toggleRoom(r);
+										}}
+									/>
+								</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			{:else}
+				<div class="hc-empty">
+					<strong>No rooms yet</strong>
+					<span>Rooms and zones made in the Hue app show here once a bridge is added.</span>
+				</div>
+			{/if}
 		</section>
 
 		<div class="side">
-			<section class="hc-card">
-				<h2>Needs a look</h2>
-				{#each attention as x (`${x.d.device_id}:${x.why}`)}
-					<button class="warn" onclick={() => hc.ui.openDevice(x.d.device_id)}
-						><span class="hc-dot bad"></span><span><b>{hc.devices.label(x.d)}</b>: {x.why}</span></button
-					>
+			<section class="hc-panel">
+				<div class="hc-panel-head"><h2>Needs a look</h2></div>
+				{#if attention.length || others.length}
+					<ul class="hc-list">
+						{#each attention as x (`${x.d.device_id}:${x.word}`)}
+							<li class="hc-item">
+								<span class="hc-item-body"
+									><button class="link" onclick={() => hc.ui.openDevice(x.d.device_id)}>{hc.devices.label(x.d)}</button><span
+										class="hc-small">{x.why}</span
+									></span
+								>
+								<span class="hc-state {x.tone}">{x.word}</span>
+							</li>
+						{/each}
+						{#each others as x (x.id)}
+							<li class="hc-item">
+								<span class="hc-item-body"
+									><button class="link" onclick={() => hc.ui.openDevice(x.device_id)}>{x.message}</button></span
+								>
+								<span class="hc-state {x.severity === 'info' ? 'info' : 'bad'}">{x.severity === 'info' ? 'Note' : 'Alert'}</span>
+							</li>
+						{/each}
+					</ul>
 				{:else}
-					<p class="hc-quiet">Nothing. Every light answers, and no battery is low.</p>
-				{/each}
-				<p class="hc-quiet">Settings › Alerts can send these to you.</p>
+					<ul class="hc-list">
+						<li class="hc-item">
+							<span class="hc-item-body">Nothing<span class="hc-small">Every light answers, and no battery is low.</span></span>
+							<span class="hc-state good">Good</span>
+						</li>
+					</ul>
+				{/if}
 			</section>
-			<section class="hc-card">
-				<h2>Alerts it can raise</h2>
-				<dl>
-					<dt>Bridge not answering</dt><dd>error</dd>
-					<dt>Light not answering</dt><dd>warning</dd>
-					<dt>Software update waiting</dt><dd>information · off until wanted</dd>
-				</dl>
-				<p class="hc-quiet">A low battery is homeCore's own alert, for every device that has one.</p>
+			<section class="hc-panel">
+				<div class="hc-panel-head">
+					<h2>Alerts it can raise</h2>
+					<button class="link" onclick={() => hc.ui.navigate('/settings/alerts')}>Alert settings</button>
+				</div>
+				<ul class="hc-list">
+					<li class="hc-item"><span class="hc-item-body">Bridge not answering</span><span class="hc-state tag bad">Error</span></li>
+					<li class="hc-item"><span class="hc-item-body">Light not answering</span><span class="hc-state tag on">Warning</span></li>
+					<li class="hc-item"><span class="hc-item-body">Software update waiting</span><span class="hc-state tag">Off until wanted</span></li>
+				</ul>
+				<p class="hc-small lede">A low battery is homeCore's own alert, for every device that has one.</p>
 			</section>
 		</div>
 	</div>
 
-	{#if admin && config}
-		<section class="hc-card">
-			<div class="hc-head">
-				<h2>Settings</h2>
-				<button class="link" onclick={() => hc.ui.navigate(`/settings/plugins/${encodeURIComponent(hc.pluginId)}?tab=settings`)}>All settings ›</button>
+	{#if bridges.length}
+		<section class="hc-panel">
+			<div class="hc-panel-head">
+				<h2>Upkeep</h2>
+				<span class="hc-small">Rarely needed</span>
 			</div>
-			<div class="settings">
-				<span class="hc-field"
-					><span class="hc-label">Entertainment areas</span>
-					<span class="hc-row"
-						><button
-							class="tog"
-							class:off={!hue.publish_entertainment_configurations}
-							role="switch"
-							aria-checked={!!hue.publish_entertainment_configurations}
-							aria-label="Show entertainment areas"
-							disabled={saving !== '' || !config}
-							onclick={() => setting({ publish_entertainment_configurations: !hue.publish_entertainment_configurations }, 'ent')}
-						></button>{hue.publish_entertainment_configurations ? 'shown as devices' : 'not shown'}</span
-					></span
-				>
-				<span class="hc-field"
-					><span class="hc-label">Live updates</span>
-					<span class="hc-row"
-						><button
-							class="tog"
-							class:off={hue.eventstream_enabled === false}
-							role="switch"
-							aria-checked={hue.eventstream_enabled !== false}
-							aria-label="Live updates from the bridge"
-							disabled={saving !== '' || !config}
-							onclick={() => setting({ eventstream_enabled: hue.eventstream_enabled === false }, 'live')}
-						></button>{hue.eventstream_enabled === false ? `checked every ${hue.resync_interval_secs ?? 60} s` : 'on'}</span
-					></span
-				>
-			</div>
-			{#if saving}<p class="hc-quiet">Saving, and restarting the plugin…</p>{/if}
+			<ul class="hc-list">
+				<li class="hc-item">
+					<span class="hc-item-body"
+						>Read everything again<span class="hc-small"
+							>Asks every bridge for its lights, rooms, scenes and sensors. Use it after changes in the Hue app that have not shown up.</span
+						></span
+					>
+					<button class="hc-btn small" onclick={refresh} disabled={refreshing}>{refreshing ? 'Refreshing' : 'Refresh everything'}</button>
+				</li>
+				{#if admin}
+					{#each bridges as b (b.device_id)}
+						<li class="hc-item">
+							<span class="hc-item-body"
+								>Remove {hc.devices.label(b)}<span class="hc-small"
+									>Its lights, rooms, scenes and sensors leave homeCore. You can add the bridge again later.</span
+								></span
+							>
+							<button class="hc-btn small danger" disabled={!!removing[b.device_id]} onclick={() => remove(b)}
+								>{removing[b.device_id] ? 'Removing' : 'Remove'}</button
+							>
+						</li>
+					{/each}
+				{/if}
+			</ul>
 		</section>
 	{/if}
 </div>
@@ -405,54 +504,34 @@
 	.page {
 		display: flex;
 		flex-direction: column;
-		gap: 16px;
+		gap: var(--space-4);
 		container-type: inline-size;
 	}
-	h2 {
-		margin: 0;
-		font-size: 17px;
+	.name {
+		font-weight: 600;
 	}
-	.err {
-		margin: 0;
-		color: var(--alert);
+	.hc-item-body .hc-small {
+		display: block;
 	}
-	.scroll {
-		overflow-x: auto;
+	.lede {
+		padding: var(--space-3) var(--space-4) 0;
 	}
-	.hc-table {
-		width: 100%;
-	}
-	td {
-		vertical-align: middle;
+	.hc-list + .lede {
+		padding-bottom: var(--space-3);
 	}
 	.addr {
 		display: flex;
-		gap: 6px;
+		gap: var(--space-2);
 		align-items: center;
 	}
-	.addr input {
+	.addr .hc-input {
 		width: 150px;
-		min-height: 34px;
-		border-radius: 9px;
-		border: 1px solid var(--line);
-		background: var(--surface);
-		padding: 0 8px;
-		font-family: var(--font-num, monospace);
-	}
-	.addr .hc-pill {
-		min-height: 34px;
-	}
-	.actions {
-		white-space: nowrap;
-		text-align: right;
-	}
-	.actions .hc-pill {
-		min-height: 32px;
+		max-width: 100%;
 	}
 	.cols {
 		display: grid;
 		grid-template-columns: minmax(0, 1fr);
-		gap: 16px;
+		gap: var(--space-4);
 	}
 	@container (min-width: 820px) {
 		.cols {
@@ -463,69 +542,27 @@
 	.side {
 		display: flex;
 		flex-direction: column;
-		gap: 16px;
+		gap: var(--space-4);
 	}
 	.link {
 		border: none;
 		background: none;
 		padding: 0;
-		color: var(--accent);
+		font: inherit;
+		font-size: var(--text-body);
 		font-weight: 600;
-	}
-	.warn {
-		display: flex;
-		gap: 10px;
-		align-items: center;
+		color: var(--accent);
 		text-align: left;
-		padding: 10px 12px;
-		border-radius: 10px;
-		background: var(--alert-bg);
-		border: 1px solid var(--alert-line);
-		font-size: 14px;
+		cursor: pointer;
 	}
-	dl {
-		display: grid;
-		grid-template-columns: minmax(0, 1fr) auto;
-		gap: 6px 12px;
-		margin: 0;
-		font-size: 14px;
-	}
-	dd {
-		margin: 0;
-		color: var(--ink-muted);
-	}
-	.settings {
-		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-		gap: 16px;
-	}
-	.tog {
-		width: 46px;
-		height: 28px;
-		border-radius: 14px;
-		background: var(--track-on, var(--accent));
-		position: relative;
-		flex: none;
-		border: none;
-	}
-	.tog::after {
-		content: '';
-		position: absolute;
-		right: 3px;
-		top: 3px;
-		width: 22px;
-		height: 22px;
-		border-radius: 50%;
-		background: #fff;
-	}
-	.tog.off {
-		background: var(--track-off, #cfc8ba);
-	}
-	.tog.off::after {
-		right: auto;
-		left: 3px;
-	}
-	.tog:disabled {
-		opacity: 0.5;
+	/* The kit stacks a table into a card per row on a phone; inside a panel
+	   the rows keep the panel's inset. */
+	@media (max-width: 640px) {
+		.page table.hc-table tr {
+			padding: var(--space-2) var(--space-4);
+		}
+		.page table.hc-table tr:first-child {
+			border-top: 0;
+		}
 	}
 </style>

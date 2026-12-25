@@ -140,12 +140,12 @@
 		align-items: center;
 		justify-content: center;
 		border-radius: 12px;
-		color: var(--alert);
-		background: color-mix(in srgb, var(--alert-bg, #fbe9e2) 80%, var(--surface));
+		color: var(--state-bad-ink);
+		background: var(--state-bad-bg);
 	}
 	.ic.shut {
-		color: light-dark(#2f5a27, #8fd19e);
-		background: light-dark(#e6f0e1, #1f3a26);
+		color: var(--state-good-ink);
+		background: var(--state-good-bg);
 	}
 	.compact .ic {
 		border-radius: 10px;
@@ -160,10 +160,10 @@
 	.st {
 		font-size: 14px;
 		font-weight: 600;
-		color: light-dark(#2f5a27, #8fd19e);
+		color: var(--state-good-ink);
 	}
 	.st.open {
-		color: var(--alert);
+		color: var(--state-bad-ink);
 	}
 	.one {
 		overflow: hidden;
@@ -195,8 +195,8 @@
 		cursor: default;
 	}
 	.err {
-		font-size: 12px;
-		color: var(--alert);
+		font-size: var(--text-small);
+		color: var(--state-bad-ink);
 	}
 	.standard .hc-tile-name,
 	.large .hc-tile-name {

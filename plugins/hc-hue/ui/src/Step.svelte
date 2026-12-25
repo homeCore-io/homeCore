@@ -55,7 +55,7 @@
 	// What a light can flash; a room or zone reports none, so takes them all.
 	const flashes = $derived(flashKinds(first));
 	// Whites and colours, only where one of its devices takes them: a white
-	// offered to a colour-only light, or "A colour…" to a white one, saved a
+	// offered to a colour-only light, or "A color" to a white one, saved a
 	// step the light refuses.
 	const looks = $derived(looksOf((deviceIds ?? []).map((id) => devices.find((d) => d.device_id === id))));
 
@@ -121,7 +121,7 @@
 	const lookColour = $derived(v.color_xy ? xyToHex(v.color_xy.x, v.color_xy.y) : null);
 	const scenePicked = (s) => (type === 'scene' ? true : isScene(s, v.scene_id));
 	// A flash of `how`, with the colours its kind takes.
-	const FLASH_WORDS = { on_off: 'Blink', on_off_color: 'Blink in a colour', alternating: 'Alternate two colours' };
+	const FLASH_WORDS = { on_off: 'Blink', on_off_color: 'Blink in a color', alternating: 'Alternate two colors' };
 	const FLASH_COLOURS ={ on_off: [], on_off_color: ['#ff3b30'], alternating: ['#ff3b30', '#3e7bfa'] };
 	function flash(how, secs) {
 		const colors = FLASH_COLOURS[how].map(hexToXy);
@@ -133,11 +133,11 @@
 	{#if said}<p class="said">{said}</p>{/if}
 
 	{#if type !== 'scene'}
-		<span class="seg" role="group" aria-label="What to do">
-			{#if scenes.length}<button class:on={kind === 'scene'} aria-pressed={kind === 'scene'} onclick={() => mode('scene')}>Apply a scene</button>{/if}
-			<button class:on={kind === 'look'} aria-pressed={kind === 'look'} onclick={() => mode('look')}>Set a look</button>
-			<button class:on={kind === 'flash' || kind === 'pulse'} aria-pressed={kind === 'flash' || kind === 'pulse'} onclick={() => mode('flash')}>Flash them</button>
-			<button class:on={kind === 'power'} aria-pressed={kind === 'power'} onclick={() => mode('power')}>On or off</button>
+		<span class="hc-seg" role="group" aria-label="What to do">
+			{#if scenes.length}<button aria-pressed={kind === 'scene'} onclick={() => mode('scene')}>Apply a scene</button>{/if}
+			<button aria-pressed={kind === 'look'} onclick={() => mode('look')}>Set a look</button>
+			<button aria-pressed={kind === 'flash' || kind === 'pulse'} onclick={() => mode('flash')}>Flash them</button>
+			<button aria-pressed={kind === 'power'} onclick={() => mode('power')}>On or off</button>
 		</span>
 	{/if}
 
@@ -153,10 +153,10 @@
 				{/each}
 			</div>
 		{/if}
-		<span class="hc-row opts">
+		<span class="hc-toolbar opts">
 			<label
 				>Fade in over
-				<select value={v.transition_ms ?? ''} onchange={(e) => set(fade(v, e.currentTarget.value))}>
+				<select class="hc-select" value={v.transition_ms ?? ''} onchange={(e) => set(fade(v, e.currentTarget.value))}>
 					<option value="">{kind === 'scene' ? 'as the scene has it' : 'as the bridge usually does'}</option>
 					{#each FADES as ms (ms)}<option value={ms}>{fadeWords(ms)}</option>{/each}
 				</select></label
@@ -165,57 +165,57 @@
 			{#if v.action !== 'apply_scene'}
 				<label
 					>Brightness
-					<select value={v.brightness_pct ?? 0} onchange={(e) => set(clean({ ...v, brightness_pct: +e.currentTarget.value || undefined }))}>
+					<select class="hc-select" value={v.brightness_pct ?? 0} onchange={(e) => set(clean({ ...v, brightness_pct: +e.currentTarget.value || undefined }))}>
 						<option value={0}>as the scene has it</option>
-						{#each [10, 25, 50, 75, 100] as b (b)}<option value={b}>{b} %</option>{/each}
+						{#each [10, 25, 50, 75, 100] as b (b)}<option value={b}>{b}%</option>{/each}
 					</select></label
 				>
 				<label class="check"
-					><input type="checkbox" checked={!!v.dynamic} onchange={(e) => set(clean({ ...v, dynamic: e.currentTarget.checked }))} />Keep its colours
+					><input type="checkbox" role="switch" class="hc-switch" checked={!!v.dynamic} onchange={(e) => set(clean({ ...v, dynamic: e.currentTarget.checked }))} />Keep its colors
 					moving</label
 				>
 			{/if}
 		</span>
 	{:else if kind === 'look'}
 		<span class="hc-label">Look</span>
-		<span class="hc-row">
+		<span class="hc-toolbar">
 			<!-- A step saved with one still shows it, to be seen and changed. -->
 			{#if looks.white || v.color_temp != null}
 				{#each WHITES as k (k)}
-					<button class="hc-pill" class:go={v.color_temp === k} aria-pressed={v.color_temp === k} onclick={() => set(clean({ ...v, on: true, color_temp: k, color_xy: undefined, effect: undefined }))}
+					<button class="hc-chip" class:on={v.color_temp === k} aria-pressed={v.color_temp === k} onclick={() => set(clean({ ...v, on: true, color_temp: k, color_xy: undefined, effect: undefined }))}
 						><span class="dot" style:background={kelvinToHex(k)}></span>{k} K</button
 					>
 				{/each}
 			{/if}
 			{#if looks.colour || v.color_xy}
-				<button class="hc-pill" class:go={!!v.color_xy} onclick={() => (wheel = !wheel)}
-					><span class="dot" style:background={lookColour ?? 'conic-gradient(#f00,#ff0,#0f0,#0ff,#00f,#f0f,#f00)'}></span>A colour…</button
+				<button class="hc-chip" class:on={!!v.color_xy} aria-pressed={!!v.color_xy} aria-expanded={wheel} onclick={() => (wheel = !wheel)}
+					><span class="dot" style:background={lookColour ?? 'conic-gradient(#f00,#ff0,#0f0,#0ff,#00f,#f0f,#f00)'}></span>A color</button
 				>
 			{/if}
-			<button class="hc-pill" class:go={!v.color_temp && !v.color_xy && !v.effect} aria-pressed={!v.color_temp && !v.color_xy && !v.effect} onclick={() => set(clean({ ...v, color_temp: undefined, color_xy: undefined, effect: undefined }))}
-				>Leave the colour</button
+			<button class="hc-chip" class:on={!v.color_temp && !v.color_xy && !v.effect} aria-pressed={!v.color_temp && !v.color_xy && !v.effect} onclick={() => set(clean({ ...v, color_temp: undefined, color_xy: undefined, effect: undefined }))}
+				>Leave the color</button
 			>
 		</span>
 		{#if wheel && (looks.colour || v.color_xy)}
-			<div class="hc-row">
+			<div class="hc-toolbar">
 				<Wheel value={lookColour ?? '#ff8a3d'} size={180} onpick={(hex) => set(clean({ ...v, on: true, color_xy: hexToXy(hex), color_temp: undefined, effect: undefined }))} />
 				<span class="swatches">
-					{#each COLOURS as c (c)}<button class="sw" style:background={c} aria-label={`Colour ${colourName(c)}`} onclick={() => set(clean({ ...v, on: true, color_xy: hexToXy(c), color_temp: undefined, effect: undefined }))}></button>{/each}
+					{#each COLOURS as c (c)}<button class="sw" style:background={c} aria-label={`Color ${colourName(c)}`} onclick={() => set(clean({ ...v, on: true, color_xy: hexToXy(c), color_temp: undefined, effect: undefined }))}></button>{/each}
 				</span>
 			</div>
 		{/if}
 		{#if effects.length && type === 'light'}
 			<span class="hc-label">Or an effect</span>
-			<span class="hc-row">
+			<span class="hc-toolbar">
 				{#each effects as e (e)}
-					<button class="hc-pill" class:go={v.effect === e} aria-pressed={v.effect === e} onclick={() => set(clean({ ...v, on: true, effect: e, color_temp: undefined, color_xy: undefined }))}>{effectName(e)}</button>
+					<button class="hc-chip" class:on={v.effect === e} aria-pressed={v.effect === e} onclick={() => set(clean({ ...v, on: true, effect: e, color_temp: undefined, color_xy: undefined }))}>{effectName(e)}</button>
 				{/each}
 			</span>
 		{/if}
-		<span class="hc-row opts">
+		<span class="hc-toolbar opts">
 			<label
 				>Brightness
-				<select
+				<select class="hc-select"
 					value={v.brightness_step ? `step:${v.brightness_step}` : v.brightness_pct ?? ''}
 					onchange={(e) => {
 						const x = e.currentTarget.value;
@@ -224,14 +224,14 @@
 					}}
 				>
 					<option value="">leave it</option>
-					{#each [10, 25, 40, 50, 75, 100] as b (b)}<option value={b}>{b} %</option>{/each}
-					<option value="step:10">10 % brighter</option>
-					<option value="step:-10">10 % dimmer</option>
+					{#each [10, 25, 40, 50, 75, 100] as b (b)}<option value={b}>{b}%</option>{/each}
+					<option value="step:10">10% brighter</option>
+					<option value="step:-10">10% dimmer</option>
 				</select></label
 			>
 			<label
 				>Fade over
-				<select value={v.transition_ms ?? ''} onchange={(e) => set(fade(v, e.currentTarget.value))}>
+				<select class="hc-select" value={v.transition_ms ?? ''} onchange={(e) => set(fade(v, e.currentTarget.value))}>
 					<option value="">{kind === 'scene' ? 'as the scene has it' : 'as the bridge usually does'}</option>
 					{#each FADES as ms (ms)}<option value={ms}>{fadeWords(ms)}</option>{/each}
 				</select></label
@@ -239,24 +239,24 @@
 		</span>
 	{:else if kind === 'flash' || kind === 'pulse'}
 		<span class="hc-label">How</span>
-		<span class="hc-row">
-			<button class="hc-pill" class:go={kind === 'pulse'} aria-pressed={kind === 'pulse'} onclick={() => set({ action: 'breathe' })}>Pulse once</button>
+		<span class="hc-toolbar">
+			<button class="hc-chip" class:on={kind === 'pulse'} aria-pressed={kind === 'pulse'} onclick={() => set({ action: 'breathe' })}>Pulse once</button>
 			<!-- Only the kinds the light says it can flash (`signal_values`). -->
 			{#each flashes as how (how)}
-				<button class="hc-pill" class:go={v.kind === how} aria-pressed={v.kind === how} onclick={() => flash(how, v.duration_secs ?? 5)}>{FLASH_WORDS[how]}</button>
+				<button class="hc-chip" class:on={v.kind === how} aria-pressed={v.kind === how} onclick={() => flash(how, v.duration_secs ?? 5)}>{FLASH_WORDS[how]}</button>
 			{/each}
 		</span>
 		{#if kind === 'flash'}
 			{#if v.colors?.length}
-				<span class="hc-row">
+				<span class="hc-toolbar">
 					{#each v.colors as c, i (i)}
-						<span class="hc-label">Colour {i + 1}</span>
+						<span class="hc-label">Color {i + 1}</span>
 						{#each COLOURS as hex (hex)}
 							<button
 								class="sw small"
 								class:on={xyToHex(c.x, c.y) === xyToHex(hexToXy(hex).x, hexToXy(hex).y)}
 								style:background={hex}
-								aria-label={`Colour ${i + 1}: ${colourName(hex)}`}
+								aria-label={`Color ${i + 1}: ${colourName(hex)}`}
 								aria-pressed={xyToHex(c.x, c.y) === xyToHex(hexToXy(hex).x, hexToXy(hex).y)}
 								onclick={() => set({ ...v, colors: v.colors.map((x, j) => (j === i ? hexToXy(hex) : x)) })}
 							></button>
@@ -266,19 +266,19 @@
 			{/if}
 			<label class="opts"
 				>For
-				<select value={v.duration_secs ?? 5} onchange={(e) => set({ ...v, duration_secs: +e.currentTarget.value })}>
+				<select class="hc-select" value={v.duration_secs ?? 5} onchange={(e) => set({ ...v, duration_secs: +e.currentTarget.value })}>
 					{#each [2, 5, 10, 30, 60] as secs (secs)}<option value={secs}>{fadeWords(secs * 1000)}</option>{/each}
 				</select>
 				then back to how they were</label
 			>
 		{/if}
 	{:else if kind === 'power'}
-		<span class="hc-row">
-			<button class="hc-pill" class:go={v.on === true} aria-pressed={v.on === true} onclick={() => set(clean({ ...v, on: true }))}>On</button>
-			<button class="hc-pill" class:go={v.on === false} aria-pressed={v.on === false} onclick={() => set({ ...v, on: false })}>Off</button>
+		<span class="hc-toolbar">
+			<button class="hc-chip" class:on={v.on === true} aria-pressed={v.on === true} onclick={() => set(clean({ ...v, on: true }))}>On</button>
+			<button class="hc-chip" class:on={v.on === false} aria-pressed={v.on === false} onclick={() => set({ ...v, on: false })}>Off</button>
 			<label class="opts"
 				>Fade over
-				<select value={v.transition_ms ?? ''} onchange={(e) => set(fade(v, e.currentTarget.value))}>
+				<select class="hc-select" value={v.transition_ms ?? ''} onchange={(e) => set(fade(v, e.currentTarget.value))}>
 					<option value="">{kind === 'scene' ? 'as the scene has it' : 'as the bridge usually does'}</option>
 					{#each FADES as ms (ms)}<option value={ms}>{fadeWords(ms)}</option>{/each}
 				</select></label
@@ -291,59 +291,46 @@
 	.step {
 		display: flex;
 		flex-direction: column;
-		gap: 12px;
+		gap: var(--space-3);
 	}
 	.said {
 		margin: 0;
-		padding: 12px 14px;
-		border-radius: 12px;
-		background: var(--lit-bg);
-		color: var(--lit-ink, var(--ink));
-		font-size: 16px;
-	}
-	.seg {
-		display: inline-flex;
-		flex-wrap: wrap;
-		align-self: flex-start;
-		padding: 3px;
-		gap: 3px;
-		border-radius: 11px;
-		background: var(--nav-on, var(--line));
-	}
-	.seg button {
-		border: none;
-		background: none;
-		padding: 7px 14px;
-		border-radius: 8px;
+		padding: var(--space-3) var(--space-4);
+		border-radius: var(--r-m);
+		border: 1px solid var(--line);
+		background: var(--surface-2);
+		font-size: var(--text-row);
 		font-weight: 600;
 	}
-	.seg button.on {
-		background: var(--surface);
-		box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1);
+	.hc-seg {
+		align-self: flex-start;
 	}
 	.pick {
 		display: grid;
 		grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
-		gap: 8px;
+		gap: var(--space-2);
 	}
 	.scene {
 		display: flex;
 		flex-direction: column;
 		gap: 6px;
-		padding: 8px;
-		border-radius: 12px;
-		border: 1px solid var(--card-line);
+		padding: var(--space-2);
+		border-radius: var(--r-m);
+		border: 1px solid var(--line);
 		background: var(--surface);
+		color: inherit;
+		font: inherit;
 		text-align: left;
+		cursor: pointer;
 	}
 	.scene.on {
-		border-color: var(--accent);
-		box-shadow: inset 0 0 0 1px var(--accent);
+		border-color: var(--ink);
+		box-shadow: inset 0 0 0 1px var(--ink);
 	}
 	.pal {
 		display: flex;
 		height: 28px;
-		border-radius: 7px;
+		border-radius: var(--r-s);
 		overflow: hidden;
 	}
 	.pal span {
@@ -357,22 +344,16 @@
 	.opts label {
 		display: inline-flex;
 		align-items: center;
-		gap: 8px;
-		font-size: 14px;
+		gap: var(--space-2);
+		font-size: var(--text-body);
 	}
 	.opts {
-		gap: 18px;
-	}
-	select {
-		min-height: 34px;
-		border-radius: 9px;
-		border: 1px solid var(--line);
-		background: var(--surface);
-		padding: 0 8px;
+		gap: var(--space-4);
+		flex-wrap: wrap;
 	}
 	.check {
 		display: inline-flex;
-		gap: 8px;
+		gap: var(--space-2);
 		align-items: center;
 	}
 	.dot {
@@ -383,19 +364,20 @@
 	}
 	.swatches {
 		display: grid;
-		grid-template-columns: repeat(4, 38px);
-		gap: 8px;
+		grid-template-columns: repeat(4, var(--control));
+		gap: var(--space-2);
 	}
 	.sw {
-		height: 38px;
-		border-radius: 10px;
+		height: var(--control);
+		border-radius: var(--r-m);
 		border: 1px solid var(--card-line);
+		cursor: pointer;
 	}
 	.sw.small {
-		width: 30px;
-		height: 30px;
+		width: var(--control-s);
+		height: var(--control-s);
 	}
 	.sw.on {
-		box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--accent);
+		box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--ink);
 	}
 </style>

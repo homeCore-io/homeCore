@@ -1,17 +1,19 @@
 <svelte:options customElement={{ tag: 'hc-zwave-page', props: { host: { type: 'Object' } } }} />
 
-<!-- Z-Wave's plugin page: whether Z-Wave JS answers and how many devices do;
-     what needs someone (a low battery, a device not answering, one no longer
-     in the network); every device with its room, what it is doing, its power,
-     its signal and when it was last heard; the controller; rebuilding routes
-     and backing up the stick. Adding and removing devices open sheets. -->
+<!-- Z-Wave's plugin page, inside the frame the app draws (title, state, tabs,
+     About): the figures first (devices answering, signal, the controller,
+     Z-Wave JS); what needs someone (a low battery, a device not answering,
+     one no longer in the network); every device with its room, what it is
+     doing, its power, its signal and when it was last heard; the controller;
+     and, under Upkeep, rebuilding routes and backing up the stick. Adding and
+     removing devices open sheets. Built from the app's shared parts
+     (host.theme.sheet). -->
 <script>
 	import AddDevice from './lib/AddDevice.svelte';
 	import RemoveDevice from './lib/RemoveDevice.svelte';
 	import {
 		adopt,
 		ago,
-		attention,
 		downloadBackup,
 		failed,
 		follow,
@@ -22,7 +24,6 @@
 		nowWords,
 		powerWords,
 		rowsOf,
-		settingsHref,
 		SIGNAL_WORDS,
 		start,
 		cancel
@@ -112,7 +113,7 @@
 		const err = await downloadBackup(hc, (i, n) => (backingUp = `Downloading… ${Math.round((i / n) * 100)}%`));
 		backingUp = '';
 		if (err) error = err;
-		else backedUp = `Saved — keep it somewhere safe.`;
+		else backedUp = 'Saved. Keep it somewhere safe.';
 	}
 
 	async function forget(d) {
@@ -129,140 +130,271 @@
 		void readStatus();
 	}
 
-	const sigTone = (s) => (s === 'good' ? 'good' : s === 'fair' ? 'warn' : s === 'poor' ? 'bad' : '');
-	const heard = (n) => (n.last_seen ? ago(n.last_seen, tick) : n.status === 'asleep' ? 'asleep' : '—');
+	const attrs = (r) => r.device?.attributes ?? {};
+	// Still being asked what it can do, after being added or asked again.
+	const interviewing = (n) => n.ready === false && !!n.interview_stage && !['Complete', 'Unknown'].includes(n.interview_stage);
+
+	/** What a device is doing, as a state: its color's job and its words.
+	 *  Red is a problem, amber is on, green is good, blue is in progress. */
+	function nowState(r) {
+		const n = r.node;
+		const a = attrs(r);
+		if (n.status === 'dead') return ['bad', 'Not answering'];
+		if (interviewing(n)) return ['info', 'Getting to know it'];
+		const words = nowWords(r.device);
+		if (!words) return n.status === 'asleep' ? ['off', 'Asleep'] : n.status === 'unknown' ? ['off', 'Not heard yet'] : ['good', 'Answering'];
+		if (r.device?.device_type === 'lock' || a.locked !== undefined)
+			return [a.jammed === true || a.locked === false || a.open === true ? 'bad' : a.locked === true ? 'good' : 'off', words];
+		if (a.on !== undefined) return [a.on ? 'on' : 'off', words];
+		if (a.water_detected !== undefined) return [a.water_detected ? 'bad' : 'off', words];
+		if (a.open !== undefined) return [a.open ? 'on' : 'off', words];
+		if (a.motion !== undefined) return [a.motion ? 'on' : 'off', words];
+		return ['off', words];
+	}
+	const sigTone = (s) => (s === 'good' ? 'good' : s === 'poor' ? 'bad' : 'off');
+	const sigWords = (s) => (s === 'good' || s === 'fair' || s === 'poor' ? SIGNAL_WORDS[s] : 'Not measured');
+	const heard = (n) => (n.last_seen ? ago(n.last_seen, tick) : n.status === 'asleep' ? 'Asleep' : 'Not yet');
+
+	// The figures the page opens with.
+	const asleep = $derived(rows.filter((r) => r.node.status === 'asleep'));
+	const poor = $derived(rows.filter((r) => r.node.signal === 'poor'));
+	const fair = $derived(rows.filter((r) => r.node.signal === 'fair'));
+	const weak = $derived(rows.filter((r) => r.node.signal === 'poor' || r.node.signal === 'fair'));
+	const unmeasured = $derived(rows.filter((r) => !['good', 'fair', 'poor'].includes(r.node.signal)).length);
+	const stats = $derived.by(() => {
+		const conn = status?.connection ?? {};
+		const sleeping = asleep.length ? ` · ${asleep.length} asleep` : '';
+		return [
+			{
+				label: 'Devices',
+				value: status ? String(rows.length) : 'Asking',
+				detail: !status ? 'Asking Z-Wave JS…' : dead.length ? `${dead.length} not answering${sleeping}` : rows.length ? `All answering${sleeping}` : 'None in the network yet',
+				bad: dead.length > 0
+			},
+			{
+				label: 'Signal',
+				value: poor.length ? `${poor.length} poor` : fair.length ? `${fair.length} fair` : rows.length && unmeasured < rows.length ? 'Good' : 'Not measured',
+				detail: poor.length
+					? `${fair.length ? `${fair.length} fair · ` : ''}rebuilding routes may help`
+					: fair.length
+						? 'Rebuilding routes may help'
+						: unmeasured
+							? `${unmeasured} not measured yet`
+							: rows.length
+								? 'Every device has a good signal'
+								: '',
+				bad: poor.length > 0
+			},
+			{ label: 'Controller', value: c.model || 'Not known', detail: c.location ? `In ${c.location}` : (c.rf_region ?? ''), bad: false },
+			{
+				label: 'Z-Wave JS',
+				value: !status ? 'Asking' : connected ? 'Connected' : 'Not answering',
+				detail: connected ? (conn.server_version ? `Version ${conn.server_version}` : '') : (conn.last_error ?? ''),
+				bad: !!status && !connected
+			}
+		];
+	});
+
+	// The list, narrowed to what needs a look. A choice with nothing in it is
+	// not offered, and falls back to all.
+	let picked = $state('all');
+	const filters = $derived(
+		[
+			{ id: 'all', name: 'All', rows, bad: false },
+			{ id: 'dead', name: 'Not answering', rows: dead, bad: true },
+			{ id: 'battery', name: 'Low battery', rows: lows, bad: true },
+			{ id: 'signal', name: 'Weak signal', rows: weak, bad: poor.length > 0 },
+			{ id: 'asleep', name: 'Asleep', rows: asleep, bad: false }
+		].filter((f) => f.id === 'all' || f.rows.length)
+	);
+	const filter = $derived(filters.find((f) => f.id === picked) ?? filters[0]);
+
+	// The controller's facts; one with nothing known is left out.
+	const facts = $derived(
+		[
+			['Stick', [c.model, c.location].filter(Boolean).join(' · '), false],
+			['Home ID', c.home_id ?? '', true],
+			['Region', c.rf_region ?? '', false],
+			['Firmware', [c.firmware_version, c.sdk_version ? `SDK ${c.sdk_version}` : ''].filter(Boolean).join(' · '), false],
+			['Z-Wave JS', [status?.connection?.server_version, status?.connection?.driver_version ? `driver ${status.connection.driver_version}` : ''].filter(Boolean).join(' · '), false]
+		].filter(([, v]) => v !== '' && v !== null && v !== undefined)
+	);
 </script>
 
 <div class="page">
-	<header class="top">
-		<div class="status">
-			<span class="pill {!connected ? 'bad' : dead.length ? 'warn' : 'good'}"
-				><span class="hc-dot {!connected ? 'bad' : dead.length ? 'warn' : 'good'}"></span>{!status
-					? 'Asking Z-Wave JS…'
-					: !connected
-						? 'Z-Wave JS is not answering'
-						: dead.length
-							? `${answering} of ${rows.length} answering`
-							: `${rows.length} device${rows.length === 1 ? '' : 's'} · all answering`}</span
-			>
-			{#if connected}
-				<span class="hc-quiet">Connected to Z-Wave JS{c.model ? ` · controller ${c.model}${c.location ? ` in ${c.location}` : ''}` : ''}</span>
-			{:else if status?.connection?.last_error}
-				<span class="hc-quiet">{status.connection.last_error}</span>
-			{/if}
-		</div>
-		<span class="hc-row">
-			{#if admin}
-				<button class="hc-pill go big" disabled={!connected} onclick={() => (adding = { replace: null })}>Add a device</button>
-				<button class="hc-pill big" disabled={!connected} onclick={() => (removing = true)}>Remove a device</button>
-				<button class="hc-pill big" onclick={() => hc.ui.navigate(settingsHref(hc))}>Settings</button>
-			{/if}
-		</span>
-	</header>
-
-	{#if statusError}<p class="err" role="alert">{statusError}</p>{/if}
-	{#if status && !connected}
-		<div class="note bad">
-			<div class="words">
-				<strong>Every Z-Wave device is offline until Z-Wave JS answers</strong>
-				<span class="hc-quiet">Commands are not kept for later: anything sent while it is away fails and says so. This page fills in again when it is back.</span>
+	<section class="hc-stats" aria-label="Z-Wave at a glance">
+		{#each stats as t (t.label)}
+			<div class="hc-stat" class:bad={t.bad}>
+				<span class="hc-eyebrow">{t.label}</span>
+				<span class="hc-stat-value">{t.value}</span>
+				{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
 			</div>
+		{/each}
+	</section>
+
+	{#if statusError}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{statusError}</span></div>{/if}
+	{#if status && !connected}
+		<div class="hc-notice bad">
+			<span class="hc-notice-text"
+				>Every Z-Wave device is offline until Z-Wave JS answers<span class="hc-small"
+					>Commands are not kept for later: anything sent while it is away fails and says so. This page fills in again when it is back.</span
+				></span
+			>
 		</div>
 	{/if}
 	{#each lows as r (r.node.device_id)}
-		<div class="note">
-			<div class="words">
-				<strong>{nameOf(r)}’s battery is at {r.node.battery_pct}%</strong>
-				<span class="hc-quiet">{r.device?.device_type === 'lock' ? 'Locks stop answering well below 20%. Change the batteries soon.' : 'Change the battery soon.'}</span>
-			</div>
-			<button class="link" onclick={() => hc.ui.openDevice(r.node.device_id)}>Open {r.device?.device_type === 'lock' ? 'the lock' : 'it'} ›</button>
+		<div class="hc-notice">
+			<span class="hc-notice-text"
+				>{nameOf(r)}’s battery is at {r.node.battery_pct}%<span class="hc-small"
+					>{r.device?.device_type === 'lock' ? 'Locks stop answering well below 20%. Change the batteries soon.' : 'Change the battery soon.'}</span
+				></span
+			>
+			<button class="hc-btn small" onclick={() => hc.ui.openDevice(r.node.device_id)}>Open {r.device?.device_type === 'lock' ? 'the lock' : 'it'}</button>
 		</div>
 	{/each}
 	{#if dead.length}
-		<div class="note bad">
-			<div class="words">
-				<strong>{listWords(dead.map(nameOf))} {dead.length === 1 ? 'isn’t' : 'aren’t'} answering</strong>
-				<span class="hc-quiet">Shown offline, kept with {dead.length === 1 ? 'its' : 'their'} room and automations. Open {dead.length === 1 ? 'it' : 'one'} to ping it, or — if it’s gone for good — remove or replace it.</span>
-			</div>
-			<span class="hc-row">{#each dead as r (r.node.device_id)}<button class="hc-pill" onclick={() => hc.ui.openDevice(r.node.device_id)}>Open {nameOf(r)}</button>{/each}</span>
+		<div class="hc-notice bad">
+			<span class="hc-notice-text"
+				>{listWords(dead.map(nameOf))} {dead.length === 1 ? 'isn’t' : 'aren’t'} answering<span class="hc-small"
+					>Shown offline, kept with {dead.length === 1 ? 'its' : 'their'} room and automations. Open {dead.length === 1 ? 'it' : 'one'} to ping it. If it’s gone for good, remove or replace it.</span
+				></span
+			>
+			<span class="acts">{#each dead as r (r.node.device_id)}<button class="hc-btn small" onclick={() => hc.ui.openDevice(r.node.device_id)}>Open {nameOf(r)}</button>{/each}</span>
 		</div>
 	{/if}
 	{#if leftover.length}
-		<div class="note">
-			<div class="words">
-				<strong>{listWords(leftover.map(label))} {leftover.length === 1 ? 'is' : 'are'} no longer in the Z-Wave network</strong>
-				<span class="hc-quiet">Removed with another app, or reset. homeCore keeps {leftover.length === 1 ? 'it' : 'them'} until you say.</span>
-			</div>
+		<div class="hc-notice">
+			<span class="hc-notice-text"
+				>{listWords(leftover.map(label))} {leftover.length === 1 ? 'is' : 'are'} no longer in the Z-Wave network<span class="hc-small"
+					>Removed with another app, or reset. homeCore keeps {leftover.length === 1 ? 'it' : 'them'} until you say.</span
+				></span
+			>
 			{#if admin}
-				<span class="hc-row">{#each leftover as d (d.device_id)}<button class="hc-pill danger" onclick={() => forget(d)}>Remove {label(d)}</button>{/each}</span>
+				<span class="acts">{#each leftover as d (d.device_id)}<button class="hc-btn small danger" onclick={() => forget(d)}>Remove {label(d)}</button>{/each}</span>
 			{/if}
 		</div>
 	{/if}
-	{#if error}<p class="err" role="alert">{error}</p>{/if}
+	{#if error}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>{/if}
 
-	<section class="sect">
-		<div class="head">
-			<h2>Devices</h2>
-			<span class="hc-quiet">Tap one for its health and settings</span>
-		</div>
-		<div class="table">
-			<div class="tr th">
-				<span>Device</span><span>Room</span><span>Now</span><span>Power</span><span>Signal</span><span>Last heard</span>
-			</div>
-			{#each rows as r (r.node.device_id)}
-				<button class="tr" class:dead={r.node.status === 'dead'} onclick={() => hc.ui.openDevice(r.node.device_id)}>
-					<span class="dev"><b>{nameOf(r)}</b><small>{modelLine(r.node, r.device)}</small></span>
-					<span class="room">{r.device?.room ?? ''}</span>
-					<span class="now">{r.node.status === 'dead' ? 'Not answering' : nowWords(r.device)}</span>
-					<span class="pow" class:low={lowBattery(r.node, r.device, alerts)}>{powerWords(r.node)}</span>
-					<span class="sig"><span class="hc-dot {sigTone(r.node.signal)}"></span>{SIGNAL_WORDS[r.node.signal] ?? '—'}</span>
-					<span class="heard hc-num">{heard(r.node)}</span>
-				</button>
-			{:else}
-				<p class="hc-quiet empty">{status ? 'No devices in the network yet. Add one.' : 'Asking Z-Wave JS…'}</p>
-			{/each}
-		</div>
-	</section>
-
-	<section class="cards">
-		<div class="hc-card">
-			<h2>Controller</h2>
-			<dl>
-				<dt>Stick</dt>
-				<dd>{[c.model, c.location].filter(Boolean).join(' · ') || '—'}</dd>
-				<dt>Home ID</dt>
-				<dd class="hc-num">{c.home_id ?? '—'}</dd>
-				<dt>Region</dt>
-				<dd>{c.rf_region ?? '—'}</dd>
-				<dt>Firmware</dt>
-				<dd>{c.firmware_version ?? '—'}{c.sdk_version ? ` · SDK ${c.sdk_version}` : ''}</dd>
-				<dt>Z-Wave JS</dt>
-				<dd>{status?.connection?.server_version ?? '—'}{status?.connection?.driver_version ? ` · driver ${status.connection.driver_version}` : ''}</dd>
-			</dl>
-		</div>
-		<div class="hc-card">
-			<h2>Network</h2>
-			<div class="item">
-				<strong>Rebuild routes</strong>
-				<span class="hc-quiet">Each device finds its best path to the controller again. Useful after moving devices. Takes a few minutes; battery devices update when they next wake.</span>
-			</div>
-			{#if rebuild && !rebuild.done}
-				<div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow={rebuild.percent}><div style:width={`${rebuild.percent}%`}></div></div>
-				<span class="hc-quiet">{rebuild.message}</span>
-				<span class="hc-row"><button class="hc-pill" onclick={stopRebuild}>Stop</button></span>
-			{:else}
-				{#if rebuild?.done}<span class="ok">{rebuild.message}</span>{/if}
-				{#if admin}<span class="hc-row"><button class="hc-pill" disabled={!connected} onclick={rebuildRoutes}>Rebuild routes</button></span>{/if}
+	{#if admin || filters.length > 1}
+		<div class="hc-toolbar">
+			{#if filters.length > 1}
+				{#each filters as f (f.id)}
+					<button class="hc-chip" class:on={filter.id === f.id} aria-pressed={filter.id === f.id} onclick={() => (picked = f.id)}
+						>{f.name}<span class="n" class:bad={f.bad && filter.id !== f.id}>{f.rows.length}</span></button
+					>
+				{/each}
 			{/if}
-			<div class="item rule">
-				<strong>Back up the controller</strong>
-				<span class="hc-quiet">Saves the stick’s memory — every device and its pairing — to a file. Keep it somewhere safe; it rebuilds the network on a new stick.</span>
-			</div>
-			{#if backingUp}<span class="hc-quiet">{backingUp}</span>{/if}
-			{#if backedUp}<span class="ok">{backedUp}</span>{/if}
-			{#if admin}<span class="hc-row"><button class="hc-pill" disabled={!connected || !!backingUp} onclick={backup}>Download a backup</button></span>{/if}
+			<span class="grow"></span>
+			{#if admin}
+				<button class="hc-btn" disabled={!connected} onclick={() => (removing = true)}>Remove a device</button>
+				<button class="hc-btn go" disabled={!connected} onclick={() => (adding = { replace: null })}>Add a device</button>
+			{/if}
 		</div>
+	{/if}
+
+	<section class="hc-panel">
+		<div class="hc-panel-head">
+			<h2>Devices</h2>
+			<span class="hc-small">Open one for its health and settings</span>
+		</div>
+		{#if filter.rows.length}
+			<table class="hc-data hc-table">
+				<thead>
+					<tr><th scope="col">Device</th><th scope="col">Room</th><th scope="col">Now</th><th scope="col">Power</th><th scope="col">Signal</th><th scope="col" class="end">Last heard</th></tr>
+				</thead>
+				<tbody>
+					{#each filter.rows as r (r.node.device_id)}
+						{@const [tone, words] = nowState(r)}
+						<!-- The name is the button; a click anywhere on the row reaches it too. -->
+						<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+						<tr onclick={() => hc.ui.openDevice(r.node.device_id)}>
+							<td class="dev"><button class="name">{nameOf(r)}</button><span class="hc-small">{modelLine(r.node, r.device)}</span></td>
+							<td>{r.device?.room ?? ''}</td>
+							<td><span class="hc-state {tone}">{words}</span></td>
+							<td class:low={lowBattery(r.node, r.device, alerts)}>{powerWords(r.node)}</td>
+							<td><span class="hc-state {sigTone(r.node.signal)}">{sigWords(r.node.signal)}</span></td>
+							<td class="end heard">{heard(r.node)}</td>
+						</tr>
+					{/each}
+				</tbody>
+			</table>
+		{:else}
+			<div class="hc-empty">
+				{#if status}
+					<strong>No devices in the network yet</strong>
+					<span>Add one with “Add a device”.</span>
+				{:else}
+					<span>Asking Z-Wave JS…</span>
+				{/if}
+			</div>
+		{/if}
 	</section>
+
+	<div class="pair">
+		<section class="hc-panel">
+			<div class="hc-panel-head">
+				<h2>Controller</h2>
+				<span class="hc-state tag {!status ? 'info' : connected ? 'good' : 'bad'}">{!status ? 'Asking' : connected ? 'Connected' : 'Not answering'}</span>
+			</div>
+			{#if facts.length}
+				<dl class="hc-kv">
+					{#each facts as [k, v, mono] (k)}
+						<dt>{k}</dt>
+						<dd class:hc-num={mono}>{v}</dd>
+					{/each}
+				</dl>
+			{:else}
+				<div class="hc-panel-body"><span class="hc-small">{status ? 'Nothing is known about the stick until Z-Wave JS answers.' : 'Asking Z-Wave JS…'}</span></div>
+			{/if}
+		</section>
+
+		<section class="hc-panel">
+			<div class="hc-panel-head">
+				<h2>Upkeep</h2>
+				<span class="hc-small">Things you rarely need</span>
+			</div>
+			<ul class="hc-list">
+				<li class="hc-item">
+					<span class="hc-item-icon" aria-hidden="true"
+						><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+							><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"></path><path d="M21 3v5h-5"></path></svg
+						></span
+					>
+					<span class="hc-item-body"
+						>Rebuild routes<span class="hc-small"
+							>Each device finds its best path to the controller again. Useful after moving devices. Takes a few minutes; battery devices update when they next wake.</span
+						></span
+					>
+					{#if rebuild && !rebuild.done}
+						<button class="hc-btn small" onclick={stopRebuild}>Stop</button>
+						<div class="more">
+							<div class="bar" role="progressbar" aria-label="Rebuilding routes" aria-valuemin="0" aria-valuemax="100" aria-valuenow={rebuild.percent}><div style:width={`${rebuild.percent}%`}></div></div>
+							<span class="hc-small">{rebuild.message}</span>
+						</div>
+					{:else}
+						{#if admin}<button class="hc-btn small" disabled={!connected} onclick={rebuildRoutes}>Rebuild</button>{/if}
+						{#if rebuild?.done}<div class="more"><span class="hc-state good">{rebuild.message}</span></div>{/if}
+					{/if}
+				</li>
+				<li class="hc-item">
+					<span class="hc-item-icon" aria-hidden="true"
+						><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+							><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><path d="M7 10l5 5 5-5"></path><path d="M12 15V3"></path></svg
+						></span
+					>
+					<span class="hc-item-body"
+						>Back up the controller<span class="hc-small"
+							>Saves the stick’s memory, every device and its pairing, to a file. Keep it somewhere safe; it rebuilds the network on a new stick.</span
+						></span
+					>
+					{#if admin}<button class="hc-btn small" disabled={!connected || !!backingUp} onclick={backup}>Download</button>{/if}
+					{#if backingUp}<div class="more"><span class="hc-small">{backingUp}</span></div>{/if}
+					{#if backedUp}<div class="more"><span class="hc-state good">{backedUp}</span></div>{/if}
+				</li>
+			</ul>
+		</section>
+	</div>
 </div>
 
 {#if adding}
@@ -286,244 +418,76 @@
 {/if}
 
 <style>
+	/* Only what the shared parts leave open: the page's rhythm, and the few
+	   things that are this page's own. */
 	.page {
 		display: flex;
 		flex-direction: column;
-		gap: 22px;
-		container-type: inline-size;
+		gap: var(--space-4);
 	}
-	.top {
+	.hc-notice-text .hc-small,
+	.hc-item-body .hc-small {
+		display: block;
+	}
+	.hc-notice-text .hc-small {
+		margin-top: 2px;
+	}
+	.acts {
 		display: flex;
 		flex-wrap: wrap;
-		align-items: center;
-		justify-content: space-between;
-		gap: 12px;
+		gap: var(--space-2);
 	}
-	.status {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: 8px;
-	}
-	.pill {
-		display: inline-flex;
-		align-items: center;
-		gap: 6px;
-		padding: 4px 10px;
-		border-radius: 11px;
-		font-weight: 600;
-		font-size: 14px;
-	}
-	.pill.good {
-		background: light-dark(#e6f0e1, #1f3a26);
-		color: light-dark(#2f5a27, #8fd19e);
-	}
-	.pill.warn {
-		background: var(--lit-bg);
-		color: var(--lit-ink);
-	}
-	.pill.bad {
-		background: var(--alert-bg, var(--lit-bg));
-		color: var(--alert);
-	}
-	.pill .hc-dot {
-		width: 8px;
-		height: 8px;
-	}
-	.status .hc-quiet {
-		font-size: 14px;
-	}
-	.hc-pill.big {
-		min-height: 44px;
-		padding: 0 16px;
-	}
-	.note {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		justify-content: space-between;
-		gap: 12px;
-		padding: 14px 18px;
-		border-radius: var(--radius, 14px);
-		background: color-mix(in srgb, var(--lit-bg) 45%, var(--surface));
-		border: 1px solid color-mix(in srgb, var(--lit-bg) 90%, var(--ink) 6%);
-	}
-	.note.bad {
-		background: color-mix(in srgb, var(--alert-bg, var(--lit-bg)) 55%, var(--surface));
-		border-color: var(--alert-line, var(--card-line));
-	}
-	.note .words {
-		flex: 1 1 320px;
-		display: flex;
-		flex-direction: column;
-		gap: 2px;
-	}
-	.note strong {
-		font-weight: 600;
-	}
-	.note .hc-quiet {
-		font-size: 14px;
-	}
-	.link {
-		border: none;
-		background: none;
-		padding: 0;
-		color: var(--accent);
-		font-weight: 600;
-	}
-	.err {
-		margin: 0;
-		color: var(--alert);
-	}
-	.ok {
-		font-size: 14px;
-		font-weight: 600;
-		color: light-dark(#2f5a27, #8fd19e);
-	}
-	.sect {
-		display: flex;
-		flex-direction: column;
-		gap: 14px;
-	}
-	.head {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: baseline;
-		justify-content: space-between;
-		gap: 4px 12px;
-	}
-	h2 {
-		margin: 0;
-		font-size: 20px;
-		font-weight: 600;
-	}
-	.hc-card h2 {
-		font-size: 18px;
-	}
-	.head .hc-quiet {
-		font-size: 14px;
-	}
-	.table {
-		display: flex;
-		flex-direction: column;
-		background: var(--surface);
-		border: 1px solid var(--card-line);
-		border-radius: var(--radius, 14px);
+	.hc-panel {
 		overflow: hidden;
 	}
-	.tr {
-		display: grid;
-		grid-template-columns: minmax(0, 2.2fr) minmax(0, 1.3fr) minmax(0, 1.2fr) minmax(0, 1.1fr) minmax(0, 1fr) minmax(0, 0.9fr);
-		gap: 12px;
-		align-items: center;
-		min-height: 56px;
-		padding: 0 16px;
-		border: none;
-		border-top: 1px solid var(--card-line);
+	tbody tr {
+		cursor: pointer;
+	}
+	tbody tr:hover {
+		background: var(--surface-2);
+	}
+	.name {
+		display: block;
+		max-width: 100%;
+		padding: 0;
+		border: 0;
 		background: none;
 		color: inherit;
+		font: inherit;
+		font-weight: 600;
 		text-align: left;
-		font-size: 14px;
+		overflow-wrap: anywhere;
+		cursor: pointer;
 	}
-	.tr:hover {
-		background: color-mix(in srgb, var(--lit-bg) 25%, var(--surface));
-	}
-	.tr.th {
-		min-height: 0;
-		padding: 10px 16px;
-		border-top: none;
-		font-size: 12px;
+	.low {
+		color: var(--state-bad-ink);
 		font-weight: 600;
-		letter-spacing: 0.04em;
-		text-transform: uppercase;
-		color: var(--ink-muted);
-	}
-	.tr.th:hover {
-		background: none;
-	}
-	.tr.dead .now {
-		color: var(--alert);
-		font-weight: 600;
-	}
-	.dev {
-		display: flex;
-		flex-direction: column;
-		gap: 1px;
-		min-width: 0;
-	}
-	.dev b {
-		font-weight: 600;
-		font-size: 15px;
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
-	}
-	.dev small {
-		font-size: 12px;
-		color: var(--ink-muted);
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
-	}
-	.pow.low {
-		color: var(--alert);
-		font-weight: 600;
-	}
-	.sig {
-		display: inline-flex;
-		align-items: center;
-		gap: 6px;
-	}
-	.sig .hc-dot {
-		width: 8px;
-		height: 8px;
 	}
 	.heard {
-		font-size: 12px;
+		font-size: var(--text-small);
 		color: var(--ink-muted);
+		white-space: nowrap;
 	}
-	.empty {
-		padding: 16px;
+	.hc-state {
+		white-space: normal;
 	}
-	.cards {
+	.pair {
 		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
-		gap: 16px;
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+		gap: var(--space-4);
 		align-items: start;
 	}
-	dl {
-		display: grid;
-		grid-template-columns: 110px minmax(0, 1fr);
-		row-gap: 6px;
-		margin: 0;
-		font-size: 14px;
-	}
-	dt {
-		color: var(--ink-muted);
-	}
-	dd {
-		margin: 0;
-		overflow-wrap: anywhere;
-	}
-	.item {
+	.more {
+		flex: 1 1 100%;
 		display: flex;
 		flex-direction: column;
-		gap: 4px;
-	}
-	.item strong {
-		font-weight: 600;
-	}
-	.item .hc-quiet {
-		font-size: 14px;
-	}
-	.item.rule {
-		border-top: 1px solid var(--card-line);
-		padding-top: 12px;
+		gap: var(--space-2);
+		min-width: 0;
 	}
 	.bar {
 		height: 8px;
-		border-radius: 4px;
-		background: color-mix(in srgb, var(--track-off, #ddd) 60%, var(--surface));
+		border-radius: var(--r-pill);
+		background: var(--track-off);
 		overflow: hidden;
 	}
 	.bar div {
@@ -531,35 +495,11 @@
 		background: var(--accent);
 		transition: width 0.4s;
 	}
-	/* A phone: each device is two lines — name and what it's doing, then its
-	   room, power, signal and when it was heard. */
-	@container (max-width: 640px) {
-		.tr.th,
-		.room,
-		.heard {
-			display: none;
-		}
-		.tr {
-			grid-template-columns: minmax(0, 1fr) auto;
-			row-gap: 2px;
-			column-gap: 10px;
-			padding: 10px 14px;
-		}
-		.tr:nth-child(2) {
-			border-top: none;
-		}
-		.now,
-		.sig {
-			justify-self: end;
-			text-align: right;
-		}
-		.pow,
-		.sig {
-			font-size: 12px;
-			color: var(--ink-muted);
-		}
-		.pow.low {
-			color: var(--alert);
+	/* A phone: the kit stacks the table as a card per device; give the cards
+	   the panel's inset. */
+	@media (max-width: 640px) {
+		.hc-table tbody tr {
+			padding: var(--space-3) var(--space-4);
 		}
 	}
 </style>

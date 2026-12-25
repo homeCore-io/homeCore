@@ -94,11 +94,11 @@
 	}
 	.of {
 		font-weight: 600;
-		color: light-dark(#2f5a27, #8fd19e);
+		color: var(--state-good-ink);
 	}
 	.of.bad,
 	.big.bad {
-		color: var(--alert);
+		color: var(--state-bad-ink);
 	}
 	.big {
 		font-size: 22px;
@@ -134,12 +134,13 @@
 	}
 	.bad {
 		flex: none;
-		color: var(--alert);
+		color: var(--state-bad-ink);
 		font-weight: 600;
 	}
+	/* A weak signal is worth knowing, not a problem: no color of its own. */
 	.warn {
 		flex: none;
-		color: var(--lit-ink);
+		color: var(--ink-2);
 	}
 	.foot {
 		font-size: 12px;

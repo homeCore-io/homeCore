@@ -68,7 +68,7 @@
 	style:height={`${size}px`}
 	role="slider"
 	tabindex="0"
-	aria-label="Colour"
+	aria-label="Color"
 	aria-valuemin="0"
 	aria-valuemax="360"
 	aria-valuenow={Math.round(keyed?.h ?? hexToHs(shown).h)}
