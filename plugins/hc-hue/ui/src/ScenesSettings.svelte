@@ -61,14 +61,14 @@
 <div class="settings">
 	<label class="hc-field"
 		><span class="hc-label">Name</span>
-		<input value={cfg.name ?? ''} placeholder="Hue scenes" onchange={(e) => save({ ...cfg, name: e.currentTarget.value })} /></label
+		<input class="hc-input" value={cfg.name ?? ''} placeholder="Hue scenes" onchange={(e) => save({ ...cfg, name: e.currentTarget.value })} /></label
 	>
 	<span class="hc-label">Rooms and zones</span>
-	<span class="hc-row">
+	<span class="hc-toolbar">
 		{#each groups as g (g.rid)}
 			<button
-				class="hc-pill"
-				class:go={rooms.includes(g.rid)}
+				class="hc-chip"
+				class:on={rooms.includes(g.rid)}
 				aria-pressed={rooms.includes(g.rid)}
 				aria-disabled={isLast(g.rid)}
 				title={isLast(g.rid) ? 'A card shows at least one room. Tick another to change it.' : undefined}
@@ -88,10 +88,10 @@
 				</label>
 			{/each}
 		</div>
-		{#if picked && !picked.length}<p class="hc-quiet">None ticked: the card shows no scenes.</p>{/if}
+		{#if picked && !picked.length}<p class="hc-small">None ticked: the card shows no scenes.</p>{/if}
 	{/if}
 	<label class="check"
-		><input type="checkbox" checked={cfg.alloff !== false} onchange={(e) => save({ ...cfg, alloff: e.currentTarget.checked })} />Show an “All off” button</label
+		><input type="checkbox" role="switch" class="hc-switch" checked={cfg.alloff !== false} onchange={(e) => save({ ...cfg, alloff: e.currentTarget.checked })} />Show an “All off” button</label
 	>
 </div>
 
@@ -99,24 +99,24 @@
 	.settings {
 		display: flex;
 		flex-direction: column;
-		gap: 12px;
+		gap: var(--space-3);
 	}
 	.list {
 		display: grid;
 		grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
-		gap: 6px 14px;
+		gap: var(--space-2) var(--space-4);
 	}
 	.check {
 		display: flex;
 		align-items: center;
-		gap: 8px;
-		font-size: 14px;
+		gap: var(--space-2);
+		font-size: var(--text-body);
 	}
 	.pal {
 		display: inline-flex;
 		width: 34px;
 		height: 14px;
-		border-radius: 4px;
+		border-radius: var(--r-s);
 		overflow: hidden;
 		flex: none;
 	}

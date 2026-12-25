@@ -25,12 +25,12 @@
 <div class="spark">
 	<div class="hc-head">
 		<span class="hc-label">{label}</span>
-		{#if vals.length}<span class="hc-num hc-quiet">{fmt(lo, digits)} to {fmt(hi, digits)}{unit}</span>{/if}
+		{#if vals.length}<span class="hc-num hc-small">{fmt(lo, digits)} to {fmt(hi, digits)}{unit}</span>{/if}
 	</div>
 	{#if line}
 		<svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" aria-hidden="true"><path d={line} /></svg>
 	{:else}
-		<p class="hc-quiet">Not enough of a day yet.</p>
+		<span class="hc-small">Not enough of a day yet.</span>
 	{/if}
 </div>
 
@@ -38,13 +38,13 @@
 	.spark {
 		display: flex;
 		flex-direction: column;
-		gap: 4px;
+		gap: var(--space-1);
 	}
 	svg {
 		width: 100%;
 		height: 64px;
 		background: var(--surface-2);
-		border-radius: 8px;
+		border-radius: var(--r-s);
 	}
 	path {
 		fill: none;

@@ -1,6 +1,6 @@
 <!-- "Play together": tick the speakers that should play the same music; the
      one marked "playing from" leads. The plugin makes the whole group in one
-     go and answers speaker by speaker — joined, left, no answer — and this
+     go and answers speaker by speaker (joined, left, no answer) and this
      says so on each row, with a way to try the ones that didn't answer. -->
 <script>
 	import { groupsOf, groupSummary, inputOf, isPlaying, makeGroup, playbackWord, hasMusic, RESULT_WORDS } from './sonos.js';
@@ -31,7 +31,7 @@
 	const resultOf = (id) => results?.find((r) => r.device_id === id);
 	const unanswered = $derived((results ?? []).filter((r) => r.result === 'no_answer'));
 
-	const now = (d) => (d.available === false ? 'Not answering' : hasMusic(d) ? `${inputOf(d) || d.attributes.media_title} — ${playbackWord(d)}` : 'Nothing playing');
+	const now = (d) => (d.available === false ? 'Not answering' : hasMusic(d) ? `${inputOf(d) || d.attributes.media_title}, ${playbackWord(d)}` : 'Nothing playing');
 
 	function toggle(id) {
 		const next = new Set(on);
@@ -75,7 +75,7 @@
 		busy = false;
 	}
 	const applyLabel = $derived(
-		busy ? 'Grouping…' : unanswered.length ? `Try ${unanswered.map((r) => r.name).join(' and ')} again` : on.size > 1 ? 'Group them' : 'Play each on its own'
+		busy ? 'Grouping' : unanswered.length ? `Try ${unanswered.map((r) => r.name).join(' and ')} again` : on.size > 1 ? 'Group them' : 'Play each on its own'
 	);
 
 	let sheet = $state();
@@ -91,7 +91,7 @@
 				<span class="title" id="together-title">Play together</span>
 				<span class="hc-quiet">Tick the speakers that should play the same music. The music comes from the one marked “playing from”.</span>
 			</div>
-			<button class="close" aria-label="Close" onclick={() => onclose?.()}>×</button>
+			<button class="hc-btn icon quiet" aria-label="Close" onclick={() => onclose?.()}>×</button>
 		</div>
 
 		<div class="rows">
@@ -104,9 +104,9 @@
 						<span class="who"><b>{label(d)}</b><span class="hc-quiet">{now(d)}</span></span>
 					</label>
 					{#if on.has(id) && id === leader}
-						<span class="from">playing from</span>
+						<span class="hc-state tag media">Playing from</span>
 					{:else if on.has(id)}
-						<button class="lead" onclick={() => lead(id)}>Play from here</button>
+						<button class="hc-btn small quiet" onclick={() => lead(id)}>Play from here</button>
 					{/if}
 					<span class="result" class:bad={r && (r.result === 'no_answer' || r.result === 'failed')}>{r ? RESULT_WORDS[r.result] ?? r.result : ''}</span>
 				</div>
@@ -114,10 +114,10 @@
 		</div>
 
 		<div class="actions">
-			<button class="hc-pill" onclick={everywhere} disabled={busy}>All speakers</button>
-			<button class="hc-pill" onclick={alone} disabled={busy}>Each on its own</button>
+			<button class="hc-btn" onclick={everywhere} disabled={busy}>All speakers</button>
+			<button class="hc-btn" onclick={alone} disabled={busy}>Each on its own</button>
 			<span class="gap"></span>
-			<button class="hc-pill go" onclick={apply} disabled={busy}>{applyLabel}</button>
+			<button class="hc-btn go" onclick={apply} disabled={busy}>{applyLabel}</button>
 		</div>
 
 		{#if results}
@@ -174,17 +174,6 @@
 	.words .hc-quiet {
 		font-size: 14px;
 	}
-	.close {
-		flex: none;
-		width: 36px;
-		height: 36px;
-		border-radius: 50%;
-		border: 1px solid var(--line);
-		background: var(--surface);
-		font-size: 20px;
-		line-height: 1;
-		color: var(--ink-muted);
-	}
 	.rows {
 		display: flex;
 		flex-direction: column;
@@ -224,48 +213,21 @@
 		text-overflow: ellipsis;
 		white-space: nowrap;
 	}
-	.from {
-		flex: none;
-		font-size: 12px;
-		font-weight: 600;
-		color: var(--lit-ink, var(--accent));
-		background: color-mix(in srgb, var(--lit-bg) 45%, var(--surface));
-		border: 1px solid color-mix(in srgb, var(--track-on) 55%, var(--surface));
-		padding: 4px 8px;
-		border-radius: 9px;
-	}
-	.lead {
-		flex: none;
-		min-height: 36px;
-		padding: 0 10px;
-		border-radius: 9px;
-		border: 1px solid var(--line);
-		background: var(--surface);
-		color: var(--ink-muted);
-		font-size: 13px;
-	}
 	.result {
 		flex: none;
 		width: 84px;
 		text-align: right;
 		font-size: 13px;
-		color: light-dark(#2f5a27, #8fd19e);
+		color: var(--state-good-ink);
 	}
 	.result.bad {
-		color: var(--alert);
+		color: var(--state-bad-ink);
 		font-weight: 600;
 	}
 	.actions {
 		display: flex;
 		flex-wrap: wrap;
 		gap: 8px;
-	}
-	.actions .hc-pill {
-		min-height: 40px;
-	}
-	.actions .go {
-		min-height: 44px;
-		padding: 0 20px;
 	}
 	.gap {
 		flex: 1;
@@ -277,8 +239,8 @@
 		padding: 12px 14px;
 		border-radius: 12px;
 		font-size: 14px;
-		background: color-mix(in srgb, var(--lit-bg) 45%, var(--surface));
-		border: 1px solid color-mix(in srgb, var(--lit-bg) 90%, var(--ink) 6%);
+		background: var(--surface-2);
+		border: 1px solid var(--line);
 	}
 	.done strong {
 		font-weight: 600;
@@ -288,7 +250,7 @@
 	}
 	.err {
 		margin: 0;
-		color: var(--alert);
+		color: var(--state-bad-ink);
 		font-size: 14px;
 	}
 	@media (max-width: 600px) {

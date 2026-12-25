@@ -8,7 +8,7 @@
 		},
 		extend: (C) =>
 			class extends C {
-				/** A step this form can say: a favourite, a volume, pause, a group. */
+				/** A step this form can say: a favorite, a volume, pause, a group. */
 				static accepts(value) {
 					return kindOf(value) !== null;
 				}
@@ -23,8 +23,8 @@
 	}}
 />
 
-<!-- The automation editor's step on a speaker: play a favourite (and set
-     the volume), set the volume, pause, or make its group — one `group` on
+<!-- The automation editor's step on a speaker: play a favorite (and set
+     the volume), set the volume, pause, or make its group: one `group` on
      the speaker that leads, the listed ones joining and the rest leaving. -->
 <script module>
 	import { kindOf, sentence } from './lib/step.js';
@@ -87,7 +87,7 @@
 	let dragVol = $state(null);
 	// Playlists only when the household has some (or this step already plays one).
 	const MODES = $derived([
-		['fav', 'Play a favourite'],
+		['fav', 'Play a favorite'],
 		...(lists.length || kind === 'list' ? [['list', 'Play a playlist']] : []),
 		['vol', 'Volume'],
 		['pause', 'Pause'],
@@ -96,9 +96,9 @@
 </script>
 
 <div class="step">
-	{#if said}<p class="said">{said}</p>{/if}
+	{#if said}<div class="hc-notice"><span class="hc-notice-text">{said}</span></div>{/if}
 
-	<span class="seg" role="group" aria-label="What to do">
+	<span class="hc-seg" role="group" aria-label="What to do">
 		{#each MODES as [k, name] (k)}
 			<button class:on={kind === k} aria-pressed={kind === k} onclick={() => mode(k)}>{name}</button>
 		{/each}
@@ -112,41 +112,41 @@
 			</select></label
 		>
 	{:else}
-		<p class="hc-quiet">On {names.join(', ')}.</p>
+		<p class="hc-small">On {names.join(', ')}.</p>
 	{/if}
 
 	{#if kind === 'fav'}
 		<div class="part">
-			<span class="sub">Favourite</span>
+			<span class="hc-label">Favorite</span>
 			{#if favs.length}
-				<div class="favs" role="radiogroup" aria-label="Favourite">
+				<div class="favs" role="radiogroup" aria-label="Favorite">
 					{#each favs as f (f.title)}
 						<button class="fav" class:on={opts.favorite === f.title} role="radio" aria-checked={opts.favorite === f.title} onclick={() => change({ favorite: f.title })}>
-							<Art src={f.image} fill radius={8} label={f.title} />
+							<span class="ring"><Art src={f.image} fill radius={10} label={f.title} /></span>
 							<span class="name">{f.title}</span>
 						</button>
 					{/each}
 				</div>
 			{:else}
-				<p class="hc-quiet">The speakers have no favourites yet.</p>
+				<p class="hc-small">The speakers have no favorites yet.</p>
 			{/if}
 		</div>
 	{/if}
 
 	{#if kind === 'list'}
 		<div class="part">
-			<span class="sub">Playlist</span>
+			<span class="hc-label">Playlist</span>
 			{#if lists.length}
 				<div class="favs" role="radiogroup" aria-label="Playlist">
 					{#each lists as f (f.title)}
 						<button class="fav" class:on={opts.playlist === f.title} role="radio" aria-checked={opts.playlist === f.title} onclick={() => change({ playlist: f.title })}>
-							<Art src={f.image} fill radius={8} label={f.title} />
+							<span class="ring"><Art src={f.image} fill radius={10} label={f.title} /></span>
 							<span class="name">{f.title}</span>
 						</button>
 					{/each}
 				</div>
 			{:else}
-				<p class="hc-quiet">The speakers have no playlists now.</p>
+				<p class="hc-small">The speakers have no playlists now.</p>
 			{/if}
 		</div>
 	{/if}
@@ -158,7 +158,7 @@
 					><input type="checkbox" checked={opts.withVolume} onchange={(e) => change({ withVolume: e.currentTarget.checked })} /><span>And set the volume to</span></label
 				>
 			{:else}
-				<span class="sub">Volume</span>
+				<span class="hc-label">Volume</span>
 			{/if}
 			<div class="vol">
 				<input
@@ -182,16 +182,16 @@
 
 	{#if kind === 'group'}
 		<div class="part">
-			<span class="sub">Play the speaker's music on these too</span>
+			<span class="hc-label">Play the speaker's music on these too</span>
 			{#each others as d (d.device_id)}
 				<label class="check row"><input type="checkbox" checked={opts.members.includes(d.device_id)} onchange={() => toggleMember(d.device_id)} /><span>{label(d)}</span></label>
 			{/each}
-			<span class="hc-quiet">Speakers left unticked leave the group. Ticking none plays it on its own.</span>
+			<span class="hc-small">Speakers left unticked leave the group. Ticking none plays it on its own.</span>
 		</div>
 	{/if}
 
 	<div class="stored">
-		<span class="hc-quiet">Stored as</span>
+		<span class="hc-eyebrow">Stored as</span>
 		<code>{stored(stateOf(kind, opts))}</code>
 	</div>
 </div>
@@ -200,92 +200,72 @@
 	.step {
 		display: flex;
 		flex-direction: column;
-		gap: 18px;
+		gap: var(--space-4);
 	}
 	.step > * {
 		max-width: 560px;
 	}
-	.said {
-		margin: 0;
-		padding: 12px 14px;
-		border-radius: 12px;
-		background: var(--lit-bg);
-		color: var(--lit-ink, var(--ink));
-		font-size: 16px;
-		font-weight: 600;
+	.step > .hc-notice,
+	.step > .hc-field,
+	.step > .part,
+	.step > .stored {
+		width: 100%;
 	}
-	.seg {
-		display: flex;
-		gap: 6px;
-		padding: 4px;
-		border-radius: 12px;
-		background: var(--nav-on, var(--line));
-	}
-	.seg button {
-		flex: 1;
-		min-height: 40px;
-		border: none;
-		background: none;
-		border-radius: 9px;
-		font-weight: 600;
-		font-size: 14px;
-		color: var(--ink-muted);
-	}
-	.seg button.on {
-		background: var(--surface);
-		color: var(--ink);
-		box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+	.hc-seg {
+		flex-wrap: wrap;
 	}
 	.hc-field select {
 		min-height: 44px;
 		border-radius: var(--radius-chip, 11px);
-		padding: 0 12px;
-	}
-	.hc-field .hc-label,
-	.sub {
-		font-size: 13px;
-		font-weight: 600;
-		color: var(--ink);
+		padding: 0 var(--space-3);
 	}
 	.part {
 		display: flex;
 		flex-direction: column;
-		gap: 8px;
+		gap: var(--space-2);
 	}
 	.favs {
 		display: grid;
 		grid-template-columns: repeat(3, minmax(0, 1fr));
-		gap: 8px;
+		gap: var(--space-3);
 	}
 	.fav {
 		display: flex;
 		flex-direction: column;
-		gap: 6px;
-		padding: 8px;
-		border-radius: 12px;
-		border: 1px solid var(--card-line);
-		background: var(--surface);
+		gap: var(--space-2);
+		padding: 0;
+		border: none;
+		background: none;
+		color: inherit;
+		font: inherit;
 		text-align: left;
 		min-width: 0;
+		cursor: pointer;
 	}
-	.fav.on {
-		border: 2px solid var(--accent);
-		padding: 7px;
-		background: color-mix(in srgb, var(--lit-bg) 35%, var(--surface));
+	.ring {
+		display: block;
+		border-radius: 10px;
+	}
+	/* The chosen one is ringed in ink; amber stays for the action. */
+	.fav.on .ring {
+		outline: 2px solid var(--ink);
+		outline-offset: 2px;
 	}
 	.name {
-		font-size: 13px;
+		font-size: var(--text-small);
+		line-height: 18px;
 		font-weight: 600;
+		overflow-wrap: anywhere;
 	}
 	.check {
 		display: flex;
 		align-items: center;
-		gap: 10px;
-		font-size: 14px;
+		gap: var(--space-3);
+		font-size: var(--text-body);
 	}
 	.check.row {
 		min-height: 44px;
-		font-size: 15px;
+		font-size: var(--text-row);
 	}
 	.check input {
 		width: 18px;
@@ -295,31 +275,28 @@
 	.vol {
 		display: flex;
 		align-items: center;
-		gap: 10px;
+		gap: var(--space-3);
 	}
 	.vol input {
 		flex: 1;
 		accent-color: var(--accent);
 	}
 	.n {
-		font-size: 13px;
+		font-size: var(--text-small);
 		width: 28px;
 		text-align: right;
 	}
 	.stored {
 		display: flex;
 		flex-direction: column;
-		gap: 6px;
-	}
-	.stored .hc-quiet {
-		font-size: 12px;
+		gap: var(--space-2);
 	}
 	code {
 		font-family: var(--font-num, monospace);
-		font-size: 13px;
-		padding: 10px 12px;
-		border-radius: 10px;
-		background: color-mix(in srgb, var(--bg, #f3f0e8) 80%, var(--surface));
+		font-size: var(--text-small);
+		padding: var(--space-3);
+		border-radius: var(--r-m);
+		background: var(--surface-2);
 		white-space: pre-wrap;
 		overflow-wrap: anywhere;
 	}

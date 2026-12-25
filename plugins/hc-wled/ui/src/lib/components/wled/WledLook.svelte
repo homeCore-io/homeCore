@@ -153,11 +153,11 @@
 		<section class="browser">
 			<div class="head">
 				<h3>Effect</h3>
-				<span class="num">{effects.length || '…'}</span>
+				<span class="num">{effects.length || ''}</span>
 			</div>
 			<input
 				type="search"
-				placeholder="twinkle, fire, chase…"
+				placeholder="twinkle, fire, chase"
 				aria-label="Find an effect"
 				bind:value={q}
 			/>
@@ -170,11 +170,11 @@
 						>Sound</button
 					>{/if}
 				<button aria-pressed={filter === 'favourites'} onclick={() => (filter = 'favourites')}
-					>Favourites</button
+					>Favorites</button
 				>
 			</div>
 			<ul class="effects">
-				{#if !catalog}<li class="quiet">Loading the effects…</li>{/if}
+				{#if !catalog}<li class="quiet">Loading the effects</li>{/if}
 				{#each found as e (e.id)}
 					<li class:on={e.id === seg?.effect_id}>
 						<button class="name" {disabled} onclick={() => pick(e)}>
@@ -185,7 +185,7 @@
 						</button>
 						<button
 							class="star"
-							aria-label={favourites.has(e.id) ? `Unfavourite ${e.name}` : `Favourite ${e.name}`}
+							aria-label={favourites.has(e.id) ? `Remove ${e.name} from favorites` : `Add ${e.name} to favorites`}
 							aria-pressed={favourites.has(e.id)}
 							onclick={() => toggleFavourite(e)}>{favourites.has(e.id) ? '★' : '☆'}</button
 						>
@@ -205,7 +205,7 @@
 						.length
 						? `, ${fx.options.length} option${fx.options.length === 1 ? '' : 's'}`
 						: ''},
-					{fx.colors.length || 'no'} colour{fx.colors.length === 1 ? '' : 's'} and {fx.palette ===
+					{fx.colors.length || 'no'} color{fx.colors.length === 1 ? '' : 's'} and {fx.palette ===
 					null
 						? 'no palette'
 						: 'a palette'}{fx.sound ? ', and listens to sound' : ''}.
@@ -245,7 +245,7 @@
 			{/if}
 			{#if colourSlots.length}
 				<div class="colours">
-					<span class="label">Colours</span>
+					<span class="label">Colors</span>
 					<div class="slots">
 						{#each colourSlots as c (c.slot)}
 							<label class="slot" class:active={slot === c.slot}>
@@ -258,17 +258,17 @@
 								/>
 								<span>
 									<b>{c.label}</b>
-									<span class="num small">{seg?.colors[c.slot] ?? '—'}</span>
+									<span class="num small">{seg?.colors[c.slot] ?? ''}</span>
 								</span>
 							</label>
 						{/each}
 					</div>
-					<div class="quick" aria-label="Quick colours">
+					<div class="quick" aria-label="Quick colors">
 						{#each QUICK as [name, hexValue] (name)}
 							<button
 								class="dot"
 								style:background={hexValue}
-								aria-label={`${name} for ${colourSlots.find((c) => c.slot === slot)?.label ?? 'the colour'}`}
+								aria-label={`${name} for ${colourSlots.find((c) => c.slot === slot)?.label ?? 'the color'}`}
 								title={name}
 								{disabled}
 								onclick={() => send({ [COLOUR_KEY[slot]!]: rgbOf(hexValue) })}
@@ -334,18 +334,18 @@
 					bind:value={newName}
 					maxlength="32"
 				/>
-				<button class="pill" disabled={disabled || !newName.trim()}>Save</button>
-				<button type="button" class="pill quiet-pill" onclick={() => (naming = false)}
+				<button class="hc-btn small" disabled={disabled || !newName.trim()}>Save</button>
+				<button type="button" class="hc-btn small quiet" onclick={() => (naming = false)}
 					>Cancel</button
 				>
 			</form>
 		{:else}
-			<button class="pill" {disabled} onclick={() => (naming = true)}
-				>Save this look as a preset…</button
+			<button class="hc-btn small" {disabled} onclick={() => (naming = true)}
+				>Save this look as a preset</button
 			>
 			{#if running}
 				<button
-					class="pill"
+					class="hc-btn small"
 					{disabled}
 					onclick={() =>
 						commands.act(id, 'save_preset', {
@@ -645,19 +645,6 @@
 	}
 	.name-row input {
 		flex: 1 1 200px;
-	}
-	.pill {
-		font: inherit;
-		font-size: 14px;
-		min-height: 40px;
-		padding: 0 14px;
-		border-radius: var(--radius-chip);
-		border: 1px solid var(--line);
-		background: var(--surface);
-		color: var(--ink);
-	}
-	.quiet-pill {
-		color: var(--ink-muted);
 	}
 	.link {
 		font: inherit;

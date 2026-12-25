@@ -6,7 +6,7 @@
 />
 
 <!-- A Roku's panel: power; what it shows, with its icon and the video's
-     progress; "Open a channel" — the most used, with each channel's own icon,
+     progress; "Open a channel": the most used, with each channel's own icon,
      the open one lit; then the remote, every channel A–Z, and (on a TV) its
      inputs. The app draws the Roku's name and room above. -->
 <script>
@@ -114,7 +114,7 @@
 		now.kind === 'input'
 			? now.live
 				? `Live TV · channel ${now.live}`
-				: 'An input — what plays on it is up to the device plugged in.'
+				: 'An input. What plays on it is up to the device plugged in.'
 			: now.kind === 'off'
 				? 'Standby. Opening a channel turns it on first.'
 				: now.kind === 'offline'
@@ -150,8 +150,6 @@
 				{:else}
 					<span
 						class="plain"
-						style:background={now.kind === 'input' ? '#3d4a5c' : 'var(--track-off)'}
-						style:color={now.kind === 'input' ? '#ffffff' : 'var(--ink-muted)'}
 						>{now.kind === 'input' ? now.name : now.kind === 'home' ? 'Home' : ''}</span
 					>
 				{/if}
@@ -175,8 +173,8 @@
 		{#if apps.length}
 			<div class="open">
 				<div class="open-head">
-					<span class="label">Open a channel</span>
-					<button class="all" onclick={() => (tab = 'channels')}>All {apps.length} ›</button>
+					<span class="hc-eyebrow">Open a channel</span>
+					<button class="hc-btn quiet small" onclick={() => (tab = 'channels')}>All {apps.length}</button>
 				</div>
 				<div class="quick">
 					{#each quick as app (app.id)}
@@ -199,11 +197,11 @@
 			<p class="hc-quiet">Its channels are read the next time it answers.</p>
 		{/if}
 
-		<div class="seg" role="tablist" aria-label="Show">
+		<div class="hc-tabs" role="tablist" aria-label="Show">
 			{#each tabs as [id, name] (id)}
 				<button
 					role="tab"
-					class:on={tab === id}
+					class="hc-tab"
 					aria-selected={tab === id}
 					onclick={() => (tab = id)}>{name}</button
 				>
@@ -214,7 +212,7 @@
 			<div class="remote">
 				{#if !awake}<p class="hc-quiet">
 						{now.kind === 'off'
-							? 'It is off — turn it on to use the remote.'
+							? 'It is off. Turn it on to use the remote.'
 							: 'It isn’t answering.'}
 					</p>{/if}
 				<div class="row">
@@ -321,8 +319,9 @@
 					}}
 				>
 					<label class="hc-field"
-						><span class="label">Type on the screen</span>
+						><span class="hc-label">Type on the screen</span>
 						<input
+							class="hc-input"
 							type="text"
 							placeholder="e.g. a search"
 							maxlength="200"
@@ -330,13 +329,13 @@
 							disabled={!canRun || !awake}
 						/></label
 					>
-					<button class="key" type="submit" disabled={!canRun || !awake || !text.trim()}
+					<button class="hc-btn" type="submit" disabled={!canRun || !awake || !text.trim()}
 						>Send</button
 					>
 				</form>
 				{#if canFindRemote(dev)}
 					<button
-						class="key find"
+						class="hc-btn find"
 						disabled={!canRun || !awake}
 						onclick={() => send({ action: 'find_remote' })}>Find the remote (it beeps)</button
 					>
@@ -345,8 +344,8 @@
 		{:else if tab === 'channels'}
 			<div class="channels">
 				<label class="hc-field"
-					><span class="label">Find a channel</span>
-					<input type="search" placeholder="e.g. PBS" bind:value={q} /></label
+					><span class="hc-label">Find a channel</span>
+					<input class="hc-input" type="search" placeholder="e.g. PBS" bind:value={q} /></label
 				>
 				<div class="grid">
 					{#each listed as app (app.id)}
@@ -363,7 +362,7 @@
 				</div>
 				{#if !listed.length}<p class="hc-quiet">No channel called “{q}”.</p>{/if}
 				<span class="hc-quiet caption"
-					>All the channels installed on this Roku, A–Z. Tap to open — a TV that's off is turned on
+					>All the channels installed on this Roku, A to Z. Tap to open; a TV that's off is turned on
 					first. Kept when the TV is off, so automations can still pick from them.</span
 				>
 			</div>
@@ -372,7 +371,7 @@
 				<div class="pills">
 					{#each inputs as i (i.id)}
 						<button
-							class="pill"
+							class="hc-chip"
 							class:on={a.app_id === i.id && awake}
 							aria-pressed={a.app_id === i.id && awake}
 							disabled={!canRun}
@@ -387,7 +386,7 @@
 			</div>
 		{/if}
 
-		{#if error}<p class="err" role="alert">{error}</p>{/if}
+		{#if error}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>{/if}
 	</div>
 {/if}
 
@@ -441,6 +440,8 @@
 		width: 72px;
 	}
 	.plain {
+		background: var(--surface-2);
+		color: var(--ink-muted);
 		display: flex;
 		align-items: center;
 		justify-content: center;
@@ -496,19 +497,6 @@
 		justify-content: space-between;
 		align-items: baseline;
 	}
-	.label {
-		font-size: 13px;
-		font-weight: 600;
-		color: var(--ink);
-	}
-	.all {
-		border: none;
-		background: none;
-		padding: 0;
-		color: var(--accent);
-		font-weight: 600;
-		font-size: 14px;
-	}
 	.quick {
 		display: grid;
 		grid-template-columns: repeat(6, minmax(0, 1fr));
@@ -540,28 +528,6 @@
 	}
 	.caption {
 		font-size: 12px;
-	}
-	.seg {
-		display: flex;
-		gap: 6px;
-		padding: 4px;
-		border-radius: 12px;
-		background: var(--nav-on, var(--line));
-	}
-	.seg button {
-		flex: 1;
-		min-height: 40px;
-		border: none;
-		background: none;
-		border-radius: 9px;
-		font-weight: 600;
-		font-size: 14px;
-		color: var(--ink-muted);
-	}
-	.seg button.on {
-		background: var(--surface);
-		color: var(--ink);
-		box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 	}
 	.remote {
 		display: flex;
@@ -631,8 +597,8 @@
 	.ok {
 		border-radius: 50%;
 		border: none;
-		background: #4a2a72;
-		color: #ffffff;
+		background: var(--state-media);
+		color: var(--bg);
 		font-weight: 700;
 	}
 	.type {
@@ -643,7 +609,7 @@
 	.type .hc-field {
 		flex: 1;
 	}
-	.type .key {
+	.type .hc-btn {
 		align-self: flex-end;
 		min-width: 0;
 	}
@@ -679,27 +645,6 @@
 		display: flex;
 		flex-wrap: wrap;
 		gap: 8px;
-	}
-	.pill {
-		min-height: 44px;
-		padding: 0 16px;
-		border-radius: 11px;
-		font-size: 14px;
-		border: 1px solid var(--line);
-		background: var(--surface);
-		color: var(--ink);
-	}
-	.pill.on {
-		border: 2px solid var(--accent);
-		padding: 0 15px;
-		background: color-mix(in srgb, var(--lit-bg) 40%, var(--surface));
-		color: var(--lit-ink, var(--accent));
-		font-weight: 600;
-	}
-	.err {
-		margin: 0;
-		color: var(--alert);
-		font-size: 14px;
 	}
 	p {
 		margin: 0;

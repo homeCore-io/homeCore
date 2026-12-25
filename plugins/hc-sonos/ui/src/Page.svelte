@@ -1,9 +1,9 @@
 <svelte:options customElement={{ tag: 'hc-sonos-page', props: { host: { type: 'Object' } } }} />
 
-<!-- Sonos's plugin page: how many speakers and when they were found; the
-     speakers as the groups they play in — a group is one card, with its
-     music, one volume for the group and each speaker's own; the favourites,
-     to play on the speakers you tick; and the Play together sheet. -->
+<!-- Sonos's plugin page, inside the app's frame (which draws the title, the
+     state and the tabs): what is playing first, a panel per group with its
+     artwork, play or pause and its volumes; the favorites and playlists, to
+     play on the speakers you choose; the alarms; and the Play together sheet. -->
 <script>
 	import Art from './lib/Art.svelte';
 	import Icon from './lib/Icon.svelte';
@@ -24,7 +24,6 @@
 		nowLines,
 		art,
 		playPause,
-		settingsHref,
 		speakersOf,
 		volumeOf
 	} from './lib/sonos.js';
@@ -35,6 +34,9 @@
 
 	let devices = $state([]);
 	$effect(() => hc?.devices.subscribe((list) => (devices = list)));
+	// homeCore's alerts on the speakers, live; older apps have none to give.
+	let alerts = $state();
+	$effect(() => hc?.alerts?.subscribe((list) => (alerts = list)));
 	const label = (d) => hc.devices.label(d);
 	const speakers = $derived(speakersOf(devices, label));
 	const groups = $derived(groupsOf(devices, label));
@@ -62,6 +64,30 @@
 	const found = $derived(
 		status?.last_sweep ? `${status.ssdp === false ? 'Found at the listed addresses' : 'Found on the network'} ${ago(status.last_sweep, tick)}` : ''
 	);
+
+	const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+	// The line the page opens with: how many, and when they were last found.
+	const summary = $derived(
+		[
+			!speakers.length ? 'No speakers yet' : quiet.length ? `${speakers.length - quiet.length} of ${speakers.length} speakers answering` : plural(speakers.length, 'speaker'),
+			favs.length ? plural(favs.length, 'favorite') : '',
+			lists.length ? plural(lists.length, 'playlist') : '',
+			found
+		]
+			.filter(Boolean)
+			.join(' · ')
+	);
+	// What a speaker or group is doing, as a state tag.
+	const stateOf = (d) =>
+		d.available === false
+			? ['bad', 'Not answering']
+			: isPlaying(d)
+				? ['media', 'Playing']
+				: d.attributes.state === 'paused'
+					? ['off', 'Paused']
+					: ['off', 'Stopped'];
+	// homeCore's other alerts on the speakers, which the notices do not already say.
+	const others = $derived((alerts ?? []).filter((x) => x.kind !== 'offline' && !x.acknowledged));
 
 	const roomless = $derived(speakers.filter((d) => !d.room));
 	// Not answering: kept, shown offline, back when they answer.
@@ -114,7 +140,7 @@
 	const setVolume = (d, v) => run(hc.command(d.device_id, { volume: v }));
 	const setGroupVolume = (g, v) => run(hc.command(g.leader.device_id, { action: 'set_group_volume', volume: v }));
 
-	// Something to play — a favourite or a playlist — and the speakers it plays on.
+	// Something to play (a favorite or a playlist) and the speakers it plays on.
 	let pickedFav = $state(null);
 	let pickedKind = $state('fav');
 	const fav = $derived(
@@ -134,7 +160,7 @@
 		if (!fav || !chosen.length) return;
 		playing = true;
 		error = '';
-		// A grouped speaker's favourite plays on its whole group; say it once.
+		// A grouped speaker's favorite plays on its whole group; say it once.
 		const leaders = new Set();
 		const sends = [];
 		for (const id of chosen) {
@@ -170,7 +196,7 @@
 		setTimeout(readStatus, 4000);
 	}
 
-	// Read the favourites and playlists again now; the speakers' new lists
+	// Read the favorites and playlists again now; the speakers' new lists
 	// arrive with their state.
 	let refreshing = $state(false);
 	async function refreshCatalog() {
@@ -184,160 +210,193 @@
 </script>
 
 <div class="page">
-	<header class="top">
-		<div class="status">
-			<span class="pill" class:bad={!speakers.length} class:warn={speakers.length && quiet.length}
-				><span class="hc-dot {!speakers.length ? 'bad' : quiet.length ? 'warn' : 'good'}"></span>{!speakers.length
-					? 'No speakers yet'
-					: quiet.length
-						? `${speakers.length - quiet.length} of ${speakers.length} answering`
-						: `${speakers.length} speaker${speakers.length === 1 ? '' : 's'}`}</span
-			>
-			<span class="hc-quiet">{[found, favs.length ? `${favs.length} favourite${favs.length === 1 ? '' : 's'}` : '', lists.length ? `${lists.length} playlist${lists.length === 1 ? '' : 's'}` : ''].filter(Boolean).join(' · ')}</span>
-		</div>
-		<span class="hc-row">
-			{#if canRun}<button class="hc-pill big" onclick={rescan}>Look for speakers</button>{/if}
-			{#if admin}<button class="hc-pill big" onclick={() => hc.ui.navigate(settingsHref(hc))}>Settings</button>{/if}
-		</span>
-	</header>
+	{#if error}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>{/if}
 
-	{#if roomless.length}
-		<div class="note">
-			<div class="words">
-				<strong>{roomless.length === speakers.length ? "Your speakers aren't in a room yet" : `${listWords(roomless.map(label))} ${roomless.length === 1 ? "isn't" : "aren't"} in a room yet`}</strong>
-				<span class="hc-quiet">{listWords(roomless.map(label))} show{roomless.length === 1 ? 's' : ''} under no room on Home.</span>
-			</div>
-			{#if admin}<button class="link" onclick={() => hc.ui.navigate(devicesHref(hc))}>Place them ›</button>{/if}
-		</div>
-	{/if}
+	<div class="hc-toolbar">
+		<span class="hc-small grow sum">{summary}</span>
+		{#if canRun}<button class="hc-btn" onclick={rescan}>Look for speakers</button>{/if}
+		{#if canRun && speakers.length > 1}<button class="hc-btn go" onclick={() => openSheet(null)}>Group speakers</button>{/if}
+	</div>
+
 	{#if quiet.length}
-		<div class="note quiet">
-			<div class="words">
-				<strong>{listWords(quiet.map(label))} {quiet.length === 1 ? "isn't" : "aren't"} answering</strong>
-				<span class="hc-quiet">{quiet.length === 1 ? 'It stays' : 'They stay'} here, shown offline, with {quiet.length === 1 ? 'its room and automations' : 'their rooms and automations'}, and come{quiet.length === 1 ? 's' : ''} back on {quiet.length === 1 ? 'its' : 'their'} own. Gone for good? Forget {quiet.length === 1 ? 'it' : 'them'}.</span>
-			</div>
-			{#if admin}
-				<span class="hc-row">
-					{#each quiet as d (d.device_id)}<button class="hc-pill danger" onclick={() => forget(d)}>Forget {label(d)}</button>{/each}
-				</span>
-			{/if}
+		<div class="hc-notice bad">
+			<span class="hc-notice-text"
+				>{listWords(quiet.map(label))} {quiet.length === 1 ? "isn't" : "aren't"} answering<span class="hc-small"
+					>{quiet.length === 1 ? 'It stays' : 'They stay'} here, shown offline, with {quiet.length === 1 ? 'its room and automations' : 'their rooms and automations'}, and come{quiet.length === 1 ? 's' : ''} back on {quiet.length === 1 ? 'its' : 'their'} own.{admin ? ` Gone for good? Forget ${quiet.length === 1 ? 'it' : 'them'} under Upkeep.` : ''}</span
+				></span
+			>
 		</div>
 	{/if}
-	{#if error}<p class="err" role="alert">{error}</p>{/if}
-
-	<section>
-		<div class="head">
-			<h2>Speakers</h2>
-			{#if canRun && speakers.length > 1}<button class="hc-pill" onclick={() => openSheet(null)}>Group speakers…</button>{/if}
+	{#if roomless.length}
+		<div class="hc-notice">
+			<span class="hc-notice-text"
+				>{roomless.length === speakers.length ? "Your speakers aren't in a room yet" : `${listWords(roomless.map(label))} ${roomless.length === 1 ? "isn't" : "aren't"} in a room yet`}<span class="hc-small"
+					>{listWords(roomless.map(label))} show{roomless.length === 1 ? 's' : ''} under no room on Home.</span
+				></span
+			>
+			{#if admin}<button class="hc-btn small" onclick={() => hc.ui.navigate(devicesHref(hc))}>Place them</button>{/if}
 		</div>
+	{/if}
+	{#each others as x (x.id)}
+		<div class="hc-notice" class:bad={x.severity === 'error' || x.severity === 'critical'}>
+			<span class="hc-notice-text">{x.message}</span>
+			<button class="hc-btn small" onclick={() => hc.ui.openDevice(x.device_id)}>Open it</button>
+		</div>
+	{/each}
+
+	{#if speakers.length}
 		<div class="grid">
 			{#each groups as g (g.id)}
 				{@const d = g.leader}
-				{@const lines = nowLines(d, { empty: favs.length ? 'Pick a favourite below' : 'Nothing queued' })}
-				<div class="card" class:wide={g.grouped} class:lit={isPlaying(d) || d.attributes.state === "paused"} class:off={d.available === false}>
-					<div class="top-row">
-						<button class="open" aria-label={`Open ${g.name}`} onclick={() => hc.ui.openDevice(d.device_id)}>
-							<Art src={art(d)} size={56} label={lines.title} />
-							<span class="words">
-								<b>{g.grouped ? g.name : label(d)}</b>
-								<span class="line1">{lines.title}</span>
-								<span class="line2 hc-quiet">{lines.sub}</span>
-							</span>
-						</button>
+				{@const lines = nowLines(d, { empty: favs.length ? 'Pick a favorite below' : 'Nothing queued' })}
+				{@const st = stateOf(d)}
+				<section class="hc-panel spk" class:wide={g.grouped} class:playing={isPlaying(d)} class:away={d.available === false}>
+					<div class="spk-head">
+						<h3 class="hc-section-title">{g.grouped ? g.name : label(d)}</h3>
+						<span class="hc-state tag {st[0]}">{st[1]}</span>
+					</div>
+					<button class="open" aria-label={`Open ${g.name}`} onclick={() => hc.ui.openDevice(d.device_id)}>
+						<Art src={art(d)} size={96} label={lines.title} />
+						<span class="words">
+							<span class="line1">{lines.title}</span>
+							<span class="line2 hc-small">{lines.sub}</span>
+						</span>
+					</button>
+					<div class="run">
 						<button
-							class="play"
+							class="hc-btn icon play"
 							aria-label={`${isPlaying(d) ? 'Pause' : 'Play'} ${g.name}`}
 							disabled={!canRun || !hasMusic(d) || d.available === false}
 							onclick={() => run(playPause(hc, d))}><Icon name={isPlaying(d) ? 'pause' : 'play'} size={16} /></button
 						>
+						<div class="vols">
+							{#if g.grouped}
+								<Volume label="Group" strong value={groupVolumeOf(d) ?? volumeOf(d)} disabled={!canRun} onset={(v) => setGroupVolume(g, v)} />
+							{:else}
+								<Volume name={`${label(d)} volume`} value={volumeOf(d)} disabled={!canRun || d.available === false} onset={(v) => setVolume(d, v)} />
+							{/if}
+						</div>
 					</div>
 					{#if g.grouped}
-						<Volume label="Group" strong value={groupVolumeOf(d) ?? volumeOf(d)} disabled={!canRun} onset={(v) => setGroupVolume(g, v)} />
-						{#each g.members as m (m.device_id)}
-							<Volume label={label(m)} value={volumeOf(m)} disabled={!canRun || m.available === false} onset={(v) => setVolume(m, v)} />
-						{/each}
+						<div class="members">
+							{#each g.members as m (m.device_id)}
+								<Volume label={label(m)} value={volumeOf(m)} disabled={!canRun || m.available === false} onset={(v) => setVolume(m, v)} />
+							{/each}
+						</div>
 						{#if canRun}
-							<div class="hc-row">
-								<button class="hc-pill" onclick={() => openSheet(g)}>Change the group</button>
-								<button class="hc-pill" onclick={() => ungroup(g)}>Ungroup</button>
+							<div class="hc-toolbar">
+								<button class="hc-btn small" onclick={() => openSheet(g)}>Change the group</button>
+								<button class="hc-btn small" onclick={() => ungroup(g)}>Ungroup</button>
 							</div>
 						{/if}
-					{:else}
-						<Volume icon name={`${label(d)} volume`} value={volumeOf(d)} disabled={!canRun || d.available === false} onset={(v) => setVolume(d, v)} />
 					{/if}
-				</div>
+				</section>
 			{/each}
 		</div>
-		{#if !speakers.length}
-			<p class="hc-quiet">No speakers found yet. Sonos speakers are found on the network; list their addresses in Settings if they are on another one.</p>
-		{/if}
-	</section>
+	{:else}
+		<section class="hc-panel">
+			<div class="hc-empty">
+				<strong>No speakers found yet</strong>
+				<span>Sonos speakers are found on the network. List their addresses in Settings if they are on another one.</span>
+				{#if canRun}<button class="hc-btn go" onclick={rescan}>Look for speakers</button>{/if}
+			</div>
+		</section>
+	{/if}
 
 	{#if speakers.length}
-		<section>
-			<div class="head">
-				<h2>Favourites</h2>
-				<span class="hc-row tail">
-					<span class="hc-quiet">{favs.length ? 'Your Sonos favourites · tap to choose where it plays' : 'None yet · add some in the Sonos app'}</span>
-					{#if canRun}<button class="hc-pill" disabled={refreshing} onclick={refreshCatalog}>{refreshing ? 'Refreshing…' : 'Refresh'}</button>{/if}
-				</span>
+		<section class="hc-panel">
+			<div class="hc-panel-head">
+				<div>
+					<h2>Favorites</h2>
+					<p class="hc-small">{favs.length ? 'From the Sonos app · choose one, then where it plays' : 'None yet · add some in the Sonos app'}</p>
+				</div>
+				{#if canRun}<button class="hc-btn small" disabled={refreshing} onclick={refreshCatalog}>{refreshing ? 'Refreshing' : 'Refresh'}</button>{/if}
 			</div>
-			<div class="favs">
-				{#each favs as f (f.title)}
-					{@const on = pickedKind === 'fav' && fav?.title === f.title}
-					<button class="fav" class:on aria-pressed={on} onclick={() => pick('fav', f.title)}>
-						<Art src={f.image} fill radius={10} label={f.title} />
-						<b>{f.title}</b>
-					</button>
-				{/each}
-			</div>
-			<div class="head lists">
-				<h2>Playlists</h2>
-				<span class="hc-quiet">{lists.length ? 'Your Sonos playlists' : 'None yet · playlists saved in the Sonos app show here'}</span>
+			{#if favs.length}
+				<div class="favs">
+					{#each favs as f (f.title)}
+						{@const on = pickedKind === 'fav' && fav?.title === f.title}
+						<button class="fav" class:on aria-pressed={on} onclick={() => pick('fav', f.title)} title={f.title}>
+							<span class="ring"><Art src={f.image} fill radius={10} label={f.title} /></span>
+							<span class="fav-name">{f.title}</span>
+						</button>
+					{/each}
+				</div>
+			{/if}
+			<div class="sub-head">
+				<h3 class="hc-eyebrow">Playlists</h3>
+				<span class="hc-small">{lists.length ? 'Saved in the Sonos app' : 'None yet · playlists saved in the Sonos app show here'}</span>
 			</div>
 			{#if lists.length}
 				<div class="favs">
 					{#each lists as f (f.title)}
 						{@const on = pickedKind === 'list' && fav?.title === f.title}
-						<button class="fav" class:on aria-pressed={on} onclick={() => pick('list', f.title)}>
-							<Art src={f.image} fill radius={10} label={f.title} />
-							<b>{f.title}</b>
+						<button class="fav" class:on aria-pressed={on} onclick={() => pick('list', f.title)} title={f.title}>
+							<span class="ring"><Art src={f.image} fill radius={10} label={f.title} /></span>
+							<span class="fav-name">{f.title}</span>
 						</button>
 					{/each}
 				</div>
 			{/if}
 			{#if fav && canRun}
-				<div class="bar">
-					<b class="bar-title">Play {fav.title} on</b>
+				<div class="bar hc-toolbar">
+					<span class="bar-title">Play {fav.title} on</span>
 					{#each speakers as d (d.device_id)}
-						<button class="chip" class:on={chosen.includes(d.device_id)} aria-pressed={chosen.includes(d.device_id)} onclick={() => toggleTarget(d.device_id)}
+						<button class="hc-chip" class:on={chosen.includes(d.device_id)} aria-pressed={chosen.includes(d.device_id)} onclick={() => toggleTarget(d.device_id)}
 							>{label(d)}</button
 						>
 					{/each}
-					<button class="hc-pill go playfav" disabled={!chosen.length || playing} onclick={playFav}>{playing ? 'Playing…' : 'Play'}</button>
+					<span class="grow"></span>
+					<button class="hc-btn go playfav" disabled={!chosen.length || playing} onclick={playFav}><Icon name="play" size={14} />{playing ? 'Playing' : 'Play'}</button>
 				</div>
 			{/if}
 		</section>
 	{/if}
 
 	{#if alarms.length}
-		<section>
-			<div class="head">
+		<section class="hc-panel">
+			<div class="hc-panel-head">
 				<h2>Alarms</h2>
-				<span class="hc-quiet">Set in the Sonos app · switch one off for a day off</span>
+				<span class="hc-small">Set in the Sonos app · switch one off for a day off</span>
 			</div>
-			<div class="alarms hc-card">
+			<ul class="hc-list">
 				{#each alarms as al (al.id)}
-					<label class="alarm" class:offal={!al.enabled}>
+					<li class="hc-item" class:offal={!al.enabled}>
 						<span class="when hc-num">{al.time}</span>
-						<span class="what">
-							<b>{al.room ?? 'Another speaker'} · {al.repeats}</b>
-							<span class="hc-quiet">{al.plays}{al.volume != null ? ` at volume ${al.volume}` : ''}</span>
-						</span>
-						<input type="checkbox" checked={al.enabled} disabled={!canRun || alarmBusy === al.id} aria-label={`Alarm at ${al.time}`} onchange={(e) => switchAlarm(al, e.currentTarget.checked)} />
-					</label>
+						<span class="hc-item-body"
+							>{al.room ?? 'Another speaker'} · {al.repeats}<span class="hc-small">{al.plays}{al.volume != null ? ` at volume ${al.volume}` : ''}</span></span
+						>
+						<input
+							type="checkbox"
+							role="switch"
+							class="hc-switch"
+							checked={al.enabled}
+							disabled={!canRun || alarmBusy === al.id}
+							aria-label={`Alarm at ${al.time}`}
+							onchange={(e) => switchAlarm(al, e.currentTarget.checked)}
+						/>
+					</li>
 				{/each}
+			</ul>
+		</section>
+	{/if}
+
+	{#if admin && quiet.length}
+		<section class="hc-panel">
+			<div class="hc-panel-head">
+				<h2>Upkeep</h2>
+				<span class="hc-small">Rarely needed</span>
 			</div>
+			<ul class="hc-list">
+				{#each quiet as d (d.device_id)}
+					<li class="hc-item">
+						<span class="hc-item-body"
+							>Forget {label(d)}<span class="hc-small">For a speaker that is gone for good. One that is only switched off comes back by itself.</span></span
+						>
+						<button class="hc-btn small danger" onclick={() => forget(d)}>Forget</button>
+					</li>
+				{/each}
+			</ul>
 		</section>
 	{/if}
 </div>
@@ -350,203 +409,64 @@
 	.page {
 		display: flex;
 		flex-direction: column;
-		gap: 28px;
+		gap: var(--space-4);
 		container-type: inline-size;
 	}
-	section {
-		display: flex;
-		flex-direction: column;
-		gap: 14px;
+	.hc-notice-text > .hc-small,
+	.hc-item-body > .hc-small {
+		display: block;
+		font-weight: 500;
 	}
-	h2 {
-		margin: 0;
-		font-size: 20px;
-		font-weight: 600;
-	}
-	.top {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		justify-content: space-between;
-		gap: 16px;
-	}
-	.status {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: 8px;
-	}
-	.status .hc-quiet {
-		font-size: 14px;
-	}
-	.pill {
-		display: inline-flex;
-		align-items: center;
-		gap: 6px;
-		padding: 4px 10px;
-		border-radius: 11px;
-		font-size: 14px;
-		font-weight: 600;
-		background: light-dark(#e6f0e1, #1f3a26);
-		color: light-dark(#2f5a27, #8fd19e);
-	}
-	.pill.bad {
-		background: var(--alert-bg);
-		color: var(--alert);
-	}
-	.pill.warn {
-		background: light-dark(#fbf0d9, #3a3020);
-		color: light-dark(#7a5a12, #e6c27a);
-	}
-	.note.quiet {
-		background: color-mix(in srgb, var(--alert-bg, #fdecea) 55%, var(--surface));
-		border-color: color-mix(in srgb, var(--alert) 25%, var(--surface));
-	}
-	.alarms {
-		display: flex;
-		flex-direction: column;
-		padding: 4px 16px;
-	}
-	.alarm {
-		display: flex;
-		align-items: center;
-		gap: 14px;
-		min-height: 56px;
-		border-bottom: 1px solid var(--line);
-	}
-	.alarm:last-child {
-		border-bottom: none;
-	}
-	.alarm .when {
-		font-size: 20px;
-		font-weight: 600;
-		min-width: 58px;
-	}
-	.alarm .what {
-		flex: 1;
-		display: flex;
-		flex-direction: column;
-		min-width: 0;
-	}
-	.alarm .what b {
-		font-weight: 600;
-		font-size: 15px;
-	}
-	.alarm .what .hc-quiet {
-		font-size: 13px;
-	}
-	.alarm.offal .when,
-	.alarm.offal b {
-		color: var(--ink-muted);
-	}
-	.alarm input {
-		flex: none;
-		width: 18px;
-		height: 18px;
-		accent-color: var(--accent);
-	}
-	.pill .hc-dot {
-		width: 8px;
-		height: 8px;
-	}
-	.big {
-		min-height: 44px;
-	}
-	.note {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		justify-content: space-between;
-		gap: 12px;
-		padding: 14px 18px;
-		border-radius: var(--radius, 14px);
-		background: color-mix(in srgb, var(--lit-bg) 45%, var(--surface));
-		border: 1px solid color-mix(in srgb, var(--lit-bg) 90%, var(--ink) 6%);
-	}
-	.note .words {
-		flex: 1 1 320px;
-		display: flex;
-		flex-direction: column;
-		gap: 2px;
-	}
-	.note strong {
-		font-weight: 600;
-	}
-	.note .hc-quiet {
-		font-size: 14px;
-	}
-	.link {
-		border: none;
-		background: none;
-		padding: 0;
-		color: var(--accent);
-		font-weight: 600;
-	}
-	.err {
-		margin: 0;
-		color: var(--alert);
-	}
-	.head {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: baseline;
-		justify-content: space-between;
-		gap: 4px 12px;
-	}
-	.head .hc-quiet {
-		font-size: 14px;
-	}
-	.head .hc-pill {
-		min-height: 40px;
-	}
-	.head .tail {
-		align-items: center;
-		gap: 12px;
-	}
+	/* What plays: one panel per speaker or group, artwork always the same square. */
 	.grid {
 		display: grid;
-		grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-		gap: 12px;
+		grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+		gap: var(--space-4);
 		align-items: start;
 	}
-	.card {
+	.spk {
 		display: flex;
 		flex-direction: column;
-		gap: 12px;
-		padding: 14px;
-		border-radius: var(--radius, 14px);
-		background: var(--surface);
-		border: 1px solid var(--card-line);
+		gap: var(--space-3);
+		padding: var(--space-4);
 		min-width: 0;
 	}
-	.card.wide {
+	.spk.wide {
 		grid-column: span 2;
 	}
-	.card.lit {
-		background: color-mix(in srgb, var(--lit-bg) 40%, var(--surface));
-		border-color: color-mix(in srgb, var(--track-on) 55%, var(--surface));
+	/* Purple marks playing, here as everywhere. */
+	.spk.playing {
+		border-color: var(--state-media);
 	}
-	.card.off {
+	.spk.away .open,
+	.spk.away .run {
 		opacity: 0.6;
 	}
-	.card .hc-row .hc-pill {
-		min-height: 40px;
-	}
-	.top-row {
+	.spk-head {
 		display: flex;
 		align-items: center;
-		gap: 12px;
+		justify-content: space-between;
+		gap: var(--space-2);
+	}
+	.spk-head h3 {
+		margin: 0;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
 	}
 	.open {
-		flex: 1;
 		display: flex;
 		align-items: center;
-		gap: 12px;
+		gap: var(--space-3);
 		min-width: 0;
 		padding: 0;
 		border: none;
 		background: none;
+		color: inherit;
+		font: inherit;
 		text-align: left;
+		cursor: pointer;
 	}
 	.words {
 		display: flex;
@@ -555,96 +475,118 @@
 		min-width: 0;
 		flex: 1;
 	}
-	.words b {
+	.line1 {
+		font-size: var(--text-row);
+		line-height: 21px;
 		font-weight: 600;
+		display: -webkit-box;
+		-webkit-line-clamp: 2;
+		line-clamp: 2;
+		-webkit-box-orient: vertical;
+		overflow: hidden;
 	}
-	.line1,
 	.line2 {
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
 	}
-	.line1 {
-		font-size: 14px;
+	.run {
+		display: flex;
+		align-items: center;
+		gap: var(--space-3);
 	}
-	.words .line2 {
-		font-size: 13px;
+	.vols {
+		flex: 1;
+		min-width: 0;
 	}
 	.play {
 		flex: none;
-		width: 44px;
-		height: 44px;
-		border-radius: 50%;
-		border: none;
-		background: var(--accent);
-		color: var(--accent-ink);
+		border-radius: 999px;
+	}
+	.spk.playing .play:not(:disabled) {
+		background: var(--state-media);
+		border-color: var(--state-media);
+		color: var(--bg);
+	}
+	.members {
 		display: flex;
-		align-items: center;
-		justify-content: center;
+		flex-direction: column;
+		gap: var(--space-2);
+		padding-top: var(--space-3);
+		border-top: 1px solid var(--card-line);
 	}
-	.play:disabled {
-		opacity: 0.45;
-		cursor: default;
-	}
+	/* Favorites and playlists: square artwork, the name under it. */
 	.favs {
 		display: grid;
-		grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
-		gap: 12px;
+		grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+		gap: var(--space-4);
+		padding: var(--space-4);
 	}
 	.fav {
 		display: flex;
 		flex-direction: column;
-		gap: 10px;
-		padding: 12px;
-		border-radius: var(--radius, 14px);
-		border: 1px solid var(--card-line);
-		background: var(--surface);
-		text-align: left;
+		gap: var(--space-2);
 		min-width: 0;
+		padding: 0;
+		border: none;
+		background: none;
+		color: inherit;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
 	}
-	.fav :global(.art) {
-		height: 80px !important;
-		aspect-ratio: auto;
+	.ring {
+		display: block;
+		border-radius: 10px;
 	}
-	.fav.on {
-		border: 2px solid var(--accent);
-		padding: 11px;
+	/* The chosen one is ringed in ink; amber stays for the action. */
+	.fav.on .ring {
+		outline: 2px solid var(--ink);
+		outline-offset: 2px;
 	}
-	.fav b {
+	.fav-name {
+		font-size: var(--text-small);
+		line-height: 18px;
 		font-weight: 600;
+		overflow-wrap: anywhere;
+		display: -webkit-box;
+		-webkit-box-orient: vertical;
+		-webkit-line-clamp: 2;
+		line-clamp: 2;
+		overflow: hidden;
 	}
-	.bar {
+	.sub-head {
 		display: flex;
 		flex-wrap: wrap;
-		align-items: center;
-		gap: 10px;
-		padding: 14px 16px;
-		border-radius: var(--radius, 14px);
-		background: var(--surface);
-		border: 1px solid var(--card-line);
+		align-items: baseline;
+		justify-content: space-between;
+		gap: var(--space-1) var(--space-3);
+		padding: var(--space-3) var(--space-4);
+		border-top: 1px solid var(--card-line);
+	}
+	.sub-head h3 {
+		margin: 0;
+	}
+	.bar {
+		padding: var(--space-3) var(--space-4);
+		border-top: 1px solid var(--card-line);
 	}
 	.bar-title {
+		font-size: var(--text-body);
 		font-weight: 600;
 	}
-	.chip {
-		min-height: 40px;
-		padding: 0 14px;
-		border-radius: var(--radius-chip, 11px);
-		border: 1px solid var(--line);
-		background: var(--surface);
-	}
-	.chip.on {
-		background: color-mix(in srgb, var(--lit-bg) 40%, var(--surface));
-		border-color: color-mix(in srgb, var(--track-on) 60%, var(--surface));
+	.when {
+		flex: none;
+		min-width: 58px;
+		font-size: var(--text-row);
 		font-weight: 600;
 	}
-	.playfav {
-		margin-left: auto;
-		min-height: 40px;
-		padding: 0 16px;
+	.offal .when,
+	.offal .hc-item-body {
+		color: var(--ink-muted);
 	}
 	@container (max-width: 560px) {
-		.card.wide {
+		.spk.wide {
 			grid-column: auto;
 		}
 	}
@@ -654,14 +596,19 @@
 		}
 		.favs {
 			grid-template-columns: repeat(2, minmax(0, 1fr));
+			gap: var(--space-3);
+			padding: var(--space-3);
+		}
+		.bar .grow {
+			display: none;
 		}
 		.playfav {
-			margin-left: 0;
 			width: 100%;
 			justify-content: center;
 		}
 	}
-	.head.lists {
-		margin-top: 12px;
+	/* The summary keeps a readable width; the buttons wrap under it on a phone. */
+	.sum {
+		min-width: min(100%, 220px);
 	}
 </style>

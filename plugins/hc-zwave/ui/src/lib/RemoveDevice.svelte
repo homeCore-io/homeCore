@@ -69,18 +69,18 @@
 <dialog bind:this={dialog} class="sheet" onclose={() => onclose?.()} aria-label="Remove a device">
 	<div class="body">
 		<div class="title">
-			<span class="kicker">Remove a device</span>
-			<button class="x" aria-label="Close" onclick={close}>×</button>
+			<span class="hc-eyebrow">Remove a device</span>
+			<button class="hc-btn icon quiet x" aria-label="Close" onclick={close}>×</button>
 		</div>
-		<div class="card">
-			<span class="headline">Press the pairing button on the device to remove</span>
+		<div class="hc-panel"><div class="hc-panel-body card">
+			<span class="hc-section-title">Press the pairing button on the device to remove</span>
 			<span class="lead">The same button you used to add it. Any Z-Wave device can be removed this way, even one from another system.</span>
 			{#if rid}
 				<div class="wait"><span class="dot"></span><span>Waiting… {mmss(left)} left</span></div>
 			{/if}
 			{#if removed}
 				<div class="note">
-					<strong>Removed {removed.name}</strong>
+					<strong class="hc-state good">Removed {removed.name}</strong>
 					{#if removed.automations === null}
 						<span class="hc-quiet">Checking its automations…</span>
 					{:else}
@@ -90,27 +90,26 @@
 							<span class="hc-quiet">{off.length} automation{off.length === 1 ? '' : 's'} used it and {off.length === 1 ? 'is' : 'are'} now turned off: {listWords(off)}.</span>
 						{/if}
 						{#if on.length}
-							<span class="hc-quiet">Still on, and missing it: {listWords(on)} — open {on.length === 1 ? 'it' : 'them'} to choose another device.</span>
+							<span class="hc-quiet">Still on, and missing it: {listWords(on)}. Open {on.length === 1 ? 'it' : 'them'} to choose another device.</span>
 						{/if}
 						{#if !off.length && !on.length}
-							<span class="hc-quiet">{removed.other ? 'It wasn’t one of this house’s devices — it is reset now, ready to add.' : 'No automation used it.'}</span>
+							<span class="hc-quiet">{removed.other ? 'It wasn’t one of this house’s devices. It is reset now, ready to add.' : 'No automation used it.'}</span>
 						{/if}
 					{/if}
 				</div>
 			{/if}
-			{#if error}<span class="err" role="alert">{error}</span>{/if}
+			{#if error}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>{/if}
 			<div class="buttons">
 				{#if removed || error}
-					<button class="hc-pill big" onclick={begin}>{removed ? 'Remove another' : 'Try again'}</button>
-					<button class="hc-pill go big" onclick={close}>Done</button>
+					<button class="hc-btn" onclick={begin}>{removed ? 'Remove another' : 'Try again'}</button>
+					<button class="hc-btn go" onclick={close}>Done</button>
 				{:else}
-					<button class="hc-pill big" onclick={close}>Stop</button>
+					<button class="hc-btn" onclick={close}>Stop</button>
 				{/if}
 			</div>
-		</div>
-		<div class="card soft">
-			<strong>A device that’s broken or gone</strong>
-			<span class="hc-quiet">If it can’t press a button any more, open it from the page: once it’s “Not answering”, its Health tab offers “Remove it from the network” — or “Replace it” to put a new one in its place and keep its automations.</span>
+		</div></div>
+		<div class="hc-notice">
+			<span class="hc-notice-text">A device that’s broken or gone<span class="hc-small">If it can’t press a button any more, open it from the page: once it’s “Not answering”, its Health tab offers “Remove it from the network”, or “Replace it” to put a new one in its place and keep its automations.</span></span>
 		</div>
 	</div>
 </dialog>
@@ -119,7 +118,7 @@
 	.sheet {
 		border: none;
 		padding: 0;
-		border-radius: 18px;
+		border-radius: var(--r-l);
 		background: var(--bg, var(--surface));
 		color: var(--ink);
 		width: min(560px, calc(100vw - 32px));
@@ -140,56 +139,37 @@
 		align-items: center;
 		justify-content: space-between;
 	}
-	.kicker {
-		font-size: 12px;
-		font-weight: 600;
-		letter-spacing: 0.04em;
-		text-transform: uppercase;
-		color: var(--ink-muted);
-	}
 	.x {
-		width: 40px;
-		height: 40px;
-		border-radius: 50%;
-		border: none;
-		background: transparent;
-		font-size: 22px;
-		color: var(--ink);
+		font-size: 20px;
+		font-weight: 400;
 	}
 	.card {
 		display: flex;
 		flex-direction: column;
-		gap: 14px;
-		padding: 22px;
-		border-radius: 18px;
-		background: var(--surface);
-		border: 1px solid var(--card-line);
+		gap: var(--space-3);
 	}
-	.card.soft {
-		gap: 6px;
-		padding: 18px 22px;
-	}
-	.headline {
-		font-size: 20px;
-		font-weight: 600;
+	.hc-notice-text .hc-small {
+		display: block;
+		margin-top: 2px;
 	}
 	.lead {
-		font-size: 15px;
+		font-size: var(--text-body);
+		line-height: 20px;
 		color: var(--ink-muted);
 	}
 	.wait {
 		display: flex;
 		align-items: center;
 		gap: 10px;
-		background: color-mix(in srgb, var(--bg, #f3f0e8) 70%, var(--surface));
-		border-radius: 12px;
+		background: var(--surface-2);
+		border-radius: var(--r-m);
 		padding: 12px 14px;
 	}
 	.dot {
 		width: 10px;
 		height: 10px;
 		border-radius: 50%;
-		background: var(--track-on, #c98a1a);
+		background: var(--state-on);
 		animation: pulse 1.6s ease-in-out infinite;
 	}
 	@keyframes pulse {
@@ -201,25 +181,20 @@
 		display: flex;
 		flex-direction: column;
 		gap: 4px;
-		background: color-mix(in srgb, var(--lit-bg) 45%, var(--surface));
-		border: 1px solid color-mix(in srgb, var(--lit-bg) 90%, var(--ink) 6%);
-		border-radius: 12px;
-		padding: 12px 14px;
+		background: var(--state-good-bg);
+		border-radius: var(--r-m);
+		padding: var(--space-3);
+	}
+	.note .hc-state {
+		white-space: normal;
 	}
 	.note .hc-quiet {
 		font-size: 14px;
-	}
-	.err {
-		color: var(--alert);
 	}
 	.buttons {
 		display: flex;
 		flex-wrap: wrap;
 		gap: 8px;
 		justify-content: flex-end;
-	}
-	.hc-pill.big {
-		min-height: 44px;
-		padding: 0 16px;
 	}
 </style>

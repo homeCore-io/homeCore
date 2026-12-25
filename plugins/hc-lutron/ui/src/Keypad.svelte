@@ -91,17 +91,15 @@
 							<span class="name">{sel.name}</span>
 						</div>
 						<div class="col">
-							<button class="hc-pill go big" disabled={!canPress || busy === 'press'} onclick={press}>{busy === 'press' ? 'Pressing…' : 'Press'}</button>
-							<span class="hint">Does what the keypad does when it's pressed.</span>
+							<button class="hc-btn go large" disabled={!canPress || busy === 'press'} onclick={press}>{busy === 'press' ? 'Pressing' : 'Press'}</button>
+							<span class="hc-small">Does what the keypad does when it's pressed.</span>
 						</div>
 						{#if hasLed}
 							<div class="col">
-								<span class="sub">Its light</span>
-								<div class="choices" role="radiogroup" aria-label={`${sel.name}'s light`}>
+								<span class="hc-eyebrow">Its light</span>
+								<div class="hc-seg" role="radiogroup" aria-label={`${sel.name}'s light`}>
 									{#each LED_STATES as c (c.value)}
 										<button
-											class="choice"
-											class:on={led(sel.number) === c.value}
 											role="radio"
 											aria-checked={led(sel.number) === c.value}
 											disabled={!canPress || busy !== ''}
@@ -109,27 +107,27 @@
 										>
 									{/each}
 								</div>
-								<span class="hint">The repeater may change it back when its scene changes.</span>
+								<span class="hc-small">The repeater may change it back when its scene changes.</span>
 							</div>
 						{:else}
-							<span class="hint">This button has no light of its own.</span>
+							<span class="hc-small">This button has no light of its own.</span>
 						{/if}
 					</div>
 				{/if}
 			</div>
-			{#if error}<p class="err" role="alert">{error}</p>{/if}
+			{#if error}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>{/if}
 		{:else}
 			<p class="hc-quiet">The plugin hasn't said which buttons this keypad has. Read the repeater's layout in the plugin's settings.</p>
 		{/if}
 
 		<div class="col">
-			<span class="sub">Last pressed</span>
+			<span class="hc-eyebrow">Last pressed</span>
 			{#if log.length}
-				<div class="list">
+				<ul class="hc-list box">
 					{#each log as p (`${p.at}${p.number}`)}
-						<div class="row"><span>{p.name}, {p.how}</span><span class="hc-quiet">{ago(p.at)}</span></div>
+						<li class="hc-item"><span class="hc-item-body plain">{p.name}, {p.how}</span><span class="hc-small">{ago(p.at)}</span></li>
 					{/each}
-				</div>
+				</ul>
 			{:else}
 				<p class="hc-quiet">No presses seen yet.</p>
 			{/if}
@@ -137,16 +135,16 @@
 
 		{#if sel && hc.me.can('automations:read')}
 			<div class="col">
-				<span class="sub">Automations on this button</span>
+				<span class="hc-eyebrow">Automations on this button</span>
 				{#each mine as r (r.id)}
 					<button class="link-row" onclick={() => hc.ui.navigate(`/settings/automations/${encodeURIComponent(r.id)}`)}
-						><span>{r.name}</span><span class="open">Open ›</span></button
+						><span>{r.name}</span><span class="open">Open</span></button
 					>
 				{:else}
 					<p class="hc-quiet">None yet.</p>
 				{/each}
 				{#if canWrite}
-					<button class="link" onclick={() => hc.ui.navigate('/settings/automations/new')}>+ When {sel.name} is pressed…</button>
+					<button class="hc-btn small start" onclick={() => hc.ui.navigate('/settings/automations/new')}>New automation for {sel.name}</button>
 				{/if}
 			</div>
 		{/if}
@@ -191,82 +189,40 @@
 		flex-direction: column;
 		gap: 6px;
 	}
-	.sub {
-		font-size: 13px;
-		font-weight: 600;
+	.hc-seg {
+		align-self: flex-start;
 	}
-	.hint {
-		font-size: 12px;
-		color: var(--ink-muted);
-	}
-	.big {
-		min-height: 44px;
-		justify-content: center;
-		width: 100%;
-	}
-	.choices {
-		display: grid;
-		grid-template-columns: repeat(2, minmax(0, 1fr));
-		gap: 6px;
-	}
-	.choice {
-		min-height: 40px;
-		border-radius: var(--radius-chip, 11px);
+	.box {
 		border: 1px solid var(--line);
-		background: var(--surface);
-		font-size: 14px;
-	}
-	.choice.on {
-		background: color-mix(in srgb, var(--track-on) 10%, var(--surface));
-		border-color: color-mix(in srgb, var(--track-on) 60%, var(--surface));
-		font-weight: 600;
-	}
-	.list {
-		display: flex;
-		flex-direction: column;
-		border: 1px solid var(--card-line);
-		border-radius: var(--radius, 14px);
+		border-radius: var(--r-m);
 		overflow: hidden;
 	}
-	.row {
-		display: flex;
-		justify-content: space-between;
-		gap: 12px;
-		padding: 10px 14px;
-		font-size: 14px;
+	.plain {
+		font-weight: 500;
 	}
-	.row + .row {
-		border-top: 1px solid var(--card-line);
-	}
-	.row .hc-quiet {
-		font-size: 14px;
+	.box .hc-small {
 		white-space: nowrap;
 	}
 	.link-row {
 		display: flex;
 		justify-content: space-between;
-		gap: 12px;
-		padding: 12px 14px;
-		border: 1px solid var(--card-line);
-		border-radius: var(--radius, 14px);
+		gap: var(--space-3);
+		padding: var(--space-3) var(--space-4);
+		border: 1px solid var(--line);
+		border-radius: var(--r-m);
 		background: var(--surface);
-		font-size: 14px;
+		color: inherit;
+		font: inherit;
+		font-size: var(--text-body);
 		text-align: left;
+		cursor: pointer;
 	}
-	.open,
-	.link {
+	.open {
 		color: var(--accent);
+		font-weight: 600;
 	}
-	.link {
+	.start {
 		align-self: flex-start;
-		border: none;
-		background: none;
-		padding: 0;
-		font-size: 14px;
-	}
-	.err {
-		margin: 0;
-		color: var(--alert);
 	}
 	@container (max-width: 380px) {
 		.top {

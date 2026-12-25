@@ -24,13 +24,13 @@
 </script>
 
 {#if !station}
-	<p class="hc-quiet">No weather station has reported yet.</p>
+	<div class="hc-panel"><div class="hc-empty"><strong>No weather station has reported yet</strong><span>Its readings show here, large, with the first upload.</span></div></div>
 {:else}
 	<div class="now">
-		<section class="hc-card big">
-			<div class="hc-head">
-				<span class="hc-label">Outside</span>
-				<span class="hc-quiet" class:late={stale(station.last_seen)}>{ago(station.last_seen)}</span>
+		<section class="hc-panel"><div class="hc-panel-body cell big">
+			<div class="row">
+				<span class="hc-eyebrow">Outside</span>
+				<span class="hc-small" class:late={stale(station.last_seen)}>{ago(station.last_seen)}</span>
 			</div>
 			<div class="temp"><b class="hc-num">{value(s, 'temperature')}</b><span>{deg}</span></div>
 			<div class="facts">
@@ -45,10 +45,10 @@
 						><span class="hc-label">VPD</span> <b class="hc-num">{fmt(s.vpd, 2)} kPa</b></span
 					>{/if}
 			</div>
-		</section>
+		</div></section>
 
-		<section class="hc-card wind">
-			<span class="hc-label">Wind</span>
+		<section class="hc-panel"><div class="hc-panel-body cell wind">
+			<span class="hc-eyebrow">Wind</span>
 			<Compass
 				dir={s.wind_direction}
 				avg={s.wind_direction_avg10m}
@@ -56,17 +56,15 @@
 				gust={own(s, 'wind_gust')[0]}
 				unit={own(s, 'wind_speed')[1]}
 			/>
-			<span class="hc-quiet"
+			<span class="hc-small"
 				>Strongest today {value(s, 'wind_gust_daily_max')} {unitFor(s, 'wind_gust_daily_max')}</span
 			>
-		</section>
+		</div></section>
 
-		<section class="hc-card">
-			<div class="hc-head">
-				<span class="hc-label">Rain</span>
-				{#if rain}<span class="hc-tag" class:good={!raining} class:warn={raining}
-						>{raining ? 'Raining' : 'Dry'}</span
-					>{/if}
+		<section class="hc-panel"><div class="hc-panel-body cell">
+			<div class="row">
+				<span class="hc-eyebrow">Rain</span>
+				{#if rain}<span class="hc-state tag {raining ? 'info' : 'good'}">{raining ? 'Raining' : 'Dry'}</span>{/if}
 			</div>
 			{#if rain}
 				<div class="temp small"><b class="hc-num">{n(r.rain_daily_mm, 'mm')}</b><span>{rainUnit} today</span></div>
@@ -78,12 +76,12 @@
 					<dt>Year</dt><dd>{n(r.rain_yearly_mm, 'mm')} {rainUnit}</dd>
 				</dl>
 			{:else}
-				<p class="hc-quiet">No rain gauge.</p>
+				<span class="hc-small">No rain gauge.</span>
 			{/if}
-		</section>
+		</div></section>
 
-		<section class="hc-card">
-			<span class="hc-label">Sky and air</span>
+		<section class="hc-panel"><div class="hc-panel-body cell">
+			<span class="hc-eyebrow">Sky and air</span>
 			<dl>
 				<dt>Pressure</dt>
 				<dd>{value(s, 'pressure', unitFor(s, 'pressure') === 'hPa' ? 0 : 2)} {unitFor(s, 'pressure')}{pressureTrend ? ` · ${pressureTrend}` : ''}</dd>
@@ -102,7 +100,7 @@
 					<dd>{value(indoor.attributes, 'temperature')}{inDeg} · {fmt(indoor.attributes.humidity, 0)}%</dd>
 				{/if}
 			</dl>
-		</section>
+		</div></section>
 	</div>
 {/if}
 
@@ -110,12 +108,25 @@
 	.now {
 		display: grid;
 		grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
-		gap: 14px;
+		gap: var(--space-4);
+	}
+	.cell {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-3);
+		height: 100%;
+		box-sizing: border-box;
+	}
+	.row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--space-2);
 	}
 	.temp {
 		display: flex;
 		align-items: flex-start;
-		gap: 4px;
+		gap: var(--space-1);
 		line-height: 1;
 	}
 	.temp b {
@@ -123,7 +134,7 @@
 		font-weight: 600;
 	}
 	.temp span {
-		font-size: 20px;
+		font-size: var(--text-section);
 		color: var(--ink-muted);
 		margin-top: 6px;
 	}
@@ -131,27 +142,31 @@
 		font-size: 34px;
 	}
 	.temp.small span {
-		font-size: 14px;
+		font-size: var(--text-body);
 		align-self: flex-end;
 		margin: 0 0 4px;
 	}
 	.facts {
 		display: flex;
 		flex-wrap: wrap;
-		gap: 6px 16px;
+		gap: 6px var(--space-4);
+		font-size: var(--text-body);
+	}
+	.facts .hc-label {
+		color: var(--ink-muted);
 	}
 	.wind {
 		align-items: center;
 	}
-	.wind .hc-label {
+	.wind .hc-eyebrow {
 		align-self: flex-start;
 	}
 	dl {
 		display: grid;
 		grid-template-columns: max-content 1fr;
-		gap: 4px 12px;
+		gap: var(--space-1) var(--space-3);
 		margin: 0;
-		font-size: 14px;
+		font-size: var(--text-body);
 	}
 	dt {
 		color: var(--ink-muted);
@@ -161,6 +176,6 @@
 		font-variant-numeric: tabular-nums;
 	}
 	.late {
-		color: var(--alert);
+		color: var(--state-bad-ink);
 	}
 </style>

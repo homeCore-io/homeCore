@@ -63,7 +63,7 @@
 		{/if}
 	{:else}
 		<p class="hc-quiet">
-			No scenes yet — add the bridge's scenes in the plugin's settings (the integration report has
+			No scenes yet. Add the bridge's scenes in the plugin's settings (the integration report has
 			them).
 		</p>
 	{/if}
@@ -102,9 +102,9 @@
 	.scene {
 		min-height: 48px;
 		padding: 0 12px;
-		border-radius: var(--radius-chip, 11px);
+		border-radius: var(--r-m);
 		border: 1px solid var(--line);
-		background: color-mix(in srgb, var(--bg, #f3f0e8) 50%, var(--surface));
+		background: color-mix(in srgb, var(--bg) 50%, var(--surface));
 		color: var(--ink);
 		padding: 6px 10px;
 		font-size: 14px;

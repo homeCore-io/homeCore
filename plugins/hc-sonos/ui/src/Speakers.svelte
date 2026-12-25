@@ -36,7 +36,7 @@
 <div class="hc-tile card {form}">
 	<div class="top">
 		<span class="hc-tile-name">{title}</span>
-		<button class="link" onclick={() => hc.ui.navigate(pageHref(hc))}>Sonos ›</button>
+		<button class="link" onclick={() => hc.ui.navigate(pageHref(hc))}>Sonos</button>
 	</div>
 	{#if shown.length}
 		<div class="list">

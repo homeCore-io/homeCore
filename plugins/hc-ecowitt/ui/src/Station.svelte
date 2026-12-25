@@ -45,32 +45,27 @@
 <div class="station">
 	<Now {devices} {pressureTrend} />
 
-	<section class="hc-card">
-		<span class="hc-label">The last day</span>
-		<div class="days">
+	<section class="hc-panel">
+		<div class="hc-panel-head"><h2>The last day</h2></div>
+		<div class="hc-panel-body days">
 			<Spark points={series(temp, tempUnit(station?.attributes))} label="Temperature" unit={u(tempUnit(station?.attributes))} />
 			<Spark points={series(wind, 'm/s')} label="Wind" unit={` ${u('m/s')}`} />
-			<Spark
-				points={series(pressure, 'hPa')}
-				label="Pressure"
-				unit={` ${u('hPa')}`}
-				digits={u('hPa') === 'hPa' ? 0 : 2}
-			/>
+			<Spark points={series(pressure, 'hPa')} label="Pressure" unit={` ${u('hPa')}`} digits={u('hPa') === 'hPa' ? 0 : 2} />
 		</div>
 	</section>
 
 	{#if others.length}
-		<section class="hc-card">
-			<span class="hc-label">On the same gateway</span>
-			<ul>
+		<section class="hc-panel">
+			<div class="hc-panel-head"><h2>On the same gateway</h2></div>
+			<ul class="hc-list">
 				{#each others as d (d.device_id)}
-					<li>
-						<button type="button" onclick={() => hc.ui.openDevice(d.device_id)}>
-							<span class="name">{hc.devices.label(d)}</span>
-							<span class="hc-quiet">{kindOf(d.device_type)}{d.room ? ` · ${d.room}` : ''}</span>
-							<span class="hc-num what">{reading(d)}</span>
-							<span class="hc-quiet">{ago(d.last_seen)}</span>
-						</button>
+					<li class="hc-item">
+						<span class="hc-item-body"
+							><button type="button" class="name" onclick={() => hc.ui.openDevice(d.device_id)}>{hc.devices.label(d)}</button><span class="hc-small"
+								>{kindOf(d.device_type)}{d.room ? ` · ${d.room}` : ''}</span
+							></span
+						>
+						<span class="what"><span class="hc-num">{reading(d)}</span><span class="hc-small">{ago(d.last_seen)}</span></span>
 					</li>
 				{/each}
 			</ul>
@@ -82,44 +77,38 @@
 	.station {
 		display: flex;
 		flex-direction: column;
-		gap: 14px;
+		gap: var(--space-4);
+	}
+	.hc-panel {
+		overflow: hidden;
 	}
 	.days {
 		display: grid;
 		grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
-		gap: 14px;
-	}
-	ul {
-		list-style: none;
-		margin: 0;
-		padding: 0;
-	}
-	li + li {
-		border-top: 1px solid var(--card-line);
-	}
-	button {
-		width: 100%;
-		display: grid;
-		grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1.4fr) auto;
-		gap: 8px;
-		align-items: baseline;
-		padding: 10px 0;
-		border: none;
-		background: none;
-		color: var(--ink);
-		font: inherit;
-		text-align: left;
-		cursor: pointer;
+		gap: var(--space-4);
 	}
 	.name {
+		display: block;
+		max-width: 100%;
+		padding: 0;
+		border: 0;
+		background: none;
+		color: inherit;
+		font: inherit;
 		font-weight: 600;
+		text-align: left;
+		overflow-wrap: anywhere;
+		cursor: pointer;
 	}
-	@media (max-width: 560px) {
-		button {
-			grid-template-columns: 1fr auto;
-		}
-		.what {
-			grid-column: 1 / -1;
-		}
+	.hc-item-body .hc-small {
+		display: block;
+	}
+	.what {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-end;
+		gap: 2px;
+		min-width: 0;
+		text-align: right;
 	}
 </style>

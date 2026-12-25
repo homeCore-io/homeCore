@@ -1,0 +1,17 @@
+{
+	"src/Page.svelte": {
+		"size": 1
+	},
+	"src/Pico.svelte": {
+		"size": 3
+	},
+	"src/PicoCard.svelte": {
+		"size": 1
+	},
+	"src/ScenesSettings.svelte": {
+		"size": 1
+	},
+	"src/Step.svelte": {
+		"font": 1
+	}
+}

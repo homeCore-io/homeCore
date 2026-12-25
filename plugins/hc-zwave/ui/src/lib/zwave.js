@@ -130,7 +130,7 @@ export function lowBattery(node, device, alerts) {
 	return b <= (device?.device_type === 'lock' ? 30 : 20);
 }
 
-export const SIGNAL_WORDS = { good: 'Good', fair: 'Fair', poor: 'Poor', unknown: '—' };
+export const SIGNAL_WORDS = { good: 'Good', fair: 'Fair', poor: 'Poor', unknown: 'Not measured' };
 export const STATUS_WORDS = { alive: 'Answering', awake: 'Answering', asleep: 'Asleep', dead: 'Not answering', unknown: 'Not heard yet' };
 
 /** The nodes that are devices (not the controller), with their homeCore device. */
@@ -201,7 +201,7 @@ export function eventWords(ev, names = {}, by = '') {
 		case 'locked':
 			return { what: code ? `Locked with ${code}` : 'Locked', how };
 		case 'jammed':
-			return { what: 'Jammed — the bolt didn’t move', how: ev.method === 'auto' ? 'by itself' : '' };
+			return { what: 'Jammed: the bolt didn’t move', how: ev.method === 'auto' ? 'by itself' : '' };
 		case 'wrong_code':
 			return { what: 'Wrong code entered', how };
 		case 'code_added':

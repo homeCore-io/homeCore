@@ -24,7 +24,7 @@
 		busy = true;
 		const err = await applySettings(deviceId, { um: { AudioReactive: part } }, restart);
 		busy = false;
-		msg = err ?? (restart ? 'Saved — the controller is restarting.' : 'Saved.');
+		msg = err ?? (restart ? 'Saved. The controller is restarting.' : 'Saved.');
 		await reload();
 	}
 	const cfg = $derived(audio.config ?? {});
@@ -61,7 +61,7 @@
 	</div>
 	<div class="cols">
 		<label class="f"
-			><span class="label">Gain · <span class="num">{cfg.gain ?? '—'}</span></span>
+			><span class="label">Gain · <span class="num">{cfg.gain ?? 'not set'}</span></span>
 			<input
 				type="range"
 				min="1"
@@ -72,7 +72,7 @@
 			/></label
 		>
 		<label class="f"
-			><span class="label">Ignore sound below · <span class="num">{cfg.squelch ?? '—'}</span></span>
+			><span class="label">Ignore sound below · <span class="num">{cfg.squelch ?? 'not set'}</span></span>
 			<input
 				type="range"
 				min="0"
@@ -90,9 +90,9 @@
 				onchange={(e) => put({ config: { AGC: Number(e.currentTarget.value) } })}
 			>
 				<option value={0}>No</option>
-				<option value={1}>Yes — normal</option>
-				<option value={2}>Yes — vivid</option>
-				<option value={3}>Yes — lazy</option>
+				<option value={1}>Yes, normal</option>
+				<option value={2}>Yes, vivid</option>
+				<option value={3}>Yes, lazy</option>
 			</select></label
 		>
 		<label class="f"
@@ -102,7 +102,7 @@
 				disabled={busy}
 				onchange={(e) => put({ sync: { mode: Number(e.currentTarget.value) } })}
 			>
-				<option value={0}>Off — its own microphone</option>
+				<option value={0}>Off: its own microphone</option>
 				<option value={1}>Send what it hears</option>
 				<option value={2}>Listen to another’s</option>
 			</select></label

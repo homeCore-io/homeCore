@@ -39,7 +39,7 @@
 				{#each paletteOf(s) as c, i (i)}<span style:background={c}></span>{/each}
 			</span>
 			<b>{hc.devices.label(s)}</b>
-			{#if s.attributes.smart}<span class="where">changes through the day</span>{/if}
+			{#if s.attributes.smart}<span class="where">Changes through the day</span>{/if}
 			{#if where}<span class="where">{s.attributes.group_name}</span>{/if}
 		</button>
 	{/each}
@@ -48,22 +48,26 @@
 <style>
 	.tiles {
 		display: grid;
-		gap: 8px;
+		gap: var(--space-2);
 	}
 	.scene {
 		display: flex;
 		flex-direction: column;
-		gap: 7px;
-		padding: 9px;
-		border-radius: 12px;
-		border: 1px solid var(--card-line);
+		gap: 6px;
+		padding: var(--space-2);
+		border-radius: var(--r-m);
+		border: 1px solid var(--line);
 		background: var(--surface);
+		color: inherit;
+		font: inherit;
 		text-align: left;
+		cursor: pointer;
 		min-width: 0;
 	}
+	/* The running scene: lit, so the lit color. */
 	.scene.on {
-		border-color: var(--accent);
-		box-shadow: inset 0 0 0 1px var(--accent);
+		border-color: var(--state-on);
+		box-shadow: inset 0 0 0 1px var(--state-on);
 	}
 	.scene.busy {
 		opacity: 0.6;
@@ -71,7 +75,7 @@
 	.pal {
 		display: flex;
 		height: 34px;
-		border-radius: 8px;
+		border-radius: var(--r-s);
 		overflow: hidden;
 	}
 	.compact .pal {
@@ -81,17 +85,17 @@
 		flex: 1;
 	}
 	b {
-		font-size: 14px;
+		font-size: var(--text-body);
 		font-weight: 600;
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
 	}
 	.compact b {
-		font-size: 12.5px;
+		font-size: var(--text-small);
 	}
 	.where {
-		font-size: 11px;
+		font-size: var(--text-label);
 		color: var(--ink-muted);
 	}
 </style>

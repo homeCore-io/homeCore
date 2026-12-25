@@ -100,7 +100,7 @@
 					<span class="hc-tile-name">{name}</span>
 					<span class="hc-tile-state one">{off ? 'Not reporting' : [lockState(dev), cardLine(dev)].filter(Boolean).join(' · ')}</span>
 				</span>
-				<button class="act ghost" disabled={!canRun || busy} onclick={toggle}>{locked ? 'Unlock…' : 'Lock'}</button>
+				<button class="act ghost" disabled={!canRun || busy} onclick={toggle}>{locked ? 'Unlock' : 'Lock'}</button>
 			</span>
 			{#if error}<span class="err" role="alert">{error}</span>{/if}
 		{:else}
@@ -112,7 +112,7 @@
 				</span>
 			</span>
 			{#if line}<span class="hc-tile-state line" class:low={batteryLow(dev, alerts)}>{line}</span>{/if}
-			<button class="act" disabled={!canRun || busy} onclick={toggle}>{locked ? 'Unlock…' : 'Lock'}</button>
+			<button class="act" disabled={!canRun || busy} onclick={toggle}>{locked ? 'Unlock' : 'Lock'}</button>
 			{#if error}<span class="err" role="alert">{error}</span>{/if}
 		{/if}
 	</div>
@@ -169,7 +169,7 @@
 		font-size: 13px;
 	}
 	.line.low {
-		color: var(--alert);
+		color: var(--state-bad-ink);
 	}
 	.off {
 		opacity: 0.75;
@@ -180,12 +180,12 @@
 		align-items: center;
 		justify-content: center;
 		border-radius: 12px;
-		color: var(--alert);
-		background: color-mix(in srgb, var(--alert-bg, #fbe9e2) 80%, var(--surface));
+		color: var(--state-bad-ink);
+		background: color-mix(in srgb, var(--state-bad-bg) 80%, var(--surface));
 	}
 	.ic.shut {
-		color: light-dark(#2f5a27, #8fd19e);
-		background: light-dark(#e6f0e1, #1f3a26);
+		color: var(--state-good-ink);
+		background: var(--state-good-bg);
 	}
 	.words {
 		flex: 1;
@@ -197,10 +197,10 @@
 	.st {
 		font-size: 14px;
 		font-weight: 600;
-		color: light-dark(#2f5a27, #8fd19e);
+		color: var(--state-good-ink);
 	}
 	.st.open {
-		color: var(--alert);
+		color: var(--state-bad-ink);
 	}
 	.one {
 		overflow: hidden;
@@ -228,7 +228,7 @@
 	}
 	.err {
 		font-size: 12px;
-		color: var(--alert);
+		color: var(--state-bad-ink);
 	}
 	.reading {
 		font-size: 30px;
@@ -240,7 +240,7 @@
 		font-size: 20px;
 	}
 	.reading.bad {
-		color: var(--alert);
+		color: var(--state-bad-ink);
 	}
 	.probe .hc-tile-name,
 	.probe .hc-tile-state {

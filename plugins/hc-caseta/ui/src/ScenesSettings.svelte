@@ -76,7 +76,7 @@
 		/></label
 	>
 	<div class="box">
-		<span class="title">Which scenes</span>
+		<span class="hc-eyebrow">Which scenes</span>
 		<ul>
 			{#each rows as s, i (s.device_id)}
 				<li
@@ -114,7 +114,7 @@
 					</label>
 					<button
 						class="grip"
-						aria-label={`Move ${hc.devices.label(s)} — arrow keys`}
+						aria-label={`Move ${hc.devices.label(s)}, with the arrow keys`}
 						onkeydown={(e) => keys(e, s.device_id, i)}>⋮⋮</button
 					>
 				</li>
@@ -135,12 +135,9 @@
 		flex-direction: column;
 		gap: 10px;
 		padding: 16px;
-		border-radius: var(--radius, 14px);
-		border: 1px solid var(--card-line);
+		border-radius: var(--r-l);
+		border: 1px solid var(--line);
 		background: var(--surface);
-	}
-	.title {
-		font-weight: 600;
 	}
 	ul {
 		list-style: none;

@@ -1,10 +1,12 @@
 <svelte:options customElement={{ tag: 'hc-caseta-page', props: { host: { type: 'Object' } } }} />
 
-<!-- Caséta's plugin page: whether the Smart Bridge is connected and when it
-     last said anything; the lights and plugs with what each works as (from
-     Settings) and a hint where a "switch" dims; each Pico's buttons and what
-     they start; the bridge's scenes to run, with the automations that use
-     them; and what the bridge talks about that nobody set up here. -->
+<!-- Caséta's plugin page, inside the app's frame (which says the name, the
+     version and whether the plugin runs): figures first; what needs a look;
+     the bridge's scenes to run, with the automations that use them; the
+     lights and plugs with what each works as (from Settings) and a hint
+     where a "switch" dims; each Pico's buttons and what they start; what the
+     bridge talks about that nobody set up here; and, at the foot, what is
+     rarely needed. -->
 <script>
 	import { adopt, ago, automationsOn, buttonsOf, loadRules } from './lib/lutron.js';
 	import {
@@ -81,9 +83,9 @@
 		buttonsOf(p).map((b) => ({ ...b, rules: automationsOn(rules, p.device_id, b.number) }));
 	const lastLine = (p) => {
 		const last = picoOf(p)?.last;
-		if (last) return `last: ${last.name}, ${clock(last.at)}`;
-		if (p.attributes.last_button_name) return `last: ${p.attributes.last_button_name}`;
-		return 'never pressed';
+		if (last) return `${last.name}, ${clock(last.at)}`;
+		if (p.attributes.last_button_name) return p.attributes.last_button_name;
+		return 'No presses seen yet';
 	};
 
 	let running = $state('');
@@ -106,399 +108,422 @@
 		}, 2000);
 	}
 	const go = (tab) => hc.ui.navigate(settingsHref(hc, tab));
+
+	// A light's state as a dot and a word.
+	const nowTone = (d) => (d.available === false ? 'bad' : d.attributes.on === true || (d.attributes.position ?? 0) > 0 ? 'on' : 'off');
+
+	// homeCore's alerts on Caséta's devices that nobody has answered.
+	let alerts = $state();
+	$effect(() => hc?.alerts?.subscribe((list) => (alerts = list)));
+	const open = $derived((alerts ?? []).filter((x) => !x.acknowledged));
+
+	// The figures at the top.
+	const unused = $derived(picos.filter((p) => !picoOf(p)?.assumed && rows(p).every((b) => !b.rules.length)).length);
+	const stats = $derived([
+		{
+			label: 'Smart Bridge',
+			value: !status ? 'Asking' : link.good ? 'Connected' : status.state === 'connecting' ? 'Connecting' : 'Not connected',
+			detail: status && !link.good && status.error ? status.error : [status?.host, status?.last_heard ? `heard ${ago(status.last_heard)}` : ''].filter(Boolean).join(' · '),
+			bad: !!status && !link.good && status.state !== 'connecting'
+		},
+		{
+			label: 'Lights and loads',
+			value: lights.length,
+			detail: lights.length ? `${lights.filter((d) => d.attributes.on === true || (d.attributes.position ?? 0) > 0).length} on or open now` : 'None yet',
+			bad: false
+		},
+		{
+			label: 'Keypads and remotes',
+			value: picos.length,
+			detail: picos.length ? (unused ? `${unused} not used by an automation` : 'Every one starts an automation') : 'None yet',
+			bad: false
+		},
+		{ label: 'Scenes', value: scenes.length, detail: scenes.length ? 'Made in the Lutron app' : 'None yet', bad: false }
+	]);
 	const openRule = (id) => hc.ui.navigate(`/settings/automations/${encodeURIComponent(id)}`);
 </script>
 
 <div class="page">
-	<header class="top">
-		{#if status}
-			<span class="pill" class:bad={!link.good}
-				><span class="hc-dot {link.good ? 'good' : 'bad'}"></span>{link.text}</span
+	<section class="hc-stats" aria-label="Caséta at a glance">
+		{#each stats as t (t.label)}
+			<div class="hc-stat" class:bad={t.bad}>
+				<span class="hc-eyebrow">{t.label}</span>
+				<span class="hc-stat-value">{t.value}</span>
+				{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
+			</div>
+		{/each}
+	</section>
+
+	{#if status && !link.good && status.state !== 'connecting'}
+		<div class="hc-notice bad">
+			<span class="hc-notice-text"
+				>{link.text}<span class="hc-small"
+					>Nothing can be commanded and nothing is heard until it is back. {status.error ?? ''}</span
+				></span
 			>
-		{/if}
-		<span class="hc-quiet line"
-			>{status?.host || 'No address'}{status?.last_heard
-				? ` · heard from it ${ago(status.last_heard)}`
-				: ''} · {devices.length} devices{status && !link.good && status.error
-				? ` · ${status.error}`
-				: ''}</span
-		>
-		{#if admin}
-			<button class="hc-pill big" disabled={reconnecting} onclick={reconnect}
-				>{reconnecting ? 'Reconnecting…' : 'Reconnect'}</button
-			>
-			<button class="hc-pill big" onclick={() => go('settings')}>Settings</button>
-		{/if}
-	</header>
-	{#if error}<p class="err" role="alert">{error}</p>{/if}
+			{#if admin}
+				<button class="hc-btn small" disabled={reconnecting} onclick={reconnect}
+					>{reconnecting ? 'Reconnecting' : 'Reconnect'}</button
+				>
+			{/if}
+		</div>
+	{/if}
+	{#if error}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>{/if}
+	{#each open as x (x.id)}
+		<div class="hc-notice" class:bad={x.severity === 'error' || x.severity === 'critical'}>
+			<span class="hc-notice-text">{x.message}</span>
+			<button class="hc-btn small" onclick={() => hc.ui.openDevice(x.device_id)}>Open it</button>
+		</div>
+	{/each}
+
+	{#if scenes.length}
+		<section class="hc-panel">
+			<div class="hc-panel-head">
+				<h2>Scenes</h2>
+				<span class="hc-small">Made in the Lutron app. The bridge doesn't say which is on.</span>
+			</div>
+			<div class="hc-panel-body">
+				<div class="scenes">
+					{#each scenes as s (s.device_id)}
+						<button
+							class="scene"
+							disabled={!canRun || s.available === false || running === s.device_id}
+							onclick={() => run(s)}
+						>
+							<span class="led none"></span>
+							<span class="words">
+								<b>{label(s)}</b>
+								<span class="hc-small"
+									>{running === s.device_id ? 'Running' : usedByWords(usesOf(rules, s.device_id).length)}</span
+								>
+							</span>
+						</button>
+					{/each}
+				</div>
+			</div>
+		</section>
+	{/if}
 
 	{#if lights.length}
-		<section>
-			<div class="head">
+		<section class="hc-panel">
+			<div class="hc-panel-head">
 				<h2>Lights and plugs</h2>
-				<span class="hc-quiet">{onCount} of {lights.length} on</span>
+				<span class="hc-small">{onCount} of {lights.length} on</span>
 			</div>
-			<div class="table">
-				<table data-phone-ok>
-					<thead>
-						<tr><th>Device</th><th class="room">Room</th><th>Now</th><th>Works as</th></tr>
-					</thead>
-					<tbody>
-						{#each lights as d (d.device_id)}
-							{@const k = kindOf(d)}
-							<tr>
-								<td class="name"
-									><button class="link plain" onclick={() => hc.ui.openDevice(d.device_id)}
-										>{label(d)}</button
-									></td
-								>
-								<td class="hc-quiet room">{d.room ?? '—'}</td>
-								<td>{nowWords(d)}</td>
-								<td>
-									<span class="hc-quiet">{worksAs(k?.kind)}</span>
-									{#if k?.dims_at != null}
-										<span class="dims"
-											>· dims — {#if admin}<button class="link" onclick={() => go('devices')}
-													>set it to Dimmer in Settings?</button
-												>{:else}set it to Dimmer in Settings?{/if}</span
-										>
-									{/if}
-								</td>
-							</tr>
-						{/each}
-					</tbody>
-				</table>
+			<table class="hc-data hc-table">
+				<thead>
+					<tr
+						><th scope="col">Device</th><th scope="col">Room</th><th scope="col">Now</th><th
+							scope="col">Works as</th
+						></tr
+					>
+				</thead>
+				<tbody>
+					{#each lights as d (d.device_id)}
+						{@const k = kindOf(d)}
+						<!-- The name is the button; a click anywhere on the row reaches it too. -->
+						<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+						<tr onclick={() => hc.ui.openDevice(d.device_id)}>
+							<td><button class="name">{label(d)}</button></td>
+							<td>{d.room ?? ''}</td>
+							<td><span class="hc-state {nowTone(d)}">{nowWords(d)}</span></td>
+							<td>
+								{worksAs(k?.kind)}
+								{#if k?.dims_at != null}
+									<span class="hc-state tag on">Dims</span>
+								{/if}
+							</td>
+						</tr>
+					{/each}
+				</tbody>
+			</table>
+			<div class="hc-panel-body foot">
+				<span class="hc-small"
+					>“Works as” comes from each device's kind in Settings. A device set to on/off that the
+					bridge reports at a part level (say 40%) is marked “Dims”: change it to a dimmer in the
+					Lutron app first, then in Settings.</span
+				>
+				{#if admin}<button class="hc-btn small" onclick={() => go('devices')}>Change kinds</button
+					>{/if}
 			</div>
-			<span class="hc-quiet foot"
-				>“Works as” comes from each device's kind in {#if admin}<button
-						class="link"
-						onclick={() => go('devices')}>Settings › Devices</button
-					>{:else}Settings › Devices{/if}. A device set to on/off that the bridge reports at a part
-				level (say 40%) is marked “dims — set it to Dimmer in Settings?”. Change it in the Lutron
-				app first, then in Settings.</span
-			>
 		</section>
 	{/if}
 
 	{#if picos.length}
-		<section>
-			<h2>Pico remotes</h2>
-			<div class="picos">
-				{#each picos as p (p.device_id)}
-					{@const info = picoOf(p)}
-					<div class="box">
-						<div class="ptop">
-							<button class="link plain strong" onclick={() => hc.ui.openDevice(p.device_id)}
-								>{label(p)}</button
-							>
-							<span class="hc-quiet">{p.room ?? 'No room'} · {lastLine(p)}</span>
-						</div>
-						{#if info?.assumed}
-							<span class="hc-quiet note"
-								>Set up as a 5-button Pico ({buttonsOf(p)
-									.map((b) => b.name)
-									.join(', ')}) — the usual one. A 4-button Pico is put right the first time a
-								button is pressed; a 2-button one is set in Settings.</span
-							>
-							{#if !p.room}
-								<button class="link strong left" onclick={() => hc.ui.openDevice(p.device_id)}
-									>Put it in a room ›</button
-								>
-							{/if}
-						{:else}
-							{#each rows(p) as b (b.number)}
-								<div class="brow">
-									<span class="bname">{b.name}</span>
-									<span class="uses">
-										{#if b.rules.length}
-											{#each b.rules as r (r.id)}<button class="link" onclick={() => openRule(r.id)}
-													>{r.name}</button
-												>{/each}
-										{:else}<span class="hc-quiet">Not used by an automation</span>{/if}
-									</span>
-								</div>
-							{/each}
-						{/if}
-					</div>
-				{/each}
+		<section class="hc-panel">
+			<div class="hc-panel-head">
+				<h2>Keypads and remotes</h2>
+				<span class="hc-small">Open one for its buttons and what they start</span>
 			</div>
-			<span class="hc-quiet foot"
-				>The bridge runs what a Pico is paired to in the Lutron app; homeCore runs the automations
-				listed here as well.</span
-			>
+			<table class="hc-data hc-table">
+				<thead>
+					<tr
+						><th scope="col">Device</th><th scope="col">Room</th><th scope="col">Kind</th><th
+							scope="col">Last press</th
+						><th scope="col">What its buttons start</th></tr
+					>
+				</thead>
+				<tbody>
+					{#each picos as p (p.device_id)}
+						{@const info = picoOf(p)}
+						{@const n = buttonsOf(p).length}
+						<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+						<tr onclick={() => hc.ui.openDevice(p.device_id)}>
+							<td>
+								<span class="dev">
+									<span class="pico" class:tall={n > 2} aria-hidden="true"></span>
+									<button class="name">{label(p)}</button>
+								</span>
+							</td>
+							<td>{p.room ?? ''}</td>
+							<td>{n ? `${n}-button Pico` : 'Pico'}</td>
+							<td class="last">{lastLine(p)}</td>
+							<td>
+								{#if info?.assumed}
+									<span class="hc-small"
+										>Set up as the usual 5-button Pico. A 4-button one is put right the first time
+										a button is pressed; a 2-button one is set in Settings.</span
+									>
+								{:else}
+									{@const used = rows(p).filter((b) => b.rules.length)}
+									{#each used as b (b.number)}
+										<span class="use"
+											><span class="hc-small">{b.name}</span>
+											{#each b.rules as r (r.id)}<button
+													class="link"
+													onclick={(e) => {
+														e.stopPropagation();
+														openRule(r.id);
+													}}>{r.name}</button
+												>{/each}</span
+										>
+									{:else}
+										<span class="hc-small">Not used by an automation</span>
+									{/each}
+								{/if}
+							</td>
+						</tr>
+					{/each}
+				</tbody>
+			</table>
+			<div class="hc-panel-body foot">
+				<span class="hc-small"
+					>The bridge runs what a Pico is paired to in the Lutron app; homeCore runs the automations
+					listed here as well.</span
+				>
+			</div>
 		</section>
 	{/if}
 
-	{#if scenes.length}
-		<section>
-			<h2>Bridge scenes</h2>
-			<div class="scenes">
-				{#each scenes as s (s.device_id)}
-					<div class="box scene">
-						<span class="words">
-							<b>{label(s)}</b>
-							<span class="hc-quiet small">{usedByWords(usesOf(rules, s.device_id).length)}</span>
-						</span>
-						<button
-							class="hc-pill run"
-							disabled={!canRun || s.available === false || running === s.device_id}
-							onclick={() => run(s)}>{running === s.device_id ? 'Running…' : 'Run'}</button
-						>
-					</div>
-				{/each}
-			</div>
-			<span class="hc-quiet foot"
-				>Scenes are made in the Lutron app; homeCore runs them. Renaming one there keeps its
-				automations here.</span
-			>
-		</section>
-	{/if}
-
-	<section class="box heard">
-		<strong>Heard from the bridge, not set up here</strong>
+	<section class="hc-panel">
+		<div class="hc-panel-head">
+			<h2>Heard from the bridge, not set up here</h2>
+		</div>
 		{#if heard.length}
-			{#each heard as h (h.id)}
-				<div class="hrow">
-					<span>{heardWords(h)} <span class="hc-quiet">· {h.detail} · {ago(h.at)}</span></span>
-					{#if admin}<button class="link strong" onclick={() => go('devices')}>Add it</button>{/if}
-				</div>
-			{/each}
+			<ul class="hc-list">
+				{#each heard as h (h.id)}
+					<li class="hc-item">
+						<span class="hc-item-body"
+							>{heardWords(h)}<span class="hc-small">{h.detail} · {ago(h.at)}</span></span
+						>
+						{#if admin}<button class="hc-btn small" onclick={() => go('devices')}>Add it</button
+							>{/if}
+					</li>
+				{/each}
+			</ul>
 		{:else}
-			<span class="hc-quiet"
-				>None. A device the bridge talks about that homeCore doesn't know shows here with “Add it”.</span
-			>
+			<div class="hc-empty">
+				<strong>Nothing left over</strong>
+				<span>A device the bridge talks about that homeCore doesn't know shows here with “Add it”.</span>
+			</div>
 		{/if}
 	</section>
 
 	{#if !devices.length}
-		<p class="hc-quiet">
-			No devices yet. Paste the integration report in Settings, check the rows, and save.
-		</p>
+		<div class="hc-panel">
+			<div class="hc-empty">
+				<strong>No devices yet</strong>
+				<span>Paste the integration report in Settings, check the rows, and save.</span>
+				{#if admin}<button class="hc-btn go" onclick={() => go('settings')}
+						>Paste the integration report</button
+					>{/if}
+			</div>
+		</div>
+	{/if}
+
+	{#if admin}
+		<section class="hc-panel">
+			<div class="hc-panel-head">
+				<h2>Upkeep</h2>
+				<span class="hc-small">Things you rarely need</span>
+			</div>
+			<ul class="hc-list">
+				<li class="hc-item">
+					<span class="hc-item-body"
+						>Connect to the bridge again<span class="hc-small"
+							>Drops the session and starts a new one. Use it when the bridge is up but nothing is
+							heard from it.</span
+						></span
+					>
+					<button class="hc-btn small" disabled={reconnecting} onclick={reconnect}
+						>{reconnecting ? 'Reconnecting' : 'Reconnect'}</button
+					>
+				</li>
+				<li class="hc-item">
+					<span class="hc-item-body"
+						>Read the bridge's layout again<span class="hc-small"
+							>After adding, renaming or moving devices in the Lutron app. You check the rows before
+							anything is saved.</span
+						></span
+					>
+					<button class="hc-btn small" onclick={() => go('settings')}>Read the layout</button>
+				</li>
+			</ul>
+		</section>
 	{/if}
 </div>
 
 <style>
+	/* Only what the shared parts leave open: the page's rhythm, the scene
+	   buttons, and the small drawing of a Pico. The same as hc-lutron's
+	   page where the two show the same thing. */
 	.page {
 		display: flex;
 		flex-direction: column;
-		gap: 22px;
+		gap: var(--space-4);
 		container-type: inline-size;
 	}
-	section {
-		display: flex;
-		flex-direction: column;
-		gap: 12px;
+	.hc-notice-text .hc-small,
+	.hc-item-body .hc-small {
+		display: block;
 	}
-	h2 {
-		margin: 0;
-		font-size: 20px;
-		font-weight: 600;
+	.hc-notice-text .hc-small {
+		margin-top: 2px;
 	}
-	.top {
+	.hc-panel {
+		overflow: hidden;
+	}
+	.foot {
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
-		gap: 12px;
+		justify-content: space-between;
+		gap: var(--space-3);
+		border-top: 1px solid var(--line);
 	}
-	.line {
-		flex: 1 1 320px;
-		font-size: 14px;
+	.foot .hc-small {
+		flex: 1 1 280px;
 	}
-	.pill {
-		display: inline-flex;
+	.scenes {
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+		gap: var(--space-2);
+	}
+	.scene {
+		display: flex;
 		align-items: center;
-		gap: 8px;
-		padding: 6px 12px;
-		border-radius: 999px;
-		font-size: 14px;
+		gap: var(--space-3);
+		min-height: 56px;
+		padding: var(--space-2) var(--space-3);
+		border-radius: var(--r-m);
+		background: var(--surface-2);
+		border: 1px solid var(--line);
+		color: inherit;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	.scene:disabled {
+		cursor: default;
+	}
+	.led {
+		flex: none;
+		width: 10px;
+		height: 10px;
+		border-radius: 50%;
+		background: var(--track-off);
+	}
+	.led.none {
+		background: none;
+		border: 1.5px dashed var(--track-off);
+	}
+	.words {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: 2px;
+		min-width: 0;
+	}
+	.words b {
 		font-weight: 600;
-		background: light-dark(#e6f0e1, #1f3a26);
-		color: light-dark(#2f5a27, #8fd19e);
+		overflow-wrap: anywhere;
 	}
-	.pill.bad {
-		background: var(--alert-bg);
-		color: var(--alert);
+	tbody tr {
+		cursor: pointer;
 	}
-	.pill .hc-dot {
-		width: 8px;
-		height: 8px;
+	tbody tr:hover {
+		background: var(--surface-2);
 	}
-	.big {
-		min-height: 44px;
+	.dev {
+		display: flex;
+		align-items: center;
+		gap: var(--space-3);
+		min-width: 0;
 	}
-	.err {
-		margin: 0;
-		color: var(--alert);
+	.name {
+		display: block;
+		max-width: 100%;
+		padding: 0;
+		border: 0;
+		background: none;
+		color: inherit;
+		font: inherit;
+		font-weight: 600;
+		text-align: left;
+		overflow-wrap: anywhere;
+		cursor: pointer;
 	}
-	.head {
+	.last {
+		color: var(--ink-muted);
+		font-size: var(--text-small);
+	}
+	.use {
 		display: flex;
 		flex-wrap: wrap;
 		align-items: baseline;
-		justify-content: space-between;
-		gap: 12px;
-	}
-	.head .hc-quiet,
-	.foot {
-		font-size: 13px;
-	}
-	.table {
-		overflow-x: auto;
-		background: var(--surface);
-		border: 1px solid var(--card-line);
-		border-radius: var(--radius, 14px);
-	}
-	table {
-		width: 100%;
-		min-width: 560px; /* phone-ok: the container query below lets it go under 520 px */
-		border-collapse: collapse;
-		font-size: 15px;
-	}
-	th {
-		text-align: left;
-		font-size: 12px;
-		letter-spacing: 0.04em;
-		text-transform: uppercase;
-		color: var(--ink-muted);
-		font-weight: 600;
-		padding: 12px 8px;
-	}
-	td {
-		padding: 10px 8px;
-		border-top: 1px solid var(--card-line);
-	}
-	th:first-child,
-	td:first-child {
-		padding-left: 16px;
-	}
-	th:last-child,
-	td:last-child {
-		padding-right: 16px;
-	}
-	td.name {
-		font-weight: 600;
-	}
-	.dims {
-		font-size: 14px;
-		color: var(--warn, var(--alert));
+		gap: 2px var(--space-2);
 	}
 	.link {
-		border: none;
-		background: none;
 		padding: 0;
+		border: 0;
+		background: none;
 		color: var(--accent);
 		font: inherit;
 		text-align: left;
 		cursor: pointer;
 	}
-	.link.plain {
-		color: inherit;
-	}
-	.link.strong,
-	.strong {
-		font-weight: 600;
-	}
-	.left {
-		align-self: flex-start;
-		font-size: 14px;
-	}
-	.box {
-		background: var(--surface);
-		border: 1px solid var(--card-line);
-		border-radius: var(--radius, 14px);
-		padding: 16px;
-		display: flex;
-		flex-direction: column;
-		gap: 10px;
-		min-width: 0;
-	}
-	.picos {
-		display: grid;
-		grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
-		gap: 12px;
-	}
-	.ptop {
-		display: flex;
-		flex-wrap: wrap;
-		justify-content: space-between;
-		align-items: baseline;
-		gap: 4px 10px;
-	}
-	.ptop .hc-quiet {
-		font-size: 13px;
-	}
-	.note {
-		font-size: 14px;
-	}
-	.brow {
-		display: flex;
-		align-items: center;
-		gap: 10px;
-		min-height: 36px;
-		border-top: 1px solid var(--card-line);
-		font-size: 14px;
-	}
-	.bname {
-		width: 70px;
+	.pico {
 		flex: none;
-		font-weight: 600;
+		width: 18px;
+		height: 24px;
+		margin: 0 8px;
+		border-radius: 9px;
+		background: var(--surface-2);
+		border: 1px solid var(--line);
 	}
-	.uses {
-		flex: 1;
-		display: flex;
-		flex-wrap: wrap;
-		gap: 2px 12px;
-		min-width: 0;
-	}
-	.scenes {
-		display: grid;
-		grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-		gap: 10px;
-	}
-	.scene {
-		flex-direction: row;
-		align-items: center;
-		padding: 12px 14px;
-	}
-	.words {
-		flex: 1;
-		display: flex;
-		flex-direction: column;
-		min-width: 0;
-	}
-	.words b {
-		font-weight: 600;
-	}
-	.small {
-		font-size: 12px;
-	}
-	.run {
-		min-height: 40px;
-	}
-	.heard {
-		gap: 8px;
-	}
-	.heard strong {
-		font-weight: 600;
-	}
-	.heard > .hc-quiet,
-	.hrow {
-		font-size: 14px;
-	}
-	.hrow {
-		display: flex;
-		justify-content: space-between;
-		gap: 12px;
+	.pico.tall {
+		height: 34px;
 	}
 	@container (max-width: 520px) {
-		table {
-			min-width: 0;
-		}
-		.room {
-			display: none;
-		}
-		.picos,
 		.scenes {
-			grid-template-columns: minmax(0, 1fr);
+			grid-template-columns: repeat(2, minmax(0, 1fr));
+		}
+	}
+	/* A phone: the kit stacks the tables as a card per row; give the cards
+	   the panel's inset. */
+	@media (max-width: 640px) {
+		.hc-table tbody tr {
+			padding: var(--space-3) var(--space-4);
 		}
 	}
 </style>

@@ -123,7 +123,7 @@
 		URL.revokeObjectURL(a.href);
 		message = reply.not_kept
 			? `Backed up to this download, but the plugin couldn't keep a copy: ${reply.not_kept}`
-			: 'Backed up — and kept with the plugin too.';
+			: 'Backed up, and kept with the plugin too.';
 	}
 	async function restore(file: File) {
 		let doc: unknown;
@@ -227,7 +227,7 @@
 				</div>
 			{/each}
 			{#if presets.length === 0}<p class="quiet">
-					No presets yet — save a look from the Look tab.
+					No presets yet. Save a look from the Look tab.
 				</p>{/if}
 		</div>
 
@@ -236,7 +236,7 @@
 			<section class="editor">
 				<div class="sw big" style:background={presetCss(p)}></div>
 				<button
-					class="primary"
+					class="hc-btn go"
 					{disabled}
 					onclick={() => commands.act(id, 'apply_preset', { preset_id: p.id })}>Apply now</button
 				>
@@ -283,7 +283,7 @@
 						><input type="checkbox" bind:checked={selectedOnly} /> Only the selected segments</label
 					>
 					<button
-						class="pill"
+						class="hc-btn small"
 						{disabled}
 						onclick={() =>
 							commands.act(id, 'save_preset', {
@@ -316,15 +316,15 @@
 				<div class="row-buttons">
 					{#if session.isAdmin}
 						<select bind:value={oneTo} aria-label="Copy this preset">
-							<option value="">Copy it…</option>
+							<option value="">Copy it</option>
 							<option value={id}>Duplicate it here</option>
 							{#each others as o (o.device_id)}<option value={o.device_id}
 									>To {o.name_override ?? o.name}</option
 								>{/each}
 						</select>
-						<button class="pill" disabled={!oneTo} onclick={copyOne}>Copy</button>
+						<button class="hc-btn small" disabled={!oneTo} onclick={copyOne}>Copy</button>
 					{/if}
-					<button class="pill danger" {disabled} onclick={remove}>Delete</button>
+					<button class="hc-btn small danger" {disabled} onclick={remove}>Delete</button>
 				</div>
 				{#if oneMsg}<p class="quiet small" role="status">{oneMsg}</p>{/if}
 			</section>
@@ -335,9 +335,9 @@
 		<section class="admin">
 			<span class="label">All of this controller's presets</span>
 			<div class="row-buttons">
-				<button class="pill" onclick={backup}>Back up</button>
-				<label class="pill file"
-					>Restore from a backup…<input
+				<button class="hc-btn small" onclick={backup}>Back up</button>
+				<label class="hc-btn small file"
+					>Restore from a backup<input
 						type="file"
 						accept="application/json,.json"
 						onchange={(e) => {
@@ -349,12 +349,12 @@
 				>
 				{#if others.length}
 					<select bind:value={copyTo} aria-label="Copy them to">
-						<option value="">Copy them to…</option>
+						<option value="">Copy them to</option>
 						{#each others as o (o.device_id)}<option value={o.device_id}
 								>{o.name_override ?? o.name}</option
 							>{/each}
 					</select>
-					<button class="pill" disabled={!copyTo} onclick={copy}>Copy</button>
+					<button class="hc-btn small" disabled={!copyTo} onclick={copy}>Copy</button>
 				{/if}
 			</div>
 			{#if message}<p class="quiet small" role="status">{message}</p>{/if}
@@ -531,32 +531,6 @@
 	.quiet {
 		color: var(--ink-muted);
 		margin: 0;
-	}
-	.primary {
-		font: inherit;
-		font-weight: 600;
-		min-height: var(--target);
-		border-radius: var(--radius-chip);
-		border: none;
-		background: var(--accent);
-		color: var(--accent-ink);
-	}
-	.pill {
-		font: inherit;
-		font-size: 14px;
-		min-height: 40px;
-		padding: 0 14px;
-		border-radius: var(--radius-chip);
-		border: 1px solid var(--line);
-		background: var(--surface);
-		color: var(--ink);
-		align-self: flex-start;
-		display: inline-flex;
-		align-items: center;
-	}
-	.pill.danger {
-		color: var(--alert);
-		border-color: var(--alert-line);
 	}
 	.file {
 		position: relative;

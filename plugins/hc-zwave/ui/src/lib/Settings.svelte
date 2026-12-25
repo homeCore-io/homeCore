@@ -58,164 +58,108 @@
 		await load();
 	}
 
-	const help = (p) => p.description || (p.min !== null && p.max !== null && p.min !== undefined ? `${Number(p.min).toLocaleString()}–${Number(p.max).toLocaleString()}` : '');
+	const help = (p) => p.description || (p.min !== null && p.max !== null && p.min !== undefined ? `${Number(p.min).toLocaleString()} to ${Number(p.max).toLocaleString()}` : '');
 	const isDefault = (p) => p.default === null || p.default === undefined || p.value === p.default;
 </script>
-
 <div class="settings">
-	<span class="hc-quiet lead">The device’s own settings, named as it describes them. Changes go to the device straight away.</span>
+	<span class="hc-small">The device’s own settings, named as it describes them. Changes go to the device straight away.</span>
 	{#if childLock !== undefined}
-		<div class="list">
-			<div class="row">
-				<span class="words"><span class="label">Its own buttons</span><span class="help">Child lock: the buttons on the device do nothing; homeCore still works it</span></span>
-				<select
-					aria-label="Its own buttons"
-					value={childLock ? 'locked' : 'work'}
-					disabled={!admin || busy === 'child'}
-					onchange={async (e) => {
-						busy = 'child';
-						error = '';
-						const r = await hc.command(deviceId, { child_lock: e.currentTarget.value === 'locked' });
-						busy = '';
-						if (!r.ok) error = r.error;
-					}}
-				>
-					<option value="work">Work</option>
-					<option value="locked">Do nothing</option>
-				</select>
-			</div>
+		<div class="hc-panel">
+			<ul class="hc-list">
+				<li class="hc-item">
+					<span class="hc-item-body">Its own buttons<span class="hc-small">Child lock: the buttons on the device do nothing; homeCore still works it</span></span>
+					<select
+						class="hc-select"
+						aria-label="Its own buttons"
+						value={childLock ? 'locked' : 'work'}
+						disabled={!admin || busy === 'child'}
+						onchange={async (e) => {
+							busy = 'child';
+							error = '';
+							const r = await hc.command(deviceId, { child_lock: e.currentTarget.value === 'locked' });
+							busy = '';
+							if (!r.ok) error = r.error;
+						}}
+					>
+						<option value="work">Work</option>
+						<option value="locked">Do nothing</option>
+					</select>
+				</li>
+			</ul>
 		</div>
 	{/if}
 	{#if params === null}
-		<p class="hc-quiet">Reading its settings…</p>
+		<p class="hc-small">Reading its settings…</p>
 	{:else if !params.length}
-		<p class="hc-quiet">It has no settings of its own.</p>
+		<div class="hc-panel"><div class="hc-empty"><span>It has no settings of its own.</span></div></div>
 	{:else}
-		<div class="list">
-			{#each params as p (`${p.param}/${p.property_key ?? ''}`)}
-				<div class="row">
-					<span class="words"><span class="label">{p.label}</span>{#if help(p)}<span class="help">{help(p)}</span>{/if}</span>
-					{#if p.states?.length && !p.allow_manual_entry}
-						<select
-							aria-label={p.label}
-							value={String(p.value)}
-							disabled={!admin || !p.writeable || busy === String(p.param)}
-							onchange={(e) => set(p, e.currentTarget.value)}
-						>
-							{#each p.states as s (s.value)}<option value={String(s.value)}>{s.label}</option>{/each}
-						</select>
-					{:else}
-						<span class="numin"
-							><input
-								type="number"
+		<div class="hc-panel">
+			<ul class="hc-list">
+				{#each params as p (`${p.param}/${p.property_key ?? ''}`)}
+					<li class="hc-item">
+						<span class="hc-item-body">{p.label}{#if help(p)}<span class="hc-small">{help(p)}</span>{/if}</span>
+						{#if !isDefault(p)}<span class="hc-state tag info">Not the default</span>{/if}
+						{#if p.states?.length && !p.allow_manual_entry}
+							<select
+								class="hc-select"
 								aria-label={p.label}
-								value={p.value}
-								min={p.min ?? undefined}
-								max={p.max ?? undefined}
+								value={String(p.value)}
 								disabled={!admin || !p.writeable || busy === String(p.param)}
 								onchange={(e) => set(p, e.currentTarget.value)}
-							/>{#if p.unit}<span class="unit">{p.unit}</span>{/if}</span
-						>
-					{/if}
-					{#if !isDefault(p)}<span class="tag">not the default</span>{/if}
-				</div>
-			{/each}
+							>
+								{#each p.states as s (s.value)}<option value={String(s.value)}>{s.label}</option>{/each}
+							</select>
+						{:else}
+							<span class="numin"
+								><input
+									class="hc-input hc-num"
+									type="number"
+									aria-label={p.label}
+									value={p.value}
+									min={p.min ?? undefined}
+									max={p.max ?? undefined}
+									disabled={!admin || !p.writeable || busy === String(p.param)}
+									onchange={(e) => set(p, e.currentTarget.value)}
+								/>{#if p.unit}<span class="hc-small">{p.unit}</span>{/if}</span
+							>
+						{/if}
+					</li>
+				{/each}
+			</ul>
 		</div>
 	{/if}
-	{#if error}<span class="err" role="alert">{error}</span>{/if}
-	{#if saved}<span class="ok">{saved}</span>{/if}
-	<div class="hc-row">
-		<button class="hc-pill" disabled={!!busy} onclick={() => load(true)}>{busy === 'refresh' ? 'Reading…' : 'Read them from the device'}</button>
-		{#if admin && params?.length}<button class="hc-pill" disabled={!!busy} onclick={defaults}>Back to defaults</button>{/if}
+	{#if error}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>{/if}
+	{#if saved}<span class="hc-state good">{saved}</span>{/if}
+	<div class="btns">
+		<button class="hc-btn small" disabled={!!busy} onclick={() => load(true)}>{busy === 'refresh' ? 'Reading' : 'Read them from the device'}</button>
+		{#if admin && params?.length}<button class="hc-btn small" disabled={!!busy} onclick={defaults}>Back to defaults</button>{/if}
 	</div>
-	{#if !admin}<span class="hc-quiet">Only admins can change them.</span>{/if}
+	{#if !admin}<span class="hc-small">Only admins can change them.</span>{/if}
 </div>
 
 <style>
 	.settings {
 		display: flex;
 		flex-direction: column;
-		gap: 12px;
+		gap: var(--space-3);
 	}
-	.lead {
-		font-size: 14px;
+	.hc-item-body .hc-small {
+		display: block;
 	}
-	.list {
-		display: flex;
-		flex-direction: column;
-		background: var(--surface);
-		border: 1px solid var(--card-line);
-		border-radius: 16px;
-	}
-	.row {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: 8px 12px;
-		min-height: 64px;
-		padding: 8px 16px;
-		border-top: 1px solid var(--card-line);
-	}
-	.row:first-child {
-		border-top: none;
-	}
-	.words {
-		display: flex;
-		flex-direction: column;
-		gap: 2px;
-		flex: 1 1 200px;
-		min-width: 0;
-	}
-	.label {
-		font-weight: 600;
-		font-size: 15px;
-	}
-	.help {
-		font-size: 12px;
-		color: var(--ink-muted);
-	}
-	select,
-	input {
-		min-height: 40px;
-		border-radius: 10px;
-		border: 1px solid var(--line);
-		background: var(--surface);
-		color: var(--ink);
-		padding: 0 10px;
-	}
-	select {
-		min-width: 170px;
+	.hc-select {
 		max-width: 100%;
 	}
 	.numin {
 		display: inline-flex;
 		align-items: center;
-		gap: 6px;
+		gap: var(--space-2);
 	}
-	.numin input {
+	.numin .hc-input {
 		width: 96px;
 	}
-	.unit {
-		font-size: 13px;
-		color: var(--ink-muted);
-	}
-	.tag {
-		font-size: 12px;
-		color: var(--lit-ink, var(--accent));
-		background: color-mix(in srgb, var(--lit-bg) 60%, var(--surface));
-		border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--card-line));
-		padding: 3px 7px;
-		border-radius: 8px;
-	}
-	.hc-pill {
-		min-height: 40px;
-	}
-	.err {
-		color: var(--alert);
-	}
-	.ok {
-		font-size: 14px;
-		font-weight: 600;
-		color: light-dark(#2f5a27, #8fd19e);
+	.btns {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-2);
 	}
 </style>

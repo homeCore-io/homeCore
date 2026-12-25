@@ -208,9 +208,9 @@
 	<div class="panel" class:off={dev.available === false}>
 		<p class="kind hc-quiet">{k.name} · {k.does}</p>
 		<div class="top">
-			<section class="box dial">
+			<section class="hc-panel box dial">
 				<div class="ring {ring}">
-					<span class="hc-quiet small">In the room</span>
+					<span class="hc-small">In the room</span>
 					<span class="room hc-num">{tempText(a.temperature, units)}</span>
 					<span class="hc-quiet">{bandLine}</span>
 				</div>
@@ -222,7 +222,7 @@
 						onclick={() => nudge(-1)}>−</button
 					>
 					<span class="tv"
-						><span class="hc-quiet small">{holding ? 'Holding' : 'Target'}</span><b class="hc-num"
+						><span class="hc-small">{holding ? 'Holding' : 'Target'}</span><b class="hc-num"
 							>{targetText(shownTarget, units)}</b
 						></span
 					>
@@ -233,7 +233,7 @@
 						onclick={() => nudge(1)}>+</button
 					>
 				</div>
-				<span class="seg" role="group" aria-label="Mode">
+				<span class="hc-seg seg" role="group" aria-label="Mode">
 					{#each k.modes as m (m)}
 						<button
 							class:on={a.hvac_mode === m}
@@ -248,30 +248,31 @@
 
 			<div class="side">
 				{#if n}
-					<section class="box now" class:warnbox={n.tone === 'warn'}>
-						<span class="cap">Doing now</span>
+					<section class="hc-panel box now" class:warnbox={n.tone === 'warn'}>
+						<span class="hc-eyebrow">Doing now</span>
 						<span class="title {n.tone}">{n.title}</span>
 						<span class="why">{n.why}</span>
 						{#if n.act && canRun}
-							<button class="hc-pill" onclick={() => act(hc, dev, n.act.kind)}>{n.act.label}</button
+							<button class="hc-btn" onclick={() => act(hc, dev, n.act.kind)}>{n.act.label}</button
 							>
 						{/if}
 					</section>
 				{/if}
-				<section class="box">
-					<span class="cap">Hold a different target for a while</span>
+				<section class="hc-panel box">
+					<span class="hc-eyebrow">Hold a different target for a while</span>
 					<div class="chips">
 						{#each chips as c (c.id)}
 							<button
-								class="chip"
+								class="hc-chip"
 								class:on={holding && a.hold_setpoint === c.setpoint}
+								aria-pressed={holding && a.hold_setpoint === c.setpoint}
 								disabled={!canRun || a.hvac_mode === 'off'}
 								onclick={() => send({ action: 'hold', setpoint: c.setpoint, for_secs: c.for_secs })}
 								>{c.name}</button
 							>
 						{/each}
 						{#if holding}
-							<button class="chip" disabled={!canRun} onclick={() => send({ action: 'resume' })}
+							<button class="hc-chip" disabled={!canRun} onclick={() => send({ action: 'resume' })}
 								>Back to {targetText(a.setpoint, units)}</button
 							>
 						{/if}
@@ -281,10 +282,10 @@
 			</div>
 		</div>
 		{#if error || a.last_command_error}
-			<p class="err" role="alert">{error || a.last_command_error}</p>
+			<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error || a.last_command_error}</span></div>
 		{/if}
 
-		<section class="box">
+		<section class="hc-panel box">
 			<div class="head">
 				<b>Today</b><span class="hc-quiet"
 					>{todayLine(dev, now)}{num(a.longest_run_secs_today)
@@ -293,13 +294,13 @@
 				>
 			</div>
 			<Chart {hc} {dev} {units} />
-			<span class="hc-quiet small"
+			<span class="hc-small"
 				>Shaded: when {k.the} was on. From homeCore's own history of this thermostat.</span
 			>
 		</section>
 
 		<div class="two">
-			<section class="box">
+			<section class="hc-panel box">
 				<b>Reads</b>
 				{#each reads as r (r.id)}
 					<div class="line">
@@ -317,15 +318,15 @@
 						>
 					</div>
 				{/each}
-				<span class="hc-quiet small">{sensorsWords}</span>
-				{#if canRun}<button class="link" onclick={() => edit('sensors')}>Change sensors ›</button
+				<span class="hc-small">{sensorsWords}</span>
+				{#if canRun}<button class="hc-btn small quiet" onclick={() => edit('sensors')}>Change sensors</button
 					>{/if}
 				{#if editing === 'sensors'}
 					<div class="editor">
 						{#each opts.sensors as s (s.id)}
 							<label class="pick">
 								<input type="checkbox" value={s.id} bind:group={pickSensors} />
-								<span class="grow">{s.name}<span class="hc-quiet small"> {s.room}</span></span>
+								<span class="grow">{s.name}<span class="hc-small"> {s.room}</span></span>
 								<span class="hc-num">{tempText(s.temperature, units)}</span>
 							</label>
 						{/each}
@@ -338,13 +339,13 @@
 							</select></label
 						>
 						<div class="hc-row">
-							<button class="hc-pill go" disabled={!pickSensors.length} onclick={save}>Save</button>
-							<button class="hc-pill" onclick={() => (editing = '')}>Cancel</button>
+							<button class="hc-btn go" disabled={!pickSensors.length} onclick={save}>Save</button>
+							<button class="hc-btn" onclick={() => (editing = '')}>Cancel</button>
 						</div>
 					</div>
 				{/if}
 			</section>
-			<section class="box">
+			<section class="hc-panel box">
 				<b>Switches</b>
 				<div class="line">
 					<span
@@ -356,15 +357,15 @@
 					>
 					<b>{a.actuator_state ? 'On' : 'Off'}</b>
 				</div>
-				<span class="hc-quiet small">{plugWords}</span>
+				<span class="hc-small">{plugWords}</span>
 				{#if canRun}
 					<div class="hc-row">
 						{#if a.hvac_mode !== 'off' && a.actuator_device_id}
-							<button class="hc-pill" onclick={() => send({ action: 'resync' })}
+							<button class="hc-btn" onclick={() => send({ action: 'resync' })}
 								>Send it again</button
 							>
 						{/if}
-						<button class="link" onclick={() => edit('switch')}>Change switch ›</button>
+						<button class="hc-btn small quiet" onclick={() => edit('switch')}>Change switch</button>
 					</div>
 				{/if}
 				{#if editing === 'switch'}
@@ -373,7 +374,7 @@
 							<label class="pick">
 								<input type="radio" name="plug" value={p.id} bind:group={pickPlug} />
 								<span class="grow"
-									>{p.name}<span class="hc-quiet small">
+									>{p.name}<span class="hc-small">
 										{p.room}{p.usedBy && p.id !== a.actuator_device_id
 											? ` · runs “${p.usedBy}”`
 											: ''}</span
@@ -381,19 +382,19 @@
 								>
 							</label>
 						{/each}
-						<span class="hc-quiet small"
+						<span class="hc-small"
 							>Plugs and switches only. The one it switches now is turned off first if it is on.</span
 						>
 						<div class="hc-row">
-							<button class="hc-pill go" disabled={!pickPlug} onclick={save}>Save</button>
-							<button class="hc-pill" onclick={() => (editing = '')}>Cancel</button>
+							<button class="hc-btn go" disabled={!pickPlug} onclick={save}>Save</button>
+							<button class="hc-btn" onclick={() => (editing = '')}>Cancel</button>
 						</div>
 					</div>
 				{/if}
 			</section>
 		</div>
 
-		<section class="box">
+		<section class="hc-panel box">
 			<b>How it switches</b>
 			<dl class="facts">
 				<dt>Swing</dt>
@@ -427,7 +428,7 @@
 					<dd>turned off</dd>
 				{/if}
 			</dl>
-			{#if canRun}<button class="link" onclick={() => edit('guards')}>Change ›</button>{/if}
+			{#if canRun}<button class="hc-btn small quiet" onclick={() => edit('guards')}>Change</button>{/if}
 			{#if editing === 'guards'}
 				<div class="editor grid">
 					<label class="hc-field"
@@ -448,12 +449,12 @@
 							{#each GUARDS as g (g)}<option value={g}>{g ? minutes(g) : 'no guard'}</option>{/each}
 						</select></label
 					>
-					<span class="hc-quiet small"
+					<span class="hc-small"
 						>The longest run, the quiet time and the hand-flip time are in Settings.</span
 					>
 					<div class="hc-row">
-						<button class="hc-pill go" onclick={save}>Save</button>
-						<button class="hc-pill" onclick={() => (editing = '')}>Cancel</button>
+						<button class="hc-btn go" onclick={save}>Save</button>
+						<button class="hc-btn" onclick={() => (editing = '')}>Cancel</button>
 					</div>
 				</div>
 			{/if}
@@ -498,17 +499,13 @@
 	.box {
 		display: flex;
 		flex-direction: column;
-		gap: 10px;
-		padding: 16px;
-		border-radius: 14px;
-		background: var(--surface);
-		border: 1px solid var(--card-line);
+		gap: var(--space-3);
+		padding: var(--space-4);
 		box-sizing: border-box;
-		min-width: 0;
 	}
 	.warnbox {
-		background: light-dark(#fbf3e4, #2f2818);
-		border-color: light-dark(#efdcbb, #4a3d22);
+		background: var(--state-bad-bg);
+		border-color: var(--state-bad);
 	}
 	.dial {
 		align-items: center;
@@ -532,16 +529,15 @@
 		padding: 0 18px;
 	}
 	.ring.cool {
-		border-color: light-dark(#1f5a85, #8cc4ec);
+		border-color: var(--state-info-ink);
 	}
 	.ring.heat {
-		border-color: light-dark(#b5530c, #f0a46b);
+		border-color: var(--state-on);
 	}
 	.ring .hc-quiet {
 		font-size: 14px;
 	}
-	.ring .small,
-	.small {
+	.ring .hc-small {
 		font-size: 13px;
 	}
 	.room {
@@ -575,42 +571,20 @@
 		font-weight: 600;
 		font-family: var(--font);
 	}
-	.tv .small {
+	.tv .hc-small {
 		font-size: 12px;
 	}
 	.seg {
 		display: grid;
 		grid-template-columns: repeat(2, minmax(0, 1fr));
-		gap: 6px;
-		padding: 4px;
-		border-radius: 12px;
-		background: var(--nav-on, var(--line));
 		width: 100%;
 		box-sizing: border-box;
 	}
 	.seg button {
-		min-height: 44px;
-		border: none;
-		background: none;
-		border-radius: 9px;
-		font-weight: 600;
-		font-size: 15px;
-		color: var(--ink-muted);
-	}
-	.seg button.on {
-		background: var(--surface);
-		color: var(--ink);
-		box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+		min-height: var(--target, 44px);
 	}
 	.note {
 		font-size: 12px;
-	}
-	.cap {
-		font-size: 12px;
-		font-weight: 600;
-		letter-spacing: 0.04em;
-		text-transform: uppercase;
-		color: var(--ink-muted);
 	}
 	.now {
 		gap: 6px;
@@ -620,13 +594,13 @@
 		font-weight: 600;
 	}
 	.title.cool {
-		color: light-dark(#1f5a85, #8cc4ec);
+		color: var(--state-info-ink);
 	}
 	.title.heat {
-		color: light-dark(#a3470a, #f0a46b);
+		color: var(--state-on-ink);
 	}
 	.title.warn {
-		color: light-dark(#8a3a05, #f0b27a);
+		color: var(--state-bad-ink);
 	}
 	.title.quiet {
 		color: var(--ink-muted);
@@ -635,8 +609,8 @@
 		font-size: 14px;
 		color: color-mix(in srgb, var(--ink) 80%, var(--ink-muted));
 	}
-	.now .hc-pill,
-	.box .hc-pill {
+	.now .hc-btn,
+	.box .hc-btn {
 		align-self: flex-start;
 		min-height: 40px;
 	}
@@ -644,21 +618,6 @@
 		display: flex;
 		flex-wrap: wrap;
 		gap: 8px;
-	}
-	.chip {
-		min-height: 40px;
-		padding: 0 14px;
-		border-radius: 999px;
-		border: 1px solid var(--line);
-		background: var(--surface);
-		color: var(--ink);
-		font-size: 14px;
-	}
-	.chip.on {
-		border: 2px solid var(--accent);
-		background: var(--lit-bg);
-		color: var(--lit-ink, var(--ink));
-		font-weight: 600;
 	}
 	.said {
 		font-size: 13px;
@@ -697,16 +656,6 @@
 	.line .hc-num,
 	.pick .hc-num {
 		font-size: 13px;
-	}
-	.link {
-		align-self: flex-start;
-		border: none;
-		background: none;
-		padding: 0;
-		color: var(--accent);
-		font-weight: 600;
-		font-size: 14px;
-		min-height: 32px;
 	}
 	.hc-row {
 		display: flex;
@@ -756,10 +705,6 @@
 		min-height: 44px;
 		border-radius: var(--radius-chip, 11px);
 		padding: 0 12px;
-	}
-	.err {
-		color: var(--alert);
-		font-size: 14px;
 	}
 	button:disabled {
 		opacity: 0.45;

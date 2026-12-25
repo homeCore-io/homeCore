@@ -23,7 +23,7 @@ export function sentence(v, names = (id) => id) {
 	const k = kindOf(v);
 	const vol = num(v?.volume);
 	if (k === 'fav') {
-		const what = v?.favorite ? `play ${quoted(v.favorite)}` : 'play a favourite';
+		const what = v?.favorite ? `play ${quoted(v.favorite)}` : 'play a favorite';
 		return `${what} on {devices}${vol !== undefined ? ` at volume ${vol}` : ''}`;
 	}
 	if (k === 'list') return `${v?.playlist ? `play the playlist ${quoted(v.playlist)}` : 'play a playlist'} on {devices}`;

@@ -1,15 +1,17 @@
 <svelte:options customElement={{ tag: 'hc-weather-page', props: { host: { type: 'Object' } } }} />
 
-<!-- hc-weather's page: each place, the weather there now and coming up,
-     the next 24 hours, whose warnings it gets and any in force in full, when each reading was last fetched (or why it
-     wasn't), and where the data comes from. Its settings are the app's
-     generic form, below this page. -->
+<!-- hc-weather's page, inside the app's plugin frame (which has the title,
+     the state and the tabs): for each place, any warnings in force, the
+     weather now drawn large, the next 24 hours as bars, when each reading was
+     last fetched (or why it wasn't), and where the data comes from. -->
 <script>
 	/** @type {{ host: import('../../../../sdk/ui/index.js').Host }} */
+	import { ICONS, LABELS, SCENES, sceneOf } from './lib/sky.js';
+
 	let { host: hc } = $props();
 	const me = $host();
 
-	// The app's parts (hc-card, hc-pill, …) in this shadow root.
+	// The app's shared parts (hc-panel, hc-btn, hc-notice and the rest) in this shadow root.
 	$effect(() => {
 		const root = me?.shadowRoot;
 		const sheet = hc?.theme?.sheet;
@@ -22,16 +24,22 @@
 	$effect(() => hc?.units?.subscribe((u) => (chosen = u)));
 	function show(v, unit) {
 		void chosen;
-		if (typeof v !== 'number' || !Number.isFinite(v)) return '—';
+		if (typeof v !== 'number' || !Number.isFinite(v)) return '';
 		return hc?.units ? hc.units.show(v, unit).text : `${Math.round(v * 10) / 10}${unit === '°C' ? '°C' : ` ${unit}`}`;
 	}
 
 	// A temperature in whole degrees, as the app's Weather card shows it: "56°F".
 	function deg(v) {
 		void chosen;
-		if (typeof v !== "number" || !Number.isFinite(v)) return '—';
+		if (typeof v !== 'number' || !Number.isFinite(v)) return '';
 		const r = hc?.units ? hc.units.show(v, '°C') : { value: v, unit: '°C' };
 		return `${Math.round(r.value)}${r.unit}`;
+	}
+	// The same, short, for a bar's label: "56°".
+	function short(v) {
+		void chosen;
+		if (typeof v !== 'number' || !Number.isFinite(v)) return '';
+		return `${Math.round(hc?.units ? hc.units.show(v, '°C').value : v)}°`;
 	}
 
 	let devices = $state([]);
@@ -62,9 +70,9 @@
 	});
 	function ago(iso) {
 		const t = Date.parse(iso ?? '');
-		if (!Number.isFinite(t)) return 'not yet';
+		if (!Number.isFinite(t)) return 'Not yet';
 		const s = Math.max(0, Math.round((now - t) / 1000));
-		if (s < 60) return 'just now';
+		if (s < 60) return 'Just now';
 		if (s < 3600) return `${Math.round(s / 60)} min ago`;
 		return `${Math.round(s / 3600)} h ago`;
 	}
@@ -77,23 +85,18 @@
 	];
 
 	const deviceOf = (p) => devices.find((d) => d.device_id === p.device_id);
-	// The labels the device's schema gives `condition` (conditions.rs).
-	const SKY = {
-		clear: 'Clear',
-		partly_cloudy: 'Partly cloudy',
-		cloudy: 'Cloudy',
-		fog: 'Fog',
-		drizzle: 'Drizzle',
-		rain: 'Rain',
-		freezing_rain: 'Freezing rain',
-		snow: 'Snow',
-		showers: 'Showers',
-		thunderstorm: 'Thunderstorm'
-	};
+	// The sky's name and outline, from the tables the animated card uses.
 	const sky = (d) => {
 		const v = d?.attributes?.condition;
-		return typeof v === 'string' ? (SKY[v] ?? v.replace(/_/g, ' ')) : '';
+		return typeof v === 'string' ? (LABELS[v] ?? v.replace(/_/g, ' ')) : '';
 	};
+	function iconOf(a) {
+		const k = sceneOf(a?.condition);
+		if (a?.is_day === false && (k === 'clear' || k === 'partly')) return ICONS.moon;
+		return ICONS[SCENES[k].icon];
+	}
+	// Rain and snow draw in the info color, everything else in plain ink.
+	const wet = (a) => ['rain', 'snow', 'storm'].includes(sceneOf(a?.condition));
 	const warningsAt = (p) => alerts.filter((a) => a.device_id === p.device_id);
 
 	// "3 PM", "Sun 3 PM": a time in the viewer's clock, with the day when it isn't today.
@@ -106,6 +109,11 @@
 			hour: 'numeric',
 			minute: t.getMinutes() ? '2-digit' : undefined
 		});
+	}
+	// Under a bar there is room for the hour only: "3 PM".
+	function hourOf(iso) {
+		const t = new Date(iso ?? '');
+		return Number.isFinite(t.getTime()) ? t.toLocaleString(undefined, { hour: 'numeric' }) : '';
 	}
 	const LEVEL = ['', 'Advisory', 'Watch', 'Warning'];
 
@@ -122,8 +130,28 @@
 		return out;
 	}
 
-	// Every third hour of the next 24.
-	const hoursOf = (a) => (Array.isArray(a.forecast_hourly) ? a.forecast_hourly.filter((_, i) => i % 3 === 0) : []);
+	// Every third hour of the next 24, each with its bar: how tall (against
+	// the coldest and warmest of the eight) and whether it is freezing.
+	function hoursOf(a) {
+		const all = (Array.isArray(a.forecast_hourly) ? a.forecast_hourly.filter((_, i) => i % 3 === 0) : []).slice(0, 8);
+		const temps = all.map((h) => h.temperature).filter((t) => typeof t === 'number' && Number.isFinite(t));
+		const lo = Math.min(...temps);
+		const span = Math.max(1, Math.max(...temps) - lo);
+		return all.map((h) => {
+			const t = typeof h.temperature === 'number' && Number.isFinite(h.temperature) ? h.temperature : undefined;
+			return {
+				time: h.time,
+				temp: short(t),
+				tall: t === undefined ? 0 : Math.round(20 + ((t - lo) / span) * 80),
+				cold: t !== undefined && t <= 0,
+				rain: h.precipitation_probability ?? 0
+			};
+		});
+	}
+
+	// A warning's text, opened by "Read it".
+	let open = $state({});
+	const failingAt = (p) => Object.keys(p.failing ?? {}).length;
 
 	let busy = $state(false);
 	async function refresh() {
@@ -138,16 +166,18 @@
 </script>
 
 <div class="page">
-	{#if trouble}<p class="warn" role="status">{trouble}</p>{/if}
+	{#if trouble}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{trouble}</span></div>{/if}
 	{#if places === null}
-		<p class="hc-quiet">Asking the plugin…</p>
+		{#if !trouble}<p class="hc-small" role="status">Asking the plugin</p>{/if}
 	{:else if places.length === 0}
-		<section class="hc-card">
-			<h3>No places yet</h3>
-			<p class="hc-quiet">
-				With no places in its settings, the plugin reports the weather at the house, where homeCore's
-				location says it is. If nothing shows here, homeCore didn't say: add a place below.
-			</p>
+		<section class="hc-panel">
+			<div class="hc-empty">
+				<strong>No places yet</strong>
+				<span
+					>With no places in its settings, the plugin reports the weather at the house, where homeCore's location says it is. If
+					nothing shows here, homeCore didn't say: add a place in Settings.</span
+				>
+			</div>
 		</section>
 	{/if}
 
@@ -155,184 +185,293 @@
 		{@const d = deviceOf(p)}
 		{@const a = d?.attributes ?? {}}
 		{@const w = warningsAt(p)}
-		<section class="hc-card">
-			<div class="hc-head">
-				<h3>
-					<span class="hc-dot" class:good={Object.keys(p.failing ?? {}).length === 0} class:bad={Object.keys(p.failing ?? {}).length > 0}></span>
-					{p.name}
-				</h3>
-				{#if d}<button class="hc-pill" onclick={() => hc.ui.openDevice(p.device_id)}>Details</button>{/if}
-			</div>
-			<div class="now">
-				<span class="temp hc-num">{deg(a.temperature)}</span>
-				<span class="sky">{sky(d)}</span>
-				<span class="hc-quiet">
-					{#if typeof a.today_high === 'number'}High {deg(a.today_high)} · low {deg(a.today_low)}{/if}
-				</span>
-			</div>
-			{#if coming(a).length}
-				<p class="coming">{coming(a).join(' · ')}</p>
+		{@const hours = hoursOf(a)}
+		<section class="place" aria-label={p.name}>
+			{#if places.length > 1}
+				<div class="hc-toolbar">
+					<h2 class="hc-section-title">{p.name}</h2>
+					<span class="hc-state" class:good={!failingAt(p)} class:bad={failingAt(p) > 0}>{failingAt(p) ? 'Not all of it can be read' : 'Up to date'}</span>
+				</div>
 			{/if}
+
 			{#if p.warnings?.length}
-				<div class="warnings">
-					{#each p.warnings as x (x.id)}
-						<details class:bad={x.level === 3}>
-							<summary>
-								<span class="lvl">{LEVEL[x.level] ?? 'Notice'}</span>
-								{x.event}{#if x.until}<span class="hc-quiet">{' · until '}{when(x.until)}</span>{/if}
-							</summary>
-							{#if x.since && Date.parse(x.since) > now}<p class="hc-quiet">From {when(x.since)}</p>{/if}
-							{#if x.description}<p class="text">{x.description}</p>{/if}
-							{#if x.instruction}<p class="text do">{x.instruction}</p>{/if}
-						</details>
-					{/each}
-				</div>
-			{:else if w.length}
-				<ul class="warnings">
-					{#each w as x (x.id ?? x.reason)}<li class:bad={x.severity === 'error'}>{x.reason ?? x.message}</li>{/each}
-				</ul>
+				{#each p.warnings as x (x.id)}
+					<div class="hc-notice" class:bad={x.level === 3}>
+						<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"
+							><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0zM12 9v4M12 17h.01" /></svg
+						>
+						<span class="hc-notice-text"
+							>{x.event}<span class="hc-small"
+								>{LEVEL[x.level] ?? 'Notice'} from {p.warnings_from}{#if x.until}{' · until '}{when(x.until)}{/if}{#if x.since && Date.parse(x.since) > now}{' · from '}{when(x.since)}{/if}</span
+							></span
+						>
+						{#if x.description || x.instruction}
+							<button class="hc-btn small" aria-expanded={!!open[x.id]} onclick={() => (open[x.id] = !open[x.id])}>{open[x.id] ? 'Close' : 'Read it'}</button>
+						{/if}
+						{#if open[x.id]}
+							<div class="full">
+								{#if x.description}<p class="text">{x.description}</p>{/if}
+								{#if x.instruction}<p class="text do">{x.instruction}</p>{/if}
+							</div>
+						{/if}
+					</div>
+				{/each}
+			{:else}
+				{#each w as x (x.id ?? x.reason)}
+					<div class="hc-notice" class:bad={x.severity === 'error'}><span class="hc-notice-text">{x.reason ?? x.message}</span></div>
+				{/each}
 			{/if}
-			{#if hoursOf(a).length}
-				<div class="hours" role="list" aria-label="The next 24 hours">
-					{#each hoursOf(a) as h (h.time)}
-						<div class="hour" role="listitem">
-							<span class="hc-quiet">{when(h.time)}</span>
-							<span class="hc-num">{deg(h.temperature)}</span>
-							<span class="rain" class:none={!h.precipitation_probability}>{h.precipitation_probability ?? 0}%</span>
+
+			<div class="row">
+				<div class="hc-panel now">
+					{#if d}<button class="hc-btn small details" onclick={() => hc.ui.openDevice(p.device_id)}>Details</button>{/if}
+					<svg class="pic" class:wet={wet(a)} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"
+						><path d={iconOf(a)} /></svg
+					>
+					<div class="read">
+						{#if deg(a.temperature)}
+							<div class="big"><span class="temp">{deg(a.temperature)}</span><span class="sky">{sky(d)}</span></div>
+							{#if typeof a.today_high === 'number'}<div class="hc-small">High {deg(a.today_high)} · low {deg(a.today_low)}</div>{/if}
+							{#if coming(a).length}<p class="coming">{coming(a).join('. ')}.</p>{/if}
+						{:else}
+							<div class="sky">No reading yet</div>
+							<div class="hc-small">The weather shows here once the plugin has read it.</div>
+						{/if}
+					</div>
+				</div>
+				{#if hours.length}
+					<div class="hc-panel next">
+						<div class="hc-panel-head">
+							<h3>Next 24 hours</h3>
+							<span class="hc-small">Bar: temperature · below it: chance of rain or snow</span>
 						</div>
-					{/each}
-				</div>
-			{/if}
-			<div class="facts">
-				<span><span class="hc-label">Where</span> <span class="hc-num">{p.latitude.toFixed(3)}, {p.longitude.toFixed(3)}</span></span>
-				<span><span class="hc-label">Warnings from</span> {p.warnings_from}</span>
+						<div class="hours" role="list" aria-label="The next 24 hours">
+							{#each hours as h (h.time)}
+								<div class="hour" role="listitem">
+									<span class="t">{h.temp}</span>
+									<span class="track"><span class="bar" class:cold={h.cold} style:height="{h.tall}%"></span></span>
+									<span class="rain" class:none={h.rain < 20}>{h.rain}%</span>
+									<span class="hc-small at">{hourOf(h.time)}</span>
+								</div>
+							{/each}
+						</div>
+					</div>
+				{/if}
 			</div>
-			<table class="hc-table">
-				<tbody>
-					{#each SOURCES as [k, label] (k)}
-						<tr>
-							<td>{label}</td>
-							<td class:late={p.failing?.[k]}>
-								{#if p.failing?.[k]}Can't read it: {p.failing[k]}{:else}{ago(p.updated?.[k])}{/if}
-							</td>
-						</tr>
-					{/each}
-				</tbody>
-			</table>
+
+			<div class="row">
+				<div class="hc-panel half">
+					<div class="hc-panel-head">
+						<h3>How fresh it is</h3>
+						{#if may}<button class="hc-btn small" disabled={busy} onclick={refresh}>{busy ? 'Refreshing' : 'Refresh now'}</button>{/if}
+					</div>
+					<div class="hc-list">
+						{#each SOURCES as [k, label] (k)}
+							<div class="hc-item">
+								<span class="hc-item-body">{label}</span>
+								{#if p.failing?.[k]}
+									<span class="hc-state bad">Can't read it: {p.failing[k]}</span>
+								{:else}
+									<span class="hc-small">{ago(p.updated?.[k])}</span>
+								{/if}
+							</div>
+						{/each}
+					</div>
+				</div>
+				<div class="hc-panel half">
+					<div class="hc-panel-head"><h3>Where it comes from</h3></div>
+					<dl class="hc-kv">
+						<dt>Place</dt>
+						<dd>{p.name} <span class="hc-small">{p.latitude.toFixed(3)}, {p.longitude.toFixed(3)}</span></dd>
+						<dt>Warnings from</dt>
+						<dd>{p.warnings_from}</dd>
+					</dl>
+					<p class="hc-small credit">
+						Weather data by <a href="https://open-meteo.com/" target="_blank" rel="noreferrer">Open-Meteo.com</a>
+						(<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">CC BY 4.0</a>). Warnings from the
+						US National Weather Service and
+						<a href="https://meteoalarm.org/" target="_blank" rel="noreferrer">MeteoAlarm</a>.
+					</p>
+				</div>
+			</div>
 		</section>
 	{/each}
-
-	{#if may && places?.length}
-		<div class="hc-row">
-			<button class="hc-pill" disabled={busy} onclick={refresh}>{busy ? 'Refreshing…' : 'Refresh now'}</button>
-		</div>
-	{/if}
-
-	<p class="hc-quiet foot">
-		Weather data by <a href="https://open-meteo.com/" target="_blank" rel="noreferrer">Open-Meteo.com</a>
-		(<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">CC BY 4.0</a>).
-		Warnings from the US National Weather Service and
-		<a href="https://meteoalarm.org/" target="_blank" rel="noreferrer">MeteoAlarm</a>. This page comes with
-		the Weather plugin.
-	</p>
 </div>
 
 <style>
-	.page {
+	.page,
+	.place {
 		display: flex;
 		flex-direction: column;
-		gap: 16px;
+		gap: var(--space-4);
 	}
-	h3 {
+	.place + .place {
+		margin-top: var(--space-4);
+	}
+	.hc-toolbar h2 {
 		margin: 0;
-		font-size: 17px;
+	}
+	.row {
 		display: flex;
-		align-items: center;
-		gap: 8px;
+		flex-wrap: wrap;
+		align-items: stretch;
+		gap: var(--space-4);
 	}
 	.now {
+		flex: 2 1 320px;
+		display: flex;
+		align-items: center;
+		gap: var(--space-6);
+		padding: var(--space-6);
+		position: relative;
+	}
+	.details {
+		position: absolute;
+		top: var(--space-3);
+		right: var(--space-3);
+	}
+	.next {
+		flex: 3 1 420px;
+	}
+	.half {
+		flex: 1 1 320px;
+		align-self: flex-start;
+	}
+	.pic {
+		flex: none;
+		width: 96px;
+		height: 96px;
+		color: var(--ink-2);
+	}
+	.pic.wet {
+		color: var(--state-info-ink);
+	}
+	.read {
+		min-width: 0;
+	}
+	.big {
 		display: flex;
 		flex-wrap: wrap;
 		align-items: baseline;
-		gap: 4px 14px;
+		gap: 0 var(--space-3);
 	}
 	.temp {
-		font-size: 32px;
-		line-height: 1;
+		font-size: 60px;
+		line-height: 64px;
+		font-weight: 700;
 	}
 	.sky {
-		font-weight: 600;
-	}
-	.facts {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 6px 22px;
-		font-size: 14px;
-	}
-	.warnings {
-		margin: 0;
-		padding: 0 0 0 18px;
-		font-size: 14px;
-	}
-	.warnings li.bad,
-	details.bad summary {
-		color: var(--alert);
-		font-weight: 600;
-	}
-	div.warnings {
-		padding: 0;
-		display: flex;
-		flex-direction: column;
-		gap: 6px;
-	}
-	summary {
-		cursor: pointer;
-	}
-	.lvl {
-		font-size: 12px;
-		text-transform: uppercase;
-		letter-spacing: 0.04em;
-		margin-right: 6px;
-	}
-	.text {
-		white-space: pre-line;
-		margin: 6px 0 0;
-		font-size: 13px;
-	}
-	.do {
+		font-size: 20px;
+		line-height: 28px;
 		font-weight: 600;
 	}
 	.coming {
-		margin: 0;
-		font-size: 14px;
+		margin: var(--space-2) 0 0;
+		font-size: var(--text-body);
+		line-height: 21px;
+		color: var(--ink-2);
 	}
 	.hours {
 		display: grid;
-		grid-template-columns: repeat(auto-fill, minmax(64px, 1fr));
-		gap: 8px;
-		font-size: 13px;
+		grid-template-columns: repeat(8, minmax(0, 1fr));
+		gap: var(--space-2);
+		padding: var(--space-4);
 	}
 	.hour {
 		display: flex;
 		flex-direction: column;
 		align-items: center;
-		gap: 2px;
+		gap: 6px;
+		min-width: 0;
+		text-align: center;
+	}
+	.hour .t {
+		font-size: var(--text-small);
+		font-weight: 600;
+		font-variant-numeric: tabular-nums;
+	}
+	.track {
+		display: flex;
+		align-items: flex-end;
+		height: 90px;
+	}
+	.bar {
+		display: block;
+		width: 28px;
+		max-width: 100%;
+		border-radius: var(--r-s);
+		background: var(--ink-3);
+	}
+	.bar.cold {
+		background: var(--state-info);
 	}
 	.rain {
-		color: var(--accent, inherit);
-		font-size: 12px;
+		font-size: var(--text-label);
+		font-variant-numeric: tabular-nums;
+		color: var(--state-info-ink);
 	}
 	.rain.none {
-		opacity: 0.45;
+		color: var(--ink-muted);
 	}
-	.warn,
-	.late {
-		color: var(--alert);
+	.hour .hc-small {
+		white-space: nowrap;
 	}
-	.foot {
-		font-size: 12px;
+	.hc-notice-text .hc-small {
+		display: block;
+		font-weight: 400;
 	}
-	.foot a {
+	.full {
+		flex: 1 1 100%;
+		min-width: 0;
+	}
+	.text {
+		white-space: pre-line;
+		margin: var(--space-2) 0 0;
+		font-size: var(--text-small);
+		line-height: 19px;
+		font-weight: 400;
+	}
+	.do {
+		font-weight: 600;
+	}
+	.hc-state {
+		white-space: normal;
+	}
+	.credit {
+		margin: 0;
+		padding: 0 var(--space-4) var(--space-4);
+		line-height: 19px;
+	}
+	.credit a {
 		color: inherit;
+	}
+	/* A phone: the picture above the reading, narrower bars. */
+	@media (max-width: 640px) {
+		.now {
+			padding: var(--space-4);
+			gap: var(--space-4);
+		}
+		.pic {
+			width: 64px;
+			height: 64px;
+		}
+		.temp {
+			font-size: 44px;
+			line-height: 48px;
+		}
+		.hours {
+			gap: var(--space-1);
+			padding: var(--space-3) var(--space-2);
+		}
+		.track {
+			height: 64px;
+		}
+		.bar {
+			width: 18px;
+		}
+		.rain,
+		.hour .hc-small {
+			font-size: 11px;
+		}
 	}
 </style>

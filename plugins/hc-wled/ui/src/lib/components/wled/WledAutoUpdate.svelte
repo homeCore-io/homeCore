@@ -70,7 +70,7 @@
 			{#if rule}
 				It’s the automation <a href={`/settings/automations/${rule.id}`}>{rule.name}</a>{on
 					? ''
-					: ', switched off'} — open it to change the time or what it does.
+					: ', switched off'}. Open it to change the time or what it does.
 			{:else}
 				Off unless turned on. Turning it on adds an ordinary automation you can open, change or
 				switch off, and turns on the “Firmware update available” alert it acts on.

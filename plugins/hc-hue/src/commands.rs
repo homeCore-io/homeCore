@@ -129,15 +129,15 @@ fn signal_of(payload: &Value) -> Result<Signal, String> {
     match (wanted, colors.len()) {
         // A plain blink has no colour to use; any given is dropped.
         (0, _) => colors.clear(),
-        (1, 0) => return Err("on_off_color needs a colour (color)".to_string()),
+        (1, 0) => return Err("on_off_color needs a color (color)".to_string()),
         // `color` and `second_color` both given for a one-colour blink:
         // the first is the one.
         (1, _) if payload.get("colors").is_none() => colors.truncate(1),
         (1, 1) | (2, 2) => {}
-        (1, n) => return Err(format!("on_off_color takes one colour, not {n}")),
+        (1, n) => return Err(format!("on_off_color takes one color, not {n}")),
         (_, n) => {
             return Err(format!(
-                "alternating takes two colours (color and second_color), not {n}"
+                "alternating takes two colors (color and second_color), not {n}"
             ))
         }
     }

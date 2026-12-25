@@ -76,12 +76,12 @@ pub fn effect(id: usize, name: &str, meta: &str) -> Value {
                 "slot": i,
                 "label": match l {
                     "!" => own.to_string(),
-                    "1" | "2" | "3" => format!("Colour {l}"),
+                    "1" | "2" | "3" => format!("Color {l}"),
                     other => other.to_string(),
                 },
             })),
             _ if !defined => {
-                colours.push(json!({ "slot": i, "label": format!("Colour {}", i + 1) }))
+                colours.push(json!({ "slot": i, "label": format!("Color {}", i + 1) }))
             }
             _ => {}
         }
@@ -232,7 +232,7 @@ mod tests {
         assert_eq!(cols, ["L", "Background", "R"]);
 
         let tri = effect(56, "Tri Fade", "!;1,2,3;!");
-        assert_eq!(tri["colors"][2]["label"], "Colour 3");
+        assert_eq!(tri["colors"][2]["label"], "Color 3");
 
         let rainbow = effect(9, "Rainbow", "!,Size;;!");
         assert!(rainbow["colors"].as_array().unwrap().is_empty());

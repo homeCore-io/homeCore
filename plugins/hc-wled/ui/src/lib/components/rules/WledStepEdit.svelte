@@ -119,7 +119,7 @@
 		if (p.on === true) return `${p.name} turns it on by itself.`;
 		if (p.on === false) return `${p.name} turns it off.`;
 		if (p.on !== undefined) return `${p.name} switches it on or off, whichever it isn't.`;
-		return `${p.name} doesn't turn it on — if it may be off, choose Power: Turn it on.`;
+		return `${p.name} doesn't turn it on. If it may be off, choose Power: Turn it on.`;
 	});
 	const presetName = (id?: number) =>
 		first ? presetsOf(first).find((p) => p.id === id)?.name : undefined;
@@ -184,7 +184,7 @@
 	);
 
 	const sentence = $derived(
-		stepSentence(step, chosen.map((d) => displayName(d)).join(' and ') || '…', {
+		stepSentence(step, chosen.map((d) => displayName(d)).join(' and ') || 'it', {
 			preset: presetName,
 			effect: (id) => effects.find((e) => e.id === id)?.name,
 			palette: (id) => palettes.find((p) => p.id === id)?.name
@@ -332,7 +332,7 @@
 			</div>
 		{/if}
 		<div class="colours">
-			<span class="label">Colours</span>
+			<span class="label">Colors</span>
 			{#each fx?.colors ?? [{ slot: 0, label: 'Primary' }, { slot: 1, label: 'Background' }, { slot: 2, label: 'Third' }] as c (c.slot)}
 				{@const k = COLOUR_KEY[c.slot]!}
 				<label class="check">
@@ -396,7 +396,7 @@
 						onchange={(e) => patch({ nightlight: { ...n, mode: e.currentTarget.value } })}
 					>
 						<option value="instant">All at once</option><option value="fade">Fade</option><option
-							value="color">Fade the colour</option
+							value="color">Fade the color</option
 						><option value="sunrise">Sunrise</option>
 					</select></label
 				>
@@ -464,7 +464,7 @@
 					<option value=""
 						>{step.kind === 'look' ? 'Leave it as it is' : 'As the preset has it'}</option
 					>
-					<option value="set">Set it to…</option>
+					<option value="set">Set it to</option>
 				</select></label
 			>
 			{#if step.brightness_pct !== undefined}

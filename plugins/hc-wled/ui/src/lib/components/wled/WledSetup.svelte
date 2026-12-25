@@ -121,7 +121,7 @@
 		const dhcp = a.every((n) => n === 0);
 		await putRestart(
 			dhcp
-				? 'Let the network give it an address (DHCP)? It restarts, and may come back at another address — change it on the plugin page if it does.'
+				? 'Let the network give it an address (DHCP)? It restarts, and may come back at another address. Change it on the plugin page if it does.'
 				: `Give it the fixed address ${a.join('.')}? It restarts there. If the address is wrong for the network it can’t be reached, and needs its own access point or a reset to fix.`,
 			{ nw: { ins: [{ ip: a, gw: g, sn: s }] } }
 		);
@@ -187,7 +187,7 @@
 				/></label
 			>
 			<label class="f"
-				><span class="label">Colour order</span>
+				><span class="label">Color order</span>
 				<select
 					value={o.order ?? 0}
 					disabled={busy}
@@ -307,7 +307,7 @@
 			</div>
 			<div class="buttons">
 				<button
-					class="pill danger"
+					class="hc-btn small danger"
 					disabled={busy}
 					onclick={() => setButtons(buttons.filter((_, j) => j !== i))}>Remove</button
 				>
@@ -316,7 +316,7 @@
 	{/each}
 	<div class="buttons">
 		<button
-			class="pill"
+			class="hc-btn small"
 			disabled={busy}
 			onclick={() => setButtons([...buttons, { type: 2, pin: [-1], macros: [0, 0, 0] }])}
 			>Add a button</button
@@ -372,8 +372,9 @@
 		<div class="f">
 			<span class="label">Wi-Fi now</span>
 			<span class="num"
-				>{wifi.ssid ?? '—'} · {attrs.wifi_signal_pct ?? '—'}% · channel {attrs.wifi_channel ??
-					'—'}</span
+				>{wifi.ssid ?? 'Not joined'}{typeof attrs.wifi_signal_pct === 'number'
+					? ` · ${attrs.wifi_signal_pct}%`
+					: ''}{attrs.wifi_channel != null ? ` · channel ${attrs.wifi_channel}` : ''}</span
 			>
 		</div>
 	</div>
@@ -393,7 +394,7 @@
 	</div>
 	<div class="buttons">
 		<button
-			class="pill"
+			class="hc-btn small"
 			disabled={busy || (ip === ipText(wifi.ip) && gw === ipText(wifi.gw))}
 			onclick={saveAddress}>Use this address</button
 		>
@@ -418,7 +419,7 @@
 			>
 		</div>
 		<div class="buttons">
-			<button class="pill" disabled={busy || !ssid.trim() || !psk} onclick={saveWifi}
+			<button class="hc-btn small" disabled={busy || !ssid.trim() || !psk} onclick={saveWifi}
 				>Move it</button
 			>
 		</div>

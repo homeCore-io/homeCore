@@ -60,6 +60,6 @@
 		opacity: 0.6;
 	}
 	.bad {
-		color: var(--hc-bad, #c0392b);
+		color: var(--state-bad-ink);
 	}
 </style>

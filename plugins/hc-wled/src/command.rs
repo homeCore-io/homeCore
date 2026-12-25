@@ -317,7 +317,7 @@ pub fn refused(cmd: &Value) -> Option<String> {
         for k in ["color_rgb", "color", "color2", "color3"] {
             if let Some(v) = look.get(k).filter(|v| !v.is_null()) {
                 if colour(v).is_none() {
-                    return wrong(k, v, "a colour ({r, g, b}, [r, g, b] or \"#rrggbb\")");
+                    return wrong(k, v, "a color ({r, g, b}, [r, g, b] or \"#rrggbb\")");
                 }
             }
         }

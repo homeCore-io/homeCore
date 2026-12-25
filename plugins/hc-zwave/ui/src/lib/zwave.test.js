@@ -89,7 +89,7 @@ describe('a lock', () => {
 		expect(eventWords({ action: 'unlocked', method: 'manual' })).toEqual({ what: 'Unlocked', how: 'by hand' });
 		expect(eventWords({ action: 'locked', method: 'rf' }, {}, 'Leave home')).toEqual({ what: 'Locked', how: 'homeCore · Leave home' });
 		expect(eventWords({ action: 'wrong_code', method: 'keypad' }).what).toBe('Wrong code entered');
-		expect(eventWords({ action: 'jammed' }).what).toBe('Jammed — the bolt didn’t move');
+		expect(eventWords({ action: 'jammed' }).what).toBe('Jammed: the bolt didn’t move');
 	});
 
 	it('reads its history from state changes, newest first', () => {

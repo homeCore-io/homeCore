@@ -100,9 +100,9 @@ export function batteryLow(d, alerts) {
  *  is a cell voltage, and only `battery_low` where it is a 0/1 flag. `low` is
  *  whether to call it low — `batteryLow`. */
 export function battery(a, low = a.battery_low === true) {
-	if (a.battery_kind === undefined && a.battery_low === undefined) return { text: '—', tone: '' };
+	if (a.battery_kind === undefined && a.battery_low === undefined) return { text: 'Not reported', tone: '' };
 	let text = low ? 'Low' : 'OK';
-	if (num(a.battery_pct) !== undefined) text = `${fmt(a.battery_pct, 0)} %${low ? ' · low' : ''}`;
+	if (num(a.battery_pct) !== undefined) text = `${fmt(a.battery_pct, 0)}%${low ? ' · low' : ''}`;
 	else if (num(a.voltage) !== undefined) text = `${fmt(a.voltage, 2)} V${low ? ' · low' : ''}`;
 	return { text, tone: low ? 'bad' : 'good' };
 }
@@ -151,7 +151,7 @@ export function reading(d) {
 		case 'leaf_sensor':
 			return `${fmt(a.leaf_wetness_pct, 0)}% wet`;
 		case 'leak_sensor':
-			return a.water_detected === true ? 'Water detected' : a.water_detected === false ? 'Dry' : '—';
+			return a.water_detected === true ? 'Water detected' : a.water_detected === false ? 'Dry' : 'Not reported';
 		default:
 			return '';
 	}

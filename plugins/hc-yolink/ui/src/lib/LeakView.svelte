@@ -74,33 +74,34 @@
 </script>
 
 <div class="view">
-	<div class="hero" class:wet class:off>
-		<span class="words">
-			<span class="state">{off ? 'Not reporting' : wet ? 'Wet' : 'Dry'}</span>
-			<span class="hc-quiet">{off ? `Last heard ${a.last_seen ? ago(a.last_seen, now) : 'before homeCore started'}. It isn’t shown as dry while it’s quiet.` : wetLine}</span>
-		</span>
-	</div>
+	<section class="hc-panel">
+		<div class="hc-panel-body hero">
+			<span class="state" class:bad={wet || off}>{off ? 'Not reporting' : wet ? 'Wet' : 'Dry'}</span>
+			<span class="hc-small">{off ? `Last heard ${a.last_seen ? ago(a.last_seen, now) : 'before homeCore started'}. It isn’t shown as dry while it’s quiet.` : wetLine}</span>
+		</div>
+	</section>
 	<div class="tiles">
-		<div class="tile" class:warn={off}>
-			<span class="hc-label">Checked in</span>
-			<span class="v" class:bad={off}>{a.last_seen ? ago(a.last_seen, now) : '—'}</span>
-			{#if quietAfter(status)}<span class="hc-quiet small">offline after {quietAfter(status)} quiet</span>{/if}
+		<div class="hc-stat" class:bad={off}>
+			<span class="hc-eyebrow">Checked in</span>
+			<span class="hc-stat-value">{a.last_seen ? ago(a.last_seen, now) : 'Not yet'}</span>
+			{#if quietAfter(status)}<span class="hc-small">offline after {quietAfter(status)} quiet</span>{/if}
 		</div>
-		<div class="tile">
-			<span class="hc-label">Its temperature</span>
-			<span class="v">{a.temperature !== undefined ? (void unitsTick, temp(hc, a.temperature)) : '—'}</span>
-			{#if a.freeze_warning === true}<span class="hc-quiet small bad">near freezing</span>{/if}
+		<div class="hc-stat" class:bad={a.freeze_warning === true}>
+			<span class="hc-eyebrow">Its temperature</span>
+			<span class="hc-stat-value">{a.temperature !== undefined ? (void unitsTick, temp(hc, a.temperature)) : 'Not reported'}</span>
+			{#if a.freeze_warning === true}<span class="hc-small">near freezing</span>{/if}
 		</div>
-		<div class="tile" class:warn={!!fault || batteryLow(dev, alerts)}>
-			<span class="hc-label">Sensor</span>
-			<span class="v" class:bad={!!fault}>{fault || 'Working'}</span>
-			<span class="hc-quiet small">{fault ? 'it may not notice water' : batteryLow(dev, alerts) ? 'battery low, change it soon' : 'no probe or freeze fault'}</span>
+		<div class="hc-stat" class:bad={!!fault || batteryLow(dev, alerts)}>
+			<span class="hc-eyebrow">Sensor</span>
+			<span class="hc-stat-value">{fault || 'Working'}</span>
+			<span class="hc-small">{fault ? 'it may not notice water' : batteryLow(dev, alerts) ? 'battery low, change it soon' : 'no probe or freeze fault'}</span>
 		</div>
 	</div>
-	<div class="note">
-		<strong>If it gets wet</strong>
-		<span class="hc-quiet"
-			>The bell rings, it shows on the Water card{autos.length ? `, and ${listWords(autos.map((x) => `the automation “${x.name}”`))} ${autos.length === 1 ? 'runs' : 'run'}` : ''}. If it stops checking in it shows as “Not reporting”, never as dry.{autosError ? ` The automations couldn’t be read (${autosError}).` : ''}</span
+	<div class="hc-notice">
+		<span class="hc-notice-text"
+			>If it gets wet<span class="hc-small"
+				>The bell rings, it shows on the Water card{autos.length ? `, and ${listWords(autos.map((x) => `the automation “${x.name}”`))} ${autos.length === 1 ? 'runs' : 'run'}` : ''}. If it stops checking in it shows as “Not reporting”, never as dry.{autosError ? ` The automations couldn’t be read (${autosError}).` : ''}</span
+			></span
 		>
 	</div>
 </div>
@@ -109,80 +110,38 @@
 	.view {
 		display: flex;
 		flex-direction: column;
-		gap: 18px;
+		gap: var(--space-4);
 	}
 	.hero {
 		display: flex;
-		align-items: center;
-		gap: 14px;
-		padding: 18px;
-		border-radius: 16px;
-		background: var(--surface);
-		border: 1px solid var(--card-line);
-	}
-	.hero.wet {
-		background: color-mix(in srgb, var(--alert-bg, #fbe9e2) 70%, var(--surface));
-	}
-	.words {
-		flex: 1;
-		display: flex;
 		flex-direction: column;
-		gap: 4px;
+		gap: var(--space-1);
 	}
 	.state {
-		font-size: 28px;
+		font-size: var(--text-title);
 		font-weight: 600;
-		color: light-dark(#2f5a27, #8fd19e);
+		line-height: 1.15;
+		color: var(--state-good-ink);
 	}
-	.wet .state,
-	.off .state {
-		color: var(--alert);
+	.state.bad {
+		color: var(--state-bad-ink);
 	}
-	.words .hc-quiet {
-		font-size: 14px;
+	.hc-notice-text .hc-small {
+		display: block;
+		margin-top: 2px;
 	}
 	.tiles {
 		display: grid;
 		grid-template-columns: repeat(3, minmax(0, 1fr));
-		gap: 10px;
+		gap: var(--space-3);
 	}
-	.tile {
-		display: flex;
-		flex-direction: column;
-		gap: 2px;
-		padding: 12px;
-		border-radius: 12px;
-		background: var(--surface);
-		border: 1px solid var(--card-line);
-		min-width: 0;
+	.tiles .hc-stat {
+		padding: var(--space-3);
 	}
-	.tile.warn {
-		background: color-mix(in srgb, var(--lit-bg) 45%, var(--surface));
-	}
-	.v {
-		font-weight: 600;
-	}
-	.v.bad,
-	.bad {
-		color: var(--alert);
-	}
-	.small {
-		font-size: 12px;
-	}
-	.note {
-		display: flex;
-		flex-direction: column;
-		gap: 4px;
-		padding: 14px 16px;
-		border-radius: 14px;
-		background: color-mix(in srgb, var(--lit-bg) 45%, var(--surface));
-		border: 1px solid color-mix(in srgb, var(--lit-bg) 90%, var(--ink) 6%);
-	}
-	.note strong {
-		font-weight: 600;
-	}
-	.note .hc-quiet {
-		font-size: 14px;
+	/* A device's panel is narrow: the figures are words, not headline numbers. */
+	.tiles .hc-stat-value {
+		font-size: var(--text-row);
+		line-height: 1.3;
 	}
 	@media (max-width: 480px) {
 		.tiles {

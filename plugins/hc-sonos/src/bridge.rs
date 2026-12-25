@@ -1098,7 +1098,7 @@ impl Bridge {
     /// Keep a fresh poll as the speaker's own state, carrying across what a
     /// poll cannot see: the group topology, the group's volume and the
     /// content catalogues arrive on their own timers, and a poll that
-    /// answered "no favourites" would erase them every minute.
+    /// answered "no favorites" would erase them every minute.
     async fn keep_polled(&mut self, uuid: &str, state: SpeakerState) {
         let mut st = self.state.write().await;
         if let Some(entry) = st.speakers.get_mut(uuid) {
@@ -1396,7 +1396,7 @@ impl Bridge {
             return true;
         }
         if self.catalog.is_none() {
-            warn!("Could not read the Sonos favourites and playlists from any available speaker (none answered in time, or none is available). The lists stay empty; read again in {CONTENT_POLL_SECS} s");
+            warn!("Could not read the Sonos favorites and playlists from any available speaker (none answered in time, or none is available). The lists stay empty; read again in {CONTENT_POLL_SECS} s");
         }
         false
     }
@@ -1447,7 +1447,7 @@ impl Bridge {
                         "playlists": cat.map_or(0, |c| c.playlists.len()),
                     })
                 } else {
-                    json!({ "status": "error", "error": "no speaker answered with the favourites" })
+                    json!({ "status": "error", "error": "no speaker answered with the favorites" })
                 };
                 let _ = reply.send(answer);
             }

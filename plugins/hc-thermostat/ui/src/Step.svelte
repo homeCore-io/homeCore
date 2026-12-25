@@ -120,7 +120,7 @@
 <div class="step">
 	{#if said}<p class="said">{said}</p>{/if}
 
-	<span class="seg two" role="group" aria-label="What to do">
+	<span class="hc-seg seg two" role="group" aria-label="What to do">
 		{#each MODES as [kd, name] (kd)}
 			<button class:on={kind === kd} aria-pressed={kind === kd} onclick={() => mode(kd)}
 				>{name}</button
@@ -143,7 +143,7 @@
 			>
 		</div>
 	{:else if kind === 'mode'}
-		<span class="seg" role="group" aria-label="Mode">
+		<span class="hc-seg seg" role="group" aria-label="Mode">
 			{#each k.modes as m (m)}
 				<button
 					class:on={opts.mode === m}
@@ -223,30 +223,18 @@
 		font-weight: 600;
 	}
 	.seg {
-		display: flex;
-		gap: 6px;
-		padding: 4px;
-		border-radius: 12px;
-		background: var(--nav-on, var(--line));
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		width: 100%;
+		box-sizing: border-box;
 	}
 	.seg.two {
 		display: grid;
 		grid-template-columns: repeat(2, minmax(0, 1fr));
 	}
 	.seg button {
-		flex: 1;
-		min-height: 40px;
-		border: none;
-		background: none;
-		border-radius: 9px;
-		font-weight: 600;
-		font-size: 14px;
-		color: var(--ink-muted);
-	}
-	.seg button.on {
-		background: var(--surface);
-		color: var(--ink);
-		box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+		min-height: var(--target, 44px);
+		white-space: normal;
 	}
 	.target {
 		display: flex;
@@ -307,7 +295,7 @@
 		font-size: 13px;
 		padding: 10px 12px;
 		border-radius: 10px;
-		background: color-mix(in srgb, var(--bg, #f3f0e8) 80%, var(--surface));
+		background: color-mix(in srgb, var(--bg, var(--surface-2)) 80%, var(--surface));
 		white-space: pre-wrap;
 		overflow-wrap: anywhere;
 	}

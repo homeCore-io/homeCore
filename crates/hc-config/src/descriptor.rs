@@ -84,17 +84,20 @@ pub fn system_config_descriptor() -> Value {
 
 fn server() -> Section {
     Section::new("server", "Server")
-        .help("Where the API and this UI answer.")
+        .help("Where the API and this app answer.")
         .field(
             Field::host("server.host")
-                .label("Host")
-                .help("Bind address. 0.0.0.0 = all interfaces.")
+                .label("Who can reach it")
+                .help(
+                    "This machine only (127.0.0.1) suits a setup behind hc-proxy. \
+                     The whole network (0.0.0.0) lets phones and displays connect directly.",
+                )
                 .default("0.0.0.0"),
         )
         .field(
             Field::port("server.port")
                 .label("Port")
-                .help("TCP port for the API. Default 8080.")
+                .help("The number after the colon in homeCore's address.")
                 .default(8080),
         )
 }
@@ -556,7 +559,7 @@ fn plugin_runtimes() -> Section {
 }
 
 fn lifecycle() -> Section {
-    Section::new("lifecycle", "Startup & shutdown")
+    Section::new("lifecycle", "Startup and shutdown")
         .field(
             Field::duration("startup.plugin_ready_delay_secs")
                 .label("Plugin ready delay")
@@ -616,7 +619,7 @@ fn logging() -> Section {
 }
 
 fn logging_stderr() -> Section {
-    Section::new("logging.stderr", "Logging — console")
+    Section::new("logging.stderr", "Logging: console")
         .field(Field::toggle("logging.stderr.enabled").label("Enabled"))
         .field(format_field("logging.stderr.format"))
         .field(
@@ -627,7 +630,7 @@ fn logging_stderr() -> Section {
 }
 
 fn logging_file() -> Section {
-    Section::new("logging.file", "Logging — file")
+    Section::new("logging.file", "Logging: file")
         .field(Field::toggle("logging.file.enabled").label("Enabled"))
         .field(
             Field::text("logging.file.dir")
@@ -662,7 +665,7 @@ fn logging_file() -> Section {
 }
 
 fn logging_rules_file() -> Section {
-    Section::new("logging.rules_file", "Logging — rules file")
+    Section::new("logging.rules_file", "Logging: rules file")
         .help("A separate file carrying only rule-engine lines, so automations are readable on their own.")
         .field(Field::toggle("logging.rules_file.enabled").label("Enabled"))
         .field(
@@ -692,7 +695,7 @@ fn logging_rules_file() -> Section {
 }
 
 fn logging_syslog() -> Section {
-    Section::new("logging.syslog", "Logging — syslog")
+    Section::new("logging.syslog", "Logging: syslog")
         .field(Field::toggle("logging.syslog.enabled").label("Enabled"))
         .field(
             Field::host("logging.syslog.host")
@@ -741,7 +744,7 @@ fn logging_syslog() -> Section {
 }
 
 fn logging_stream() -> Section {
-    Section::new("logging.stream", "Logging — live stream")
+    Section::new("logging.stream", "Logging: live stream")
         .help("The feed behind Administration → Logs.")
         .field(Field::toggle("logging.stream.enabled").label("Enabled"))
         .field(

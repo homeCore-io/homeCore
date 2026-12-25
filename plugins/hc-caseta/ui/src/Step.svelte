@@ -105,9 +105,9 @@
 </script>
 
 <div class="step">
-	{#if said}<span class="said">{said}</span>{/if}
+	{#if said}<div class="hc-notice"><span class="hc-notice-text">{said}</span></div>{/if}
 
-	<span class="seg" role="group" aria-label="What to do">
+	<span class="hc-seg" role="group" aria-label="What to do">
 		<button
 			class:on={kind === 'scene'}
 			aria-pressed={kind === 'scene'}
@@ -145,11 +145,9 @@
 		{/if}
 		<div class="field">
 			<span class="hc-label">Button</span>
-			<div class="pills" role="radiogroup" aria-label="Button">
+			<div class="hc-seg" role="radiogroup" aria-label="Button">
 				{#each buttons as b (b.number)}
 					<button
-						class="pick"
-						class:on={button === b.number}
 						role="radio"
 						aria-checked={button === b.number}
 						onclick={() => set(ids, stateOf('press', b.number))}>{b.name}</button
@@ -158,7 +156,7 @@
 			</div>
 		</div>
 		<span class="hc-quiet hint"
-			>Does whatever that button is paired to in the Lutron app — as if someone pressed it.</span
+			>Does whatever that button is paired to in the Lutron app, as if someone pressed it.</span
 		>
 	{/if}
 
@@ -174,43 +172,15 @@
 		flex-direction: column;
 		gap: 18px;
 	}
+	.hc-seg {
+		align-self: flex-start;
+	}
 	.step > * {
 		max-width: 560px;
 	}
-	.said {
-		margin: 0;
-		font-size: 20px;
-		font-weight: 600;
-	}
-	.seg {
-		display: flex;
-		gap: 6px;
-		padding: 4px;
-		border-radius: 12px;
-		background: var(--nav-on, var(--line));
-	}
-	.seg button {
-		flex: 1;
-		min-height: 40px;
-		border: none;
-		background: none;
-		border-radius: 9px;
-		font-weight: 600;
-		font-size: 14px;
-		color: var(--ink-muted);
-	}
-	.seg button.on {
-		background: var(--surface);
-		color: var(--ink);
-		box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
-	}
-	.seg button:disabled {
-		opacity: 0.5;
-		cursor: default;
-	}
 	.hc-field select {
 		min-height: 44px;
-		border-radius: var(--radius-chip, 11px);
+		border-radius: var(--r-m);
 		padding: 0 12px;
 	}
 	.hc-label {
@@ -222,26 +192,6 @@
 		display: flex;
 		flex-direction: column;
 		gap: 6px;
-	}
-	.pills {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 6px;
-	}
-	.pick {
-		min-height: 40px;
-		padding: 0 14px;
-		border-radius: 999px;
-		border: 1px solid var(--line);
-		background: var(--surface);
-		color: var(--ink);
-		font-size: 14px;
-	}
-	.pick.on {
-		border-color: color-mix(in srgb, var(--accent) 55%, var(--surface));
-		background: color-mix(in srgb, var(--accent) 9%, var(--surface));
-		color: var(--accent);
-		font-weight: 600;
 	}
 	.hint {
 		font-size: 13px;
@@ -260,7 +210,7 @@
 		font-size: 13px;
 		padding: 10px 12px;
 		border-radius: 10px;
-		background: color-mix(in srgb, var(--bg, #f3f0e8) 80%, var(--surface));
+		background: color-mix(in srgb, var(--bg) 80%, var(--surface));
 		white-space: pre-wrap;
 		overflow-wrap: anywhere;
 	}

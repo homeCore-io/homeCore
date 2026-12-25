@@ -144,8 +144,8 @@
 <dialog bind:this={dialog} class="sheet" onclose={() => onclose?.()} aria-label={replace ? 'Replace a device' : 'Add a device'}>
 	<div class="body">
 		<div class="title">
-			<span class="kicker">{replace ? `Replace ${replaceName || 'a device'}` : 'Add a device'}</span>
-			<button class="x" aria-label="Close" onclick={close}>×</button>
+			<span class="hc-eyebrow">{replace ? `Replace ${replaceName || 'a device'}` : 'Add a device'}</span>
+			<button class="hc-btn icon quiet x" aria-label="Close" onclick={close}>×</button>
 		</div>
 		<div class="steps">
 			{#each STEPS as s, i (s)}
@@ -155,38 +155,38 @@
 
 		{#if error}
 			<div class="part">
-				<span class="headline">That didn’t work</span>
+				<span class="hc-section-title">That didn’t work</span>
 				<span class="lead">{error}</span>
 				<div class="buttons">
-					<button class="hc-pill" onclick={close}>Close</button>
-					<button class="hc-pill go" onclick={begin}>Try again</button>
+					<button class="hc-btn" onclick={close}>Close</button>
+					<button class="hc-btn go" onclick={begin}>Try again</button>
 				</div>
 			</div>
 		{:else if done}
 			<div class="part">
-				<span class="headline">{replace ? `Replaced ${done.name || replaceName || 'it'}` : done.name ? `Added ${done.name}` : 'Added'}</span>
+				<span class="hc-section-title">{replace ? `Replaced ${done.name || replaceName || 'it'}` : done.name ? `Added ${done.name}` : 'Added'}</span>
 				<span class="lead">{done.room ? `In ${done.room}. ` : ''}It’s on Home now, and in this list.</span>
 				<div class="buttons">
-					{#if !replace}<button class="hc-pill" onclick={begin}>Add another</button>{/if}
-					<button class="hc-pill go" onclick={close}>Done</button>
+					{#if !replace}<button class="hc-btn" onclick={begin}>Add another</button>{/if}
+					<button class="hc-btn go" onclick={close}>Done</button>
 				</div>
 			</div>
 		{:else if at === 1}
 			<div class="part">
-				<span class="headline">Put the device in pairing mode</span>
+				<span class="hc-section-title">Put the device in pairing mode</span>
 				<span class="lead"
 					>{replace
 						? 'The new device takes the old one’s place: same name, room and automations. Usually a button pressed three times, or the steps in its manual.'
 						: 'Usually a button pressed three times, or the device’s own steps in its manual. Keep it near the controller.'}</span
 				>
 				<div class="wait"><span class="dot"></span><span>{rid ? `Listening for a new device… ${mmss(left)} left` : 'Starting…'}</span></div>
-				<div class="buttons"><button class="hc-pill big" onclick={close}>Stop</button></div>
+				<div class="buttons"><button class="hc-btn" onclick={close}>Stop</button></div>
 			</div>
 		{:else if at === 2 && security}
 			<div class="part">
-				<span class="headline">Found a secure device</span>
+				<span class="hc-section-title">Found a secure device</span>
 				{#if security.needs_pin}
-					<span class="lead">Type the first five digits of the PIN on its label (or the box) — they’re the underlined part. This proves it’s yours, so nobody nearby can slip in.</span>
+					<span class="lead">Type the first five digits of the PIN on its label (or the box). They’re the underlined part. This proves it’s yours, so nobody nearby can slip in.</span>
 					<label class="hc-field pin"
 						><span class="hc-label">PIN</span><input
 							type="text"
@@ -204,21 +204,21 @@
 				<label class="check"><input type="checkbox" bind:checked={strongest} />Let it use the strongest security it offers</label>
 				{#if !strongest}<span class="hc-quiet">It is added with basic security{security.needs_pin ? ', so no PIN is needed' : ''}.</span>{/if}
 				<div class="buttons">
-					<button class="hc-pill big" disabled={busy} onclick={() => sendSecurity('none')}>Add without security</button>
-					<button class="hc-pill go big" disabled={busy || !pinOk} onclick={() => sendSecurity(strongest ? 'strongest' : 'basic')}>Continue</button>
+					<button class="hc-btn" disabled={busy} onclick={() => sendSecurity('none')}>Add without security</button>
+					<button class="hc-btn go" disabled={busy || !pinOk} onclick={() => sendSecurity(strongest ? 'strongest' : 'basic')}>Continue</button>
 				</div>
 			</div>
 		{:else if at <= 3}
 			<div class="part">
-				<span class="headline">Getting to know it</span>
-				<span class="lead">Z-Wave asks the device what it can do. A lock or battery device can take a few minutes — you can close this; it finishes on its own.</span>
+				<span class="hc-section-title">Getting to know it</span>
+				<span class="lead">Z-Wave asks the device what it can do. A lock or battery device can take a few minutes. You can close this; it finishes on its own.</span>
 				<div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow={interview.percent}><div style:width={`${interview.percent}%`}></div></div>
 				<span class="line">{interview.message || 'Waiting for it to answer'}</span>
-				{#if warning}<span class="warn">{warning}</span>{/if}
+				{#if warning}<div class="hc-notice"><span class="hc-small">{warning}</span></div>{/if}
 			</div>
 		{:else if at === 4 && naming}
 			<div class="part">
-				<span class="headline">Name it and put it in a room</span>
+				<span class="hc-section-title">Name it and put it in a room</span>
 				<div class="two">
 					<label class="hc-field"><span class="hc-label">Name</span><input type="text" bind:value={name} /></label>
 					<label class="hc-field"
@@ -229,15 +229,15 @@
 					>
 				</div>
 				<span class="hc-quiet">The name is kept in Z-Wave JS too, so both show the same.</span>
-				{#if warning}<span class="warn">{warning}</span>{/if}
+				{#if warning}<div class="hc-notice"><span class="hc-small">{warning}</span></div>{/if}
 				<div class="buttons">
-					{#if !replace}<button class="hc-pill big" disabled={busy} onclick={() => finish(true)}>Add another</button>{/if}
-					<button class="hc-pill go big" disabled={busy} onclick={() => finish(false)}>Done</button>
+					{#if !replace}<button class="hc-btn" disabled={busy} onclick={() => finish(true)}>Add another</button>{/if}
+					<button class="hc-btn go" disabled={busy} onclick={() => finish(false)}>Done</button>
 				</div>
 			</div>
 		{/if}
 		{#if !done && !error && at <= 2}
-			<span class="foot hc-quiet">The PIN step appears only for devices with S2 security; older devices skip it.</span>
+			<span class="hc-small">The PIN step appears only for devices with S2 security; older devices skip it.</span>
 		{/if}
 	</div>
 </dialog>
@@ -246,7 +246,7 @@
 	.sheet {
 		border: none;
 		padding: 0;
-		border-radius: 18px;
+		border-radius: var(--r-l);
 		background: var(--surface);
 		color: var(--ink);
 		width: min(560px, calc(100vw - 32px));
@@ -267,21 +267,9 @@
 		align-items: center;
 		justify-content: space-between;
 	}
-	.kicker {
-		font-size: 12px;
-		font-weight: 600;
-		letter-spacing: 0.04em;
-		text-transform: uppercase;
-		color: var(--ink-muted);
-	}
 	.x {
-		width: 40px;
-		height: 40px;
-		border-radius: 50%;
-		border: none;
-		background: transparent;
-		font-size: 22px;
-		color: var(--ink);
+		font-size: 20px;
+		font-weight: 400;
 	}
 	.steps {
 		display: flex;
@@ -294,8 +282,8 @@
 		align-items: center;
 		justify-content: center;
 		text-align: center;
-		border-radius: 9px;
-		font-size: 13px;
+		border-radius: var(--r-m);
+		font-size: var(--text-small);
 		font-weight: 600;
 		line-height: 1.15;
 		padding: 2px 4px;
@@ -303,41 +291,40 @@
 		color: var(--ink-muted);
 		background: var(--surface);
 	}
+	/* The step you are on is amber; one behind you is green. */
 	.step.on {
-		background: color-mix(in srgb, var(--lit-bg) 60%, var(--surface));
-		border-color: color-mix(in srgb, var(--accent) 45%, var(--card-line));
-		color: var(--lit-ink, var(--accent));
+		background: var(--state-on-bg);
+		border-color: var(--state-on);
+		color: var(--state-on-ink);
 	}
 	.step.done {
-		background: color-mix(in srgb, var(--bg, #f3f0e8) 70%, var(--surface));
-		color: light-dark(#2f5a27, #8fd19e);
+		background: var(--state-good-bg);
+		border-color: transparent;
+		color: var(--state-good-ink);
 	}
 	.part {
 		display: flex;
 		flex-direction: column;
 		gap: 12px;
 	}
-	.headline {
-		font-size: 20px;
-		font-weight: 600;
-	}
 	.lead {
-		font-size: 15px;
+		font-size: var(--text-body);
+		line-height: 20px;
 		color: var(--ink-muted);
 	}
 	.wait {
 		display: flex;
 		align-items: center;
 		gap: 10px;
-		background: color-mix(in srgb, var(--bg, #f3f0e8) 70%, var(--surface));
-		border-radius: 12px;
+		background: var(--surface-2);
+		border-radius: var(--r-m);
 		padding: 12px 14px;
 	}
 	.dot {
 		width: 10px;
 		height: 10px;
 		border-radius: 50%;
-		background: var(--track-on, #c98a1a);
+		background: var(--state-on);
 		animation: pulse 1.6s ease-in-out infinite;
 	}
 	@keyframes pulse {
@@ -350,11 +337,6 @@
 		flex-wrap: wrap;
 		gap: 8px;
 		justify-content: flex-end;
-	}
-	.big.hc-pill,
-	.hc-pill.big {
-		min-height: 44px;
-		padding: 0 16px;
 	}
 	.pin input {
 		width: 110px;
@@ -375,8 +357,8 @@
 	}
 	.bar {
 		height: 8px;
-		border-radius: 4px;
-		background: color-mix(in srgb, var(--track-off, #ddd) 60%, var(--surface));
+		border-radius: var(--r-pill);
+		background: var(--track-off);
 		overflow: hidden;
 	}
 	.bar div {
@@ -387,10 +369,6 @@
 	.line {
 		font-size: 14px;
 	}
-	.warn {
-		font-size: 14px;
-		color: var(--lit-ink, var(--alert));
-	}
 	.two {
 		display: grid;
 		grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
@@ -399,8 +377,5 @@
 	.two input,
 	.two select {
 		min-height: 44px;
-	}
-	.foot {
-		font-size: 13px;
 	}
 </style>

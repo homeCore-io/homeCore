@@ -135,7 +135,7 @@
 		width: 22px;
 		height: 22px;
 		border-radius: 50%;
-		background: var(--sheet, #fff);
+		background: var(--sheet, var(--surface));
 		transition: transform 0.15s;
 	}
 	.power[aria-checked='true'] {

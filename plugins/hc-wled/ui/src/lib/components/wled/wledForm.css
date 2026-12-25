@@ -5,10 +5,10 @@
 .wf {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 14px;
-  border: 1px solid var(--card-line);
-  border-radius: var(--radius);
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 1px solid var(--line);
+  border-radius: var(--r-l);
   background: var(--surface);
   min-width: 0;
 }
@@ -44,7 +44,7 @@
 }
 .wf .warn {
   margin: 0;
-  color: var(--alert);
+  color: var(--state-bad-ink);
   font-size: 14px;
 }
 .wf label.f,
@@ -73,7 +73,7 @@
 .wf select {
   font: inherit;
   min-height: 38px;
-  border-radius: 9px;
+  border-radius: var(--r-m);
   border: 1px solid var(--line);
   background: var(--surface);
   color: var(--ink);
@@ -96,7 +96,7 @@
   flex-direction: column;
   gap: 8px;
   padding: 10px 0;
-  border-top: 1px solid var(--card-line);
+  border-top: 1px solid var(--line);
 }
 .wf .days {
   display: flex;
@@ -108,7 +108,7 @@
   font-size: 13px;
   min-width: 38px;
   min-height: 34px;
-  border-radius: 9px;
+  border-radius: var(--r-m);
   border: 1px solid var(--line);
   background: var(--surface);
   color: var(--ink);
@@ -124,26 +124,6 @@
   flex-wrap: wrap;
   gap: 8px;
   align-items: center;
-}
-.wf .pill {
-  font: inherit;
-  font-size: 14px;
-  min-height: 38px;
-  padding: 0 14px;
-  border-radius: var(--radius-chip);
-  border: 1px solid var(--line);
-  background: var(--surface);
-  color: var(--ink);
-}
-.wf .pill.go {
-  border: none;
-  background: var(--accent);
-  color: var(--accent-ink);
-  font-weight: 600;
-}
-.wf .pill.danger {
-  color: var(--alert);
-  border-color: var(--alert-line);
 }
 .wf button:disabled {
   opacity: 0.55;

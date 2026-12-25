@@ -48,17 +48,16 @@
 			onchange={(e) => save({ ...cfg, name: e.currentTarget.value })}
 		/></label
 	>
-	<p class="hc-quiet">The scene follows the weather there now. It stands still for anyone whose device asks for less motion.</p>
+	<p class="hc-small">The scene follows the weather there now. It stands still for anyone whose device asks for less motion.</p>
 </div>
 
 <style>
 	.settings {
 		display: flex;
 		flex-direction: column;
-		gap: 12px;
+		gap: var(--space-3);
 	}
 	p {
 		margin: 0;
-		font-size: 13px;
 	}
 </style>

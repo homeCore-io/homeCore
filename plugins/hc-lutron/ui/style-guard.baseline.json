@@ -1,0 +1,20 @@
+{
+	"src/Keypad.svelte": {
+		"size": 1
+	},
+	"src/Page.svelte": {
+		"size": 2
+	},
+	"src/Pico.svelte": {
+		"size": 3
+	},
+	"src/ScenesSettings.svelte": {
+		"size": 1
+	},
+	"src/Step.svelte": {
+		"font": 1
+	},
+	"src/lib/Face.svelte": {
+		"size": 1
+	}
+}

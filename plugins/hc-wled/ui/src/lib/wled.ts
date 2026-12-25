@@ -555,7 +555,7 @@ export function stepSentence(
       if (typeof l.palette_id === "number")
         bits.push(`palette ${names.palette?.(l.palette_id) ?? l.palette_id}`);
       if (l.color_rgb || l.color2 || l.color3 || l.colors)
-        bits.push("new colours");
+        bits.push("new colors");
       if (typeof l.color_temp === "number") bits.push(`${l.color_temp} K`);
       const where =
         s.segment === "all" || s.segment === undefined

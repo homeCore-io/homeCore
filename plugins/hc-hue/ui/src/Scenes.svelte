@@ -69,9 +69,9 @@
 			<span class="hc-tile-state">{running || 'No scene running'}</span>
 		</span>
 		{#if chosen.length > 1 && form === 'large'}
-			<span class="hc-row">
+			<span class="hc-toolbar">
 				{#each chosen as g (g.rid)}
-					<button class="hc-pill chip" class:go={only === g.rid} aria-pressed={only === g.rid} onclick={() => (only = only === g.rid ? null : g.rid)}>{g.name}</button>
+					<button class="hc-chip" class:on={only === g.rid} aria-pressed={only === g.rid} onclick={() => (only = only === g.rid ? null : g.rid)}>{g.name}</button>
 				{/each}
 			</span>
 		{/if}
@@ -80,37 +80,33 @@
 		<Scenes {hc} scenes={form === 'large' ? scenes.slice(0, 12) : scenes.slice(0, 4)} columns={cols} compact={form !== 'large'} where={chosen.length > 1 && !only} onstart={() => (error = '')} onerror={(e) => (error = e)} />
 	{:else}
 		{#if picked && !picked.length}
-			<p class="hc-quiet">No scenes chosen. Tick some in this card's settings.</p>
+			<p class="hc-small">No scenes chosen. Tick some in this card's settings.</p>
 		{:else}
-			<p class="hc-quiet">No scenes yet. Choose rooms in this card's settings.</p>
+			<p class="hc-small">No scenes yet. Choose rooms in this card's settings.</p>
 		{/if}
 	{/if}
-	{#if error}<p class="err" role="alert">{error}</p>{/if}
+	{#if error}<p class="hc-state bad err" role="alert">{error}</p>{/if}
 	{#if config?.alloff !== false}
-		<span class="end"><button class="hc-pill chip" onclick={allOff}>All off</button></span>
+		<span class="end"><button class="hc-btn small" onclick={allOff}>All off</button></span>
 	{/if}
 </div>
 
 <style>
 	.card {
 		height: 100%;
-		gap: 12px;
+		gap: var(--space-3);
 	}
 	.top {
 		display: flex;
 		justify-content: space-between;
 		align-items: flex-start;
-		gap: 10px;
+		gap: var(--space-3);
 		flex-wrap: wrap;
 	}
 	.words {
 		display: flex;
 		flex-direction: column;
 		min-width: 0;
-	}
-	.chip {
-		min-height: 32px;
-		font-size: 13px;
 	}
 	.end {
 		display: flex;
@@ -119,7 +115,7 @@
 	}
 	.err {
 		margin: 0;
-		color: var(--alert);
-		font-size: 13px;
+		font-size: var(--text-small);
+		white-space: normal;
 	}
 </style>

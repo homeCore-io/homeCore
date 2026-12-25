@@ -40,7 +40,7 @@
 	}
 	const deg = (v) => {
 		const s = shown(v, '°C');
-		return s ? `${s.value}°` : '—';
+		return s ? `${s.value}°` : '';
 	};
 
 	let devices = $state([]);
@@ -119,8 +119,8 @@
 				day: i === 0 ? 'Today' : new Date(d.time).toLocaleDateString(undefined, { weekday: 'short' }),
 				icon: iconFor(d.condition, false),
 				label: LABELS[d.condition] ?? '',
-				lo: l ?? '—',
-				hi: h ?? '—',
+				lo: l ?? '',
+				hi: h ?? '',
 				from: l === undefined ? 0 : Math.round(((l - lo) / span) * 100),
 				to: h === undefined ? 0 : Math.round(((hi - h) / span) * 100)
 			};

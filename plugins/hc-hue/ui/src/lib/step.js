@@ -55,13 +55,13 @@ export function sentence(v, sceneName = () => undefined, type) {
 					: v.scene_id
 						? `apply “${named ?? 'a scene'}” in {devices}`
 						: 'apply {devices}';
-			const how = [v.dynamic ? 'its colours moving' : '', v.brightness_pct ? `at ${v.brightness_pct} %` : '']
+			const how = [v.dynamic ? 'its colors moving' : '', v.brightness_pct ? `at ${v.brightness_pct} %` : '']
 				.filter(Boolean)
 				.join(', ');
 			return `${what}${how ? `, ${how}` : ''}${fading(v.transition_ms)}`;
 		}
 		case 'flash':
-			return `flash {devices}${v.kind === 'alternating' ? ' in two colours' : v.colors?.length ? ' in a colour' : ''} for ${fadeWords((v.duration_secs ?? 5) * 1000)}, then put them back`;
+			return `flash {devices}${v.kind === 'alternating' ? ' in two colors' : v.colors?.length ? ' in a color' : ''} for ${fadeWords((v.duration_secs ?? 5) * 1000)}, then put them back`;
 		case 'pulse':
 			return 'pulse {devices} once';
 		case 'power':
@@ -71,7 +71,7 @@ export function sentence(v, sceneName = () => undefined, type) {
 			if (v.effect && v.effect !== 'no_effect') parts.push(`the ${effectName(v.effect).toLowerCase()} effect`);
 			else if (v.effect === 'no_effect') parts.push('no effect');
 			if (v.color_temp) parts.push(whiteWord(v.color_temp));
-			if (v.color_xy) parts.push('a colour');
+			if (v.color_xy) parts.push('a color');
 			if (v.brightness_pct !== undefined) parts.push(`${v.brightness_pct} %`);
 			if (v.brightness_step) parts.push(`${Math.abs(v.brightness_step)} % ${v.brightness_step > 0 ? 'brighter' : 'dimmer'}`);
 			if (!parts.length) return `turn {devices} on${fading(v.transition_ms)}`;

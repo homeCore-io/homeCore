@@ -223,7 +223,7 @@
 		justify-content: center;
 		aspect-ratio: 4 / 3;
 		border-radius: 8px;
-		background: var(--card-line, #e9e3d6);
+		background: var(--surface-2);
 		font-size: 11px;
 		font-weight: 600;
 		text-align: center;
@@ -231,8 +231,8 @@
 		padding: 2px;
 	}
 	.plain.input {
-		background: #3d4a5c;
-		color: #ffffff;
+		background: var(--surface-2);
+		color: var(--ink-muted);
 	}
 	.words {
 		flex: 1;
@@ -247,7 +247,7 @@
 		white-space: nowrap;
 	}
 	.lit {
-		color: light-dark(#2f5a27, #8fd19e);
+		color: var(--state-media-ink);
 		font-weight: 600;
 	}
 	.progress {

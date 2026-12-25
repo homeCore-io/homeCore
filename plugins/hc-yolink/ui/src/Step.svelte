@@ -75,11 +75,11 @@
 </script>
 
 <div class="step">
-	{#if said}<p class="said">{said}</p>{/if}
+	{#if said}<div class="hc-notice"><span class="hc-notice-text">{said}</span></div>{/if}
 
-	<span class="seg" role="group" aria-label="What to do">
+	<span class="hc-seg modes" role="group" aria-label="What to do">
 		{#each MODES as [k, nm] (k)}
-			<button class:on={kind === k} aria-pressed={kind === k} onclick={() => mode(k)}>{nm}</button>
+			<button aria-pressed={kind === k} onclick={() => mode(k)}>{nm}</button>
 		{/each}
 	</span>
 
@@ -91,7 +91,7 @@
 			</select></label
 		>
 	{:else}
-		<p class="hc-quiet">On {names.join(', ')}.</p>
+		<span class="hc-small">On {names.join(', ')}.</span>
 	{/if}
 
 	{#if kind === 'auto'}
@@ -100,7 +100,7 @@
 			<select value={String(opts.secs)} onchange={(e) => set(ids, 'auto', { ...opts, secs: Number(e.currentTarget.value) })}>
 				{#each autoChoices(opts.secs) as [s, words] (s)}<option value={String(s)}>{words}</option>{/each}
 			</select>
-			<span class="hc-quiet small">E.g. a longer delay while the garden is being worked on, back to 10 s at night.</span></label
+			<span class="hc-small">E.g. a longer delay while the garden is being worked on, back to 10 s at night.</span></label
 		>
 	{/if}
 
@@ -114,11 +114,11 @@
 	{/if}
 
 	{#if kind === 'unlock'}
-		<span class="warn">Unlocking from an automation opens the door with nobody there. It is marked on the automation’s card.</span>
+		<div class="hc-notice"><span class="hc-notice-text">Unlocking from an automation opens the door with nobody there. It is marked on the automation’s card.</span></div>
 	{/if}
 
 	<div class="stored">
-		<span class="hc-quiet">Stored as</span>
+		<span class="hc-eyebrow">Stored as</span>
 		<code>{stored(stateOf(kind, opts))}</code>
 	</div>
 </div>
@@ -127,78 +127,26 @@
 	.step {
 		display: flex;
 		flex-direction: column;
-		gap: 18px;
+		gap: var(--space-4);
 	}
 	.step > * {
 		max-width: 560px;
 	}
-	.said {
-		margin: 0;
-		padding: 12px 14px;
-		border-radius: 12px;
-		background: var(--lit-bg);
-		color: var(--lit-ink, var(--ink));
-		font-size: 16px;
-		font-weight: 600;
-	}
-	.seg {
-		display: grid;
-		grid-template-columns: repeat(2, minmax(0, 1fr));
-		gap: 6px;
-		padding: 4px;
-		border-radius: 12px;
-		background: var(--nav-on, var(--line));
-	}
-	.seg button {
-		min-height: 40px;
-		border: none;
-		background: none;
-		border-radius: 9px;
-		font-weight: 600;
-		font-size: 14px;
-		color: var(--ink-muted);
-		line-height: 1.15;
-	}
-	.seg button.on {
-		background: var(--surface);
-		color: var(--ink);
-		box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
-	}
-	.hc-field select {
-		min-height: 44px;
-		border-radius: var(--radius-chip, 11px);
-		padding: 0 12px;
-	}
-	.hc-field .hc-label {
-		font-size: 13px;
-		font-weight: 600;
-		color: var(--ink);
-	}
-	.small {
-		font-size: 13px;
-	}
-	.warn {
-		font-size: 13px;
-		color: var(--ink-muted);
-		background: color-mix(in srgb, var(--lit-bg) 45%, var(--surface));
-		border: 1px solid color-mix(in srgb, var(--lit-bg) 90%, var(--ink) 6%);
-		border-radius: 10px;
-		padding: 10px 12px;
+	.modes {
+		flex-wrap: wrap;
+		align-self: flex-start;
 	}
 	.stored {
 		display: flex;
 		flex-direction: column;
-		gap: 6px;
-	}
-	.stored .hc-quiet {
-		font-size: 12px;
+		gap: var(--space-2);
 	}
 	code {
 		font-family: var(--font-num, monospace);
-		font-size: 13px;
-		padding: 10px 12px;
-		border-radius: 10px;
-		background: color-mix(in srgb, var(--bg, #f3f0e8) 80%, var(--surface));
+		font-size: var(--text-small);
+		padding: var(--space-3);
+		border-radius: var(--r-m);
+		background: var(--surface-2);
 		white-space: pre-wrap;
 		overflow-wrap: anywhere;
 	}

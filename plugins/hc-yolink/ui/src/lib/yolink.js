@@ -101,7 +101,7 @@ export function hubFailures() {
 /** A temperature in °C as the person reads it: "−14.3 °C", "6.3 °F". */
 export function temp(hc, c) {
 	const v = num(c);
-	if (v === undefined) return '—';
+	if (v === undefined) return 'Not reported';
 	const shown = hc?.units?.show?.(v, '°C');
 	const text = shown?.text ?? `${Math.round(v * 10) / 10} °C`;
 	return text.replace(/^-/, '−');
@@ -148,7 +148,7 @@ const watts = (w) => `${Math.round(w * 10) / 10} W`;
 /** A switch's "On · 3.7 W", "Off". */
 export function switchWords(d) {
 	const a = attrs(d);
-	if (a.on === undefined) return '—';
+	if (a.on === undefined) return 'Not reported';
 	const w = num(a.power_w);
 	return a.on ? (w !== undefined ? `On · ${watts(w)}` : 'On') : 'Off';
 }
@@ -167,7 +167,7 @@ export const BATTERY_WORDS = ['Empty', 'A quarter', 'Half', 'Three quarters', 'F
 /** "full", "2 of 4", "1 of 4 · low". */
 export function batteryShort(d) {
 	const q = quarters(d);
-	if (q === undefined) return '—';
+	if (q === undefined) return 'Not reported';
 	if (q === 4) return 'full';
 	return `${q} of 4`;
 }
@@ -404,7 +404,7 @@ export function lasted(from, to) {
 export const statusOf = (status, id) => (status?.devices ?? []).find((x) => x.device_id === id);
 
 /** "Good", "Fair", "Poor", "—" — with dBm. */
-export const SIGNAL_WORDS = { good: 'Good', fair: 'Fair', poor: 'Poor', unknown: '—' };
+export const SIGNAL_WORDS = { good: 'Good', fair: 'Fair', poor: 'Poor', unknown: 'Not measured' };
 
 /** "Local hub YS1606 · live events · last event 2 min ago". */
 export function hubLine(status, now = Date.now()) {

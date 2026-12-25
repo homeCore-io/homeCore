@@ -4,13 +4,13 @@
      thermostats it found, and the way to sign in. Signing in goes to Mysa's
      own site; Mysa sends the browser to homecore.io, which sends it back here
      with a code, and this page hands that to the plugin. Its settings are the
-     app's generic form, below this page. -->
+     app's Settings tab. -->
 <script>
 	/** @type {{ host: import('../../../../sdk/ui/index.js').Host }} */
 	let { host: hc } = $props();
 	const me = $host();
 
-	// The app's parts (hc-card, hc-pill, …) in this shadow root.
+	// The app's shared parts (hc-panel, hc-btn, hc-state, …) in this shadow root.
 	$effect(() => {
 		const root = me?.shadowRoot;
 		const sheet = hc?.theme?.sheet;
@@ -158,127 +158,121 @@
 	const soon = $derived(status?.relink_due ? daysLeft(status.relink_due) <= 5 : false);
 
 	const deviceOf = (id) => devices.find((d) => d.device_id === id);
-	const reading = (d) => {
+	// Whole degrees in °F, as the Mysa app and the thermostat card show them;
+	// half degrees in °C, Mysa's own steps.
+	const show = (v) => {
+		const r = hc?.units ? hc.units.show(v, '°C') : { value: v, unit: '°C' };
+		const n = r.unit === '°F' ? Math.round(r.value) : Math.round(r.value * 2) / 2;
+		return `${n}${r.unit}`;
+	};
+	const tempOf = (d) => (typeof d?.attributes?.temperature === 'number' ? show(d.attributes.temperature) : '');
+	const targetOf = (d) => {
 		const a = d?.attributes ?? {};
-		if (typeof a.temperature !== 'number') return '—';
-		// Whole degrees in °F, as the Mysa app and the thermostat card show
-		// them; half degrees in °C, Mysa's own steps.
-		const show = (v) => {
-			const r = hc?.units ? hc.units.show(v, '°C') : { value: v, unit: '°C' };
-			const n = r.unit === '°F' ? Math.round(r.value) : Math.round(r.value * 2) / 2;
-			return `${n}${r.unit}`;
-		};
-		if (a.hvac_mode === 'off') return `${show(a.temperature)} · off`;
+		if (a.hvac_mode === 'off') return 'Off';
 		if (a.hvac_mode === 'auto' && typeof a.heat_setpoint === 'number' && typeof a.cool_setpoint === 'number')
-			return `${show(a.temperature)} · heat ${show(a.heat_setpoint)}, cool ${show(a.cool_setpoint)}`;
+			return `Heat ${show(a.heat_setpoint)}, cool ${show(a.cool_setpoint)}`;
 		const target = a.hvac_mode === 'cool' ? a.cool_setpoint : a.heat_setpoint;
-		return typeof target === 'number' ? `${show(a.temperature)} · target ${show(target)}` : show(a.temperature);
+		return typeof target === 'number' ? show(target) : '';
+	};
+	const offline = (t, d) => t.connected === false || d?.available === false;
+	// What it is doing, as a tone and a word: amber heats, blue cools.
+	const MODES = { heat: 'Heat', cool: 'Cool', auto: 'Auto', dry: 'Dry', fan_only: 'Fan' };
+	const doing = (t, d) => {
+		const a = d?.attributes ?? {};
+		if (offline(t, d)) return ['bad', 'Offline'];
+		if (a.hvac_action === 'heating') return ['on', 'Heating'];
+		if (a.hvac_action === 'cooling') return ['info', 'Cooling'];
+		if (a.hvac_mode === 'off') return ['off', 'Off'];
+		if (a.hvac_action === 'idle') return ['off', 'Idle'];
+		return ['off', MODES[a.hvac_mode] ?? 'Idle'];
 	};
 	const noteOf = (t) =>
 		alerts.find((a) => a.device_id === t.device_id)?.reason ??
 		(t.connected === false ? 'Offline' : t.described === false ? 'Read-only for now' : '');
+
+	const rows = $derived((status?.thermostats ?? []).map((t) => ({ t, d: deviceOf(t.device_id) })));
+	const away = $derived(rows.filter((r) => offline(r.t, r.d)));
+	const noted = $derived(rows.filter((r) => !!noteOf(r.t)));
+	const reports = $derived(rows.some((r) => typeof r.d?.attributes?.hvac_action === 'string'));
+	const heating = $derived(rows.filter((r) => r.d?.attributes?.hvac_action === 'heating'));
+	const many = (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`;
+	const stats = $derived(
+		status === null
+			? []
+			: [
+					{ label: 'Account', value: !status.configured ? 'Waiting for a client id' : status.linked ? 'Signed in' : 'Not signed in', detail: !status.configured ? 'See Settings' : !status.linked ? 'Link the account below' : status.relink_due ? `Sign in again by ${day(status.relink_due)}` : 'Linked', bad: !status.linked },
+					...(status.linked
+						? [
+								{
+									label: 'Thermostats',
+									value: rows.length,
+									detail: !rows.length ? 'None yet' : away.length ? `${away.length} offline` : 'All answering',
+									bad: away.length > 0
+								},
+								...(reports
+									? [{ label: 'Heating now', value: heating.length, detail: heating.length ? heating.map((r) => r.t.name).filter(Boolean).join(', ') : 'Nothing is calling for heat' }]
+									: []),
+								{
+									label: 'Needs a look',
+									value: noted.length,
+									detail: noted.length ? many(noted.length, 'thermostat') : 'Nothing',
+									bad: noted.length > 0
+								}
+							]
+						: [])
+				]
+	);
 </script>
 
 <div class="page">
-	{#if trouble}<p class="bad" role="status">{trouble}</p>{/if}
-	{#if busy}<p class="hc-quiet" role="status">{busy}</p>{/if}
-	{#if failed}<p class="bad" role="alert">Couldn't link: {failed}</p>{/if}
-	{#if said}<p class="good" role="status">{said}</p>{/if}
+	{#if stats.length}
+		<section class="hc-stats" aria-label="Mysa at a glance">
+			{#each stats as s (s.label)}
+				<div class="hc-stat" class:bad={s.bad}>
+					<span class="hc-eyebrow">{s.label}</span>
+					<span class="hc-stat-value">{s.value}</span>
+					{#if s.detail}<span class="hc-small">{s.detail}</span>{/if}
+				</div>
+			{/each}
+		</section>
+	{/if}
+
+	{#if trouble}<div class="hc-notice bad" role="status"><span class="hc-notice-text">{trouble}</span></div>{/if}
+	{#if busy}<div class="hc-notice" role="status"><span class="hc-notice-text">{busy}</span></div>{/if}
+	{#if failed}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">Couldn't link: {failed}</span></div>{/if}
+	{#if said}<div class="hc-notice" role="status"><span class="hc-notice-text">{said}</span></div>{/if}
 
 	{#if status === null}
-		<p class="hc-quiet">Asking the plugin…</p>
+		{#if !trouble}<div class="hc-empty"><span>Asking the plugin…</span></div>{/if}
 	{:else}
-		<section class="hc-card">
-			<div class="hc-head">
-				<h3>
-					<span class="hc-dot" class:good={status.linked && !soon} class:warn={soon} class:bad={!status.linked}></span>
-					{!status.configured ? 'Waiting for a Mysa client id' : status.linked ? 'Signed in to Mysa' : 'Not signed in to Mysa'}
-				</h3>
-			</div>
-			{#if !status.configured}
-				<p class="hc-quiet">
-					This build of the plugin has no Mysa client id. If Mysa issued you a client of your own, enter its id in the
-					settings below.
-				</p>
-			{:else if status.linked}
-				<div class="facts">
-					{#if status.relink_due}
-						<span class:warn={soon}
-							><span class="hc-label">Sign in again by</span>
-							{day(status.relink_due)}{#if soon}{' '}({daysLeft(status.relink_due) <= 0 ? 'now' : `${daysLeft(status.relink_due)} days`}){/if}</span
-						>
-					{/if}
-				</div>
-				<p class="hc-quiet">
-					Mysa ends a sign-in 30 days after it's made. Signing in again takes a minute and starts another 30.
-				</p>
-			{:else}
-				<p class="hc-quiet">
-					Sign in with your Mysa account, the one the Mysa app uses, and choose Allow. You type your password on
-					Mysa's own site, never here.
-				</p>
-			{/if}
-
-			{#if admin && status.configured}
-				<div class="hc-row">
-					<button class="hc-pill go" disabled={!!busy} onclick={viaRelay ? link : linkByPasting}>
-						{status.linked ? 'Sign in again' : 'Link Mysa account'}
-					</button>
-					{#if status.linked}
-						<button class="hc-pill" disabled={refreshing} onclick={refresh}>{refreshing ? 'Refreshing…' : 'Refresh now'}</button>
-						<button class="hc-pill danger" onclick={signOut}>Sign out</button>
-					{/if}
-				</div>
-				{#if viaRelay}
-				<details bind:open={pasting}>
-					<summary class="hc-quiet">Can't come back to this page from Mysa?</summary>
-					<p class="hc-quiet">
-						Sign in in a new tab instead. Mysa then sends that tab to an address that won't load; that's expected.
-						Copy the whole address from its address bar and paste it here within a minute: Mysa's code doesn't
-						last longer.
-					</p>
-					<div class="hc-row">
-						<button class="hc-pill" onclick={linkByPasting}>Open Mysa in a new tab</button>
-					</div>
-					<div class="hc-row">
-						<input class="hc-field paste" placeholder="http://127.0.0.1:8127/mysa/callback?code=…" bind:value={pasted} aria-label="The address you landed on" />
-						<button class="hc-pill go" disabled={!pasted.trim() || !!busy} onclick={() => finish({ pasted: pasted.trim() })}>Link</button>
-					</div>
-				</details>
-				{:else if !status.linked || pasting}
-					<p class="hc-quiet">
-						Mysa opens in a new tab. After you sign in and choose Allow, it sends that tab to an address that won't
-						load; that's expected. Copy the whole address from its address bar and paste it here within a minute:
-						Mysa's code doesn't last longer.
-					</p>
-					{#if pasting}
-						<div class="hc-row">
-							<input class="hc-field paste" placeholder="http://127.0.0.1:8127/mysa/callback?code=…" bind:value={pasted} aria-label="The address you landed on" />
-							<button class="hc-pill go" disabled={!pasted.trim() || !!busy} onclick={() => finish({ pasted: pasted.trim() })}>Link</button>
-						</div>
-					{/if}
-				{/if}
-			{:else if status.configured}
-				<p class="hc-quiet">An admin links the account.</p>
-			{/if}
-		</section>
-
 		{#if status.linked}
-			<section class="hc-card">
-				<h3>Thermostats</h3>
-				{#if (status.thermostats ?? []).length === 0}
-					<p class="hc-quiet">None yet. They appear within a minute or two of signing in.</p>
+			<section class="hc-panel">
+				<div class="hc-panel-head">
+					<h2>Thermostats</h2>
+					<span class="hc-small">Open one to change it</span>
+				</div>
+				{#if rows.length === 0}
+					<div class="hc-empty">
+						<strong>None yet</strong>
+						<span>They appear within a minute or two of signing in.</span>
+					</div>
 				{:else}
-					<table class="hc-table">
+					<table class="hc-data hc-table">
+						<thead>
+							<tr><th scope="col">Thermostat</th><th scope="col">Now</th><th scope="col">Set to</th><th scope="col">Doing</th><th scope="col">Note</th></tr>
+						</thead>
 						<tbody>
-							{#each status.thermostats as t (t.device_id)}
+							{#each rows as { t, d } (t.device_id)}
+								{@const [tone, words] = doing(t, d)}
 								{@const f = noteOf(t)}
-								<tr>
-									<td>
-										<button class="link" onclick={() => hc.ui.openDevice(t.device_id)}>{t.name || t.mysa_id}</button>
-									</td>
-									<td class="hc-num">{reading(deviceOf(t.device_id))}</td>
-									<td class:bad={!!f}>{f}</td>
+								<!-- The name is the button; a click anywhere on the row reaches it too. -->
+								<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+								<tr onclick={() => hc.ui.openDevice(t.device_id)}>
+									<td><button class="name">{t.name || t.mysa_id}</button>{#if d?.room}<span class="hc-small">{d.room}</span>{/if}</td>
+									<td>{#if tempOf(d)}<span class="temp">{tempOf(d)}</span>{:else}<span class="hc-small">No reading yet</span>{/if}</td>
+									<td>{targetOf(d) || 'Not set'}</td>
+									<td><span class="hc-state {tone}">{words}</span></td>
+									<td class:trouble={!!f}>{f || 'Nothing'}</td>
 								</tr>
 							{/each}
 						</tbody>
@@ -286,9 +280,104 @@
 				{/if}
 			</section>
 		{/if}
+
+		<section class="hc-panel">
+			<div class="hc-panel-head">
+				<h2>Mysa account</h2>
+				<span class="hc-state tag {!status.configured ? 'off' : !status.linked ? 'bad' : soon ? 'on' : 'good'}">{!status.configured ? 'Waiting for a client id' : status.linked ? 'Signed in' : 'Not signed in'}</span>
+			</div>
+			<div class="hc-panel-body acct">
+				{#if !status.configured}
+					<p class="hc-small">
+						This build of the plugin has no Mysa client id. If Mysa issued you a client of your own, enter its id in
+						Settings.
+					</p>
+				{:else if status.linked}
+					{#if status.relink_due}
+						<dl class="hc-kv">
+							<dt>Sign in again by</dt>
+							<dd class:soon>
+								{day(status.relink_due)}{#if soon}{' '}({daysLeft(status.relink_due) <= 0 ? 'now' : `${daysLeft(status.relink_due)} days`}){/if}
+							</dd>
+						</dl>
+					{/if}
+					<p class="hc-small">
+						Mysa ends a sign-in 30 days after it's made. Signing in again takes a minute and starts another 30.
+					</p>
+				{:else}
+					<p class="hc-small">
+						Sign in with your Mysa account, the one the Mysa app uses, and choose Allow. You type your password on
+						Mysa's own site, never here.
+					</p>
+				{/if}
+				{#if admin && status.configured}
+					<div class="acts">
+						<button class="hc-btn{status.linked && !soon ? '' : ' go'}" disabled={!!busy} onclick={viaRelay ? link : linkByPasting}>
+							{status.linked ? 'Sign in again' : 'Link Mysa account'}
+						</button>
+					</div>
+					{#if viaRelay}
+						<details bind:open={pasting}>
+							<summary class="hc-small">Can't come back to this page from Mysa?</summary>
+							<p class="hc-small">
+								Sign in in a new tab instead. Mysa then sends that tab to an address that won't load; that's expected.
+								Copy the whole address from its address bar and paste it here within a minute: Mysa's code doesn't
+								last longer.
+							</p>
+							<div class="acts">
+								<button class="hc-btn small" onclick={linkByPasting}>Open Mysa in a new tab</button>
+							</div>
+							<div class="acts">
+						<input class="hc-input paste" placeholder="http://127.0.0.1:8127/mysa/callback?code=…" bind:value={pasted} aria-label="The address you landed on" />
+						<button class="hc-btn go" disabled={!pasted.trim() || !!busy} onclick={() => finish({ pasted: pasted.trim() })}>Link</button>
+					</div>
+						</details>
+					{:else if !status.linked || pasting}
+						<p class="hc-small">
+							Mysa opens in a new tab. After you sign in and choose Allow, it sends that tab to an address that won't
+							load; that's expected. Copy the whole address from its address bar and paste it here within a minute:
+							Mysa's code doesn't last longer.
+						</p>
+						{#if pasting}
+							<div class="acts">
+						<input class="hc-input paste" placeholder="http://127.0.0.1:8127/mysa/callback?code=…" bind:value={pasted} aria-label="The address you landed on" />
+						<button class="hc-btn go" disabled={!pasted.trim() || !!busy} onclick={() => finish({ pasted: pasted.trim() })}>Link</button>
+					</div>
+						{/if}
+					{/if}
+				{:else if status.configured}
+					<p class="hc-small">An admin links the account.</p>
+				{/if}
+			</div>
+		</section>
+
+		{#if admin && status.linked}
+			<section class="hc-panel">
+				<div class="hc-panel-head">
+					<h2>Upkeep</h2>
+					<span class="hc-small">Rarely needed</span>
+				</div>
+				<ul class="hc-list">
+					<li class="hc-item">
+						<span class="hc-item-body"
+							>Read everything again<span class="hc-small">Asks Mysa for every thermostat now, without waiting for the next check.</span></span
+						>
+						<button class="hc-btn small" disabled={refreshing} onclick={refresh}>{refreshing ? 'Refreshing' : 'Refresh now'}</button>
+					</li>
+					<li class="hc-item">
+						<span class="hc-item-body"
+							>Sign out of Mysa<span class="hc-small"
+								>The thermostats stay in homeCore, without readings or control, until you link again.</span
+							></span
+						>
+						<button class="hc-btn small danger" onclick={signOut}>Sign out</button>
+					</li>
+				</ul>
+			</section>
+		{/if}
 	{/if}
 
-	<p class="hc-quiet foot">
+	<p class="hc-small foot">
 		This page comes with the Mysa plugin. {status?.own_client
 			? "It signs in with your own Mysa client, from its settings."
 			: "It signs in as homeCore's Mysa client."}
@@ -296,26 +385,80 @@
 </div>
 
 <style>
+	/* Only what the shared parts leave open: the page's rhythm, and the few
+	   things that are this page's own. */
 	.page {
 		display: flex;
 		flex-direction: column;
-		gap: 16px;
+		gap: var(--space-4);
 	}
-	h3 {
-		margin: 0;
-		font-size: 17px;
+	.hc-panel {
+		overflow: hidden;
+	}
+	.hc-item-body .hc-small {
+		display: block;
+	}
+	tbody tr {
+		cursor: pointer;
+	}
+	tbody tr:hover {
+		background: var(--surface-2);
+	}
+	.name {
+		display: block;
+		max-width: 100%;
+		padding: 0;
+		border: 0;
+		background: none;
+		color: inherit;
+		font: inherit;
+		font-weight: 600;
+		text-align: left;
+		overflow-wrap: anywhere;
+		cursor: pointer;
+	}
+	/* The reading is the row's headline. */
+	.temp {
+		font-size: var(--text-title, 22px);
+		line-height: 28px;
+		font-weight: 600;
+		white-space: nowrap;
+	}
+	.trouble {
+		color: var(--state-bad-ink);
+		font-weight: 600;
+	}
+	.acct {
 		display: flex;
-		align-items: center;
-		gap: 8px;
+		flex-direction: column;
+		gap: var(--space-3);
 	}
-	.facts {
+	.acct p {
+		margin: 0;
+	}
+	.acct .hc-kv {
+		padding: 0;
+	}
+	.soon {
+		color: var(--state-on-ink);
+		font-weight: 600;
+	}
+	.acts {
 		display: flex;
 		flex-wrap: wrap;
-		gap: 6px 22px;
-		font-size: 14px;
+		gap: var(--space-2);
+		align-items: center;
 	}
 	details {
-		font-size: 14px;
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
+	}
+	details[open] > summary {
+		margin-bottom: var(--space-2);
+	}
+	details > :not(summary) {
+		margin-top: var(--space-2);
 	}
 	summary {
 		cursor: pointer;
@@ -324,31 +467,15 @@
 		align-items: center;
 	}
 	.paste {
-		flex: 1;
+		flex: 1 1 220px;
 		min-width: 0;
 	}
-	.link {
-		border: 0;
-		background: none;
-		padding: 0;
-		font: inherit;
-		color: inherit;
-		text-decoration: underline;
-		cursor: pointer;
-		text-align: left;
-	}
-	.bad {
-		color: var(--alert);
-	}
-	.warn {
-		color: var(--lit-ink);
-		font-weight: 600;
-	}
-	.good {
-		color: var(--ink);
-		font-weight: 600;
-	}
 	.foot {
-		font-size: 12px;
+		margin: 0;
+	}
+	@media (max-width: 640px) {
+		.hc-table tbody tr {
+			padding: var(--space-3) var(--space-4);
+		}
 	}
 </style>

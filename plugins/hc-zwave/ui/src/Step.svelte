@@ -92,9 +92,9 @@
 </script>
 
 <div class="step">
-	{#if said}<p class="said">{said}</p>{/if}
+	{#if said}<div class="hc-notice"><span class="hc-notice-text">{said}</span></div>{/if}
 
-	<span class="seg" role="group" aria-label="What to do">
+	<span class="hc-seg" role="group" aria-label="What to do">
 		{#each MODES as [k, nm] (k)}
 			<button class:on={kind === k} aria-pressed={kind === k} onclick={() => mode(k)}>{nm}</button>
 		{/each}
@@ -127,20 +127,20 @@
 			{:else}
 				<p class="hc-quiet">The lock has no codes yet. Add them on its Codes tab.</p>
 			{/if}
-			<span class="seg" role="group" aria-label="On or off">
+			<span class="hc-seg" role="group" aria-label="On or off">
 				<button class:on={opts.enabled} aria-pressed={opts.enabled} onclick={() => change({ enabled: true })}>Turn it on</button>
 				<button class:on={!opts.enabled} aria-pressed={!opts.enabled} onclick={() => change({ enabled: false })}>Turn it off</button>
 			</span>
-			<span class="hc-quiet">Turning a code off keeps it on the lock, so it can be turned back on — e.g. {codeWords(opts.slot, codes.names)} only on Tuesdays. Codes themselves are set on the lock’s Codes tab, never in an automation.</span>
+			<span class="hc-quiet">Turning a code off keeps it on the lock, so it can be turned back on, e.g. {codeWords(opts.slot, codes.names)} only on Tuesdays. Codes themselves are set on the lock’s Codes tab, never in an automation.</span>
 		</div>
 	{/if}
 
 	{#if kind === 'unlock'}
-		<span class="warn">Unlocking from an automation opens the door with nobody there. It is marked on the automation’s card.</span>
+		<div class="hc-notice"><span class="hc-small">Unlocking from an automation opens the door with nobody there. It is marked on the automation’s card.</span></div>
 	{/if}
 
 	<div class="stored">
-		<span class="hc-quiet">Stored as</span>
+		<span class="hc-eyebrow">Stored as</span>
 		<code>{stored(stateOf(kind, opts))}</code>
 	</div>
 </div>
@@ -149,58 +149,30 @@
 	.step {
 		display: flex;
 		flex-direction: column;
-		gap: 18px;
+		align-items: flex-start;
+		gap: var(--space-4);
 	}
 	.step > * {
-		max-width: 560px;
+		max-width: min(100%, 560px);
+		box-sizing: border-box;
 	}
-	.said {
-		margin: 0;
-		padding: 12px 14px;
-		border-radius: 12px;
-		background: var(--lit-bg);
-		color: var(--lit-ink, var(--ink));
-		font-size: 16px;
-		font-weight: 600;
-	}
-	.seg {
-		display: flex;
-		gap: 6px;
-		padding: 4px;
-		border-radius: 12px;
-		background: var(--nav-on, var(--line));
-	}
-	.seg button {
-		flex: 1;
-		min-height: 40px;
-		border: none;
-		background: none;
-		border-radius: 9px;
-		font-weight: 600;
-		font-size: 14px;
-		color: var(--ink-muted);
-		line-height: 1.15;
-	}
-	.seg button.on {
-		background: var(--surface);
-		color: var(--ink);
-		box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
-	}
-	.hc-field select {
-		min-height: 44px;
-		border-radius: var(--radius-chip, 11px);
-		padding: 0 12px;
+	.step > .hc-notice,
+	.step > .hc-field,
+	.step > .part,
+	.step > .stored {
+		width: 100%;
 	}
 	.hc-field .hc-label,
 	.sub {
-		font-size: 13px;
+		font-size: var(--text-small);
 		font-weight: 600;
-		color: var(--ink);
+		color: var(--ink-2);
 	}
 	.part {
 		display: flex;
 		flex-direction: column;
-		gap: 10px;
+		align-items: flex-start;
+		gap: var(--space-3);
 	}
 	.radios {
 		display: flex;
@@ -209,39 +181,25 @@
 	.check {
 		display: flex;
 		align-items: center;
-		gap: 10px;
-		min-height: 44px;
-		font-size: 15px;
+		gap: var(--space-3);
+		min-height: var(--row);
+		font-size: var(--text-row);
 	}
 	.check input {
 		width: 18px;
 		height: 18px;
 	}
-	.part .hc-quiet {
-		font-size: 13px;
-	}
-	.warn {
-		font-size: 13px;
-		color: var(--ink-muted);
-		background: color-mix(in srgb, var(--lit-bg) 45%, var(--surface));
-		border: 1px solid color-mix(in srgb, var(--lit-bg) 90%, var(--ink) 6%);
-		border-radius: 10px;
-		padding: 10px 12px;
-	}
 	.stored {
 		display: flex;
 		flex-direction: column;
-		gap: 6px;
-	}
-	.stored .hc-quiet {
-		font-size: 12px;
+		gap: var(--space-2);
 	}
 	code {
 		font-family: var(--font-num, monospace);
 		font-size: 13px;
-		padding: 10px 12px;
-		border-radius: 10px;
-		background: color-mix(in srgb, var(--bg, #f3f0e8) 80%, var(--surface));
+		padding: var(--space-3);
+		border-radius: var(--r-m);
+		background: var(--surface-2);
 		white-space: pre-wrap;
 		overflow-wrap: anywhere;
 	}

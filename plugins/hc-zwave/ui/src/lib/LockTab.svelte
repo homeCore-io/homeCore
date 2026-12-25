@@ -50,33 +50,39 @@
 </script>
 
 <div class="lock">
-	<div class="hero">
-		<div class="words">
-			<span class="state" class:open={a.locked !== true}>{state}</span>
-			{#if line}<span class="hc-quiet">{line}</span>{/if}
+	<div class="hc-panel">
+		<div class="hc-panel-body hero">
+			<div class="words">
+				<span class="state" class:open={a.locked !== true}>{state}</span>
+				{#if line}<span class="hc-small">{line}</span>{/if}
+			</div>
+			<button class="hc-btn go large" disabled={!canRun || busy || dev?.available === false} onclick={toggle}>{a.locked === true ? 'Unlock' : 'Lock'}</button>
 		</div>
-		<button class="go" disabled={!canRun || busy || dev?.available === false} onclick={toggle}>{a.locked === true ? 'Unlock' : 'Lock'}</button>
 	</div>
-	{#if error}<span class="err" role="alert">{error}</span>{/if}
-	<div class="tiles">
-		<div class="tile" class:warn={a.open === true}>
-			<span class="hc-label">Door</span>
-			<span class="v">{a.open === true ? 'Open' : a.open === false ? 'Closed' : '—'}</span>
+	{#if error}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>{/if}
+	<div class="hc-stats">
+		<div class="hc-stat" class:bad={a.open === true}>
+			<span class="hc-eyebrow">Door</span>
+			<span class="hc-stat-value">{a.open === true ? 'Open' : a.open === false ? 'Closed' : 'Not known'}</span>
 		</div>
-		<div class="tile" class:warn={low}>
-			<span class="hc-label">Battery</span>
-			<span class="v" class:bad={low}>{battery === undefined ? '—' : `${battery}%`}{low ? ' · change soon' : ''}</span>
+		<div class="hc-stat" class:bad={low}>
+			<span class="hc-eyebrow">Battery</span>
+			<span class="hc-stat-value">{battery === undefined ? 'Not known' : `${battery}%`}</span>
+			{#if low}<span class="hc-small">Change soon</span>{/if}
 		</div>
-		<div class="tile" class:warn={a.jammed === true}>
-			<span class="hc-label">Bolt</span>
-			<span class="v" class:bad={a.jammed === true}>{a.jammed === true ? 'Jammed' : 'Free · not jammed'}</span>
+		<div class="hc-stat" class:bad={a.jammed === true}>
+			<span class="hc-eyebrow">Bolt</span>
+			<span class="hc-stat-value">{a.jammed === true ? 'Jammed' : 'Free'}</span>
+			<span class="hc-small">{a.jammed === true ? 'The bolt didn’t move' : 'Not jammed'}</span>
 		</div>
 	</div>
 	{#if canRelock}
-		<div class="card">
-			<span class="t">Locking by itself</span>
+		<div class="hc-panel">
+			<div class="hc-panel-head"><h3>Locking by itself</h3></div>
+			<div class="hc-panel-body card">
 			<label class="row"
 				><span>Lock again after</span><select
+					class="hc-select"
 					value={String(relock)}
 					disabled={!admin || busy || dev?.available === false}
 					onchange={(e) => send(relockBody(dev, Number(e.currentTarget.value)))}
@@ -84,7 +90,8 @@
 					{#each choices as [secs, words] (secs)}<option value={String(secs)}>{words}</option>{/each}
 				</select></label
 			>
-			<span class="hc-quiet">The lock does this itself, so it still works if homeCore is down.</span>
+			<span class="hc-small">The lock does this itself, so it still works if homeCore is down.</span>
+			</div>
 		</div>
 	{/if}
 </div>
@@ -93,114 +100,47 @@
 	.lock {
 		display: flex;
 		flex-direction: column;
-		gap: 16px;
+		gap: var(--space-4);
 	}
 	.hero {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
-		gap: 18px;
-		padding: 18px;
-		border-radius: 16px;
-		background: var(--surface);
-		border: 1px solid var(--card-line);
+		gap: var(--space-4);
 	}
 	.words {
 		display: flex;
 		flex-direction: column;
-		gap: 4px;
-		flex: 1;
+		gap: var(--space-1);
+		flex: 1 1 160px;
 		min-width: 0;
 	}
+	/* Locked is good; anything else on a lock is something to look at. */
 	.state {
-		font-size: 28px;
-		font-weight: 600;
-		color: light-dark(#2f5a27, #8fd19e);
+		font-size: var(--text-title);
+		line-height: 34px;
+		font-weight: 700;
+		color: var(--state-good-ink);
 	}
 	.state.open {
-		color: var(--alert);
+		color: var(--state-bad-ink);
 	}
-	.words .hc-quiet {
-		font-size: 14px;
-	}
-	.go {
-		min-height: 52px;
-		padding: 0 26px;
-		border-radius: 14px;
-		border: none;
-		background: var(--accent);
-		color: var(--accent-ink);
-		font-weight: 600;
-		font-size: 16px;
-	}
-	.go:disabled {
-		opacity: 0.5;
-	}
-	.tiles {
-		display: grid;
-		grid-template-columns: repeat(3, minmax(0, 1fr));
-		gap: 10px;
-	}
-	.tile {
-		display: flex;
-		flex-direction: column;
-		gap: 2px;
-		padding: 12px;
-		border-radius: 12px;
-		background: var(--surface);
-		border: 1px solid var(--card-line);
-		min-width: 0;
-	}
-	.tile.warn {
-		background: color-mix(in srgb, var(--lit-bg) 45%, var(--surface));
-		border-color: color-mix(in srgb, var(--lit-bg) 90%, var(--ink) 6%);
-	}
-	.v {
-		font-weight: 600;
-	}
-	.v.bad {
-		color: var(--alert);
+	.hc-stats {
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr));
+		gap: var(--space-3);
 	}
 	.card {
 		display: flex;
 		flex-direction: column;
-		gap: 12px;
-		padding: 16px;
-		border-radius: 16px;
-		background: var(--surface);
-		border: 1px solid var(--card-line);
-	}
-	.t {
-		font-weight: 600;
+		gap: var(--space-3);
 	}
 	.row {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		justify-content: space-between;
-		gap: 12px;
-		min-height: 40px;
-	}
-	select {
-		min-height: 40px;
-		min-width: 150px;
-		border-radius: 10px;
-		border: 1px solid var(--line);
-		background: var(--surface);
-		color: var(--ink);
-		padding: 0 10px;
-	}
-	.card .hc-quiet {
-		font-size: 13px;
-	}
-	.err {
-		color: var(--alert);
-		font-size: 14px;
-	}
-	@media (max-width: 420px) {
-		.hero {
-			flex-wrap: wrap;
-		}
-		.go {
-			width: 100%;
-		}
+		gap: var(--space-2) var(--space-3);
+		font-size: var(--text-body);
+		font-weight: 600;
 	}
 </style>

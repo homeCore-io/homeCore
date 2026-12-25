@@ -31,7 +31,7 @@
 		return !err;
 	}
 
-	const toggle = (s) => act('set_code_enabled', { slot: s.slot, enabled: s.status === 'disabled' }, s.status === 'disabled' ? `Code ${s.slot} is on.` : `Code ${s.slot} is off — still on the lock.`);
+	const toggle = (s) => act('set_code_enabled', { slot: s.slot, enabled: s.status === 'disabled' }, s.status === 'disabled' ? `Code ${s.slot} is on.` : `Code ${s.slot} is off, still on the lock.`);
 
 	async function clear(s) {
 		const ok = await hc.ui.confirm({
@@ -59,38 +59,41 @@
 </script>
 
 <div class="codes">
-	<span class="hc-quiet lead">Codes go to the lock and are never shown or kept by homeCore. Only admins can change them.</span>
-	<div class="list">
-		{#each shown as s (s.slot)}
-			<div class="row">
-				<span class="n hc-num">{s.slot}</span>
-				<span class="words"
-					><span class="name" class:unused={s.status === 'available'}>{s.status === 'available' ? 'Empty' : names[s.slot] ?? `Code ${s.slot}`}</span>{#if slotLine(s, lastUsed[s.slot])}<span class="sub">{slotLine(s, lastUsed[s.slot])}</span>{/if}</span
-				>
-				{#if admin}
-					{#if s.status === 'available'}
-						<button class="hc-pill small" disabled={!!busy} onclick={() => open(s)}>Add a code</button>
-					{:else}
-						<span class="btns">
-							<button class="hc-pill small" disabled={!!busy} onclick={() => toggle(s)}>{s.status === 'disabled' ? 'Turn on' : 'Turn off'}</button>
-							<button class="hc-pill small" disabled={!!busy} onclick={() => open(s)}>Change</button>
-							<button class="hc-pill small danger" disabled={!!busy} onclick={() => clear(s)}>Clear</button>
-						</span>
+	<span class="hc-small">Codes go to the lock and are never shown or kept by homeCore. Only admins can change them.</span>
+	<div class="hc-panel">
+		<ul class="hc-list">
+			{#each shown as s (s.slot)}
+				<li class="hc-item">
+					<span class="hc-item-icon hc-num" aria-hidden="true">{s.slot}</span>
+					<span class="hc-item-body"
+						><span class:unused={s.status === 'available'}>{s.status === 'available' ? 'Empty' : names[s.slot] ?? `Code ${s.slot}`}</span>{#if slotLine(s, lastUsed[s.slot])}<span class="hc-small">{slotLine(s, lastUsed[s.slot])}</span>{/if}</span
+					>
+					{#if admin}
+						{#if s.status === 'available'}
+							<button class="hc-btn small" disabled={!!busy} aria-label={`Add a code in slot ${s.slot}`} onclick={() => open(s)}>Add a code</button>
+						{:else}
+							<span class="btns">
+								<button class="hc-btn small" disabled={!!busy} onclick={() => toggle(s)}>{s.status === 'disabled' ? 'Turn on' : 'Turn off'}</button>
+								<button class="hc-btn small" disabled={!!busy} onclick={() => open(s)}>Change</button>
+								<button class="hc-btn small danger" disabled={!!busy} onclick={() => clear(s)}>Clear</button>
+							</span>
+						{/if}
 					{/if}
-				{/if}
-			</div>
-		{/each}
+				</li>
+			{/each}
+		</ul>
 	</div>
 	{#if slots.length > shown.length || all}
-		<button class="more" onclick={() => (all = !all)}>{all ? 'Show fewer' : `Show all ${slots.length} slots`}</button>
+		<button class="hc-btn small quiet more" onclick={() => (all = !all)}>{all ? 'Show fewer' : `Show all ${slots.length} slots`}</button>
 	{/if}
 	{#if editing}
-		<form class="edit" onsubmit={sendCode}>
-			<span class="t">Code {editing.slot}</span>
+		<form class="hc-panel" onsubmit={sendCode}>
+			<div class="hc-panel-head"><h3>Code {editing.slot}</h3></div>
+			<div class="hc-panel-body edit">
 			<div class="two">
 				<label class="hc-field"><span class="hc-label">Who it’s for</span><input type="text" placeholder="e.g. Dog walker" bind:value={editing.person} /></label>
 				<label class="hc-field"
-					><span class="hc-label">{editing.isNew ? 'Code (4–8 digits)' : 'New code (blank keeps it)'}</span><input
+					><span class="hc-label">{editing.isNew ? 'Code (4 to 8 digits)' : 'New code (blank keeps it)'}</span><input
 						type="password"
 						inputmode="numeric"
 						autocomplete="off"
@@ -100,119 +103,57 @@
 				>
 			</div>
 			<div class="end">
-				<button type="button" class="hc-pill" onclick={() => (editing = null)}>Cancel</button>
-				<button class="hc-pill go" disabled={!codeOk || !!busy}>{editing.code ? 'Send to the lock' : 'Save'}</button>
+				<button type="button" class="hc-btn" onclick={() => (editing = null)}>Cancel</button>
+				<button class="hc-btn go" disabled={!codeOk || !!busy}>{editing.code ? 'Send to the lock' : 'Save'}</button>
+			</div>
 			</div>
 		</form>
 	{/if}
-	{#if error}<span class="err" role="alert">{error}</span>{/if}
-	{#if said}<span class="ok">{said}</span>{/if}
+	{#if error}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>{/if}
+	{#if said}<span class="hc-state good">{said}</span>{/if}
 </div>
 
 <style>
 	.codes {
 		display: flex;
 		flex-direction: column;
-		gap: 12px;
+		gap: var(--space-3);
 	}
-	.lead {
-		font-size: 14px;
+	.hc-item-body .hc-small {
+		display: block;
 	}
-	.list {
-		display: flex;
-		flex-direction: column;
-		background: var(--surface);
-		border: 1px solid var(--card-line);
-		border-radius: 16px;
+	.hc-item-icon {
+		font-size: var(--text-small);
 	}
-	.row {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: 8px 12px;
-		min-height: 60px;
-		padding: 8px 16px;
-		border-top: 1px solid var(--card-line);
-	}
-	.row:first-child {
-		border-top: none;
-	}
-	.n {
-		width: 24px;
-		font-size: 13px;
-		color: var(--ink-muted);
-	}
-	.words {
-		display: flex;
-		flex-direction: column;
-		gap: 1px;
-		flex: 1 1 140px;
-		min-width: 0;
-	}
-	.name {
-		font-weight: 600;
-	}
-	.name.unused {
-		font-weight: 400;
-		color: var(--ink-muted);
-	}
-	.sub {
-		font-size: 12px;
+	.unused {
+		font-weight: 500;
 		color: var(--ink-muted);
 	}
 	.btns {
 		display: flex;
 		flex-wrap: wrap;
-		gap: 6px;
-	}
-	.hc-pill.small {
-		min-height: 36px;
-		padding: 0 12px;
+		gap: var(--space-2);
 	}
 	.more {
 		align-self: flex-start;
-		border: none;
-		background: none;
-		padding: 0;
-		color: var(--accent);
-		font-weight: 600;
-		font-size: 14px;
+	}
+	.hc-state {
+		white-space: normal;
 	}
 	.edit {
 		display: flex;
 		flex-direction: column;
-		gap: 12px;
-		padding: 16px;
-		border-radius: 16px;
-		background: var(--surface);
-		border: 1px solid color-mix(in srgb, var(--accent) 50%, var(--card-line));
-	}
-	.t {
-		font-weight: 600;
+		gap: var(--space-3);
 	}
 	.two {
 		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-		gap: 10px;
-	}
-	.two input {
-		min-height: 42px;
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
+		gap: var(--space-3);
 	}
 	.end {
 		display: flex;
-		gap: 8px;
+		flex-wrap: wrap;
+		gap: var(--space-2);
 		justify-content: flex-end;
-	}
-	.end .hc-pill {
-		min-height: 40px;
-	}
-	.err {
-		color: var(--alert);
-		font-size: 14px;
-	}
-	.ok {
-		font-size: 14px;
-		font-weight: 600;
-		color: light-dark(#2f5a27, #8fd19e);
 	}
 </style>

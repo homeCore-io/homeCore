@@ -94,7 +94,7 @@
 <section class="wf">
 	<div class="head">
 		<h3>Timers on the controller</h3>
-		<button class="pill" disabled={busy || regular >= 8 || !presets.length} onclick={add}
+		<button class="hc-btn small" disabled={busy || regular >= 8 || !presets.length} onclick={add}
 			>Add a timer</button
 		>
 	</div>
@@ -198,7 +198,7 @@
 				{/each}
 			</div>
 			{#if !isSun(t)}<div class="buttons">
-					<button class="pill danger" disabled={busy} onclick={() => remove(i)}>Remove</button>
+					<button class="hc-btn small danger" disabled={busy} onclick={() => remove(i)}>Remove</button>
 				</div>{/if}
 		</div>
 	{/each}

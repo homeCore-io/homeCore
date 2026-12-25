@@ -1,10 +1,10 @@
 <svelte:options customElement={{ tag: 'hc-roku-page', props: { host: { type: 'Object' } } }} />
 
-<!-- Roku's plugin page: how many Rokus and whether they answer, with "Look
-     for Rokus now" and Settings; a card per Roku — what it shows, its most
-     used channels to open, where and what it is — with its remote and
-     "Refresh channels"; then what to do about a Roku that refuses control,
-     and about one that moved or is gone. -->
+<!-- Roku's plugin page, inside the app's frame: a stats row (how many, what
+     is on, whether they take commands, discovery); notices for one that isn't
+     answering or refuses control; a panel per Roku with what it shows, a state
+     tag, its most used channels to open, its facts, its remote and "Refresh
+     channels"; and Upkeep, to forget one that is gone for good. -->
 <script>
 	import Tile from './lib/Tile.svelte';
 	import {
@@ -92,384 +92,363 @@
 		if (ok) await run(hc.action('forget_device', { hc_id: d.device_id }));
 	}
 
-	const pill = $derived(
-		!rokus.length
-			? 'No Rokus yet'
-			: quiet.length
-				? `${rokus.length - quiet.length} of ${rokus.length} answering`
-				: `${rokus.length} Roku${rokus.length === 1 ? '' : 's'} · all answering`
+	// homeCore's alerts on the Rokus, live; older apps have none to give.
+	let alerts = $state();
+	$effect(() => hc?.alerts?.subscribe((list) => (alerts = list)));
+	const mine = $derived(new Set(rokus.map((d) => d.device_id)));
+	const others = $derived(
+		(alerts ?? []).filter((x) => mine.has(x.device_id) && x.kind !== 'offline' && !x.acknowledged)
 	);
+
+	const playing = $derived(rokus.filter((d) => nowOf(d).kind === 'app' && nowOf(d).playing));
+	const on = $derived(rokus.filter((d) => !['off', 'offline'].includes(nowOf(d).kind)));
 	const looks = $derived(
 		status
 			? status.discovery
-				? `Looks for new Rokus on the network ${every(status.discovery_interval_secs)}${status.last_sweep ? ` · last ${ago(status.last_sweep, tick)}` : ''}`
-				: 'Network discovery is off — the Rokus in Settings are asked directly'
-			: ''
+				? `Looks ${every(status.discovery_interval_secs)}${status.last_sweep ? ` · last ${ago(status.last_sweep, tick)}` : ''}`
+				: 'Discovery is off · the Rokus in Settings are asked directly'
+			: 'Found on the network'
 	);
-	const nowStyle = (d) => {
+	const stats = $derived([
+		{
+			label: 'Rokus',
+			value: `${rokus.length}`,
+			note: !rokus.length ? 'None yet' : quiet.length ? `${quiet.length} not answering` : 'All answering',
+			bad: quiet.length > 0
+		},
+		{
+			label: 'On now',
+			value: `${on.length}`,
+			note: playing.length ? `${listWords(playing.map(label))} playing` : on.length ? 'Nothing playing' : 'All off'
+		},
+		{
+			label: 'Control',
+			value: refusing.length ? `${refusing.length} refusing` : 'Allowed',
+			note: refusing.length ? listWords(refusing.map(label)) : 'Every Roku takes commands',
+			bad: refusing.length > 0
+		},
+		{ label: 'Discovery', value: status ? (status.discovery ? 'On' : 'Off') : 'Reading', note: looks }
+	]);
+
+	// The tag beside a Roku's name: one word for what it is doing.
+	const stateOf = (d) => {
 		const n = nowOf(d);
-		return n.kind === 'app' && n.playing
-			? 'playing'
-			: n.kind === 'off' || n.kind === 'offline'
-				? 'quiet'
-				: '';
+		if (n.kind === 'offline' || d.available === false) return ['bad', 'Not answering'];
+		if (n.kind === 'off') return ['off', 'Off'];
+		if (n.kind === 'app' && n.playing) return ['media', 'Playing'];
+		if (n.kind === 'app') return ['on', 'On'];
+		if (n.kind === 'input') return ['on', 'On an input'];
+		return ['on', 'On'];
 	};
-	const words = (net) =>
-		net === 'ethernet' ? 'Ethernet' : net === 'wifi' ? 'Wi-Fi' : (net ?? '—');
-	const channelsWords = (d, s) => {
+	const netWords = (net) => (net === 'ethernet' ? 'Ethernet' : net === 'wifi' ? 'Wi-Fi' : net);
+	const channelsWords = (d) => {
 		const apps = appsOf(d).length;
 		const inputs = inputsOf(d).length;
-		if (!apps && !inputs) return 'read when it next answers · inputs too';
+		if (!apps && !inputs) return 'Read when it next answers';
 		return inputs ? `${apps} · inputs ${inputs}` : `${apps}`;
 	};
+	const forgettable = $derived(quiet.filter((d) => about(d) && !about(d).configured));
 </script>
 
 <div class="page">
-	<header class="top">
-		<span class="pill" class:warn={quiet.length && rokus.length} class:bad={!rokus.length}
-			><span class="dot"></span>{pill}</span
-		>
-		<span class="hc-quiet looks">{looks}</span>
-		{#if canRun}<button class="hc-pill big" disabled={looking} onclick={look}
-				>{looking ? 'Looking…' : 'Look for Rokus now'}</button
-			>{/if}
-		{#if admin}<button class="hc-pill big" onclick={() => hc.ui.navigate(settingsHref(hc))}
-				>Settings</button
-			>{/if}
-	</header>
-	{#if error}<p class="err" role="alert">{error}</p>{/if}
+	{#if error}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>{/if}
 
-	<div class="grid">
-		{#each rokus as d (d.device_id)}
-			{@const s = about(d)}
-			{@const n = nowOf(d)}
-			{@const strip = mostUsed(d, 5)}
-			<div class="card" class:off={d.available === false}>
-				<button class="who" onclick={() => hc.ui.openDevice(d.device_id)}>
-					<span class="pic">
-						{#if n.kind === 'app'}
-							<Tile {hc} app={n.app} radius={12} />
-						{:else}
-							<span class="plain" class:input={n.kind === 'input'}
-								>{n.kind === 'input'
-									? n.name
-									: n.kind === 'off'
-										? 'OFF'
-										: n.kind === 'home'
-											? 'Home'
-											: ''}</span
-							>
-						{/if}
-					</span>
-					<span class="words">
-						<b>{label(d)}</b>
-						<span class="now {nowStyle(d)}"
-							>{n.kind === 'off'
-								? s?.can_wake || s?.power_mode === 'Ready'
-									? 'Off (standby) · can be woken'
-									: 'Off (standby)'
-								: stateLine(d, tick)}</span
-						>
-					</span>
-				</button>
-				{#if strip.length}
-					<div class="strip">
-						{#each strip as app (app.id)}
-							<button
-								class="chan"
-								aria-label={`Open ${app.name} on ${label(d)}`}
-								disabled={!canRun || d.available === false}
-								onclick={() => run(openApp(hc, d, app))}
-								><Tile {hc} {app} radius={8} lit={n.app?.id === app.id} /></button
-							>
-						{/each}
-					</div>
-				{/if}
-				<dl class="facts">
-					<dt>Room</dt>
-					<dd>{d.room ?? 'Not in a room'}</dd>
-					<dt>Model</dt>
-					<dd>{s?.model ? `${s.model}${s.is_tv ? ' · TV' : ''}` : '—'}</dd>
-					<dt>Address</dt>
-					<dd class="mono">{s?.address ?? '—'}{s?.network === 'ethernet' ? ' · wired' : ''}</dd>
-					<dt>Network</dt>
-					<dd>{words(s?.network)}</dd>
-					<dt>Roku OS</dt>
-					<dd>{s?.roku_os ?? '—'}</dd>
-					<dt>Phone control</dt>
-					<dd
-						class:good={s?.phone_control === 'allowed'}
-						class:bad={s?.phone_control === 'disabled'}
-					>
-						{s?.phone_control === 'allowed'
-							? 'Allowed'
-							: s?.phone_control === 'disabled'
-								? 'Disabled'
-								: '—'}
-					</dd>
-					<dt>Channels</dt>
-					<dd>{channelsWords(d, s)}</dd>
-					{#if s?.last_error}
-						<dt>Last error</dt>
-						<dd class="bad small">{s.last_error}</dd>
-					{/if}
-				</dl>
-				<div class="hc-row">
-					<button class="hc-pill" onclick={() => hc.ui.openDevice(d.device_id)}
-						>Open the remote</button
-					>
-					{#if canRun}<button
-							class="hc-pill"
-							disabled={busy === d.device_id || d.available === false}
-							onclick={() => refresh(d)}
-							>{busy === d.device_id ? 'Reading…' : 'Refresh channels'}</button
-						>{/if}
-					{#if admin && d.available === false && s && !s.configured}<button
-							class="hc-pill danger"
-							onclick={() => forget(d)}>Forget it</button
-						>{/if}
-				</div>
+	<section class="hc-stats" aria-label="Roku at a glance">
+		{#each stats as t (t.label)}
+			<div class="hc-stat" class:bad={t.bad}>
+				<span class="hc-eyebrow">{t.label}</span>
+				<span class="hc-stat-value">{t.value}</span>
+				<span class="hc-small" class:warn={t.bad}>{t.note}</span>
 			</div>
 		{/each}
-	</div>
-	{#if !rokus.length}
-		<p class="hc-quiet">
-			No Rokus yet. Rokus on this network are found by themselves; one on another network is added
-			by its address in Settings.
+	</section>
+
+	{#if quiet.length}
+		<div class="hc-notice bad">
+			<span class="hc-notice-text"
+				>{listWords(quiet.map(label))} {quiet.length === 1 ? "isn't" : "aren't"} answering<span class="hc-small"
+					>{quiet.length === 1 ? 'It stays' : 'They stay'} here, shown offline, and {quiet.length === 1 ? 'comes' : 'come'} back when {quiet.length === 1 ? 'it answers' : 'they answer'}. A Roku that changes address is found again by its serial number and keeps its name, room and automations.{quiet.some((d) => about(d)?.configured) ? ' One listed in Settings is removed there.' : ''}</span
+				></span
+			>
+		</div>
+	{/if}
+	{#if refusing.length}
+		<div class="hc-notice bad">
+			<span class="hc-notice-text"
+				>{listWords(refusing.map(label))} {refusing.length === 1 ? 'says' : 'say'} “Control by mobile apps: disabled”<span class="hc-small"
+					>On the Roku: Settings › System › Advanced system settings › Control by mobile apps › Network access: Default (or Permissive).</span
+				></span
+			>
+		</div>
+	{/if}
+	{#each others as x (x.id)}
+		<div class="hc-notice" class:bad={x.severity === 'error' || x.severity === 'critical'}>
+			<span class="hc-notice-text">{x.message}</span>
+			<button class="hc-btn small" onclick={() => hc.ui.openDevice(x.device_id)}>Open it</button>
+		</div>
+	{/each}
+
+	{#if rokus.length}
+		<div class="hc-toolbar">
+			<span class="hc-small grow sum">{rokus.length} Roku{rokus.length === 1 ? '' : 's'} · open one for its remote and every channel</span>
+			{#if canRun}<button class="hc-btn go" disabled={looking} onclick={look}>{looking ? 'Looking' : 'Look for Rokus'}</button>{/if}
+		</div>
+		<div class="grid">
+			{#each rokus as d (d.device_id)}
+				{@const s = about(d)}
+				{@const n = nowOf(d)}
+				{@const strip = mostUsed(d, 5)}
+				{@const st = stateOf(d)}
+				<section class="hc-panel roku" class:playing={st[0] === 'media'} class:away={d.available === false}>
+					<div class="roku-head">
+						<h3 class="hc-section-title">{label(d)}</h3>
+						<span class="hc-state tag {st[0]}">{st[1]}</span>
+					</div>
+					<button class="open" aria-label={`Open ${label(d)}`} onclick={() => hc.ui.openDevice(d.device_id)}>
+						<span class="pic">
+							{#if n.kind === 'app'}
+								<Tile {hc} app={n.app} radius={12} />
+							{:else}
+								<span class="plain"
+									>{n.kind === 'input' ? n.name : n.kind === 'off' ? 'Off' : n.kind === 'home' ? 'Home' : ''}</span
+								>
+							{/if}
+						</span>
+						<span class="words">
+							<span class="line1"
+								>{n.kind === 'app' ? n.app?.name : n.kind === 'input' ? n.name : n.kind === 'home' ? 'Home screen' : n.kind === 'off' ? 'Off (standby)' : 'Not answering'}</span
+							>
+							<span class="line2 hc-small"
+								>{n.kind === 'off'
+									? s?.can_wake || s?.power_mode === 'Ready'
+										? 'Can be woken'
+										: (d.room ?? 'Not in a room')
+									: stateLine(d, tick)}</span
+							>
+						</span>
+					</button>
+					{#if strip.length}
+						<div class="strip" role="group" aria-label={`Channels on ${label(d)}`}>
+							{#each strip as app (app.id)}
+								<button
+									class="chan"
+									aria-label={`Open ${app.name} on ${label(d)}`}
+									title={app.name}
+									disabled={!canRun || d.available === false}
+									onclick={() => run(openApp(hc, d, app))}><Tile {hc} {app} radius={8} lit={n.app?.id === app.id} /></button
+								>
+							{/each}
+						</div>
+					{/if}
+					<dl class="hc-kv facts">
+						<dt>Room</dt>
+						<dd>{d.room ?? 'Not in a room'}</dd>
+						{#if s?.model}
+							<dt>Model</dt>
+							<dd>{s.model}{s.is_tv ? ' · TV' : ''}</dd>
+						{/if}
+						{#if s?.address}
+							<dt>Address</dt>
+							<dd><span class="hc-num">{s.address}</span>{netWords(s.network) ? ` · ${netWords(s.network)}` : ''}</dd>
+						{/if}
+						{#if s?.roku_os}
+							<dt>Roku OS</dt>
+							<dd>{s.roku_os}</dd>
+						{/if}
+						{#if s?.phone_control === 'allowed' || s?.phone_control === 'disabled'}
+							<dt>Control</dt>
+							<dd
+								><span class="hc-state {s.phone_control === 'allowed' ? 'good' : 'bad'}"
+									>{s.phone_control === 'allowed' ? 'Allowed' : 'Disabled on the Roku'}</span
+								></dd
+							>
+						{/if}
+						<dt>Channels</dt>
+						<dd>{channelsWords(d)}</dd>
+						{#if s?.last_error}
+							<dt>Last error</dt>
+							<dd class="warn">{s.last_error}</dd>
+						{/if}
+					</dl>
+					<div class="hc-toolbar foot">
+						<button class="hc-btn small" onclick={() => hc.ui.openDevice(d.device_id)}>Open the remote</button>
+						{#if canRun}<button class="hc-btn small" disabled={busy === d.device_id || d.available === false} onclick={() => refresh(d)}
+								>{busy === d.device_id ? 'Reading' : 'Refresh channels'}</button
+							>{/if}
+					</div>
+				</section>
+			{/each}
+		</div>
+	{:else}
+		<section class="hc-panel">
+			<div class="hc-empty">
+				<strong>No Rokus yet</strong>
+				<span>Rokus on this network are found by themselves. One on another network is added by its address in Settings.</span>
+				{#if canRun}<button class="hc-btn go" disabled={looking} onclick={look}>{looking ? 'Looking' : 'Look for Rokus'}</button>{/if}
+				{#if admin}<button class="hc-btn" onclick={() => hc.ui.navigate(settingsHref(hc))}>Open Settings</button>{/if}
+			</div>
+		</section>
+	{/if}
+
+	{#if rokus.length && !refusing.length}
+		<p class="hc-small tip">
+			If a Roku says “Control by mobile apps: disabled”, it shows here and as an alert. The fix is on the Roku: Settings › System › Advanced
+			system settings › Control by mobile apps › Network access: Default (or Permissive).
 		</p>
 	{/if}
 
-	<section class="box warnbox" class:hot={refusing.length}>
-		<strong
-			>{refusing.length
-				? `${listWords(refusing.map(label))} ${refusing.length === 1 ? 'says' : 'say'} “Control by mobile apps: disabled”`
-				: 'If a Roku says “Control by mobile apps: disabled”'}</strong
-		>
-		<span class="hc-quiet"
-			>It shows here and as an alert, with the fix: on the Roku, Settings › System › Advanced system
-			settings › Control by mobile apps › Network access: Default (or Permissive).</span
-		>
-	</section>
-
-	<section class="box">
-		<strong>A Roku that's moved or gone</strong>
-		<span class="hc-quiet"
-			>A Roku that changes address is found again by its serial number and keeps its name, room and
-			automations. One that stops answering shows offline here — never removed — with “Forget it”
-			for one that's gone for good.</span
-		>
-		{#if quiet.length}
-			<span class="quiet-now"
-				>Not answering now: {listWords(quiet.map(label))}{quiet.some((d) => about(d)?.configured)
-					? ' — one listed in Settings is removed there'
-					: ''}.</span
-			>
-		{/if}
-	</section>
+	{#if admin && forgettable.length}
+		<section class="hc-panel">
+			<div class="hc-panel-head">
+				<h2>Upkeep</h2>
+				<span class="hc-small">Rarely needed</span>
+			</div>
+			<ul class="hc-list">
+				{#each forgettable as d (d.device_id)}
+					<li class="hc-item">
+						<span class="hc-item-body"
+							>Forget {label(d)}<span class="hc-small"
+								>For a Roku that is gone for good. One that is only switched off or unplugged comes back by itself when it answers.</span
+							></span
+						>
+						<button class="hc-btn small danger" onclick={() => forget(d)}>Forget</button>
+					</li>
+				{/each}
+			</ul>
+		</section>
+	{/if}
 </div>
 
 <style>
 	.page {
 		display: flex;
 		flex-direction: column;
-		gap: 22px;
+		gap: var(--space-4, 16px);
 		container-type: inline-size;
 	}
-	.top {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: 12px;
+	.hc-stat.bad {
+		border-color: color-mix(in srgb, var(--state-bad) 45%, var(--line));
 	}
-	.pill {
-		display: inline-flex;
-		align-items: center;
-		gap: 8px;
-		padding: 6px 12px;
-		border-radius: 999px;
-		font-size: 14px;
-		font-weight: 600;
-		background: light-dark(#e6f0e1, #1f3a26);
-		color: light-dark(#2f5a27, #8fd19e);
+	.warn {
+		color: var(--state-bad-ink);
 	}
-	.pill .dot {
-		width: 8px;
-		height: 8px;
-		border-radius: 50%;
-		background: currentColor;
-	}
-	.pill.warn {
-		background: light-dark(#fbf0d9, #3a3020);
-		color: light-dark(#7a5a12, #e6c27a);
-	}
-	.pill.bad {
-		background: var(--alert-bg);
-		color: var(--alert);
-	}
-	.looks {
-		flex: 1 1 320px;
-		font-size: 14px;
-	}
-	.big {
-		min-height: 44px;
+	/* The summary keeps a readable width; the button wraps under it on a phone. */
+	.sum {
+		flex-basis: 220px;
 	}
 	.grid {
 		display: grid;
-		grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
-		gap: 14px;
+		grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
+		gap: var(--space-4, 16px);
 		align-items: start;
 	}
-	.card {
+	.roku {
 		display: flex;
 		flex-direction: column;
-		gap: 12px;
-		padding: 16px;
-		border-radius: 16px;
-		background: var(--surface);
-		border: 1px solid var(--card-line);
+		gap: var(--space-3, 12px);
+		padding: var(--space-4, 16px);
 		min-width: 0;
 	}
-	.card.off .who,
-	.card.off .strip {
+	.roku.playing {
+		border-color: var(--state-media);
+	}
+	.roku.away .open,
+	.roku.away .strip {
 		opacity: 0.6;
 	}
-	.who {
+	.roku-head {
 		display: flex;
 		align-items: center;
-		gap: 12px;
+		justify-content: space-between;
+		gap: var(--space-2, 8px);
+		min-width: 0;
+	}
+	.roku-head h3 {
+		margin: 0;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.open {
+		display: flex;
+		align-items: center;
+		gap: var(--space-3, 12px);
 		padding: 0;
 		border: none;
 		background: none;
 		text-align: left;
 		min-width: 0;
 		color: inherit;
+		font: inherit;
+		cursor: pointer;
 	}
 	.pic {
 		flex: none;
-		width: 48px;
+		width: 96px;
+	}
+	.pic :global(.tile) {
+		width: 96px;
+		height: 72px;
+		aspect-ratio: auto;
 	}
 	.plain {
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		width: 48px;
-		height: 48px;
-		border-radius: 12px;
-		background: #5d6470;
-		color: #ffffff;
-		font-size: 11px;
+		width: 96px;
+		height: 72px;
+		border-radius: var(--r-m, 10px);
+		background: var(--surface-2);
+		border: 1px solid var(--line);
+		box-sizing: border-box;
+		color: var(--ink-muted);
+		font-size: var(--text-small, 12px);
 		font-weight: 600;
 		text-align: center;
-	}
-	.plain.input {
-		background: #3d4a5c;
-	}
-	.pic :global(.tile) {
-		width: 48px;
-		height: 48px;
-		aspect-ratio: auto;
+		padding: 4px;
+		overflow-wrap: anywhere;
 	}
 	.words {
 		flex: 1;
 		display: flex;
 		flex-direction: column;
-		gap: 1px;
+		gap: 2px;
 		min-width: 0;
 	}
-	.words b {
+	.line1 {
 		font-weight: 600;
-	}
-	.now {
-		font-size: 14px;
-	}
-	.now.playing {
-		color: light-dark(#2f5a27, #8fd19e);
-		font-weight: 600;
-	}
-	.now.quiet {
-		color: var(--ink-muted);
+		overflow-wrap: anywhere;
 	}
 	.strip {
 		display: grid;
 		grid-template-columns: repeat(5, minmax(0, 1fr));
-		gap: 6px;
+		gap: var(--space-2, 8px);
 	}
 	.chan {
 		padding: 0;
 		border: none;
 		background: none;
 		min-width: 0;
+		cursor: pointer;
 	}
 	.chan:disabled {
 		cursor: default;
 	}
 	.facts {
-		display: grid;
-		grid-template-columns: 110px minmax(0, 1fr);
-		row-gap: 6px;
+		padding: var(--space-3, 12px) 0 0;
+		border-top: 1px solid var(--line);
+		font-size: var(--text-small, 13px);
+	}
+	.foot {
+		margin-top: auto;
+	}
+	.tip {
 		margin: 0;
-		font-size: 13px;
 	}
-	dt {
-		color: var(--ink-muted);
-	}
-	dd {
-		margin: 0;
-		min-width: 0;
-		overflow-wrap: anywhere;
-	}
-	.mono {
-		font-family: var(--font-num, monospace);
-		font-size: 12px;
-	}
-	.good {
-		color: light-dark(#2f5a27, #8fd19e);
-		font-weight: 600;
-	}
-	.bad {
-		color: var(--alert);
-		font-weight: 600;
-	}
-	.small {
-		font-size: 12px;
+	.hc-item-body .hc-small,
+	.hc-notice-text .hc-small {
+		display: block;
 		font-weight: 400;
-	}
-	.card .hc-pill {
-		min-height: 40px;
-	}
-	.box {
-		display: flex;
-		flex-direction: column;
-		gap: 8px;
-		padding: 16px;
-		border-radius: 14px;
-		background: var(--surface);
-		border: 1px solid var(--card-line);
-	}
-	.box strong {
-		font-weight: 600;
-	}
-	.box .hc-quiet {
-		font-size: 14px;
-	}
-	.warnbox {
-		background: light-dark(#fbf3e4, #2f2818);
-		border-color: light-dark(#efdcbb, #4a3d22);
-	}
-	.warnbox.hot {
-		border-color: color-mix(in srgb, var(--alert) 45%, var(--surface));
-	}
-	.quiet-now {
-		font-size: 14px;
-		font-weight: 600;
-	}
-	.err {
-		margin: 0;
-		color: var(--alert);
-	}
-	@container (max-width: 520px) {
-		.grid {
-			grid-template-columns: minmax(0, 1fr);
-		}
 	}
 </style>

@@ -4,6 +4,7 @@
 //   hc-reolink-card   (device.card)   host, deviceId, form
 //   hc-reolink-panel  (device.panel)  host, deviceId
 //   hc-reolink-cameras (dashboard.card) host, form, config: several cameras
+//   hc-reolink-page   (plugin.page)   host: every camera, live, with its light and siren
 //
 // Live video is go2rtc's, played from the app's own address (`/video`, which
 // only passes it on for someone signed in): MSE over a WebSocket, the sub
@@ -137,6 +138,9 @@ class Live {
 	}
 }
 
+/** The words on a live picture's tag. */
+const liveWords = (s) => (s === 'live' ? 'Live' : s === 'connecting' ? 'Connecting' : s === 'unsupported' ? 'Stills only here' : 'Reconnecting');
+
 // ---- shared ----
 
 class Screen extends HTMLElement {
@@ -202,7 +206,7 @@ class Screen extends HTMLElement {
 		this.live = new Live(video, stream, (s) => {
 			this.liveState = s;
 			const tag = this.shadowRoot.querySelector('.live');
-			if (tag) tag.textContent = s === 'live' ? 'Live' : s === 'connecting' ? 'Connecting…' : s === 'unsupported' ? 'Stills only here' : 'Reconnecting…';
+			if (tag) tag.textContent = liveWords(s);
 			if (tag) tag.dataset.state = s;
 		});
 	}
@@ -235,22 +239,24 @@ class Screen extends HTMLElement {
 
 const STYLE = `
 	:host { display: flex; flex-direction: column; height: 100%; }
-	.view { position: relative; border-radius: 12px; overflow: hidden; background: #0a0c10; aspect-ratio: 16 / 9; }
+	.view { position: relative; border-radius: var(--r-m, 12px); overflow: hidden; background: black; aspect-ratio: 16 / 9; }
 	.view video, .view img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 	.view img.under { z-index: 0; } .view video { z-index: 1; }
-	.tag { position: absolute; z-index: 2; padding: 2px 9px; border-radius: 999px; background: rgba(0,0,0,.6); color: #fff; font-size: 12px; }
+	/* Over a picture, whatever the theme: white on a dark veil. */
+	.tag { position: absolute; z-index: 2; padding: 2px 9px; border-radius: 999px; background: rgb(0 0 0 / .6); color: white; font-size: 12px; }
 	.live { left: 8px; top: 8px; display: flex; gap: 6px; align-items: center; }
-	.live::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: #9aa4b2; }
-	.live[data-state=live]::before { background: #e5484d; }
+	.live::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--state-off); }
+	.live[data-state=live]::before { background: var(--state-bad); }
 	.seen { left: 8px; bottom: 8px; display: flex; gap: 5px; background: none; padding: 0; }
-	.seen span { padding: 2px 9px; border-radius: 999px; background: var(--accent, #f2b544); color: var(--accent-ink, #1a1406); font-weight: 700; font-size: 12px; }
-	.seen span.motion { background: rgba(255,255,255,.85); color: #111; }
-	.off { position: absolute; inset: 0; display: grid; place-items: center; color: #9aa4b2; font-size: 13px; }
+	.seen span { padding: 2px 9px; border-radius: 999px; background: var(--accent); color: var(--accent-ink); font-weight: 700; font-size: 12px; }
+	.seen span.motion { background: rgb(255 255 255 / .85); color: black; }
+	.off { position: absolute; inset: 0; z-index: 2; display: grid; place-items: center; color: rgb(255 255 255 / .7); font-size: 13px; }
 	.row { display: flex; align-items: center; gap: 8px; }
 	.grow { flex: 1; min-width: 0; }
 	.name { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-	.err { color: var(--danger, #e5484d); font-size: 12.5px; }
+	.err { color: var(--state-bad-ink); font-size: 12.5px; }
 	.err[hidden] { display: none; }
+	[hidden] { display: none !important; }
 `;
 
 // ---- the card ----
@@ -300,7 +306,7 @@ class CameraCard extends Screen {
 				<div class="hc-card card ${big ? 'big' : ''}">
 					<div class="view">
 						${snap ? `<img class="under" src="${this.esc(snap)}" alt="" />` : ''}
-						${showLive ? `<video muted autoplay playsinline></video><span class="tag live">Connecting…</span>` : `<span class="tag live" data-state="still">${snap ? `Still · ${this.esc(when(a.snapshot_at))}` : 'No still yet'}</span>`}
+						${showLive ? `<video muted autoplay playsinline></video><span class="tag live">Connecting</span>` : `<span class="tag live" data-state="still">${snap ? `Still · ${this.esc(when(a.snapshot_at))}` : 'No still yet'}</span>`}
 						${online ? '' : '<div class="off">Offline</div>'}
 						<div class="tag seen"></div>
 					</div>
@@ -402,38 +408,37 @@ class CameraPanel extends Screen {
 			this.live = undefined;
 			this.shadowRoot.innerHTML = `<style>${STYLE}
 					.wrap { display: flex; flex-direction: column; gap: 14px; }
-					.pad { position: absolute; z-index: 2; right: 12px; bottom: 12px; width: 108px; height: 108px; border-radius: 50%; background: rgba(0,0,0,.55); display: grid; grid-template: repeat(3, 1fr) / repeat(3, 1fr); place-items: center; }
-					.pad button { all: unset; cursor: pointer; color: #fff; font-size: 16px; width: 32px; height: 32px; display: grid; place-items: center; border-radius: 50%; }
-					.pad button:hover { background: rgba(255,255,255,.15); }
+					.pad { position: absolute; z-index: 2; right: 12px; bottom: 12px; width: 108px; height: 108px; border-radius: 50%; background: rgb(0 0 0 / .55); display: grid; grid-template: repeat(3, 1fr) / repeat(3, 1fr); place-items: center; }
+					.pad button { all: unset; cursor: pointer; color: white; font-size: 16px; width: 32px; height: 32px; display: grid; place-items: center; border-radius: 50%; }
+					.pad button:hover { background: rgb(255 255 255 / .15); }
 					.q { position: absolute; z-index: 2; right: 10px; top: 8px; display: flex; gap: 6px; }
 					.chips { display: flex; flex-wrap: wrap; gap: 6px; }
-					.chips span { padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line); font-size: 12.5px; color: var(--ink-muted); }
-					.chips span.on { background: var(--accent); border-color: var(--accent); color: var(--accent-ink, #1a1406); font-weight: 700; }
+					.chips .hc-chip { cursor: default; }
 					.strip { display: flex; gap: 8px; overflow-x: auto; }
 					.strip figure { margin: 0; flex: none; width: 140px; }
 					.strip img { width: 140px; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 8px; display: block; background: var(--surface-2); }
 					.strip figcaption { font-size: 11.5px; color: var(--ink-muted); margin-top: 3px; }
-					h3 { margin: 0 0 6px; font-size: 11.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--ink-muted); }
+					h3 { margin: 0 0 6px; }
 					input[type=range] { flex: 1; }
 				</style>
 				<div class="wrap">
 					<div class="view">
 						<img class="under" alt="" hidden />
-						${online && stream ? `<video muted autoplay playsinline></video><span class="tag live">Connecting…</span>` : `<span class="tag live" data-state="still">${online ? (a.stream ? '' : 'No live video: go2rtc isn’t set') : 'Offline'}</span>`}
-						${a.stream_hd ? `<div class="q"><button class="hc-pill sd" aria-pressed="${!this.hd}">SD</button><button class="hc-pill hd" aria-pressed="${this.hd}">HD</button></div>` : ''}
+						${online && stream ? `<video muted autoplay playsinline></video><span class="tag live">Connecting</span>` : `<span class="tag live" data-state="still">${online ? (a.stream ? '' : 'No live video: go2rtc isn’t set') : 'Offline'}</span>`}
+						${a.stream_hd ? `<div class="q"><button class="hc-btn small sd" aria-pressed="${!this.hd}">SD</button><button class="hc-btn small hd" aria-pressed="${this.hd}">HD</button></div>` : ''}
 						${this.hasPtz ? `<div class="pad">
 							<span></span><button data-dir="up" aria-label="Up">▲</button><span></span>
-							<button data-dir="left" aria-label="Left">◀</button><span class="hc-quiet" style="font-size:10px;color:#ccd">PTZ</span><button data-dir="right" aria-label="Right">▶</button>
+							<button data-dir="left" aria-label="Left">◀</button><span style="font-size:10px;color:rgb(255 255 255 / .8)">PTZ</span><button data-dir="right" aria-label="Right">▶</button>
 							<span></span><button data-dir="down" aria-label="Down">▼</button><span></span></div>` : ''}
 					</div>
-					<div class="err" role="alert" hidden></div>
-					<div><h3>It sees</h3><div class="chips sees"></div></div>
-					${light ? `<div><h3>Spotlight</h3><div class="row"><button class="hc-pill lt"></button><input class="br" type="range" min="1" max="100" /><span class="hc-num brn"></span></div></div>` : ''}
-					${siren ? `<div><h3>Siren</h3><div class="row"><button class="hc-pill sr"></button><span class="hc-quiet srn"></span></div></div>` : ''}
-					${this.presets.length ? `<div><h3>Go to</h3><div class="row" style="flex-wrap:wrap">${this.presets.map((p) => `<button class="hc-pill preset" data-id="${this.esc(p.value)}">${this.esc(p.label ?? p.value)}</button>`).join('')}</div></div>` : ''}
-					${'ir_mode' in a ? `<div><h3>At night</h3><div class="row"><button class="hc-pill ir" data-v="auto">Infrared when dark</button><button class="hc-pill ir" data-v="off">No infrared</button></div></div>` : ''}
-					<div><h3>Newest stills</h3><div class="strip"></div></div>
-					<div class="row"><button class="hc-pill snap">Take a still now</button><span class="hc-quiet">${this.esc(a.model ?? '')}</span></div>
+					<div class="hc-notice bad err" role="alert" hidden></div>
+					<div><h3 class="hc-eyebrow">It sees</h3><div class="chips sees"></div></div>
+					${light ? `<div><h3 class="hc-eyebrow">Spotlight</h3><div class="row"><button class="hc-btn small lt"></button><input class="br" type="range" min="1" max="100" /><span class="hc-num brn"></span></div></div>` : ''}
+					${siren ? `<div><h3 class="hc-eyebrow">Siren</h3><div class="row"><button class="hc-btn small sr"></button><span class="hc-small srn"></span></div></div>` : ''}
+					${this.presets.length ? `<div><h3 class="hc-eyebrow">Go to</h3><div class="row" style="flex-wrap:wrap">${this.presets.map((p) => `<button class="hc-btn small preset" data-id="${this.esc(p.value)}">${this.esc(p.label ?? p.value)}</button>`).join('')}</div></div>` : ''}
+					${'ir_mode' in a ? `<div><h3 class="hc-eyebrow">At night</h3><div class="row"><button class="hc-btn small ir" data-v="auto">Infrared when dark</button><button class="hc-btn small ir" data-v="off">No infrared</button></div></div>` : ''}
+					<div><h3 class="hc-eyebrow">Newest stills</h3><div class="strip"></div></div>
+					<div class="row"><button class="hc-btn small snap">Take a still now</button><span class="hc-small">${this.esc(a.model ?? '')}</span></div>
 				</div>`;
 			const $ = (s) => this.shadowRoot.querySelector(s);
 			$('.sd') && ($('.sd').onclick = () => { this.hd = false; this.draw(); });
@@ -457,7 +462,7 @@ class CameraPanel extends Screen {
 		// What changes often.
 		this.showStill(a);
 		this.shadowRoot.querySelector('.sees').innerHTML = DETECTS.filter(([k]) => k in a)
-			.map(([k, label]) => `<span class="${a[k] ? 'on' : ''}">${label}</span>`)
+			.map(([k, label]) => `<span class="hc-chip ${a[k] ? 'on' : ''}">${label}</span>`)
 			.join('');
 		if (light) {
 			const on = light.attributes.on === true;
@@ -500,7 +505,7 @@ class CameraPanel extends Screen {
 		this.stripDrawn = key;
 		strip.innerHTML = this.stills.length
 			? this.stills.map((s) => `<figure><img src="${this.esc(h.fileUrl?.(s.value) ?? '')}" alt="" loading="lazy" onerror="this.parentElement.remove()" /><figcaption>${this.esc(when(s.at))}</figcaption></figure>`).join('')
-			: '<span class="hc-quiet">None yet: one is taken when it sees something.</span>';
+			: '<span class="hc-small">None yet: one is taken when it sees something.</span>';
 	}
 
 	get hasPtz() {
@@ -568,10 +573,9 @@ class CameraWall extends Screen {
 					.wall { display: flex; flex-direction: column; gap: 10px; flex: 1; box-sizing: border-box; }
 					.grid { display: grid; grid-template-columns: repeat(${shown.length > 1 ? 2 : 1}, minmax(0, 1fr)); gap: 8px; }
 					.tile { all: unset; cursor: pointer; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-					.tile:focus-visible .view { outline: 2px solid var(--accent, #f2b544); outline-offset: 2px; }
+					.tile:focus-visible .view { outline: 2px solid var(--accent); outline-offset: 2px; }
 					.tile .name { font-size: 13px; }
-					.none { color: var(--ink-muted, #9aa4b2); font-size: 13px; }
-					[hidden] { display: none !important; }
+					.none { color: var(--ink-muted); font-size: 13px; }
 				</style>
 				<div class="hc-card wall">
 					<span class="hc-tile-name">${this.esc(title)}</span>
@@ -582,7 +586,7 @@ class CameraWall extends Screen {
 										(d, i) => `<button class="tile" data-id="${this.esc(d.device_id)}">
 											<div class="view">
 												<img class="under" alt="" />
-												${plays(d, i) ? '<video muted autoplay playsinline></video><span class="tag live">Connecting…</span>' : '<span class="tag live" data-state="still"></span>'}
+												${plays(d, i) ? '<video muted autoplay playsinline></video><span class="tag live">Connecting</span>' : '<span class="tag live" data-state="still"></span>'}
 												<div class="off" hidden>Offline</div>
 												<div class="tag seen"></div>
 											</div>
@@ -602,7 +606,7 @@ class CameraWall extends Screen {
 				this.lives.set(
 					d.device_id,
 					new Live(tile.querySelector('video'), d.attributes.stream, (s) => {
-						tag.textContent = s === 'live' ? 'Live' : s === 'connecting' ? 'Connecting…' : s === 'unsupported' ? 'Stills only here' : 'Reconnecting…';
+						tag.textContent = liveWords(s);
 						tag.dataset.state = s;
 					})
 				);
@@ -686,3 +690,219 @@ class CameraWallSettings extends Screen {
 
 customElements.define('hc-reolink-cameras', CameraWall);
 customElements.define('hc-reolink-cameras-settings', CameraWallSettings);
+
+// ---- the plugin's page (plugin.page) ----
+
+/**
+ * Every camera at once, inside the frame the app draws (title, state, tabs):
+ * what needs a look, the figures, then a tile per camera: its live picture
+ * (the first few; the rest their newest still), what it sees, and its
+ * spotlight and siren.
+ */
+class CamerasPage extends Screen {
+	#drawn = '';
+	#stopAlerts;
+	alerts;
+	lives = new Map();
+
+	set host(h) {
+		const fresh = this.host !== h;
+		super.host = h;
+		if (!fresh) return;
+		this.#stopAlerts?.();
+		this.#stopAlerts = h.alerts?.subscribe((list) => {
+			this.alerts = list;
+			this.draw();
+		});
+	}
+	get host() {
+		return super.host;
+	}
+
+	disconnectedCallback() {
+		super.disconnectedCallback();
+		this.#stopAlerts?.();
+		this.#stopAlerts = undefined;
+		this.stopAll();
+	}
+	stopAll() {
+		for (const l of this.lives.values()) l.stop();
+		this.lives.clear();
+	}
+
+	/** A camera's spotlight or siren: a device of its own. */
+	partOf(cam, suffix) {
+		return this.devices.find((d) => d.device_id === `${cam.device_id}_${suffix}`);
+	}
+
+	draw() {
+		const h = this.host;
+		if (!h) return;
+		const label = (d) => h.devices.label(d);
+		const mine = this.devices.filter((d) => d.plugin_id === h.pluginId);
+		const cams = mine.filter((d) => d.device_type === 'camera').sort((a, b) => label(a).localeCompare(label(b)));
+		const admin = !!(h.me.isAdmin || h.me.can('plugins:write'));
+		const plays = (d, i) => i < LIVE_AT_ONCE && d.available !== false && d.attributes.stream;
+		const parts = (d) => [!!this.partOf(d, 'spotlight'), !!this.partOf(d, 'siren')];
+		// Redrawn only when what is shown changes, so the videos keep playing.
+		const key = JSON.stringify([admin, cams.map((d, i) => [d.device_id, label(d), d.room, !!plays(d, i), parts(d)])]);
+		if (key !== this.#drawn) {
+			this.#drawn = key;
+			this.stopAll();
+			this.shadowRoot.innerHTML = `<style>${STYLE}
+					:host { height: auto; }
+					.page { display: flex; flex-direction: column; gap: var(--space-4); }
+					.notices { display: flex; flex-direction: column; gap: var(--space-2); }
+					.notices:empty { display: none; }
+					.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: var(--space-4); }
+					.cam { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; padding: var(--space-3); border: 1px solid var(--line); border-radius: var(--r-l); background: var(--surface); }
+					.cam .open { all: unset; cursor: pointer; display: block; border-radius: var(--r-m); }
+					.cam .open:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+					.cam .words { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+					.cam .acts { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+					.hc-btn[aria-pressed='true'] { border-color: var(--state-on); color: var(--state-on-ink); background: var(--state-on-bg); }
+					.hc-stat.bad .hc-small { color: var(--state-bad-ink); }
+				</style>
+				<div class="page">
+					<div class="notices"></div>
+					<section class="hc-stats" aria-label="The cameras at a glance"></section>
+					<section class="hc-panel">
+						<div class="hc-panel-head">
+							<h2>Cameras</h2>
+							${admin ? '<button class="hc-btn go add">Add a camera</button>' : '<span class="hc-small">Open one for its controls and stills</span>'}
+						</div>
+						<div class="hc-panel-body">
+						${
+							cams.length
+								? `<div class="grid">${cams
+										.map((d, i) => {
+											const [light, siren] = parts(d);
+											return `<article class="cam" data-id="${this.esc(d.device_id)}">
+												<button class="open" aria-label="Open ${this.esc(label(d))}">
+													<div class="view">
+														<img class="under" alt="" />
+														${plays(d, i) ? '<video muted autoplay playsinline></video><span class="tag live">Connecting</span>' : '<span class="tag live" data-state="still"></span>'}
+														<div class="off" hidden>Offline</div>
+														<div class="tag seen"></div>
+													</div>
+												</button>
+												<div class="row">
+													<div class="words grow"><span class="name">${this.esc(label(d))}</span><span class="hc-small">${this.esc(d.room || 'No room yet')}</span></div>
+													<span class="hc-state now"></span>
+												</div>
+												${light || siren ? `<div class="acts">${light ? '<button class="hc-btn small light">Spotlight</button>' : ''}${siren ? '<button class="hc-btn small siren">Siren</button>' : ''}</div>` : ''}
+											</article>`;
+										})
+										.join('')}</div>`
+								: `<div class="hc-empty"><strong>No cameras yet</strong><span>${admin ? 'Add one with its address and password in Settings.' : 'Someone who can change plugins adds them in Settings.'}</span></div>`
+						}
+						</div>
+					</section>
+				</div>`;
+			const add = this.shadowRoot.querySelector('.add');
+			if (add) add.onclick = () => h.ui.navigate(`/settings/plugins/${encodeURIComponent(h.pluginId)}?tab=settings`);
+			cams.forEach((d, i) => {
+				const tile = this.shadowRoot.querySelector(`.cam[data-id="${CSS.escape(d.device_id)}"]`);
+				tile.querySelector('.open').onclick = () => h.ui.openDevice(d.device_id);
+				const lb = tile.querySelector('.light');
+				if (lb)
+					lb.onclick = () => {
+						const light = this.partOf(d, 'spotlight');
+						if (light) this.send(light.device_id, { on: light.attributes.on !== true });
+					};
+				const sb = tile.querySelector('.siren');
+				if (sb)
+					sb.onclick = async () => {
+						const siren = this.partOf(d, 'siren');
+						if (!siren) return;
+						// Sounding: stop it at once. Quiet: ask first.
+						if (siren.attributes.on === true) this.send(siren.device_id, { on: false });
+						else if (await h.ui.confirm({ title: 'Sound the siren?', body: 'Everyone near the camera hears it, until it is stopped here or stops itself.', go: 'Sound it', danger: true })) this.send(siren.device_id, { on: true });
+					};
+				if (!plays(d, i)) return;
+				const tag = tile.querySelector('.live');
+				this.lives.set(
+					d.device_id,
+					new Live(tile.querySelector('video'), d.attributes.stream, (s) => {
+						tag.textContent = liveWords(s);
+						tag.dataset.state = s;
+					})
+				);
+			});
+		}
+
+		// ---- what changes often, without touching the videos ----
+		const offline = cams.filter((d) => d.available === false);
+		const seeingNow = cams.filter((d) => d.available !== false && seeing(d.attributes).length);
+		const lights = cams.map((d) => this.partOf(d, 'spotlight')).filter(Boolean);
+		const lit = lights.filter((l) => l.attributes.on === true);
+		const sounding = cams.map((d) => this.partOf(d, 'siren')).filter((x) => x?.attributes.on === true);
+		const withVideo = cams.filter((d) => d.attributes.stream);
+		const stats = [
+			['Cameras', String(cams.length), cams.length === 0 ? 'None added yet' : offline.length ? `${offline.length} offline` : 'All online', offline.length > 0],
+			['Seeing now', String(seeingNow.length), seeingNow.length ? seeingNow.map(label).join(', ') : 'All quiet', false],
+			['Spotlights', `${lit.length} on`, lights.length ? `Of ${lights.length}` : 'No camera has one', false],
+			[
+				'Live video',
+				cams.length === 0 ? 'No cameras' : withVideo.length === cams.length ? 'Ready' : withVideo.length ? `${withVideo.length} of ${cams.length}` : 'Stills only',
+				cams.length === 0 ? 'Shows once one is added' : withVideo.length ? 'Through go2rtc' : 'go2rtc is not set up',
+				false
+			]
+		];
+		this.shadowRoot.querySelector('.hc-stats').innerHTML = stats
+			.map(([l, v, detail, bad]) => `<div class="hc-stat ${bad ? 'bad' : ''}"><span class="hc-eyebrow">${l}</span><span class="hc-stat-value">${this.esc(v)}</span><span class="hc-small">${this.esc(detail)}</span></div>`)
+			.join('');
+
+		const ids = new Set(mine.map((d) => d.device_id));
+		const raised = (this.alerts ?? []).filter((a) => ids.has(a.device_id) && !a.acknowledged);
+		const notes = [
+			...sounding.map((x) => ['bad', `${label(x)} is sounding.`]),
+			...raised.map((a) => [a.severity === 'error' || a.severity === 'critical' ? 'bad' : '', a.message])
+		];
+		this.shadowRoot.querySelector('.notices').innerHTML =
+			(this.error ? `<div class="hc-notice bad" role="alert"><span class="hc-notice-text">${this.esc(this.error)}</span></div>` : '') +
+			notes.map(([tone, text]) => `<div class="hc-notice ${tone}"><span class="hc-notice-text">${this.esc(text)}</span></div>`).join('');
+
+		for (const d of cams) {
+			const tile = this.shadowRoot.querySelector(`.cam[data-id="${CSS.escape(d.device_id)}"]`);
+			if (!tile) continue;
+			const a = d.attributes;
+			const online = d.available !== false;
+			const sees = online ? seeing(a) : [];
+			const snap = this.snapUrl(a);
+			const img = tile.querySelector('img');
+			if (snap && img.getAttribute('src') !== snap) img.setAttribute('src', snap);
+			img.hidden = !snap;
+			const still = tile.querySelector('.live[data-state=still]');
+			if (still) still.textContent = snap ? `Still · ${when(a.snapshot_at)}` : 'No still yet';
+			tile.querySelector('.off').hidden = online;
+			tile.querySelector('.seen').innerHTML = sees.map((s) => `<span class="${s === 'Motion' ? 'motion' : ''}">${this.esc(s)}</span>`).join('');
+			const now = tile.querySelector('.now');
+			now.className = `hc-state now ${!online ? 'bad' : sees.length ? 'on' : 'good'}`;
+			now.textContent = !online ? 'Offline' : sees.length ? `${sees[0]} now` : 'Quiet';
+			const light = this.partOf(d, 'spotlight');
+			const lb = tile.querySelector('.light');
+			if (lb && light) {
+				const on = light.attributes.on === true;
+				lb.setAttribute('aria-pressed', String(on));
+				lb.textContent = on ? 'Spotlight on' : 'Spotlight';
+				lb.disabled = light.available === false;
+			}
+			const siren = this.partOf(d, 'siren');
+			const sb = tile.querySelector('.siren');
+			if (sb && siren) {
+				const on = siren.attributes.on === true;
+				sb.className = `hc-btn small siren ${on ? 'danger' : ''}`;
+				sb.textContent = on ? 'Stop the siren' : 'Siren';
+				sb.disabled = siren.available === false;
+			}
+		}
+	}
+
+	/** A failed command shows with the notices, at the top. */
+	showError() {
+		if (this.shadowRoot.querySelector('.notices')) this.draw();
+	}
+}
+
+customElements.define('hc-reolink-page', CamerasPage);

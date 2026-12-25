@@ -56,52 +56,56 @@
 </script>
 
 <div class="lock">
-	<div class="hero">
-		<div class="words">
-			<span class="state" class:open={a.locked !== true}>{off ? 'Not reporting' : lockState(dev)}</span>
-			{#if line}<span class="hc-quiet">{line}</span>{/if}
+	<section class="hc-panel">
+		<div class="hc-panel-body hero">
+			<div class="words">
+				<span class="state" class:open={a.locked !== true} class:bad={off}>{off ? 'Not reporting' : lockState(dev)}</span>
+				{#if line}<span class="hc-small">{line}</span>{/if}
+			</div>
+			<button class="hc-btn go large" disabled={!canRun || busy || off} onclick={toggle}>{a.locked === true ? 'Unlock' : 'Lock'}</button>
 		</div>
-		<button class="go" disabled={!canRun || busy || off} onclick={toggle}>{a.locked === true ? 'Unlock' : 'Lock'}</button>
-	</div>
-	{#if error}<span class="err" role="alert">{error}</span>{/if}
+	</section>
+	{#if error}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>{/if}
 	<div class="tiles">
-		<div class="tile" class:warn={a.open === true}>
-			<span class="hc-label">Door</span>
-			<span class="v">{a.open === true ? 'Open' : a.open === false ? 'Closed' : 'No door sensor'}</span>
+		<div class="hc-stat">
+			<span class="hc-eyebrow">Door</span>
+			<span class="hc-stat-value">{a.open === true ? 'Open' : a.open === false ? 'Closed' : 'No door sensor'}</span>
 		</div>
-		<div class="tile" class:warn={low}>
-			<span class="hc-label">Battery</span>
-			<span class="v" class:bad={low}>{q === undefined ? '—' : low ? `Low · ${q} of 4` : `${BATTERY_WORDS[q]} · ${q} of 4`}</span>
+		<div class="hc-stat" class:bad={low}>
+			<span class="hc-eyebrow">Battery</span>
+			<span class="hc-stat-value">{q === undefined ? 'Not reported' : low ? `Low · ${q} of 4` : `${BATTERY_WORDS[q]} · ${q} of 4`}</span>
 		</div>
-		<div class="tile">
-			<span class="hc-label">Last problem</span>
+		<div class="hc-stat">
+			<span class="hc-eyebrow">Last problem</span>
 			{#if problem}
-				<span class="v">{problem.what}</span>
-				<span class="hc-quiet small">{problem.line}</span>
+				<span class="hc-stat-value">{problem.what}</span>
+				<span class="hc-small">{problem.line}</span>
 			{:else}
-				<span class="v">None</span>
+				<span class="hc-stat-value">None</span>
 			{/if}
 		</div>
 	</div>
 	{#if settable}
-		<div class="card">
-			<span class="t">The lock’s own settings</span>
-			{#if auto !== undefined}
-				<label class="row"
-					><span>Lock again after</span><select value={String(auto)} disabled={!canRun || busy || off} onchange={(e) => setting(e, 'auto_lock_secs', auto)}>
-						{#each autoChoices(auto) as [secs, words] (secs)}<option value={String(secs)}>{words}</option>{/each}
-					</select></label
-				>
-			{/if}
-			{#if sound !== undefined}
-				<label class="row"
-					><span>Beep volume</span><select value={String(sound)} disabled={!canRun || busy || off} onchange={(e) => setting(e, 'sound_level', sound)}>
-						{#each SOUND as [level, words] (level)}<option value={String(level)}>{words}</option>{/each}
-					</select></label
-				>
-			{/if}
-			<span class="hc-quiet small">The lock keeps these itself, so they work if homeCore is down. Codes and fingerprints stay in the YoLink app.</span>
-		</div>
+		<section class="hc-panel">
+			<div class="hc-panel-head"><h2>The lock’s own settings</h2></div>
+			<div class="hc-panel-body own">
+				{#if auto !== undefined}
+					<label class="row"
+						><span>Lock again after</span><select class="hc-select" value={String(auto)} disabled={!canRun || busy || off} onchange={(e) => setting(e, 'auto_lock_secs', auto)}>
+							{#each autoChoices(auto) as [secs, words] (secs)}<option value={String(secs)}>{words}</option>{/each}
+						</select></label
+					>
+				{/if}
+				{#if sound !== undefined}
+					<label class="row"
+						><span>Beep volume</span><select class="hc-select" value={String(sound)} disabled={!canRun || busy || off} onchange={(e) => setting(e, 'sound_level', sound)}>
+							{#each SOUND as [level, words] (level)}<option value={String(level)}>{words}</option>{/each}
+						</select></label
+					>
+				{/if}
+				<span class="hc-small">The lock keeps these itself, so they work if homeCore is down. Codes and fingerprints stay in the YoLink app.</span>
+			</div>
+		</section>
 	{/if}
 </div>
 
@@ -109,118 +113,65 @@
 	.lock {
 		display: flex;
 		flex-direction: column;
-		gap: 16px;
+		gap: var(--space-4);
 	}
 	.hero {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
-		gap: 18px;
-		padding: 18px;
-		border-radius: 16px;
-		background: var(--surface);
-		border: 1px solid var(--card-line);
+		gap: var(--space-4);
 	}
 	.words {
 		display: flex;
 		flex-direction: column;
-		gap: 4px;
-		flex: 1;
+		gap: var(--space-1);
+		flex: 1 1 200px;
 		min-width: 0;
 	}
 	.state {
-		font-size: 28px;
+		font-size: var(--text-title);
 		font-weight: 600;
-		color: light-dark(#2f5a27, #8fd19e);
+		line-height: 1.15;
+		color: var(--state-good-ink);
 	}
+	/* Unlocked is on, not wrong; not reporting is wrong. */
 	.state.open {
-		color: var(--alert);
+		color: var(--state-on-ink);
 	}
-	.words .hc-quiet {
-		font-size: 14px;
+	.state.bad {
+		color: var(--state-bad-ink);
 	}
-	.go {
-		min-height: 52px;
-		padding: 0 26px;
-		border-radius: 14px;
-		border: none;
-		background: var(--accent);
-		color: var(--accent-ink);
-		font-weight: 600;
-		font-size: 16px;
+	.own {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-3);
 	}
-	.go:disabled {
-		opacity: 0.5;
+	.row {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--space-2) var(--space-3);
+	}
+	.row .hc-select {
+		width: auto;
+		min-width: 150px;
+		max-width: 100%;
 	}
 	.tiles {
 		display: grid;
 		grid-template-columns: repeat(3, minmax(0, 1fr));
-		gap: 10px;
+		gap: var(--space-3);
 	}
-	.tile {
-		display: flex;
-		flex-direction: column;
-		gap: 2px;
-		padding: 12px;
-		border-radius: 12px;
-		background: var(--surface);
-		border: 1px solid var(--card-line);
-		min-width: 0;
+	.tiles .hc-stat {
+		padding: var(--space-3);
 	}
-	.tile.warn {
-		background: color-mix(in srgb, var(--lit-bg) 45%, var(--surface));
-		border-color: color-mix(in srgb, var(--lit-bg) 90%, var(--ink) 6%);
-	}
-	.v {
-		font-weight: 600;
-	}
-	.v.bad {
-		color: var(--alert);
-	}
-	.small {
-		font-size: 12px;
-	}
-	.card {
-		display: flex;
-		flex-direction: column;
-		gap: 12px;
-		padding: 16px;
-		border-radius: 16px;
-		background: var(--surface);
-		border: 1px solid var(--card-line);
-	}
-	.t {
-		font-weight: 600;
-	}
-	.row {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 12px;
-		min-height: 40px;
-	}
-	select {
-		min-height: 40px;
-		min-width: 150px;
-		border-radius: 10px;
-		border: 1px solid var(--line);
-		background: var(--surface);
-		color: var(--ink);
-		padding: 0 10px;
-	}
-	.card .small {
-		font-size: 13px;
-	}
-	.err {
-		color: var(--alert);
-		font-size: 14px;
+	/* A device's panel is narrow: the figures are words, not headline numbers. */
+	.tiles .hc-stat-value {
+		font-size: var(--text-row);
+		line-height: 1.3;
 	}
 	@media (max-width: 480px) {
-		.hero {
-			flex-wrap: wrap;
-		}
-		.go {
-			width: 100%;
-		}
 		.tiles {
 			grid-template-columns: repeat(2, minmax(0, 1fr));
 		}

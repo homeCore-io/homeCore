@@ -187,7 +187,7 @@
 		padding: 10px 12px;
 	}
 	.hc-tile.needs {
-		border: 2px solid #d9822b;
+		border: 2px solid var(--state-bad);
 		padding: 13px;
 	}
 	.hc-tile.compact.needs {
@@ -238,15 +238,15 @@
 		white-space: nowrap;
 	}
 	.hc-tile-state.cool {
-		color: light-dark(#1f5a85, #8cc4ec);
+		color: var(--state-info-ink);
 		font-weight: 600;
 	}
 	.hc-tile-state.heat {
-		color: light-dark(#a3470a, #f0a46b);
+		color: var(--state-on-ink);
 		font-weight: 600;
 	}
 	.hc-tile-state.warn {
-		color: light-dark(#8a3a05, #f0b27a);
+		color: var(--state-bad-ink);
 		font-weight: 600;
 	}
 	.temp {

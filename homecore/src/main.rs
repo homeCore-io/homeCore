@@ -1757,6 +1757,7 @@ async fn main() -> Result<()> {
     // Sessions ended before a restart stay ended.
     app_state.load_ended_sessions().await;
     hc_api::backup::spawn_schedule(app_state.clone());
+    hc_api::host_stats::spawn_sampler();
 
     // Reconcile plugin status: plugins that registered before the AppState
     // subscriber was active will still show "starting".  Check device store

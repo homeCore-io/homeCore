@@ -212,9 +212,9 @@
 		width: 38px;
 		height: 38px;
 		flex: none;
-		border-radius: var(--radius-chip, 10px);
+		border-radius: var(--r-m);
 		background: var(--surface-2);
-		color: var(--ink-muted);
+		color: var(--ink-2);
 		display: flex;
 		align-items: center;
 		justify-content: center;
@@ -247,22 +247,22 @@
 	.stripe span {
 		flex: 1;
 		height: 18px;
-		border-radius: 6px;
+		border-radius: var(--r-s);
 	}
 	.facts {
 		margin-top: auto;
-		gap: 16px;
-		font-size: 14px;
+		gap: var(--space-4);
+		font-size: var(--text-body);
 	}
 	.bat {
-		font-size: 12px;
-		color: var(--alert);
+		font-size: var(--text-small);
+		color: var(--state-bad-ink);
 	}
 	.tog {
 		width: 46px;
 		height: 28px;
 		border-radius: 14px;
-		background: var(--track-on, var(--accent));
+		background: var(--track-on);
 		flex: none;
 		border: none;
 		transition: background 0.15s;
@@ -275,12 +275,12 @@
 		width: 22px;
 		height: 22px;
 		border-radius: 50%;
-		background: #fff;
+		background: var(--surface);
 		/* As the app's own switch, so it reads the same in dark mode (#123). */
 		box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
 	}
 	.tog.off {
-		background: var(--track-off, #cfc8ba);
+		background: var(--track-off);
 	}
 	.tog.off::after {
 		right: auto;
