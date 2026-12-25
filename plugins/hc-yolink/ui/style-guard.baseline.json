@@ -1,0 +1,14 @@
+{
+	"src/Card.svelte": {
+		"size": 2
+	},
+	"src/Page.svelte": {
+		"size": 1
+	},
+	"src/Step.svelte": {
+		"font": 1
+	},
+	"src/Water.svelte": {
+		"size": 2
+	}
+}

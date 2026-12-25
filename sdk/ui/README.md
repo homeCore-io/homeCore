@@ -154,3 +154,20 @@ them may make the page scroll sideways.
 CI runs it on every plugin's screens. Something that already gives way on a
 phone another way says so: `/* phone-ok: why */` after the declaration, or
 `data-phone-ok` on the table.
+
+## Colors, fonts and sizes come from the named values
+
+`node sdk/ui/style-guard.js plugins/<yours>/ui/src --baseline plugins/<yours>/ui/style-guard.baseline.json`
+checks this, and core's CI runs it on every plugin's screens:
+
+- **Colors:** a token (`var(--accent)`, `var(--state-bad)`) or a mix of
+  tokens (`color-mix`). No hex color, `rgb()` or `hsl()`.
+- **Fonts:** `var(--font)` or `var(--font-num)`.
+- **Sizes:** a `font-size` or `border-radius` in px is on the scale in
+  `style-guard.scale.json`; better, use `var(--text-small)`, `var(--r-m)`.
+
+A color that is data (a light's color, a palette, a drawing) says so on its
+line or the line above: `/* style-guard: data */`. Anything else with a
+reason to stay: `/* style-guard: ok <reason> */`. What was there when the
+guard arrived is counted in the plugin's `ui/style-guard.baseline.json`; the
+check fails only on more, and `--update-baseline` lowers it after a clean-up.

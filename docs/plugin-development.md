@@ -560,6 +560,25 @@ Every element gets a `host` (types: `sdk/ui/index.d.ts`), scoped to the plugin:
   — the app's own card frame. Colours and type are CSS custom properties,
   which reach into a shadow root, so screens follow light, dark and themes.
 
+**Two checks run on every plugin's screens in core's CI**, and you can run
+both yourself from `core/`:
+
+- `node sdk/ui/phone-guard.js plugins/<yours>/ui/src`: nothing may make a
+  phone scroll sideways.
+- `node sdk/ui/style-guard.js plugins/<yours>/ui/src --baseline plugins/<yours>/ui/style-guard.baseline.json`:
+  colors, fonts and sizes come from the app's named values. No hex color,
+  `rgb()` or `hsl()`; `font-family` is `var(--font)` or `var(--font-num)`;
+  a `font-size` or `border-radius` in px is on the scale
+  (`sdk/ui/style-guard.scale.json`, or use `var(--text-small)`,
+  `var(--r-m)` and the rest).
+  - A color that is data (a light's color, a palette, a drawing) says so on
+    its line or the line above: `/* style-guard: data */`. Anything else
+    with a reason to stay: `/* style-guard: ok <reason> */`.
+  - What a plugin's screens held when the guard arrived is counted in
+    `ui/style-guard.baseline.json`. The check fails only when a file has
+    more than its count; a new plugin has no baseline and starts clean.
+    After cleaning up, lower it with `--update-baseline`.
+
 `stream`, `respond` and `user` are absent before the app after 0.1.73; check
 `typeof host.stream === 'function'`.
 

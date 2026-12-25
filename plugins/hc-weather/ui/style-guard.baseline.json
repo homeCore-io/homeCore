@@ -1,0 +1,9 @@
+{
+	"src/Page.svelte": {
+		"size": 2
+	},
+	"src/Sky.svelte": {
+		"color": 24,
+		"size": 7
+	}
+}

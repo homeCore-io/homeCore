@@ -1,0 +1,11 @@
+{
+	"src/Card.svelte": {
+		"size": 3
+	},
+	"src/Panel.svelte": {
+		"size": 3
+	},
+	"src/Step.svelte": {
+		"font": 1
+	}
+}
