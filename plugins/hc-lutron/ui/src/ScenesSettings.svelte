@@ -60,7 +60,7 @@
 		<input value={cfg.name ?? ''} placeholder="Scenes" onchange={(e) => save({ ...cfg, name: e.currentTarget.value })} /></label
 	>
 	<div class="box">
-		<span class="title">Which scenes</span>
+		<span class="hc-eyebrow">Which scenes</span>
 		<ul>
 			{#each rows as s, i (s.device_id)}
 				<li
@@ -92,7 +92,7 @@
 						<input type="checkbox" checked={picked.includes(s.device_id)} onchange={() => toggle(s.device_id)} />
 						<span class="name">{hc.devices.label(s)}</span>
 					</label>
-					<button class="grip" aria-label={`Move ${hc.devices.label(s)} — arrow keys`} onkeydown={(e) => keys(e, s.device_id, i)}
+					<button class="grip" aria-label={`Move ${hc.devices.label(s)}, with the arrow keys`} onkeydown={(e) => keys(e, s.device_id, i)}
 						>⋮⋮</button
 					>
 				</li>
@@ -113,12 +113,9 @@
 		flex-direction: column;
 		gap: 10px;
 		padding: 16px;
-		border-radius: var(--radius, 14px);
-		border: 1px solid var(--card-line);
+		border-radius: var(--r-l);
+		border: 1px solid var(--line);
 		background: var(--surface);
-	}
-	.title {
-		font-weight: 600;
 	}
 	ul {
 		list-style: none;

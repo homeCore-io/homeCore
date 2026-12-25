@@ -5,7 +5,7 @@
 	}}
 />
 
-<!-- "Sonos speakers" settings: its name, and which speakers — none ticked
+<!-- "Sonos speakers" settings: its name, and which speakers; none ticked
      shows every one. -->
 <script>
 	import { adopt, speakersOf } from './lib/sonos.js';
@@ -36,11 +36,11 @@
 		<input value={cfg.name ?? ''} placeholder="Speakers" onchange={(e) => save({ ...cfg, name: e.currentTarget.value })} /></label
 	>
 	<div class="box">
-		<span class="title">Which speakers</span>
+		<span class="hc-label">Which speakers</span>
 		{#each all as d (d.device_id)}
 			<label class="check"><input type="checkbox" checked={picked.includes(d.device_id)} onchange={() => toggle(d.device_id)} /><span>{label(d)}</span></label>
 		{/each}
-		<span class="hc-quiet">{picked.length ? 'The card shows these.' : 'None ticked: the card shows every speaker.'}</span>
+		<span class="hc-small">{picked.length ? 'The card shows these.' : 'None ticked: the card shows every speaker.'}</span>
 	</div>
 </div>
 
@@ -53,23 +53,17 @@
 	.box {
 		display: flex;
 		flex-direction: column;
-		gap: 6px;
-		padding: 16px;
-		border-radius: var(--radius, 14px);
+		gap: var(--space-2);
+		padding: var(--space-4);
+		border-radius: var(--r-l);
 		border: 1px solid var(--card-line);
 		background: var(--surface);
-	}
-	.title {
-		font-weight: 600;
 	}
 	.check {
 		display: flex;
 		align-items: center;
-		gap: 10px;
+		gap: var(--space-3);
 		min-height: 36px;
-		font-size: 14px;
-	}
-	.hc-quiet {
-		font-size: 12px;
+		font-size: var(--text-body);
 	}
 </style>

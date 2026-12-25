@@ -5,7 +5,7 @@
 	}}
 />
 
-<!-- "Sonos favourites" settings: which speaker a tap plays on. -->
+<!-- "Sonos favorites" settings: which speaker a tap plays on. -->
 <script>
 	import { adopt, speakersOf } from './lib/sonos.js';
 
@@ -36,7 +36,7 @@
 	>
 	<label class="hc-field"
 		><span class="hc-label">Name</span>
-		<input value={cfg.name ?? ''} placeholder="Favourites" onchange={(e) => save({ ...cfg, name: e.currentTarget.value })} /></label
+		<input value={cfg.name ?? ''} placeholder="Favorites" onchange={(e) => save({ ...cfg, name: e.currentTarget.value })} /></label
 	>
 </div>
 
@@ -44,14 +44,14 @@
 	.settings {
 		display: flex;
 		flex-direction: column;
-		gap: 12px;
-		padding: 14px 16px;
-		border-radius: var(--radius, 14px);
+		gap: var(--space-3);
+		padding: var(--space-4);
+		border-radius: var(--r-l);
 		border: 1px solid var(--card-line);
 		background: var(--surface);
 	}
 	.hc-field .hc-label {
-		font-size: 13px;
+		font-size: var(--text-small);
 		color: var(--ink);
 	}
 	.hc-field select,

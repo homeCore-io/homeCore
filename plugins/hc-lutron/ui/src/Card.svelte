@@ -139,7 +139,7 @@
 		gap: 8px;
 		min-height: 44px;
 		padding: 0 10px;
-		border-radius: var(--radius-chip, 11px);
+		border-radius: var(--r-m);
 		border: 1px solid var(--line);
 		background: var(--sheet, var(--surface));
 		text-align: left;

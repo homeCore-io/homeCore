@@ -5,7 +5,7 @@
 	}}
 />
 
-<!-- "Sonos favourites", a card you add: the favourites with their artwork; a
+<!-- "Sonos favorites", a card you add: the favorites with their artwork; a
      tap plays one on the speaker its settings name, or whichever is playing. -->
 <script>
 	import Art from './lib/Art.svelte';
@@ -42,7 +42,7 @@
 
 <div class="hc-tile card {form}">
 	<div class="top">
-		<span class="hc-tile-name">{config?.name || 'Favourites'}</span>
+		<span class="hc-tile-name">{config?.name || 'Favorites'}</span>
 		{#if target}<span class="hc-quiet on">on {label(target)}</span>{/if}
 	</div>
 	{#if favs.length}
@@ -55,7 +55,7 @@
 			{/each}
 		</div>
 	{:else}
-		<p class="hc-quiet">No favourites yet — add some in the Sonos app.</p>
+		<p class="hc-quiet">No favorites yet. Add some in the Sonos app.</p>
 	{/if}
 	{#if error}<p class="err" role="alert">{error}</p>{/if}
 </div>

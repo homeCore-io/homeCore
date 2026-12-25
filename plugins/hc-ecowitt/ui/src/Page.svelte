@@ -1,8 +1,9 @@
 <svelte:options customElement={{ tag: 'hc-ecowitt-page', props: { host: { type: 'Object' } } }} />
 
-<!-- hc-ecowitt's page: is the gateway reporting, and where to; the weather
-     now; every sensor with its battery; what the gateway itself hears; and
-     the plugin's settings. -->
+<!-- hc-ecowitt's page, inside the app's frame: figures at a glance (is the
+     gateway reporting, sensors, batteries); the weather now, large; every
+     sensor with its reading, battery and when it was heard; the gateway and
+     what it hears; the receiver's settings; and the rarely needed. -->
 <script>
 	import Now from './lib/Now.svelte';
 	import { adopt, ago, battery, batteryLow, kindOf, reading, stale } from './lib/weather.js';
@@ -33,6 +34,7 @@
 	);
 	const reporting = $derived(newest !== undefined && !stale(newest, now));
 	const low = $derived(sensors.filter((d) => batteryLow(d, alerts)));
+	const quiet = $derived(sensors.filter((d) => stale(d.last_seen, now)));
 
 	// ---- the plugin's settings (admins) ----
 	let cfg = $state(null);
@@ -119,192 +121,277 @@
 		heard = pages.filter((s) => s.idst === '1' && !/^F{7}[EF]$/i.test(s.id ?? ''));
 	}
 	const bars = (s) => Math.max(0, Math.min(4, Number(s) || 0));
+
+	const stats = $derived([
+		{
+			label: 'Gateway',
+			value: reporting ? 'Reporting' : newest ? 'Not reporting' : 'Waiting',
+			detail: newest ? `Last reading ${ago(newest, now)}` : 'No readings yet',
+			bad: !reporting && !!newest
+		},
+		{
+			label: 'Sensors',
+			value: String(sensors.length),
+			detail: quiet.length ? `${quiet.length} gone quiet` : sensors.length ? 'All heard lately' : 'None yet',
+			bad: quiet.length > 0
+		},
+		{
+			label: 'Batteries',
+			value: low.length ? `${low.length} low` : sensors.length ? 'Fine' : 'None',
+			detail: low.length ? low.map((d) => hc.devices.label(d)).join(', ') : '',
+			bad: low.length > 0
+		},
+		{
+			label: 'Firmware',
+			value: g.firmware ?? 'Not known',
+			detail: g.update_available === true ? 'Update available' : (g.model ?? ''),
+			bad: false
+		}
+	]);
+	const facts = $derived(
+		[
+			['Model', g.model ?? ''],
+			['Firmware', g.firmware ?? '', true],
+			['Address', g.ip ?? '', true],
+			['Uploads to', uploads ? `${uploads} every ${g['customserver.interval'] ?? '?'} s${g['customserver.enable'] === false ? ', turned off' : ''}` : '', true]
+		].filter(([, v]) => v !== '')
+	);
 </script>
 
 <div class="page">
-	<section class="hc-card gw">
-		<div class="hc-head">
-			<h2>
-				<span class="hc-dot" class:good={reporting} class:bad={!reporting}></span>
-				{reporting ? 'Reporting' : newest ? 'Not reporting' : 'Waiting for the gateway'}
-			</h2>
-			<span class="hc-quiet">{newest ? `last reading ${ago(newest, now)}` : 'no readings yet'}</span>
-		</div>
-		{#if gateway}
-			<div class="facts">
-				<span><span class="hc-label">Gateway</span> {g.model ?? '—'}</span>
-				<span><span class="hc-label">Firmware</span> <span class="hc-num">{g.firmware ?? '—'}</span>
-					{#if g.update_available === true}<span class="hc-tag warn">update available</span>{/if}</span>
-				<span><span class="hc-label">Address</span> <span class="hc-num">{g.ip ?? '—'}</span></span>
-				{#if uploads}<span
-						><span class="hc-label">Uploads to</span>
-						<span class="hc-num">{uploads}</span> every {g['customserver.interval'] ?? '?'} s{g['customserver.enable'] === false ? ', turned off' : ''}</span
-					>{/if}
+	<section class="hc-stats" aria-label="Ecowitt at a glance">
+		{#each stats as t (t.label)}
+			<div class="hc-stat" class:bad={t.bad}>
+				<span class="hc-eyebrow">{t.label}</span>
+				<span class="hc-stat-value">{t.value}</span>
+				{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
 			</div>
-			{#if mismatch}
-				<p class="warn">
-					The gateway uploads to port {g['customserver.port']}, but this plugin listens on {cfg.listen_port}.
-				</p>
-			{/if}
-			{#if admin}
-				<div class="hc-row">
-					<button class="hc-pill" disabled={busy} onclick={pointHere}>Point its uploads here</button>
-					<button class="hc-pill" onclick={() => hc.ui.openDevice(gateway.device_id)}>Gateway details</button>
-				</div>
-			{/if}
-		{:else}
-			<p class="hc-quiet">
-				The gateway itself shows up once the plugin can reach it. Set its address below.
-			</p>
-		{/if}
+		{/each}
 	</section>
+
+	{#if mismatch}
+		<div class="hc-notice bad">
+			<span class="hc-notice-text"
+				>The gateway uploads to port {g['customserver.port']}, but this plugin listens on {cfg.listen_port}<span class="hc-small">Readings do not arrive until the two match.</span></span
+			>
+			{#if admin}<button class="hc-btn small" disabled={busy} onclick={pointHere}>Point its uploads here</button>{/if}
+		</div>
+	{/if}
+	{#if !gateway}
+		<div class="hc-notice">
+			<span class="hc-notice-text">The gateway hasn’t been reached yet<span class="hc-small">It shows up once the plugin can reach it. Set its address under Receiver settings.</span></span>
+		</div>
+	{/if}
+	{#each low as d (d.device_id)}
+		<div class="hc-notice">
+			<span class="hc-notice-text">{hc.devices.label(d)}’s battery is low<span class="hc-small">Change it soon; a sensor with a flat battery stops reporting.</span></span>
+			<button class="hc-btn small" onclick={() => hc.ui.openDevice(d.device_id)}>Open it</button>
+		</div>
+	{/each}
+	{#if msg}<div class="hc-notice" role="status"><span class="hc-notice-text">{msg}</span></div>{/if}
 
 	<Now devices={sensors} />
 
-	<section class="hc-card">
-		<div class="hc-head">
-			<h3>Sensors <span class="hc-quiet">· {sensors.length}</span></h3>
-			{#if low.length}<span class="hc-tag bad"
-					>{low.length} batter{low.length === 1 ? 'y' : 'ies'} low</span
-				>{:else if sensors.length}<span class="hc-tag good">batteries fine</span>{/if}
+	<section class="hc-panel">
+		<div class="hc-panel-head">
+			<h2>Sensors</h2>
+			<span class="hc-small">{sensors.length} · open one for its history</span>
 		</div>
-		<div class="scroll">
-			<table class="hc-table">
+		{#if sensors.length}
+			<table class="hc-data hc-table">
 				<thead>
-					<tr><th>Sensor</th><th>Reading</th><th>Battery</th><th>Heard</th></tr>
+					<tr><th scope="col">Sensor</th><th scope="col">Reading</th><th scope="col">Battery</th><th scope="col" class="end">Last heard</th></tr>
 				</thead>
 				<tbody>
 					{#each sensors as d (d.device_id)}
 						{@const b = battery(d.attributes, batteryLow(d, alerts))}
-						<tr>
-							<td>
-								<button class="link" onclick={() => hc.ui.openDevice(d.device_id)}>{hc.devices.label(d)}</button>
-								<span class="sub">{kindOf(d.device_type)}{d.room ? ` · ${d.room}` : ''}</span>
-							</td>
+						<!-- The name is the button; a click anywhere on the row reaches it too. -->
+						<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+						<tr onclick={() => hc.ui.openDevice(d.device_id)}>
+							<td class="dev"
+								><button class="name">{hc.devices.label(d)}</button><span class="hc-small">{kindOf(d.device_type)}{d.room ? ` · ${d.room}` : ''}</span></td
+							>
 							<td class="hc-num">{reading(d)}</td>
-							<td><span class="hc-tag" class:good={b.tone === 'good'} class:bad={b.tone === 'bad'}>{b.text}</span></td>
-							<td class:late={stale(d.last_seen, now)}>{ago(d.last_seen, now)}</td>
+							<td>{#if b.tone}<span class="hc-state {b.tone}">{b.text}</span>{:else}<span class="hc-small">{b.text}</span>{/if}</td>
+							<td class="end heard" class:late={stale(d.last_seen, now)}>{ago(d.last_seen, now)}</td>
 						</tr>
 					{/each}
 				</tbody>
 			</table>
-		</div>
+		{:else}
+			<div class="hc-empty"><strong>No sensors yet</strong><span>They show here with the gateway’s first upload.</span></div>
+		{/if}
 	</section>
 
-	<div class="hc-grid">
-		<section class="hc-card">
-			<div class="hc-head">
-				<h3>What the gateway hears</h3>
-				<button class="hc-pill" disabled={hearing} onclick={ask}>{heard ? 'Ask again' : 'Ask the gateway'}</button>
+	<div class="pair">
+		<section class="hc-panel">
+			<div class="hc-panel-head">
+				<h2>Gateway</h2>
+				<span class="hc-state tag {reporting ? 'good' : newest ? 'bad' : 'info'}">{reporting ? 'Reporting' : newest ? 'Not reporting' : 'Waiting'}</span>
 			</div>
-			<p class="hc-quiet">Every sensor paired with it, with its signal: the place to look when one goes quiet.</p>
+			{#if gateway && facts.length}
+				<dl class="hc-kv">
+					{#each facts as [k, v, mono] (k)}
+						<dt>{k}</dt>
+						<dd class:hc-num={mono}>{v}{#if k === 'Firmware' && g.update_available === true} <span class="hc-state tag on">Update available</span>{/if}</dd>
+					{/each}
+				</dl>
+			{:else}
+				<div class="hc-panel-body"><span class="hc-small">Nothing is known about the gateway until the plugin can reach it.</span></div>
+			{/if}
+			{#if gateway}
+				<div class="hc-panel-body foot">
+					<button class="hc-btn small" onclick={() => hc.ui.openDevice(gateway.device_id)}>Gateway details</button>
+				</div>
+			{/if}
+		</section>
+
+		<section class="hc-panel">
+			<div class="hc-panel-head">
+				<h2>What the gateway hears</h2>
+				<button class="hc-btn small" disabled={hearing} onclick={ask}>{heard ? 'Ask again' : 'Ask the gateway'}</button>
+			</div>
 			{#if heard}
-				<table class="hc-table">
-					<thead><tr><th>Sensor</th><th>Signal</th><th>Battery</th><th>Id</th></tr></thead>
+				<table class="hc-data hc-table">
+					<thead><tr><th scope="col">Sensor</th><th scope="col">Signal</th><th scope="col">Battery</th><th scope="col">Id</th></tr></thead>
 					<tbody>
 						{#each heard as s (s.id + s.type)}
 							<tr>
 								<td>{s.name}</td>
 								<td>
-									<span class="bars" aria-label={`${bars(s.signal)} of 4`}>
-										{#each [1, 2, 3, 4] as n (n)}<i class:on={bars(s.signal) >= n} style:height={`${4 + n * 3}px`}></i>{/each}
+									<span class="bars" role="img" aria-label={`${bars(s.signal)} of 4`}>
+										{#each [1, 2, 3, 4] as n (n)}<i class:on={bars(s.signal) >= n} class:weak={bars(s.signal) <= 1} style:height={`${4 + n * 3}px`}></i>{/each}
 									</span>
-									{#if s.rssi && s.rssi !== '--'}<span class="hc-num hc-quiet"> {s.rssi} dBm</span>{/if}
+									{#if s.rssi && s.rssi !== '--'}<span class="hc-num hc-small"> {s.rssi} dBm</span>{/if}
 								</td>
 								<td class="hc-num">{s.batt}</td>
-								<td class="hc-num hc-quiet">{s.id}</td>
+								<td class="hc-num hc-small">{s.id}</td>
 							</tr>
 						{/each}
 					</tbody>
 				</table>
+			{:else}
+				<div class="hc-panel-body"><span class="hc-small">Every sensor paired with it, with its signal: the place to look when one goes quiet.</span></div>
 			{/if}
 		</section>
+	</div>
 
-		{#if admin}
-			<section class="hc-card">
-				<h3>Settings</h3>
+	{#if admin}
+		<section class="hc-panel">
+			<div class="hc-panel-head">
+				<h2>Receiver settings</h2>
+				<span class="hc-small">Saving restarts the plugin</span>
+			</div>
+			<div class="hc-panel-body form">
 				<div class="two">
-					<label class="hc-field"><span class="hc-label">Receive on port</span>
-						<input type="number" min="1" max="65535" bind:value={form.listen_port} /></label>
-					<label class="hc-field"><span class="hc-label">Listen on</span>
-						<select bind:value={form.bind_addr}>
+					<label class="hc-field"
+						><span class="hc-label">Receive on port</span>
+						<input class="hc-input" type="number" min="1" max="65535" bind:value={form.listen_port} /></label
+					>
+					<label class="hc-field"
+						><span class="hc-label">Listen on</span>
+						<select class="hc-select" bind:value={form.bind_addr}>
 							<option value="0.0.0.0">The network (0.0.0.0)</option>
 							<option value="127.0.0.1">This machine only</option>
 							{#if !['0.0.0.0', '127.0.0.1'].includes(form.bind_addr)}<option value={form.bind_addr}>{form.bind_addr}</option>{/if}
-						</select></label>
+						</select></label
+					>
+					<label class="hc-field"
+						><span class="hc-label">Gateway address</span>
+						<input class="hc-input" bind:value={form.gateway_ip} placeholder="192.168.1.21" /></label
+					>
+					<label class="hc-field"
+						><span class="hc-label">Also read it every (s, 0 for never)</span>
+						<input class="hc-input" type="number" min="1" bind:value={form.poll} /></label
+					>
 				</div>
-				<label class="hc-field"><span class="hc-label">Accept readings only from</span>
-					<textarea rows="2" bind:value={form.allowed} placeholder="The gateway’s address. Ecowitt uploads have no password"></textarea></label>
-				<div class="two">
-					<label class="hc-field"><span class="hc-label">Gateway address</span>
-						<input bind:value={form.gateway_ip} placeholder="192.168.1.21" /></label>
-					<label class="hc-field"><span class="hc-label">Also read it every (s, 0 for never)</span>
-						<input type="number" min="1" bind:value={form.poll} /></label>
-				</div>
+				<label class="hc-field"
+					><span class="hc-label">Accept readings only from</span>
+					<textarea class="hc-input" rows="2" bind:value={form.allowed} placeholder="The gateway’s address. Ecowitt uploads have no password"></textarea></label
+				>
 				{#if form.bind_addr === '0.0.0.0' && !form.allowed.trim()}
-					<p class="warn">Anyone on the network could send readings. Name the gateway above.</p>
+					<div class="hc-notice bad"><span class="hc-notice-text">Anyone on the network could send readings. Name the gateway above.</span></div>
 				{/if}
-				<div class="hc-row">
-					<button class="hc-pill go" disabled={busy} onclick={save}>Save</button>
+				<div><button class="hc-btn go" disabled={busy} onclick={save}>Save</button></div>
+			</div>
+		</section>
+
+		{#if gateway}
+			<section class="hc-panel">
+				<div class="hc-panel-head">
+					<h2>Upkeep</h2>
+					<span class="hc-small">Rarely needed</span>
 				</div>
+				<ul class="hc-list">
+					<li class="hc-item">
+						<span class="hc-item-body"
+							>Point the gateway’s uploads here<span class="hc-small"
+								>Sets the gateway’s “Customized” upload to this plugin’s receiver, every 60 seconds, in Ecowitt’s format. Use it after changing the port or moving homeCore.</span
+							></span
+						>
+						<button class="hc-btn small" disabled={busy} onclick={pointHere}>Point it here</button>
+					</li>
+				</ul>
 			</section>
 		{/if}
-	</div>
-	{#if msg}<p class="hc-quiet" role="status">{msg}</p>{/if}
-	<p class="hc-quiet foot">This page comes with the Ecowitt plugin, in its own release.</p>
+	{/if}
 </div>
 
 <style>
+	/* Only what the shared parts leave open: the page's rhythm, and the few
+	   things that are this page's own. */
 	.page {
 		display: flex;
 		flex-direction: column;
-		gap: 16px;
+		gap: var(--space-4);
 	}
-	h2,
-	h3 {
-		margin: 0;
-		font-size: 17px;
-		display: flex;
-		align-items: center;
-		gap: 8px;
+	.hc-notice-text .hc-small,
+	.hc-item-body .hc-small,
+	.dev .hc-small {
+		display: block;
 	}
-	.facts {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 6px 22px;
-		font-size: 14px;
+	.hc-notice-text .hc-small {
+		margin-top: 2px;
 	}
-	.warn {
-		margin: 0;
-		color: var(--alert);
-		font-size: 14px;
+	.hc-panel {
+		overflow: hidden;
 	}
-	.scroll {
-		overflow-x: auto;
+	tbody tr[onclick],
+	.name {
+		cursor: pointer;
 	}
-	@media (min-width: 641px) {
-		.scroll table {
-			min-width: 560px;
-		}
+	.hc-panel > .hc-table:first-of-type tbody tr:hover {
+		background: var(--surface-2);
 	}
-	.link {
+	.name {
+		display: block;
+		max-width: 100%;
+		padding: 0;
+		border: 0;
+		background: none;
+		color: inherit;
 		font: inherit;
 		font-weight: 600;
-		border: none;
-		background: none;
-		padding: 0;
-		color: var(--ink);
-		cursor: pointer;
-		text-decoration: underline;
-		text-decoration-color: var(--line);
+		text-align: left;
+		overflow-wrap: anywhere;
 	}
-	.sub {
-		display: block;
-		font-size: 12px;
+	.heard {
+		font-size: var(--text-small);
 		color: var(--ink-muted);
+		white-space: nowrap;
 	}
 	.late {
-		color: var(--alert);
+		color: var(--state-bad-ink);
+		font-weight: 600;
+	}
+	.pair {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+		gap: var(--space-4);
+		align-items: start;
+	}
+	.foot {
+		border-top: 1px solid var(--line);
 	}
 	.bars {
 		display: inline-flex;
@@ -315,21 +402,34 @@
 	.bars i {
 		width: 4px;
 		border-radius: 1px;
-		background: var(--line);
+		background: var(--track-off);
 	}
 	.bars i.on {
-		background: #2f8f4e;
+		background: var(--state-good);
+	}
+	.bars i.on.weak {
+		background: var(--state-bad);
+	}
+	.form {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-4);
 	}
 	.two {
 		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
-		gap: 12px;
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+		gap: var(--space-3);
 	}
-	textarea {
-		padding: 8px 10px !important;
+	textarea.hc-input {
+		height: auto;
+		padding-block: var(--space-2);
 		resize: vertical;
 	}
-	.foot {
-		font-size: 12px;
+	/* A phone: the kit stacks the tables as a card per row; give the cards
+	   the panel's inset. */
+	@media (max-width: 640px) {
+		.hc-table tbody tr {
+			padding: var(--space-3) var(--space-4);
+		}
 	}
 </style>

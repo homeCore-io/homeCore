@@ -91,7 +91,7 @@
 		box-sizing: border-box;
 		padding: 8px 6px;
 		border-radius: 14px;
-		background: color-mix(in srgb, var(--bg, #f3f0e8) 60%, var(--surface));
+		background: color-mix(in srgb, var(--bg) 60%, var(--surface));
 		border: 1px solid var(--line);
 		display: flex;
 		flex-direction: column;

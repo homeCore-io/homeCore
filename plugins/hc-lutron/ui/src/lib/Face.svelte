@@ -52,7 +52,7 @@
 		flex: none;
 		padding: 18px 14px;
 		border-radius: 14px;
-		background: color-mix(in srgb, var(--bg, #f3f0e8) 60%, var(--surface));
+		background: color-mix(in srgb, var(--bg) 60%, var(--surface));
 		border: 1px solid var(--line);
 		box-shadow: inset 0 1px 0 color-mix(in srgb, var(--surface) 70%, transparent);
 		display: flex;

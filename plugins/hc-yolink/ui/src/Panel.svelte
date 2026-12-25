@@ -98,17 +98,17 @@
 
 {#if dev}
 	<div class="panel">
-		{#if statusError}<p class="err" role="alert">The plugin didn’t answer “status”: {statusError}.</p>{/if}
+		{#if statusError}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">The plugin didn’t answer “status”: {statusError}.</span></div>{/if}
 		{#if lock}
-			<div class="seg" role="tablist" aria-label="Lock">
+			<div class="hc-tabs" role="tablist" aria-label="Lock">
 				{#each TABS as [id, name] (id)}
-					<button role="tab" class:on={tab === id} aria-selected={tab === id} onclick={() => (tab = id)}>{name}</button>
+					<button role="tab" class="hc-tab" class:on={tab === id} aria-selected={tab === id} onclick={() => (tab = id)}>{name}</button>
 				{/each}
 			</div>
 			{#if tab === 'lock'}
 				<LockTab {hc} {dev} {canRun} />
 			{:else}
-				{#if historyError}<p class="err" role="alert">{historyError}</p>{/if}
+				{#if historyError}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{historyError}</span></div>{/if}
 				<History {history} {tick} />
 			{/if}
 		{:else if isLeak(dev)}
@@ -123,33 +123,6 @@
 	.panel {
 		display: flex;
 		flex-direction: column;
-		gap: 18px;
-	}
-	.err {
-		margin: 0;
-		color: var(--alert);
-		font-size: 14px;
-	}
-	.seg {
-		display: flex;
-		gap: 6px;
-		padding: 4px;
-		border-radius: 12px;
-		background: var(--nav-on, var(--line));
-	}
-	.seg button {
-		flex: 1;
-		min-height: 40px;
-		border: none;
-		background: none;
-		border-radius: 9px;
-		font-weight: 600;
-		font-size: 14px;
-		color: var(--ink-muted);
-	}
-	.seg button.on {
-		background: var(--surface);
-		color: var(--ink);
-		box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+		gap: var(--space-4);
 	}
 </style>

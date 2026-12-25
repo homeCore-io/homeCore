@@ -134,7 +134,7 @@
 		padding: 16px;
 	}
 	.hc-tile.wet {
-		background: color-mix(in srgb, var(--alert-bg, #fbe9e2) 75%, var(--surface));
+		background: color-mix(in srgb, var(--state-bad-bg) 75%, var(--surface));
 	}
 	.head {
 		display: flex;
@@ -166,10 +166,10 @@
 		font-size: 22px;
 	}
 	.good {
-		color: light-dark(#2f5a27, #8fd19e);
+		color: var(--state-good-ink);
 	}
 	.bad {
-		color: var(--alert);
+		color: var(--state-bad-ink);
 	}
 	.of {
 		color: var(--ink-muted);
@@ -183,6 +183,6 @@
 		padding-top: 8px;
 	}
 	.foot.bad {
-		color: var(--alert);
+		color: var(--state-bad-ink);
 	}
 </style>

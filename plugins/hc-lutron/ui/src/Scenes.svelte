@@ -57,7 +57,7 @@
 			{/each}
 		</div>
 	{:else}
-		<p class="hc-quiet">No scenes yet — the plugin publishes the repeater's phantom buttons once it has read its layout.</p>
+		<p class="hc-quiet">No scenes yet. The plugin publishes the repeater's phantom buttons once it has read its layout.</p>
 	{/if}
 	{#if error}<p class="err" role="alert">{error}</p>{/if}
 </div>
@@ -97,7 +97,7 @@
 		gap: 10px;
 		min-height: 52px;
 		padding: 0 12px;
-		border-radius: var(--radius-chip, 11px);
+		border-radius: var(--r-m);
 		border: 1px solid var(--line);
 		background: var(--sheet, var(--surface));
 		text-align: left;

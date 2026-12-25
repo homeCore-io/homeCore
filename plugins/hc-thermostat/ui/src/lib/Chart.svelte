@@ -88,7 +88,7 @@
 	.chart {
 		position: relative;
 		border-radius: 10px;
-		background: color-mix(in srgb, var(--bg, #f3f0e8) 70%, var(--surface));
+		background: color-mix(in srgb, var(--bg, var(--surface-2)) 70%, var(--surface));
 		overflow: hidden;
 	}
 	.chart.small {
@@ -101,25 +101,25 @@
 		height: 100%;
 	}
 	.band {
-		fill: light-dark(rgba(31, 90, 133, 0.12), rgba(140, 196, 236, 0.14));
+		fill: color-mix(in srgb, var(--state-info) 13%, transparent);
 	}
 	.run {
-		fill: light-dark(rgba(31, 90, 133, 0.18), rgba(140, 196, 236, 0.2));
+		fill: color-mix(in srgb, var(--state-info) 19%, transparent);
 	}
 	.heat .band {
-		fill: light-dark(rgba(181, 83, 12, 0.1), rgba(240, 164, 107, 0.14));
+		fill: color-mix(in srgb, var(--state-on) 12%, transparent);
 	}
 	.heat .run {
-		fill: light-dark(rgba(181, 83, 12, 0.16), rgba(240, 164, 107, 0.2));
+		fill: color-mix(in srgb, var(--state-on) 18%, transparent);
 	}
 	.heat .target {
-		stroke: light-dark(#a3470a, #f0a46b);
+		stroke: var(--state-on-ink);
 	}
 	.heat .tr {
-		color: light-dark(#a3470a, #f0a46b);
+		color: var(--state-on-ink);
 	}
 	.target {
-		stroke: light-dark(#1f5a85, #8cc4ec);
+		stroke: var(--state-info-ink);
 		stroke-width: 2;
 		stroke-dasharray: 8 6;
 		vector-effect: non-scaling-stroke;
@@ -138,7 +138,7 @@
 	}
 	.tr {
 		right: 8px;
-		color: light-dark(#1f5a85, #8cc4ec);
+		color: var(--state-info-ink);
 	}
 	.tl {
 		left: 8px;

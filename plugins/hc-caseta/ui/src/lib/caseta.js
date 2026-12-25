@@ -13,7 +13,7 @@ export const worksAs = (kind) =>
 		pico: 'Pico remote'
 	})[kind] ??
 	kind ??
-	'—';
+	'Not set';
 
 /** A light's state now, in a word or two. */
 export function nowWords(d) {
@@ -21,9 +21,9 @@ export function nowWords(d) {
 	if (d.available === false) return 'Offline';
 	const a = d.attributes ?? {};
 	if (typeof a.position === 'number')
-		return a.position > 0 ? `${Math.round(a.position)} % open` : 'Closed';
-	if (a.on !== true) return a.on === false ? 'Off' : '—';
-	if (typeof a.brightness_pct === 'number') return `On · ${Math.round(a.brightness_pct)} %`;
+		return a.position > 0 ? `${Math.round(a.position)}% open` : 'Closed';
+	if (a.on !== true) return a.on === false ? 'Off' : 'Not known';
+	if (typeof a.brightness_pct === 'number') return `On · ${Math.round(a.brightness_pct)}%`;
 	if (typeof a.speed === 'string' && a.speed !== 'off') return `On · ${a.speed}`;
 	return 'On';
 }

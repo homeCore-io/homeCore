@@ -37,7 +37,7 @@ export const volumeOf = (d) => num(attrs(d).volume) ?? 0;
 export const groupVolumeOf = (d) => num(attrs(d).group_volume);
 
 /** What it plays, in two lines: the title, then who and how it is. */
-export function nowLines(d, { empty = 'Pick a favourite' } = {}) {
+export function nowLines(d, { empty = 'Pick a favorite' } = {}) {
 	const a = attrs(d);
 	if (!hasMusic(d)) return { title: 'Nothing playing', sub: empty, nothing: true };
 	const how = playbackWord(d);

@@ -51,7 +51,7 @@ describe('the page', () => {
 		expect(worksAs('dimmer')).toBe('Dimmer');
 		expect(nowWords({ available: true, attributes: { on: true } })).toBe('On');
 		expect(nowWords({ available: true, attributes: { on: true, brightness_pct: 40 } })).toBe(
-			'On · 40 %'
+			'On · 40%'
 		);
 		expect(nowWords({ available: false, attributes: { on: true } })).toBe('Offline');
 	});

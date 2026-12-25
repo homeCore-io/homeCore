@@ -95,9 +95,9 @@
 </script>
 
 <div class="step">
-	{#if said}<p class="said">{said}</p>{/if}
+	{#if said}<div class="hc-notice"><span class="hc-notice-text">{said}</span></div>{/if}
 
-	<span class="seg" role="group" aria-label="What to do">
+	<span class="hc-seg" role="group" aria-label="What to do">
 		<button class:on={kind === 'press'} aria-pressed={kind === 'press'} onclick={() => mode('press')}>Press a button</button>
 		<button class:on={kind === 'led'} aria-pressed={kind === 'led'} onclick={() => mode('led')} disabled={!lit.length && !buttons.some((b) => hasLed(b.number))}
 			>Set a light</button
@@ -109,7 +109,7 @@
 			><span class="hc-label">Keypad</span>
 			<select value={ids[0]} onchange={(e) => pickPad(e.currentTarget.value)}>
 				{#each pads as d (d.device_id)}
-					<option value={d.device_id}>{hc.devices.label(d)}{d.room ? ` — ${d.room}` : ''}</option>
+					<option value={d.device_id}>{hc.devices.label(d)}{d.room ? ` (${d.room})` : ''}</option>
 				{/each}
 			</select></label
 		>
@@ -120,10 +120,10 @@
 		<div class="side">
 			<span class="hc-quiet">Pick the button on the keypad.</span>
 			{#if kind === 'led'}
-				<span class="sub">Set its light to</span>
-				<div class="choices" role="radiogroup" aria-label="Its light">
+				<span class="hc-eyebrow">Set its light to</span>
+				<div class="hc-seg" role="radiogroup" aria-label="Its light">
 					{#each LED_STATES as c (c.value)}
-						<button class="choice" class:on={ledState === c.value} role="radio" aria-checked={ledState === c.value} onclick={() => set(ids, stateOf('led', button, c.value))}
+						<button role="radio" aria-checked={ledState === c.value} onclick={() => set(ids, stateOf('led', button, c.value))}
 							>{c.name}</button
 						>
 					{/each}
@@ -144,46 +144,15 @@
 		flex-direction: column;
 		gap: 16px;
 	}
+	.hc-seg {
+		align-self: flex-start;
+	}
 	.step > * {
 		max-width: 560px;
 	}
-	.said {
-		margin: 0;
-		padding: 12px 14px;
-		border-radius: 12px;
-		background: var(--lit-bg);
-		color: var(--lit-ink, var(--ink));
-		font-size: 16px;
-		font-weight: 600;
-	}
-	.seg {
-		display: flex;
-		gap: 6px;
-		padding: 4px;
-		border-radius: 12px;
-		background: var(--nav-on, var(--line));
-	}
-	.seg button {
-		flex: 1;
-		min-height: 40px;
-		border: none;
-		background: none;
-		border-radius: 9px;
-		font-weight: 600;
-		color: var(--ink-muted);
-	}
-	.seg button.on {
-		background: var(--surface);
-		color: var(--ink);
-		box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
-	}
-	.seg button:disabled {
-		opacity: 0.5;
-		cursor: default;
-	}
 	.hc-field select {
 		min-height: 44px;
-		border-radius: var(--radius-chip, 11px);
+		border-radius: var(--r-m);
 		padding: 0 12px;
 	}
 	.hc-field .hc-label {
@@ -202,27 +171,6 @@
 		gap: 10px;
 		min-width: 0;
 	}
-	.sub {
-		font-size: 13px;
-		font-weight: 600;
-	}
-	.choices {
-		display: grid;
-		grid-template-columns: repeat(2, minmax(0, 1fr));
-		gap: 6px;
-	}
-	.choice {
-		min-height: 40px;
-		border-radius: var(--radius-chip, 11px);
-		border: 1px solid var(--line);
-		background: var(--surface);
-		font-size: 14px;
-	}
-	.choice.on {
-		background: color-mix(in srgb, var(--track-on) 10%, var(--surface));
-		border-color: color-mix(in srgb, var(--track-on) 60%, var(--surface));
-		font-weight: 600;
-	}
 	.stored {
 		display: flex;
 		flex-direction: column;
@@ -236,7 +184,7 @@
 		font-size: 13px;
 		padding: 10px 12px;
 		border-radius: 10px;
-		background: color-mix(in srgb, var(--bg, #f3f0e8) 80%, var(--surface));
+		background: color-mix(in srgb, var(--bg) 80%, var(--surface));
 		white-space: pre-wrap;
 		overflow-wrap: anywhere;
 	}

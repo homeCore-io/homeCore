@@ -119,7 +119,7 @@
 	const GUARDS = [0, 60, 120, 180, 300, 600];
 	const SWINGS = [0.5, 1, 1.5, 2, 3];
 	const LONGEST = [3600, 7200, 14400, 21600, 28800];
-	const about = (s) => (s.temperature === undefined ? '—' : tempText(s.temperature, units));
+	const about = (s) => (s.temperature === undefined ? 'no reading yet' : tempText(s.temperature, units));
 </script>
 
 <div class="add">
@@ -159,14 +159,14 @@
 					aria-checked={plug === p.id}
 					disabled={!!p.usedBy}
 					onclick={() => (plug = p.id)}
-					><b>{p.name}</b><span class="hc-quiet small"
+					><b>{p.name}</b><span class="hc-small"
 						>{[p.room, p.usedBy ? `runs “${p.usedBy}”` : ''].filter(Boolean).join(' · ') ||
 							'Not in a room'}</span
 					></button
 				>
 			{/each}
 		</div>
-		<span class="hc-quiet small"
+		<span class="hc-small"
 			>Plugs and switches only. Lights, locks and other thermostats are left out. One already run by
 			a thermostat is marked.</span
 		>
@@ -181,9 +181,9 @@
 			{#each sens as s (s.id)}
 				<label class="pick">
 					<input type="checkbox" value={s.id} bind:group={sensors} />
-					<span class="grow">{s.name}<span class="hc-quiet small"> {s.room}</span></span>
+					<span class="grow">{s.name}<span class="hc-small"> {s.room}</span></span>
 					<b class="hc-num">{about(s)}</b>
-					{#if s.at}<span class="hc-quiet small when">{ago(s.at)}</span>{/if}
+					{#if s.at}<span class="hc-small when">{ago(s.at)}</span>{/if}
 				</label>
 			{/each}
 		</div>
@@ -197,7 +197,7 @@
 				</select></label
 			>
 		{:else}
-			<span class="hc-quiet small"
+			<span class="hc-small"
 				>Pick more than one to use their average (or the warmest or coldest).</span
 			>
 		{/if}
@@ -221,7 +221,7 @@
 		</div>
 	</section>
 
-	<section class="box">
+	<section class="hc-panel box">
 		<span class="step">5 · Safety: set for {k.a}, change if you need</span>
 		<div class="safety">
 			<label
@@ -277,15 +277,15 @@
 		{/if}
 	</section>
 
-	{#if error}<p class="err" role="alert">{error}</p>{/if}
+	{#if error}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>{/if}
 	<footer>
 		<span class="sentence">{sentence}</span>
-		<button class="hc-pill big" onclick={() => onclose?.()}>Cancel</button>
-		<button class="hc-pill go big" disabled={!ready} onclick={add}
-			>{busy ? 'Adding…' : 'Add it'}</button
+		<button class="hc-btn large" onclick={() => onclose?.()}>Cancel</button>
+		<button class="hc-btn go large" disabled={!ready} onclick={add}
+			>{busy ? 'Adding' : 'Add it'}</button
 		>
 	</footer>
-	<span class="hc-quiet small">It's called “{name}”. Rename it from its panel like any device.</span
+	<span class="hc-small">It's called “{name}”. Rename it from its panel like any device.</span
 	>
 </div>
 
@@ -362,11 +362,10 @@
 	.opt .hc-quiet {
 		font-size: 13px;
 	}
-	.small,
-	.opt .small {
+	.opt .hc-small {
 		font-size: 12px;
 	}
-	section > .hc-quiet.small {
+	section > .hc-small {
 		font-size: 13px;
 	}
 	.sensors {
@@ -446,10 +445,7 @@
 		font-family: var(--font);
 	}
 	.box {
-		padding: 16px;
-		border-radius: 14px;
-		background: var(--surface);
-		border: 1px solid var(--card-line);
+		padding: var(--space-4);
 	}
 	.safety {
 		display: grid;
@@ -470,7 +466,7 @@
 	.heat-warn {
 		font-size: 13px;
 		font-weight: 600;
-		color: light-dark(#8a3a05, #f0b27a);
+		color: var(--state-bad-ink);
 	}
 	footer {
 		display: flex;
@@ -481,13 +477,6 @@
 	.sentence {
 		flex: 1 1 300px;
 		font-size: 15px;
-	}
-	.big {
-		min-height: 44px;
-	}
-	.err {
-		margin: 0;
-		color: var(--alert);
 	}
 	@container (max-width: 560px) {
 		.kinds,

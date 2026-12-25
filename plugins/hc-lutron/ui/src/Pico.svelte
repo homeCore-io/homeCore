@@ -76,15 +76,15 @@
 
 			{#if hc.me.can('automations:read')}
 				<div class="col">
-					<span class="sub">What its buttons do</span>
+					<span class="hc-eyebrow">What its buttons do</span>
 					<div class="list">
 						{#each uses as u (u.name)}
 							<div class="row">
 								<span>{u.name}</span>
 								<span class="does">
-									{#each u.rules as r (r.id)}<button class="link" onclick={() => open(r.id)}>{r.name} ›</button>{/each}
+									{#each u.rules as r (r.id)}<button class="link" onclick={() => open(r.id)}>{r.name}</button>{/each}
 									{#if !u.rules.length}
-										{#if canWrite}<button class="link" onclick={() => hc.ui.navigate('/settings/automations/new')}>+ Make one</button
+										{#if canWrite}<button class="link" onclick={() => hc.ui.navigate('/settings/automations/new')}>Make one</button
 											>{:else}<span class="hc-quiet">Nothing yet</span>{/if}
 									{/if}
 								</span>
@@ -126,7 +126,7 @@
 		width: 84px;
 		padding: 16px 10px;
 		border-radius: 42px;
-		background: color-mix(in srgb, var(--bg, #f3f0e8) 60%, var(--surface));
+		background: color-mix(in srgb, var(--bg) 60%, var(--surface));
 		border: 1px solid var(--line);
 		display: flex;
 		flex-direction: column;
@@ -159,14 +159,10 @@
 		flex-direction: column;
 		gap: 6px;
 	}
-	.sub {
-		font-size: 13px;
-		font-weight: 600;
-	}
 	.list {
 		display: flex;
 		flex-direction: column;
-		border: 1px solid var(--card-line);
+		border: 1px solid var(--line);
 		border-radius: 12px;
 		overflow: hidden;
 		font-size: 14px;
@@ -179,10 +175,10 @@
 		font-size: 14px;
 	}
 	.list .row + .row {
-		border-top: 1px solid var(--card-line);
+		border-top: 1px solid var(--line);
 	}
 	.box {
-		border: 1px solid var(--card-line);
+		border: 1px solid var(--line);
 		border-radius: 12px;
 	}
 	.box .hc-quiet {

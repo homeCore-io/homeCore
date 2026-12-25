@@ -5,9 +5,9 @@
 	}}
 />
 
-<!-- A speaker's panel: what it plays — a track with its progress, or a radio
-     station, live — the transport, mute and volume (and the group's), then
-     its favourites, its group and its sound. The app draws the speaker's
+<!-- A speaker's panel: what it plays (a track with its progress, or a radio
+     station, live), the transport, mute and volume (and the group's), then
+     its favorites, its group and its sound. The app draws the speaker's
      name above. -->
 <script>
 	import Art from './lib/Art.svelte';
@@ -64,16 +64,16 @@
 	const input = $derived(gone ? '' : inputOf(dev));
 	const sub = $derived(
 		gone
-			? 'It isn’t answering — it may be unplugged or off the network.'
+			? 'It isn’t answering. It may be unplugged or off the network.'
 			: input
 			? 'Input'
 			: !music
 			? favs.length
-				? 'Pick a favourite below'
+				? 'Pick a favorite below'
 				: ''
 			: radio
 				? favNamed
-					? 'Radio station — a favourite'
+					? 'Radio station, a favorite'
 					: 'Radio station'
 				: [a.media_artist, a.media_album].filter(Boolean).join(' · ')
 	);
@@ -149,7 +149,7 @@
 	let tab = $state('fav');
 	// Playlists get their own tab when the household has any.
 	const TABS = $derived([
-		['fav', 'Favourites'],
+		['fav', 'Favorites'],
 		...(lists.length ? [['list', 'Playlists']] : []),
 		['group', 'Group'],
 		['sound', 'Sound']
@@ -187,11 +187,11 @@
 		<div class="now">
 			<Art src={art(dev)} size={120} radius={12} label={a.media_title ?? ''} />
 			<div class="words">
-				{#if kind}<span class="kind">{kind}</span>{/if}
+				{#if kind}<span class="hc-eyebrow">{kind}</span>{/if}
 				<span class="title">{gone ? 'Offline' : input || (music ? a.media_title : 'Nothing playing')}</span>
-				{#if sub}<span class="hc-quiet sub">{sub}</span>{/if}
-				{#if grouped}<span class="hc-quiet sub">Playing together: {groupWords}</span>{/if}
-				{#if sleepMins}<span class="hc-quiet sub">{sleepWords(sleepMins)}</span>{/if}
+				{#if sub}<span class="hc-small">{sub}</span>{/if}
+				{#if grouped}<span class="hc-small">Playing together: {groupWords}</span>{/if}
+				{#if sleepMins}<span class="hc-small">{sleepWords(sleepMins)}</span>{/if}
 			</div>
 		</div>
 
@@ -201,22 +201,22 @@
 				<div class="times hc-num"><span>{clock(where.pos)}</span><span>{clock(where.dur)}</span></div>
 			</div>
 		{:else if radio}
-			<div class="live"><span class="dot"></span>Live — no track to skip</div>
+			<div class="hc-state media live">Live, no track to skip</div>
 		{/if}
 
 		<!-- Offline: nothing to press, as on its card. -->
 		{#if !gone}
 		<div class="transport">
-			<button class="round dim" class:active={a.shuffle === true} aria-label="Shuffle" aria-pressed={a.shuffle === true} disabled={!canRun || !track} onclick={() => send({ action: 'set_shuffle', shuffle: !a.shuffle })}
+			<button class="hc-btn icon round dim" class:active={a.shuffle === true} aria-label="Shuffle" aria-pressed={a.shuffle === true} disabled={!canRun || !track} onclick={() => send({ action: 'set_shuffle', shuffle: !a.shuffle })}
 				><Icon name="shuffle" /></button
 			>
-			<button class="round" aria-label="Previous" disabled={!canRun || !track} onclick={() => send({ action: 'previous' })}><Icon name="prev" /></button>
-			<button class="main" aria-label={isPlaying(dev) ? 'Pause' : 'Play'} disabled={!canRun || !music} onclick={toggle}
+			<button class="hc-btn icon round" aria-label="Previous" disabled={!canRun || !track} onclick={() => send({ action: 'previous' })}><Icon name="prev" /></button>
+			<button class="hc-btn icon main" class:playing={isPlaying(dev)} aria-label={isPlaying(dev) ? 'Pause' : 'Play'} disabled={!canRun || !music} onclick={toggle}
 				><Icon name={isPlaying(dev) ? 'pause' : 'play'} size={22} /></button
 			>
-			<button class="round" aria-label="Next" disabled={!canRun || !track} onclick={() => send({ action: 'next' })}><Icon name="next" /></button>
+			<button class="hc-btn icon round" aria-label="Next" disabled={!canRun || !track} onclick={() => send({ action: 'next' })}><Icon name="next" /></button>
 			<button
-				class="round dim"
+				class="hc-btn icon round dim"
 				class:active={a.repeat === 'all' || a.repeat === 'one'}
 				aria-label={`Repeat${a.repeat === 'one' ? ' one' : a.repeat === 'all' ? ' all' : ''}`}
 				disabled={!canRun || !track}
@@ -226,7 +226,7 @@
 		</div>
 
 		<div class="volume">
-			<button class="mute" class:on={a.muted === true} aria-label={a.muted ? 'Unmute' : 'Mute'} aria-pressed={a.muted === true} disabled={!canRun} onclick={() => send({ muted: !a.muted })}
+			<button class="hc-btn icon mute" class:on={a.muted === true} aria-label={a.muted ? 'Unmute' : 'Mute'} aria-pressed={a.muted === true} disabled={!canRun} onclick={() => send({ muted: !a.muted })}
 				><Icon name={a.muted ? 'muted' : 'volume'} /></button
 			>
 			<div class="sliders">
@@ -243,9 +243,9 @@
 		</div>
 		{/if}
 
-		<div class="seg" role="tablist" aria-label="More">
+		<div class="hc-tabs" role="tablist" aria-label="More">
 			{#each TABS as [id, name] (id)}
-				<button role="tab" class:on={tab === id} aria-selected={tab === id} onclick={() => (tab = id)}>{name}</button>
+				<button role="tab" class="hc-tab" class:on={tab === id} aria-selected={tab === id} onclick={() => (tab = id)}>{name}</button>
 			{/each}
 		</div>
 
@@ -254,35 +254,35 @@
 				<div class="favs">
 					{#each favs as f (f.title)}
 						<button class="fav" class:on={music && a.media_title === f.title} disabled={!canRun} onclick={() => send({ action: 'play_favorite', favorite: f.title })}>
-							<Art src={f.image} fill radius={8} label={f.title} />
-							<b>{f.title}</b>
+							<span class="ring"><Art src={f.image} fill radius={10} label={f.title} /></span>
+							<span class="fav-name">{f.title}</span>
 						</button>
 					{/each}
 				</div>
 			{:else}
-				<p class="hc-quiet">No favourites yet — add some in the Sonos app.</p>
+				<div class="hc-empty"><strong>No favorites yet</strong><span>Add some in the Sonos app.</span></div>
 			{/if}
 		{:else if tab === 'list'}
 			<div class="favs">
 				{#each lists as f (f.title)}
 					<button class="fav" class:on={music && a.media_title === f.title} disabled={!canRun} onclick={() => send({ action: 'play_playlist', playlist: f.title })}>
-						<Art src={f.image} fill radius={8} label={f.title} />
-						<b>{f.title}</b>
+						<span class="ring"><Art src={f.image} fill radius={10} label={f.title} /></span>
+						<span class="fav-name">{f.title}</span>
 					</button>
 				{/each}
 			</div>
 		{:else if tab === 'group'}
 			<div class="group">
-				<span class="hc-quiet lead">Play {label(dev)}'s music in these rooms too</span>
+				<span class="hc-small lead">Play {label(dev)}'s music in these rooms too</span>
 				{#each others as o (o.device_id)}
 					{@const inGroup = groupIds.includes(o.device_id)}
 					{@const said = answers[o.device_id]}
 					<label class="row">
 						<input type="checkbox" checked={inGroup} disabled={!canRun || busyId === o.device_id} onchange={() => tick(o)} />
 						<span class="name">{label(o)}</span>
-						{#if o.device_id === leaderId && inGroup}<span class="from">playing from</span>{/if}
-						<span class="hc-quiet what" class:bad={said === 'no_answer' || said === 'failed'}
-							>{busyId === o.device_id ? 'asking…' : said ? (RESULT_WORDS[said] ?? said) : nowOf(o)}</span
+						{#if o.device_id === leaderId && inGroup}<span class="hc-state tag media">Playing from</span>{/if}
+						<span class="hc-small what" class:bad={said === 'no_answer' || said === 'failed'}
+							>{busyId === o.device_id ? 'Asking' : said ? (RESULT_WORDS[said] ?? said) : nowOf(o)}</span
 						>
 					</label>
 				{/each}
@@ -292,20 +292,22 @@
 				<Volume label="Bass" min={-10} max={10} value={num(a.bass) ?? 0} disabled={!canRun} onset={(v) => send({ action: 'set_bass', bass: v })} />
 				<Volume label="Treble" min={-10} max={10} value={num(a.treble) ?? 0} disabled={!canRun} onset={(v) => send({ action: 'set_treble', treble: v })} />
 				<label class="loud">
-					<span>Loudness — fuller sound at low volume</span>
-					<input type="checkbox" checked={a.loudness === true} disabled={!canRun} onchange={(e) => send({ action: 'set_loudness', loudness: e.currentTarget.checked })} />
+					<span>Loudness<span class="hc-small">Fuller sound at low volume</span></span>
+					<input type="checkbox" role="switch" class="hc-switch" checked={a.loudness === true} disabled={!canRun} onchange={(e) => send({ action: 'set_loudness', loudness: e.currentTarget.checked })} />
 				</label>
 				{#if a.night_mode !== undefined}
 					<label class="loud">
-						<span>Night mode — quieter loud parts, clearer quiet ones</span>
-						<input type="checkbox" checked={a.night_mode === true} disabled={!canRun} onchange={(e) => send({ action: 'set_night_mode', night_mode: e.currentTarget.checked })} />
+						<span>Night mode<span class="hc-small">Quieter loud parts, clearer quiet ones</span></span>
+						<input type="checkbox" role="switch" class="hc-switch" checked={a.night_mode === true} disabled={!canRun} onchange={(e) => send({ action: 'set_night_mode', night_mode: e.currentTarget.checked })} />
 					</label>
 				{/if}
 				{#if a.speech_enhancement !== undefined}
 					<label class="loud">
-						<span>Speech enhancement — voices stand out</span>
+						<span>Speech enhancement<span class="hc-small">Voices stand out</span></span>
 						<input
 							type="checkbox"
+							role="switch"
+							class="hc-switch"
 							checked={a.speech_enhancement === true}
 							disabled={!canRun}
 							onchange={(e) => send({ action: 'set_speech_enhancement', speech_enhancement: e.currentTarget.checked })}
@@ -313,13 +315,13 @@
 					</label>
 				{/if}
 				<label class="loud">
-					<span>Crossfade between tracks{grouped ? ' — for the group' : ''}</span>
-					<input type="checkbox" checked={a.crossfade === true} disabled={!canRun} onchange={(e) => send({ action: 'set_crossfade', crossfade: e.currentTarget.checked })} />
+					<span>Crossfade between tracks{#if grouped}<span class="hc-small">For the group</span>{/if}</span>
+					<input type="checkbox" role="switch" class="hc-switch" checked={a.crossfade === true} disabled={!canRun} onchange={(e) => send({ action: 'set_crossfade', crossfade: e.currentTarget.checked })} />
 				</label>
 				<label class="loud">
-					<span>Sleep timer{sleepMins ? ` — ${sleepWords(sleepMins).toLowerCase()}` : ''}</span>
+					<span>Sleep timer{#if sleepMins}<span class="hc-small">{sleepWords(sleepMins)}</span>{/if}</span>
 					<select
-						class="pick"
+						class="hc-select pick"
 						disabled={!canRun}
 						value={sleepMins ? 'on' : '0'}
 						onchange={(e) => {
@@ -334,9 +336,9 @@
 				{#if inputs.length}
 					<div class="loud">
 						<span>Play from</span>
-						<span class="hc-row">
+						<span class="hc-toolbar">
 							{#each inputs as src (src)}
-								<button class="hc-pill" class:go={a.source === src} aria-pressed={a.source === src} disabled={!canRun || a.source === src} onclick={() => send({ action: 'select_source', source: src })}
+								<button class="hc-chip" class:on={a.source === src} aria-pressed={a.source === src} disabled={!canRun || a.source === src} onclick={() => send({ action: 'select_source', source: src })}
 									>{src}</button
 								>
 							{/each}
@@ -346,7 +348,7 @@
 			</div>
 		{/if}
 
-		{#if error}<p class="err" role="alert">{error}</p>{/if}
+		{#if error}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>{/if}
 	</div>
 {/if}
 
@@ -354,14 +356,14 @@
 	.panel {
 		display: flex;
 		flex-direction: column;
-		gap: 16px;
+		gap: var(--space-4);
 	}
 	.panel.off {
 		opacity: 0.6;
 	}
 	.now {
 		display: flex;
-		gap: 16px;
+		gap: var(--space-4);
 		align-items: center;
 	}
 	.words {
@@ -370,24 +372,15 @@
 		gap: 3px;
 		min-width: 0;
 	}
-	.kind {
-		font-size: 12px;
-		letter-spacing: 0.04em;
-		text-transform: uppercase;
-		color: var(--ink-muted);
-	}
 	.title {
 		font-size: 20px;
 		font-weight: 600;
 		line-height: 1.25;
 	}
-	.sub {
-		font-size: 14px;
-	}
 	.progress {
 		display: flex;
 		flex-direction: column;
-		gap: 4px;
+		gap: var(--space-1);
 	}
 	.bar {
 		display: block;
@@ -398,62 +391,45 @@
 		border-radius: 3px;
 		background: color-mix(in srgb, var(--track-off) 45%, var(--surface));
 		overflow: hidden;
+		cursor: pointer;
 	}
 	.bar:disabled {
 		cursor: default;
 	}
+	/* What has played is media's purple; amber stays for the action. */
 	.fill {
 		display: block;
 		height: 100%;
-		background: var(--accent);
+		background: var(--state-media);
 	}
 	.times {
 		display: flex;
 		justify-content: space-between;
-		font-size: 12px;
+		font-size: var(--text-small);
 		color: var(--ink-muted);
 	}
 	.live {
-		display: flex;
-		align-items: center;
-		gap: 8px;
-		font-size: 13px;
-		color: var(--ink-muted);
-	}
-	.live .dot {
-		width: 8px;
-		height: 8px;
-		border-radius: 50%;
-		background: #c0392b;
+		align-self: flex-start;
 	}
 	.transport {
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		gap: 14px;
+		gap: var(--space-3);
 	}
 	.round {
 		position: relative;
 		width: 44px;
 		height: 44px;
-		border-radius: 50%;
-		border: 1px solid var(--line);
-		background: var(--surface);
-		color: var(--ink);
-		display: flex;
-		align-items: center;
-		justify-content: center;
+		border-radius: 999px;
 	}
 	.round.dim {
 		color: var(--ink-muted);
 	}
 	.round.active {
-		color: var(--accent);
-		border-color: color-mix(in srgb, var(--accent) 50%, var(--surface));
-	}
-	.round:disabled {
-		color: color-mix(in srgb, var(--ink-muted) 45%, var(--surface));
-		cursor: default;
+		color: var(--state-media-ink);
+		border-color: var(--state-media);
+		background: var(--state-media-bg);
 	}
 	.one {
 		position: absolute;
@@ -465,107 +441,84 @@
 	.main {
 		width: 60px;
 		height: 60px;
-		border-radius: 50%;
-		border: none;
-		background: var(--accent);
-		color: var(--accent-ink);
-		display: flex;
-		align-items: center;
-		justify-content: center;
+		border-radius: 999px;
 	}
-	.main:disabled {
-		opacity: 0.45;
-		cursor: default;
+	.main.playing:not(:disabled) {
+		background: var(--state-media);
+		border-color: var(--state-media);
+		color: var(--bg);
 	}
 	.volume {
 		display: flex;
 		align-items: flex-start;
-		gap: 10px;
+		gap: var(--space-3);
 	}
 	.sliders {
 		flex: 1;
 		display: flex;
 		flex-direction: column;
-		gap: 8px;
+		gap: var(--space-2);
 		min-width: 0;
-		padding-top: 12px;
+		padding-top: var(--space-3);
 	}
 	.mute {
 		flex: none;
 		width: 44px;
 		height: 44px;
-		border-radius: var(--radius-chip, 11px);
-		border: 1px solid var(--line);
-		background: var(--surface);
 		color: var(--ink-muted);
-		display: flex;
-		align-items: center;
-		justify-content: center;
 	}
 	.mute.on {
-		color: var(--alert);
+		color: var(--state-bad-ink);
 		border-color: var(--alert-line, var(--line));
-	}
-	.seg {
-		display: flex;
-		gap: 6px;
-		padding: 4px;
-		border-radius: 12px;
-		background: var(--nav-on, var(--line));
-	}
-	.seg button {
-		flex: 1;
-		min-height: 40px;
-		border: none;
-		background: none;
-		border-radius: 9px;
-		font-weight: 600;
-		color: var(--ink-muted);
-	}
-	.seg button.on {
-		background: var(--surface);
-		color: var(--ink);
-		box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 	}
 	.favs {
 		display: grid;
-		grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
-		gap: 8px;
+		grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+		gap: var(--space-3);
 	}
 	.fav {
 		display: flex;
 		flex-direction: column;
-		gap: 6px;
-		padding: 8px;
-		border-radius: 12px;
-		border: 1px solid var(--card-line);
-		background: var(--surface);
+		gap: var(--space-2);
+		padding: 0;
+		border: none;
+		background: none;
+		color: inherit;
+		font: inherit;
 		text-align: left;
 		min-width: 0;
+		cursor: pointer;
 	}
-	.fav.on {
-		border: 2px solid var(--accent);
-		padding: 7px;
+	.fav:disabled {
+		cursor: default;
 	}
-	.fav b {
-		font-size: 13px;
+	.ring {
+		display: block;
+		border-radius: 10px;
+	}
+	/* What plays now is ringed in ink. */
+	.fav.on .ring {
+		outline: 2px solid var(--ink);
+		outline-offset: 2px;
+	}
+	.fav-name {
+		font-size: var(--text-small);
+		line-height: 18px;
 		font-weight: 600;
+		overflow-wrap: anywhere;
 	}
 	.group {
 		display: flex;
 		flex-direction: column;
-		gap: 4px;
-	}
-	.group .lead {
-		font-size: 13px;
+		gap: var(--space-1);
 	}
 	.row {
 		display: flex;
 		align-items: center;
-		gap: 10px;
+		gap: var(--space-3);
 		min-height: 44px;
-		padding: 0 4px;
-		font-size: 15px;
+		padding: 0 var(--space-1);
+		font-size: var(--text-row);
 	}
 	.row input {
 		width: 18px;
@@ -576,69 +529,49 @@
 		flex: 1;
 	}
 	.what {
-		font-size: 13px;
 		text-align: right;
 	}
 	.what.bad {
-		color: var(--alert);
+		color: var(--state-bad-ink);
 		font-weight: 600;
-	}
-	.from {
-		font-size: 12px;
-		font-weight: 600;
-		color: var(--lit-ink, var(--accent));
-		background: color-mix(in srgb, var(--lit-bg) 45%, var(--surface));
-		border: 1px solid color-mix(in srgb, var(--track-on) 55%, var(--surface));
-		padding: 2px 8px;
-		border-radius: 9px;
 	}
 	.sound {
 		display: flex;
 		flex-direction: column;
-		gap: 12px;
+		gap: var(--space-3);
 	}
 	.sound :global(.label) {
 		width: 56px;
-		font-size: 14px;
+		font-size: var(--text-body);
 		color: var(--ink);
 	}
 	.loud {
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		gap: 10px;
+		gap: var(--space-3);
 		min-height: 44px;
-		font-size: 14px;
+		font-size: var(--text-body);
 	}
-	.loud input {
-		flex: none;
-		width: 18px;
-		height: 18px;
-		accent-color: var(--accent);
+	.loud > span:first-child {
+		min-width: 0;
+		font-weight: 600;
+	}
+	.loud .hc-small {
+		display: block;
+		font-weight: 500;
 	}
 	.loud .pick {
 		flex: none;
+		width: auto;
 		min-width: 120px;
-		height: 36px;
-		padding: 0 8px;
-		border: 1px solid var(--line);
-		border-radius: var(--radius-chip, 9px);
-		background: var(--surface);
-		color: var(--ink);
-		font: inherit;
-		font-size: 14px;
-	}
-	.err {
-		margin: 0;
-		color: var(--alert);
-		font-size: 14px;
 	}
 	@media (max-width: 420px) {
 		.now {
-			gap: 12px;
+			gap: var(--space-3);
 		}
 		.transport {
-			gap: 8px;
+			gap: var(--space-2);
 		}
 	}
 </style>
