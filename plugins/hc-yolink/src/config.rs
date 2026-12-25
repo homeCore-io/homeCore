@@ -43,10 +43,12 @@ pub fn config_descriptor() -> serde_json::Value {
         )
         .section(
             Section::new("cloud", "YoLink cloud account")
-                .visible_when(Cond::eq("yolink.mode", "cloud"))
                 .help(
                     "From the YoLink app: Account → Advanced Settings → Personal \
-                     Access Credentials.",
+                     Access Credentials. With a local hub this is optional: fill \
+                     it in and device names and models come from your YoLink \
+                     account. The hub's own list has no models and misses a \
+                     rename made in the app.",
                 )
                 .field(
                     Field::text("yolink.cloud.uaid")
@@ -61,17 +63,20 @@ pub fn config_descriptor() -> serde_json::Value {
                 )
                 .field(
                     Field::url("yolink.cloud.api_url")
+                        .visible_when(Cond::eq("yolink.mode", "cloud"))
                         .label("API URL")
                         .default("https://api.yosmart.com")
                         .help("Only change this if YoLink moves their endpoint."),
                 )
                 .field(
                     Field::host("yolink.cloud.mqtt_host")
+                        .visible_when(Cond::eq("yolink.mode", "cloud"))
                         .label("MQTT host")
                         .default("mqtt.api.yosmart.com"),
                 )
                 .field(
                     Field::port("yolink.cloud.mqtt_port")
+                        .visible_when(Cond::eq("yolink.mode", "cloud"))
                         .label("MQTT port")
                         .default(8003),
                 ),
