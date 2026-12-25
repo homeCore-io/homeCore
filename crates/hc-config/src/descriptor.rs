@@ -556,7 +556,7 @@ fn plugin_runtimes() -> Section {
 }
 
 fn lifecycle() -> Section {
-    Section::new("lifecycle", "Startup & shutdown")
+    Section::new("lifecycle", "Startup and shutdown")
         .field(
             Field::duration("startup.plugin_ready_delay_secs")
                 .label("Plugin ready delay")
@@ -616,7 +616,7 @@ fn logging() -> Section {
 }
 
 fn logging_stderr() -> Section {
-    Section::new("logging.stderr", "Logging — console")
+    Section::new("logging.stderr", "Logging: console")
         .field(Field::toggle("logging.stderr.enabled").label("Enabled"))
         .field(format_field("logging.stderr.format"))
         .field(
@@ -627,7 +627,7 @@ fn logging_stderr() -> Section {
 }
 
 fn logging_file() -> Section {
-    Section::new("logging.file", "Logging — file")
+    Section::new("logging.file", "Logging: file")
         .field(Field::toggle("logging.file.enabled").label("Enabled"))
         .field(
             Field::text("logging.file.dir")
@@ -662,7 +662,7 @@ fn logging_file() -> Section {
 }
 
 fn logging_rules_file() -> Section {
-    Section::new("logging.rules_file", "Logging — rules file")
+    Section::new("logging.rules_file", "Logging: rules file")
         .help("A separate file carrying only rule-engine lines, so automations are readable on their own.")
         .field(Field::toggle("logging.rules_file.enabled").label("Enabled"))
         .field(
@@ -692,7 +692,7 @@ fn logging_rules_file() -> Section {
 }
 
 fn logging_syslog() -> Section {
-    Section::new("logging.syslog", "Logging — syslog")
+    Section::new("logging.syslog", "Logging: syslog")
         .field(Field::toggle("logging.syslog.enabled").label("Enabled"))
         .field(
             Field::host("logging.syslog.host")
@@ -741,7 +741,7 @@ fn logging_syslog() -> Section {
 }
 
 fn logging_stream() -> Section {
-    Section::new("logging.stream", "Logging — live stream")
+    Section::new("logging.stream", "Logging: live stream")
         .help("The feed behind Administration → Logs.")
         .field(Field::toggle("logging.stream.enabled").label("Enabled"))
         .field(
