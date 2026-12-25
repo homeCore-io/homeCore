@@ -568,7 +568,7 @@ fn capabilities_manifest() -> plugin_sdk_rs::types::Capabilities {
             },
             Action {
                 id: "refresh_favourites".into(),
-                label: "Refresh favourites and playlists".into(),
+                label: "Refresh favorites and playlists".into(),
                 description: Some(
                     "Read the household's Sonos favourites and playlists again now, \
                      instead of at the next five-minute read. Use it after adding \

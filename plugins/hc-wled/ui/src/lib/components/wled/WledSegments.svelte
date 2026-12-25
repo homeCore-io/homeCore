@@ -131,7 +131,7 @@
 	const width = (s: Segment) => `${Math.max(2, ((s.stop - s.start) / Math.max(1, leds)) * 100)}%`;
 	const left = (s: Segment) => `${(s.start / Math.max(1, leds)) * 100}%`;
 	const BLEND = [
-		'Top — covers what’s under it',
+		'Top: covers what’s under it',
 		'Add',
 		'Subtract',
 		'Difference',
@@ -199,7 +199,7 @@
 		<div class="ends num"><span>0</span><span>{leds}</span></div>
 		<p class="quiet small">Drag a boundary to move it; gaps between segments stay dark.</p>
 		<div class="row-buttons">
-			<button class="pill" disabled={disabled || segs.length >= max} onclick={addAfter}
+			<button class="hc-btn small" disabled={disabled || segs.length >= max} onclick={addAfter}
 				>Add a segment</button
 			>
 		</div>
@@ -330,7 +330,7 @@
 			</label>
 			<div class="row-buttons">
 				{#if s.id !== device.attributes.main_segment}
-					<button class="pill" {disabled} onclick={() => commands.send(id, { main_segment: s.id })}
+					<button class="hc-btn small" {disabled} onclick={() => commands.send(id, { main_segment: s.id })}
 						>Make it the main segment</button
 					>
 				{/if}
@@ -344,13 +344,13 @@
 						min={s.start + 1}
 						max={s.stop - 1}
 					/>
-					<button class="pill" disabled={disabled || segs.length >= max || !splitAt}>Split</button>
+					<button class="hc-btn small" disabled={disabled || segs.length >= max || !splitAt}>Split</button>
 				</form>
 				{#if segs.some((x) => x.start === s.stop)}
-					<button class="pill" {disabled} onclick={() => mergeNext(s)}>Merge with the next</button>
+					<button class="hc-btn small" {disabled} onclick={() => mergeNext(s)}>Merge with the next</button>
 				{/if}
 				{#if segs.length > 1}
-					<button class="pill danger" {disabled} onclick={() => remove(s)}>Delete segment</button>
+					<button class="hc-btn small danger" {disabled} onclick={() => remove(s)}>Delete segment</button>
 				{/if}
 			</div>
 		</section>
@@ -574,20 +574,6 @@
 	}
 	.inline .n {
 		width: 90px;
-	}
-	.pill {
-		font: inherit;
-		font-size: 14px;
-		min-height: 40px;
-		padding: 0 14px;
-		border-radius: var(--radius-chip);
-		border: 1px solid var(--line);
-		background: var(--surface);
-		color: var(--ink);
-	}
-	.pill.danger {
-		color: var(--alert);
-		border-color: var(--alert-line);
 	}
 	button:disabled {
 		opacity: 0.55;

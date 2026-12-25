@@ -140,11 +140,11 @@
 </script>
 
 <div class="step">
-	{#if said}<p class="said">{said}</p>{/if}
+	{#if said}<div class="hc-notice"><span class="hc-notice-text">{said}</span></div>{/if}
 
-	<span class="seg" role="group" aria-label="What to do">
+	<span class="hc-seg" role="group" aria-label="What to do">
 		{#each MODES as [k, name] (k)}
-			<button class:on={kind === k} aria-pressed={kind === k} onclick={() => mode(k)}>{name}</button
+			<button aria-pressed={kind === k} onclick={() => mode(k)}>{name}</button
 			>
 		{/each}
 	</span>
@@ -162,7 +162,7 @@
 
 	{#if kind === 'app'}
 		<div class="part">
-			<span class="sub">Channel</span>
+			<span class="hc-eyebrow">Channel</span>
 			{#if all}
 				<label class="hc-field find"
 					><span class="hc-label">Find a channel</span>
@@ -185,8 +185,8 @@
 						</button>
 					{/each}
 				</div>
-				<button class="link" onclick={() => ((all = !all), (q = ''))}
-					>{all ? 'Most used ›' : `All ${apps.length} channels ›`}</button
+				<button class="hc-btn quiet small more" onclick={() => ((all = !all), (q = ''))}
+					>{all ? 'Most used' : `All ${apps.length} channels`}</button
 				>
 			{:else}
 				<p class="hc-quiet">This Roku's channels are read the next time it answers.</p>
@@ -209,11 +209,11 @@
 			</p>
 		{/if}
 	{:else if kind === 'power'}
-		<span class="seg" role="group" aria-label="Power">
-			<button class:on={opts.on} aria-pressed={opts.on} onclick={() => change({ on: true })}
+		<span class="hc-seg" role="group" aria-label="Power">
+			<button aria-pressed={!!opts.on} onclick={() => change({ on: true })}
 				>Turn on</button
 			>
-			<button class:on={!opts.on} aria-pressed={!opts.on} onclick={() => change({ on: false })}
+			<button aria-pressed={!opts.on} onclick={() => change({ on: false })}
 				>Turn off</button
 			>
 		</span>
@@ -253,37 +253,6 @@
 	.step > * {
 		max-width: 560px;
 	}
-	.said {
-		margin: 0;
-		padding: 12px 14px;
-		border-radius: 12px;
-		background: var(--lit-bg);
-		color: var(--lit-ink, var(--ink));
-		font-size: 16px;
-		font-weight: 600;
-	}
-	.seg {
-		display: grid;
-		grid-template-columns: repeat(2, minmax(0, 1fr));
-		gap: 6px;
-		padding: 4px;
-		border-radius: 12px;
-		background: var(--nav-on, var(--line));
-	}
-	.seg button {
-		min-height: 40px;
-		border: none;
-		background: none;
-		border-radius: 9px;
-		font-weight: 600;
-		font-size: 14px;
-		color: var(--ink-muted);
-	}
-	.seg button.on {
-		background: var(--surface);
-		color: var(--ink);
-		box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
-	}
 	.hc-field select,
 	.hc-field input {
 		min-height: 44px;
@@ -291,8 +260,7 @@
 		padding: 0 12px;
 		box-sizing: border-box;
 	}
-	.hc-field .hc-label,
-	.sub {
+	.hc-field .hc-label {
 		font-size: 13px;
 		font-weight: 600;
 		color: var(--ink);
@@ -337,15 +305,6 @@
 		color: var(--ink);
 		font-weight: 600;
 	}
-	.link {
-		align-self: flex-start;
-		border: none;
-		background: none;
-		padding: 0;
-		color: var(--accent);
-		font-weight: 600;
-		font-size: 13px;
-	}
 	.keyrow {
 		display: flex;
 		gap: 10px;
@@ -369,11 +328,18 @@
 		font-size: 13px;
 		padding: 10px 12px;
 		border-radius: 10px;
-		background: color-mix(in srgb, var(--bg, #f3f0e8) 80%, var(--surface));
+		background: var(--surface-2);
 		white-space: pre-wrap;
 		overflow-wrap: anywhere;
 	}
 	p {
 		margin: 0;
+	}
+	.hc-seg {
+		flex-wrap: wrap;
+		align-self: flex-start;
+	}
+	.more {
+		align-self: flex-start;
 	}
 </style>

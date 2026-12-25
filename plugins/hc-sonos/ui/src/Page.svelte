@@ -604,6 +604,6 @@
 	}
 	/* The summary keeps a readable width; the buttons wrap under it on a phone. */
 	.sum {
-		flex-basis: 220px;
+		min-width: min(100%, 220px);
 	}
 </style>

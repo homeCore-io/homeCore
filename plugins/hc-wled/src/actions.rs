@@ -70,7 +70,7 @@ pub fn manifest() -> Capabilities {
     let mut actions = legacy();
     actions.extend([
         act("get_catalog", "Effect and palette catalogue",
-            "Every effect with the controls it uses (sliders, options, colours, palette, by the names the controller gives them), and every palette with its colours — read from the controller now.",
+            "Every effect with the controls it uses (sliders, options, colors, palette, by the names the controller gives them), and every palette with its colors — read from the controller now.",
             Some(device_param()), ReadOnly, 20_000, false),
         act("get_settings", "Controller settings",
             "The controller's own settings (cfg.json): LED outputs, buttons, timers, sync, clock, network. Secrets are hidden.",
@@ -249,7 +249,7 @@ async fn catalogue(host: &str) -> anyhow::Result<Value> {
         let p = match client.get_json(&format!("/json/palx?page={page}")).await {
             Ok(p) => p,
             Err(e) => {
-                warn!(host, page, error = %e, "WLED at {host} did not give page {page} of its palette colours (/json/palx): {e}. The catalogue has the colours read so far; the rest of the palettes show without colours");
+                warn!(host, page, error = %e, "WLED at {host} did not give page {page} of its palette colors (/json/palx): {e}. The catalogue has the colors read so far; the rest of the palettes show without colors");
                 break;
             }
         };

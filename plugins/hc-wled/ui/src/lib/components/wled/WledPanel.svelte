@@ -57,13 +57,14 @@
 <div class="wled">
 	{#if others.length > 1}
 		<label class="switch">
-			<span>Controller</span>
+			<span class="hc-label">Controller</span>
 			<select
+				class="hc-select"
 				value={device.device_id}
 				onchange={(e) => openDevice(e.currentTarget.value, page.url)}
 			>
 				{#each others as o (o.device_id)}
-					<option value={o.device_id}>{label(o)}{o.available ? '' : ' — offline'}</option>
+					<option value={o.device_id}>{label(o)}{o.available ? '' : ' (offline)'}</option>
 				{/each}
 			</select>
 		</label>
@@ -75,30 +76,30 @@
 			{#if playlist}Playlist “{playlist.name}”{#if running}, now {running.name}{/if}
 			{:else if running}Preset “{running.name}”{#if fx}
 					· {fx}{/if}
-			{:else if fx}Effect “{fx}”{:else}…{/if}
-			{#if device.attributes.live === true}<span class="tag"
-					>live data{device.attributes.live_source
+			{:else if fx}Effect “{fx}”{:else}Reading it{/if}
+			{#if device.attributes.live === true}<span class="hc-state tag info"
+					>Live data{device.attributes.live_source
 						? ` from ${device.attributes.live_source}`
 						: ''}</span
 				>{/if}
 		</p>
 	</div>
 
-	<div class="tabs" role="tablist">
+	<div class="hc-tabs" role="tablist">
 		{#each TABS as t (t)}
-			<button role="tab" aria-selected={tab === t} onclick={() => (tab = t)}
-				>{t}{#if counts[t] !== undefined}<span class="num">{counts[t]}</span>{/if}</button
+			<button class="hc-tab" role="tab" aria-selected={tab === t} onclick={() => (tab = t)}
+				>{t}{#if counts[t] !== undefined}<span class="n">{counts[t]}</span>{/if}</button
 			>
 		{/each}
 	</div>
 
 	{#if entry.error && !catalog}
-		<p class="warn">
-			The effect catalogue didn't load: {entry.error}
-			<button class="link" onclick={() => wledCatalogs.load(device, entry.firmware)}
+		<div class="hc-notice bad">
+			<span class="hc-notice-text">The effect catalog didn't load: {entry.error}</span>
+			<button class="hc-btn small" onclick={() => wledCatalogs.load(device, entry.firmware)}
 				>Try again</button
 			>
-		</p>
+		</div>
 	{/if}
 
 	{#if tab === 'Look'}
@@ -118,95 +119,36 @@
 	.wled {
 		display: flex;
 		flex-direction: column;
-		gap: 14px;
+		gap: var(--space-4);
 		min-width: 0;
 	}
 	.switch {
 		display: flex;
-		gap: 8px;
+		gap: var(--space-2);
 		align-items: center;
-		font-size: 14px;
-		color: var(--ink-muted);
 	}
-	.switch select {
+	.switch .hc-select {
 		flex: 1;
 		min-width: 0;
-		font: inherit;
-		color: var(--ink);
-		min-height: 40px;
-		border-radius: var(--radius-chip);
-		border: 1px solid var(--line);
-		background: var(--surface);
-		padding: 0 10px;
 	}
 	.now {
 		display: flex;
 		flex-direction: column;
-		gap: 6px;
+		gap: var(--space-2);
 	}
+	/* What it shows now: its colors are the data. */
 	.strip {
 		height: 18px;
-		border-radius: 6px;
-		border: 1px solid var(--card-line);
+		border-radius: var(--r-s);
+		border: 1px solid var(--line);
 	}
 	.now p {
 		margin: 0;
-		font-size: 14px;
+		font-size: var(--text-small);
 		color: var(--ink-muted);
 		display: flex;
 		flex-wrap: wrap;
-		gap: 6px;
+		gap: var(--space-2);
 		align-items: center;
-	}
-	.tag {
-		font-size: 12px;
-		font-weight: 600;
-		color: var(--lit-ink);
-		background: var(--lit-bg);
-		border-radius: 6px;
-		padding: 1px 6px;
-	}
-	.tabs {
-		display: flex;
-		gap: 2px;
-		border-bottom: 1px solid var(--line);
-		overflow-x: auto;
-	}
-	.tabs button {
-		font: inherit;
-		font-size: 15px;
-		min-height: var(--target);
-		padding: 0 12px;
-		border: none;
-		background: none;
-		color: var(--ink-muted);
-		border-bottom: 3px solid transparent;
-		white-space: nowrap;
-		display: flex;
-		gap: 6px;
-		align-items: center;
-	}
-	.tabs button[aria-selected='true'] {
-		color: var(--ink);
-		font-weight: 700;
-		border-bottom-color: var(--accent);
-	}
-	.num {
-		font-family: var(--font-num);
-		font-size: 12px;
-		color: var(--ink-muted);
-	}
-	.warn {
-		margin: 0;
-		font-size: 14px;
-		color: var(--alert);
-	}
-	.link {
-		font: inherit;
-		border: none;
-		background: none;
-		color: var(--accent);
-		text-decoration: underline;
-		padding: 0;
 	}
 </style>

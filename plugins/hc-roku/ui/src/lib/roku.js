@@ -73,7 +73,7 @@ const PALETTE = [
 	'#5a4a1f',
 	'#1e2126'
 ];
-/** A channel's own colour, for its tile until its icon arrives. */
+/** A channel's own color, for its tile until its icon arrives. */
 export const tint = (name) =>
 	PALETTE[
 		[...String(name ?? '')].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 997, 7) % PALETTE.length

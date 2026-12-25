@@ -1,5 +1,5 @@
 <!-- A channel's tile: its own icon from the Roku (kept by the plugin), else
-     its colour and short name until the icon arrives. -->
+     its color and short name until the icon arrives. -->
 <script>
 	import { iconUrl, short, tint } from './roku.js';
 
@@ -31,10 +31,11 @@
 		width: 100%;
 		overflow: hidden;
 		box-sizing: border-box;
-		color: #ffffff;
+		/* White reads on every tint in roku.js, which are data. */
+		color: white;
 	}
 	.tile.lit {
-		outline: 3px solid #e3b56a;
+		outline: 3px solid var(--state-on);
 		outline-offset: 1px;
 	}
 	img {

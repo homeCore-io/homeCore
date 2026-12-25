@@ -104,7 +104,7 @@
 		void commands.act(id, 'install_firmware', { version });
 	}
 	async function checkNow() {
-		fwMsg = 'Looking…';
+		fwMsg = 'Looking';
 		const r = await runAction(wledId(), 'check_firmware', { device_id: id });
 		fwMsg = r.ok ? '' : r.error;
 		await loadFirmware();
@@ -118,11 +118,11 @@
 			}))
 		)
 			return;
-		fwMsg = `Sending ${file.name}…`;
+		fwMsg = `Sending ${file.name}`;
 		// To the plugin, through homeCore: it backs the controller up, sends
 		// the file, and waits for it to come back.
 		const r = await host().upload('install_firmware_file', file, { device_id: id }, file.name);
-		fwMsg = r.ok ? `Done — it runs ${String(r.data.running ?? '?')}.` : r.error;
+		fwMsg = r.ok ? `Done. It runs ${String(r.data.running ?? '?')}.` : r.error;
 	}
 
 	// ---- the controller's own settings (admins) ----
@@ -143,7 +143,7 @@
 	async function setCatalog(where: 'controller' | 'app') {
 		const r = await runAction(wledId(), 'update_device', { device_id: id, catalog: where });
 		if (!r.ok) return void (catMsg = r.error);
-		catMsg = 'Restarting the WLED plugin to take it…';
+		catMsg = 'Restarting the WLED plugin to take it.';
 		const l = await lifecycle(wledId(), 'restart');
 		catMsg = l.ok ? 'Saved.' : l.error;
 	}
@@ -176,7 +176,7 @@
 		URL.revokeObjectURL(link.href);
 		maintMsg = reply.not_kept
 			? `Backed up to this download, but the plugin couldn't keep a copy: ${reply.not_kept}`
-			: 'Backed up — and kept with the plugin too.';
+			: 'Backed up, and kept with the plugin too.';
 	}
 	async function restoreSettings(file: File) {
 		let doc: unknown;
@@ -202,7 +202,7 @@
 		maintMsg = r.ok ? 'Settings restored. Some take effect after a restart.' : r.error;
 	}
 	const fmt = (iso?: string) =>
-		iso ? new Date(iso).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '—';
+		iso ? new Date(iso).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : 'Not yet';
 </script>
 
 <div class="ctl">
@@ -210,8 +210,8 @@
 		<section class="card">
 			<div class="head">
 				<h3>Nightlight</h3>
-				{#if nl.on}<span class="tag"
-						>on{typeof nl.remaining_s === 'number'
+				{#if nl.on}<span class="hc-state tag on"
+						>On{typeof nl.remaining_s === 'number'
 							? ` · ${Math.ceil(nl.remaining_s / 60)} min left`
 							: ''}</span
 					>{/if}
@@ -242,7 +242,7 @@
 				>
 			</div>
 			<div class="chips" role="radiogroup" aria-label="How">
-				{#each [['instant', 'All at once'], ['fade', 'Fade'], ['color', 'Fade the colour'], ['sunrise', 'Sunrise']] as [m, label] (m)}
+				{#each [['instant', 'All at once'], ['fade', 'Fade'], ['color', 'Fade the color'], ['sunrise', 'Sunrise']] as [m, label] (m)}
 					<button
 						role="radio"
 						aria-checked={(nlMode ?? nl.mode ?? 'fade') === m}
@@ -252,10 +252,10 @@
 				{/each}
 			</div>
 			<div class="row-buttons">
-				<button class="pill" {disabled} onclick={() => nightlight(true)}
+				<button class="hc-btn small" {disabled} onclick={() => nightlight(true)}
 					>{nl.on ? 'Start again' : 'Start'}</button
 				>
-				{#if nl.on}<button class="pill" {disabled} onclick={() => nightlight(false)}>Stop</button
+				{#if nl.on}<button class="hc-btn small" {disabled} onclick={() => nightlight(false)}>Stop</button
 					>{/if}
 			</div>
 		</section>
@@ -334,7 +334,7 @@
 				</select></label
 			>
 			{#if a.live === true}<button
-					class="pill"
+					class="hc-btn small"
 					{disabled}
 					onclick={() => commands.act(id, 'stop_live')}>Leave live data now</button
 				>{/if}
@@ -357,7 +357,7 @@
 		{/if}
 
 		<section class="card">
-			<div class="head"><h3>Effect and palette catalogue</h3></div>
+			<div class="head"><h3>Effect and palette catalog</h3></div>
 			{#each [['controller', 'Read it from the controller', 'Always current. Pickers need the controller to answer.'], ['app', 'Keep a copy in the app', 'Pickers work while it’s offline. Copied again when its firmware changes.']] as [where, label, help] (where)}
 				<label class="choice" class:on={catalogStorage(device) === where}>
 					<input
@@ -383,12 +383,19 @@
 		<section class="card">
 			<div class="head">
 				<h3>Firmware</h3>
-				<span class="tag" class:bad={a.firmware_status === 'failed'}
+				<span
+					class="hc-state tag {a.firmware_status === 'failed'
+						? 'bad'
+						: a.firmware_status === 'up_to_date'
+							? 'good'
+							: a.firmware_status === 'available'
+								? 'on'
+								: 'info'}"
 					>{(
 						{
 							up_to_date: 'Up to date',
 							available: 'Update available',
-							installing: 'Installing…',
+							installing: 'Installing',
 							failed: 'Last update failed',
 							no_releases: 'No releases for its build',
 							unknown: 'Not checked yet'
@@ -398,42 +405,42 @@
 			</div>
 			<div class="facts">
 				<div>
-					<span class="label">Installed</span><b>{fw?.installed ?? device.sw_version ?? '—'}</b>
+					<span class="label">Installed</span><b>{fw?.installed ?? device.sw_version ?? 'Not known'}</b>
 				</div>
 				<div>
 					<span class="label">Newest {channel === 'stable' ? 'stable' : channel}</span><b
-						>{a.firmware_latest ?? '—'}</b
+						>{a.firmware_latest ?? 'Not known'}</b
 					><span class="num small">checked {fmt(a.firmware_checked_at as string)}</span>
 				</div>
 				<div>
-					<span class="label">Build for this board</span><b>{a.firmware_build ?? '—'}</b><span
-						class="num small">from {a.firmware_source ?? '—'}</span
+					<span class="label">Build for this board</span><b>{a.firmware_build ?? 'Not known'}</b><span
+						class="num small">from {a.firmware_source ?? 'an unknown source'}</span
 					>
 				</div>
 			</div>
 			{#if fw?.failure && a.firmware_status === 'failed'}<p class="warn">{fw.failure}</p>{/if}
 			<div class="row-buttons">
 				{#if newer}<button
-						class="primary"
+						class="hc-btn go"
 						disabled={disabled || a.firmware_status === 'installing'}
 						onclick={() => install(newer)}>Update to {newer}</button
 					>{/if}
-				<button class="pill" onclick={checkNow}>Look now</button>
+				<button class="hc-btn small" onclick={checkNow}>Look now</button>
 				{#if older.length}
 					<select bind:value={pickVersion} aria-label="Another version">
-						<option value="">Another version…</option>
+						<option value="">Another version</option>
 						{#each older as o (o.version)}<option value={o.version}
 								>{o.version}{o.prerelease ? ' (pre-release)' : ''}</option
 							>{/each}
 					</select>
 					<button
-						class="pill"
+						class="hc-btn small"
 						disabled={!pickVersion || disabled}
 						onclick={() => install(pickVersion)}>Install it</button
 					>
 				{/if}
-				<label class="pill file"
-					>Install from a file…<input
+				<label class="hc-btn small file"
+					>Install from a file<input
 						type="file"
 						accept=".bin"
 						onchange={(e) => {
@@ -455,7 +462,7 @@
 			<WledSetup deviceId={id} {sections} {presets} attrs={a} reload={loadSettings} />
 		{:else}
 			<section class="card">
-				<p class="quiet small">{settingsError || 'Reading its settings…'}</p>
+				<p class="quiet small">{settingsError || 'Reading its settings'}</p>
 			</section>
 		{/if}
 
@@ -465,12 +472,12 @@
 				<span class="num">WLED {device.sw_version ?? ''} · {a.arch ?? ''}</span>
 			</div>
 			<div class="row-buttons">
-				<button class="pill" {disabled} onclick={() => commands.act(id, 'identify')}
+				<button class="hc-btn small" {disabled} onclick={() => commands.act(id, 'identify')}
 					>Identify</button
 				>
-				<button class="pill" onclick={backupAll}>Back up presets and settings</button>
-				<label class="pill file"
-					>Restore settings…<input
+				<button class="hc-btn small" onclick={backupAll}>Back up presets and settings</button>
+				<label class="hc-btn small file"
+					>Restore settings<input
 						type="file"
 						accept="application/json,.json"
 						onchange={(e) => {
@@ -480,10 +487,10 @@
 						}}
 					/></label
 				>
-				{#if a.ip}<a class="pill" href={`http://${a.ip}/`} target="_blank" rel="noreferrer"
+				{#if a.ip}<a class="hc-btn small" href={`http://${a.ip}/`} target="_blank" rel="noreferrer"
 						>Open WLED’s own page</a
 					>{/if}
-				<button class="pill danger" {disabled} onclick={restart}>Restart</button>
+				<button class="hc-btn small danger" {disabled} onclick={restart}>Restart</button>
 			</div>
 			{#if maintMsg}<p class="quiet small" role="status">{maintMsg}</p>{/if}
 		</section>
@@ -495,10 +502,10 @@
 			</div>
 			<p class="quiet small">
 				{a.firmware_update_available === true
-					? `${a.firmware_latest} is out — an admin can install it.`
+					? `${a.firmware_latest} is out. An admin can install it.`
 					: 'Up to date as far as homeCore knows.'}
 			</p>
-			<button class="pill" {disabled} onclick={() => commands.act(id, 'identify')}>Identify</button>
+			<button class="hc-btn small" {disabled} onclick={() => commands.act(id, 'identify')}>Identify</button>
 		</section>
 	{/if}
 </div>
@@ -556,18 +563,6 @@
 		margin: 0;
 		color: var(--alert);
 		font-size: 14px;
-	}
-	.tag {
-		font-size: 12px;
-		font-weight: 600;
-		color: var(--lit-ink);
-		background: var(--lit-bg);
-		border-radius: 6px;
-		padding: 2px 8px;
-	}
-	.tag.bad {
-		color: var(--alert-ink);
-		background: var(--alert);
 	}
 	label {
 		display: flex;
@@ -669,34 +664,6 @@
 		flex-wrap: wrap;
 		gap: 8px;
 		align-items: center;
-	}
-	.primary {
-		font: inherit;
-		font-weight: 600;
-		min-height: 40px;
-		padding: 0 18px;
-		border-radius: var(--radius-chip);
-		border: none;
-		background: var(--accent);
-		color: var(--accent-ink);
-	}
-	.pill {
-		font: inherit;
-		font-size: 14px;
-		min-height: 40px;
-		padding: 0 14px;
-		border-radius: var(--radius-chip);
-		border: 1px solid var(--line);
-		background: var(--surface);
-		color: var(--ink);
-		display: inline-flex;
-		align-items: center;
-		text-decoration: none;
-		align-self: flex-start;
-	}
-	.pill.danger {
-		color: var(--alert);
-		border-color: var(--alert-line);
 	}
 	.file {
 		position: relative;

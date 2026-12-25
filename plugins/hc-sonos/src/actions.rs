@@ -197,7 +197,7 @@ fn attributes(caps: Caps, roster: Roster) -> DeviceSchema {
     a.insert("media_kind".into(), kind);
     a.insert(
         "available_favorites".into(),
-        ro(AttributeKind::Json, "Favourites"),
+        ro(AttributeKind::Json, "Favorites"),
     );
     a.insert(
         "available_playlists".into(),
@@ -229,7 +229,7 @@ fn attributes(caps: Caps, roster: Roster) -> DeviceSchema {
     // client listing a speaker's readings should not put its favourites list
     // beside what is playing.
     for (name, display) in [
-        ("available_favorite_items", "Favourite items"),
+        ("available_favorite_items", "Favorite items"),
         ("available_playlist_items", "Playlist items"),
         ("group_members", "Group members"),
         ("supported_actions", "Supported actions"),
@@ -435,13 +435,13 @@ pub fn device_actions(caps: Caps) -> Vec<Action> {
         // without knowing what a Sonos favourite is. This is what
         // `ui_enrichments: ["favorites", "playlists"]` was standing in for.
         Action::new("play_favorite")
-            .label("Play a favourite")
+            .label("Play a favorite")
             .category("Content")
             .icon("star")
-            .sentence("play the favourite {favorite} on {device}")
+            .sentence("play the favorite {favorite} on {device}")
             .param(
                 Param::enum_("favorite")
-                    .label("Favourite")
+                    .label("Favorite")
                     .required()
                     .options_from(Source::attribute("available_favorites")),
             )
@@ -468,7 +468,7 @@ pub fn device_actions(caps: Caps) -> Vec<Action> {
             .label("Play a URI")
             .category("Content")
             .icon("link")
-            .description("A stream or file URI, for anything not in the favourites list.")
+            .description("A stream or file URI, for anything not in the favorites list.")
             .sentence("play {uri} on {device}")
             .param(Param::string("uri").label("URI").required()),
         // ── Grouping ─────────────────────────────────────────────────────

@@ -132,9 +132,9 @@ pub fn device_schema() -> DeviceSchema {
     // What `state::attributes` publishes off the first segment, and what the
     // command writes back to it.
     // The primary colour has the shared name; the other two are WLED's own.
-    put("color_rgb", attr(K::ColorRgb, true, "Colour"));
-    put("color2", attr(K::ColorRgb, true, "Background colour"));
-    put("color3", attr(K::ColorRgb, true, "Third colour"));
+    put("color_rgb", attr(K::ColorRgb, true, "Color"));
+    put("color2", attr(K::ColorRgb, true, "Background color"));
+    put("color3", attr(K::ColorRgb, true, "Third color"));
     for (name, display, max) in [
         ("effect_id", "Effect", None),
         ("palette_id", "Palette", None),
@@ -437,7 +437,7 @@ pub fn actions() -> Vec<plugin_sdk_rs::device_actions::Action> {
             .param(
                 Param::enum_("nightlight_mode")
                     .label("How")
-                    .labelled_options([("instant", "All at once"), ("fade", "Fade"), ("color", "Fade the colour"), ("sunrise", "Sunrise")])
+                    .labelled_options([("instant", "All at once"), ("fade", "Fade"), ("color", "Fade the color"), ("sunrise", "Sunrise")])
                     .default("fade"),
             )
             .param(Param::int("nightlight_target_pct").label("Down to").unit("%").range(0.0, 100.0).default(0)),

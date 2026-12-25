@@ -145,7 +145,7 @@
 						</div>
 					{/each}
 					<button
-						class="pill"
+						class="hc-btn small"
 						disabled={disabled || looks.length === 0}
 						onclick={() =>
 							draft.steps.push({ preset_id: looks[0]!.id, duration_s: 600, transition_ms: 700 })}
@@ -176,29 +176,29 @@
 				</div>
 				<div class="row-buttons">
 					<button
-						class="primary"
+						class="hc-btn go"
 						disabled={disabled || draft.steps.length === 0}
 						onclick={() => save(false)}>Save</button
 					>
 					<button
-						class="pill"
+						class="hc-btn small"
 						disabled={disabled || draft.steps.length === 0}
 						onclick={() => save(true)}>Save and play</button
 					>
 					{#if typeof editing === 'number'}
 						{@const p = playlists.find((x) => x.id === editing)}
 						<button
-							class="pill"
+							class="hc-btn small"
 							{disabled}
 							onclick={() => commands.act(id, 'start_playlist', { playlist_id: editing })}
 							>Play it now</button
 						>
 						{#if editing === playing}<button
-								class="pill"
+								class="hc-btn small"
 								{disabled}
 								onclick={() => commands.act(id, 'next_in_playlist')}>Next</button
 							>{/if}
-						{#if p}<button class="pill danger" {disabled} onclick={() => remove(p)}>Delete</button
+						{#if p}<button class="hc-btn small danger" {disabled} onclick={() => remove(p)}>Delete</button
 							>{/if}
 					{/if}
 				</div>
@@ -334,31 +334,6 @@
 		display: flex;
 		flex-wrap: wrap;
 		gap: 8px;
-	}
-	.primary {
-		font: inherit;
-		font-weight: 600;
-		min-height: 40px;
-		padding: 0 18px;
-		border-radius: var(--radius-chip);
-		border: none;
-		background: var(--accent);
-		color: var(--accent-ink);
-	}
-	.pill {
-		font: inherit;
-		font-size: 14px;
-		min-height: 40px;
-		padding: 0 14px;
-		border-radius: var(--radius-chip);
-		border: 1px solid var(--line);
-		background: var(--surface);
-		color: var(--ink);
-		align-self: flex-start;
-	}
-	.pill.danger {
-		color: var(--alert);
-		border-color: var(--alert-line);
 	}
 	button:disabled {
 		opacity: 0.55;

@@ -374,7 +374,7 @@ pub fn light_schema(light: &HueLight) -> DeviceSchema {
             AttributeSchema {
                 kind: AttributeKind::ColorTemp,
                 writable: true,
-                display_name: Some("Colour Temperature".into()),
+                display_name: Some("Color temperature".into()),
                 unit: Some("K".into()),
                 min: Some(f64::from(kelvin_from_mirek(
                     light.mirek_max.filter(|m| *m > 0).unwrap_or(500),
@@ -393,7 +393,7 @@ pub fn light_schema(light: &HueLight) -> DeviceSchema {
             AttributeSchema {
                 kind: AttributeKind::ColorXy,
                 writable: true,
-                display_name: Some("Colour".into()),
+                display_name: Some("Color".into()),
                 ..Default::default()
             },
         );
@@ -604,8 +604,8 @@ fn brightness_step_action() -> Action {
 /// The kinds of flash `signal` can ask for, in the order they are offered.
 const SIGNAL_KINDS: [(&str, &str); 3] = [
     ("on_off", "Blink"),
-    ("on_off_color", "Blink in a colour"),
-    ("alternating", "Alternate two colours"),
+    ("on_off_color", "Blink in a color"),
+    ("alternating", "Alternate two colors"),
 ];
 
 /// `signal`, offering only the kinds in `supported` (a light's own
@@ -642,10 +642,10 @@ fn signal_action<S: AsRef<str>>(supported: &[S]) -> Option<Action> {
                 .default(5),
         );
     if colours {
-        action = action.param(Param::color_xy("color").label("Colour"));
+        action = action.param(Param::color_xy("color").label("Color"));
     }
     if two {
-        action = action.param(Param::color_xy("second_color").label("Second colour"));
+        action = action.param(Param::color_xy("second_color").label("Second color"));
     }
     Some(action.sentence("flash {device}"))
 }
@@ -949,7 +949,7 @@ pub fn scene_state(scene: &HueScene) -> Value {
 /// How a scene comes on: the same three for a scene and for a room.
 fn recall_params(action: Action) -> Action {
     action
-        .param(Param::bool_("dynamic").label("Keep its colours moving"))
+        .param(Param::bool_("dynamic").label("Keep its colors moving"))
         .param(
             Param::int("transition_ms")
                 .label("Fade in over")

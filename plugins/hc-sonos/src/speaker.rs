@@ -540,7 +540,7 @@ pub fn is_stream_uri(uri: &str) -> bool {
 /// Content that has to go through the queue: an album, a playlist, a saved
 /// Sonos playlist, a service's container. `SetAVTransportURI` takes a stream
 /// or a single track, and a speaker answers anything else with UPnP 714 —
-/// which is how "play the favourite *Piano for Sleeping*" used to fail.
+/// which is how "play the favorite *Piano for Sleeping*" used to fail.
 pub fn plays_from_queue(uri: &str, metadata: &str) -> bool {
     const CONTAINERS: &[&str] = &[
         "x-rincon-cpcontainer:",
