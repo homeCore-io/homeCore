@@ -141,6 +141,23 @@ async fn run(
         _ => None,
     };
 
+    // Beside a local hub, the cloud account (when one is filled in) gives the
+    // names and models the hub's own list lacks.
+    if let (Some(s), Some(c)) = (&shared, &cfg.yolink.cloud) {
+        if cfg.yolink.mode() == config::Mode::Local
+            && !c.uaid.is_empty()
+            && !c.secret_key.is_empty()
+        {
+            let tokens = auth::TokenManager::new(
+                format!("{}/open/yolink/token", c.api_url),
+                c.uaid.clone(),
+                c.secret_key.clone(),
+            );
+            s.names_from_cloud(Arc::new(YolinkApi::new(c.api_url.clone(), tokens)));
+            info!("Device names and models come from YoLink's cloud ({}); everything else goes through the local hub", c.api_url);
+        }
+    }
+
     let for_handler = shared.clone();
     let mgmt = client
         .enable_management(

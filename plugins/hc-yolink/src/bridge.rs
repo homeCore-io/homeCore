@@ -106,6 +106,11 @@ impl Registry {
 pub struct Shared {
     pub publisher: DevicePublisher,
     pub api: Arc<YolinkApi>,
+    /// YoLink's cloud, beside a local hub: where names and models come
+    /// from. A local hub's list has no model, and keeps the name a device
+    /// had when it was paired; a rename in the YoLink app reaches the cloud
+    /// only.
+    cloud: std::sync::OnceLock<Arc<YolinkApi>>,
     pub notices: PluginNotices,
     pub opts: Options,
     pub mode: Mode,
@@ -164,6 +169,7 @@ impl Shared {
         Arc::new(Self {
             publisher,
             api,
+            cloud: std::sync::OnceLock::new(),
             notices,
             opts,
             mode,
@@ -186,6 +192,63 @@ impl Shared {
 
     pub fn registry(&self) -> MutexGuard<'_, Registry> {
         lock(&self.reg)
+    }
+
+    /// Take names and models from YoLink's cloud (beside a local hub).
+    pub fn names_from_cloud(&self, cloud: Arc<YolinkApi>) {
+        let _ = self.cloud.set(cloud);
+    }
+
+    /// The cloud's name and model for each device in a local hub's list.
+    /// When the cloud does not answer, a device keeps the name and model it
+    /// has, so an outage never renames anything back.
+    async fn name_from_cloud(&self, list: &mut [DeviceInfo]) {
+        let Some(cloud) = self.cloud.get() else {
+            return;
+        };
+        let theirs = match cloud.get_device_list().await {
+            Ok(l) => l,
+            Err(e) => {
+                warn!(error = %e, "Could not read device names and models from YoLink's cloud: {e}. Each device keeps the name and model it has and works as before; tried again at the next inventory");
+                self.notices.raise(
+                    PluginNotice::warning(
+                        "cloud_names",
+                        format!("YoLink's cloud gave no device names or models: {e}"),
+                    )
+                    .with_remedy(
+                        "Check the UAID and secret key under YoLink cloud account. \
+                         The devices keep working through the local hub.",
+                    ),
+                );
+                let reg = self.registry();
+                for info in list.iter_mut() {
+                    if let Some(known) = reg.devices.get(&info.device_id) {
+                        info.name = known.info.name.clone();
+                        if known.info.model_name.is_some() {
+                            info.model_name = known.info.model_name.clone();
+                        }
+                    }
+                }
+                return;
+            }
+        };
+        self.notices.clear("cloud_names");
+        let theirs: HashMap<String, DeviceInfo> = theirs
+            .into_iter()
+            .map(|d| (d.device_id.clone(), d))
+            .collect();
+        for info in list.iter_mut() {
+            let Some(c) = theirs.get(&info.device_id) else {
+                continue;
+            };
+            if !c.name.trim().is_empty() && c.name != info.name {
+                debug!(device_id = %info.device_id, hub = %info.name, cloud = %c.name, "The cloud's name for {} is {}; using it", info.name, c.name);
+                info.name = c.name.clone();
+            }
+            if c.model_name.is_some() {
+                info.model_name = c.model_name.clone();
+            }
+        }
     }
 
     fn save_store(&self) {
@@ -356,7 +419,8 @@ impl Shared {
     /// Read the hub's device list: register what is new or changed, mark
     /// offline what is missing, remove what is missing twice running.
     pub async fn sync_inventory(&self, republish: bool) -> Result<usize> {
-        let list = self.api.get_device_list().await?;
+        let mut list = self.api.get_device_list().await?;
+        self.name_from_cloud(&mut list).await;
         if list.is_empty() {
             // An account or hub with nothing paired yet is not a failure:
             // it used to fail startup three times and exit, and homeCore
@@ -1356,6 +1420,61 @@ mod tests {
             "127.0.0.1".into(),
             std::env::temp_dir().join("hc-yolink-test-never-written.json"),
         )
+    }
+
+    /// A local hub's list has no models and keeps a device's first name.
+    /// With a cloud account beside it, both come from the cloud; the cloud
+    /// failing later renames nothing back.
+    #[tokio::test]
+    async fn names_and_models_come_from_the_cloud_beside_a_local_hub() {
+        let hub = json!([
+            { "deviceId": "aa00000000000001", "token": "t", "name": "MBR Temperature", "type": "THSensor" },
+            { "deviceId": "aa00000000000002", "token": "t", "name": "Only on the hub", "type": "THSensor" }
+        ]);
+        let s = over_fake_hub(vec![hub]).await;
+        let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let up2 = up.clone();
+        let (url, _) = crate::testing::http(move |req| {
+            if req.path.ends_with("/token") {
+                return json!({ "access_token": "t", "expires_in": 7200 });
+            }
+            if !up2.load(std::sync::atomic::Ordering::SeqCst) {
+                return json!({ "code": "010104", "desc": "down" });
+            }
+            json!({ "code": "000000", "data": { "devices": [
+                { "deviceId": "aa00000000000001", "token": "other", "name": "Bath2 TH", "type": "THSensor", "modelName": "YS8003-UC" }
+            ] } })
+        })
+        .await;
+        let tokens = crate::auth::TokenManager::new(
+            format!("{url}/open/yolink/token"),
+            "c".into(),
+            "s".into(),
+        );
+        s.names_from_cloud(Arc::new(YolinkApi::new(url, tokens)));
+        s.sync_inventory(false).await.unwrap();
+        {
+            let reg = s.registry();
+            let d = &reg.devices["aa00000000000001"];
+            assert_eq!(d.info.name, "Bath2 TH");
+            assert_eq!(d.info.model_name.as_deref(), Some("YS8003-UC"));
+            assert_eq!(d.info.token, "t", "the hub's own token is kept");
+            assert_eq!(reg.devices["aa00000000000002"].info.name, "Only on the hub");
+        }
+        up.store(false, std::sync::atomic::Ordering::SeqCst);
+        s.sync_inventory(false).await.unwrap();
+        assert_eq!(
+            s.registry().devices["aa00000000000001"].info.name,
+            "Bath2 TH",
+            "with the cloud down a device keeps the name it has"
+        );
+        assert_eq!(
+            s.registry().devices["aa00000000000001"]
+                .info
+                .model_name
+                .as_deref(),
+            Some("YS8003-UC")
+        );
     }
 
     /// The model is not in every listing. A probe first listed without one
