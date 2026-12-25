@@ -570,6 +570,31 @@ impl HistoryStore {
         Ok(n > 0)
     }
 
+    /// When each automation run since `cutoff` happened and whether a step of
+    /// it failed, oldest first. Only runs: an attempt its checks turned away
+    /// is not one. Read from the same bounded table as the per-rule history,
+    /// so an automation that ran more than its kept rows in the window is
+    /// undercounted.
+    pub fn rule_runs_since(&self, cutoff: &str) -> Result<Vec<(String, bool)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT fired_at,
+                    EXISTS (SELECT 1 FROM json_each(record, '$.actions')
+                             WHERE json_extract(value, '$.outcome.status') = 'error')
+               FROM rule_fire_history
+              WHERE fired_at >= ?1
+                AND json_extract(record, '$.outcome.type') = 'fired'
+              ORDER BY fired_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![cutoff], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("rule_fire_history runs query failed")?;
+        Ok(rows)
+    }
+
     /// Load the most recent `limit_per_rule` firing records for every rule
     /// that has history, returned as raw JSON strings ordered oldest-first.
     ///
@@ -621,6 +646,29 @@ mod tests {
                 recorded_at: base + chrono::Duration::minutes(i as i64),
             })
             .collect()
+    }
+
+    #[test]
+    fn runs_since_counts_runs_and_marks_the_ones_with_a_failed_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::open(dir.path().join("h.db").to_str().unwrap()).unwrap();
+        let rec = |outcome: &str, step: &str| {
+            json!({ "outcome": { "type": outcome }, "actions": [{ "outcome": { "status": step } }] })
+                .to_string()
+        };
+        let add = |at: &str, record: String| store.append_rule_firing("r1", at, &record).unwrap();
+        add("2026-12-01T10:00:00+00:00", rec("fired", "ok"));
+        add("2026-12-20T10:00:00+00:00", rec("fired", "ok"));
+        add("2026-12-20T11:00:00+00:00", rec("fired", "error"));
+        add("2026-12-20T12:00:00+00:00", rec("condition_failed", "ok"));
+        let got = store.rule_runs_since("2026-12-10T00:00:00+00:00").unwrap();
+        assert_eq!(
+            got,
+            [
+                ("2026-12-20T10:00:00+00:00".to_string(), false),
+                ("2026-12-20T11:00:00+00:00".to_string(), true)
+            ]
+        );
     }
 
     /// Two reports' writes can run in either order. The history must still

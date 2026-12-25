@@ -605,6 +605,7 @@ mod tests {
         );
         assert!(!w.sources().automation(&fw).unwrap().waiting);
         w.topics.push(AlertTopicSetting {
+            quiet: None,
             plugin_id: "plugin.wled".into(),
             topic: "firmware_update".into(),
             enabled: Some(false),

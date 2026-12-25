@@ -143,6 +143,7 @@ pub fn alerts(
                 key: Some(p.file.clone()),
                 action: None,
                 device_plugin_id: None,
+                quiet: false,
             },
         );
     }

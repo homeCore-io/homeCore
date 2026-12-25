@@ -3269,6 +3269,7 @@ mod tests {
             key: topic.map(|_| "17.0.0".into()),
             action: None,
             device_plugin_id: Some("plugin.wled".into()),
+            quiet: false,
         }
     }
 

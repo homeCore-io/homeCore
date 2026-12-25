@@ -415,6 +415,7 @@ pub fn alerts(
                 key: None,
                 action: None,
                 device_plugin_id: Some(plugin_id.clone()),
+                quiet: false,
             };
             out.insert(id, alert);
         }

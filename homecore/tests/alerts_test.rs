@@ -81,6 +81,8 @@ async fn a_time_rule_raises_and_clears_an_alert() -> Result<()> {
             after: None,
             until: None,
             for_minutes: None,
+            mode: None,
+            mode_on: true,
             severity: AlertSeverity::Critical,
             op: Default::default(),
             notify: None,
@@ -163,6 +165,7 @@ async fn a_plugin_alert_is_raised_and_cleared_from_what_the_plugin_says() -> Res
     store.upsert_device(&strip).await?;
     store
         .put_alert_topic_setting(AlertTopicSetting {
+            quiet: None,
             plugin_id: "plugin.wled".into(),
             topic: "firmware_update".into(),
             enabled: Some(true),

@@ -997,6 +997,13 @@ impl StateStore {
         .await?
     }
 
+    /// Each automation run since `cutoff` (RFC 3339, UTC): when, and whether
+    /// a step failed.
+    pub async fn rule_runs_since(&self, cutoff: String) -> Result<Vec<(String, bool)>> {
+        let store = Arc::clone(&self.history);
+        tokio::task::spawn_blocking(move || store.rule_runs_since(&cutoff)).await?
+    }
+
     pub async fn load_recent_rule_firings(
         &self,
         limit_per_rule: usize,

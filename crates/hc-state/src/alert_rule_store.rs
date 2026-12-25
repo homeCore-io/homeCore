@@ -167,7 +167,8 @@ impl AlertRuleStore {
         let write_txn = self.db.begin_write()?;
         {
             let mut table = write_txn.open_table(ALERT_TOPICS)?;
-            if setting.enabled.is_none() && setting.notify.is_none() {
+            if setting.enabled.is_none() && setting.notify.is_none() && setting.quiet != Some(true)
+            {
                 table.remove(key.as_str())?;
             } else {
                 let json = serde_json::to_string(setting)?;
@@ -190,6 +191,7 @@ mod tests {
         let db = Arc::new(Database::create(dir.path().join("t.redb")).unwrap());
         let store = AlertRuleStore::new(db).unwrap();
         let mut s = AlertTopicSetting {
+            quiet: None,
             plugin_id: "plugin.wled".into(),
             topic: "firmware_update".into(),
             enabled: Some(true),

@@ -749,6 +749,10 @@ pub fn channel_for<'a>(
     builtin: Option<&'a str>,
     plugin_default: bool,
 ) -> Option<&'a str> {
+    // A quiet kind is listed, never sent.
+    if alert.quiet {
+        return None;
+    }
     match alert.kind {
         // Where someone chose to send it (`none`: nowhere). Otherwise a
         // plugin's news is not the house's `[alerts]` channel's business,
@@ -842,6 +846,7 @@ pub fn plugins_down(
                 key: None,
                 action: None,
                 device_plugin_id: Some(id.clone()),
+                quiet: false,
             };
             (alert.id.clone(), alert)
         })
@@ -901,6 +906,7 @@ pub fn desired(
                 key: None,
                 action: None,
                 device_plugin_id: Some(d.plugin_id.clone()),
+                quiet: false,
             };
 
         // ---- offline ----
@@ -1018,7 +1024,7 @@ pub fn desired(
             let held = rule
                 .for_minutes
                 .is_none_or(|m| now.signed_duration_since(from).num_seconds() >= i64::from(m) * 60);
-            if !held || !rule.in_window(local) {
+            if !held || !rule.in_window(local) || !rule.in_mode(mode_is_on(rule, &by_id)) {
                 continue;
             }
             let reason = rule.describe_in(crate::household::temperature_unit());
@@ -1037,10 +1043,111 @@ pub fn desired(
                 key: None,
                 action: None,
                 device_plugin_id: Some(d.plugin_id.clone()),
+                quiet: false,
             });
         }
     }
     out
+}
+
+/// What a rule's mode says now: on, off, or None when the rule names no mode
+/// or the mode's device is gone.
+fn mode_is_on(rule: &AlertRule, by_id: &HashMap<&str, &DeviceState>) -> Option<bool> {
+    let mode = rule.mode.as_deref()?;
+    by_id.get(mode)?.attributes.get("on")?.as_bool()
+}
+
+/// What trying a rule against one of its devices found.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct RuleTry {
+    pub device_id: String,
+    /// The device's name, or None when the house has no such device.
+    pub name: Option<String>,
+    /// `raises`: it would be an alert now. `waiting`: the state counts but
+    /// has not lasted `for_minutes` yet. `outside`: the state counts but the
+    /// time of day or the mode rules it out. `no`: the state doesn't count.
+    /// `missing`: no such device.
+    pub outcome: &'static str,
+    /// The device's value for the rule's attribute, as it is now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<serde_json::Value>,
+    /// With `waiting`: how many minutes are left, when homeCore can tell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minutes_left: Option<i64>,
+    /// With `outside`: `time`, `mode` or `time and mode`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<&'static str>,
+}
+
+/// Try a rule, saved or not, against the house as it is, raising nothing:
+/// one answer per device it names. A rule that is off is tried as if on.
+/// How long a state has lasted is known when the rule compares for equality
+/// (the attribute's change time); a reading above or below a line is counted
+/// from now, as the engine would for one it has just seen.
+pub fn try_rule(
+    rule: &AlertRule,
+    devices: &[DeviceState],
+    now: DateTime<Utc>,
+    local: NaiveTime,
+) -> Vec<RuleTry> {
+    let by_id: HashMap<&str, &DeviceState> =
+        devices.iter().map(|d| (d.device_id.as_str(), d)).collect();
+    let in_window = rule.in_window(local);
+    let in_mode = rule.in_mode(mode_is_on(rule, &by_id));
+    rule.device_ids
+        .iter()
+        .map(|device_id| {
+            let Some(d) = by_id.get(device_id.as_str()) else {
+                return RuleTry {
+                    device_id: device_id.clone(),
+                    name: None,
+                    outcome: "missing",
+                    value: None,
+                    minutes_left: None,
+                    why: None,
+                };
+            };
+            let value = d.attributes.get(&rule.attribute).cloned();
+            let mut out = RuleTry {
+                device_id: device_id.clone(),
+                name: Some(d.effective_name().to_string()),
+                outcome: "no",
+                value: value.clone(),
+                minutes_left: None,
+                why: None,
+            };
+            if !value.as_ref().is_some_and(|v| rule.matches(v)) {
+                return out;
+            }
+            if !in_window || !in_mode {
+                out.outcome = "outside";
+                out.why = Some(match (in_window, in_mode) {
+                    (false, false) => "time and mode",
+                    (false, true) => "time",
+                    _ => "mode",
+                });
+                return out;
+            }
+            let from = match rule.op {
+                AlertOp::Eq => d
+                    .attributes_changed_at
+                    .get(&rule.attribute)
+                    .copied()
+                    .unwrap_or(now),
+                _ => now,
+            };
+            let left = rule.for_minutes.map_or(0, |m| {
+                i64::from(m) * 60 - now.signed_duration_since(from).num_seconds()
+            });
+            if left > 0 {
+                out.outcome = "waiting";
+                out.minutes_left = Some((left + 59) / 60);
+            } else {
+                out.outcome = "raises";
+            }
+            out
+        })
+        .collect()
 }
 
 /// The alerts plugins say are true now, as the house chose to see them: a
@@ -1112,6 +1219,7 @@ pub fn from_plugins(
                     key: pa.key.clone(),
                     action: pa.action.clone(),
                     device_plugin_id: Some(plugin_id.clone()),
+                    quiet: setting.and_then(|t| t.quiet).unwrap_or(false),
                 },
             );
         }
@@ -1163,6 +1271,7 @@ pub fn refusals(
                 key: None,
                 action: None,
                 device_plugin_id: Some(plugin_id.clone()),
+                quiet: false,
             },
         );
     }
@@ -1241,6 +1350,7 @@ pub fn alerts_for_rules_off(
                 key: Some(rule.id.clone()),
                 action: None,
                 device_plugin_id: None,
+                quiet: false,
             },
         );
     }
@@ -1554,12 +1664,14 @@ mod tests {
         // restart doesn't.
         let topics = [
             AlertTopicSetting {
+                quiet: None,
                 plugin_id: "plugin.wled".into(),
                 topic: "firmware_update".into(),
                 enabled: Some(true),
                 notify: Some("phone".into()),
             },
             AlertTopicSetting {
+                quiet: None,
                 plugin_id: "plugin.wled".into(),
                 topic: "restarted".into(),
                 enabled: Some(false),
@@ -1584,6 +1696,7 @@ mod tests {
             Some("all")
         );
         let off = [AlertTopicSetting {
+            quiet: None,
             plugin_id: update.plugin_id.clone().unwrap(),
             topic: update.topic.clone().unwrap(),
             enabled: None,
@@ -1650,6 +1763,8 @@ mod tests {
             after: Some("22:00".into()),
             until: Some("06:00".into()),
             for_minutes: None,
+            mode: None,
+            mode_on: true,
             severity: AlertSeverity::Warning,
             op: AlertOp::Eq,
             notify: None,
@@ -1836,6 +1951,8 @@ mod tests {
             after: None,
             until: None,
             for_minutes: Some(30),
+            mode: None,
+            mode_on: true,
             ..garage_rule()
         };
         let mut memory = Memory::default();
@@ -1915,6 +2032,8 @@ mod tests {
             after: None,
             until: None,
             for_minutes: Some(15),
+            mode: None,
+            mode_on: true,
             ..garage_rule()
         };
         let rules = [rule];
@@ -2026,6 +2145,80 @@ mod tests {
         let again = handle.acknowledge("wet:leak", "alex").unwrap();
         assert_eq!(again.acknowledged.unwrap().by, "sam");
         assert_eq!(handle.list()[0].acknowledged.as_ref().unwrap().by, "sam");
+    }
+
+    #[test]
+    fn a_rule_tied_to_a_mode_raises_only_while_the_mode_says_so() {
+        let mut rule = garage_rule();
+        rule.after = None;
+        rule.until = None;
+        rule.for_minutes = None;
+        rule.mode = Some("core.mode_night".into());
+        let door = device("garage_door", json!({ "open": true }));
+        let night = |on: bool| device("core.mode_night", json!({ "on": on }));
+        let raised = |devices: &[DeviceState], rule: &AlertRule| {
+            !pass(
+                devices,
+                std::slice::from_ref(rule),
+                &BTreeMap::new(),
+                Utc::now(),
+                at(12, 0),
+                &mut Memory::default(),
+            )
+            .is_empty()
+        };
+        assert!(raised(&[door.clone(), night(true)], &rule));
+        assert!(!raised(&[door.clone(), night(false)], &rule));
+        // A mode that is gone raises nothing, rather than everything.
+        assert!(!raised(std::slice::from_ref(&door), &rule));
+        rule.mode_on = false;
+        assert!(raised(&[door.clone(), night(false)], &rule));
+        assert!(!raised(&[door, night(true)], &rule));
+    }
+
+    #[test]
+    fn trying_a_rule_says_what_each_device_would_do_and_raises_nothing() {
+        let mut rule = garage_rule();
+        rule.device_ids = vec!["garage_door".into(), "side".into(), "gone".into()];
+        rule.for_minutes = None;
+        let devices = [
+            device("garage_door", json!({ "open": true })),
+            device("side", json!({ "open": false })),
+        ];
+        let now = Utc::now();
+        let inside = try_rule(&rule, &devices, now, at(23, 0));
+        assert_eq!(
+            inside.iter().map(|t| t.outcome).collect::<Vec<_>>(),
+            ["raises", "no", "missing"]
+        );
+        let outside = try_rule(&rule, &devices, now, at(12, 0));
+        assert_eq!(outside[0].outcome, "outside");
+        assert_eq!(outside[0].why, Some("time"));
+        rule.for_minutes = Some(10);
+        let waiting = try_rule(&rule, &devices, now, at(23, 0));
+        assert_eq!(waiting[0].outcome, "waiting");
+        assert_eq!(waiting[0].minutes_left, Some(10));
+    }
+
+    #[test]
+    fn a_quiet_kind_is_listed_and_never_sent() {
+        let devices = [wled("porch")];
+        let plugins = plugins_saying(
+            "porch",
+            "plugin.wled",
+            vec![PluginAlert::new("firmware_update", "Firmware 17 is out")],
+        );
+        let quiet = [AlertTopicSetting {
+            quiet: Some(true),
+            plugin_id: "plugin.wled".into(),
+            topic: "firmware_update".into(),
+            enabled: Some(true),
+            notify: Some("phone".into()),
+        }];
+        let got = from_plugins(&devices, &plugins, &quiet, &BTreeMap::new(), Utc::now());
+        let alert = got.values().next().expect("still listed");
+        assert!(alert.quiet);
+        assert_eq!(channel_for(alert, &[], &quiet, Some("house"), true), None);
     }
 
     #[test]

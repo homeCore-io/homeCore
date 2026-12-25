@@ -1382,6 +1382,11 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
             "/auth/sessions/end-all",
             post(auth_handlers::end_all_sessions),
         )
+        .route("/auth/sessions/all", get(auth_handlers::list_all_sessions))
+        .route(
+            "/auth/sessions/all/{id}",
+            delete(auth_handlers::end_any_session),
+        )
         .route("/auth/sessions/{id}", delete(auth_handlers::end_session))
         .route("/auth/roles", get(auth_handlers::list_roles))
         .route(
@@ -1551,6 +1556,7 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
             "/alert-rules",
             get(alert_handlers::list_alert_rules).post(alert_handlers::create_alert_rule),
         )
+        .route("/alert-rules/try", post(alert_handlers::try_alert_rule))
         .route(
             "/alert-rules/{id}",
             put(alert_handlers::put_alert_rule).delete(alert_handlers::delete_alert_rule),
@@ -1605,6 +1611,10 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
         .route(
             "/automations/vocabulary",
             get(handlers::get_rule_vocabulary),
+        )
+        .route(
+            "/automations/runs-per-day",
+            get(handlers::automation_runs_per_day),
         )
         .route("/automations/{id}/ron", get(handlers::get_automation_ron))
         .route(
