@@ -9671,6 +9671,33 @@ paths:
                       `system.backup_created` records. Null when none is
                       recorded — audit records are pruned after
                       `[auth] audit_retention_days`, so null need not mean never.
+                  memory_bytes:
+                    type: [integer, "null"]
+                    description: Memory homeCore holds now (resident set). Null where the system doesn't say (not Linux).
+                  memory_history:
+                    type: array
+                    description: A note of `memory_bytes` every five minutes, a day of them at most, oldest first. Starts empty at each start.
+                    items:
+                      type: object
+                      required: [at, bytes]
+                      properties:
+                        at: { type: string, format: date-time }
+                        bytes: { type: integer }
+                  disk:
+                    type: [object, "null"]
+                    description: The disk the data lives on. Null where the system won't say.
+                    required: [total_bytes, free_bytes]
+                    properties:
+                      total_bytes: { type: integer }
+                      free_bytes:
+                        type: integer
+                        description: What homeCore may still write.
+                  backups_bytes:
+                    type: [integer, "null"]
+                    description: What the backups homeCore keeps by itself take on that disk. Null when it keeps none.
+                  lan_address:
+                    type: [string, "null"]
+                    description: The address another device on the network reaches this machine at. Null with no network.
         "401":
           $ref: "#/components/responses/Unauthorized"
 
@@ -10055,6 +10082,44 @@ paths:
                     description: When true (and `notify_channel` is set), recovery edges also notify
         "401":
           $ref: "#/components/responses/Unauthorized"
+
+  /system/port-check:
+    get:
+      operationId: checkPort
+      summary: Whether a port is free to listen on
+      description: |
+        Asked before a port setting is saved: a port that is taken is otherwise
+        only found at the next start, which then fails. A port homeCore itself
+        listens on reads as taken, so ask only about a value that differs from
+        the one in use. Admin only.
+      tags: [system]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: port
+          in: query
+          required: true
+          schema: { type: integer, minimum: 1, maximum: 65535 }
+      responses:
+        "200":
+          description: Whether it is free
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [port, free]
+                properties:
+                  port: { type: integer }
+                  free: { type: boolean }
+                  reason:
+                    type: [string, "null"]
+                    description: The system's words for why not, when it isn't.
+        "400":
+          description: Not a port number
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Admin role required
 
   /system/restart:
     post:

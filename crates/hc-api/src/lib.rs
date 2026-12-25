@@ -39,6 +39,7 @@ pub mod event_access;
 pub mod event_log;
 pub mod group_store;
 pub mod handlers;
+pub mod host_stats;
 pub mod logs;
 pub mod managed_modes;
 pub mod managed_plugins;
@@ -1805,6 +1806,7 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
         )
         .route("/notify/test", post(handlers::notify_test))
         .route("/notify/channels", get(handlers::list_notify_channels))
+        .route("/system/port-check", get(handlers::port_check))
         .route("/system/restart", post(handlers::system_restart))
         // WebSocket connection registry (OPS-1 piece 3). Admin-only;
         // role check is in the handler itself, the route_layer below

@@ -333,6 +333,25 @@ pub async fn system_status(State(s): State<AppState>) -> impl IntoResponse {
         }
     };
 
+    // The machine's side of it: memory homeCore holds, room on the disk its
+    // data is on, how much of that the kept backups take, and the address to
+    // reach it at. Each is null where the system won't say.
+    let (disk, backups_bytes) = match &s.backup_paths {
+        Some(bp) => {
+            let path = bp.state_db_path.clone();
+            let kept_dir = bp.kept.as_ref().map(|k| k.dir.clone());
+            tokio::task::spawn_blocking(move || {
+                (
+                    crate::host_stats::disk(&path),
+                    kept_dir.map(|d| crate::host_stats::dir_bytes(&d)),
+                )
+            })
+            .await
+            .unwrap_or((None, None))
+        }
+        None => (None, None),
+    };
+
     Json(json!({
         // Read from AppState rather than `env!()` so this reports the
         // binary crate's version (homecore), not hc-api's. See
@@ -351,7 +370,58 @@ pub async fn system_status(State(s): State<AppState>) -> impl IntoResponse {
         "timezone":          hc_time::configured_tz().to_string(),
         "temperature_unit":  hc_core::household::temperature_unit(),
         "last_backup_at":    last_backup_at,
+        // Resident memory now, and a note of it every five minutes for a day.
+        "memory_bytes":      crate::host_stats::memory_bytes(),
+        "memory_history":    crate::host_stats::memory_history(),
+        // The disk the data lives on: {total_bytes, free_bytes}.
+        "disk":              disk,
+        // What the backups homeCore keeps by itself take on that disk.
+        "backups_bytes":     backups_bytes,
+        // The address another device on the network reaches this machine at.
+        "lan_address":       crate::host_stats::lan_address(),
     }))
+}
+
+#[derive(Deserialize)]
+pub struct PortCheckQuery {
+    pub port: u16,
+}
+
+/// `GET /api/v1/system/port-check?port=N`
+///
+/// Whether a port can be listened on, asked before a port setting is saved:
+/// a port that is taken would only be found out at the next start, which then
+/// fails. A port homeCore itself is listening on reads as taken; the app only
+/// asks about a value that differs from the one in use. Admin-only.
+pub async fn port_check(
+    AuthUser(claims): AuthUser,
+    Query(q): Query<PortCheckQuery>,
+) -> impl IntoResponse {
+    if !claims.is_admin() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "admin role required" })),
+        )
+            .into_response();
+    }
+    if q.port == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "port must be between 1 and 65535" })),
+        )
+            .into_response();
+    }
+    let host = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+    let port = q.port;
+    let result = tokio::task::spawn_blocking(move || crate::host_stats::port_free(host, port))
+        .await
+        .unwrap_or_else(|e| Err(format!("the check did not finish: {e}")));
+    Json(json!({
+        "port": q.port,
+        "free": result.is_ok(),
+        "reason": result.err(),
+    }))
+    .into_response()
 }
 
 // ---------- WebSocket connections (OPS-1 piece 3) ----------
