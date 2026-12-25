@@ -248,7 +248,8 @@
 					<span class="label hc-label">Colors</span>
 					<div class="slots">
 						{#each colourSlots as c (c.slot)}
-							<label class="slot" class:active={slot === c.slot}>
+							<!-- By the press too: Safari gives a clicked color well no focus. -->
+							<label class="slot" class:active={slot === c.slot} onpointerdown={() => (slot = c.slot)}>
 								<input
 									type="color"
 									value={seg?.colors[c.slot] ?? '#000000'}

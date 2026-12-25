@@ -172,8 +172,11 @@
 			new Blob([JSON.stringify(doc, null, 2)], { type: 'application/json' })
 		);
 		link.download = `${id}-backup-${new Date().toISOString().slice(0, 10)}.json`;
+		document.body.append(link);
 		link.click();
-		URL.revokeObjectURL(link.href);
+		link.remove();
+		// Safari starts a download a moment after the click: a link revoked now saves nothing.
+		setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
 		maintMsg = reply.not_kept
 			? `Backed up to this download, but the plugin couldn't keep a copy: ${reply.not_kept}`
 			: 'Backed up, and kept with the plugin too.';

@@ -2101,6 +2101,7 @@
 		border: 1px solid var(--line-strong);
 		border-radius: var(--r-s);
 		background: var(--surface);
+		-webkit-user-select: all;
 		user-select: all;
 		overflow-wrap: anywhere;
 	}

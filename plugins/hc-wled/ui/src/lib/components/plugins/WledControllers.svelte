@@ -158,8 +158,11 @@
 			new Blob([JSON.stringify(out, null, 2)], { type: 'application/json' })
 		);
 		a.download = `wled-backups-${new Date().toISOString().slice(0, 10)}.json`;
+		document.body.append(a);
 		a.click();
-		URL.revokeObjectURL(a.href);
+		a.remove();
+		// Safari starts a download a moment after the click: a link revoked now saves nothing.
+		setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
 		const n = Object.keys(out).length;
 		note =
 			`Backed up ${n} controller${n === 1 ? '' : 's'}` +
@@ -260,8 +263,11 @@
 			new Blob([JSON.stringify(r.backup, null, 2)], { type: 'application/json' })
 		);
 		a.download = `${k.device_id}-${k.file}`;
+		document.body.append(a);
 		a.click();
-		URL.revokeObjectURL(a.href);
+		a.remove();
+		// Safari starts a download a moment after the click: a link revoked now saves nothing.
+		setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
 	}
 
 	// ---- its settings ----

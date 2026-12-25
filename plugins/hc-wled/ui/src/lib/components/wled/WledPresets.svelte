@@ -119,8 +119,11 @@
 		const a = document.createElement('a');
 		a.href = URL.createObjectURL(blob);
 		a.download = `${id}-presets-${new Date().toISOString().slice(0, 10)}.json`;
+		document.body.append(a);
 		a.click();
-		URL.revokeObjectURL(a.href);
+		a.remove();
+		// Safari starts a download a moment after the click: a link revoked now saves nothing.
+		setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
 		message = reply.not_kept
 			? `Backed up to this download, but the plugin couldn't keep a copy: ${reply.not_kept}`
 			: 'Backed up, and kept with the plugin too.';
