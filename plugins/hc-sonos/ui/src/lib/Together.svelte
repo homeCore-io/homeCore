@@ -143,7 +143,7 @@
 	}
 	.sheet {
 		width: min(560px, 100%);
-		max-height: calc(100vh - 32px);
+		max-height: calc(100dvh - 32px);
 		overflow: auto;
 		display: flex;
 		flex-direction: column;
@@ -262,7 +262,7 @@
 		.sheet {
 			width: 100%;
 			border-radius: var(--radius-sheet, 18px) var(--radius-sheet, 18px) 0 0;
-			max-height: 92vh;
+			max-height: 92dvh;
 		}
 		.result {
 			width: auto;

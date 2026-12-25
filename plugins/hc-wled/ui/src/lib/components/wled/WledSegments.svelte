@@ -410,6 +410,7 @@
 		padding: 0;
 	}
 	.edge {
+		-webkit-user-select: none;
 		user-select: none;
 		position: absolute;
 		top: 0;

@@ -250,12 +250,13 @@
 		background: var(--surface);
 		color: var(--ink);
 		width: min(560px, calc(100vw - 32px));
-		max-height: calc(100vh - 48px);
+		max-height: calc(100dvh - 48px);
 		/* style-guard: ok a shadow has no named value */
 		box-shadow: 0 8px 30px rgba(0, 0, 0, 0.18);
 	}
 	.sheet::backdrop {
-		background: var(--scrim);
+		/* style-guard: ok ::backdrop has no tokens before Safari 17.4 */
+		background: var(--scrim, rgb(0 0 0 / 0.45));
 	}
 	.body {
 		display: flex;

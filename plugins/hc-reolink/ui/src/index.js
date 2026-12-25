@@ -455,7 +455,12 @@ class CameraPanel extends Screen {
 				};
 			if (light) {
 				$('.lt').onclick = () => this.send(light.device_id, { on: light.attributes.on !== true });
-				$('.br').onchange = (e) => this.send(light.device_id, { brightness_pct: Number(e.target.value) });
+				$('.br').onpointerdown = () => (this.dragging = true);
+				$('.br').onpointerup = $('.br').onpointercancel = () => (this.dragging = false);
+				$('.br').onchange = (e) => {
+					this.dragging = false;
+					this.send(light.device_id, { brightness_pct: Number(e.target.value) });
+				};
 			}
 			if (online && stream) this.play(stream);
 		}
@@ -470,7 +475,8 @@ class CameraPanel extends Screen {
 			lt.textContent = on ? 'On' : 'Off';
 			lt.setAttribute('aria-pressed', String(on));
 			const br = this.shadowRoot.querySelector('.br');
-			if (document.activeElement !== this && br) br.value = String(light.attributes.brightness_pct || 80);
+			// A dragged slider has no focus in Safari, so the press is what counts.
+			if (document.activeElement !== this && !this.dragging && br) br.value = String(light.attributes.brightness_pct || 80);
 			this.shadowRoot.querySelector('.brn').textContent = on ? `${light.attributes.brightness_pct}%` : '';
 		}
 		if (siren) {

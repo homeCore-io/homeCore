@@ -114,13 +114,19 @@
 	let pasted = $state('');
 	async function linkByPasting() {
 		failed = '';
+		// Opened now, in the click itself: Safari blocks a tab opened after a wait.
+		const tab = window.open('', '_blank');
 		const r = await hc.action('begin_link', { via: 'loopback' });
 		if (!r.ok || r.data.status === 'error' || !r.data.url) {
+			tab?.close();
 			failed = r.ok ? (r.data.error ?? 'The plugin gave no address.') : r.error;
 			return;
 		}
 		pasting = true;
-		window.open(r.data.url, '_blank', 'noopener');
+		if (tab) {
+			tab.opener = null;
+			tab.location.href = r.data.url;
+		} else window.open(r.data.url, '_blank', 'noopener');
 	}
 
 	async function signOut() {
