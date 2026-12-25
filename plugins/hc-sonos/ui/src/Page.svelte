@@ -316,7 +316,7 @@
 				<div class="favs">
 					{#each favs as f (f.title)}
 						{@const on = pickedKind === 'fav' && fav?.title === f.title}
-						<button class="fav" class:on aria-pressed={on} onclick={() => pick('fav', f.title)}>
+						<button class="fav" class:on aria-pressed={on} onclick={() => pick('fav', f.title)} title={f.title}>
 							<span class="ring"><Art src={f.image} fill radius={10} label={f.title} /></span>
 							<span class="fav-name">{f.title}</span>
 						</button>
@@ -331,7 +331,7 @@
 				<div class="favs">
 					{#each lists as f (f.title)}
 						{@const on = pickedKind === 'list' && fav?.title === f.title}
-						<button class="fav" class:on aria-pressed={on} onclick={() => pick('list', f.title)}>
+						<button class="fav" class:on aria-pressed={on} onclick={() => pick('list', f.title)} title={f.title}>
 							<span class="ring"><Art src={f.image} fill radius={10} label={f.title} /></span>
 							<span class="fav-name">{f.title}</span>
 						</button>
@@ -549,6 +549,11 @@
 		line-height: 18px;
 		font-weight: 600;
 		overflow-wrap: anywhere;
+		display: -webkit-box;
+		-webkit-box-orient: vertical;
+		-webkit-line-clamp: 2;
+		line-clamp: 2;
+		overflow: hidden;
 	}
 	.sub-head {
 		display: flex;

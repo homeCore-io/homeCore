@@ -187,14 +187,10 @@
 		{@const w = warningsAt(p)}
 		{@const hours = hoursOf(a)}
 		<section class="place" aria-label={p.name}>
-			{#if places.length > 1 || d}
+			{#if places.length > 1}
 				<div class="hc-toolbar">
-					{#if places.length > 1}
-						<h2 class="hc-section-title">{p.name}</h2>
-						<span class="hc-state" class:good={!failingAt(p)} class:bad={failingAt(p) > 0}>{failingAt(p) ? 'Not all of it can be read' : 'Up to date'}</span>
-					{/if}
-					<span class="grow"></span>
-					{#if d}<button class="hc-btn small" onclick={() => hc.ui.openDevice(p.device_id)}>Details</button>{/if}
+					<h2 class="hc-section-title">{p.name}</h2>
+					<span class="hc-state" class:good={!failingAt(p)} class:bad={failingAt(p) > 0}>{failingAt(p) ? 'Not all of it can be read' : 'Up to date'}</span>
 				</div>
 			{/if}
 
@@ -228,6 +224,7 @@
 
 			<div class="row">
 				<div class="hc-panel now">
+					{#if d}<button class="hc-btn small details" onclick={() => hc.ui.openDevice(p.device_id)}>Details</button>{/if}
 					<svg class="pic" class:wet={wet(a)} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"
 						><path d={iconOf(a)} /></svg
 					>
@@ -326,6 +323,12 @@
 		align-items: center;
 		gap: var(--space-6);
 		padding: var(--space-6);
+		position: relative;
+	}
+	.details {
+		position: absolute;
+		top: var(--space-3);
+		right: var(--space-3);
 	}
 	.next {
 		flex: 3 1 420px;
@@ -397,7 +400,7 @@
 		width: 28px;
 		max-width: 100%;
 		border-radius: var(--r-s);
-		background: var(--state-on);
+		background: var(--ink-3);
 	}
 	.bar.cold {
 		background: var(--state-info);

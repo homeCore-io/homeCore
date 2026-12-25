@@ -183,7 +183,9 @@
 							: rows.length
 								? 'Every device has a good signal'
 								: '',
-				bad: poor.length > 0
+				bad: poor.length > 0,
+				// Advice, not the fault: the count above is what is wrong.
+				calm: true
 			},
 			{ label: 'Controller', value: c.model || 'Not known', detail: c.location ? `In ${c.location}` : (c.rf_region ?? ''), bad: false },
 			{
@@ -227,7 +229,7 @@
 			<div class="hc-stat" class:bad={t.bad}>
 				<span class="hc-eyebrow">{t.label}</span>
 				<span class="hc-stat-value">{t.value}</span>
-				{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
+				{#if t.detail}<span class="hc-small" class:calm={t.calm}>{t.detail}</span>{/if}
 			</div>
 		{/each}
 	</section>
@@ -467,6 +469,9 @@
 		font-size: var(--text-small);
 		color: var(--ink-muted);
 		white-space: nowrap;
+	}
+	.hc-stat.bad .calm {
+		color: var(--ink-muted);
 	}
 	.hc-state {
 		white-space: normal;

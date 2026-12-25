@@ -84,17 +84,20 @@ pub fn system_config_descriptor() -> Value {
 
 fn server() -> Section {
     Section::new("server", "Server")
-        .help("Where the API and this UI answer.")
+        .help("Where the API and this app answer.")
         .field(
             Field::host("server.host")
-                .label("Host")
-                .help("Bind address. 0.0.0.0 = all interfaces.")
+                .label("Who can reach it")
+                .help(
+                    "This machine only (127.0.0.1) suits a setup behind hc-proxy. \
+                     The whole network (0.0.0.0) lets phones and displays connect directly.",
+                )
                 .default("0.0.0.0"),
         )
         .field(
             Field::port("server.port")
                 .label("Port")
-                .help("TCP port for the API. Default 8080.")
+                .help("The number after the colon in homeCore's address.")
                 .default(8080),
         )
 }
