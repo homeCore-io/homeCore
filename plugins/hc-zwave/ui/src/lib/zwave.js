@@ -65,6 +65,8 @@ export function dayWords(iso, now = Date.now()) {
 /** Where the plugin's own page and settings are, in the app. */
 export const pageHref = (hc) => `/settings/plugins/${encodeURIComponent(hc.pluginId)}`;
 export const settingsHref = (hc) => `${pageHref(hc)}?tab=settings`;
+/** The Devices tab, narrowed to one of its chips when given. */
+export const devicesHref = (hc, chip) => `${pageHref(hc)}?tab=devices${chip ? `&show=${encodeURIComponent(chip)}` : ''}`;
 
 // ---------------------------------------------------------------- devices
 
@@ -137,6 +139,25 @@ export const STATUS_WORDS = { alive: 'Answering', awake: 'Answering', asleep: 'A
 export function rowsOf(status, devices) {
 	const nodes = (status?.nodes ?? []).filter((n) => !n.is_controller);
 	return nodes.map((n) => ({ node: n, device: devices.find((d) => d.device_id === n.device_id) }));
+}
+
+/**
+ * Every device, each once, for the Devices tab: the network's nodes (not the
+ * controller) joined to homeCore's devices, then any device homeCore has
+ * that no node answers for. `node` is null for those: with Z-Wave JS
+ * connected they are no longer in the network (`left`), otherwise nothing is
+ * known about them yet.
+ */
+export function listOf(status, devices) {
+	// The controller is the plugin's connection: it is on Overview, not in the list.
+	const all = status?.nodes ?? [];
+	const nodes = all.filter((n) => !n.is_controller);
+	const connected = !!status?.nodes && status.connection?.state === 'connected';
+	const ids = new Set(all.map((n) => n.device_id));
+	return [
+		...nodes.map((n) => ({ id: n.device_id, node: n, device: devices.find((d) => d.device_id === n.device_id), left: false })),
+		...devices.filter((d) => !ids.has(d.device_id) && d.device_type !== 'gateway').map((d) => ({ id: d.device_id, node: null, device: d, left: connected }))
+	];
 }
 
 /** What needs someone, one line per device: not answering, battery, signal. */

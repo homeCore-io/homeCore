@@ -1,29 +1,25 @@
 <svelte:options customElement={{ tag: 'hc-mysa-page', props: { host: { type: 'Object' } } }} />
 
-<!-- hc-mysa's page: whether it is signed in to Mysa and until when, the
-     thermostats it found, and the way to sign in. Signing in goes to Mysa's
+<!-- hc-mysa's Overview: whether it is signed in to Mysa and until when, how
+     its thermostats are doing in figures, and the way to sign in. The
+     thermostats themselves are on the Devices tab (Devices.svelte). Signing in goes to Mysa's
      own site; Mysa sends the browser to homecore.io, which sends it back here
      with a code, and this page hands that to the plugin. Its settings are the
      app's Settings tab. -->
 <script>
+	import { adopt, noteOf as note, offline, readStatus, thermostatRows } from './lib/mysa.js';
+
 	/** @type {{ host: import('../../../../sdk/ui/index.js').Host }} */
 	let { host: hc } = $props();
 	const me = $host();
-
-	// The app's shared parts (hc-panel, hc-btn, hc-state, …) in this shadow root.
-	$effect(() => {
-		const root = me?.shadowRoot;
-		const sheet = hc?.theme?.sheet;
-		if (root && sheet && !root.adoptedStyleSheets.includes(sheet))
-			root.adoptedStyleSheets = [sheet, ...root.adoptedStyleSheets];
-	});
+	$effect(() => adopt(me, hc));
 
 	let status = $state(null);
 	let trouble = $state('');
 	async function load() {
-		const r = await hc.query('status', {});
+		const r = await readStatus(hc);
 		if (r.ok) {
-			status = r.data.result ?? r.data;
+			status = r.status;
 			trouble = '';
 		} else trouble = r.error;
 	}
@@ -45,6 +41,8 @@
 	let busy = $state('');
 	let said = $state('');
 	let failed = $state('');
+	// A sign-out or a refresh that didn't work.
+	let error = $state('');
 	let finished = false;
 	$effect(() => {
 		if (!hc || finished) return;
@@ -137,15 +135,19 @@
 			danger: true
 		});
 		if (!go) return;
-		await hc.action('sign_out', {});
-		said = 'Signed out.';
+		error = '';
+		const r = await hc.action('sign_out', {});
+		if (r.ok) said = 'Signed out.';
+		else error = `Couldn't sign out: ${r.error || 'the plugin gave no reason'}`;
 		void load();
 	}
 
 	let refreshing = $state(false);
 	async function refresh() {
 		refreshing = true;
-		await hc.action('refresh', {});
+		error = '';
+		const r = await hc.action('refresh', {});
+		if (!r.ok) error = `Couldn't refresh: ${r.error || 'the plugin gave no reason'}`;
 		setTimeout(() => {
 			refreshing = false;
 			void load();
@@ -163,45 +165,19 @@
 	const daysLeft = (iso) => Math.ceil((Date.parse(iso) - now) / 86_400_000);
 	const soon = $derived(status?.relink_due ? daysLeft(status.relink_due) <= 5 : false);
 
-	const deviceOf = (id) => devices.find((d) => d.device_id === id);
-	// Whole degrees in °F, as the Mysa app and the thermostat card show them;
-	// half degrees in °C, Mysa's own steps.
-	const show = (v) => {
-		const r = hc?.units ? hc.units.show(v, '°C') : { value: v, unit: '°C' };
-		const n = r.unit === '°F' ? Math.round(r.value) : Math.round(r.value * 2) / 2;
-		return `${n}${r.unit}`;
-	};
-	const tempOf = (d) => (typeof d?.attributes?.temperature === 'number' ? show(d.attributes.temperature) : '');
-	const targetOf = (d) => {
-		const a = d?.attributes ?? {};
-		if (a.hvac_mode === 'off') return 'Off';
-		if (a.hvac_mode === 'auto' && typeof a.heat_setpoint === 'number' && typeof a.cool_setpoint === 'number')
-			return `Heat ${show(a.heat_setpoint)}, cool ${show(a.cool_setpoint)}`;
-		const target = a.hvac_mode === 'cool' ? a.cool_setpoint : a.heat_setpoint;
-		return typeof target === 'number' ? show(target) : '';
-	};
-	const offline = (t, d) => t.connected === false || d?.available === false;
-	// What it is doing, as a tone and a word: amber heats, blue cools.
-	const MODES = { heat: 'Heat', cool: 'Cool', auto: 'Auto', dry: 'Dry', fan_only: 'Fan' };
-	const doing = (t, d) => {
-		const a = d?.attributes ?? {};
-		if (offline(t, d)) return ['bad', 'Offline'];
-		if (a.hvac_action === 'heating') return ['on', 'Heating'];
-		if (a.hvac_action === 'cooling') return ['info', 'Cooling'];
-		if (a.hvac_mode === 'off') return ['off', 'Off'];
-		if (a.hvac_action === 'idle') return ['off', 'Idle'];
-		return ['off', MODES[a.hvac_mode] ?? 'Idle'];
-	};
-	const noteOf = (t) =>
-		alerts.find((a) => a.device_id === t.device_id)?.reason ??
-		(t.connected === false ? 'Offline' : t.described === false ? 'Read-only for now' : '');
+	const noteOf = (t) => note(alerts, t);
+	const toDevices = (chip) =>
+		hc.ui.navigate(`/settings/plugins/${encodeURIComponent(hc.pluginId)}?tab=devices${chip ? `&show=${chip}` : ''}`);
 
-	const rows = $derived((status?.thermostats ?? []).map((t) => ({ t, d: deviceOf(t.device_id) })));
+	const rows = $derived(thermostatRows(status, devices, (d) => hc.devices.label(d)));
 	const away = $derived(rows.filter((r) => offline(r.t, r.d)));
 	const noted = $derived(rows.filter((r) => !!noteOf(r.t)));
+	// The Thermostats figure already says which are offline; the notice is for the other reasons.
+	const told = $derived(noted.filter((r) => !offline(r.t, r.d)));
+	const nameOf = (r) => r.t.name || (r.d ? hc.devices.label(r.d) : '') || r.t.mysa_id || 'A thermostat';
 	const reports = $derived(rows.some((r) => typeof r.d?.attributes?.hvac_action === 'string'));
 	const heating = $derived(rows.filter((r) => r.d?.attributes?.hvac_action === 'heating'));
-	const many = (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`;
+	// One with `show` opens the Devices tab: '' for all of it, or narrowed to that chip.
 	const stats = $derived(
 		status === null
 			? []
@@ -212,17 +188,19 @@
 								{
 									label: 'Thermostats',
 									value: rows.length,
-									detail: !rows.length ? 'None yet' : away.length ? `${away.length} offline` : 'All answering',
-									bad: away.length > 0
+									detail: !rows.length ? 'None yet' : away.length ? `${away.map(nameOf).join(', ')} offline` : 'All answering',
+									bad: away.length > 0,
+									show: away.length ? 'offline' : ''
 								},
 								...(reports
-									? [{ label: 'Heating now', value: heating.length, detail: heating.length ? heating.map((r) => r.t.name).filter(Boolean).join(', ') : 'Nothing is calling for heat' }]
+									? [{ label: 'Heating now', value: heating.length, detail: heating.length ? heating.map((r) => r.t.name).filter(Boolean).join(', ') : 'Nothing is calling for heat', show: heating.length ? 'heating' : undefined }]
 									: []),
 								{
 									label: 'Needs a look',
 									value: noted.length,
-									detail: noted.length ? many(noted.length, 'thermostat') : 'Nothing',
-									bad: noted.length > 0
+									detail: noted.length ? noted.map(nameOf).join(', ') : 'Nothing',
+									bad: noted.length > 0,
+									show: noted.length ? 'look' : undefined
 								}
 							]
 						: [])
@@ -234,11 +212,16 @@
 	{#if stats.length}
 		<section class="hc-stats" aria-label="Mysa at a glance">
 			{#each stats as s (s.label)}
-				<div class="hc-stat" class:bad={s.bad}>
+				{#snippet figure()}
 					<span class="hc-eyebrow">{s.label}</span>
 					<span class="hc-stat-value">{s.value}</span>
 					{#if s.detail}<span class="hc-small">{s.detail}</span>{/if}
-				</div>
+				{/snippet}
+				{#if s.show !== undefined}
+					<button type="button" class="hc-stat" class:bad={s.bad} onclick={() => toDevices(s.show)}>{@render figure()}</button>
+				{:else}
+					<div class="hc-stat" class:bad={s.bad}>{@render figure()}</div>
+				{/if}
 			{/each}
 		</section>
 	{/if}
@@ -246,45 +229,21 @@
 	{#if trouble}<div class="hc-notice bad" role="status"><span class="hc-notice-text">{trouble}</span></div>{/if}
 	{#if busy}<div class="hc-notice" role="status"><span class="hc-notice-text">{busy}</span></div>{/if}
 	{#if failed}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">Couldn't link: {failed}</span></div>{/if}
+	{#if error}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>{/if}
 	{#if said}<div class="hc-notice" role="status"><span class="hc-notice-text">{said}</span></div>{/if}
 
 	{#if status === null}
 		{#if !trouble}<div class="hc-empty"><span>Asking the plugin…</span></div>{/if}
 	{:else}
-		{#if status.linked}
-			<section class="hc-panel">
-				<div class="hc-panel-head">
-					<h2>Thermostats</h2>
-					<span class="hc-small">Open one to change it</span>
-				</div>
-				{#if rows.length === 0}
-					<div class="hc-empty">
-						<strong>None yet</strong>
-						<span>They appear within a minute or two of signing in.</span>
-					</div>
-				{:else}
-					<table class="hc-data hc-table">
-						<thead>
-							<tr><th scope="col">Thermostat</th><th scope="col">Now</th><th scope="col">Set to</th><th scope="col">Doing</th><th scope="col">Note</th></tr>
-						</thead>
-						<tbody>
-							{#each rows as { t, d } (t.device_id)}
-								{@const [tone, words] = doing(t, d)}
-								{@const f = noteOf(t)}
-								<!-- The name is the button; a click anywhere on the row reaches it too. -->
-								<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-								<tr onclick={() => hc.ui.openDevice(t.device_id)}>
-									<td><button class="name">{t.name || t.mysa_id}</button>{#if d?.room}<span class="hc-small">{d.room}</span>{/if}</td>
-									<td>{#if tempOf(d)}<span class="temp">{tempOf(d)}</span>{:else}<span class="hc-small">No reading yet</span>{/if}</td>
-									<td>{targetOf(d) || 'Not set'}</td>
-									<td><span class="hc-state {tone}">{words}</span></td>
-									<td class:trouble={!!f}>{f || 'Nothing'}</td>
-								</tr>
-							{/each}
-						</tbody>
-					</table>
-				{/if}
-			</section>
+		{#if status.linked && told.length}
+			<div class="hc-notice bad">
+				<span class="hc-notice-text"
+					>{told.length === 1 ? `${nameOf(told[0])} needs a look` : `${told.length} thermostats need a look`}<span class="hc-small"
+						>{told.length === 1 ? noteOf(told[0].t) : told.map((r) => `${nameOf(r)}: ${noteOf(r.t)}`).join(' · ')}</span
+					></span
+				>
+				<button class="hc-btn small" onclick={() => toDevices('look')}>Show {told.length === 1 ? 'it' : 'them'}</button>
+			</div>
 		{/if}
 
 		<section class="hc-panel">
@@ -390,7 +349,21 @@
 	</p>
 </div>
 
+<!-- TRANSITION(plugin-devices-tab): an app before 0.1.125 has no Devices tab for
+     a plugin's own screen, so the devices are drawn here, below Overview. -->
+{#if !customElements.get('hc-list-tools')}<hc-mysa-devices host={hc}></hc-mysa-devices>{/if}
+
 <style>
+	/* A figure that opens the Devices tab is still a figure. */
+	button.hc-stat {
+		color: inherit;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	button.hc-stat:hover {
+		border-color: var(--line-strong);
+	}
 	/* Only what the shared parts leave open: the page's rhythm, and the few
 	   things that are this page's own. */
 	.page {
@@ -401,38 +374,9 @@
 	.hc-panel {
 		overflow: hidden;
 	}
-	.hc-item-body .hc-small {
+	.hc-item-body .hc-small,
+	.hc-notice-text .hc-small {
 		display: block;
-	}
-	tbody tr {
-		cursor: pointer;
-	}
-	tbody tr:hover {
-		background: var(--surface-2);
-	}
-	.name {
-		display: block;
-		max-width: 100%;
-		padding: 0;
-		border: 0;
-		background: none;
-		color: inherit;
-		font: inherit;
-		font-weight: 600;
-		text-align: left;
-		overflow-wrap: anywhere;
-		cursor: pointer;
-	}
-	/* The reading is the row's headline. */
-	.temp {
-		font-size: var(--text-title, 22px);
-		line-height: 28px;
-		font-weight: 600;
-		white-space: nowrap;
-	}
-	.trouble {
-		color: var(--state-bad-ink);
-		font-weight: 600;
 	}
 	.acct {
 		display: flex;
@@ -478,10 +422,5 @@
 	}
 	.foot {
 		margin: 0;
-	}
-	@media (max-width: 640px) {
-		.hc-table tbody tr {
-			padding: var(--space-3) var(--space-4);
-		}
 	}
 </style>

@@ -1,23 +1,19 @@
 <svelte:options customElement={{ tag: 'hc-weather-page', props: { host: { type: 'Object' } } }} />
 
-<!-- hc-weather's page, inside the app's plugin frame (which has the title,
-     the state and the tabs): for each place, any warnings in force, the
-     weather now drawn large, the next 24 hours as bars, when each reading was
-     last fetched (or why it wasn't), and where the data comes from. -->
+<!-- hc-weather's Overview, inside the app's plugin frame (which has the
+     title, the state and the tabs): for each place, any warnings in force,
+     the weather now drawn large and the next 24 hours as bars. The places
+     themselves (how fresh each reading is, where it comes from, Details)
+     are on the Devices tab (Devices.svelte); reading everything again is
+     here, under Upkeep. -->
 <script>
 	/** @type {{ host: import('../../../../sdk/ui/index.js').Host }} */
-	import { ICONS, LABELS, SCENES, sceneOf } from './lib/sky.js';
+	import { ICONS, SCENES, sceneOf } from './lib/sky.js';
+	import { adopt, degText, failingAt, readPlaces, skyName as sky } from './lib/places.js';
 
 	let { host: hc } = $props();
 	const me = $host();
-
-	// The app's shared parts (hc-panel, hc-btn, hc-notice and the rest) in this shadow root.
-	$effect(() => {
-		const root = me?.shadowRoot;
-		const sheet = hc?.theme?.sheet;
-		if (root && sheet && !root.adoptedStyleSheets.includes(sheet))
-			root.adoptedStyleSheets = [sheet, ...root.adoptedStyleSheets];
-	});
+	$effect(() => adopt(me, hc));
 
 	// The person's units (app 0.1.21 and later); without them, homeCore's own.
 	let chosen = $state(undefined);
@@ -31,9 +27,7 @@
 	// A temperature in whole degrees, as the app's Weather card shows it: "56°F".
 	function deg(v) {
 		void chosen;
-		if (typeof v !== 'number' || !Number.isFinite(v)) return '';
-		const r = hc?.units ? hc.units.show(v, '°C') : { value: v, unit: '°C' };
-		return `${Math.round(r.value)}${r.unit}`;
+		return degText(hc, v);
 	}
 	// The same, short, for a bar's label: "56°".
 	function short(v) {
@@ -50,9 +44,9 @@
 	let places = $state(null);
 	let trouble = $state('');
 	async function load() {
-		const r = await hc.query('status', {});
+		const r = await readPlaces(hc);
 		if (r.ok) {
-			places = r.data.places ?? [];
+			places = r.places;
 			trouble = '';
 		} else trouble = r.error;
 	}
@@ -68,28 +62,8 @@
 		const t = setInterval(() => (now = Date.now()), 10_000);
 		return () => clearInterval(t);
 	});
-	function ago(iso) {
-		const t = Date.parse(iso ?? '');
-		if (!Number.isFinite(t)) return 'Not yet';
-		const s = Math.max(0, Math.round((now - t) / 1000));
-		if (s < 60) return 'Just now';
-		if (s < 3600) return `${Math.round(s / 60)} min ago`;
-		return `${Math.round(s / 3600)} h ago`;
-	}
-
-	const SOURCES = [
-		['now', 'The weather now'],
-		['forecast', 'Forecast'],
-		['air', 'Air quality'],
-		['warnings', 'Warnings']
-	];
-
 	const deviceOf = (p) => devices.find((d) => d.device_id === p.device_id);
-	// The sky's name and outline, from the tables the animated card uses.
-	const sky = (d) => {
-		const v = d?.attributes?.condition;
-		return typeof v === 'string' ? (LABELS[v] ?? v.replace(/_/g, ' ')) : '';
-	};
+	// The sky's outline, from the table the animated card uses.
 	function iconOf(a) {
 		const k = sceneOf(a?.condition);
 		if (a?.is_day === false && (k === 'clear' || k === 'partly')) return ICONS.moon;
@@ -151,22 +125,87 @@
 
 	// A warning's text, opened by "Read it".
 	let open = $state({});
-	const failingAt = (p) => Object.keys(p.failing ?? {}).length;
 
+	// The figures the page opens with. One with `show` opens the Devices tab:
+	// '' for all of it, or narrowed to that chip.
+	const list = (names) => names.filter(Boolean).join(', ');
+	const stats = $derived.by(() => {
+		const all = places ?? [];
+		if (!all.length) return [];
+		const away = all.filter((p) => deviceOf(p)?.available === false);
+		const warned = all.filter((p) => p.warnings?.length);
+		const failing = all.filter((p) => failingAt(p) > 0);
+		const n = warned.reduce((sum, p) => sum + p.warnings.length, 0);
+		return [
+			{
+				label: 'Places',
+				value: all.length,
+				detail: away.length ? `${list(away.map((p) => p.name))} not answering` : list(all.map((p) => p.name)),
+				bad: away.length > 0,
+				show: away.length ? 'offline' : ''
+			},
+			{
+				label: 'Warnings in force',
+				value: n,
+				detail: n ? list(warned.flatMap((p) => p.warnings.map((x) => x.event))) : 'None',
+				show: n ? 'warned' : undefined
+			},
+			{
+				label: 'Readings',
+				value: failing.length ? "Can't all be read" : 'Up to date',
+				detail: failing.length
+					? all.length > 1
+						? `${list(failing.map((p) => p.name))}: what is shown may be old`
+						: 'What is shown here may be old'
+					: 'Every place could be read',
+				bad: failing.length > 0,
+				show: failing.length ? 'failing' : undefined
+			}
+		];
+	});
+
+	// Read every place again now, rather than on its next turn.
 	let busy = $state(false);
+	let error = $state('');
 	async function refresh() {
 		busy = true;
-		await hc.action('refresh', {});
+		error = '';
+		const r = await hc.action('refresh', {});
+		if (!r.ok) error = `Couldn't refresh: ${r.error || 'the plugin gave no reason'}`;
+		else if (r.data?.status === 'error') error = `Couldn't refresh: ${r.data.error || 'the plugin gave no reason'}`;
 		setTimeout(() => {
 			busy = false;
 			void load();
 		}, 3000);
 	}
 	const may = $derived(hc?.me?.can?.('devices:write') ?? hc?.me?.isAdmin ?? false);
+	const toDevices = (chip) =>
+		hc.ui.navigate(`/settings/plugins/${encodeURIComponent(hc.pluginId)}?tab=devices${chip ? `&show=${chip}` : ''}`);
 </script>
 
 <div class="page">
-	{#if trouble}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{trouble}</span></div>{/if}
+	{#if stats.length}
+		<section class="hc-stats" aria-label="Weather at a glance">
+			{#each stats as t (t.label)}
+				{#snippet figure()}
+					<span class="hc-eyebrow">{t.label}</span>
+					<span class="hc-stat-value">{t.value}</span>
+					<span class="hc-small">{t.detail}</span>
+				{/snippet}
+				{#if t.show !== undefined}
+					<button type="button" class="hc-stat" class:bad={t.bad} onclick={() => toDevices(t.show)}>{@render figure()}</button>
+				{:else}
+					<div class="hc-stat" class:bad={t.bad}>{@render figure()}</div>
+				{/if}
+			{/each}
+		</section>
+	{/if}
+	{#if error}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>{/if}
+	{#if trouble}
+		<div class="hc-notice bad" role="alert">
+			<span class="hc-notice-text">The plugin didn't answer "status": {trouble}<span class="hc-small">Trying again every 30 seconds.</span></span>
+		</div>
+	{/if}
 	{#if places === null}
 		{#if !trouble}<p class="hc-small" role="status">Asking the plugin</p>{/if}
 	{:else if places.length === 0}
@@ -224,7 +263,6 @@
 
 			<div class="row">
 				<div class="hc-panel now">
-					{#if d}<button class="hc-btn small details" onclick={() => hc.ui.openDevice(p.device_id)}>Details</button>{/if}
 					<svg class="pic" class:wet={wet(a)} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"
 						><path d={iconOf(a)} /></svg
 					>
@@ -259,46 +297,55 @@
 				{/if}
 			</div>
 
-			<div class="row">
-				<div class="hc-panel half">
-					<div class="hc-panel-head">
-						<h3>How fresh it is</h3>
-						{#if may}<button class="hc-btn small" disabled={busy} onclick={refresh}>{busy ? 'Refreshing' : 'Refresh now'}</button>{/if}
-					</div>
-					<div class="hc-list">
-						{#each SOURCES as [k, label] (k)}
-							<div class="hc-item">
-								<span class="hc-item-body">{label}</span>
-								{#if p.failing?.[k]}
-									<span class="hc-state bad">Can't read it: {p.failing[k]}</span>
-								{:else}
-									<span class="hc-small">{ago(p.updated?.[k])}</span>
-								{/if}
-							</div>
-						{/each}
-					</div>
-				</div>
-				<div class="hc-panel half">
-					<div class="hc-panel-head"><h3>Where it comes from</h3></div>
-					<dl class="hc-kv">
-						<dt>Place</dt>
-						<dd>{p.name} <span class="hc-small">{p.latitude.toFixed(3)}, {p.longitude.toFixed(3)}</span></dd>
-						<dt>Warnings from</dt>
-						<dd>{p.warnings_from}</dd>
-					</dl>
-					<p class="hc-small credit">
-						Weather data by <a href="https://open-meteo.com/" target="_blank" rel="noreferrer">Open-Meteo.com</a>
-						(<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">CC BY 4.0</a>). Warnings from the
-						US National Weather Service and
-						<a href="https://meteoalarm.org/" target="_blank" rel="noreferrer">MeteoAlarm</a>.
-					</p>
-				</div>
-			</div>
 		</section>
 	{/each}
+	{#if may && places?.length}
+		<section class="hc-panel">
+			<div class="hc-panel-head">
+				<h2>Upkeep</h2>
+				<span class="hc-small">Things you rarely need</span>
+			</div>
+			<ul class="hc-list">
+				<li class="hc-item">
+					<span class="hc-item-body"
+						>Read the weather again<span class="hc-small">Reads every place's weather and warnings now, rather than on their next turn.</span></span
+					>
+					<button class="hc-btn small" disabled={busy} onclick={refresh}>{busy ? 'Refreshing' : 'Refresh now'}</button>
+				</li>
+			</ul>
+		</section>
+	{/if}
+	<!-- The data's license asks for its name wherever the data is shown. -->
+	<p class="hc-small credit">
+		Weather data by <a href="https://open-meteo.com/" target="_blank" rel="noreferrer">Open-Meteo.com</a>
+		(<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">CC BY 4.0</a>).
+	</p>
 </div>
 
+<!-- TRANSITION(plugin-devices-tab): an app before 0.1.125 has no Devices tab for
+     a plugin's own screen, so the devices are drawn here, below Overview. -->
+{#if !customElements.get('hc-list-tools')}<hc-weather-devices host={hc}></hc-weather-devices>{/if}
+
 <style>
+	/* A figure that opens the Devices tab is still a figure. */
+	button.hc-stat {
+		color: inherit;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	button.hc-stat:hover {
+		border-color: var(--line-strong);
+	}
+	.hc-item-body > .hc-small {
+		display: block;
+	}
+	.credit {
+		margin: 0;
+	}
+	.credit a {
+		color: inherit;
+	}
 	.page,
 	.place {
 		display: flex;
@@ -323,19 +370,9 @@
 		align-items: center;
 		gap: var(--space-6);
 		padding: var(--space-6);
-		position: relative;
-	}
-	.details {
-		position: absolute;
-		top: var(--space-3);
-		right: var(--space-3);
 	}
 	.next {
 		flex: 3 1 420px;
-	}
-	.half {
-		flex: 1 1 320px;
-		align-self: flex-start;
 	}
 	.pic {
 		flex: none;
@@ -437,14 +474,6 @@
 	}
 	.hc-state {
 		white-space: normal;
-	}
-	.credit {
-		margin: 0;
-		padding: 0 var(--space-4) var(--space-4);
-		line-height: 19px;
-	}
-	.credit a {
-		color: inherit;
 	}
 	/* A phone: the picture above the reading, narrower bars. */
 	@media (max-width: 640px) {

@@ -172,3 +172,59 @@ export function uvWords(uv) {
 	if (n === undefined) return '';
 	return n < 3 ? 'low' : n < 6 ? 'moderate' : n < 8 ? 'high' : n < 11 ? 'very high' : 'extreme';
 }
+
+/**
+ * The gateway's sensor slots (`type` in its sensor list) that can feed a
+ * device, by its local id. Only what the plugin's own `retire.rs` knows
+ * (`feeding_slots`, and the slot list in its tests): a device not here shows
+ * no signal instead of a guessed one. Soil sensors and the indoor readings
+ * are not mapped there, so they are not mapped here.
+ */
+export function slotsFor(deviceId) {
+	const local = String(deviceId ?? '').split('.').slice(1).join('.');
+	const channel = (slug, first, count) => {
+		const m = local.match(new RegExp(`^${slug}_(\\d+)$`));
+		const n = m ? Number(m[1]) : 0;
+		return n >= 1 && n <= count ? [first + n - 1] : null;
+	};
+	// The outdoor array: a WS90 (48), a WS85 (49) or a WS65/WS69 (0).
+	if (local === 'weather') return [48, 49, 0];
+	// The tipping bucket: a WH40, a WN20, or the bucket in a WS65/WS69.
+	if (local === 'rain') return [3, 70, 0];
+	// The piezo gauge in a WS90 or a WS85.
+	if (local === 'piezo_rain') return [48, 49];
+	if (local === 'lightning') return [26];
+	return (
+		channel('temp', 6, 8) ?? // WH31
+		channel('pm25', 22, 4) ?? // WH41
+		channel('leak', 27, 4) ?? // WH55
+		channel('tf', 31, 8) ?? // WN34
+		channel('leaf', 40, 8) ?? // WN35
+		channel('lds', 66, 4) ?? // WH54
+		[]
+	);
+}
+
+/** The sensors the gateway has paired, from the `sensors` or `refresh_sensors` answer: no empty or turned-off slots. */
+export function pairedSensors(data) {
+	const pages = Object.values(data?.sensors ?? {}).flatMap((p) => (Array.isArray(p) ? p : []));
+	return pages.filter((s) => s.idst === '1' && !/^F{7}[EF]$/i.test(s.id ?? ''));
+}
+
+/** A page of the sensor list that did not arrive, in words, or ''. */
+export function pagesMissing(data) {
+	const bad = Object.values(data?.sensors ?? {}).filter((p) => !Array.isArray(p));
+	return bad.length ? String(bad[0]?.error ?? 'part of the list did not arrive') : '';
+}
+
+/** The paired sensor behind a device, or undefined: what the gateway hears it at. */
+export function sensorFor(deviceId, paired) {
+	for (const t of slotsFor(deviceId)) {
+		const s = paired.find((x) => Number(x.type) === t);
+		if (s) return s;
+	}
+	return undefined;
+}
+
+/** A signal's bars, 0 to 4. */
+export const bars = (s) => Math.max(0, Math.min(4, Number(s) || 0));

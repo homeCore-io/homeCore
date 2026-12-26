@@ -1,31 +1,21 @@
 <!--
-	The WLED plugin's controllers (hc-wled): each with its room, the address
-	the plugin reaches it at (changed here), whether changes arrive pushed or
-	polled, its hardware and firmware; finding more on the network, adding one
-	by address, removing one; and what spans controllers — copying presets,
-	backing them all up, updating firmware one at a time; and the plugin's
-	own few settings.
-
-	The plugin reads its controllers when it starts, so a change to the list
-	restarts it.
+	The WLED plugin's Overview (hc-wled): figures at a glance, homeCore's
+	alerts on its controllers, what spans controllers (copying presets,
+	backing them all up, updating firmware one at a time) and the plugin's own
+	few settings. The controllers themselves, with finding, adding and
+	removing them, are on the Devices tab (WledDevices.svelte).
 -->
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { host } from '#lib/host.js';
 	import type { Alert } from '../../../../../../../sdk/ui/index.js';
-	import { page } from '$app/state';
-	import type { CoreDevice } from '#lib/devices.js';
 	import { displayName } from '#lib/devices.js';
 	import { devices } from '#lib/devices.svelte.js';
-	import { rooms } from '#lib/rooms.svelte.js';
-	import { roomOf } from '#lib/summary.js';
 	import { commands } from '#lib/commands.svelte.js';
 	import { session } from '#lib/me.svelte.js';
 	import { ask } from '#lib/confirm.svelte.js';
-	import { deviceHref } from '#lib/popup.js';
 	import { lifecycle, loadConfig, runAction, saveConfig } from '#lib/pluginAdmin.js';
-	import { effectNames, isWled, mainSegment, nameOf, presetsOf, segmentCss, wledId } from '#lib/wled.js';
-	import { wledCatalogs } from '#lib/wledCatalog.svelte.js';
+	import { isWled, wledId } from '#lib/wled.js';
 	import WledAutoUpdate from '#lib/components/wled/WledAutoUpdate.svelte';
 
 	const list = $derived(
@@ -52,67 +42,6 @@
 			return null;
 		}
 		return r.data.kind === 'reply' ? r.data.reply : {};
-	}
-
-	// ---- one controller ----
-	let editing = $state<string | null>(null);
-	let address = $state('');
-	async function saveAddress(d: CoreDevice) {
-		if (!address.trim()) return;
-		if (await reply('update_device', { device_id: d.device_id, host: address.trim() })) {
-			editing = null;
-			await restartPlugin(`${displayName(d)} is at ${address.trim()} now.`);
-		}
-	}
-	async function remove(d: CoreDevice) {
-		if (
-			!(await ask({
-				title: `Stop looking after ${displayName(d)}? It leaves homeCore, and automations that use it stop working.`,
-				go: 'Remove',
-				stay: 'Keep it'
-			}))
-		)
-			return;
-		if (await reply('remove_device', { device_id: d.device_id }))
-			await restartPlugin(`${displayName(d)} is removed.`);
-	}
-	async function restart(d: CoreDevice) {
-		if (
-			!(await ask({
-				title: `Restart ${displayName(d)}? Its lights go out for a few seconds.`,
-				go: 'Restart',
-				stay: 'Not now'
-			}))
-		)
-			return;
-		void commands.act(d.device_id, 'restart');
-	}
-
-	// ---- finding more ----
-	type Found = { name?: string; ip?: string; vid?: number; source?: string };
-	let found = $state<Found[] | null>(null);
-	let dismissed = $state<Set<string>>(new Set());
-	const known = (ip?: string) =>
-		!!ip && list.some((d) => d.attributes.address === ip || d.attributes.ip === ip);
-	async function discover() {
-		busy = true;
-		note = 'Looking on the network.';
-		const r = await reply('discover_devices', {});
-		busy = false;
-		if (!r) return;
-		found = Array.isArray(r.discovered) ? (r.discovered as Found[]) : [];
-		const fresh = found.filter((f) => !known(f.ip)).length;
-		note = fresh ? '' : 'Nothing new on the network.';
-	}
-	let newHost = $state('');
-	async function add(host: string, name?: string) {
-		busy = true;
-		const r = await reply('add_device', { host, ...(name ? { name } : {}) });
-		busy = false;
-		if (r) {
-			newHost = '';
-			await restartPlugin(`${String(r.name ?? host)} is added.`);
-		}
 	}
 
 	// ---- across controllers ----
@@ -309,36 +238,13 @@
 		await restartPlugin('Settings saved.');
 	}
 
-	const signal = (d: CoreDevice) =>
-		typeof d.attributes.wifi_signal_pct === 'number'
-			? `${d.attributes.wifi_signal_pct}%`
-			: 'Not measured';
-
-	// ---- what each is showing, live ----
-	$effect(() => {
-		for (const d of list) if (d.available) wledCatalogs.ensure(d);
-	});
-	const preview = (d: CoreDevice) => segmentCss(mainSegment(d), wledCatalogs.of(d).catalog);
-	/** [tone, words]: not answering, off, or the preset or effect it runs. */
-	function nowOf(d: CoreDevice): [string, string] {
-		if (!d.available) return ['bad', 'Not answering'];
-		if (d.attributes.on !== true) return ['off', 'Off'];
-		const all = presetsOf(d);
-		const playlist = all.find((p) => p.id === d.attributes.playlist_id);
-		const running = all.find((p) => p.id === d.attributes.preset_id);
-		const fx = nameOf(effectNames(d), mainSegment(d)?.effect_id);
-		return ['on', playlist?.name ?? running?.name ?? fx ?? 'On'];
-	}
-	const firmwareOf = (d: CoreDevice) =>
-		d.attributes.firmware_update_available === true
-			? `${d.sw_version ?? 'Not known'}, ${d.attributes.firmware_latest} is out`
-			: (d.sw_version ?? 'Not known');
-
 	// ---- at a glance ----
 	const quiet = $derived(list.filter((d) => !d.available));
 	const lit = $derived(list.filter((d) => d.available && d.attributes.on === true));
 	const polled = $derived(list.filter((d) => d.available && d.attributes.connection !== 'push'));
-	const stats = $derived([
+	// One with `show` opens the Devices tab: '' for all of it, or narrowed to that chip.
+	type Stat = { label: string; value: string; detail: string; bad: boolean; show?: string };
+	const stats = $derived<Stat[]>([
 		{
 			label: 'Controllers',
 			value: String(list.length),
@@ -347,13 +253,15 @@
 				: quiet.length
 					? `${quiet.length} not answering`
 					: 'All answering',
-			bad: quiet.length > 0
+			bad: quiet.length > 0,
+			show: quiet.length ? 'quiet' : ''
 		},
 		{
 			label: 'On now',
 			value: `${lit.length} of ${list.length}`,
 			detail: lit.length ? lit.map((d) => displayName(d)).join(', ') : 'All dark',
-			bad: false
+			bad: false,
+			show: lit.length ? 'on' : undefined
 		},
 		{
 			label: 'Updates arrive',
@@ -361,175 +269,72 @@
 			detail: polled.length
 				? 'A polled controller is read every few seconds'
 				: 'Changes show the moment they happen',
-			bad: false
+			bad: false,
+			show: polled.length ? 'polled' : undefined
 		},
 		{
 			label: 'Firmware',
 			value: waiting.length ? `${waiting.length} can update` : 'Up to date',
 			detail: waiting.length ? waiting.map((d) => displayName(d)).join(', ') : 'Nothing waiting',
-			bad: false
+			bad: false,
+			show: waiting.length ? 'update' : undefined
 		}
 	]);
+
+	/** The Devices tab, narrowed to one of its chips when given. */
+	const devicesHref = (chip?: string) =>
+		`/settings/plugins/${encodeURIComponent(wledId())}?tab=devices${chip ? `&show=${chip}` : ''}`;
 
 	// ---- homeCore's alerts on its controllers ----
 	let alerts = $state<Alert[]>([]);
 	onMount(() => host().alerts?.subscribe((l) => (alerts = l ?? [])));
 	const raised = $derived(alerts.filter((a) => !a.acknowledged));
+	// Not answering, and no alert above already says so.
+	const silent = $derived(quiet.filter((d) => !raised.some((a) => a.device_id === d.device_id)));
 </script>
 
 <div class="page">
 	<section class="hc-stats" aria-label="WLED at a glance">
 		{#each stats as t (t.label)}
-			<div class="hc-stat" class:bad={t.bad}>
+			{#snippet figure()}
 				<span class="hc-eyebrow">{t.label}</span>
 				<span class="hc-stat-value">{t.value}</span>
 				<span class="hc-small">{t.detail}</span>
-			</div>
+			{/snippet}
+			{#if t.show !== undefined}
+				<button
+					type="button"
+					class="hc-stat"
+					class:bad={t.bad}
+					onclick={() => host().ui.navigate(devicesHref(t.show))}>{@render figure()}</button
+				>
+			{:else}
+				<div class="hc-stat" class:bad={t.bad}>{@render figure()}</div>
+			{/if}
 		{/each}
 	</section>
 
 	{#if note}<div class="hc-notice" role="status"><span class="hc-notice-text">{note}</span></div>{/if}
+	{#if silent.length}
+		<div class="hc-notice bad">
+			<span class="hc-notice-text"
+				>{silent.map((d) => displayName(d)).join(', ')}
+				{silent.length === 1 ? 'isn’t' : 'aren’t'} answering<span class="hc-small"
+					>Check {silent.length === 1 ? 'its' : 'their'} power and Wi-Fi. If an address changed,
+					set the new one on its row in Devices.</span
+				></span
+			>
+			<button class="hc-btn small" onclick={() => host().ui.navigate(devicesHref('quiet'))}
+				>Show {silent.length === 1 ? 'it' : 'them'}</button
+			>
+		</div>
+	{/if}
 	{#each raised as a (a.id)}
 		<div class="hc-notice" class:bad={a.severity === 'error' || a.severity === 'critical'}>
 			<span class="hc-notice-text">{a.message}</span>
 			<button class="hc-btn small" onclick={() => host().ui.openDevice(a.device_id)}>Open it</button>
 		</div>
 	{/each}
-	{#if found}
-		{#each found.filter((f) => !known(f.ip) && !dismissed.has(f.ip ?? '')) as f (f.ip)}
-			<div class="hc-notice">
-				<span class="hc-notice-text"
-					>Found on the network, not added: {f.name ?? 'a WLED'}<span class="hc-small hc-num"
-						>{f.ip}</span
-					></span
-				>
-				<span class="acts">
-					<button class="hc-btn small go" disabled={busy} onclick={() => f.ip && add(f.ip, f.name)}
-						>Add it</button
-					>
-					<button
-						class="hc-btn small"
-						onclick={() => (dismissed = new Set([...dismissed, f.ip ?? '']))}>Not this one</button
-					>
-				</span>
-			</div>
-		{/each}
-	{/if}
-
-	<section class="hc-panel">
-		<div class="hc-panel-head">
-			<h2>Controllers</h2>
-			{#if admin}
-				<button class="hc-btn go" disabled={busy} onclick={discover}>Look for controllers</button>
-			{:else}
-				<span class="hc-small">Open one for its look, presets and playlists</span>
-			{/if}
-		</div>
-		{#if list.length}
-			<table class="hc-data hc-table">
-				<thead>
-					<tr
-						><th scope="col">Controller</th><th scope="col">Now</th><th scope="col">Address</th><th
-							scope="col">Updates</th
-						><th scope="col">LEDs</th><th scope="col">Signal</th><th scope="col">Firmware</th><th
-							scope="col"
-							class="end"><span class="sr">Actions</span></th
-						></tr
-					>
-				</thead>
-				<tbody>
-					{#each list as d (d.device_id)}
-						{@const a = d.attributes}
-						{@const [tone, words] = nowOf(d)}
-						<tr>
-							<td>
-								<div class="dev">
-									<span
-										class="strip"
-										class:dim={!d.available || a.on !== true}
-										style:background={d.available ? preview(d) : undefined}
-										aria-hidden="true"
-									></span>
-									<span class="who">
-										<a class="name" href={deviceHref(d.device_id, page.url)} title={displayName(d)}
-											>{displayName(d)}</a
-										>
-										<span class="hc-small">{roomOf(d, rooms.list)?.name ?? 'Not in a room'}</span>
-									</span>
-								</div>
-							</td>
-							<td><span class="hc-state {tone}">{words}</span></td>
-							<td>
-								{#if editing === d.device_id}
-									<form class="inline" onsubmit={(e) => (e.preventDefault(), saveAddress(d))}>
-										<input
-											class="hc-input"
-											bind:value={address}
-											aria-label={`Address of ${displayName(d)}`}
-										/>
-										<button class="hc-btn small">Save</button>
-										<button type="button" class="hc-btn small quiet" onclick={() => (editing = null)}
-											>Cancel</button
-										>
-									</form>
-								{:else}
-									<span class="hc-num">{a.address ?? a.ip ?? 'Not known'}</span>
-									{#if admin}<button
-											class="hc-btn small quiet"
-											onclick={() => (
-												(editing = d.device_id),
-												(address = String(a.address ?? a.ip ?? ''))
-											)}>Change</button
-										>{/if}
-								{/if}
-							</td>
-							<td>
-								{#if d.available}<span class="hc-state {a.connection === 'push' ? 'good' : 'info'}"
-										>{a.connection === 'push' ? 'Live' : 'Polled'}</span
-									>{:else}<span class="hc-state off">None</span>{/if}
-							</td>
-							<td class="hc-num">{a.led_count ?? 'Not known'}</td>
-							<td class="hc-num">{signal(d)}</td>
-							<td class:waiting={a.firmware_update_available === true}>{firmwareOf(d)}</td>
-							<td class="end acts-cell">
-								<button
-									class="hc-btn small"
-									disabled={!d.available}
-									onclick={() => commands.act(d.device_id, 'identify')}>Identify</button
-								>
-								{#if admin}
-									<button class="hc-btn small" disabled={!d.available} onclick={() => restart(d)}
-										>Restart</button
-									>
-								{/if}
-							</td>
-						</tr>
-					{/each}
-				</tbody>
-			</table>
-		{:else}
-			<div class="hc-empty">
-				<strong>No controllers yet</strong>
-				<span
-					>{admin
-						? 'Look for controllers on the network, or add one by its address.'
-						: 'An admin can add one here.'}</span
-				>
-			</div>
-		{/if}
-		{#if admin}
-			<form class="foot inline" onsubmit={(e) => (e.preventDefault(), add(newHost.trim()))}>
-				<input
-					class="hc-input"
-					bind:value={newHost}
-					placeholder="192.168.1.80 or wled-garage.local"
-					aria-label="A controller's address"
-				/>
-				<button class="hc-btn" disabled={busy || !newHost.trim()}>Add one by address</button>
-			</form>
-		{/if}
-	</section>
-
 	{#if admin}
 		<div class="pair">
 			<section class="hc-panel">
@@ -676,33 +481,20 @@
 			</section>
 		</div>
 
-		{#if list.length}
-			<section class="hc-panel">
-				<div class="hc-panel-head">
-					<h2>Upkeep</h2>
-					<span class="hc-small">Rarely needed</span>
-				</div>
-				<ul class="hc-list">
-					{#each list as d (d.device_id)}
-						<li class="hc-item">
-							<span class="hc-item-body"
-								>Remove {displayName(d)}<span class="hc-small"
-									>It leaves homeCore, and automations that use it stop working. You can add it again
-									later.</span
-								></span
-							>
-							<button class="hc-btn small danger" disabled={busy} onclick={() => remove(d)}
-								>Remove</button
-							>
-						</li>
-					{/each}
-				</ul>
-			</section>
-		{/if}
 	{/if}
 </div>
 
 <style>
+	/* A figure that opens the Devices tab is still a figure. */
+	button.hc-stat {
+		color: inherit;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	button.hc-stat:hover {
+		border-color: var(--line-strong);
+	}
 	/* Only what the shared parts leave open: the page's rhythm, and the few
 	   things that are this page's own. */
 	.page {
@@ -714,83 +506,8 @@
 	.hc-item-body .hc-small {
 		display: block;
 	}
-	.acts {
-		display: flex;
-		flex-wrap: wrap;
-		gap: var(--space-2);
-	}
 	.hc-panel {
 		overflow: hidden;
-	}
-	.sr {
-		position: absolute;
-		width: 1px;
-		height: 1px;
-		overflow: hidden;
-		clip-path: inset(50%);
-	}
-	/* What the controller shows now: its colors are the data. */
-	.dev {
-		display: flex;
-		align-items: center;
-		gap: var(--space-3);
-		min-width: 0;
-	}
-	.strip {
-		flex: none;
-		width: 44px;
-		height: 28px;
-		border-radius: var(--r-s);
-		border: 1px solid var(--line);
-		background: var(--surface-2);
-	}
-	.strip.dim {
-		opacity: 0.35;
-	}
-	.who {
-		display: flex;
-		flex-direction: column;
-		min-width: 0;
-	}
-	.name {
-		display: block;
-		max-width: 22ch;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-		color: inherit;
-		font-weight: 600;
-		text-decoration: none;
-	}
-	.name:hover {
-		text-decoration: underline;
-	}
-	.hc-state {
-		white-space: normal;
-	}
-	.waiting {
-		color: var(--state-on-ink);
-		font-weight: 600;
-	}
-	.acts-cell {
-		white-space: nowrap;
-	}
-	.acts-cell .hc-btn + .hc-btn {
-		margin-left: var(--space-1);
-	}
-	.inline {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: var(--space-2);
-	}
-	.inline .hc-input {
-		flex: 1 1 160px;
-		min-width: 0;
-	}
-	.foot {
-		padding: var(--space-3) var(--space-4);
-		border-top: 1px solid var(--line);
 	}
 	.pair {
 		display: grid;
@@ -850,15 +567,5 @@
 	.save {
 		display: flex;
 		justify-content: flex-end;
-	}
-	/* A phone: the kit stacks the table as a card per controller; give the
-	   cards the panel's inset. */
-	@media (max-width: 640px) {
-		.hc-table tbody tr {
-			padding: var(--space-3) var(--space-4);
-		}
-		.acts-cell {
-			white-space: normal;
-		}
 	}
 </style>

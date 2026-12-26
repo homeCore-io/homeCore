@@ -1,12 +1,12 @@
 <svelte:options customElement={{ tag: 'hc-ecowitt-page', props: { host: { type: 'Object' } } }} />
 
 <!-- hc-ecowitt's page, inside the app's frame: figures at a glance (is the
-     gateway reporting, sensors, batteries); the weather now, large; every
-     sensor with its reading, battery and when it was heard; the gateway and
-     what it hears; the receiver's settings; and the rarely needed. -->
+     gateway reporting, sensors, batteries); the weather now, large; the
+     gateway and what it hears; the receiver's settings; and the rarely
+     needed. The sensors themselves are on the Devices tab (Devices.svelte). -->
 <script>
 	import Now from './lib/Now.svelte';
-	import { adopt, ago, battery, batteryLow, kindOf, reading, stale } from './lib/weather.js';
+	import { adopt, ago, bars, batteryLow, pagesMissing, pairedSensors, stale } from './lib/weather.js';
 	import { follow } from './lib/units.svelte.js';
 
 	/** @type {{ host: import('../../../../sdk/ui/index.js').Host }} */
@@ -117,11 +117,21 @@
 		const r = await hc.action('refresh_sensors', {});
 		hearing = false;
 		if (!r.ok) return void (msg = r.error);
-		const pages = Object.values(r.data.sensors ?? {}).flatMap((p) => (Array.isArray(p) ? p : []));
-		heard = pages.filter((s) => s.idst === '1' && !/^F{7}[EF]$/i.test(s.id ?? ''));
+		heard = pairedSensors(r.data);
+		// Half an answer is said, not shown as the whole list.
+		const missing = pagesMissing(r.data);
+		if (missing) msg = `The gateway sent only part of its sensor list: ${missing}`;
 	}
-	const bars = (s) => Math.max(0, Math.min(4, Number(s) || 0));
 
+	/** The Devices tab, narrowed to one of its chips when given. */
+	const toDevices = (chip) => hc.ui.navigate(`/settings/plugins/${encodeURIComponent(hc.pluginId)}?tab=devices${chip ? `&show=${chip}` : ''}`);
+	/** A few names, then how many more. */
+	const names = (list) => {
+		const first = list.slice(0, 3).map((d) => hc.devices.label(d));
+		return list.length > 3 ? `${first.join(', ')} and ${list.length - 3} more` : first.join(', ');
+	};
+
+	// `show`: the tile opens the Devices tab ('' for all of it, or one chip).
 	const stats = $derived([
 		{
 			label: 'Gateway',
@@ -132,14 +142,16 @@
 		{
 			label: 'Sensors',
 			value: String(sensors.length),
-			detail: quiet.length ? `${quiet.length} gone quiet` : sensors.length ? 'All heard lately' : 'None yet',
-			bad: quiet.length > 0
+			detail: quiet.length ? `Gone quiet: ${names(quiet)}` : sensors.length ? 'All heard lately' : 'None yet',
+			bad: quiet.length > 0,
+			show: quiet.length ? 'quiet' : ''
 		},
 		{
 			label: 'Batteries',
 			value: low.length ? `${low.length} low` : sensors.length ? 'Fine' : 'None',
 			detail: low.length ? low.map((d) => hc.devices.label(d)).join(', ') : '',
-			bad: low.length > 0
+			bad: low.length > 0,
+			show: low.length ? 'low' : undefined
 		},
 		{
 			label: 'Firmware',
@@ -161,11 +173,19 @@
 <div class="page">
 	<section class="hc-stats" aria-label="Ecowitt at a glance">
 		{#each stats as t (t.label)}
-			<div class="hc-stat" class:bad={t.bad}>
-				<span class="hc-eyebrow">{t.label}</span>
-				<span class="hc-stat-value">{t.value}</span>
-				{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
-			</div>
+			{#if t.show !== undefined}
+				<button type="button" class="hc-stat" class:bad={t.bad} onclick={() => toDevices(t.show)}>
+					<span class="hc-eyebrow">{t.label}</span>
+					<span class="hc-stat-value">{t.value}</span>
+					{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
+				</button>
+			{:else}
+				<div class="hc-stat" class:bad={t.bad}>
+					<span class="hc-eyebrow">{t.label}</span>
+					<span class="hc-stat-value">{t.value}</span>
+					{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
+				</div>
+			{/if}
 		{/each}
 	</section>
 
@@ -191,37 +211,6 @@
 	{#if msg}<div class="hc-notice" role="status"><span class="hc-notice-text">{msg}</span></div>{/if}
 
 	<Now devices={sensors} />
-
-	<section class="hc-panel">
-		<div class="hc-panel-head">
-			<h2>Sensors</h2>
-			<span class="hc-small">{sensors.length} · open one for its history</span>
-		</div>
-		{#if sensors.length}
-			<table class="hc-data hc-table">
-				<thead>
-					<tr><th scope="col">Sensor</th><th scope="col">Reading</th><th scope="col">Battery</th><th scope="col" class="end">Last heard</th></tr>
-				</thead>
-				<tbody>
-					{#each sensors as d (d.device_id)}
-						{@const b = battery(d.attributes, batteryLow(d, alerts))}
-						<!-- The name is the button; a click anywhere on the row reaches it too. -->
-						<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-						<tr onclick={() => hc.ui.openDevice(d.device_id)}>
-							<td class="dev"
-								><button class="name">{hc.devices.label(d)}</button><span class="hc-small">{kindOf(d.device_type)}{d.room ? ` · ${d.room}` : ''}</span></td
-							>
-							<td class="hc-num">{reading(d)}</td>
-							<td>{#if b.tone}<span class="hc-state {b.tone}">{b.text}</span>{:else}<span class="hc-small">{b.text}</span>{/if}</td>
-							<td class="end heard" class:late={stale(d.last_seen, now)}>{ago(d.last_seen, now)}</td>
-						</tr>
-					{/each}
-				</tbody>
-			</table>
-		{:else}
-			<div class="hc-empty"><strong>No sensors yet</strong><span>They show here with the gateway’s first upload.</span></div>
-		{/if}
-	</section>
 
 	<div class="pair">
 		<section class="hc-panel">
@@ -337,6 +326,10 @@
 	{/if}
 </div>
 
+<!-- TRANSITION(plugin-devices-tab): an app before 0.1.125 has no Devices tab for
+     a plugin's own screen, so the devices are drawn here, below Overview. -->
+{#if !customElements.get('hc-list-tools')}<hc-ecowitt-devices host={hc}></hc-ecowitt-devices>{/if}
+
 <style>
 	/* Only what the shared parts leave open: the page's rhythm, and the few
 	   things that are this page's own. */
@@ -346,8 +339,7 @@
 		gap: var(--space-4);
 	}
 	.hc-notice-text .hc-small,
-	.hc-item-body .hc-small,
-	.dev .hc-small {
+	.hc-item-body .hc-small {
 		display: block;
 	}
 	.hc-notice-text .hc-small {
@@ -356,33 +348,15 @@
 	.hc-panel {
 		overflow: hidden;
 	}
-	tbody tr[onclick],
-	.name {
-		cursor: pointer;
-	}
-	.hc-panel > .hc-table:first-of-type tbody tr:hover {
-		background: var(--surface-2);
-	}
-	.name {
-		display: block;
-		max-width: 100%;
-		padding: 0;
-		border: 0;
-		background: none;
+	/* A figure that opens the Devices tab is still a figure. */
+	button.hc-stat {
 		color: inherit;
 		font: inherit;
-		font-weight: 600;
 		text-align: left;
-		overflow-wrap: anywhere;
+		cursor: pointer;
 	}
-	.heard {
-		font-size: var(--text-small);
-		color: var(--ink-muted);
-		white-space: nowrap;
-	}
-	.late {
-		color: var(--state-bad-ink);
-		font-weight: 600;
+	button.hc-stat:hover {
+		border-color: var(--line-strong);
 	}
 	.pair {
 		display: grid;

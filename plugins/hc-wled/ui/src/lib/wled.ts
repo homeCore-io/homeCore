@@ -205,10 +205,11 @@ export function segmentCss(
   catalog: Catalog | undefined,
 ): string {
   if (!seg) return "#808080";
-  const effect = catalog?.effects.find((e) => e.id === seg.effect_id);
+  // A catalog that came back without its lists draws as if there were none.
+  const effect = catalog?.effects?.find((e) => e.id === seg.effect_id);
   const usesPalette = effect ? effect.palette !== null : true;
   if (usesPalette) {
-    const p = catalog?.palettes.find((x) => x.id === seg.palette_id);
+    const p = catalog?.palettes?.find((x) => x.id === seg.palette_id);
     if (p) return paletteCss(p, seg.colors);
   }
   const c = seg.colors.filter((x) => x && x !== "#000000");

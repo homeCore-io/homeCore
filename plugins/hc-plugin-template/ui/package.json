@@ -2,7 +2,7 @@
 	"name": "hc-plugin-template-ui",
 	"private": true,
 	"version": "0.0.0",
-	"description": "The template plugin's own screens: its page and its lights' card, as plain custom elements — no framework, no build tools.",
+	"description": "The template plugin's own screens: its page (Overview and Devices) and its lights' card, as plain custom elements — no framework, no build tools.",
 	"type": "module",
 	"scripts": {
 		"build": "node build.mjs"

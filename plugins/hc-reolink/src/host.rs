@@ -15,7 +15,7 @@ use crate::config::{HostEntry, ReolinkSection};
 use crate::go2rtc::Go2rtc;
 use anyhow::{anyhow, Result};
 use plugin_sdk_rs::types::PluginAlert;
-use plugin_sdk_rs::DevicePublisher;
+use plugin_sdk_rs::{DeviceHardware, DevicePublisher};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -135,6 +135,9 @@ pub struct Cam {
     pub channel: u32,
     pub name: String,
     pub model: String,
+    /// Its own firmware, when the camera itself said it. A camera behind an
+    /// NVR or Hub has none here: the recorder's is not the camera's.
+    pub firmware: String,
     pub online: bool,
     pub features: Features,
     pub presets: Vec<(u32, String)>,
@@ -410,6 +413,11 @@ async fn connect(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
             channel: ch.channel,
             name,
             model,
+            firmware: if dev.hub {
+                String::new()
+            } else {
+                dev.firmware.clone()
+            },
             online: ch.online,
             features: f,
             presets,
@@ -493,9 +501,24 @@ async fn read_events(host: &Host, channel: u32) -> Result<(Detections, Features)
     }
 }
 
+/// What a camera's spotlight or siren says of itself: who makes it, and that
+/// it is part of that camera, so the app's lists can keep it with the camera.
+fn part_hardware(c: &Cam) -> DeviceHardware {
+    DeviceHardware::new().manufacturer("Reolink").behind(&c.id)
+}
+
 async fn register(ctx: &Ctx, host: &Arc<Host>, c: &Cam) -> Result<()> {
     let p = &ctx.publisher;
-    p.register_device_full(&c.id, &c.name, Some("camera"), None, None)
+    // Who makes it, which one it is and its firmware, for the app's device
+    // lists: only what the camera said.
+    let mut hw = DeviceHardware::new().manufacturer("Reolink");
+    if !c.model.trim().is_empty() {
+        hw = hw.model(c.model.trim());
+    }
+    if !c.firmware.trim().is_empty() {
+        hw = hw.sw_version(c.firmware.trim());
+    }
+    p.register_device_detailed(&c.id, &c.name, Some("camera"), None, None, Some(&hw))
         .await?;
     p.register_device_schema_json(&c.id, &camera::camera_schema(&c.features, &c.presets))
         .await?;
@@ -556,12 +579,13 @@ async fn register(ctx: &Ctx, host: &Arc<Host>, c: &Cam) -> Result<()> {
 
     if c.features.spotlight {
         let id = c.spotlight.clone();
-        p.register_device_full(
+        p.register_device_detailed(
             &id,
             &format!("{} spotlight", c.name),
             Some("light"),
             None,
             None,
+            Some(&part_hardware(c)),
         )
         .await?;
         p.register_device_schema(&id, &camera::spotlight_schema())
@@ -587,8 +611,15 @@ async fn register(ctx: &Ctx, host: &Arc<Host>, c: &Cam) -> Result<()> {
     }
     if c.features.siren {
         let id = c.siren.clone();
-        p.register_device_full(&id, &format!("{} siren", c.name), Some("siren"), None, None)
-            .await?;
+        p.register_device_detailed(
+            &id,
+            &format!("{} siren", c.name),
+            Some("siren"),
+            None,
+            None,
+            Some(&part_hardware(c)),
+        )
+        .await?;
         p.register_device_schema_json(&id, &camera::siren_schema())
             .await?;
         p.subscribe_commands(&id).await?;
@@ -1452,6 +1483,7 @@ mod tests {
             channel: 0,
             name: "Drive".into(),
             model: "RLC".into(),
+            firmware: String::new(),
             online: true,
             features: Features::default(),
             presets: vec![],
@@ -1520,6 +1552,7 @@ mod tests {
             channel: 0,
             name: "Drive".into(),
             model: "RLC".into(),
+            firmware: String::new(),
             online: true,
             features: Features::default(),
             presets: vec![],
@@ -1687,6 +1720,28 @@ mod tests {
         assert!(cameras_changed(&[0, 1], &[ch(0, "a", true), empty(1)]));
         // Or no longer listed at all.
         assert!(cameras_changed(&[0, 1], &[ch(0, "a", true)]));
+    }
+
+    #[test]
+    fn a_cameras_parts_say_which_camera_they_belong_to() {
+        let c = Cam {
+            id: "reolink.c1234".into(),
+            local: "c1234".into(),
+            spotlight: "reolink.c1234_spotlight".into(),
+            siren: "reolink.c1234_siren".into(),
+            channel: 0,
+            name: "Front".into(),
+            model: "RLC-811A".into(),
+            firmware: String::new(),
+            online: true,
+            features: Features::default(),
+            presets: Vec::new(),
+            seen: Detections::default(),
+            last_snap: None,
+        };
+        let hw = part_hardware(&c);
+        assert_eq!(hw.parent_device_id.as_deref(), Some("reolink.c1234"));
+        assert_eq!(hw.manufacturer.as_deref(), Some("Reolink"));
     }
 
     #[test]

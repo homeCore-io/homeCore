@@ -6,6 +6,7 @@ import {
 	eventWords,
 	gone,
 	historyFrom,
+	listOf,
 	lastUsedBySlot,
 	lowBattery,
 	modelLine,
@@ -60,6 +61,13 @@ describe('words for the network', () => {
 		expect(attention(status, devices).map((x) => `${x.name}: ${x.what}`)).toEqual(['Lock - Living Room: battery 29%', 'Outlet - MBR Door: signal fair', 'Door: not answering']);
 		expect(gone(status, devices).map((d) => d.device_id)).toEqual(['zwave.23']);
 		expect(gone({ ...status, connection: { state: 'disconnected' } }, devices)).toEqual([]);
+		// The Devices tab: every node but the controller, then what homeCore has that the network doesn't.
+		const list = listOf(status, devices);
+		expect(list.map((r) => r.id)).toEqual(['zwave.46', 'zwave.42', 'zwave.40', 'zwave.44', 'zwave.23']);
+		expect(list.filter((r) => r.left).map((r) => r.id)).toEqual(['zwave.23']);
+		// Nothing from the network: homeCore's devices, none called gone.
+		expect(listOf(null, devices).map((r) => [r.id, r.left])).toEqual(devices.map((d) => [d.device_id, false]));
+		expect(listOf({ ...status, connection: { state: 'disconnected' } }, devices).some((r) => r.left)).toBe(false);
 		expect(lowBattery({ battery_pct: 29 }, lock({}))).toBe(true);
 		expect(lowBattery({ battery_pct: 29 }, { device_type: 'motion_sensor', attributes: {} })).toBe(false);
 	});

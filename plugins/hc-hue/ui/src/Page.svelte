@@ -1,11 +1,12 @@
 <svelte:options customElement={{ tag: 'hc-hue-page', props: { host: { type: 'Object' } } }} />
 
 <!-- Hue's plugin page, inside the frame the app draws (title, state, version,
-     tabs): the figures, its bridges and adding one, its rooms and zones (and
-     which are devices of their own), what needs a look, and upkeep. -->
+     tabs): the figures, its bridges and adding one, what needs a look, the
+     alerts it can raise, and upkeep. Its rooms, lights, sensors and switches
+     are on the Devices tab (Devices.svelte). -->
 <script>
 	import Pair from './lib/Pair.svelte';
-	import { adopt, batteryLow, configuredBridge, num, refreshProblem, roomsRead, roomSwitch, runStreaming } from './lib/hue.js';
+	import { adopt, batteryLow, configuredBridge, num, refreshProblem, roomsRead, runStreaming } from './lib/hue.js';
 
 	let { host: hc } = $props();
 	const me = $host();
@@ -26,7 +27,7 @@
 	const sensors = $derived(devices.filter((d) => ['motion_sensor', 'button', 'contact_sensor'].includes(d.device_type ?? '')).length);
 	const admin = $derived(hc?.me.isAdmin || hc?.me.can('plugins:write'));
 
-	// Rooms and zones, published as devices or not, from the plugin.
+	// Rooms and zones, from the plugin: how many have scenes is a figure here.
 	let rooms = $state([]);
 	let config = $state(null);
 	const wait = (ms) => new Promise((go) => setTimeout(go, ms));
@@ -65,45 +66,10 @@
 		if (hc && (admin || !admin)) void load();
 	});
 	const hue = $derived(config?.hue ?? {});
-	const published = (r) => r.device_id !== null && r.device_id !== undefined;
-	// The bridge a room is on, by the name homeCore gives it.
-	const bridgeLabel = (r) => {
-		const b = bridges.find((b) => b.attributes.bridge_id?.toLowerCase() === r.bridge_id?.toLowerCase());
-		return b ? hc.devices.label(b) : '';
-	};
 
-	// A switch being saved; every switch waits until the plugin has restarted
-	// and the page has read it again. A second flip before then built on the
-	// settings as they were and undid the first.
-	let saving = $state('');
 	let error = $state('');
-	async function setting(values, what) {
-		saving = what;
-		error = '';
-		try {
-			const r = await hc.config.patch('hue', values);
-			if (!r.ok) {
-				error = r.error;
-				await load();
-				return;
-			}
-			// Saved: the page's copy says so at once, whatever the reload finds.
-			if (config) config = { ...config, hue: { ...(config.hue ?? {}), ...values } };
-			const back = await hc.config.restartPlugin();
-			if (!back.ok) error = back.error;
-			await wait(4000);
-			await load(true);
-		} catch (e) {
-			error = String(e?.message ?? e);
-		} finally {
-			saving = '';
-		}
-	}
-	function toggleRoom(r) {
-		const values = roomSwitch(hue, r, !published(r));
-		if (Object.keys(values).length) void setting(values, r.id);
-		else error = `Nothing in the plugin's settings names ${r.name} in a way this page can change. Look at publish_grouped_lights_for and skip_grouped_lights_for.`;
-	}
+	// A figure about devices opens the Devices tab, narrowed to what it counts.
+	const goDevices = (chip) => hc.ui.navigate(`/settings/plugins/${encodeURIComponent(hc.pluginId)}?tab=devices${chip ? `&show=${chip}` : ''}`);
 
 	let refreshing = $state(false);
 	async function refresh() {
@@ -263,12 +229,14 @@
 		},
 		{
 			label: 'Lights',
+			show: silentLights ? 'quiet' : 'lights',
 			value: count('light'),
 			bad: silentLights > 0,
 			note: silentLights ? `${silentLights} not answering` : count('light') ? 'All answering' : 'None yet'
 		},
 		{
 			label: 'Sensors and switches',
+			show: lowBatteries ? 'low' : 'sensors',
 			value: sensors,
 			bad: lowBatteries > 0,
 			note: lowBatteries ? `${plural(lowBatteries, 'battery', 'batteries')} low` : 'No battery is low'
@@ -284,11 +252,19 @@
 
 	<div class="hc-stats">
 		{#each stats as s (s.label)}
-			<div class="hc-stat" class:bad={s.bad}>
-				<span class="hc-eyebrow">{s.label}</span>
-				<span class="hc-stat-value hc-num">{s.value}</span>
-				<span class="hc-small">{s.note}</span>
-			</div>
+			{#if s.show !== undefined}
+				<button type="button" class="hc-stat" class:bad={s.bad} onclick={() => goDevices(s.show)}>
+					<span class="hc-eyebrow">{s.label}</span>
+					<span class="hc-stat-value hc-num">{s.value}</span>
+					<span class="hc-small">{s.note}</span>
+				</button>
+			{:else}
+				<div class="hc-stat" class:bad={s.bad}>
+					<span class="hc-eyebrow">{s.label}</span>
+					<span class="hc-stat-value hc-num">{s.value}</span>
+					<span class="hc-small">{s.note}</span>
+				</div>
+			{/if}
 		{/each}
 	</div>
 
@@ -365,60 +341,6 @@
 	</section>
 
 	<div class="cols">
-		<section class="hc-panel">
-			<div class="hc-panel-head">
-				<h2>Rooms and zones</h2>
-				<span class="hc-small">As set up in the Hue app</span>
-			</div>
-			<p class="hc-small lede">
-				A room or zone can be a homeCore device of its own: one switch and one dimmer for all its lights, a card, and its scenes
-				in automations. Changing this restarts the plugin.
-			</p>
-			{#if saving}<p class="hc-small lede" role="status">Saving, and restarting the plugin</p>{/if}
-			{#if rooms.length}
-				<table class="hc-table hc-data">
-					<thead><tr><th>Room or zone</th><th class="end">Lights</th><th class="end">Scenes</th><th class="end">As a device</th></tr></thead>
-					<tbody>
-						{#each rooms as r (r.id)}
-							<tr>
-								<td
-									>{#if published(r)}<button class="link" onclick={() => hc.ui.openDevice(r.device_id)}>{r.name}</button>{:else}<span
-											class="name">{r.name}</span
-										>{/if}
-									{#if r.kind === 'zone' || bridges.length > 1}
-										<span class="hc-small">{[r.kind === 'zone' ? 'Zone' : '', bridges.length > 1 ? bridgeLabel(r) : ''].filter(Boolean).join(' · ')}</span>
-									{/if}
-								</td>
-								<td class="end hc-num">{r.lights}</td>
-								<td class="end hc-num">{r.scenes}</td>
-								<td class="end">
-									<input
-										type="checkbox"
-										role="switch"
-										class="hc-switch"
-										checked={published(r)}
-										aria-label={`${r.name} as a device`}
-										disabled={!admin || saving !== '' || !config}
-										onchange={(e) => {
-											// The switch shows what the plugin says, not the click.
-											e.currentTarget.checked = published(r);
-											toggleRoom(r);
-										}}
-									/>
-								</td>
-							</tr>
-						{/each}
-					</tbody>
-				</table>
-			{:else}
-				<div class="hc-empty">
-					<strong>No rooms yet</strong>
-					<span>Rooms and zones made in the Hue app show here once a bridge is added.</span>
-				</div>
-			{/if}
-		</section>
-
-		<div class="side">
 			<section class="hc-panel">
 				<div class="hc-panel-head"><h2>Needs a look</h2></div>
 				{#if attention.length || others.length}
@@ -463,7 +385,6 @@
 				</ul>
 				<p class="hc-small lede">A low battery is homeCore's own alert, for every device that has one.</p>
 			</section>
-		</div>
 	</div>
 
 	{#if bridges.length}
@@ -500,12 +421,26 @@
 	{/if}
 </div>
 
+<!-- TRANSITION(plugin-devices-tab): an app before 0.1.125 has no Devices tab for
+     a plugin's own screen, so the devices are drawn here, below Overview. -->
+{#if !customElements.get('hc-list-tools')}<hc-hue-devices host={hc}></hc-hue-devices>{/if}
+
 <style>
 	.page {
 		display: flex;
 		flex-direction: column;
 		gap: var(--space-4);
 		container-type: inline-size;
+	}
+	/* A figure that opens the Devices tab is still a figure. */
+	button.hc-stat {
+		color: inherit;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	button.hc-stat:hover {
+		border-color: var(--line-strong);
 	}
 	.name {
 		font-weight: 600;
@@ -535,14 +470,9 @@
 	}
 	@container (min-width: 820px) {
 		.cols {
-			grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr);
+			grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
 			align-items: start;
 		}
-	}
-	.side {
-		display: flex;
-		flex-direction: column;
-		gap: var(--space-4);
 	}
 	.link {
 		border: none;

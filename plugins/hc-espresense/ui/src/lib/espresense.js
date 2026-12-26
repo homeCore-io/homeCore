@@ -754,3 +754,13 @@ export function nearness(m, far = 6) {
   if (m == null || !Number.isFinite(Number(m))) return 0;
   return Math.max(0, Math.min(1, 1 - Number(m) / far));
 }
+
+/**
+ * The settings a node was sent and hasn't confirmed, by name. The plugin
+ * gives `{ key, sent, secs_ago }` for each.
+ */
+export function unconfirmedKeys(node) {
+  return (node?.unconfirmed ?? [])
+    .map((u) => (typeof u === "string" ? u : u?.key))
+    .filter(Boolean);
+}

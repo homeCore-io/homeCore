@@ -2,23 +2,19 @@
 
 <!-- Caséta's plugin page, inside the app's frame (which says the name, the
      version and whether the plugin runs): figures first; what needs a look;
-     the bridge's scenes to run, with the automations that use them; the
-     lights and plugs with what each works as (from Settings) and a hint
-     where a "switch" dims; each Pico's buttons and what they start; what the
-     bridge talks about that nobody set up here; and, at the foot, what is
-     rarely needed. -->
+     the bridge's scenes to run, with the automations that use them; and, at
+     the foot, what is rarely needed. The devices themselves, and what the
+     bridge talks about that nobody set up here, are on the Devices tab
+     (Devices.svelte). -->
 <script>
 	import { adopt, ago, automationsOn, buttonsOf, loadRules } from './lib/lutron.js';
 	import {
 		byButton,
-		clock,
 		heardWords,
 		linkWords,
-		nowWords,
 		settingsHref,
 		usedByWords,
-		usesOf,
-		worksAs
+		usesOf
 	} from './lib/caseta.js';
 
 	let { host: hc } = $props();
@@ -52,7 +48,6 @@
 
 	const byName = (x, y) =>
 		label(x).localeCompare(label(y)) || (x.room ?? '').localeCompare(y.room ?? '');
-	const kindOf = (d) => status?.lights?.find((l) => l.device_id === d.device_id);
 	// In the order the settings list them.
 	const rank = (list, d) => {
 		const i = (list ?? []).findIndex((x) => x.device_id === d.device_id);
@@ -63,7 +58,6 @@
 			.filter((d) => ['light', 'switch', 'fan', 'cover'].includes(d.device_type))
 			.sort((x, y) => rank(status?.lights, x) - rank(status?.lights, y) || byName(x, y))
 	);
-	const onCount = $derived(lights.filter((d) => d.attributes.on === true).length);
 	const picos = $derived(
 		devices
 			.filter((d) => d.device_type === 'pico_remote')
@@ -81,12 +75,6 @@
 	// What each of a Pico's buttons starts, top to bottom by number.
 	const rows = (p) =>
 		buttonsOf(p).map((b) => ({ ...b, rules: automationsOn(rules, p.device_id, b.number) }));
-	const lastLine = (p) => {
-		const last = picoOf(p)?.last;
-		if (last) return `${last.name}, ${clock(last.at)}`;
-		if (p.attributes.last_button_name) return p.attributes.last_button_name;
-		return 'No presses seen yet';
-	};
 
 	let running = $state('');
 	let error = $state('');
@@ -108,9 +96,8 @@
 		}, 2000);
 	}
 	const go = (tab) => hc.ui.navigate(settingsHref(hc, tab));
-
-	// A light's state as a dot and a word.
-	const nowTone = (d) => (d.available === false ? 'bad' : d.attributes.on === true || (d.attributes.position ?? 0) > 0 ? 'on' : 'off');
+	const goDevices = (show) => hc.ui.navigate(`${settingsHref(hc, 'devices')}${show ? `&show=${show}` : ''}`);
+	const listWords = (items) => (items.length <= 1 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`);
 
 	// homeCore's alerts on Caséta's devices that nobody has answered.
 	let alerts = $state();
@@ -128,12 +115,14 @@
 		},
 		{
 			label: 'Lights and loads',
+			show: 'lights',
 			value: lights.length,
 			detail: lights.length ? `${lights.filter((d) => d.attributes.on === true || (d.attributes.position ?? 0) > 0).length} on or open now` : 'None yet',
 			bad: false
 		},
 		{
 			label: 'Keypads and remotes',
+			show: unused ? 'unused' : 'picos',
 			value: picos.length,
 			detail: picos.length ? (unused ? `${unused} not used by an automation` : 'Every one starts an automation') : 'None yet',
 			bad: false
@@ -146,11 +135,19 @@
 <div class="page">
 	<section class="hc-stats" aria-label="Caséta at a glance">
 		{#each stats as t (t.label)}
-			<div class="hc-stat" class:bad={t.bad}>
-				<span class="hc-eyebrow">{t.label}</span>
-				<span class="hc-stat-value">{t.value}</span>
-				{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
-			</div>
+			{#if t.show !== undefined}
+				<button type="button" class="hc-stat" class:bad={t.bad} onclick={() => goDevices(t.show)}>
+					<span class="hc-eyebrow">{t.label}</span>
+					<span class="hc-stat-value">{t.value}</span>
+					{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
+				</button>
+			{:else}
+				<div class="hc-stat" class:bad={t.bad}>
+					<span class="hc-eyebrow">{t.label}</span>
+					<span class="hc-stat-value">{t.value}</span>
+					{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
+				</div>
+			{/if}
 		{/each}
 	</section>
 
@@ -175,6 +172,17 @@
 			<button class="hc-btn small" onclick={() => hc.ui.openDevice(x.device_id)}>Open it</button>
 		</div>
 	{/each}
+
+	{#if heard.length}
+		<div class="hc-notice">
+			<span class="hc-notice-text"
+				>The bridge talks about {heard.length === 1 ? 'something' : `${heard.length} things`} not set up here<span class="hc-small"
+					>{listWords(heard.slice(0, 3).map(heardWords))}{heard.length > 3 ? ` and ${heard.length - 3} more` : ''}. Add {heard.length === 1 ? 'it' : 'them'} from the Devices tab.</span
+				></span
+			>
+			<button class="hc-btn small" onclick={() => goDevices('heard')}>See {heard.length === 1 ? 'it' : 'them'}</button>
+		</div>
+	{/if}
 
 	{#if scenes.length}
 		<section class="hc-panel">
@@ -203,141 +211,6 @@
 			</div>
 		</section>
 	{/if}
-
-	{#if lights.length}
-		<section class="hc-panel">
-			<div class="hc-panel-head">
-				<h2>Lights and plugs</h2>
-				<span class="hc-small">{onCount} of {lights.length} on</span>
-			</div>
-			<table class="hc-data hc-table">
-				<thead>
-					<tr
-						><th scope="col">Device</th><th scope="col">Room</th><th scope="col">Now</th><th
-							scope="col">Works as</th
-						></tr
-					>
-				</thead>
-				<tbody>
-					{#each lights as d (d.device_id)}
-						{@const k = kindOf(d)}
-						<!-- The name is the button; a click anywhere on the row reaches it too. -->
-						<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-						<tr onclick={() => hc.ui.openDevice(d.device_id)}>
-							<td><button class="name">{label(d)}</button></td>
-							<td>{d.room ?? ''}</td>
-							<td><span class="hc-state {nowTone(d)}">{nowWords(d)}</span></td>
-							<td>
-								{worksAs(k?.kind)}
-								{#if k?.dims_at != null}
-									<span class="hc-state tag on">Dims</span>
-								{/if}
-							</td>
-						</tr>
-					{/each}
-				</tbody>
-			</table>
-			<div class="hc-panel-body foot">
-				<span class="hc-small"
-					>“Works as” comes from each device's kind in Settings. A device set to on/off that the
-					bridge reports at a part level (say 40%) is marked “Dims”: change it to a dimmer in the
-					Lutron app first, then in Settings.</span
-				>
-				{#if admin}<button class="hc-btn small" onclick={() => go('devices')}>Change kinds</button
-					>{/if}
-			</div>
-		</section>
-	{/if}
-
-	{#if picos.length}
-		<section class="hc-panel">
-			<div class="hc-panel-head">
-				<h2>Keypads and remotes</h2>
-				<span class="hc-small">Open one for its buttons and what they start</span>
-			</div>
-			<table class="hc-data hc-table">
-				<thead>
-					<tr
-						><th scope="col">Device</th><th scope="col">Room</th><th scope="col">Kind</th><th
-							scope="col">Last press</th
-						><th scope="col">What its buttons start</th></tr
-					>
-				</thead>
-				<tbody>
-					{#each picos as p (p.device_id)}
-						{@const info = picoOf(p)}
-						{@const n = buttonsOf(p).length}
-						<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-						<tr onclick={() => hc.ui.openDevice(p.device_id)}>
-							<td>
-								<span class="dev">
-									<span class="pico" class:tall={n > 2} aria-hidden="true"></span>
-									<button class="name">{label(p)}</button>
-								</span>
-							</td>
-							<td>{p.room ?? ''}</td>
-							<td>{n ? `${n}-button Pico` : 'Pico'}</td>
-							<td class="last">{lastLine(p)}</td>
-							<td>
-								{#if info?.assumed}
-									<span class="hc-small"
-										>Set up as the usual 5-button Pico. A 4-button one is put right the first time
-										a button is pressed; a 2-button one is set in Settings.</span
-									>
-								{:else}
-									{@const used = rows(p).filter((b) => b.rules.length)}
-									{#each used as b (b.number)}
-										<span class="use"
-											><span class="hc-small">{b.name}</span>
-											{#each b.rules as r (r.id)}<button
-													class="link"
-													onclick={(e) => {
-														e.stopPropagation();
-														openRule(r.id);
-													}}>{r.name}</button
-												>{/each}</span
-										>
-									{:else}
-										<span class="hc-small">Not used by an automation</span>
-									{/each}
-								{/if}
-							</td>
-						</tr>
-					{/each}
-				</tbody>
-			</table>
-			<div class="hc-panel-body foot">
-				<span class="hc-small"
-					>The bridge runs what a Pico is paired to in the Lutron app; homeCore runs the automations
-					listed here as well.</span
-				>
-			</div>
-		</section>
-	{/if}
-
-	<section class="hc-panel">
-		<div class="hc-panel-head">
-			<h2>Heard from the bridge, not set up here</h2>
-		</div>
-		{#if heard.length}
-			<ul class="hc-list">
-				{#each heard as h (h.id)}
-					<li class="hc-item">
-						<span class="hc-item-body"
-							>{heardWords(h)}<span class="hc-small">{h.detail} · {ago(h.at)}</span></span
-						>
-						{#if admin}<button class="hc-btn small" onclick={() => go('devices')}>Add it</button
-							>{/if}
-					</li>
-				{/each}
-			</ul>
-		{:else}
-			<div class="hc-empty">
-				<strong>Nothing left over</strong>
-				<span>A device the bridge talks about that homeCore doesn't know shows here with “Add it”.</span>
-			</div>
-		{/if}
-	</section>
 
 	{#if !devices.length}
 		<div class="hc-panel">
@@ -383,10 +256,24 @@
 	{/if}
 </div>
 
+<!-- TRANSITION(plugin-devices-tab): an app before 0.1.125 has no Devices tab for
+     a plugin's own screen, so the devices are drawn here, below Overview. -->
+{#if !customElements.get('hc-list-tools')}<hc-caseta-devices host={hc}></hc-caseta-devices>{/if}
+
 <style>
 	/* Only what the shared parts leave open: the page's rhythm, the scene
 	   buttons, and the small drawing of a Pico. The same as hc-lutron's
 	   page where the two show the same thing. */
+	/* A figure that opens the Devices tab is still a figure. */
+	button.hc-stat {
+		color: inherit;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	button.hc-stat:hover {
+		border-color: var(--line-strong);
+	}
 	.page {
 		display: flex;
 		flex-direction: column;
@@ -402,17 +289,6 @@
 	}
 	.hc-panel {
 		overflow: hidden;
-	}
-	.foot {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		justify-content: space-between;
-		gap: var(--space-3);
-		border-top: 1px solid var(--line);
-	}
-	.foot .hc-small {
-		flex: 1 1 280px;
 	}
 	.scenes {
 		display: grid;
@@ -458,72 +334,9 @@
 		font-weight: 600;
 		overflow-wrap: anywhere;
 	}
-	tbody tr {
-		cursor: pointer;
-	}
-	tbody tr:hover {
-		background: var(--surface-2);
-	}
-	.dev {
-		display: flex;
-		align-items: center;
-		gap: var(--space-3);
-		min-width: 0;
-	}
-	.name {
-		display: block;
-		max-width: 100%;
-		padding: 0;
-		border: 0;
-		background: none;
-		color: inherit;
-		font: inherit;
-		font-weight: 600;
-		text-align: left;
-		overflow-wrap: anywhere;
-		cursor: pointer;
-	}
-	.last {
-		color: var(--ink-muted);
-		font-size: var(--text-small);
-	}
-	.use {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: baseline;
-		gap: 2px var(--space-2);
-	}
-	.link {
-		padding: 0;
-		border: 0;
-		background: none;
-		color: var(--accent);
-		font: inherit;
-		text-align: left;
-		cursor: pointer;
-	}
-	.pico {
-		flex: none;
-		width: 18px;
-		height: 24px;
-		margin: 0 8px;
-		border-radius: var(--r-m);
-		background: var(--surface-2);
-		border: 1px solid var(--line);
-	}
-	.pico.tall {
-		height: 34px;
-	}
 	@container (max-width: 520px) {
 		.scenes {
 			grid-template-columns: repeat(2, minmax(0, 1fr));
-		}
-	}
-	/* A phone: the kit stacks the tables as a card per row; give the cards
-	   the panel's inset. */
-	@media (max-width: 640px) {
-		.hc-table tbody tr {
-			padding: var(--space-3) var(--space-4);
 		}
 	}
 </style>

@@ -18,6 +18,8 @@ class Devices {
           attributes: d.attributes,
           last_seen: d.last_seen ?? undefined,
           sw_version: d.sw_version ?? undefined,
+          manufacturer: d.manufacturer ?? undefined,
+          model: d.model ?? undefined,
           room: d.room,
         },
       ]),
