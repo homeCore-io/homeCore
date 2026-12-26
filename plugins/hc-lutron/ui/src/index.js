@@ -1,8 +1,9 @@
 // hc-lutron's screens. Importing this defines the custom elements its
-// manifest names: the plugin page, a keypad's, a Pico's and a visor
+// manifest names: the plugin page and its device list, a keypad's, a Pico's and a visor
 // receiver's panel, the keypad's card, "Lutron scenes" with its settings,
 // and the automation step.
 import './Page.svelte';
+import './Devices.svelte';
 import './Keypad.svelte';
 import './Pico.svelte';
 import './Vcrx.svelte';

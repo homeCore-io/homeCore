@@ -1194,6 +1194,23 @@ impl HueApiClient {
                         obj.insert("update_state".to_string(), json!(state));
                     }
                 }
+                // What it is and the software it runs, under the names a
+                // light says them by, so the device list shows both alike.
+                if let (Some(device), Some(obj)) = (
+                    owner.filter(|o| kind_of(o) == Some("device")),
+                    attributes.as_object_mut(),
+                ) {
+                    let p = product_of(device);
+                    for (key, value) in [
+                        ("model_id", p.model_id),
+                        ("product_name", p.product_name),
+                        ("sw_version", p.software_version),
+                    ] {
+                        if let Some(v) = value {
+                            obj.insert(key.to_string(), json!(v));
+                        }
+                    }
+                }
                 out.push(HueAuxDevice {
                     bridge_id: self.target.bridge_id.clone(),
                     area: rooms
@@ -2874,6 +2891,32 @@ mod tests {
             tampered_from_reports(&json!({ "tamper_reports": [] })),
             None
         );
+    }
+
+    /// A sensor or switch says its model, product and software, as a light
+    /// does, from the device that owns it; one with no device says none.
+    #[test]
+    fn an_accessory_says_its_model_and_software() {
+        let client = test_client();
+        let r = Resources::from_body(&json!({ "errors": [], "data": [
+            { "id": "d1", "type": "device", "metadata": { "name": "Hall sensor" },
+              "product_data": { "model_id": "SML001", "product_name": "Hue motion sensor",
+                                "software_version": "1.1.27575" },
+              "services": [ { "rid": "m1", "rtype": "motion" } ] },
+            { "id": "m1", "type": "motion", "owner": { "rid": "d1", "rtype": "device" },
+              "enabled": true, "motion": { "motion": false, "motion_valid": true } },
+            { "id": "m2", "type": "motion", "enabled": true,
+              "motion": { "motion": false, "motion_valid": true } }
+        ]}));
+        let aux = client.aux_devices(&r);
+        let owned = aux.iter().find(|a| a.resource_id == "m1").expect("m1");
+        assert_eq!(owned.attributes["model_id"], json!("SML001"));
+        assert_eq!(owned.attributes["product_name"], json!("Hue motion sensor"));
+        assert_eq!(owned.attributes["sw_version"], json!("1.1.27575"));
+        let alone = aux.iter().find(|a| a.resource_id == "m2").expect("m2");
+        for key in ["model_id", "product_name", "sw_version"] {
+            assert!(alone.attributes.get(key).is_none(), "{key}");
+        }
     }
 
     /// A burst is spaced, not dropped: each command on a lane takes the next

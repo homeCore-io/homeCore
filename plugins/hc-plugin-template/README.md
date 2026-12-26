@@ -13,8 +13,9 @@ device-talking with your protocol and the shape stays the same.
 src/
 ├── main.rs      connect → logs → manage → describe → run → register → consume
 └── config.rs    the config file core hands you as argv[1], and how it renders
-ui/              its own screens: a page, its lights' card, and a drawing,
-                 a header and symbols for the looks (plain JS)
+ui/              its own screens: its page (Overview and Devices), its lights'
+                 card, and a drawing, a header and symbols for the looks
+                 (plain JS)
 ├── src/index.js the custom elements
 └── public/manifest.json   where each goes
 ```
@@ -264,13 +265,24 @@ anonymous update.
 
 ## Its own screens
 
-`ui/` is the plugin's own page (in place of the generic action list), its
-lights' card (on Home and the rooms), and for the looks (Settings › Look) a
+`ui/` is the plugin's own page, its lights' card (on Home and the rooms), and
+for the looks (Settings › Look) a
 "Bulb" drawing for lights, a one-line room header and two symbols, which draw
 any device in the house once a look chooses them — plain custom elements, no
 framework, no dependencies. `npm run build` in `ui/` copies them to `ui/dist`, which the
 plugin serves (`with_ui_dir` in `main.rs`) and the release packs beside the
 program. Rebuild and restart the plugin to see a change.
+
+The page has two tabs, and nothing is on both. **Overview** (`plugin.page`,
+`hc-template-page`) says whether the plugin is working and what needs
+someone: how many lights, how many are on, which are not answering. It never
+lists devices. **Devices** (`plugin.devices`, `hc-template-devices`) lists
+every light once, under the app's own toolbar, `<hc-list-tools>`: you give it
+the chips and sorts and ask it for the rows to draw, so search, sort and
+filters work the same on every plugin's device screen. Don't build your own.
+The rules for both tabs are in
+[`docs/plugin-development.md`](../../docs/plugin-development.md), "The
+plugin's page: Overview and Devices".
 
 Each element is handed a `host` — the plugin's devices live, commands, its
 actions, the app's confirm and its look (`core/sdk/ui/index.d.ts`). Add slots

@@ -244,4 +244,5 @@ export function throttle(f, ms = 250) {
 /** Where the plugin's own page and settings are, in the app. */
 export const pageHref = (hc) => `/settings/plugins/${encodeURIComponent(hc.pluginId)}`;
 export const settingsHref = (hc) => `${pageHref(hc)}?tab=settings`;
-export const devicesHref = (hc) => `${pageHref(hc)}?tab=devices`;
+/** The plugin's Devices tab, narrowed to one of its chips (`quiet`, `noroom`, `playing`, `grouped`) when given. */
+export const devicesHref = (hc, show) => `${pageHref(hc)}?tab=devices${show ? `&show=${encodeURIComponent(show)}` : ''}`;

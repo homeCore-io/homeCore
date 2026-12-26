@@ -3,23 +3,17 @@
 <!-- Lutron RA2's plugin page, inside the app's frame (which says the name,
      the version and whether the plugin runs): figures first; what needs a
      look; the scenes on the repeater's phantom buttons, lit as it lights
-     them, to run; the keypads and remotes with their last press; a count of
-     everything else; and, at the foot, what is rarely needed. -->
+     them, to run; and, at the foot, what is rarely needed. The devices
+     themselves are on the Devices tab (Devices.svelte). -->
 <script>
 	import {
 		adopt,
-		ago,
 		buttonsOf,
-		ledButtonsIn,
-		ledOf,
 		listWords,
-		pressWord,
 		reportsState,
 		sceneGroups,
 		sceneOn,
-		schemaOf,
 		settingsHref,
-		presses,
 		unnamed
 	} from './lib/lutron.js';
 
@@ -73,88 +67,12 @@
 		)
 	);
 
-	// Which keypad buttons have lights, from their schemas.
-	let lights = $state({});
-	$effect(() => {
-		for (const k of keypads) void schemaOf(hc, k.device_id).then((s) => (lights = { ...lights, [k.device_id]: ledButtonsIn(s) }));
-	});
-	const dots = (k) =>
-		buttonsOf(k)
-			.filter((b) => b.number < 16)
-			.map((b) => ({ n: b.number, s: ledOf(k, b.number) ?? ((lights[k.device_id] ?? []).includes(b.number) ? 0 : undefined) }));
-
-	// Each keypad's last press — held or pressed, and when — from history.
-	let lastOf = $state({});
-	const lastStamp = $derived(keypads.map((k) => `${k.attributes.last_button}:${k.attributes[`button_${k.attributes.last_button}`]}`).join('|'));
-	$effect(() => {
-		void lastStamp;
-		for (const k of keypads) {
-			const b = buttonsOf(k).find((x) => x.number === k.attributes.last_button);
-			if (b) void presses(hc, k.device_id, [b], 10).then((p) => (lastOf = { ...lastOf, [k.device_id]: p[0] }));
-		}
-	});
-	const lastLine = (k) => {
-		const a = k.attributes;
-		const p = lastOf[k.device_id];
-		if (p) return `${p.name}, ${p.how}, ${ago(p.at)}`;
-		if (!a.last_button_name) return 'No presses seen yet';
-		return `${a.last_button_name}, ${pressWord(a[`button_${a.last_button}`])}`;
-	};
-	// A Pico or a visor receiver says its last button, not when.
-	const lastOther = (d) => (d.attributes.last_button_name ? `${d.attributes.last_button_name}, ${pressWord(d.attributes[`button_${d.attributes.last_button}`])}` : 'No presses seen yet');
-
-	// Keypads and remotes as one list, narrowed by kind. A kind with nothing
-	// in it is not offered.
-	const controls = $derived([
-		...keypads.map((d) => ({ d, kind: 'keypad', what: buttonsOf(d).filter((b) => b.number < 16).length ? `${buttonsOf(d).filter((b) => b.number < 16).length}-button keypad` : 'Keypad', last: lastLine(d) })),
-		...picos.map((d) => ({ d, kind: 'pico', what: buttonsOf(d).length ? `${buttonsOf(d).length}-button Pico` : 'Pico', last: lastOther(d) })),
-		...receivers.map((d) => ({ d, kind: 'vcrx', what: 'Visor receiver', last: lastOther(d) }))
-	]);
-	let picked = $state('all');
-	const filters = $derived(
-		[
-			{ id: 'all', name: 'All', rows: controls },
-			{ id: 'keypad', name: 'Keypads', rows: controls.filter((c) => c.kind === 'keypad') },
-			{ id: 'pico', name: 'Picos', rows: controls.filter((c) => c.kind === 'pico') },
-			{ id: 'vcrx', name: 'Visor receivers', rows: controls.filter((c) => c.kind === 'vcrx') }
-		].filter((f) => f.id === 'all' || f.rows.length)
-	);
-	const filter = $derived(filters.find((f) => f.id === picked) ?? filters[0]);
+	const controls = $derived([...keypads, ...picos, ...receivers]);
 
 	// homeCore's alerts on Lutron's devices that nobody has answered.
 	let alerts = $state();
 	$effect(() => hc?.alerts?.subscribe((list) => (alerts = list)));
 	const open = $derived((alerts ?? []).filter((x) => !x.acknowledged));
-
-	// Everything else, counted, with what is on now.
-	const named = (list) => listWords(list.slice(0, 2).map(label)) + (list.length > 2 ? ` and ${list.length - 2} more` : '');
-	const kinds = $derived(
-		[
-			{ t: 'switch', name: 'Switches', now: (l) => `${l.filter((d) => d.attributes.on).length} on now` },
-			{ t: 'light', name: 'Dimmers', now: (l) => `${l.filter((d) => d.attributes.on).length} on now` },
-			{
-				t: 'fan',
-				name: 'Fans',
-				now: (l) => {
-					const on = l.filter((d) => d.attributes.on);
-					return on.length ? `${named(on)} running` : 'All off';
-				}
-			},
-			{ t: 'cover', name: 'Shades', now: (l) => `${l.filter((d) => (d.attributes.position ?? 0) > 0).length} open` },
-			{
-				t: 'occupancy_sensor',
-				name: 'Occupancy groups',
-				now: (l) => {
-					const on = l.filter((d) => d.attributes.occupied === true);
-					const room = (d) => d.room ?? label(d).replace(/ Occupancy$/, '');
-					return on.length ? `${listWords(on.slice(0, 2).map(room))}${on.length > 2 ? ` and ${on.length - 2} more` : ''} occupied` : 'Nobody anywhere';
-				}
-			},
-			{ t: 'timeclock_event', name: 'Timeclock events', now: (l) => `${l.filter((d) => d.attributes.enabled !== false).length} enabled` }
-		]
-			.map((k) => ({ ...k, list: of(k.t) }))
-			.filter((k) => k.list.length)
-	);
 
 	let running = $state('');
 	let error = $state('');
@@ -196,7 +114,7 @@
 		}
 	]);
 	const goSettings = () => hc.ui.navigate(settingsHref(hc));
-	const goDevices = () => hc.ui.navigate(`/settings/plugins/${encodeURIComponent(hc.pluginId)}?tab=devices`);
+	const goDevices = (show) => hc.ui.navigate(`/settings/plugins/${encodeURIComponent(hc.pluginId)}?tab=devices${show ? `&show=${show}` : ''}`);
 </script>
 
 <div class="page">
@@ -231,6 +149,7 @@
 			<span class="hc-notice-text"
 				>Some keypad buttons have no name yet<span class="hc-small">{namelessWords} show as “Button N” in automations. Name them from their engravings.</span></span
 			>
+			<button class="hc-btn small quiet" onclick={() => goDevices('nameless')}>See the keypads</button>
 			{#if admin}<button class="hc-btn small" onclick={goSettings}>Name them</button>{/if}
 		</div>
 	{/if}
@@ -265,80 +184,6 @@
 					</div>
 				{/each}
 			</div>
-		</section>
-	{/if}
-
-	{#if controls.length}
-		{#if filters.length > 2}
-			<div class="hc-toolbar">
-				{#each filters as f (f.id)}
-					<button class="hc-chip" class:on={filter.id === f.id} aria-pressed={filter.id === f.id} onclick={() => (picked = f.id)}
-						>{f.name}<span class="n">{f.rows.length}</span></button
-					>
-				{/each}
-			</div>
-		{/if}
-		<section class="hc-panel">
-			<div class="hc-panel-head">
-				<h2>Keypads and remotes</h2>
-				<span class="hc-small">Open one for its buttons and what they start</span>
-			</div>
-			<table class="hc-data hc-table">
-				<thead>
-					<tr><th scope="col">Device</th><th scope="col">Room</th><th scope="col">Kind</th><th scope="col">Last press</th></tr>
-				</thead>
-				<tbody>
-					{#each filter.rows as c (c.d.device_id)}
-						<!-- The name is the button; a click anywhere on the row reaches it too. -->
-						<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-						<tr onclick={() => hc.ui.openDevice(c.d.device_id)}>
-							<td>
-								<span class="dev">
-									{#if c.kind === 'keypad'}
-										<span class="mini" aria-hidden="true">
-											{#each dots(c.d) as d (d.n)}
-												<span class="mrow"><span class="dot" class:on={d.s > 0} class:none={d.s === undefined}></span><span class="bar"></span></span>
-											{/each}
-										</span>
-									{:else if c.kind === 'pico'}
-										<span class="pico" class:tall={buttonsOf(c.d).length > 2} aria-hidden="true"></span>
-									{:else}
-										<span class="visor" aria-hidden="true"></span>
-									{/if}
-									<button class="name">{label(c.d)}</button>
-								</span>
-							</td>
-							<td>{c.d.room ?? ''}</td>
-							<td>{c.what}</td>
-							<td class="last">{c.last}</td>
-						</tr>
-					{/each}
-				</tbody>
-			</table>
-		</section>
-	{/if}
-
-	{#if kinds.length}
-		<section class="hc-panel">
-			<div class="hc-panel-head">
-				<h2>Everything else</h2>
-				<button class="hc-btn small quiet" onclick={goDevices}>See them all</button>
-			</div>
-			<table class="hc-data hc-table">
-				<thead>
-					<tr><th scope="col">Kind</th><th scope="col">Devices</th><th scope="col">Now</th></tr>
-				</thead>
-				<tbody>
-					{#each kinds as k (k.t)}
-						<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-						<tr onclick={goDevices}>
-							<td><button class="name">{k.name}</button></td>
-							<td class="hc-num">{k.list.length}</td>
-							<td>{k.now(k.list)}</td>
-						</tr>
-					{/each}
-				</tbody>
-			</table>
 		</section>
 	{/if}
 
@@ -452,97 +297,9 @@
 		font-weight: 600;
 		overflow-wrap: anywhere;
 	}
-	tbody tr {
-		cursor: pointer;
-	}
-	tbody tr:hover {
-		background: var(--surface-2);
-	}
-	.dev {
-		display: flex;
-		align-items: center;
-		gap: var(--space-3);
-		min-width: 0;
-	}
-	.name {
-		display: block;
-		max-width: 100%;
-		padding: 0;
-		border: 0;
-		background: none;
-		color: inherit;
-		font: inherit;
-		font-weight: 600;
-		text-align: left;
-		overflow-wrap: anywhere;
-		cursor: pointer;
-	}
-	.last {
-		color: var(--ink-muted);
-		font-size: var(--text-small);
-	}
-	.mini {
-		flex: none;
-		width: 34px;
-		padding: 5px 4px;
-		border-radius: var(--r-s);
-		background: var(--surface-2);
-		border: 1px solid var(--line);
-		display: flex;
-		flex-direction: column;
-		gap: 3px;
-		align-items: center;
-	}
-	.mrow {
-		display: flex;
-		align-items: center;
-		gap: 3px;
-	}
-	.dot {
-		width: 4px;
-		height: 4px;
-		border-radius: 50%;
-		background: var(--track-off);
-	}
-	.dot.on {
-		background: var(--track-on);
-	}
-	.dot.none {
-		background: none;
-	}
-	.bar {
-		width: 16px;
-		height: 4px;
-		border-radius: var(--r-s);
-		background: var(--line);
-	}
-	.pico,
-	.visor {
-		flex: none;
-		width: 18px;
-		height: 24px;
-		margin: 0 8px;
-		border-radius: var(--r-m);
-		background: var(--surface-2);
-		border: 1px solid var(--line);
-	}
-	.pico.tall {
-		height: 34px;
-	}
-	.visor {
-		height: 30px;
-		border-radius: var(--r-s);
-	}
 	@container (max-width: 520px) {
 		.scenes {
 			grid-template-columns: repeat(2, minmax(0, 1fr));
-		}
-	}
-	/* A phone: the kit stacks the tables as a card per row; give the cards
-	   the panel's inset. */
-	@media (max-width: 640px) {
-		.hc-table tbody tr {
-			padding: var(--space-3) var(--space-4);
 		}
 	}
 </style>

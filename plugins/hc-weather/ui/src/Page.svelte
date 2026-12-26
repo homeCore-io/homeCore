@@ -1,23 +1,18 @@
 <svelte:options customElement={{ tag: 'hc-weather-page', props: { host: { type: 'Object' } } }} />
 
-<!-- hc-weather's page, inside the app's plugin frame (which has the title,
-     the state and the tabs): for each place, any warnings in force, the
-     weather now drawn large, the next 24 hours as bars, when each reading was
-     last fetched (or why it wasn't), and where the data comes from. -->
+<!-- hc-weather's Overview, inside the app's plugin frame (which has the
+     title, the state and the tabs): for each place, any warnings in force,
+     the weather now drawn large and the next 24 hours as bars. The places
+     themselves (how fresh each reading is, where it comes from, Details,
+     Refresh now) are on the Devices tab (Devices.svelte). -->
 <script>
 	/** @type {{ host: import('../../../../sdk/ui/index.js').Host }} */
-	import { ICONS, LABELS, SCENES, sceneOf } from './lib/sky.js';
+	import { ICONS, SCENES, sceneOf } from './lib/sky.js';
+	import { adopt, degText, failingAt, readPlaces, skyName as sky } from './lib/places.js';
 
 	let { host: hc } = $props();
 	const me = $host();
-
-	// The app's shared parts (hc-panel, hc-btn, hc-notice and the rest) in this shadow root.
-	$effect(() => {
-		const root = me?.shadowRoot;
-		const sheet = hc?.theme?.sheet;
-		if (root && sheet && !root.adoptedStyleSheets.includes(sheet))
-			root.adoptedStyleSheets = [sheet, ...root.adoptedStyleSheets];
-	});
+	$effect(() => adopt(me, hc));
 
 	// The person's units (app 0.1.21 and later); without them, homeCore's own.
 	let chosen = $state(undefined);
@@ -31,9 +26,7 @@
 	// A temperature in whole degrees, as the app's Weather card shows it: "56°F".
 	function deg(v) {
 		void chosen;
-		if (typeof v !== 'number' || !Number.isFinite(v)) return '';
-		const r = hc?.units ? hc.units.show(v, '°C') : { value: v, unit: '°C' };
-		return `${Math.round(r.value)}${r.unit}`;
+		return degText(hc, v);
 	}
 	// The same, short, for a bar's label: "56°".
 	function short(v) {
@@ -50,9 +43,9 @@
 	let places = $state(null);
 	let trouble = $state('');
 	async function load() {
-		const r = await hc.query('status', {});
+		const r = await readPlaces(hc);
 		if (r.ok) {
-			places = r.data.places ?? [];
+			places = r.places;
 			trouble = '';
 		} else trouble = r.error;
 	}
@@ -68,28 +61,8 @@
 		const t = setInterval(() => (now = Date.now()), 10_000);
 		return () => clearInterval(t);
 	});
-	function ago(iso) {
-		const t = Date.parse(iso ?? '');
-		if (!Number.isFinite(t)) return 'Not yet';
-		const s = Math.max(0, Math.round((now - t) / 1000));
-		if (s < 60) return 'Just now';
-		if (s < 3600) return `${Math.round(s / 60)} min ago`;
-		return `${Math.round(s / 3600)} h ago`;
-	}
-
-	const SOURCES = [
-		['now', 'The weather now'],
-		['forecast', 'Forecast'],
-		['air', 'Air quality'],
-		['warnings', 'Warnings']
-	];
-
 	const deviceOf = (p) => devices.find((d) => d.device_id === p.device_id);
-	// The sky's name and outline, from the tables the animated card uses.
-	const sky = (d) => {
-		const v = d?.attributes?.condition;
-		return typeof v === 'string' ? (LABELS[v] ?? v.replace(/_/g, ' ')) : '';
-	};
+	// The sky's outline, from the table the animated card uses.
 	function iconOf(a) {
 		const k = sceneOf(a?.condition);
 		if (a?.is_day === false && (k === 'clear' || k === 'partly')) return ICONS.moon;
@@ -151,22 +124,16 @@
 
 	// A warning's text, opened by "Read it".
 	let open = $state({});
-	const failingAt = (p) => Object.keys(p.failing ?? {}).length;
-
-	let busy = $state(false);
-	async function refresh() {
-		busy = true;
-		await hc.action('refresh', {});
-		setTimeout(() => {
-			busy = false;
-			void load();
-		}, 3000);
-	}
-	const may = $derived(hc?.me?.can?.('devices:write') ?? hc?.me?.isAdmin ?? false);
+	const toDevices = (chip) =>
+		hc.ui.navigate(`/settings/plugins/${encodeURIComponent(hc.pluginId)}?tab=devices${chip ? `&show=${chip}` : ''}`);
 </script>
 
 <div class="page">
-	{#if trouble}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{trouble}</span></div>{/if}
+	{#if trouble}
+		<div class="hc-notice bad" role="alert">
+			<span class="hc-notice-text">The plugin didn't answer "status": {trouble}<span class="hc-small">Trying again every 30 seconds.</span></span>
+		</div>
+	{/if}
 	{#if places === null}
 		{#if !trouble}<p class="hc-small" role="status">Asking the plugin</p>{/if}
 	{:else if places.length === 0}
@@ -194,6 +161,16 @@
 				</div>
 			{/if}
 
+			{#if failingAt(p)}
+				<div class="hc-notice bad">
+					<span class="hc-notice-text"
+						>Not all of {places.length > 1 ? `${p.name}'s weather` : 'the weather'} can be read<span class="hc-small"
+							>What is shown here may be old. The Devices tab says which part, and why.</span
+						></span
+					>
+					<button class="hc-btn small" onclick={() => toDevices('failing')}>See why</button>
+				</div>
+			{/if}
 			{#if p.warnings?.length}
 				{#each p.warnings as x (x.id)}
 					<div class="hc-notice" class:bad={x.level === 3}>
@@ -224,7 +201,6 @@
 
 			<div class="row">
 				<div class="hc-panel now">
-					{#if d}<button class="hc-btn small details" onclick={() => hc.ui.openDevice(p.device_id)}>Details</button>{/if}
 					<svg class="pic" class:wet={wet(a)} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"
 						><path d={iconOf(a)} /></svg
 					>
@@ -259,46 +235,22 @@
 				{/if}
 			</div>
 
-			<div class="row">
-				<div class="hc-panel half">
-					<div class="hc-panel-head">
-						<h3>How fresh it is</h3>
-						{#if may}<button class="hc-btn small" disabled={busy} onclick={refresh}>{busy ? 'Refreshing' : 'Refresh now'}</button>{/if}
-					</div>
-					<div class="hc-list">
-						{#each SOURCES as [k, label] (k)}
-							<div class="hc-item">
-								<span class="hc-item-body">{label}</span>
-								{#if p.failing?.[k]}
-									<span class="hc-state bad">Can't read it: {p.failing[k]}</span>
-								{:else}
-									<span class="hc-small">{ago(p.updated?.[k])}</span>
-								{/if}
-							</div>
-						{/each}
-					</div>
-				</div>
-				<div class="hc-panel half">
-					<div class="hc-panel-head"><h3>Where it comes from</h3></div>
-					<dl class="hc-kv">
-						<dt>Place</dt>
-						<dd>{p.name} <span class="hc-small">{p.latitude.toFixed(3)}, {p.longitude.toFixed(3)}</span></dd>
-						<dt>Warnings from</dt>
-						<dd>{p.warnings_from}</dd>
-					</dl>
-					<p class="hc-small credit">
-						Weather data by <a href="https://open-meteo.com/" target="_blank" rel="noreferrer">Open-Meteo.com</a>
-						(<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">CC BY 4.0</a>). Warnings from the
-						US National Weather Service and
-						<a href="https://meteoalarm.org/" target="_blank" rel="noreferrer">MeteoAlarm</a>.
-					</p>
-				</div>
-			</div>
 		</section>
 	{/each}
+	<!-- The data's license asks for its name wherever the data is shown. -->
+	<p class="hc-small credit">
+		Weather data by <a href="https://open-meteo.com/" target="_blank" rel="noreferrer">Open-Meteo.com</a>
+		(<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">CC BY 4.0</a>).
+	</p>
 </div>
 
 <style>
+	.credit {
+		margin: 0;
+	}
+	.credit a {
+		color: inherit;
+	}
 	.page,
 	.place {
 		display: flex;
@@ -323,19 +275,9 @@
 		align-items: center;
 		gap: var(--space-6);
 		padding: var(--space-6);
-		position: relative;
-	}
-	.details {
-		position: absolute;
-		top: var(--space-3);
-		right: var(--space-3);
 	}
 	.next {
 		flex: 3 1 420px;
-	}
-	.half {
-		flex: 1 1 320px;
-		align-self: flex-start;
 	}
 	.pic {
 		flex: none;
@@ -437,14 +379,6 @@
 	}
 	.hc-state {
 		white-space: normal;
-	}
-	.credit {
-		margin: 0;
-		padding: 0 var(--space-4) var(--space-4);
-		line-height: 19px;
-	}
-	.credit a {
-		color: inherit;
 	}
 	/* A phone: the picture above the reading, narrower bars. */
 	@media (max-width: 640px) {

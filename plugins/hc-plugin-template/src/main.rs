@@ -169,10 +169,10 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
         info!("Stopping: asked to stop (SIGTERM from homeCore, or Ctrl-C). Every device is marked offline next");
     });
 
-    // Its own screens — a page and its lights' card (`ui/`, built to
-    // `ui/dist`). The plugin carries and serves them; the web app loads them,
-    // and falls back to its generic screens without them. Delete `ui/` and
-    // this, and the plugin simply has none.
+    // Its own screens — its page (Overview and Devices) and its lights' card
+    // (`ui/`, built to `ui/dist`). The plugin carries and serves them; the web
+    // app loads them, and falls back to its generic screens without them.
+    // Delete `ui/` and this, and the plugin simply has none.
     let mgmt = match plugin_sdk_rs::ui::find_dir(env!("CARGO_MANIFEST_DIR")) {
         Some(dir) => mgmt.with_ui_dir(dir, env!("CARGO_PKG_VERSION")),
         None => mgmt,

@@ -3,6 +3,7 @@
 	"entry": "index.js",
 	"slots": [
 		{ "slot": "plugin.page", "element": "hc-wled-page" },
+		{ "slot": "plugin.devices", "element": "hc-wled-devices" },
 		{ "slot": "device.panel", "element": "hc-wled-panel" },
 		{ "slot": "rule.step", "element": "hc-wled-step" },
 		{ "slot": "device.card", "element": "hc-wled-card" },

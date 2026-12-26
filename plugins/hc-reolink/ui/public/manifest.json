@@ -3,6 +3,7 @@
 	"entry": "index.js",
 	"slots": [
 		{ "slot": "plugin.page", "element": "hc-reolink-page" },
+		{ "slot": "plugin.devices", "element": "hc-reolink-devices" },
 		{ "slot": "device.card", "element": "hc-reolink-card", "device_types": ["camera"], "forms": ["standard", "large", "compact"] },
 		{ "slot": "device.panel", "element": "hc-reolink-panel", "device_types": ["camera"] },
 		{

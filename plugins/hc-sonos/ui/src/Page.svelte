@@ -1,31 +1,21 @@
 <svelte:options customElement={{ tag: 'hc-sonos-page', props: { host: { type: 'Object' } } }} />
 
-<!-- Sonos's plugin page, inside the app's frame (which draws the title, the
-     state and the tabs): what is playing first, a panel per group with its
-     artwork, play or pause and its volumes; the favorites and playlists, to
-     play on the speakers you choose; the alarms; and the Play together sheet. -->
+<!-- Sonos's Overview, inside the app's frame (which draws the title, the
+     state and the tabs): the figures at a glance and what needs a look; the
+     favorites and playlists, to play on the speakers you choose; the alarms.
+     The speakers themselves are on the Devices tab (Devices.svelte). -->
 <script>
 	import Art from './lib/Art.svelte';
 	import Icon from './lib/Icon.svelte';
-	import Volume from './lib/Volume.svelte';
-	import Together from './lib/Together.svelte';
 	import {
 		adopt,
 		ago,
 		devicesHref,
 		favouritesOf,
 		playlistsOf,
-		groupsOf,
-		groupVolumeOf,
-		hasMusic,
 		isPlaying,
 		listWords,
-		makeGroup,
-		nowLines,
-		art,
-		playPause,
-		speakersOf,
-		volumeOf
+		speakersOf
 	} from './lib/sonos.js';
 
 	let { host: hc } = $props();
@@ -39,7 +29,6 @@
 	$effect(() => hc?.alerts?.subscribe((list) => (alerts = list)));
 	const label = (d) => hc.devices.label(d);
 	const speakers = $derived(speakersOf(devices, label));
-	const groups = $derived(groupsOf(devices, label));
 	const favs = $derived(favouritesOf(speakers));
 	const lists = $derived(playlistsOf(speakers));
 	const canRun = $derived(!!hc?.me.can('devices:command'));
@@ -47,10 +36,13 @@
 
 	// When discovery last looked, from the plugin.
 	let status = $state(null);
+	let statusError = $state('');
 	let tick = $state(Date.now());
+	// A failed read is said, with its reason.
 	async function readStatus() {
 		const r = await hc.query('status');
-		if (r.ok) status = r.data;
+		statusError = r.ok ? (r.data?.status === 'error' ? r.data.error || 'it failed' : '') : r.error || 'no answer';
+		if (!statusError) status = r.data;
 	}
 	$effect(() => {
 		if (!hc) return;
@@ -77,36 +69,39 @@
 			.filter(Boolean)
 			.join(' · ')
 	);
-	// What a speaker or group is doing, as a state tag.
-	const stateOf = (d) =>
-		d.available === false
-			? ['bad', 'Not answering']
-			: isPlaying(d)
-				? ['media', 'Playing']
-				: d.attributes.state === 'paused'
-					? ['off', 'Paused']
-					: ['off', 'Stopped'];
+	// The figures the page opens with.
+	const playingNow = $derived(speakers.filter((d) => d.available !== false && isPlaying(d)));
+	const stats = $derived([
+		{
+			label: 'Speakers answering',
+			value: speakers.length ? `${speakers.length - quiet.length} of ${speakers.length}` : 'None yet',
+			detail: quiet.length ? `${listWords(quiet.map(label))} not answering` : speakers.length ? 'All of them' : 'Found on the network',
+			bad: quiet.length > 0
+		},
+		{
+			label: 'Playing now',
+			value: String(playingNow.length),
+			detail: playingNow.length ? listWords(playingNow.map(label)) : 'Nothing playing'
+		},
+		{
+			label: 'Favorites',
+			value: String(favs.length),
+			detail: lists.length ? plural(lists.length, 'playlist') : 'No playlists'
+		},
+		{
+			label: status?.ssdp === false ? 'Found at the listed addresses' : 'Found on the network',
+			value: status?.last_sweep ? ago(status.last_sweep, tick) : statusError ? 'No answer' : status ? 'Not yet' : 'Asking',
+			detail: status?.ssdp === false ? `${plural(status?.manual_hosts ?? 0, 'address', 'addresses')} listed in Settings` : 'Looked for again every few minutes'
+		}
+	]);
+	const toDevices = (show) => hc.ui.navigate(devicesHref(hc, show));
+
 	// homeCore's other alerts on the speakers, which the notices do not already say.
 	const others = $derived((alerts ?? []).filter((x) => x.kind !== 'offline' && !x.acknowledged));
 
 	const roomless = $derived(speakers.filter((d) => !d.room));
 	// Not answering: kept, shown offline, back when they answer.
 	const quiet = $derived(speakers.filter((d) => d.available === false));
-
-	async function forget(d) {
-		const ok = await hc.ui.confirm({
-			title: `Forget ${label(d)}?`,
-			body: 'For a speaker that is gone for good. One that is only switched off comes back by itself when it answers.',
-			lost: ['Its room', 'Its place in automations and on dashboards'],
-			go: 'Forget',
-			danger: true
-		});
-		if (!ok) return;
-		error = '';
-		const r = await hc.action('forget_speaker', { device_id: d.device_id });
-		if (!r.ok) error = r.error;
-		else if (r.data?.status === 'error') error = r.data.error;
-	}
 
 	// The household's alarms.
 	let alarms = $state([]);
@@ -132,14 +127,6 @@
 	}
 
 	let error = $state('');
-	async function run(p) {
-		error = '';
-		const r = await p;
-		if (r && !r.ok) error = r.error;
-	}
-	const setVolume = (d, v) => run(hc.command(d.device_id, { volume: v }));
-	const setGroupVolume = (g, v) => run(hc.command(g.leader.device_id, { action: 'set_group_volume', volume: v }));
-
 	// Something to play (a favorite or a playlist) and the speakers it plays on.
 	let pickedFav = $state(null);
 	let pickedKind = $state('fav');
@@ -181,21 +168,6 @@
 		setTimeout(() => (playing = false), 800);
 	}
 
-	// The Play together sheet.
-	let sheet = $state(null);
-	const openSheet = (g) => {
-		const lead = g?.leader ?? groups.find((x) => isPlaying(x.leader))?.leader ?? speakers[0];
-		sheet = { leader: lead?.device_id, ticked: (g?.members ?? speakers).map((d) => d.device_id) };
-	};
-	const ungroup = (g) => run(makeGroup(hc, g.leader.device_id, []));
-
-	async function rescan() {
-		error = '';
-		const r = await hc.action('rediscover_speakers');
-		if (!r.ok) error = r.error;
-		setTimeout(readStatus, 4000);
-	}
-
 	// Read the favorites and playlists again now; the speakers' new lists
 	// arrive with their state.
 	let refreshing = $state(false);
@@ -212,29 +184,43 @@
 <div class="page">
 	{#if error}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>{/if}
 
+	<section class="hc-stats" aria-label="Sonos at a glance">
+		{#each stats as t (t.label)}
+			<div class="hc-stat" class:bad={t.bad}>
+				<span class="hc-eyebrow">{t.label}</span>
+				<span class="hc-stat-value">{t.value}</span>
+				{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
+			</div>
+		{/each}
+	</section>
 	<div class="hc-toolbar">
 		<span class="hc-small grow sum">{summary}</span>
-		{#if canRun}<button class="hc-btn" onclick={rescan}>Look for speakers</button>{/if}
-		{#if canRun && speakers.length > 1}<button class="hc-btn go" onclick={() => openSheet(null)}>Group speakers</button>{/if}
+		{#if speakers.length}<button class="hc-btn" onclick={() => toDevices()}>See the speakers</button>{/if}
 	</div>
+	{#if statusError}
+		<div class="hc-notice bad" role="alert">
+			<span class="hc-notice-text">The plugin didn’t answer “status”: {statusError}<span class="hc-small">Trying again every 30 seconds.</span></span>
+		</div>
+	{/if}
 
 	{#if quiet.length}
 		<div class="hc-notice bad">
 			<span class="hc-notice-text"
 				>{listWords(quiet.map(label))} {quiet.length === 1 ? "isn't" : "aren't"} answering<span class="hc-small"
-					>{quiet.length === 1 ? 'It stays' : 'They stay'} here, shown offline, with {quiet.length === 1 ? 'its room and automations' : 'their rooms and automations'}, and come{quiet.length === 1 ? 's' : ''} back on {quiet.length === 1 ? 'its' : 'their'} own.{admin ? ` Gone for good? Forget ${quiet.length === 1 ? 'it' : 'them'} under Upkeep.` : ''}</span
+					>{quiet.length === 1 ? 'It stays' : 'They stay'} here, shown offline, with {quiet.length === 1 ? 'its room and automations' : 'their rooms and automations'}, and come{quiet.length === 1 ? 's' : ''} back on {quiet.length === 1 ? 'its' : 'their'} own.{admin ? ` Gone for good? Forget ${quiet.length === 1 ? 'it' : 'them'} on the Devices tab.` : ''}</span
 				></span
 			>
+			<button class="hc-btn small" onclick={() => toDevices('quiet')}>Show {quiet.length === 1 ? 'it' : 'them'}</button>
 		</div>
 	{/if}
 	{#if roomless.length}
 		<div class="hc-notice">
 			<span class="hc-notice-text"
 				>{roomless.length === speakers.length ? "Your speakers aren't in a room yet" : `${listWords(roomless.map(label))} ${roomless.length === 1 ? "isn't" : "aren't"} in a room yet`}<span class="hc-small"
-					>{listWords(roomless.map(label))} show{roomless.length === 1 ? 's' : ''} under no room on Home.</span
+					>{listWords(roomless.map(label))} show{roomless.length === 1 ? 's' : ''} under no room on Home.{admin ? ' Open one on the Devices tab to give it a room.' : ''}</span
 				></span
 			>
-			{#if admin}<button class="hc-btn small" onclick={() => hc.ui.navigate(devicesHref(hc))}>Place them</button>{/if}
+			{#if admin}<button class="hc-btn small" onclick={() => toDevices('noroom')}>Place {roomless.length === 1 ? 'it' : 'them'}</button>{/if}
 		</div>
 	{/if}
 	{#each others as x (x.id)}
@@ -244,63 +230,13 @@
 		</div>
 	{/each}
 
-	{#if speakers.length}
-		<div class="grid">
-			{#each groups as g (g.id)}
-				{@const d = g.leader}
-				{@const lines = nowLines(d, { empty: favs.length ? 'Pick a favorite below' : 'Nothing queued' })}
-				{@const st = stateOf(d)}
-				<section class="hc-panel spk" class:wide={g.grouped} class:playing={isPlaying(d)} class:away={d.available === false}>
-					<div class="spk-head">
-						<h3 class="hc-section-title">{g.grouped ? g.name : label(d)}</h3>
-						<span class="hc-state tag {st[0]}">{st[1]}</span>
-					</div>
-					<button class="open" aria-label={`Open ${g.name}`} onclick={() => hc.ui.openDevice(d.device_id)}>
-						<Art src={art(d)} size={96} label={lines.title} />
-						<span class="words">
-							<span class="line1">{lines.title}</span>
-							<span class="line2 hc-small">{lines.sub}</span>
-						</span>
-					</button>
-					<div class="run">
-						<button
-							class="hc-btn icon play"
-							aria-label={`${isPlaying(d) ? 'Pause' : 'Play'} ${g.name}`}
-							disabled={!canRun || !hasMusic(d) || d.available === false}
-							onclick={() => run(playPause(hc, d))}><Icon name={isPlaying(d) ? 'pause' : 'play'} size={16} /></button
-						>
-						<div class="vols">
-							{#if g.grouped}
-								<Volume label="Group" strong value={groupVolumeOf(d) ?? volumeOf(d)} disabled={!canRun} onset={(v) => setGroupVolume(g, v)} />
-							{:else}
-								<Volume name={`${label(d)} volume`} value={volumeOf(d)} disabled={!canRun || d.available === false} onset={(v) => setVolume(d, v)} />
-							{/if}
-						</div>
-					</div>
-					{#if g.grouped}
-						<div class="members">
-							{#each g.members as m (m.device_id)}
-								<Volume label={label(m)} value={volumeOf(m)} disabled={!canRun || m.available === false} onset={(v) => setVolume(m, v)} />
-							{/each}
-						</div>
-						{#if canRun}
-							<div class="hc-toolbar">
-								<button class="hc-btn small" onclick={() => openSheet(g)}>Change the group</button>
-								<button class="hc-btn small" onclick={() => ungroup(g)}>Ungroup</button>
-							</div>
-						{/if}
-					{/if}
-				</section>
-			{/each}
+	{#if !speakers.length}
+		<div class="hc-notice">
+			<span class="hc-notice-text"
+				>No speakers found yet<span class="hc-small">Sonos speakers are found on the network. List their addresses in Settings if they are on another one.</span></span
+			>
+			<button class="hc-btn small" onclick={() => toDevices()}>Look for speakers</button>
 		</div>
-	{:else}
-		<section class="hc-panel">
-			<div class="hc-empty">
-				<strong>No speakers found yet</strong>
-				<span>Sonos speakers are found on the network. List their addresses in Settings if they are on another one.</span>
-				{#if canRun}<button class="hc-btn go" onclick={rescan}>Look for speakers</button>{/if}
-			</div>
-		</section>
 	{/if}
 
 	{#if speakers.length}
@@ -380,30 +316,7 @@
 			</ul>
 		</section>
 	{/if}
-
-	{#if admin && quiet.length}
-		<section class="hc-panel">
-			<div class="hc-panel-head">
-				<h2>Upkeep</h2>
-				<span class="hc-small">Rarely needed</span>
-			</div>
-			<ul class="hc-list">
-				{#each quiet as d (d.device_id)}
-					<li class="hc-item">
-						<span class="hc-item-body"
-							>Forget {label(d)}<span class="hc-small">For a speaker that is gone for good. One that is only switched off comes back by itself.</span></span
-						>
-						<button class="hc-btn small danger" onclick={() => forget(d)}>Forget</button>
-					</li>
-				{/each}
-			</ul>
-		</section>
-	{/if}
 </div>
-
-{#if sheet}
-	<Together {hc} devices={speakers} leader={sheet.leader} ticked={sheet.ticked} onclose={() => (sheet = null)} />
-{/if}
 
 <style>
 	.page {
@@ -416,104 +329,6 @@
 	.hc-item-body > .hc-small {
 		display: block;
 		font-weight: 500;
-	}
-	/* What plays: one panel per speaker or group, artwork always the same square. */
-	.grid {
-		display: grid;
-		grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-		gap: var(--space-4);
-		align-items: start;
-	}
-	.spk {
-		display: flex;
-		flex-direction: column;
-		gap: var(--space-3);
-		padding: var(--space-4);
-		min-width: 0;
-	}
-	.spk.wide {
-		grid-column: span 2;
-	}
-	/* Purple marks playing, here as everywhere. */
-	.spk.playing {
-		border-color: var(--state-media);
-	}
-	.spk.away .open,
-	.spk.away .run {
-		opacity: 0.6;
-	}
-	.spk-head {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: var(--space-2);
-	}
-	.spk-head h3 {
-		margin: 0;
-		min-width: 0;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-	}
-	.open {
-		display: flex;
-		align-items: center;
-		gap: var(--space-3);
-		min-width: 0;
-		padding: 0;
-		border: none;
-		background: none;
-		color: inherit;
-		font: inherit;
-		text-align: left;
-		cursor: pointer;
-	}
-	.words {
-		display: flex;
-		flex-direction: column;
-		gap: 2px;
-		min-width: 0;
-		flex: 1;
-	}
-	.line1 {
-		font-size: var(--text-row);
-		line-height: 21px;
-		font-weight: 600;
-		display: -webkit-box;
-		-webkit-line-clamp: 2;
-		line-clamp: 2;
-		-webkit-box-orient: vertical;
-		overflow: hidden;
-	}
-	.line2 {
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
-	}
-	.run {
-		display: flex;
-		align-items: center;
-		gap: var(--space-3);
-	}
-	.vols {
-		flex: 1;
-		min-width: 0;
-	}
-	.play {
-		flex: none;
-		border-radius: 999px;
-	}
-	.spk.playing .play:not(:disabled) {
-		background: var(--state-media);
-		border-color: var(--state-media);
-		color: var(--bg);
-	}
-	.members {
-		display: flex;
-		flex-direction: column;
-		gap: var(--space-2);
-		padding-top: var(--space-3);
-		border-top: 1px solid var(--card-line);
 	}
 	/* Favorites and playlists: square artwork, the name under it. */
 	.favs {
@@ -585,15 +400,7 @@
 	.offal .hc-item-body {
 		color: var(--ink-muted);
 	}
-	@container (max-width: 560px) {
-		.spk.wide {
-			grid-column: auto;
-		}
-	}
 	@container (max-width: 520px) {
-		.grid {
-			grid-template-columns: minmax(0, 1fr);
-		}
 		.favs {
 			grid-template-columns: repeat(2, minmax(0, 1fr));
 			gap: var(--space-3);

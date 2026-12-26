@@ -3,6 +3,7 @@
 	"entry": "index.js",
 	"slots": [
 		{ "slot": "plugin.page", "element": "hc-espresense-page" },
+		{ "slot": "plugin.devices", "element": "hc-espresense-devices" },
 		{ "slot": "device.card", "element": "hc-espresense-card", "device_types": ["occupancy_sensor"], "forms": ["standard", "compact", "large"] }
 	]
 }

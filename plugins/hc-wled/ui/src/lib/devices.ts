@@ -9,6 +9,9 @@ export interface CoreDevice {
   attributes: Record<string, unknown>;
   last_seen?: string;
   sw_version?: string;
+  /** Who makes it and which one it is, where the plugin says. */
+  manufacturer?: string;
+  model?: string;
   /** Its room's name, as the app reports it. */
   room?: string | null;
 }

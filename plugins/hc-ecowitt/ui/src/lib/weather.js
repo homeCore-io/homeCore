@@ -172,3 +172,56 @@ export function uvWords(uv) {
 	if (n === undefined) return '';
 	return n < 3 ? 'low' : n < 6 ? 'moderate' : n < 8 ? 'high' : n < 11 ? 'very high' : 'extreme';
 }
+
+/**
+ * The gateway's sensor slots (`type` in its sensor list) that can feed a
+ * device, by its local id. The same table as the plugin's `retire.rs`, plus
+ * the outdoor array and the indoor sensor, which that file never retires.
+ */
+export function slotsFor(deviceId) {
+	const local = String(deviceId ?? '').split('.').slice(1).join('.');
+	const channel = (slug, first, count) => {
+		const m = local.match(new RegExp(`^${slug}_(\\d+)$`));
+		const n = m ? Number(m[1]) : 0;
+		return n >= 1 && n <= count ? [first + n - 1] : null;
+	};
+	if (local === 'weather') return [48, 49, 0, 1, 2, 5]; // WS90, WS85, WH65/69, WH68, WS80, WH26
+	if (local === 'indoor') return [4]; // WH25
+	if (local === 'rain') return [3, 70, 0];
+	if (local === 'piezo_rain') return [48, 49];
+	if (local === 'lightning') return [26];
+	return (
+		channel('temp', 6, 8) ??
+		channel('soil', 14, 8) ??
+		channel('pm25', 22, 4) ??
+		channel('leak', 27, 4) ??
+		channel('tf', 31, 8) ??
+		channel('leaf', 40, 8) ??
+		channel('lds', 66, 4) ??
+		[]
+	);
+}
+
+/** The sensors the gateway has paired, from the `refresh_sensors` answer: no empty or turned-off slots. */
+export function pairedSensors(data) {
+	const pages = Object.values(data?.sensors ?? {}).flatMap((p) => (Array.isArray(p) ? p : []));
+	return pages.filter((s) => s.idst === '1' && !/^F{7}[EF]$/i.test(s.id ?? ''));
+}
+
+/** A page of the sensor list that did not arrive, in words, or ''. */
+export function pagesMissing(data) {
+	const bad = Object.values(data?.sensors ?? {}).filter((p) => !Array.isArray(p));
+	return bad.length ? String(bad[0]?.error ?? 'part of the list did not arrive') : '';
+}
+
+/** The paired sensor behind a device, or undefined: what the gateway hears it at. */
+export function sensorFor(deviceId, paired) {
+	for (const t of slotsFor(deviceId)) {
+		const s = paired.find((x) => Number(x.type) === t);
+		if (s) return s;
+	}
+	return undefined;
+}
+
+/** A signal's bars, 0 to 4. */
+export const bars = (s) => Math.max(0, Math.min(4, Number(s) || 0));

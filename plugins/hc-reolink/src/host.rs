@@ -15,7 +15,7 @@ use crate::config::{HostEntry, ReolinkSection};
 use crate::go2rtc::Go2rtc;
 use anyhow::{anyhow, Result};
 use plugin_sdk_rs::types::PluginAlert;
-use plugin_sdk_rs::DevicePublisher;
+use plugin_sdk_rs::{DeviceHardware, DevicePublisher};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -135,6 +135,9 @@ pub struct Cam {
     pub channel: u32,
     pub name: String,
     pub model: String,
+    /// Its own firmware, when the camera itself said it. A camera behind an
+    /// NVR or Hub has none here: the recorder's is not the camera's.
+    pub firmware: String,
     pub online: bool,
     pub features: Features,
     pub presets: Vec<(u32, String)>,
@@ -410,6 +413,11 @@ async fn connect(ctx: &Ctx, host: &Arc<Host>) -> Result<()> {
             channel: ch.channel,
             name,
             model,
+            firmware: if dev.hub {
+                String::new()
+            } else {
+                dev.firmware.clone()
+            },
             online: ch.online,
             features: f,
             presets,
@@ -495,7 +503,16 @@ async fn read_events(host: &Host, channel: u32) -> Result<(Detections, Features)
 
 async fn register(ctx: &Ctx, host: &Arc<Host>, c: &Cam) -> Result<()> {
     let p = &ctx.publisher;
-    p.register_device_full(&c.id, &c.name, Some("camera"), None, None)
+    // Who makes it, which one it is and its firmware, for the app's device
+    // lists: only what the camera said.
+    let mut hw = DeviceHardware::new().manufacturer("Reolink");
+    if !c.model.trim().is_empty() {
+        hw = hw.model(c.model.trim());
+    }
+    if !c.firmware.trim().is_empty() {
+        hw = hw.sw_version(c.firmware.trim());
+    }
+    p.register_device_detailed(&c.id, &c.name, Some("camera"), None, None, Some(&hw))
         .await?;
     p.register_device_schema_json(&c.id, &camera::camera_schema(&c.features, &c.presets))
         .await?;
@@ -1452,6 +1469,7 @@ mod tests {
             channel: 0,
             name: "Drive".into(),
             model: "RLC".into(),
+            firmware: String::new(),
             online: true,
             features: Features::default(),
             presets: vec![],
@@ -1520,6 +1538,7 @@ mod tests {
             channel: 0,
             name: "Drive".into(),
             model: "RLC".into(),
+            firmware: String::new(),
             online: true,
             features: Features::default(),
             presets: vec![],

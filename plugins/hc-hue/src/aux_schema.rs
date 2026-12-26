@@ -115,6 +115,9 @@ pub fn describe_in(name: &str, value: &Value) -> AttributeSchema {
             || name == "last_button"
             || name == "buttons"
             || name == "update_state"
+            || name == "model_id"
+            || name == "product_name"
+            || name == "sw_version"
             || name == "connectivity_status")
             .then_some(AttributeCategory::Diagnostic)
     });

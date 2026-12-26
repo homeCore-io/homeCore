@@ -3,28 +3,21 @@
 <!-- Z-Wave's plugin page, inside the frame the app draws (title, state, tabs,
      About): the figures first (devices answering, signal, the controller,
      Z-Wave JS); what needs someone (a low battery, a device not answering,
-     one no longer in the network); every device with its room, what it is
-     doing, its power, its signal and when it was last heard; the controller;
-     and, under Upkeep, rebuilding routes and backing up the stick. Adding and
-     removing devices open sheets. Built from the app's shared parts
-     (host.theme.sheet). -->
+     one no longer in the network); the controller; and, under Upkeep,
+     rebuilding routes and backing up the stick. The devices themselves, with
+     adding and removing, are on the Devices tab (Devices.svelte). Built from
+     the app's shared parts (host.theme.sheet). -->
 <script>
-	import AddDevice from './lib/AddDevice.svelte';
-	import RemoveDevice from './lib/RemoveDevice.svelte';
 	import {
 		adopt,
-		ago,
+		devicesHref,
 		downloadBackup,
 		failed,
 		follow,
 		gone,
 		listWords,
 		lowBattery,
-		modelLine,
-		nowWords,
-		powerWords,
 		rowsOf,
-		SIGNAL_WORDS,
 		start,
 		cancel
 	} from './lib/zwave.js';
@@ -42,7 +35,6 @@
 
 	let status = $state(null);
 	let statusError = $state('');
-	let tick = $state(Date.now());
 	async function readStatus() {
 		const r = await hc.query('status');
 		if (r.ok && r.data?.status !== 'error') {
@@ -53,10 +45,7 @@
 	$effect(() => {
 		if (!hc) return;
 		void readStatus();
-		const t = setInterval(() => {
-			tick = Date.now();
-			void readStatus();
-		}, 10000);
+		const t = setInterval(() => void readStatus(), 10000);
 		return () => clearInterval(t);
 	});
 
@@ -78,8 +67,6 @@
 	const nameOf = (r) => (r.device ? label(r.device) : r.node.name || `Node ${r.node.node_id}`);
 
 	let error = $state('');
-	let adding = $state(null); // null | { replace, name }
-	let removing = $state(false);
 
 	// Rebuilding routes, with each device's progress.
 	let rebuild = $state(null); // { rid, percent, message, done }
@@ -116,50 +103,10 @@
 		else backedUp = 'Saved. Keep it somewhere safe.';
 	}
 
-	async function forget(d) {
-		const ok = await hc.ui.confirm({
-			title: `Remove ${label(d)} from homeCore?`,
-			body: 'It is no longer in the Z-Wave network, so it can’t come back by itself.',
-			lost: ['Its room', 'Its place in automations and on dashboards'],
-			go: 'Remove',
-			danger: true
-		});
-		if (!ok) return;
-		const r = await hc.action('forget_device', { device_id: d.device_id });
-		error = failed(r);
-		void readStatus();
-	}
-
-	const attrs = (r) => r.device?.attributes ?? {};
-	// Still being asked what it can do, after being added or asked again.
-	const interviewing = (n) => n.ready === false && !!n.interview_stage && !['Complete', 'Unknown'].includes(n.interview_stage);
-
-	/** What a device is doing, as a state: its color's job and its words.
-	 *  Red is a problem, amber is on, green is good, blue is in progress. */
-	function nowState(r) {
-		const n = r.node;
-		const a = attrs(r);
-		if (n.status === 'dead') return ['bad', 'Not answering'];
-		if (interviewing(n)) return ['info', 'Getting to know it'];
-		const words = nowWords(r.device);
-		if (!words) return n.status === 'asleep' ? ['off', 'Asleep'] : n.status === 'unknown' ? ['off', 'Not heard yet'] : ['good', 'Answering'];
-		if (r.device?.device_type === 'lock' || a.locked !== undefined)
-			return [a.jammed === true || a.locked === false || a.open === true ? 'bad' : a.locked === true ? 'good' : 'off', words];
-		if (a.on !== undefined) return [a.on ? 'on' : 'off', words];
-		if (a.water_detected !== undefined) return [a.water_detected ? 'bad' : 'off', words];
-		if (a.open !== undefined) return [a.open ? 'on' : 'off', words];
-		if (a.motion !== undefined) return [a.motion ? 'on' : 'off', words];
-		return ['off', words];
-	}
-	const sigTone = (s) => (s === 'good' ? 'good' : s === 'poor' ? 'bad' : 'off');
-	const sigWords = (s) => (s === 'good' || s === 'fair' || s === 'poor' ? SIGNAL_WORDS[s] : 'Not measured');
-	const heard = (n) => (n.last_seen ? ago(n.last_seen, tick) : n.status === 'asleep' ? 'Asleep' : 'Not yet');
-
 	// The figures the page opens with.
 	const asleep = $derived(rows.filter((r) => r.node.status === 'asleep'));
 	const poor = $derived(rows.filter((r) => r.node.signal === 'poor'));
 	const fair = $derived(rows.filter((r) => r.node.signal === 'fair'));
-	const weak = $derived(rows.filter((r) => r.node.signal === 'poor' || r.node.signal === 'fair'));
 	const unmeasured = $derived(rows.filter((r) => !['good', 'fair', 'poor'].includes(r.node.signal)).length);
 	const stats = $derived.by(() => {
 		const conn = status?.connection ?? {};
@@ -196,20 +143,6 @@
 			}
 		];
 	});
-
-	// The list, narrowed to what needs a look. A choice with nothing in it is
-	// not offered, and falls back to all.
-	let picked = $state('all');
-	const filters = $derived(
-		[
-			{ id: 'all', name: 'All', rows, bad: false },
-			{ id: 'dead', name: 'Not answering', rows: dead, bad: true },
-			{ id: 'battery', name: 'Low battery', rows: lows, bad: true },
-			{ id: 'signal', name: 'Weak signal', rows: weak, bad: poor.length > 0 },
-			{ id: 'asleep', name: 'Asleep', rows: asleep, bad: false }
-		].filter((f) => f.id === 'all' || f.rows.length)
-	);
-	const filter = $derived(filters.find((f) => f.id === picked) ?? filters[0]);
 
 	// The controller's facts; one with nothing known is left out.
 	const facts = $derived(
@@ -268,70 +201,13 @@
 		<div class="hc-notice">
 			<span class="hc-notice-text"
 				>{listWords(leftover.map(label))} {leftover.length === 1 ? 'is' : 'are'} no longer in the Z-Wave network<span class="hc-small"
-					>Removed with another app, or reset. homeCore keeps {leftover.length === 1 ? 'it' : 'them'} until you say.</span
+					>Removed with another app, or reset. homeCore keeps {leftover.length === 1 ? 'it' : 'them'} until you say. Remove {leftover.length === 1 ? 'it' : 'each'} on its row in Devices.</span
 				></span
 			>
-			{#if admin}
-				<span class="acts">{#each leftover as d (d.device_id)}<button class="hc-btn small danger" onclick={() => forget(d)}>Remove {label(d)}</button>{/each}</span>
-			{/if}
+			<button class="hc-btn small" onclick={() => hc.ui.navigate(devicesHref(hc, 'gone'))}>Show {leftover.length === 1 ? 'it' : 'them'} in Devices</button>
 		</div>
 	{/if}
 	{#if error}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>{/if}
-
-	{#if admin || filters.length > 1}
-		<div class="hc-toolbar">
-			{#if filters.length > 1}
-				{#each filters as f (f.id)}
-					<button class="hc-chip" class:on={filter.id === f.id} aria-pressed={filter.id === f.id} onclick={() => (picked = f.id)}
-						>{f.name}<span class="n" class:bad={f.bad && filter.id !== f.id}>{f.rows.length}</span></button
-					>
-				{/each}
-			{/if}
-			<span class="grow"></span>
-			{#if admin}
-				<button class="hc-btn" disabled={!connected} onclick={() => (removing = true)}>Remove a device</button>
-				<button class="hc-btn go" disabled={!connected} onclick={() => (adding = { replace: null })}>Add a device</button>
-			{/if}
-		</div>
-	{/if}
-
-	<section class="hc-panel">
-		<div class="hc-panel-head">
-			<h2>Devices</h2>
-			<span class="hc-small">Open one for its health and settings</span>
-		</div>
-		{#if filter.rows.length}
-			<table class="hc-data hc-table">
-				<thead>
-					<tr><th scope="col">Device</th><th scope="col">Room</th><th scope="col">Now</th><th scope="col">Power</th><th scope="col">Signal</th><th scope="col" class="end">Last heard</th></tr>
-				</thead>
-				<tbody>
-					{#each filter.rows as r (r.node.device_id)}
-						{@const [tone, words] = nowState(r)}
-						<!-- The name is the button; a click anywhere on the row reaches it too. -->
-						<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-						<tr onclick={() => hc.ui.openDevice(r.node.device_id)}>
-							<td class="dev"><button class="name">{nameOf(r)}</button><span class="hc-small">{modelLine(r.node, r.device)}</span></td>
-							<td>{r.device?.room ?? ''}</td>
-							<td><span class="hc-state {tone}">{words}</span></td>
-							<td class:low={lowBattery(r.node, r.device, alerts)}>{powerWords(r.node)}</td>
-							<td><span class="hc-state {sigTone(r.node.signal)}">{sigWords(r.node.signal)}</span></td>
-							<td class="end heard">{heard(r.node)}</td>
-						</tr>
-					{/each}
-				</tbody>
-			</table>
-		{:else}
-			<div class="hc-empty">
-				{#if status}
-					<strong>No devices in the network yet</strong>
-					<span>Add one with “Add a device”.</span>
-				{:else}
-					<span>Asking Z-Wave JS…</span>
-				{/if}
-			</div>
-		{/if}
-	</section>
 
 	<div class="pair">
 		<section class="hc-panel">
@@ -399,26 +275,6 @@
 	</div>
 </div>
 
-{#if adding}
-	<AddDevice
-		{hc}
-		replace={adding.replace}
-		onclose={() => {
-			adding = null;
-			void readStatus();
-		}}
-	/>
-{/if}
-{#if removing}
-	<RemoveDevice
-		{hc}
-		onclose={() => {
-			removing = false;
-			void readStatus();
-		}}
-	/>
-{/if}
-
 <style>
 	/* Only what the shared parts leave open: the page's rhythm, and the few
 	   things that are this page's own. */
@@ -441,34 +297,6 @@
 	}
 	.hc-panel {
 		overflow: hidden;
-	}
-	tbody tr {
-		cursor: pointer;
-	}
-	tbody tr:hover {
-		background: var(--surface-2);
-	}
-	.name {
-		display: block;
-		max-width: 100%;
-		padding: 0;
-		border: 0;
-		background: none;
-		color: inherit;
-		font: inherit;
-		font-weight: 600;
-		text-align: left;
-		overflow-wrap: anywhere;
-		cursor: pointer;
-	}
-	.low {
-		color: var(--state-bad-ink);
-		font-weight: 600;
-	}
-	.heard {
-		font-size: var(--text-small);
-		color: var(--ink-muted);
-		white-space: nowrap;
 	}
 	.hc-stat.bad .calm {
 		color: var(--ink-muted);
@@ -499,12 +327,5 @@
 		height: 100%;
 		background: var(--accent);
 		transition: width 0.4s;
-	}
-	/* A phone: the kit stacks the table as a card per device; give the cards
-	   the panel's inset. */
-	@media (max-width: 640px) {
-		.hc-table tbody tr {
-			padding: var(--space-3) var(--space-4);
-		}
 	}
 </style>

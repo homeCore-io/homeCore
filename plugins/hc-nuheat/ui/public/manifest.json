@@ -1,5 +1,8 @@
 {
 	"host_api": 1,
 	"entry": "index.js",
-	"slots": [{ "slot": "plugin.page", "element": "hc-nuheat-page" }]
+	"slots": [
+		{ "slot": "plugin.page", "element": "hc-nuheat-page" },
+		{ "slot": "plugin.devices", "element": "hc-nuheat-devices" }
+	]
 }

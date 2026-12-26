@@ -658,3 +658,12 @@ describe("avatars and bars", () => {
     expect(nearness(null)).toBe(0);
   });
 });
+
+describe("a node's unconfirmed settings", () => {
+  it("names them by key, as the plugin gives them", async () => {
+    const { unconfirmedKeys } = await import("./espresense.js");
+    expect(unconfirmedKeys({ unconfirmed: [{ key: "max_distance_m", sent: 2.5, secs_ago: 95 }] })).toEqual(["max_distance_m"]);
+    expect(unconfirmedKeys({ unconfirmed: [] })).toEqual([]);
+    expect(unconfirmedKeys({})).toEqual([]);
+  });
+});

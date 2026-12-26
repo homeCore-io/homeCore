@@ -2,7 +2,7 @@
 	"name": "hc-thermostat-ui",
 	"private": true,
 	"version": "0.0.0",
-	"description": "hc-thermostat's own screens: its plugin page (thermostats, the Add flow, entries that cannot run), a thermostat's panel and card, and the automation step, as web components the homeCore app loads.",
+	"description": "hc-thermostat's own screens: its plugin page (Overview: entries that cannot run; Devices: thermostats, the Add flow), a thermostat's panel and card, and the automation step, as web components the homeCore app loads.",
 	"type": "module",
 	"scripts": {
 		"build": "vite build",
