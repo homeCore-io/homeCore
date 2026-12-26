@@ -456,7 +456,8 @@ A plugin can carry web components that the web app puts in its place:
 
 | Slot | Where | Element is given |
 |---|---|---|
-| `plugin.page` | its page in Settings › Plugins, in place of the generic action list | `host` |
+| `plugin.page` | the Overview tab of its page in Settings › Plugins, in place of the generic action list | `host` |
+| `plugin.devices` | the Devices tab of the same page, in place of the app's table of its devices | `host` |
 | `device.panel` | its devices' panel, in place of the generic controls | `host`, `deviceId` |
 | `rule.step` | the automation editor's form for a step on its devices | `host`, `deviceIds`, `value` |
 | `device.card` | its devices' card on Home and the rooms | `host`, `deviceId`, `form` |
@@ -591,6 +592,107 @@ after 0.1.108; check `typeof host.config.replaceTables === 'function'`.
 A screen runs **inside the app, as the person using it**: full trust, as the
 plugin's own program already has. Everything on `host` is still scoped to the
 plugin, and is the stable way in — the app's internals are not.
+
+### The plugin's page: Overview and Devices
+
+A plugin's page in Settings › Plugins has two tabs of its own. Each answers
+one question, and nothing appears on both.
+
+**Overview (`plugin.page`): is it working, and what needs me?**
+
+- Figures at a glance (`hc-stats`), then what needs a look, each with a button
+  that opens the device or the setting.
+- The hub, bridge, controller or account: how it is connected, and signing in
+  or pairing it.
+- Things a person runs rather than manages: scenes, favorites.
+- Upkeep for the whole plugin: read everything again, back up, rebuild routes.
+- Never a list of devices. A count links to the Devices tab
+  (`host.ui.navigate('/settings/plugins/<id>?tab=devices&show=<chip>')`).
+
+**Devices (`plugin.devices`): every device the plugin registers.**
+
+- All of them, each once. A device that only shows as a count is missing.
+- Everything about a device is with it: adding, pairing, finding and removing
+  are in the toolbar; Forget, Restart, Identify and editors are on the row or
+  card they act on, not repeated under Upkeep.
+- A hub or bridge stays on Overview: it is the plugin's connection, not
+  something to browse.
+- A plugin without this slot gets the app's table (name, kind, room, now, and
+  battery, signal and model when its devices report `battery_pct`, `signal` or
+  `rssi`, and a model), with the same toolbar. Declare the slot whenever the
+  plugin has something of its own to show or do per device.
+
+**The toolbar is required, and it is the app's: `<hc-list-tools>`.** Search,
+sort and filters look and answer the same on every device screen, so a plugin
+never builds its own.
+
+```svelte
+<hc-list-tools bind:this={tools} placeholder="Find a device" onchange={() => chose++}>
+  <button class="hc-btn" onclick={add}>Add a device</button>
+</hc-list-tools>
+```
+
+```js
+let tools = $state();
+let chose = $state(0);
+$effect(() => {
+  if (!tools) return;
+  tools.chips = [{ id: 'doors', label: 'Doors' }, { id: 'low', label: 'Low battery', bad: true }];
+  tools.sorts = [{ id: 'trouble', label: 'Trouble first' }, { id: 'name', label: 'Name' },
+                 { id: 'room', label: 'Room' }, { id: 'heard', label: 'Last heard' }];
+  untrack(() => chose++);
+});
+const rows = $derived.by(() => {
+  void chose;
+  // An app from before the list tools: the whole list.
+  if (typeof tools?.view !== 'function') return all;
+  return tools.view(all, {
+    text: (d) => [label(d), kind(d), d.room, d.model],
+    chips: { doors: isDoor, low: isLow },
+    sorts: { trouble: rank, name: label, room: (d) => d.room, heard: (d) => -Date.parse(d.last_seen) },
+    name: label
+  }).rows;
+});
+```
+
+- **Search** looks at what `text` returns: always the name, room, kind and
+  model, plus anything else a person would look for it by (an address, a
+  serial). Every word must match.
+- **Sorts**: every list offers Trouble first (the default: not answering, then
+  alerts, then low battery), Name, Room and Last heard, with its own after
+  them (Battery, Signal, Group). A key is a number (smaller first) or words;
+  rows without one go last. In a table, `<th data-sort="battery">` sorts by
+  that key when pressed.
+- **Chips**: the plugin's kinds, then trouble chips (`bad: true`). The element
+  counts them and leaves out an empty one. Several sections on one screen
+  (rooms, people, nodes) are chips over one list, not a toolbar each.
+- **Actions** for the list go inside the element, and sit at its right.
+- It says "Nothing matches" itself; draw nothing for an empty result, and
+  your own empty state only when there are no devices at all.
+- The search and chip are kept in the address (`q`, `show`, `sort`), so a
+  notice on Overview can link straight to a narrowed list.
+
+**A table or cards.** A table when devices are compared by a reading
+(sensors, the nodes of a mesh); cards when each has controls or a picture
+(speakers, cameras, thermostats). Either way each shows, where the device has
+them: name, room, what it says now, battery, signal, model, software and when
+it was last heard, in the shared names and units (§4) and the same words for
+the same state: "Not answering", "Low, change soon", "Not measured".
+
+**Opening a device.** Every row or card opens the device's own page
+(`host.ui.openDevice`), whatever else it offers in place.
+
+**Empty, asking, failed.** No devices: say what adds one, with the button. Still
+asking the plugin: say so ("Asking the hub"). A read that failed: a notice
+with the reason and what happens next, never an empty list.
+
+**Before release**: both tabs at phone width, in light and dark, by keyboard;
+`phone-guard.js` and `style-guard.js` pass. hc-yolink (`ui/src/Page.svelte`,
+`Devices.svelte`) is the example of a table, hc-sonos of cards, hc-espresense
+of several kinds of device on one screen. `plugin.devices` and
+`<hc-list-tools>` need the app after 0.1.124; an older app shows its own
+table on Devices, so until every house has the newer app the list is simply
+the app's.
 
 ### Contracts per slot
 

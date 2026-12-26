@@ -7,7 +7,8 @@
  * files through. The web app loads the module and creates each element where
  * the manifest says it goes, then sets:
  *
- * - `host` — this object, on every element;
+ * - `host` — this object, on every element (all a `plugin.page` and a
+ *   `plugin.devices` element are given);
  * - `deviceId` — on a `device.panel` element: the device being shown;
  * - `deviceIds` and `value` — on a `rule.step` element: the devices the step
  *   sets (one, or several at once) and what it sets the first to (its
@@ -90,6 +91,15 @@
  * `app.assistant` slot; check for `typeof host.stream === 'function'`.
  * Later (the app after 0.1.108): `config.replaceTables`; check for
  * `typeof host.config.replaceTables === 'function'`.
+ * Later (app 0.1.113): `units.clock` and `units.time`, and the app's own
+ * time and date pickers as elements, `<hc-time-input>`, `<hc-date-input>`
+ * and `<hc-datetime-input>`; check for
+ * `customElements.get('hc-time-input')`.
+ * Later (app 0.1.125): the `plugin.devices` slot, the plugin's device screen
+ * on its page's Devices tab (given `host`, as `plugin.page` is; an older app
+ * shows its own table there), and `<hc-list-tools>`, the search, sort and
+ * chips every device screen uses (`ListToolsElement` below); check for
+ * `customElements.get('hc-list-tools')`.
  *
  * A component runs inside the app, as the person using it: what it can do is
  * what they can. Everything here is scoped to the plugin's own devices and
@@ -136,6 +146,11 @@ export interface Device {
 	last_seen?: string | null;
 	/** Its firmware or software version, as the plugin reports it. */
 	sw_version?: string | null;
+	/** Who makes it and which one it is, as the plugin reports them (app 0.1.125). */
+	manufacturer?: string | null;
+	model?: string | null;
+	/** The device it sits behind (a bulb's bridge, a board's sensor), when known (app 0.1.125). */
+	parent_device_id?: string | null;
 }
 
 export interface Question {
@@ -526,4 +541,56 @@ export interface CardElementClass {
 export interface StepElementClass {
 	accepts?(value: Record<string, unknown>): boolean;
 	describe?(host: Host, deviceIds: string[], value: Record<string, unknown>): string | undefined;
+}
+
+/**
+ * `<hc-list-tools>`: the search, sort and chips over a list of devices. The
+ * app defines it; every device screen (`plugin.devices`) uses it, so lists
+ * are found, narrowed and ordered the same way everywhere.
+ *
+ *   <hc-list-tools placeholder="Find a device">
+ *     <button class="hc-btn">Add a device</button>   <!-- the list's actions -->
+ *   </hc-list-tools>
+ *
+ * Give it `chips` and `sorts`, then ask it for the rows to draw with
+ * `view(rows, spec)` each time the rows or its `change` event say so. It
+ * keeps the search and chip in the address (`q`, `show`, `sort`) and
+ * remembers the sort on this browser. A `<th data-sort="battery">` in the
+ * same screen sorts by that key when pressed. It says "Nothing matches",
+ * with Clear, itself.
+ */
+export interface ListToolsElement extends HTMLElement {
+	/** What the person chose. Setting it is as if they chose it. */
+	value: ListState;
+	/** The chips after `All`; one with no rows is left out. */
+	chips: ListChip[];
+	/** The sorts, the list's own first. Fewer than two shows no sort. */
+	sorts: { id: string; label: string }[];
+	/** The rows that match, in order, and each chip's count. */
+	view<T>(rows: readonly T[], spec: ListSpec<T>): { rows: T[]; counts: Record<string, number> };
+}
+export interface ListChip {
+	id: string;
+	label: string;
+	/** A chip for trouble (not answering, low battery): red, after the others. */
+	bad?: boolean;
+}
+export interface ListState {
+	q: string;
+	/** A chip's id, or `all`. */
+	chip: string;
+	sort: string;
+	dir: 'asc' | 'desc';
+}
+export interface ListSpec<T> {
+	/** What search looks at: the name, room, kind, model, and anything else worth finding it by. */
+	text: (row: T) => (string | number | undefined | null)[];
+	/** The rows `All` shows, when not every one. */
+	all?: (row: T) => boolean;
+	/** A chip's rows, by the chip's id. */
+	chips?: Record<string, (row: T) => boolean>;
+	/** A sort's key, by the sort's id: a number (smaller first) or words. Rows with none go last. */
+	sorts?: Record<string, (row: T) => string | number | undefined | null>;
+	/** The row's name: what equal rows are ordered by. */
+	name?: (row: T) => string;
 }
