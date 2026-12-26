@@ -114,12 +114,14 @@
 		return [
 			{
 				label: 'Devices',
+				show: dead.length ? 'dead' : '',
 				value: status ? String(rows.length) : 'Asking',
 				detail: !status ? 'Asking Z-Wave JS…' : dead.length ? `${dead.length} not answering${sleeping}` : rows.length ? `All answering${sleeping}` : 'None in the network yet',
 				bad: dead.length > 0
 			},
 			{
 				label: 'Signal',
+				show: poor.length || fair.length ? 'signal' : undefined,
 				value: poor.length ? `${poor.length} poor` : fair.length ? `${fair.length} fair` : rows.length && unmeasured < rows.length ? 'Good' : 'Not measured',
 				detail: poor.length
 					? `${fair.length ? `${fair.length} fair · ` : ''}rebuilding routes may help`
@@ -159,11 +161,19 @@
 <div class="page">
 	<section class="hc-stats" aria-label="Z-Wave at a glance">
 		{#each stats as t (t.label)}
-			<div class="hc-stat" class:bad={t.bad}>
-				<span class="hc-eyebrow">{t.label}</span>
-				<span class="hc-stat-value">{t.value}</span>
-				{#if t.detail}<span class="hc-small" class:calm={t.calm}>{t.detail}</span>{/if}
-			</div>
+			{#if t.show !== undefined}
+				<button type="button" class="hc-stat" class:bad={t.bad} onclick={() => hc.ui.navigate(devicesHref(hc, t.show))}>
+					<span class="hc-eyebrow">{t.label}</span>
+					<span class="hc-stat-value">{t.value}</span>
+					{#if t.detail}<span class="hc-small" class:calm={t.calm}>{t.detail}</span>{/if}
+				</button>
+			{:else}
+				<div class="hc-stat" class:bad={t.bad}>
+					<span class="hc-eyebrow">{t.label}</span>
+					<span class="hc-stat-value">{t.value}</span>
+					{#if t.detail}<span class="hc-small" class:calm={t.calm}>{t.detail}</span>{/if}
+				</div>
+			{/if}
 		{/each}
 	</section>
 
@@ -275,6 +285,10 @@
 	</div>
 </div>
 
+<!-- TRANSITION(plugin-devices-tab): an app before 0.1.125 has no Devices tab for
+     a plugin's own screen, so the devices are drawn here, below Overview. -->
+{#if !customElements.get('hc-list-tools')}<hc-zwave-devices host={hc}></hc-zwave-devices>{/if}
+
 <style>
 	/* Only what the shared parts leave open: the page's rhythm, and the few
 	   things that are this page's own. */
@@ -297,6 +311,16 @@
 	}
 	.hc-panel {
 		overflow: hidden;
+	}
+	/* A figure that opens the Devices tab is still a figure. */
+	button.hc-stat {
+		color: inherit;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	button.hc-stat:hover {
+		border-color: var(--line-strong);
 	}
 	.hc-stat.bad .calm {
 		color: var(--ink-muted);

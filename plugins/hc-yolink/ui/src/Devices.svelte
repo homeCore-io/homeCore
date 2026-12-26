@@ -125,32 +125,7 @@
 	const w = $derived(water(all, tick));
 	const leaks = $derived(w.leaks);
 	const valveAutos = $derived(leakAutomations(automations, w.leaks.map((d) => d.device_id)));
-	const feedUp = $derived(!!status?.feed?.connected);
 	const probeFirst = (d) => (num(d.attributes.humidity) === undefined ? -1 : 0);
-	let busy = $state(false);
-	let error = $state('');
-	let said = $state('');
-	async function checkAll() {
-		error = '';
-		busy = true;
-		const r = await hc.action('poll_now');
-		busy = false;
-		error = failed(r);
-		if (!error) said = r.data?.already ? 'Already checking, a few seconds per device.' : 'Checking every device, a few seconds apart.';
-		later(() => (said = ''), 8000);
-		later(readStatus, 5000);
-	}
-	// Timers cleared when the page goes.
-	const timers = new Set();
-	$effect(() => () => timers.forEach(clearTimeout));
-	function later(fn, ms) {
-		const t = setTimeout(() => {
-			timers.delete(t);
-			fn();
-		}, ms);
-		timers.add(t);
-	}
-
 	function otherWords(d) {
 		if (isVibration(d)) {
 			const at = shook[d.device_id];
@@ -258,11 +233,7 @@
 	{#if statusError}
 		<div class="hc-notice bad" role="alert"><span class="hc-notice-text">The plugin didn’t answer “status”: {statusError}<span class="hc-small">Trying again every 15 seconds.</span></span></div>
 	{/if}
-	{#if error}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>{/if}
-	<hc-list-tools bind:this={tools} placeholder="Find a device" onchange={() => chose++}>
-		<button class="hc-btn go" disabled={busy || !status?.configured || status?.polling} onclick={checkAll}>{status?.polling ? 'Checking' : 'Check every device now'}</button>
-	</hc-list-tools>
-	{#if said}<span class="hc-small" role="status">{said}</span>{/if}
+	<hc-list-tools bind:this={tools} placeholder="Find a device" onchange={() => chose++}></hc-list-tools>
 
 	<section class="hc-panel">
 		<div class="hc-panel-head">

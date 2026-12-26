@@ -14,3 +14,8 @@
 </script>
 
 {#if hc}<WledControllers />{/if}
+
+<!-- TRANSITION(plugin-devices-tab): an app before 0.1.125 has no Devices tab for
+     a plugin's own screen, so the devices are drawn here, below Overview. -->
+{#if !customElements.get('hc-list-tools')}<hc-wled-devices host={hc}></hc-wled-devices>{/if}
+

@@ -3,8 +3,9 @@
 <!-- hc-weather's Overview, inside the app's plugin frame (which has the
      title, the state and the tabs): for each place, any warnings in force,
      the weather now drawn large and the next 24 hours as bars. The places
-     themselves (how fresh each reading is, where it comes from, Details,
-     Refresh now) are on the Devices tab (Devices.svelte). -->
+     themselves (how fresh each reading is, where it comes from, Details)
+     are on the Devices tab (Devices.svelte); reading everything again is
+     here, under Upkeep. -->
 <script>
 	/** @type {{ host: import('../../../../sdk/ui/index.js').Host }} */
 	import { ICONS, SCENES, sceneOf } from './lib/sky.js';
@@ -124,11 +125,82 @@
 
 	// A warning's text, opened by "Read it".
 	let open = $state({});
+
+	// The figures the page opens with. One with `show` opens the Devices tab:
+	// '' for all of it, or narrowed to that chip.
+	const list = (names) => names.filter(Boolean).join(', ');
+	const stats = $derived.by(() => {
+		const all = places ?? [];
+		if (!all.length) return [];
+		const away = all.filter((p) => deviceOf(p)?.available === false);
+		const warned = all.filter((p) => p.warnings?.length);
+		const failing = all.filter((p) => failingAt(p) > 0);
+		const n = warned.reduce((sum, p) => sum + p.warnings.length, 0);
+		return [
+			{
+				label: 'Places',
+				value: all.length,
+				detail: away.length ? `${list(away.map((p) => p.name))} not answering` : list(all.map((p) => p.name)),
+				bad: away.length > 0,
+				show: away.length ? 'offline' : ''
+			},
+			{
+				label: 'Warnings in force',
+				value: n,
+				detail: n ? list(warned.flatMap((p) => p.warnings.map((x) => x.event))) : 'None',
+				show: n ? 'warned' : undefined
+			},
+			{
+				label: 'Readings',
+				value: failing.length ? "Can't all be read" : 'Up to date',
+				detail: failing.length
+					? all.length > 1
+						? `${list(failing.map((p) => p.name))}: what is shown may be old`
+						: 'What is shown here may be old'
+					: 'Every place could be read',
+				bad: failing.length > 0,
+				show: failing.length ? 'failing' : undefined
+			}
+		];
+	});
+
+	// Read every place again now, rather than on its next turn.
+	let busy = $state(false);
+	let error = $state('');
+	async function refresh() {
+		busy = true;
+		error = '';
+		const r = await hc.action('refresh', {});
+		if (!r.ok) error = `Couldn't refresh: ${r.error || 'the plugin gave no reason'}`;
+		else if (r.data?.status === 'error') error = `Couldn't refresh: ${r.data.error || 'the plugin gave no reason'}`;
+		setTimeout(() => {
+			busy = false;
+			void load();
+		}, 3000);
+	}
+	const may = $derived(hc?.me?.can?.('devices:write') ?? hc?.me?.isAdmin ?? false);
 	const toDevices = (chip) =>
 		hc.ui.navigate(`/settings/plugins/${encodeURIComponent(hc.pluginId)}?tab=devices${chip ? `&show=${chip}` : ''}`);
 </script>
 
 <div class="page">
+	{#if stats.length}
+		<section class="hc-stats" aria-label="Weather at a glance">
+			{#each stats as t (t.label)}
+				{#snippet figure()}
+					<span class="hc-eyebrow">{t.label}</span>
+					<span class="hc-stat-value">{t.value}</span>
+					<span class="hc-small">{t.detail}</span>
+				{/snippet}
+				{#if t.show !== undefined}
+					<button type="button" class="hc-stat" class:bad={t.bad} onclick={() => toDevices(t.show)}>{@render figure()}</button>
+				{:else}
+					<div class="hc-stat" class:bad={t.bad}>{@render figure()}</div>
+				{/if}
+			{/each}
+		</section>
+	{/if}
+	{#if error}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>{/if}
 	{#if trouble}
 		<div class="hc-notice bad" role="alert">
 			<span class="hc-notice-text">The plugin didn't answer "status": {trouble}<span class="hc-small">Trying again every 30 seconds.</span></span>
@@ -161,16 +233,6 @@
 				</div>
 			{/if}
 
-			{#if failingAt(p)}
-				<div class="hc-notice bad">
-					<span class="hc-notice-text"
-						>Not all of {places.length > 1 ? `${p.name}'s weather` : 'the weather'} can be read<span class="hc-small"
-							>What is shown here may be old. The Devices tab says which part, and why.</span
-						></span
-					>
-					<button class="hc-btn small" onclick={() => toDevices('failing')}>See why</button>
-				</div>
-			{/if}
 			{#if p.warnings?.length}
 				{#each p.warnings as x (x.id)}
 					<div class="hc-notice" class:bad={x.level === 3}>
@@ -237,6 +299,22 @@
 
 		</section>
 	{/each}
+	{#if may && places?.length}
+		<section class="hc-panel">
+			<div class="hc-panel-head">
+				<h2>Upkeep</h2>
+				<span class="hc-small">Things you rarely need</span>
+			</div>
+			<ul class="hc-list">
+				<li class="hc-item">
+					<span class="hc-item-body"
+						>Read the weather again<span class="hc-small">Reads every place's weather and warnings now, rather than on their next turn.</span></span
+					>
+					<button class="hc-btn small" disabled={busy} onclick={refresh}>{busy ? 'Refreshing' : 'Refresh now'}</button>
+				</li>
+			</ul>
+		</section>
+	{/if}
 	<!-- The data's license asks for its name wherever the data is shown. -->
 	<p class="hc-small credit">
 		Weather data by <a href="https://open-meteo.com/" target="_blank" rel="noreferrer">Open-Meteo.com</a>
@@ -244,7 +322,24 @@
 	</p>
 </div>
 
+<!-- TRANSITION(plugin-devices-tab): an app before 0.1.125 has no Devices tab for
+     a plugin's own screen, so the devices are drawn here, below Overview. -->
+{#if !customElements.get('hc-list-tools')}<hc-weather-devices host={hc}></hc-weather-devices>{/if}
+
 <style>
+	/* A figure that opens the Devices tab is still a figure. */
+	button.hc-stat {
+		color: inherit;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	button.hc-stat:hover {
+		border-color: var(--line-strong);
+	}
+	.hc-item-body > .hc-small {
+		display: block;
+	}
 	.credit {
 		margin: 0;
 	}

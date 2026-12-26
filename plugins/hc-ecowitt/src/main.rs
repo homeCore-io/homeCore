@@ -197,6 +197,7 @@ async fn try_start(
             gateway_password,
             configured: cfg.ecowitt.gateway_ip.clone(),
             device_state: Arc::clone(&gateway_state),
+            sensor_list: SensorListCache::default(),
         }));
 
     // Streaming action: set_custom_server. Auto-detect + POST +
@@ -621,6 +622,35 @@ fn capabilities_manifest(listen_port: u16) -> plugin_sdk_rs::types::Capabilities
                 danger: false,
             },
             Action {
+                id: "sensors".into(),
+                label: "Paired sensors".into(),
+                description: Some(
+                    "The gateway's list of paired sensors, with each one's \
+                     signal and battery, as the plugin last read it. Kept \
+                     for a minute, so asking again does not reach the \
+                     gateway each time; with no gateway address known it \
+                     answers at once with an empty list and looks for none."
+                        .into(),
+                ),
+                params: None,
+                result: Some(json!({
+                    "gateway": { "type": "boolean" },
+                    "sensors": { "type": "object" },
+                    "age_secs": { "type": "integer" },
+                })),
+                stream: false,
+                cancelable: false,
+                concurrency: Concurrency::default(),
+                item_key: None,
+                item_operations: None,
+                // A read: anyone who can see the devices may ask.
+                requires_role: RequiresRole::ReadOnly,
+                // Answered from memory within a minute of the last read;
+                // otherwise two pages at once, at an 8s client timeout each.
+                timeout_ms: Some(20_000),
+                danger: false,
+            },
+            Action {
                 id: "refresh_sensors".into(),
                 label: "Refresh sensor inventory".into(),
                 description: Some(
@@ -890,6 +920,113 @@ struct ActionContext {
     configured: Option<String>,
     /// The gateway device, whose MAC says which console is this plugin's.
     device_state: gateway_device::GatewayDeviceState,
+    /// The gateway's sensor list as last read, for the `sensors` query.
+    sensor_list: SensorListCache,
+}
+
+/// How long a read of the gateway's sensor list answers the `sensors` query
+/// before the gateway is asked again.
+const SENSOR_LIST_FRESH: Duration = Duration::from_secs(60);
+
+/// One read of the gateway's sensor list: when, from which address, and the
+/// pages as `refresh_sensors` returns them (`page_1`, `page_2`; a page that
+/// failed is `{ "error": … }`).
+struct SensorList {
+    at: std::time::Instant,
+    host: String,
+    pages: serde_json::Value,
+}
+
+/// The last read, shared by the `sensors` query and `refresh_sensors`. Held
+/// across a read, so two screens opening together ask the gateway once.
+type SensorListCache = Arc<Mutex<Option<SensorList>>>;
+
+/// Both pages of the gateway's sensor list, by `page_<n>`. A page that could
+/// not be read holds its error instead of a list.
+async fn read_sensor_pages(ip: &str) -> serde_json::Value {
+    // Both pages at once: sequentially this was two 8s requests, and
+    // a slow console spent the whole action budget on page 1.
+    let pages = futures_util::future::join_all((1..=2).map(|page| {
+        let url = format!("http://{ip}/get_sensors_info?page={page}");
+        async move { (page, http_get_json(&url).await) }
+    }))
+    .await;
+
+    let mut combined = serde_json::Map::new();
+    for (page, res) in pages {
+        match res {
+            Ok(v) => {
+                combined.insert(format!("page_{page}"), v);
+            }
+            Err(e) => {
+                combined.insert(
+                    format!("page_{page}"),
+                    serde_json::json!({ "error": e.to_string() }),
+                );
+            }
+        }
+    }
+    serde_json::Value::Object(combined)
+}
+
+/// The `sensors` query: the gateway's paired sensors, for a screen to show
+/// signal and model beside each device. A screen asks this whenever it
+/// opens, so it must be cheap and must change nothing:
+///
+/// - only the address already known (found earlier, or configured) is asked.
+///   With none, the answer is an empty list and `gateway: false`; it never
+///   probes hosts or broadcasts to find one, which is `discover_gateways`'
+///   job and a person's decision;
+/// - a read is kept for [`SENSOR_LIST_FRESH`], failures included, so opening
+///   a screen again does not reach the gateway again (nor wait out a dead
+///   one's timeout each time). `refresh_sensors` is how a person asks afresh,
+///   and what it reads replaces what is kept here.
+async fn sensors_query(ctx: &ActionContext) -> serde_json::Value {
+    use serde_json::json;
+    let known = ctx
+        .gateway
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .or_else(|| ctx.configured.clone())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let Some(ip) = known else {
+        return json!({ "status": "ok", "gateway": false, "sensors": {} });
+    };
+
+    let mut kept = ctx.sensor_list.lock().await;
+    if let Some(list) = kept
+        .as_ref()
+        .filter(|l| l.host == ip && l.at.elapsed() < SENSOR_LIST_FRESH)
+    {
+        return json!({
+            "status": "ok",
+            "gateway": true,
+            "host": list.host,
+            "sensors": list.pages,
+            "age_secs": list.at.elapsed().as_secs(),
+        });
+    }
+    let pages = read_sensor_pages(&ip).await;
+    if let Some(e) = pages
+        .as_object()
+        .and_then(|m| m.values().find_map(|p| p.get("error")))
+    {
+        debug!(ip, error = %e, "Could not read all of the sensor list from the gateway at {ip} for a screen: {e}. The screen shows signal and model as not known; asked again in a minute at the earliest");
+    }
+    *kept = Some(SensorList {
+        at: std::time::Instant::now(),
+        host: ip.clone(),
+        pages: pages.clone(),
+    });
+    json!({
+        "status": "ok",
+        "gateway": true,
+        "host": ip,
+        "sensors": pages,
+        "age_secs": 0,
+    })
 }
 
 /// Which discovered console is this plugin's gateway: the configured
@@ -1104,6 +1241,12 @@ async fn run_action(
         }));
     }
 
+    // A screen's read: answered from what is kept, or from the address
+    // already known. It never goes looking for a gateway.
+    if action == "sensors" {
+        return Some(sensors_query(ctx).await);
+    }
+
     // Every other action needs a gateway IP. Resolve in order:
     //   1. cmd["host"] override
     //   2. cached IP (from prior discovery or initial config)
@@ -1121,29 +1264,25 @@ async fn run_action(
 
     match action {
         "refresh_sensors" => {
-            // Both pages at once: sequentially this was two 8s requests, and
-            // a slow console spent the whole action budget on page 1.
-            let pages = futures_util::future::join_all((1..=2).map(|page| {
-                let url = format!("http://{ip}/get_sensors_info?page={page}");
-                async move { (page, http_get_json(&url).await) }
-            }))
-            .await;
-
-            let mut combined = serde_json::Map::new();
-            for (page, res) in pages {
-                match res {
-                    Ok(v) => {
-                        combined.insert(format!("page_{page}"), v);
-                    }
-                    Err(e) => {
-                        combined.insert(format!("page_{page}"), json!({ "error": e.to_string() }));
-                    }
-                }
+            let pages = read_sensor_pages(&ip).await;
+            // What a person just asked for is what the screens show next.
+            // Only from this plugin's gateway: a `host` given for this one
+            // action may be some other console.
+            let asked_other = cmd
+                .get("host")
+                .and_then(|v| v.as_str())
+                .is_some_and(|h| !h.trim().is_empty());
+            if !asked_other {
+                *ctx.sensor_list.lock().await = Some(SensorList {
+                    at: std::time::Instant::now(),
+                    host: ip.clone(),
+                    pages: pages.clone(),
+                });
             }
             Some(json!({
                 "status": "ok",
                 "host": ip,
-                "sensors": combined,
+                "sensors": pages,
             }))
         }
         "get_gateway_info" => simple_get(&ip, "/get_device_info?", "info").await,
@@ -2259,6 +2398,7 @@ mod manifest_tests {
             gateway_password: String::new(),
             configured: None,
             device_state: gateway_device::new_state(),
+            sensor_list: SensorListCache::default(),
         });
         let cmd = serde_json::json!({ "action": "get_gateway_info", "host": host });
         let reply = tokio::time::timeout(Duration::from_secs(4), handler(&cmd).unwrap())
@@ -2268,5 +2408,195 @@ mod manifest_tests {
         assert_eq!(reply["info"]["ok"], 1);
         // A `host` is for that action only: it doesn't become the gateway.
         assert!(!dir.join(".cached-gateway-ip").exists());
+    }
+
+    /// A stand-in gateway that answers every request with a one-slot sensor
+    /// list, and counts the requests it gets.
+    async fn counting_gateway() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"[{"img":"wh31","type":"6","id":"A1","rssi":"-58","signal":"4","idst":"1"}]"#;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (addr.to_string(), hits)
+    }
+
+    /// An address nothing listens on: bound, then let go.
+    async fn dead_gateway() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap().to_string()
+    }
+
+    fn context(gateway: Option<&str>, configured: Option<&str>) -> ActionContext {
+        ActionContext {
+            force_republish: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            gateway: Arc::new(std::sync::Mutex::new(gateway.map(str::to_string))),
+            manual_hosts: Vec::new(),
+            cache_path: std::env::temp_dir().join("hc-ecowitt-test-unused"),
+            gateway_password: String::new(),
+            configured: configured.map(str::to_string),
+            device_state: gateway_device::new_state(),
+            sensor_list: SensorListCache::default(),
+        }
+    }
+
+    fn hits(n: &Arc<std::sync::atomic::AtomicUsize>) -> usize {
+        n.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The sensor list is a read for anyone who can see the devices, so a
+    /// screen may ask it with `host.query` when it opens. Every other action
+    /// here reaches or changes the gateway and stays for people who may act.
+    #[test]
+    fn sensors_is_the_only_read_only_action() {
+        use plugin_sdk_rs::types::RequiresRole;
+        let read_only: Vec<String> = capabilities_manifest(8080)
+            .actions
+            .into_iter()
+            .filter(|a| matches!(a.requires_role, RequiresRole::ReadOnly))
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(read_only, ["sensors"]);
+    }
+
+    /// With no gateway address known there is nothing to ask: the answer is
+    /// an empty list at once, not an error, and no search for a gateway (a
+    /// UDP broadcast waits three seconds; this must not).
+    #[tokio::test]
+    async fn sensors_with_no_gateway_known_answers_empty_and_looks_for_none() {
+        let ctx = context(None, None);
+        let cmd = serde_json::json!({ "action": "sensors" });
+        let reply = tokio::time::timeout(Duration::from_secs(1), run_action("sensors", &cmd, &ctx))
+            .await
+            .expect("answered without looking for a gateway")
+            .unwrap();
+        assert_eq!(reply["status"], "ok", "{reply}");
+        assert_eq!(reply["gateway"], false);
+        assert_eq!(reply["sensors"], serde_json::json!({}));
+        assert!(ctx.sensor_list.lock().await.is_none());
+        assert!(ctx.gateway.lock().unwrap().is_none());
+    }
+
+    /// Opening a screen twice asks the gateway once: the second answer is
+    /// the first, from memory.
+    #[tokio::test]
+    async fn sensors_is_answered_from_memory_within_a_minute() {
+        let (host, asked) = counting_gateway().await;
+        let ctx = context(Some(&host), None);
+        let cmd = serde_json::json!({ "action": "sensors" });
+
+        let first = run_action("sensors", &cmd, &ctx).await.unwrap();
+        assert_eq!(first["status"], "ok", "{first}");
+        assert_eq!(first["gateway"], true);
+        assert_eq!(first["sensors"]["page_1"][0]["id"], "A1");
+        assert_eq!(first["sensors"]["page_2"][0]["signal"], "4");
+        assert_eq!(hits(&asked), 2, "one request for each page");
+
+        let second = run_action("sensors", &cmd, &ctx).await.unwrap();
+        assert_eq!(second["sensors"], first["sensors"]);
+        assert_eq!(hits(&asked), 2, "the gateway was asked again");
+    }
+
+    /// A read older than a minute is not served: the gateway is asked again.
+    #[tokio::test]
+    async fn sensors_asks_again_once_the_read_is_old() {
+        let (host, asked) = counting_gateway().await;
+        let ctx = context(Some(&host), None);
+        let cmd = serde_json::json!({ "action": "sensors" });
+        run_action("sensors", &cmd, &ctx).await.unwrap();
+        assert_eq!(hits(&asked), 2);
+
+        // Age the read rather than wait a minute.
+        let old = std::time::Instant::now()
+            .checked_sub(SENSOR_LIST_FRESH + Duration::from_secs(1))
+            .expect("the clock is more than a minute past its start");
+        ctx.sensor_list.lock().await.as_mut().unwrap().at = old;
+
+        let again = run_action("sensors", &cmd, &ctx).await.unwrap();
+        assert_eq!(again["age_secs"], 0);
+        assert_eq!(hits(&asked), 4);
+    }
+
+    /// The configured address is asked when discovery has found none, and a
+    /// read from one address never answers for another.
+    #[tokio::test]
+    async fn sensors_asks_the_configured_gateway_and_never_answers_for_another() {
+        let (host, asked) = counting_gateway().await;
+        let ctx = context(None, Some(&host));
+        let cmd = serde_json::json!({ "action": "sensors" });
+        let reply = run_action("sensors", &cmd, &ctx).await.unwrap();
+        assert_eq!(reply["host"], host);
+        assert_eq!(hits(&asked), 2);
+
+        // The gateway moved: what was read from the old address is not it.
+        let (moved, asked_moved) = counting_gateway().await;
+        *ctx.gateway.lock().unwrap() = Some(moved.clone());
+        let reply = run_action("sensors", &cmd, &ctx).await.unwrap();
+        assert_eq!(reply["host"], moved);
+        assert_eq!(hits(&asked_moved), 2);
+        assert_eq!(hits(&asked), 2);
+    }
+
+    /// A gateway that does not answer is said in the answer, page by page
+    /// (the screen says it once), and that too is kept for the minute: a
+    /// screen opened again does not wait out the gateway's timeout again.
+    #[tokio::test]
+    async fn sensors_says_a_failed_read_and_does_not_retry_at_once() {
+        let host = dead_gateway().await;
+        let ctx = context(Some(&host), None);
+        let cmd = serde_json::json!({ "action": "sensors" });
+        let reply = run_action("sensors", &cmd, &ctx).await.unwrap();
+        assert_eq!(reply["status"], "ok", "{reply}");
+        assert_eq!(reply["gateway"], true);
+        for page in ["page_1", "page_2"] {
+            let said = reply["sensors"][page]["error"].as_str().unwrap_or_default();
+            assert!(!said.is_empty(), "{page} names no reason: {reply}");
+        }
+        let kept_at = ctx.sensor_list.lock().await.as_ref().unwrap().at;
+        run_action("sensors", &cmd, &ctx).await.unwrap();
+        assert_eq!(ctx.sensor_list.lock().await.as_ref().unwrap().at, kept_at);
+    }
+
+    /// "Ask the gateway" (`refresh_sensors`) always reaches the gateway, and
+    /// what it reads is what the screens are given next. Asking some other
+    /// console with `host` is for that answer only.
+    #[tokio::test]
+    async fn refresh_sensors_always_asks_and_replaces_what_is_kept() {
+        let (host, asked) = counting_gateway().await;
+        let ctx = context(Some(&host), None);
+        let query = serde_json::json!({ "action": "sensors" });
+        let refresh = serde_json::json!({ "action": "refresh_sensors" });
+
+        run_action("sensors", &query, &ctx).await.unwrap();
+        let first_at = ctx.sensor_list.lock().await.as_ref().unwrap().at;
+        let reply = run_action("refresh_sensors", &refresh, &ctx).await.unwrap();
+        assert_eq!(reply["sensors"]["page_1"][0]["id"], "A1");
+        assert_eq!(hits(&asked), 4, "refresh_sensors answered from memory");
+        assert!(ctx.sensor_list.lock().await.as_ref().unwrap().at > first_at);
+        run_action("sensors", &query, &ctx).await.unwrap();
+        assert_eq!(hits(&asked), 4);
+
+        let (other, asked_other) = counting_gateway().await;
+        let elsewhere = serde_json::json!({ "action": "refresh_sensors", "host": other });
+        run_action("refresh_sensors", &elsewhere, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(hits(&asked_other), 2);
+        assert_eq!(ctx.sensor_list.lock().await.as_ref().unwrap().host, host);
     }
 }

@@ -96,12 +96,14 @@
 		},
 		{
 			label: 'Lights and loads',
+			show: '',
 			value: loads.length,
 			detail: loads.length ? `${loads.filter((d) => d.attributes.on === true || (d.attributes.position ?? 0) > 0).length} on or open now` : 'None yet',
 			bad: false
 		},
 		{
 			label: 'Keypads and remotes',
+			show: nameless.length ? 'nameless' : '',
 			value: controls.length,
 			detail: nameless.length ? `${nameless.length} with buttons to name` : controls.length ? 'Every keypad button has a name' : 'None yet',
 			bad: false
@@ -120,11 +122,19 @@
 <div class="page">
 	<section class="hc-stats" aria-label="Lutron at a glance">
 		{#each stats as t (t.label)}
-			<div class="hc-stat" class:bad={t.bad}>
-				<span class="hc-eyebrow">{t.label}</span>
-				<span class="hc-stat-value">{t.value}</span>
-				{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
-			</div>
+			{#if t.show !== undefined}
+				<button type="button" class="hc-stat" class:bad={t.bad} onclick={() => goDevices(t.show)}>
+					<span class="hc-eyebrow">{t.label}</span>
+					<span class="hc-stat-value">{t.value}</span>
+					{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
+				</button>
+			{:else}
+				<div class="hc-stat" class:bad={t.bad}>
+					<span class="hc-eyebrow">{t.label}</span>
+					<span class="hc-stat-value">{t.value}</span>
+					{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
+				</div>
+			{/if}
 		{/each}
 	</section>
 
@@ -149,7 +159,6 @@
 			<span class="hc-notice-text"
 				>Some keypad buttons have no name yet<span class="hc-small">{namelessWords} show as “Button N” in automations. Name them from their engravings.</span></span
 			>
-			<button class="hc-btn small quiet" onclick={() => goDevices('nameless')}>See the keypads</button>
 			{#if admin}<button class="hc-btn small" onclick={goSettings}>Name them</button>{/if}
 		</div>
 	{/if}
@@ -217,6 +226,10 @@
 	{/if}
 </div>
 
+<!-- TRANSITION(plugin-devices-tab): an app before 0.1.125 has no Devices tab for
+     a plugin's own screen, so the devices are drawn here, below Overview. -->
+{#if !customElements.get('hc-list-tools')}<hc-lutron-devices host={hc}></hc-lutron-devices>{/if}
+
 <style>
 	/* Only what the shared parts leave open: the page's rhythm, the scene
 	   buttons, and the small drawings of a keypad, a Pico and a receiver. */
@@ -225,6 +238,16 @@
 		flex-direction: column;
 		gap: var(--space-4);
 		container-type: inline-size;
+	}
+	/* A figure that opens the Devices tab is still a figure. */
+	button.hc-stat {
+		color: inherit;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	button.hc-stat:hover {
+		border-color: var(--line-strong);
 	}
 	.hc-notice-text .hc-small,
 	.hc-item-body .hc-small {

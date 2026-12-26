@@ -60,8 +60,16 @@
 			if (r.scene_error) out.push({ key: `scene:${r.room}`, bad: true, title: `${r.name}: its scene didn’t run`, detail: r.scene_error, to });
 			if (r.rotation_error) out.push({ key: `rot:${r.room}`, bad: true, title: `${r.name}: its rotation didn’t play`, detail: r.rotation_error, to });
 		}
+		// homeCore's other alerts on these devices. A node it calls offline is
+		// already in the list above, so it is said once.
+		const saidOffline = new Set(offline.map((n) => n.device_id));
+		for (const a of alerts) {
+			if (a.kind === 'offline' && saidOffline.has(a.device_id)) continue;
+			out.push({ key: `alert:${a.id}`, bad: a.severity === 'error' || a.severity === 'critical', title: a.message, detail: 'An alert from homeCore', open: a.device_id });
+		}
 		return out;
 	});
+	const goDevices = (chip) => hc.ui.navigate(plugin.href(`?tab=devices${chip ? `&show=${chip}` : ''}`));
 </script>
 
 <div class="page">
@@ -73,7 +81,7 @@
 		{@const nowPeriod = periods.findIndex((p) => p.id === status.period)}
 		{@const inUse = rooms.filter((r) => r.present.length).length}
 		<section class="hc-stats" aria-label="Presence at a glance">
-			<div class="hc-stat">
+			<button type="button" class="hc-stat" onclick={() => goDevices('people')}>
 				<span class="hc-eyebrow">Home</span>
 				<span class="hc-stat-value">{home}<small> of {people.length}</small></span>
 				<span class="faces">
@@ -83,19 +91,19 @@
 						<span class="hc-small">{people.length ? 'Everyone’s away' : 'Nobody tracked yet'}</span>
 					{/each}
 				</span>
-			</div>
-			<div class="hc-stat">
+			</button>
+			<button type="button" class="hc-stat" onclick={() => goDevices('rooms')}>
 				<span class="hc-eyebrow">Rooms in use</span>
 				<span class="hc-stat-value">{inUse}<small> of {rooms.length}</small></span>
 				<span class="hc-small">{inUse ? rooms.filter((r) => r.present.length).map((r) => r.name).join(', ') : 'All empty'}</span>
-			</div>
-			<div class="hc-stat" class:bad={nodes.length && online < nodes.length}>
+			</button>
+			<button type="button" class="hc-stat" class:bad={nodes.length && online < nodes.length} onclick={() => goDevices(offline.length ? 'offline' : 'nodes')}>
 				<span class="hc-eyebrow">Nodes online</span>
 				<span class="hc-stat-value">{online}<small> of {nodes.length}</small></span>
 				<span class="hc-small">
 					{#if !nodes.length}No nodes yet{:else if online === nodes.length}All listening{:else if offline.length === 1 && online === nodes.length - 1}{offline[0].name} offline{:else}{nodes.length - online} not answering{/if}
 				</span>
-			</div>
+			</button>
 			<div class="hc-stat">
 				<span class="hc-eyebrow">Time of day</span>
 				<span class="hc-stat-value tod">
@@ -108,11 +116,6 @@
 			<div class="hc-notice"><span class="hc-notice-text">homeCore hasn’t given the plugin access to scenes yet</span></div>
 		{/if}
 		{#if statusError}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">Last read failed: {statusError}</span></div>{/if}
-		{#each alerts as a (a.id)}
-			<div class="hc-notice" class:bad={a.severity === 'error' || a.severity === 'critical'}>
-				<span class="hc-notice-text">{a.message}</span>
-			</div>
-		{/each}
 
 		<Answer p={plugin} />
 
@@ -125,7 +128,7 @@
 					{#each needs as x (x.key)}
 						<li class="hc-item">
 							<span class="hc-item-body need"><span class:bad={x.bad}>{x.title}</span><span class="hc-small">{x.detail}</span></span>
-							<button class="hc-btn small" onclick={() => hc.ui.navigate(x.to)}>Show it</button>
+							<button class="hc-btn small" onclick={() => (x.open ? hc.ui.openDevice(x.open) : hc.ui.navigate(x.to))}>Show it</button>
 						</li>
 					{/each}
 				</ul>
@@ -135,13 +138,12 @@
 		<TimesOfDay p={plugin} {hc} />
 
 		<Logins p={plugin} {hc} />
-
-		<p class="hc-small">
-			Rooms, people, nodes and what the nodes hear nearby are on
-			<button class="link" onclick={() => hc.ui.navigate(plugin.href('?tab=devices'))}>the Devices tab</button>.
-		</p>
 	{/if}
 </div>
+
+<!-- TRANSITION(plugin-devices-tab): an app before 0.1.125 has no Devices tab for
+     a plugin's own screen, so the devices are drawn here, below Overview. -->
+{#if !customElements.get('hc-list-tools')}<hc-espresense-devices host={hc}></hc-espresense-devices>{/if}
 
 <style>
 	/* Only what the shared parts leave open: the page's rhythm, and the
@@ -150,6 +152,16 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--space-4);
+	}
+	/* A figure that opens the Devices tab is still a figure. */
+	button.hc-stat {
+		color: inherit;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	button.hc-stat:hover {
+		border-color: var(--line-strong);
 	}
 	.hc-stat-value small {
 		font-size: 0.6em;

@@ -96,7 +96,7 @@
 		}, 2000);
 	}
 	const go = (tab) => hc.ui.navigate(settingsHref(hc, tab));
-	const goDevices = (show) => hc.ui.navigate(`${settingsHref(hc, 'devices')}&show=${show}`);
+	const goDevices = (show) => hc.ui.navigate(`${settingsHref(hc, 'devices')}${show ? `&show=${show}` : ''}`);
 	const listWords = (items) => (items.length <= 1 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`);
 
 	// homeCore's alerts on Caséta's devices that nobody has answered.
@@ -115,12 +115,14 @@
 		},
 		{
 			label: 'Lights and loads',
+			show: 'lights',
 			value: lights.length,
 			detail: lights.length ? `${lights.filter((d) => d.attributes.on === true || (d.attributes.position ?? 0) > 0).length} on or open now` : 'None yet',
 			bad: false
 		},
 		{
 			label: 'Keypads and remotes',
+			show: unused ? 'unused' : 'picos',
 			value: picos.length,
 			detail: picos.length ? (unused ? `${unused} not used by an automation` : 'Every one starts an automation') : 'None yet',
 			bad: false
@@ -133,11 +135,19 @@
 <div class="page">
 	<section class="hc-stats" aria-label="Caséta at a glance">
 		{#each stats as t (t.label)}
-			<div class="hc-stat" class:bad={t.bad}>
-				<span class="hc-eyebrow">{t.label}</span>
-				<span class="hc-stat-value">{t.value}</span>
-				{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
-			</div>
+			{#if t.show !== undefined}
+				<button type="button" class="hc-stat" class:bad={t.bad} onclick={() => goDevices(t.show)}>
+					<span class="hc-eyebrow">{t.label}</span>
+					<span class="hc-stat-value">{t.value}</span>
+					{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
+				</button>
+			{:else}
+				<div class="hc-stat" class:bad={t.bad}>
+					<span class="hc-eyebrow">{t.label}</span>
+					<span class="hc-stat-value">{t.value}</span>
+					{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
+				</div>
+			{/if}
 		{/each}
 	</section>
 
@@ -246,10 +256,24 @@
 	{/if}
 </div>
 
+<!-- TRANSITION(plugin-devices-tab): an app before 0.1.125 has no Devices tab for
+     a plugin's own screen, so the devices are drawn here, below Overview. -->
+{#if !customElements.get('hc-list-tools')}<hc-caseta-devices host={hc}></hc-caseta-devices>{/if}
+
 <style>
 	/* Only what the shared parts leave open: the page's rhythm, the scene
 	   buttons, and the small drawing of a Pico. The same as hc-lutron's
 	   page where the two show the same thing. */
+	/* A figure that opens the Devices tab is still a figure. */
+	button.hc-stat {
+		color: inherit;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	button.hc-stat:hover {
+		border-color: var(--line-strong);
+	}
 	.page {
 		display: flex;
 		flex-direction: column;

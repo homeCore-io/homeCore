@@ -153,9 +153,12 @@
 	const rows = $derived(thermostatRows(status, devices, (d) => hc.devices.label(d)));
 	const away = $derived(rows.filter((r) => offline(r.t, r.d)));
 	const noted = $derived(rows.filter((r) => !!noteOf(r.t)));
+	// The Thermostats figure already says which are offline; the notice is for the other reasons.
+	const told = $derived(noted.filter((r) => !offline(r.t, r.d)));
+	const nameOf = (r) => r.t.name || (r.d ? hc.devices.label(r.d) : '') || r.t.serial || 'A thermostat';
 	const reports = $derived(rows.some((r) => typeof r.d?.attributes?.hvac_action === 'string'));
 	const heating = $derived(rows.filter((r) => r.d?.attributes?.hvac_action === 'heating'));
-	const many = (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`;
+	// One with `show` opens the Devices tab: '' for all of it, or narrowed to that chip.
 	const stats = $derived(
 		status === null
 			? []
@@ -166,17 +169,19 @@
 								{
 									label: 'Thermostats',
 									value: rows.length,
-									detail: !rows.length ? 'None yet' : away.length ? `${away.length} offline` : 'All answering',
-									bad: away.length > 0
+									detail: !rows.length ? 'None yet' : away.length ? `${away.map(nameOf).join(', ')} offline` : 'All answering',
+									bad: away.length > 0,
+									show: away.length ? 'offline' : ''
 								},
 								...(reports
-									? [{ label: 'Heating now', value: heating.length, detail: heating.length ? heating.map((r) => r.t.name).filter(Boolean).join(', ') : 'Nothing is calling for heat' }]
+									? [{ label: 'Heating now', value: heating.length, detail: heating.length ? heating.map((r) => r.t.name).filter(Boolean).join(', ') : 'Nothing is calling for heat', show: heating.length ? 'heating' : undefined }]
 									: []),
 								{
 									label: 'Needs a look',
 									value: noted.length,
-									detail: noted.length ? many(noted.length, 'thermostat') : 'Nothing',
-									bad: noted.length > 0
+									detail: noted.length ? noted.map(nameOf).join(', ') : 'Nothing',
+									bad: noted.length > 0,
+									show: noted.length ? 'look' : undefined
 								}
 							]
 						: [])
@@ -188,11 +193,16 @@
 	{#if stats.length}
 		<section class="hc-stats" aria-label="NuHeat at a glance">
 			{#each stats as s (s.label)}
-				<div class="hc-stat" class:bad={s.bad}>
+				{#snippet figure()}
 					<span class="hc-eyebrow">{s.label}</span>
 					<span class="hc-stat-value">{s.value}</span>
 					{#if s.detail}<span class="hc-small">{s.detail}</span>{/if}
-				</div>
+				{/snippet}
+				{#if s.show !== undefined}
+					<button type="button" class="hc-stat" class:bad={s.bad} onclick={() => toDevices(s.show)}>{@render figure()}</button>
+				{:else}
+					<div class="hc-stat" class:bad={s.bad}>{@render figure()}</div>
+				{/if}
 			{/each}
 		</section>
 	{/if}
@@ -206,14 +216,14 @@
 	{#if status === null}
 		{#if !trouble}<div class="hc-empty"><span>Asking the plugin…</span></div>{/if}
 	{:else}
-		{#if status.linked && noted.length}
+		{#if status.linked && told.length}
 			<div class="hc-notice bad">
 				<span class="hc-notice-text"
-					>{noted.length === 1 ? `${noted[0].t.name || 'A thermostat'} needs a look` : `${noted.length} thermostats need a look`}<span class="hc-small"
-						>{noted.length === 1 ? noteOf(noted[0].t) : noted.map((r) => `${r.t.name || r.t.serial}: ${noteOf(r.t)}`).join(' · ')}</span
+					>{told.length === 1 ? `${nameOf(told[0])} needs a look` : `${told.length} thermostats need a look`}<span class="hc-small"
+						>{told.length === 1 ? noteOf(told[0].t) : told.map((r) => `${nameOf(r)}: ${noteOf(r.t)}`).join(' · ')}</span
 					></span
 				>
-				<button class="hc-btn small" onclick={() => toDevices('look')}>Show {noted.length === 1 ? 'it' : 'them'}</button>
+				<button class="hc-btn small" onclick={() => toDevices('look')}>Show {told.length === 1 ? 'it' : 'them'}</button>
 			</div>
 		{/if}
 
@@ -296,7 +306,21 @@
 	</p>
 </div>
 
+<!-- TRANSITION(plugin-devices-tab): an app before 0.1.125 has no Devices tab for
+     a plugin's own screen, so the devices are drawn here, below Overview. -->
+{#if !customElements.get('hc-list-tools')}<hc-nuheat-devices host={hc}></hc-nuheat-devices>{/if}
+
 <style>
+	/* A figure that opens the Devices tab is still a figure. */
+	button.hc-stat {
+		color: inherit;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	button.hc-stat:hover {
+		border-color: var(--line-strong);
+	}
 	/* Only what the shared parts leave open: the page's rhythm, and the few
 	   things that are this page's own. */
 	.page {

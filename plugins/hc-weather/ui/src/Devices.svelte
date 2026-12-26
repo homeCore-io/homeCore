@@ -80,19 +80,6 @@
 		return failingAt(r.p) ? ['bad', 'Not all of it can be read'] : ['good', 'Up to date'];
 	}
 
-	let busy = $state(false);
-	let error = $state('');
-	async function refresh() {
-		busy = true;
-		error = '';
-		const r = await hc.action('refresh', {});
-		if (!r.ok) error = `Couldn't refresh: ${r.error || 'the plugin gave no reason'}`;
-		setTimeout(() => {
-			busy = false;
-			void load();
-		}, 3000);
-	}
-	const may = $derived(hc?.me?.can?.('devices:write') ?? hc?.me?.isAdmin ?? false);
 	const settings = () => hc.ui.navigate(`/settings/plugins/${encodeURIComponent(hc.pluginId)}?tab=settings`);
 
 	// ---- the app's list tools: search, chips and sorts, the same on every device screen ----
@@ -146,12 +133,8 @@
 			>
 		</div>
 	{/if}
-	{#if error}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>{/if}
-
 	{#if all.length}
-		<hc-list-tools bind:this={tools} placeholder="Find a place" onchange={() => chose++}>
-			{#if may}<button class="hc-btn" disabled={busy} onclick={refresh}>{busy ? 'Refreshing' : 'Refresh now'}</button>{/if}
-		</hc-list-tools>
+		<hc-list-tools bind:this={tools} placeholder="Find a place" onchange={() => chose++}></hc-list-tools>
 
 		{#each rows as r (idOf(r))}
 			{@const p = r.p}

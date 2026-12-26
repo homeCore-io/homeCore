@@ -12,8 +12,7 @@
 		every,
 		listWords,
 		nowOf,
-		rokusOf,
-		settingsHref
+		rokusOf
 	} from './lib/roku.js';
 
 	let { host: hc } = $props();
@@ -70,23 +69,27 @@
 				: 'Discovery is off · the Rokus in Settings are asked directly'
 			: 'Found on the network'
 	);
+	// One with `show` opens the Devices tab: '' for all of it, or narrowed to that chip.
 	const stats = $derived([
 		{
 			label: 'Rokus',
 			value: `${rokus.length}`,
 			note: !rokus.length ? 'None yet' : quiet.length ? `${quiet.length} not answering` : 'All answering',
-			bad: quiet.length > 0
+			bad: quiet.length > 0,
+			show: quiet.length ? 'quiet' : ''
 		},
 		{
 			label: 'On now',
 			value: `${on.length}`,
-			note: playing.length ? `${listWords(playing.map(label))} playing` : on.length ? 'Nothing playing' : 'All off'
+			note: playing.length ? `${listWords(playing.map(label))} playing` : on.length ? 'Nothing playing' : 'All off',
+			show: on.length ? 'on' : undefined
 		},
 		{
 			label: 'Control',
 			value: refusing.length ? `${refusing.length} refusing` : 'Allowed',
 			note: refusing.length ? listWords(refusing.map(label)) : 'Every Roku takes commands',
-			bad: refusing.length > 0
+			bad: refusing.length > 0,
+			show: refusing.length ? 'refusing' : undefined
 		},
 		{ label: 'Discovery', value: status ? (status.discovery ? 'On' : 'Off') : statusError ? 'No answer' : 'Reading', note: looks }
 	]);
@@ -96,11 +99,16 @@
 
 	<section class="hc-stats" aria-label="Roku at a glance">
 		{#each stats as t (t.label)}
-			<div class="hc-stat" class:bad={t.bad}>
+			{#snippet figure()}
 				<span class="hc-eyebrow">{t.label}</span>
 				<span class="hc-stat-value">{t.value}</span>
 				<span class="hc-small" class:warn={t.bad}>{t.note}</span>
-			</div>
+			{/snippet}
+			{#if t.show !== undefined}
+				<button type="button" class="hc-stat" class:bad={t.bad} onclick={() => toDevices(t.show)}>{@render figure()}</button>
+			{:else}
+				<div class="hc-stat" class:bad={t.bad}>{@render figure()}</div>
+			{/if}
 		{/each}
 	</section>
 
@@ -136,21 +144,6 @@
 		</div>
 	{/each}
 
-	{#if rokus.length}
-		<div class="hc-toolbar">
-			<span class="hc-small grow sum">{rokus.length} Roku{rokus.length === 1 ? '' : 's'} · each one's remote and channels are on the Devices tab</span>
-			<button class="hc-btn" onclick={() => toDevices()}>See the Rokus</button>
-		</div>
-	{:else}
-		<div class="hc-notice">
-			<span class="hc-notice-text"
-				>No Rokus yet<span class="hc-small">Rokus on this network are found by themselves. One on another network is added by its address in Settings.</span></span
-			>
-			<button class="hc-btn small" onclick={() => toDevices()}>Look for Rokus</button>
-			{#if admin}<button class="hc-btn small" onclick={() => hc.ui.navigate(settingsHref(hc))}>Open Settings</button>{/if}
-		</div>
-	{/if}
-
 	{#if rokus.length && !refusing.length}
 		<p class="hc-small tip">
 			If a Roku says “Control by mobile apps: disabled”, it shows here and as an alert. The fix is on the Roku: Settings › System › Advanced
@@ -158,6 +151,10 @@
 		</p>
 	{/if}
 </div>
+
+<!-- TRANSITION(plugin-devices-tab): an app before 0.1.125 has no Devices tab for
+     a plugin's own screen, so the devices are drawn here, below Overview. -->
+{#if !customElements.get('hc-list-tools')}<hc-roku-devices host={hc}></hc-roku-devices>{/if}
 
 <style>
 	.page {
@@ -172,9 +169,15 @@
 	.warn {
 		color: var(--state-bad-ink);
 	}
-	/* The summary keeps a readable width; the button wraps under it on a phone. */
-	.sum {
-		flex-basis: 220px;
+	/* A figure that opens the Devices tab is still a figure. */
+	button.hc-stat {
+		color: inherit;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	button.hc-stat:hover {
+		border-color: var(--line-strong);
 	}
 	.tip {
 		margin: 0;

@@ -68,7 +68,8 @@
 	const hue = $derived(config?.hue ?? {});
 
 	let error = $state('');
-	const goDevices = () => hc.ui.navigate(`/settings/plugins/${encodeURIComponent(hc.pluginId)}?tab=devices`);
+	// A figure about devices opens the Devices tab, narrowed to what it counts.
+	const goDevices = (chip) => hc.ui.navigate(`/settings/plugins/${encodeURIComponent(hc.pluginId)}?tab=devices${chip ? `&show=${chip}` : ''}`);
 
 	let refreshing = $state(false);
 	async function refresh() {
@@ -228,12 +229,14 @@
 		},
 		{
 			label: 'Lights',
+			show: silentLights ? 'quiet' : 'lights',
 			value: count('light'),
 			bad: silentLights > 0,
 			note: silentLights ? `${silentLights} not answering` : count('light') ? 'All answering' : 'None yet'
 		},
 		{
 			label: 'Sensors and switches',
+			show: lowBatteries ? 'low' : 'sensors',
 			value: sensors,
 			bad: lowBatteries > 0,
 			note: lowBatteries ? `${plural(lowBatteries, 'battery', 'batteries')} low` : 'No battery is low'
@@ -249,11 +252,19 @@
 
 	<div class="hc-stats">
 		{#each stats as s (s.label)}
-			<div class="hc-stat" class:bad={s.bad}>
-				<span class="hc-eyebrow">{s.label}</span>
-				<span class="hc-stat-value hc-num">{s.value}</span>
-				<span class="hc-small">{s.note}</span>
-			</div>
+			{#if s.show !== undefined}
+				<button type="button" class="hc-stat" class:bad={s.bad} onclick={() => goDevices(s.show)}>
+					<span class="hc-eyebrow">{s.label}</span>
+					<span class="hc-stat-value hc-num">{s.value}</span>
+					<span class="hc-small">{s.note}</span>
+				</button>
+			{:else}
+				<div class="hc-stat" class:bad={s.bad}>
+					<span class="hc-eyebrow">{s.label}</span>
+					<span class="hc-stat-value hc-num">{s.value}</span>
+					<span class="hc-small">{s.note}</span>
+				</div>
+			{/if}
 		{/each}
 	</div>
 
@@ -331,10 +342,7 @@
 
 	<div class="cols">
 			<section class="hc-panel">
-				<div class="hc-panel-head">
-					<h2>Needs a look</h2>
-					{#if bridges.length}<button class="link" onclick={goDevices}>See every device</button>{/if}
-				</div>
+				<div class="hc-panel-head"><h2>Needs a look</h2></div>
 				{#if attention.length || others.length}
 					<ul class="hc-list">
 						{#each attention as x (`${x.d.device_id}:${x.word}`)}
@@ -413,12 +421,26 @@
 	{/if}
 </div>
 
+<!-- TRANSITION(plugin-devices-tab): an app before 0.1.125 has no Devices tab for
+     a plugin's own screen, so the devices are drawn here, below Overview. -->
+{#if !customElements.get('hc-list-tools')}<hc-hue-devices host={hc}></hc-hue-devices>{/if}
+
 <style>
 	.page {
 		display: flex;
 		flex-direction: column;
 		gap: var(--space-4);
 		container-type: inline-size;
+	}
+	/* A figure that opens the Devices tab is still a figure. */
+	button.hc-stat {
+		color: inherit;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	button.hc-stat:hover {
+		border-color: var(--line-strong);
 	}
 	.name {
 		font-weight: 600;

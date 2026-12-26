@@ -114,19 +114,60 @@
 	const allReporting = $derived(all.length > 0 && reportingCount === all.length);
 	const feedUp = $derived(!!status?.feed?.connected);
 
-	let error = $state('');
 	const open = (d) => hc.ui.openDevice(d.device_id);
+	/** The Devices tab, narrowed to one of its chips when given. */
+	const toDevices = (chip) => hc.ui.navigate(`/settings/plugins/${encodeURIComponent(hc.pluginId)}?tab=devices${chip ? `&show=${chip}` : ''}`);
+
+	// ---- upkeep: ask the hub for every device's state now ----
+	let busy = $state(false);
+	let error = $state('');
+	let said = $state('');
+	async function checkAll() {
+		error = '';
+		busy = true;
+		const r = await hc.action('poll_now');
+		busy = false;
+		error = failed(r);
+		if (!error) said = r.data?.already ? 'Already checking, a few seconds per device.' : 'Checking every device, a few seconds apart.';
+		later(() => (said = ''), 8000);
+		later(readStatus, 5000);
+	}
+	// Read the device list again: a device paired or renamed in the YoLink app shows without waiting.
+	let finding = $state(false);
+	let found = $state('');
+	async function rescan() {
+		error = '';
+		finding = true;
+		const r = await hc.action('rescan_devices');
+		finding = false;
+		error = failed(r);
+		if (!error) found = 'Reading the device list. New and renamed devices show in a moment.';
+		later(() => (found = ''), 8000);
+		later(readStatus, 5000);
+	}
+	// Timers cleared when the page goes.
+	const timers = new Set();
+	$effect(() => () => timers.forEach(clearTimeout));
+	function later(fn, ms) {
+		const t = setTimeout(() => {
+			timers.delete(t);
+			fn();
+		}, ms);
+		timers.add(t);
+	}
 
 	const hubWords = $derived(
 		!status ? '' : !status.configured ? 'Not set up' : status.mode === 'cloud' ? 'YoLink cloud' : `Local hub${status.hub?.model ? ` ${String(status.hub.model).replace(/-.*$/, '')}` : ''}`
 	);
+	// `show`: the tile opens the Devices tab ('' for all of it, or one chip).
 	const stats = $derived(
 		[
 			{
 				label: 'Devices',
 				value: String(all.length),
 				detail: !all.length ? 'None yet' : allReporting ? 'All reporting' : `${all.length - reportingCount} not reporting`,
-				bad: quietOnes.length > 0
+				bad: quietOnes.length > 0,
+				show: quietOnes.length ? 'quiet' : ''
 			},
 			{
 				label: 'Hub',
@@ -144,14 +185,16 @@
 				detail: w.wet.length
 					? listWords(w.wet.map(label))
 					: `${w.total} leak sensor${w.total === 1 ? '' : 's'}${w.quiet.length ? ` · ${w.quiet.length} not reporting` : ''}`,
-				bad: w.wet.length > 0 || w.quiet.length > 0
+				bad: w.wet.length > 0 || w.quiet.length > 0,
+				show: 'water'
 			},
-			doors.length && { label: 'Doors', value: opened ? `${opened} open` : 'All closed', detail: `${doors.length} door sensor${doors.length === 1 ? '' : 's'}`, bad: false },
+			doors.length && { label: 'Doors', value: opened ? `${opened} open` : 'All closed', detail: `${doors.length} door sensor${doors.length === 1 ? '' : 's'}`, bad: false, show: 'doors' },
 			batts.length + full > 0 && {
 				label: 'Batteries',
 				value: lows.length ? `${lows.length} low` : 'Good',
 				detail: batts.length ? `${batts.length} below full · ${full} full` : 'All full',
-				bad: lows.length > 0
+				bad: lows.length > 0,
+				show: lows.length ? 'low' : undefined
 			}
 		].filter(Boolean)
 	);
@@ -173,11 +216,19 @@
 <div class="page">
 	<section class="hc-stats" aria-label="YoLink at a glance">
 		{#each stats as t (t.label)}
-			<div class="hc-stat" class:bad={t.bad}>
-				<span class="hc-eyebrow">{t.label}</span>
-				<span class="hc-stat-value">{t.value}</span>
-				{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
-			</div>
+			{#if t.show !== undefined}
+				<button type="button" class="hc-stat" class:bad={t.bad} onclick={() => toDevices(t.show)}>
+					<span class="hc-eyebrow">{t.label}</span>
+					<span class="hc-stat-value">{t.value}</span>
+					{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
+				</button>
+			{:else}
+				<div class="hc-stat" class:bad={t.bad}>
+					<span class="hc-eyebrow">{t.label}</span>
+					<span class="hc-stat-value">{t.value}</span>
+					{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
+				</div>
+			{/if}
 		{/each}
 	</section>
 
@@ -265,7 +316,35 @@
 			</section>
 		{/if}
 	</div>
+
+	<section class="hc-panel">
+		<div class="hc-panel-head">
+			<h2>Upkeep</h2>
+			<span class="hc-small">Things you rarely need</span>
+		</div>
+		<ul class="hc-list">
+			<li class="hc-item">
+				<span class="hc-item-body"
+					>Check every device now<span class="hc-small"
+						>Asks the hub for every device’s state, a few seconds apart, instead of waiting for the hourly check. Use it when a device looks out of date.</span
+					>{#if said}<span class="hc-small" role="status">{said}</span>{/if}</span
+				>
+				<button class="hc-btn small" disabled={busy || !status?.configured || status?.polling} onclick={checkAll}>{status?.polling ? 'Checking' : 'Check now'}</button>
+			</li>
+			<li class="hc-item">
+				<span class="hc-item-body"
+					>Read the device list again<span class="hc-small">Picks up a device you paired or renamed in the YoLink app without waiting for the next scan.</span
+					>{#if found}<span class="hc-small" role="status">{found}</span>{/if}</span
+				>
+				<button class="hc-btn small" disabled={finding || !status?.configured} onclick={rescan}>{finding ? 'Asking' : 'Read again'}</button>
+			</li>
+		</ul>
+	</section>
 </div>
+
+<!-- TRANSITION(plugin-devices-tab): an app before 0.1.125 has no Devices tab for
+     a plugin's own screen, so the devices are drawn here, below Overview. -->
+{#if !customElements.get('hc-list-tools')}<hc-yolink-devices host={hc}></hc-yolink-devices>{/if}
 
 <style>
 	/* Only what the shared parts leave open: the page's rhythm, and the few
@@ -289,6 +368,16 @@
 	}
 	.hc-panel {
 		overflow: hidden;
+	}
+	/* A figure that opens the Devices tab is still a figure. */
+	button.hc-stat {
+		color: inherit;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	button.hc-stat:hover {
+		border-color: var(--line-strong);
 	}
 	.foot {
 		border-top: 1px solid var(--line);

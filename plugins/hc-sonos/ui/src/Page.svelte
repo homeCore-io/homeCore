@@ -53,35 +53,23 @@
 		}, 30000);
 		return () => clearInterval(t);
 	});
-	const found = $derived(
-		status?.last_sweep ? `${status.ssdp === false ? 'Found at the listed addresses' : 'Found on the network'} ${ago(status.last_sweep, tick)}` : ''
-	);
-
 	const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
-	// The line the page opens with: how many, and when they were last found.
-	const summary = $derived(
-		[
-			!speakers.length ? 'No speakers yet' : quiet.length ? `${speakers.length - quiet.length} of ${speakers.length} speakers answering` : plural(speakers.length, 'speaker'),
-			favs.length ? plural(favs.length, 'favorite') : '',
-			lists.length ? plural(lists.length, 'playlist') : '',
-			found
-		]
-			.filter(Boolean)
-			.join(' · ')
-	);
-	// The figures the page opens with.
+	// The figures the page opens with. One with `show` opens the Devices tab:
+	// '' for all of it, or narrowed to that chip.
 	const playingNow = $derived(speakers.filter((d) => d.available !== false && isPlaying(d)));
 	const stats = $derived([
 		{
 			label: 'Speakers answering',
 			value: speakers.length ? `${speakers.length - quiet.length} of ${speakers.length}` : 'None yet',
 			detail: quiet.length ? `${listWords(quiet.map(label))} not answering` : speakers.length ? 'All of them' : 'Found on the network',
-			bad: quiet.length > 0
+			bad: quiet.length > 0,
+			show: quiet.length ? 'quiet' : ''
 		},
 		{
 			label: 'Playing now',
 			value: String(playingNow.length),
-			detail: playingNow.length ? listWords(playingNow.map(label)) : 'Nothing playing'
+			detail: playingNow.length ? listWords(playingNow.map(label)) : 'Nothing playing',
+			show: playingNow.length ? 'playing' : undefined
 		},
 		{
 			label: 'Favorites',
@@ -186,17 +174,18 @@
 
 	<section class="hc-stats" aria-label="Sonos at a glance">
 		{#each stats as t (t.label)}
-			<div class="hc-stat" class:bad={t.bad}>
+			{#snippet figure()}
 				<span class="hc-eyebrow">{t.label}</span>
 				<span class="hc-stat-value">{t.value}</span>
 				{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
-			</div>
+			{/snippet}
+			{#if t.show !== undefined}
+				<button type="button" class="hc-stat" class:bad={t.bad} onclick={() => toDevices(t.show)}>{@render figure()}</button>
+			{:else}
+				<div class="hc-stat" class:bad={t.bad}>{@render figure()}</div>
+			{/if}
 		{/each}
 	</section>
-	<div class="hc-toolbar">
-		<span class="hc-small grow sum">{summary}</span>
-		{#if speakers.length}<button class="hc-btn" onclick={() => toDevices()}>See the speakers</button>{/if}
-	</div>
 	{#if statusError}
 		<div class="hc-notice bad" role="alert">
 			<span class="hc-notice-text">The plugin didn’t answer “status”: {statusError}<span class="hc-small">Trying again every 30 seconds.</span></span>
@@ -229,15 +218,6 @@
 			<button class="hc-btn small" onclick={() => hc.ui.openDevice(x.device_id)}>Open it</button>
 		</div>
 	{/each}
-
-	{#if !speakers.length}
-		<div class="hc-notice">
-			<span class="hc-notice-text"
-				>No speakers found yet<span class="hc-small">Sonos speakers are found on the network. List their addresses in Settings if they are on another one.</span></span
-			>
-			<button class="hc-btn small" onclick={() => toDevices()}>Look for speakers</button>
-		</div>
-	{/if}
 
 	{#if speakers.length}
 		<section class="hc-panel">
@@ -317,6 +297,10 @@
 		</section>
 	{/if}
 </div>
+
+<!-- TRANSITION(plugin-devices-tab): an app before 0.1.125 has no Devices tab for
+     a plugin's own screen, so the devices are drawn here, below Overview. -->
+{#if !customElements.get('hc-list-tools')}<hc-sonos-devices host={hc}></hc-sonos-devices>{/if}
 
 <style>
 	.page {
@@ -414,8 +398,14 @@
 			justify-content: center;
 		}
 	}
-	/* The summary keeps a readable width; the buttons wrap under it on a phone. */
-	.sum {
-		min-width: min(100%, 220px);
+	/* A figure that opens the Devices tab is still a figure. */
+	button.hc-stat {
+		color: inherit;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	button.hc-stat:hover {
+		border-color: var(--line-strong);
 	}
 </style>

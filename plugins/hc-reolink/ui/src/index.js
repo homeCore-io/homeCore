@@ -5,7 +5,7 @@
 //   hc-reolink-panel  (device.panel)  host, deviceId
 //   hc-reolink-cameras (dashboard.card) host, form, config: several cameras
 //   hc-reolink-page   (plugin.page)   host: Overview: figures, notices, live video, what the cameras saw
-//   hc-reolink-devices (plugin.devices) host: every camera, live, with its light and siren
+//   hc-reolink-devices (plugin.devices) host: every device: a tile per camera, live, its spotlight and siren inside it
 //
 // Live video is go2rtc's, played from the app's own address (`/video`, which
 // only passes it on for someone signed in): MSE over a WebSocket, the sub
@@ -773,13 +773,16 @@ const PAGE_STYLE = `
 	.hc-notice-text > .hc-small, .hc-item-body > .hc-small { display: block; }
 	.hc-btn[aria-pressed='true'] { border-color: var(--state-on); color: var(--state-on-ink); background: var(--state-on-bg); }
 	.hc-stat.bad .hc-small { color: var(--state-bad-ink); }
+	/* A figure that opens the Devices tab is still a figure. */
+	button.hc-stat { color: inherit; font: inherit; text-align: left; cursor: pointer; }
+	button.hc-stat:hover { border-color: var(--line-strong); }
 	.link { all: unset; cursor: pointer; font-weight: 600; overflow-wrap: anywhere; }
 	.link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--r-s); }
 `;
 
-/** How often Overview asks the plugin about its addresses, and reads what the cameras saw. */
-const STATUS_EVERY_MS = 30000;
-const SAW_EVERY_MS = 60000;
+/** How long Overview waits before asking again for something it could not read. Nothing is read on a timer otherwise. */
+const STATUS_AGAIN_MS = 30000;
+const SAW_AGAIN_MS = 60000;
 /** The detections Overview lists, newest first. */
 const SAW_SHOWN = 12;
 
@@ -791,7 +794,8 @@ const SAW_SHOWN = 12;
  */
 class CamerasPage extends PluginTab {
 	#framed = false;
-	#timers = [];
+	/** Waiting to ask again for what could not be read: `{ status?, saw? }`. */
+	#again = {};
 	/** Each address's last word, from the plugin: `{ id: { ok, why?, model?, firmware?, … } }`. */
 	hosts;
 	hostsError = '';
@@ -800,22 +804,41 @@ class CamerasPage extends PluginTab {
 	sawError = '';
 	#sawKey = '';
 	#reading = false;
+	#upKey;
 
+	/**
+	 * Nothing here is read on a timer. The addresses are asked for when the
+	 * page opens and when a camera starts or stops answering; what the cameras
+	 * saw, when the page opens and when what one sees changes (both from
+	 * `draw`, which runs on every change to the devices). Only a read that
+	 * failed is asked for again, once, after a wait.
+	 */
 	started() {
-		this.#timers.forEach(clearInterval);
-		this.#timers = [setInterval(() => this.readStatus(), STATUS_EVERY_MS), setInterval(() => this.readSaw(), SAW_EVERY_MS)];
-		void this.readStatus();
+		this.#stopAgain();
 	}
 	disconnectedCallback() {
 		super.disconnectedCallback();
-		this.#timers.forEach(clearInterval);
-		this.#timers = [];
+		this.#stopAgain();
+	}
+	#stopAgain() {
+		Object.values(this.#again).forEach(clearTimeout);
+		this.#again = {};
+	}
+	/** Ask once more after a wait, while the page is still open. */
+	#askAgain(what, ms, read) {
+		clearTimeout(this.#again[what]);
+		this.#again[what] = setTimeout(() => {
+			delete this.#again[what];
+			if (this.isConnected) void read();
+		}, ms);
 	}
 
 	/** The plugin's word on each address; a failure is said, and asked again. */
 	async readStatus() {
 		const h = this.host;
 		if (!h?.query) return;
+		clearTimeout(this.#again.status);
+		delete this.#again.status;
 		let r;
 		try {
 			r = await h.query('status');
@@ -824,6 +847,7 @@ class CamerasPage extends PluginTab {
 		}
 		this.hostsError = r.ok ? (r.data?.status === 'error' ? r.data.error || 'it failed' : '') : r.error || 'no answer';
 		if (!this.hostsError) this.hosts = r.data?.hosts ?? {};
+		else this.#askAgain('status', STATUS_AGAIN_MS, () => this.readStatus());
 		this.draw();
 	}
 
@@ -833,6 +857,8 @@ class CamerasPage extends PluginTab {
 		if (!h || this.#reading) return;
 		const cams = this.cams;
 		if (!cams.length) return;
+		clearTimeout(this.#again.saw);
+		delete this.#again.saw;
 		this.#reading = true;
 		const asks = [];
 		for (const d of cams)
@@ -849,6 +875,7 @@ class CamerasPage extends PluginTab {
 		const bad = out.filter((x) => !x.r.ok);
 		// All failed: say why. Some: show what was read, and say what is missing.
 		this.sawError = bad.length ? `${bad.length === out.length ? 'Couldn’t read what the cameras saw' : 'Couldn’t read all of what the cameras saw'}: ${bad[0].r.error || 'no answer'}. Trying again in a minute.` : '';
+		if (bad.length) this.#askAgain('saw', SAW_AGAIN_MS, () => this.readSaw());
 		if (bad.length < out.length || !out.length) {
 			this.saw = out
 				.filter((x) => x.r.ok)
@@ -868,14 +895,12 @@ class CamerasPage extends PluginTab {
 		if (!this.#framed) {
 			this.#framed = true;
 			this.shadowRoot.innerHTML = `<style>${STYLE}${PAGE_STYLE}
-					.sum { min-width: min(100%, 220px); }
 					.when { flex: none; font-size: var(--text-small); color: var(--ink-muted); }
 					.pad { padding: var(--space-4); }
 				</style>
 				<div class="page">
 					<section class="hc-stats" aria-label="The cameras at a glance"></section>
 					<div class="notices"></div>
-					<div class="hc-toolbar summary"></div>
 					<section class="hc-panel">
 						<div class="hc-panel-head"><div><h2>Live video</h2><p class="hc-small video-sub"></p></div><span class="hc-state video-state"></span></div>
 						<div class="video-body"></div>
@@ -890,6 +915,13 @@ class CamerasPage extends PluginTab {
 					</section>
 				</div>`;
 			// One listener for whatever the sections draw.
+			// TRANSITION(plugin-devices-tab): an app before 0.1.125 has no Devices tab for
+			// a plugin's own screen, so the cameras are drawn here, below Overview.
+			if (!customElements.get('hc-list-tools')) {
+				const list = document.createElement('hc-reolink-devices');
+				list.host = h;
+				this.shadowRoot.append(list);
+			}
 			this.shadowRoot.addEventListener('click', (e) => {
 				const b = e.target.closest?.('[data-open],[data-go],[data-stop]');
 				if (!b) return;
@@ -901,7 +933,14 @@ class CamerasPage extends PluginTab {
 		}
 		const $ = (s) => this.shadowRoot.querySelector(s);
 
-		// What the cameras see changed: read what they saw again.
+		// A camera started or stopped answering (or the page just opened):
+		// ask the plugin about its addresses.
+		const upKey = cams.map((d) => `${d.device_id}:${d.available !== false}`).join('|');
+		if (upKey !== this.#upKey) {
+			this.#upKey = upKey;
+			void this.readStatus();
+		}
+		// What the cameras see changed (or the page just opened): read what they saw.
 		const sawKey = cams.map((d) => `${d.device_id}:${seeing(d.attributes).join('')}`).join('|');
 		if (sawKey !== this.#sawKey) {
 			this.#sawKey = sawKey;
@@ -915,10 +954,12 @@ class CamerasPage extends PluginTab {
 		const lit = lights.filter((l) => l.attributes.on === true);
 		const sounding = this.mine.filter((d) => d.device_type === 'siren' && d.attributes.on === true);
 		const withVideo = cams.filter((d) => d.attributes.stream);
+		// The last of each: the Devices chip the figure opens ('' for the whole
+		// tab), or undefined for a figure that is not about the list.
 		const stats = [
-			['Cameras', String(cams.length), cams.length === 0 ? 'None added yet' : quiet.length ? `${quiet.length} not answering` : 'All answering', quiet.length > 0],
-			['Seeing now', String(seeingNow.length), seeingNow.length ? seeingNow.map(label).join(', ') : 'All quiet', false],
-			['Spotlights', `${lit.length} on`, lights.length ? `Of ${lights.length}` : 'No camera has one', false],
+			['Cameras', String(cams.length), cams.length === 0 ? 'None added yet' : quiet.length ? `${quiet.length} not answering` : 'All answering', quiet.length > 0, quiet.length ? 'quiet' : ''],
+			['Seeing now', String(seeingNow.length), seeingNow.length ? seeingNow.map(label).join(', ') : 'All quiet', false, seeingNow.length ? 'seeing' : undefined],
+			['Spotlights', `${lit.length} on`, lights.length ? `Of ${lights.length}` : 'No camera has one', false, lit.length ? 'lit' : lights.length ? 'spots' : undefined],
 			[
 				'Live video',
 				cams.length === 0 ? 'No cameras' : withVideo.length === cams.length ? 'Ready' : withVideo.length ? `${withVideo.length} of ${cams.length}` : 'Stills only',
@@ -927,7 +968,10 @@ class CamerasPage extends PluginTab {
 			]
 		];
 		$('.hc-stats').innerHTML = stats
-			.map(([l, v, detail, bad]) => `<div class="hc-stat ${bad ? 'bad' : ''}"><span class="hc-eyebrow">${l}</span><span class="hc-stat-value">${this.esc(v)}</span><span class="hc-small">${this.esc(detail)}</span></div>`)
+			.map(([l, v, detail, bad, show]) => {
+				const inside = `<span class="hc-eyebrow">${l}</span><span class="hc-stat-value">${this.esc(v)}</span><span class="hc-small">${this.esc(detail)}</span>`;
+				return show === undefined ? `<div class="hc-stat ${bad ? 'bad' : ''}">${inside}</div>` : `<button type="button" class="hc-stat ${bad ? 'bad' : ''}" data-go="${show}">${inside}</button>`;
+			})
 			.join('');
 
 		const note = (tone, text, small, button) =>
@@ -957,11 +1001,6 @@ class CamerasPage extends PluginTab {
 						admin ? 'Add one with its address and password in Settings.' : 'Someone who can change plugins adds them in Settings.',
 						admin ? '<button class="hc-btn small go" data-go="settings">Add a camera</button>' : ''
 					));
-
-		$('.summary').innerHTML = cams.length
-			? `<span class="hc-small grow sum">${cams.length} camera${cams.length === 1 ? '' : 's'} · each one’s picture, spotlight and siren are on the Devices tab</span><button class="hc-btn" data-go="">See the cameras</button>`
-			: '';
-		$('.summary').hidden = !cams.length;
 
 		// ---- live video: go2rtc, and which cameras have it ----
 		const vs = $('.video-state');
@@ -1014,6 +1053,9 @@ class CamerasPage extends PluginTab {
 }
 
 const CHIPS = [
+	{ id: 'cams', label: 'Cameras' },
+	{ id: 'spots', label: 'Spotlights' },
+	{ id: 'sirens', label: 'Sirens' },
 	{ id: 'seeing', label: 'Seeing something' },
 	{ id: 'live', label: 'Live video' },
 	{ id: 'stills', label: 'Stills only' },
@@ -1032,10 +1074,14 @@ const SORTS = [
 ];
 
 /**
- * Devices: a tile per camera, found, narrowed and sorted with the app's list
- * tools: its live picture (the first few; the rest their newest still), what
- * it sees, its model and firmware, and its spotlight and siren. A spotlight or
- * siren whose camera is not here gets a tile of its own, so none is left out.
+ * Devices: every device the plugin has, found, narrowed and sorted with the
+ * app's list tools, and drawn a tile per camera with its parts (its spotlight
+ * and siren, devices of their own) listed inside it. The tile has the camera's
+ * live picture (the first few; the rest their newest still), what it sees, its
+ * model and firmware; a part's line has what it says now, its control, and
+ * opens the part. A camera shows when it or one of its parts matches: all its
+ * parts when the camera itself matches, else only the parts that do. A
+ * spotlight or siren whose camera is not here gets a tile of its own.
  */
 class CamerasList extends PluginTab {
 	#framed = '';
@@ -1073,12 +1119,16 @@ class CamerasList extends PluginTab {
 					.cam .open:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 					.cam .link.open { font-weight: 600; overflow-wrap: anywhere; }
 					.cam .words { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-					.cam .acts { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+					.parts, .partsbox { display: flex; flex-direction: column; gap: var(--space-2); }
+					.parts { list-style: none; margin: 0; padding: 0; }
+					.partsbox { padding-top: var(--space-3); border-top: 1px solid var(--line); }
+					.part { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-2); }
+					.part .words { flex: 1 1 9em; }
 				</style>
 				<div class="page">
 					<div class="notices"></div>
-					<hc-list-tools placeholder="Find a camera">${admin ? '<button class="hc-btn go add">Add a camera</button>' : ''}</hc-list-tools>
-					<span class="hc-small hint">Open one for its controls and stills</span>
+					<hc-list-tools placeholder="Find a camera, spotlight or siren">${admin ? '<button class="hc-btn go add">Add a camera</button>' : ''}</hc-list-tools>
+					<span class="hc-small hint">Open a camera for its controls and stills</span>
 					<div class="body"></div>
 				</div>`;
 			const add = this.shadowRoot.querySelector('.add');
@@ -1095,90 +1145,132 @@ class CamerasList extends PluginTab {
 		}
 
 		const mine = this.mine;
-		const cams = this.cams;
-		const camIds = new Set(cams.map((d) => d.device_id));
-		// A spotlight or siren whose camera is not registered: shown by itself.
-		const alone = mine
-			.filter((d) => d.device_type !== 'camera' && !camIds.has(d.device_id.replace(/_(spotlight|siren)$/, '')))
-			.sort((a, b) => label(a).localeCompare(label(b)));
-		const all = [...cams, ...alone];
+		const byId = new Map(mine.map((d) => [d.device_id, d]));
 		const isCam = (d) => d.device_type === 'camera';
-		const lightOf = (d) => (isCam(d) ? this.partOf(d, 'spotlight') : d.device_type === 'light' ? d : undefined);
-		const sirenOf = (d) => (isCam(d) ? this.partOf(d, 'siren') : d.device_type === 'siren' ? d : undefined);
 		const kind = (d) => (isCam(d) ? 'Camera' : d.device_type === 'siren' ? 'Siren' : 'Spotlight');
+		// The camera a spotlight or siren is part of: the one it names, or, for
+		// one registered before it named any, the one its id starts with.
+		// Neither registered: it stands by itself.
+		const camOf = (d) => {
+			if (isCam(d)) return undefined;
+			const named = d.parent_device_id ? byId.get(d.parent_device_id) : undefined;
+			if (named && isCam(named)) return named;
+			const old = byId.get(d.device_id.replace(/_(spotlight|siren)$/, ''));
+			return old && old !== d && isCam(old) ? old : undefined;
+		};
+		const headOf = (d) => camOf(d) ?? d;
+		// A camera's parts, in an order that stays: by kind, then name.
+		const partsOf = new Map();
+		for (const d of mine) {
+			const cam = camOf(d);
+			if (cam) partsOf.set(cam.device_id, [...(partsOf.get(cam.device_id) ?? []), d]);
+		}
+		for (const list of partsOf.values()) list.sort((a, b) => kind(a).localeCompare(kind(b)) || label(a).localeCompare(label(b)) || a.device_id.localeCompare(b.device_id));
+		const family = (d) => [d, ...(partsOf.get(d.device_id) ?? [])];
+		const all = [...mine].sort((a, b) => label(headOf(a)).localeCompare(label(headOf(b))) || headOf(a).device_id.localeCompare(headOf(b).device_id) || Number(!isCam(a)) - Number(!isCam(b)));
+
 		const model = (d) => d.model || (typeof d.attributes.model === 'string' ? d.attributes.model : '') || '';
 		const sees = (d) => (isCam(d) && d.available !== false ? seeing(d.attributes) : []);
 		const alerted = new Set(this.raised.map((a) => a.device_id));
 		const nowOf = (d) => {
 			if (d.available === false) return ['bad', 'Not answering'];
-			if (!isCam(d)) return d.attributes.on === true ? ['on', d.device_type === 'siren' ? 'Sounding' : 'On'] : ['off', 'Off'];
+			if (d.device_type === 'siren') return d.attributes.on === true ? ['bad', 'Sounding'] : ['off', 'Quiet'];
+			if (!isCam(d)) return d.attributes.on === true ? ['on', 'On'] : ['off', 'Off'];
 			const s = sees(d);
 			return s.length ? ['on', `${s[0]} now`] : ['good', 'Quiet'];
 		};
-		const rows = hasTools
+		const sounding = (d) => d.device_type === 'siren' && d.available !== false && d.attributes.on === true;
+		const lit = (d) => d.device_type === 'light' && d.available !== false && d.attributes.on === true;
+		const troubleOf = (d) => (d.available === false || sounding(d) ? 0 : alerted.has(d.device_id) ? 1 : sees(d).length ? 2 : 3);
+		// A sort orders the cameras; a part goes where its camera goes.
+		const byHead = (key) => (d) => key(headOf(d));
+		const stamp = (iso) => (iso ? -Date.parse(iso) || undefined : undefined);
+		const found = hasTools
 			? tools.view(all, {
-					// A camera is found by its spotlight's and siren's names too.
-					text: (d) => [label(d), kind(d), d.room, model(d), d.manufacturer, d.sw_version, nowOf(d)[1], ...sees(d), ...(isCam(d) ? [lightOf(d), sirenOf(d)].filter(Boolean).map(label) : [])],
+					text: (d) => [label(d), kind(d), d.room, model(d), d.manufacturer, d.sw_version, nowOf(d)[1], ...sees(d)],
 					chips: {
+						cams: isCam,
+						spots: (d) => d.device_type === 'light',
+						sirens: (d) => d.device_type === 'siren',
 						seeing: (d) => sees(d).length > 0,
 						live: (d) => isCam(d) && !!d.attributes.stream,
 						stills: (d) => isCam(d) && !d.attributes.stream,
-						lit: (d) => lightOf(d)?.attributes.on === true,
+						lit,
 						noroom: (d) => !d.room,
 						quiet: (d) => d.available === false,
-						sounding: (d) => sirenOf(d)?.attributes.on === true
+						sounding
 					},
 					sorts: {
-						trouble: (d) => (d.available === false || sirenOf(d)?.attributes.on === true ? 0 : alerted.has(d.device_id) ? 1 : sees(d).length ? 2 : 3),
-						name: label,
-						room: (d) => d.room,
-						heard: (d) => (d.last_seen ? -Date.parse(d.last_seen) || undefined : undefined),
-						still: (d) => (d.attributes.snapshot_at ? -Date.parse(d.attributes.snapshot_at) || undefined : undefined),
-						model
+						trouble: byHead((d) => Math.min(...family(d).map(troubleOf))),
+						name: byHead(label),
+						room: byHead((d) => d.room),
+						heard: byHead((d) => stamp(d.last_seen)),
+						still: byHead((d) => stamp(d.attributes.snapshot_at)),
+						model: byHead(model)
 					},
-					name: label
+					name: byHead(label)
 				}).rows
 			: all;
 
+		// A tile per camera (or part with no camera here), in the order its first match came.
+		const matched = new Set(found.map((d) => d.device_id));
+		const tiles = [];
+		for (const d of found) {
+			const head = headOf(d);
+			if (tiles.some((t) => t.head.device_id === head.device_id)) continue;
+			const parts = partsOf.get(head.device_id) ?? [];
+			tiles.push({ head, of: parts.length, parts: matched.has(head.device_id) ? parts : parts.filter((p) => matched.has(p.device_id)) });
+		}
+
 		// The first few that can, play live; the rest show their newest still.
 		const playing = new Set(
-			rows
+			tiles
+				.map((t) => t.head)
 				.filter((d) => isCam(d) && d.available !== false && d.attributes.stream)
 				.slice(0, LIVE_AT_ONCE)
 				.map((d) => d.device_id)
 		);
 		const about = (d) => [model(d), d.sw_version ? `Firmware ${d.sw_version}` : ''].filter(Boolean).join(' · ');
+		// A part's line: its name (which opens it), kind, what it says now and its control.
+		const partLine = (p) =>
+			`<li class="part" data-id="${this.esc(p.device_id)}">
+				<span class="words"><button class="link open">${this.esc(label(p))}</button><span class="hc-small facts"></span></span>
+				<span class="hc-state now"></span>
+				<button class="hc-btn small act"></button>
+			</li>`;
+		const factsOf = (p, cam) => {
+			const on = p.available !== false && p.attributes.on === true;
+			const pct = p.device_type === 'light' && on && typeof p.attributes.brightness_pct === 'number' ? `Brightness ${Math.round(p.attributes.brightness_pct)}%` : '';
+			// Its room, where that is not its camera's.
+			const room = cam ? (p.room && p.room !== cam.room ? p.room : '') : p.room || 'No room yet';
+			return [kind(p), pct, room].filter(Boolean).join(' · ');
+		};
 		const body = this.shadowRoot.querySelector('.body');
-		this.shadowRoot.querySelector('.hint').hidden = !rows.some(isCam);
+		this.shadowRoot.querySelector('.hint').hidden = !tiles.some((t) => isCam(t.head));
 		// Redrawn only when what is shown changes, so the videos keep playing.
-		const key = JSON.stringify([all.length, rows.map((d) => [d.device_id, label(d), d.room, playing.has(d.device_id), !!lightOf(d), !!sirenOf(d), about(d)])]);
+		const key = JSON.stringify([all.length, tiles.map((t) => [t.head.device_id, label(t.head), t.head.room, playing.has(t.head.device_id), about(t.head), t.of, t.parts.map((p) => [p.device_id, label(p)])])]);
 		if (key !== this.#drawn) {
 			this.#drawn = key;
 			this.stopAll();
-			body.innerHTML = rows.length
-				? `<div class="grid">${rows
-						.map((d) => {
-							const light = !!lightOf(d);
-							const siren = !!sirenOf(d);
-							const facts = [isCam(d) ? '' : kind(d), d.room || 'No room yet'].filter(Boolean).join(' · ');
+			body.innerHTML = tiles.length
+				? `<div class="grid">${tiles
+						.map(({ head: d, parts, of }) => {
+							if (!isCam(d)) return `<article class="cam" data-id="${this.esc(d.device_id)}"><ul class="parts">${partLine(d)}</ul></article>`;
+							const some = parts.length < of ? `${parts.length} of ${of} parts` : 'Parts';
 							return `<article class="cam" data-id="${this.esc(d.device_id)}">
-								${
-									isCam(d)
-										? `<button class="open" aria-label="Open ${this.esc(label(d))}">
-											<div class="view">
-												<img class="under" alt="" />
-												${playing.has(d.device_id) ? '<video muted autoplay playsinline></video><span class="tag live">Connecting</span>' : '<span class="tag live" data-state="still"></span>'}
-												<div class="off" hidden>Not answering</div>
-												<div class="tag seen"></div>
-											</div>
-										</button>`
-										: ''
-								}
+								<button class="open" aria-label="Open ${this.esc(label(d))}">
+									<div class="view">
+										<img class="under" alt="" />
+										${playing.has(d.device_id) ? '<video muted autoplay playsinline></video><span class="tag live">Connecting</span>' : '<span class="tag live" data-state="still"></span>'}
+										<div class="off" hidden>Not answering</div>
+										<div class="tag seen"></div>
+									</div>
+								</button>
 								<div class="row">
-									<div class="words grow">${isCam(d) ? `<span class="name">${this.esc(label(d))}</span>` : `<button class="link open">${this.esc(label(d))}</button>`}<span class="hc-small">${this.esc(facts)}</span>${about(d) ? `<span class="hc-small">${this.esc(about(d))}</span>` : ''}</div>
+									<div class="words grow"><span class="name">${this.esc(label(d))}</span><span class="hc-small">${this.esc(d.room || 'No room yet')}</span>${about(d) ? `<span class="hc-small">${this.esc(about(d))}</span>` : ''}</div>
 									<span class="hc-state now"></span>
 								</div>
-								${light || siren ? `<div class="acts">${light ? '<button class="hc-btn small light">Spotlight</button>' : ''}${siren ? '<button class="hc-btn small siren">Siren</button>' : ''}</div>` : ''}
+								${of ? `<div class="partsbox"><span class="hc-small">${some}</span>${parts.length ? `<ul class="parts">${parts.map((p) => partLine(p)).join('')}</ul>` : ''}</div>` : ''}
 							</article>`;
 						})
 						.join('')}</div>`
@@ -1187,18 +1279,21 @@ class CamerasList extends PluginTab {
 					: `<section class="hc-panel"><div class="hc-empty"><strong>No cameras yet</strong><span>${admin ? 'Add one with its address and password in Settings.' : 'Someone who can change plugins adds them in Settings.'}</span>${admin ? '<button class="hc-btn go add2">Add a camera</button>' : ''}</div></section>`;
 			const add2 = body.querySelector('.add2');
 			if (add2) add2.onclick = () => h.ui.navigate(settingsHref(h));
-			for (const d of rows) {
+			const now = (id) => this.devices.find((x) => x.device_id === id);
+			for (const { head: d, parts } of tiles) {
 				const tile = body.querySelector(`.cam[data-id="${CSS.escape(d.device_id)}"]`);
-				tile.querySelector('.open').onclick = () => h.ui.openDevice(d.device_id);
-				const find = () => this.devices.find((x) => x.device_id === d.device_id) ?? d;
-				const lb = tile.querySelector('.light');
-				if (lb)
-					lb.onclick = () => {
-						const light = lightOf(find());
-						if (light) this.send(light.device_id, { on: light.attributes.on !== true });
+				for (const p of isCam(d) ? parts : [d]) {
+					const line = tile.querySelector(`.part[data-id="${CSS.escape(p.device_id)}"]`);
+					line.querySelector('.open').onclick = () => h.ui.openDevice(p.device_id);
+					line.querySelector('.act').onclick = () => {
+						const part = now(p.device_id);
+						if (!part) return;
+						if (part.device_type === 'siren') this.pressSiren(part);
+						else this.send(part.device_id, { on: part.attributes.on !== true });
 					};
-				const sb = tile.querySelector('.siren');
-				if (sb) sb.onclick = () => this.pressSiren(sirenOf(find()));
+				}
+				if (!isCam(d)) continue;
+				tile.querySelector(':scope > .open').onclick = () => h.ui.openDevice(d.device_id);
 				if (!playing.has(d.device_id)) continue;
 				const tag = tile.querySelector('.live');
 				this.lives.set(
@@ -1215,11 +1310,17 @@ class CamerasList extends PluginTab {
 		this.shadowRoot.querySelector('.notices').innerHTML = this.error
 			? `<div class="hc-notice bad" role="alert"><span class="hc-notice-text">${this.esc(this.error)}</span></div>`
 			: '';
-		for (const d of rows) {
+		const state = (el, d) => {
+			const [tone, words] = nowOf(d);
+			const pill = el.querySelector(':scope > .now, :scope > .row > .now');
+			pill.className = `hc-state now ${tone}`;
+			pill.textContent = words;
+		};
+		for (const { head: d, parts } of tiles) {
 			const tile = body.querySelector(`.cam[data-id="${CSS.escape(d.device_id)}"]`);
 			if (!tile) continue;
-			const a = d.attributes;
 			if (isCam(d)) {
+				const a = d.attributes;
 				const snap = this.snapUrl(a);
 				const img = tile.querySelector('img');
 				if (snap && img.getAttribute('src') !== snap) img.setAttribute('src', snap);
@@ -1230,26 +1331,21 @@ class CamerasList extends PluginTab {
 				tile.querySelector('.seen').innerHTML = sees(d)
 					.map((s) => `<span class="${s === 'Motion' ? 'motion' : ''}">${this.esc(s)}</span>`)
 					.join('');
+				state(tile, d);
 			}
-			const [tone, words] = nowOf(d);
-			const now = tile.querySelector('.now');
-			now.className = `hc-state now ${tone}`;
-			now.textContent = words;
-			const light = lightOf(d);
-			const lb = tile.querySelector('.light');
-			if (lb && light) {
-				const on = light.attributes.on === true;
-				lb.setAttribute('aria-pressed', String(on));
-				lb.textContent = on ? 'Spotlight on' : 'Spotlight';
-				lb.disabled = light.available === false;
-			}
-			const siren = sirenOf(d);
-			const sb = tile.querySelector('.siren');
-			if (sb && siren) {
-				const on = siren.attributes.on === true;
-				sb.className = `hc-btn small siren ${on ? 'danger' : ''}`;
-				sb.textContent = on ? 'Stop the siren' : 'Siren';
-				sb.disabled = siren.available === false;
+			for (const p of isCam(d) ? parts : [d]) {
+				const line = tile.querySelector(`.part[data-id="${CSS.escape(p.device_id)}"]`);
+				if (!line) continue;
+				state(line, p);
+				line.querySelector('.facts').textContent = factsOf(p, isCam(d) ? d : undefined);
+				const on = p.attributes.on === true;
+				const act = line.querySelector('.act');
+				const siren = p.device_type === 'siren';
+				act.className = `hc-btn small act ${siren && on ? 'danger' : ''}`;
+				act.textContent = siren ? (on ? 'Stop the siren' : 'Sound it') : on ? 'Turn off' : 'Turn on';
+				act.setAttribute('aria-label', `${act.textContent}: ${label(p)}`);
+				// One that is not answering has nothing to press: its state says so.
+				act.hidden = p.available === false;
 			}
 		}
 	}

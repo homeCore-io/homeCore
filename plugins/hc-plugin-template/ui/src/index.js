@@ -76,7 +76,9 @@ const devicesHref = (h, chip) => `${pageHref(h)}?tab=devices${chip ? `&show=${ch
 /**
  * Overview (plugin.page): is it working, and what needs me? Figures at a
  * glance, then what needs a look with a button that goes to it. Never a list
- * of devices: a count links to the Devices tab instead.
+ * of devices: a figure that counts them is the link to the Devices tab (a
+ * button drawn as the tile), narrowed to a chip when it counts trouble. A
+ * notice is only for what the figures don't already say, with a next step.
  */
 class TemplatePage extends Screen {
 	draw() {
@@ -88,19 +90,22 @@ class TemplatePage extends Screen {
 			<style>
 				.page { display: flex; flex-direction: column; gap: var(--space-4); }
 				.hc-notice-text .hc-small { display: block; }
+				/* A figure that opens the Devices tab is still a figure. */
+				button.hc-stat { color: inherit; font: inherit; text-align: left; cursor: pointer; }
+				button.hc-stat:hover { border-color: var(--line-strong); }
 			</style>
 			<div class="page">
 				<section class="hc-stats" aria-label="The template plugin at a glance">
-					<div class="hc-stat ${quiet.length ? 'bad' : ''}">
+					<button type="button" class="hc-stat ${quiet.length ? 'bad' : ''}" data-go="${quiet.length ? 'quiet' : ''}">
 						<span class="hc-eyebrow">Lights</span>
 						<span class="hc-stat-value">${this.devices.length}</span>
 						<span class="hc-small">${!this.devices.length ? 'None yet' : quiet.length ? `${quiet.length} not answering` : 'All answering'}</span>
-					</div>
-					<div class="hc-stat">
+					</button>
+					<${lit.length ? 'button type="button" data-go="on"' : 'div'} class="hc-stat">
 						<span class="hc-eyebrow">On now</span>
 						<span class="hc-stat-value">${lit.length}</span>
 						<span class="hc-small">${lit.length ? names(lit) : 'Every light is off'}</span>
-					</div>
+					</${lit.length ? 'button' : 'div'}>
 				</section>
 				${
 					quiet.length
@@ -111,19 +116,10 @@ class TemplatePage extends Screen {
 						</div>`
 						: ''
 				}
-				${
-					this.devices.length
-						? ''
-						: `<div class="hc-notice">
-							<span class="hc-notice-text">No lights yet
-								<span class="hc-small">Each [[template.devices]] entry in the plugin's settings becomes a light.</span></span>
-							<button class="hc-btn small" data-go="">Go to Devices</button>
-						</div>`
-				}
 				<p class="hc-small">This page comes with the plugin: see ui/src/index.js.</p>
 			</div>`;
-		// A notice's button goes to the Devices tab, narrowed to the chip it is
-		// about: the toolbar there reads `show`, `sort` and `q` from the address.
+		// A figure or a notice's button goes to the Devices tab, narrowed to the chip
+		// it is about: the toolbar there reads `show`, `sort` and `q` from the address.
 		for (const b of this.shadowRoot.querySelectorAll('button[data-go]'))
 			b.onclick = () => h.ui.navigate(devicesHref(h, b.dataset.go));
 	}

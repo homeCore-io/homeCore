@@ -8,7 +8,7 @@
      rooms. -->
 <script>
 	import { untrack } from 'svelte';
-	import { adopt, ago, batteryLow, num, refreshProblem, roomsRead, roomSwitch, runStreaming, swatchOf } from './lib/hue.js';
+	import { adopt, ago, batteryLow, num, roomsRead, roomSwitch, swatchOf } from './lib/hue.js';
 	import { follow, temperature } from './lib/units.svelte.js';
 
 	let { host: hc } = $props();
@@ -114,21 +114,6 @@
 		const values = roomSwitch(hue, r, !published(r));
 		if (Object.keys(values).length) void setting(values, r.id);
 		else error = `Nothing in the plugin's settings names ${r.name} in a way this page can change. Look at publish_grouped_lights_for and skip_grouped_lights_for.`;
-	}
-
-	// New lights and sensors are added in the Hue app; this asks every bridge
-	// for them now instead of at its next check.
-	let refreshing = $state(false);
-	async function refresh() {
-		refreshing = true;
-		error = '';
-		// A streaming action: followed to its end, so a bridge that did not
-		// answer is said here rather than lost after "accepted".
-		const r = await runStreaming(hc, 'refresh_devices');
-		const problem = refreshProblem(r);
-		if (problem) error = problem;
-		refreshing = false;
-		void load();
 	}
 
 	// ---- one row per room or zone, and per light, sensor and switch ----
@@ -292,11 +277,7 @@
 	{#if error}
 		<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{error}</span></div>
 	{/if}
-	<hc-list-tools bind:this={tools} placeholder="Find a device or room" onchange={() => chose++}>
-		{#if bridges.length}
-			<button class="hc-btn" onclick={refresh} disabled={refreshing} title="Asks every bridge for its lights, rooms, scenes and sensors">{refreshing ? 'Looking' : 'Look for new devices'}</button>
-		{/if}
-	</hc-list-tools>
+	<hc-list-tools bind:this={tools} placeholder="Find a device or room" onchange={() => chose++}></hc-list-tools>
 	{#if saving}<span class="hc-small" role="status">Saving, and restarting the plugin</span>{/if}
 
 	{#if roomRows.length || (whole && roomsAsked && !rooms.length && listed.length)}
@@ -420,8 +401,8 @@
 					<button class="hc-btn go" onclick={goOverview}>Go to Overview</button>
 				{:else}
 					<strong>No devices yet</strong>
-					<span>Lights, sensors and switches are added in the Hue app. They show here once the bridge has been read.</span>
-					<button class="hc-btn go" onclick={refresh} disabled={refreshing}>{refreshing ? 'Looking' : 'Look for new devices'}</button>
+					<span>Lights, sensors and switches are added in the Hue app. They show here once the bridge has been read: "Refresh everything" on Overview reads it now.</span>
+					<button class="hc-btn go" onclick={goOverview}>Go to Overview</button>
 				{/if}
 			</div>
 		</div>

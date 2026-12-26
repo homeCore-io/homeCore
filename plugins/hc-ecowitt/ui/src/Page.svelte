@@ -123,6 +123,15 @@
 		if (missing) msg = `The gateway sent only part of its sensor list: ${missing}`;
 	}
 
+	/** The Devices tab, narrowed to one of its chips when given. */
+	const toDevices = (chip) => hc.ui.navigate(`/settings/plugins/${encodeURIComponent(hc.pluginId)}?tab=devices${chip ? `&show=${chip}` : ''}`);
+	/** A few names, then how many more. */
+	const names = (list) => {
+		const first = list.slice(0, 3).map((d) => hc.devices.label(d));
+		return list.length > 3 ? `${first.join(', ')} and ${list.length - 3} more` : first.join(', ');
+	};
+
+	// `show`: the tile opens the Devices tab ('' for all of it, or one chip).
 	const stats = $derived([
 		{
 			label: 'Gateway',
@@ -133,14 +142,16 @@
 		{
 			label: 'Sensors',
 			value: String(sensors.length),
-			detail: quiet.length ? `${quiet.length} gone quiet` : sensors.length ? 'All heard lately' : 'None yet',
-			bad: quiet.length > 0
+			detail: quiet.length ? `Gone quiet: ${names(quiet)}` : sensors.length ? 'All heard lately' : 'None yet',
+			bad: quiet.length > 0,
+			show: quiet.length ? 'quiet' : ''
 		},
 		{
 			label: 'Batteries',
 			value: low.length ? `${low.length} low` : sensors.length ? 'Fine' : 'None',
 			detail: low.length ? low.map((d) => hc.devices.label(d)).join(', ') : '',
-			bad: low.length > 0
+			bad: low.length > 0,
+			show: low.length ? 'low' : undefined
 		},
 		{
 			label: 'Firmware',
@@ -162,11 +173,19 @@
 <div class="page">
 	<section class="hc-stats" aria-label="Ecowitt at a glance">
 		{#each stats as t (t.label)}
-			<div class="hc-stat" class:bad={t.bad}>
-				<span class="hc-eyebrow">{t.label}</span>
-				<span class="hc-stat-value">{t.value}</span>
-				{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
-			</div>
+			{#if t.show !== undefined}
+				<button type="button" class="hc-stat" class:bad={t.bad} onclick={() => toDevices(t.show)}>
+					<span class="hc-eyebrow">{t.label}</span>
+					<span class="hc-stat-value">{t.value}</span>
+					{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
+				</button>
+			{:else}
+				<div class="hc-stat" class:bad={t.bad}>
+					<span class="hc-eyebrow">{t.label}</span>
+					<span class="hc-stat-value">{t.value}</span>
+					{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
+				</div>
+			{/if}
 		{/each}
 	</section>
 
@@ -189,18 +208,6 @@
 			<button class="hc-btn small" onclick={() => hc.ui.openDevice(d.device_id)}>Open it</button>
 		</div>
 	{/each}
-	{#if quiet.length}
-		<div class="hc-notice bad">
-			<span class="hc-notice-text"
-				>{quiet.length === 1 ? `${hc.devices.label(quiet[0])} has` : `${quiet.length} sensors have`} gone quiet<span class="hc-small"
-					>Nothing for three uploads in a row. A flat battery, or too far from the gateway: “What the gateway hears” shows its signal.</span
-				></span
-			>
-			<button class="hc-btn small" onclick={() => hc.ui.navigate(`/settings/plugins/${encodeURIComponent(hc.pluginId)}?tab=devices&show=quiet`)}
-				>Show {quiet.length === 1 ? 'it' : 'them'} in Devices</button
-			>
-		</div>
-	{/if}
 	{#if msg}<div class="hc-notice" role="status"><span class="hc-notice-text">{msg}</span></div>{/if}
 
 	<Now devices={sensors} />
@@ -319,6 +326,10 @@
 	{/if}
 </div>
 
+<!-- TRANSITION(plugin-devices-tab): an app before 0.1.125 has no Devices tab for
+     a plugin's own screen, so the devices are drawn here, below Overview. -->
+{#if !customElements.get('hc-list-tools')}<hc-ecowitt-devices host={hc}></hc-ecowitt-devices>{/if}
+
 <style>
 	/* Only what the shared parts leave open: the page's rhythm, and the few
 	   things that are this page's own. */
@@ -336,6 +347,16 @@
 	}
 	.hc-panel {
 		overflow: hidden;
+	}
+	/* A figure that opens the Devices tab is still a figure. */
+	button.hc-stat {
+		color: inherit;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	button.hc-stat:hover {
+		border-color: var(--line-strong);
 	}
 	.pair {
 		display: grid;

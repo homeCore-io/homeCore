@@ -175,8 +175,10 @@ export function uvWords(uv) {
 
 /**
  * The gateway's sensor slots (`type` in its sensor list) that can feed a
- * device, by its local id. The same table as the plugin's `retire.rs`, plus
- * the outdoor array and the indoor sensor, which that file never retires.
+ * device, by its local id. Only what the plugin's own `retire.rs` knows
+ * (`feeding_slots`, and the slot list in its tests): a device not here shows
+ * no signal instead of a guessed one. Soil sensors and the indoor readings
+ * are not mapped there, so they are not mapped here.
  */
 export function slotsFor(deviceId) {
 	const local = String(deviceId ?? '').split('.').slice(1).join('.');
@@ -185,24 +187,25 @@ export function slotsFor(deviceId) {
 		const n = m ? Number(m[1]) : 0;
 		return n >= 1 && n <= count ? [first + n - 1] : null;
 	};
-	if (local === 'weather') return [48, 49, 0, 1, 2, 5]; // WS90, WS85, WH65/69, WH68, WS80, WH26
-	if (local === 'indoor') return [4]; // WH25
+	// The outdoor array: a WS90 (48), a WS85 (49) or a WS65/WS69 (0).
+	if (local === 'weather') return [48, 49, 0];
+	// The tipping bucket: a WH40, a WN20, or the bucket in a WS65/WS69.
 	if (local === 'rain') return [3, 70, 0];
+	// The piezo gauge in a WS90 or a WS85.
 	if (local === 'piezo_rain') return [48, 49];
 	if (local === 'lightning') return [26];
 	return (
-		channel('temp', 6, 8) ??
-		channel('soil', 14, 8) ??
-		channel('pm25', 22, 4) ??
-		channel('leak', 27, 4) ??
-		channel('tf', 31, 8) ??
-		channel('leaf', 40, 8) ??
-		channel('lds', 66, 4) ??
+		channel('temp', 6, 8) ?? // WH31
+		channel('pm25', 22, 4) ?? // WH41
+		channel('leak', 27, 4) ?? // WH55
+		channel('tf', 31, 8) ?? // WN34
+		channel('leaf', 40, 8) ?? // WN35
+		channel('lds', 66, 4) ?? // WH54
 		[]
 	);
 }
 
-/** The sensors the gateway has paired, from the `refresh_sensors` answer: no empty or turned-off slots. */
+/** The sensors the gateway has paired, from the `sensors` or `refresh_sensors` answer: no empty or turned-off slots. */
 export function pairedSensors(data) {
 	const pages = Object.values(data?.sensors ?? {}).flatMap((p) => (Array.isArray(p) ? p : []));
 	return pages.filter((s) => s.idst === '1' && !/^F{7}[EF]$/i.test(s.id ?? ''));

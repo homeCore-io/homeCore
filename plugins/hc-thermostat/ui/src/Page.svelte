@@ -67,6 +67,9 @@
 	const names = $derived(home.names);
 	const skipped = $derived(status?.skipped ?? []);
 	const needs = $derived(therms.filter(needsYou));
+	// Not answering is one cause, said once for all of them; the rest each have their own reason.
+	const quiet = $derived(needs.filter((d) => d.available === false));
+	const reasons = $derived(needs.filter((d) => d.available !== false));
 
 	let error = $state('');
 	let said = $state('');
@@ -88,22 +91,26 @@
 	}
 	const running = $derived(therms.filter((d) => ['cooling', 'heating'].includes(attrs(d).reason) && d.available !== false));
 	const offNow = $derived(therms.filter((d) => attrs(d).hvac_mode === 'off'));
+	// One with `show` opens the Devices tab: '' for all of it, or narrowed to that chip.
 	const stats = $derived([
 		{
 			label: 'Thermostats',
 			value: therms.length,
-			detail: !therms.length ? 'None yet' : offNow.length ? `${offNow.length} turned off` : 'All turned on'
+			detail: !therms.length ? 'None yet' : offNow.length ? `${offNow.length} turned off` : 'All turned on',
+			show: ''
 		},
 		{
 			label: 'Running now',
 			value: running.length,
-			detail: running.length ? running.map(label).join(', ') : 'Nothing is heating or cooling'
+			detail: running.length ? running.map(label).join(', ') : 'Nothing is heating or cooling',
+			show: running.length ? 'running' : undefined
 		},
 		{
 			label: 'Needs a look',
 			value: needs.length + skipped.length,
 			detail: needs.length + skipped.length ? [...needs.map(label), ...skipped.map((s) => s.name ?? s.id ?? `thermostat ${s.index + 1}`)].join(', ') : 'Nothing',
-			bad: needs.length + skipped.length > 0
+			bad: needs.length + skipped.length > 0,
+			show: needs.length ? 'needs' : undefined
 		}
 	]);
 	const toDevices = (chip) => hc.ui.navigate(`${pageHref(hc)}?tab=devices${chip ? `&show=${chip}` : ''}`);
@@ -112,11 +119,16 @@
 <div class="page">
 	<section class="hc-stats" aria-label="Thermostats at a glance">
 		{#each stats as t (t.label)}
-			<div class="hc-stat" class:bad={t.bad}>
+			{#snippet figure()}
 				<span class="hc-eyebrow">{t.label}</span>
 				<span class="hc-stat-value">{t.value}</span>
 				{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
-			</div>
+			{/snippet}
+			{#if t.show !== undefined}
+				<button type="button" class="hc-stat" class:bad={t.bad} onclick={() => toDevices(t.show)}>{@render figure()}</button>
+			{:else}
+				<div class="hc-stat" class:bad={t.bad}>{@render figure()}</div>
+			{/if}
 		{/each}
 	</section>
 
@@ -150,24 +162,18 @@
 		</div>
 	{/each}
 
-	{#each needs as d (d.device_id)}
+	{#if quiet.length}
 		<div class="hc-notice bad">
-			<span class="hc-notice-text"
-				>{label(d)} needs a look<span class="hc-small"
-					>{d.available === false ? 'It is not answering.' : needsLine(d, { units, names, now })}</span
-				></span
-			>
+			<span class="hc-notice-text">{quiet.map(label).join(', ')} {quiet.length === 1 ? "isn't" : "aren't"} answering</span>
+			<button class="hc-btn small" onclick={() => toDevices('needs')}>Show {quiet.length === 1 ? 'it' : 'them'}</button>
+		</div>
+	{/if}
+	{#each reasons as d (d.device_id)}
+		<div class="hc-notice bad">
+			<span class="hc-notice-text">{label(d)} needs a look<span class="hc-small">{needsLine(d, { units, names, now })}</span></span>
 			<button class="hc-btn small" onclick={() => hc.ui.openDevice(d.device_id)}>Open</button>
 		</div>
 	{/each}
-	{#if !therms.length && !skipped.length}
-		<div class="hc-notice">
-			<span class="hc-notice-text"
-				>No thermostats yet<span class="hc-small">One is added on the Devices tab, from a temperature sensor and a plug or switch.</span></span
-			>
-			<button class="hc-btn small" onclick={() => toDevices('')}>Go to Devices</button>
-		</div>
-	{/if}
 
 	<section class="hc-panel">
 		<div class="hc-panel-head">
@@ -204,6 +210,10 @@
 
 </div>
 
+<!-- TRANSITION(plugin-devices-tab): an app before 0.1.125 has no Devices tab for
+     a plugin's own screen, so the devices are drawn here, below Overview. -->
+{#if !customElements.get('hc-list-tools')}<hc-thermostat-devices host={hc}></hc-thermostat-devices>{/if}
+
 <style>
 	/* Only what the shared parts leave open: the page's rhythm, and the few
 	   things that are this page's own. */
@@ -215,6 +225,16 @@
 	}
 	.hc-notice-text .hc-small {
 		display: block;
+	}
+	/* A figure that opens the Devices tab is still a figure. */
+	button.hc-stat {
+		color: inherit;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	button.hc-stat:hover {
+		border-color: var(--line-strong);
 	}
 	.acts {
 		display: flex;

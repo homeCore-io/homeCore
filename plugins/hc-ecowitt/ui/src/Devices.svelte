@@ -1,10 +1,12 @@
 <svelte:options customElement={{ tag: 'hc-ecowitt-devices', props: { host: { type: 'Object' } } }} />
 
-<!-- hc-ecowitt's devices, on its page's Devices tab: every sensor and the
-     gateway in one table, found, narrowed and sorted with the app's list
-     tools, each with its reading, battery, signal, model and when it was last
-     heard. The signal and a sensor's model are the gateway's own list of what
-     it has paired, asked for when the screen opens. -->
+<!-- hc-ecowitt's devices, on its page's Devices tab: every sensor in one
+     table, found, narrowed and sorted with the app's list tools, each with its
+     reading, battery, signal, model and when it was last heard. The gateway is
+     the plugin's hub and stays on Overview. The signal and a sensor's model
+     are the gateway's own list of what it has paired: the plugin's `sensors`
+     query, a read it keeps for a minute, so opening this screen runs no
+     action and does not reach the gateway each time. -->
 <script>
 	import { untrack } from 'svelte';
 	import { adopt, ago, bars, battery, batteryLow, kindOf, num, pagesMissing, pairedSensors, reading, sensorFor, stale } from './lib/weather.js';
@@ -16,8 +18,9 @@
 	$effect(() => adopt(me, hc));
 	$effect(() => follow(hc));
 
+	// The gateway is the plugin's hub, not a device to browse: Overview has it.
 	let devices = $state([]);
-	$effect(() => hc?.devices.subscribe((list) => (devices = list)));
+	$effect(() => hc?.devices.subscribe((list) => (devices = list.filter((d) => d.device_type !== 'gateway'))));
 	let alerts = $state();
 	$effect(() => hc?.alerts?.subscribe((list) => (alerts = list)));
 	let now = $state(Date.now());
@@ -26,43 +29,35 @@
 		return () => clearInterval(t);
 	});
 	const label = (d) => hc.devices.label(d);
-	const isGateway = (d) => d.device_type === 'gateway';
-	const hasGateway = $derived(devices.some(isGateway));
 
 	// ---- what the gateway hears: each sensor's signal and model ----
-	let paired = $state(null); // null until the gateway has answered
-	let hearing = $state(false);
+	// Read once when the screen opens, from what the plugin keeps (a query,
+	// not an action). With no gateway to ask the list is empty and nothing is
+	// said: the columns read "Not measured" and "Not known".
+	let paired = $state(null); // null until the plugin has answered
 	let hearError = $state('');
-	async function ask() {
-		hearing = true;
-		const r = await hc.action('refresh_sensors', {});
-		hearing = false;
-		if (!r.ok) return void (hearError = r.error || 'it gave no reason');
-		paired = pairedSensors(r.data);
-		hearError = pagesMissing(r.data);
-	}
-	// Asked once there is a gateway to ask.
 	let asked = false;
 	$effect(() => {
-		if (!hc || !hasGateway || asked) return;
+		if (!hc || asked) return;
 		asked = true;
-		void ask();
+		void hc.query('sensors').then((r) => {
+			paired = r.ok ? pairedSensors(r.data) : [];
+			hearError = r.ok ? pagesMissing(r.data) : r.error || 'the plugin gave no reason';
+		});
 	});
-	const sensorOf = (d) => (paired && !isGateway(d) ? sensorFor(d.device_id, paired) : undefined);
+	const sensorOf = (d) => (paired ? sensorFor(d.device_id, paired) : undefined);
 	const rssi = (s) => (s?.rssi && s.rssi !== '--' && Number.isFinite(Number(s.rssi)) ? Number(s.rssi) : undefined);
 
-	// A sensor is quiet after three missed uploads; the gateway when the plugin can't reach it.
-	const quiet = (d) => (isGateway(d) ? !d.available : stale(d.last_seen, now));
-	const low = (d) => !isGateway(d) && batteryLow(d, alerts);
+	// A sensor is quiet after three missed uploads.
+	const quiet = (d) => stale(d.last_seen, now);
+	const low = (d) => batteryLow(d, alerts);
 	const order = (d) => (quiet(d) ? 0 : low(d) ? 1 : 2);
 	/** Its model: the device's own, else the gateway's name for the sensor paired behind it ("WH31"). */
-	const model = (d) => d.model || (isGateway(d) ? d.attributes.model : sensorOf(d)?.img ? String(sensorOf(d).img).toUpperCase() : '') || '';
-	const software = (d) => d.sw_version || (isGateway(d) ? d.attributes.firmware : '') || '';
-	/** What it says now. The gateway has no reading: whether it is reporting, and where it is. */
-	const nowWords = (d) => (isGateway(d) ? [d.available ? 'Reporting' : 'Not answering', d.attributes.ip].filter(Boolean).join(' · ') : reading(d));
+	const model = (d) => d.model || (sensorOf(d)?.img ? String(sensorOf(d).img).toUpperCase() : '');
+	const software = (d) => d.sw_version || '';
 	const batteryKey = (d) => {
 		const a = d.attributes;
-		if (isGateway(d) || (a.battery_kind === undefined && a.battery_low === undefined)) return undefined;
+		if (a.battery_kind === undefined && a.battery_low === undefined) return undefined;
 		return low(d) ? -1 : (num(a.battery_pct) ?? 100);
 	};
 
@@ -80,8 +75,7 @@
 		['ec_sensor', 'Soil EC'],
 		['leaf_sensor', 'Leaf wetness'],
 		['leak_sensor', 'Leaks'],
-		['level_sensor', 'Water level'],
-		['gateway', 'Gateway']
+		['level_sensor', 'Water level']
 	];
 	const CHIPS = [...KINDS.map(([id, label]) => ({ id, label })), { id: 'quiet', label: 'Not reporting', bad: true }, { id: 'low', label: 'Low battery', bad: true }];
 	const SORTS = [
@@ -106,7 +100,7 @@
 		// An app from before the list tools: the whole list, trouble first.
 		if (typeof tools?.view !== 'function') return [...devices].sort((a, b) => order(a) - order(b) || label(a).localeCompare(label(b)));
 		return tools.view(devices, {
-			text: (d) => [label(d), kindOf(d.device_type), d.room, model(d), d.manufacturer, software(d), isGateway(d) ? d.attributes.ip : sensorOf(d)?.id],
+			text: (d) => [label(d), kindOf(d.device_type), d.room, model(d), d.manufacturer, software(d), sensorOf(d)?.id],
 			chips: {
 				...Object.fromEntries(KINDS.map(([id]) => [id, (d) => d.device_type === id])),
 				quiet,
@@ -129,23 +123,11 @@
 </script>
 
 <div class="page">
-	{#if hearError}
-		<div class="hc-notice" role="status">
-			<span class="hc-notice-text"
-				>The gateway didn’t say what it hears: {hearError}<span class="hc-small"
-					>Signal and each sensor’s model come from that list, so {paired ? 'some may be missing' : 'they show as not measured and not known'}. Readings are not affected.</span
-				></span
-			>
-			<button class="hc-btn small" disabled={hearing} onclick={ask}>Ask again</button>
-		</div>
-	{/if}
-	<hc-list-tools bind:this={tools} placeholder="Find a sensor" onchange={() => chose++}>
-		<button class="hc-btn" disabled={hearing || !hasGateway} onclick={ask}>{hearing ? 'Asking the gateway' : 'Read signals again'}</button>
-	</hc-list-tools>
+	<hc-list-tools bind:this={tools} placeholder="Find a sensor" onchange={() => chose++}></hc-list-tools>
 
 	<section class="hc-panel">
 		<div class="hc-panel-head">
-			<h2>Sensors and gateway</h2>
+			<h2>Sensors</h2>
 			<span class="hc-small">Open one for its history</span>
 		</div>
 		{#if rows.length}
@@ -166,11 +148,9 @@
 						<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
 						<tr onclick={() => hc.ui.openDevice(d.device_id)}>
 							<td class="dev"><button class="name">{label(d)}</button><span class="hc-small">{kindOf(d.device_type)}{d.room ? ` · ${d.room}` : ''}</span></td>
+							<td><span class="hc-num">{reading(d)}</span></td>
 							<td
-								>{#if isGateway(d)}<span class="hc-state {d.available ? 'good' : 'bad'}">{nowWords(d)}</span>{:else}<span class="hc-num">{reading(d)}</span>{/if}</td
-							>
-							<td
-								>{#if isGateway(d)}<span class="hc-small">Mains</span>{:else if b.tone}<span class="hc-state {b.tone}">{b.text}</span>{:else}<span class="hc-small">{b.text}</span>{/if}</td
+								>{#if b.tone}<span class="hc-state {b.tone}">{b.text}</span>{:else}<span class="hc-small">{b.text}</span>{/if}</td
 							>
 							<td>
 								{#if s}
@@ -181,23 +161,26 @@
 										{#if rssi(s) !== undefined}<span class="hc-num hc-small">{rssi(s)} dBm</span>{/if}</span
 									>
 								{:else}
-									<span class="hc-small">{hearing && !paired ? 'Asking' : 'Not measured'}</span>
+									<span class="hc-small">{paired ? 'Not measured' : 'Asking'}</span>
 								{/if}
 							</td>
-							<td><span class="hc-small">{[model(d), software(d) ? `firmware ${software(d)}` : ''].filter(Boolean).join(' · ') || (hearing && !paired ? 'Asking' : 'Not known')}</span></td>
+							<td><span class="hc-small">{[model(d), software(d) ? `firmware ${software(d)}` : ''].filter(Boolean).join(' · ') || (paired ? 'Not known' : 'Asking')}</span></td>
 							<td class="end heard" class:late={quiet(d)}>{d.last_seen ? ago(d.last_seen, now) : 'Not yet'}</td>
 						</tr>
 					{/each}
 				</tbody>
 			</table>
 		{:else if !devices.length}
-			<div class="hc-empty"><strong>No sensors yet</strong><span>They show here with the gateway’s first upload. The gateway joins them once the plugin can reach it.</span></div>
+			<div class="hc-empty"><strong>No sensors yet</strong><span>They show here with the gateway’s first upload.</span></div>
 		{/if}
 		{#if devices.length}
 			<div class="hc-panel-body foot">
 				<span class="hc-small"
 					>A sensor that misses three uploads in a row shows as not reporting. Signal is how well the gateway hears each sensor, out of 4 bars; a sensor built into the gateway has none.</span
 				>
+				{#if hearError}
+					<span class="hc-small" role="status">The gateway didn’t say what it hears ({hearError}), so signal and model may be missing. “What the gateway hears” on Overview asks it again.</span>
+				{/if}
 			</div>
 		{/if}
 	</section>
@@ -211,12 +194,8 @@
 		flex-direction: column;
 		gap: var(--space-4);
 	}
-	.hc-notice-text .hc-small,
 	.dev .hc-small {
 		display: block;
-	}
-	.hc-notice-text .hc-small {
-		margin-top: 2px;
 	}
 	.hc-panel {
 		overflow: hidden;
@@ -253,6 +232,9 @@
 		font-weight: 600;
 	}
 	.foot {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
 		border-top: 1px solid var(--line);
 	}
 	.sig {

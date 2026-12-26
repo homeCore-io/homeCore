@@ -605,9 +605,14 @@ one question, and nothing appears on both.
 - The hub, bridge, controller or account: how it is connected, and signing in
   or pairing it.
 - Things a person runs rather than manages: scenes, favorites.
-- Upkeep for the whole plugin: read everything again, back up, rebuild routes.
-- Never a list of devices. A count links to the Devices tab
+- Upkeep for the whole plugin, and anything done to the hub rather than to a
+  device: read everything again, check every device now, look for what the
+  bridge has gained, back up, rebuild routes.
+- Never a list of devices. The count tile is the link to the Devices tab, and
+  a trouble tile opens it narrowed
   (`host.ui.navigate('/settings/plugins/<id>?tab=devices&show=<chip>')`).
+- A notice only for what the page doesn't already say, with a next step. One
+  cause is one notice; a homeCore alert is shown once, not again as a row.
 
 **Devices (`plugin.devices`): every device the plugin registers.**
 
@@ -615,8 +620,17 @@ one question, and nothing appears on both.
 - Everything about a device is with it: adding, pairing, finding and removing
   are in the toolbar; Forget, Restart, Identify and editors are on the row or
   card they act on, not repeated under Upkeep.
-- A hub or bridge stays on Overview: it is the plugin's connection, not
-  something to browse.
+- A hub, bridge, gateway or controller stays on Overview, and so do its
+  actions: it is the plugin's connection, not something to browse. The
+  toolbar holds only what adds, finds or removes devices.
+- A device that is part of another (a camera's spotlight and siren, a board's
+  entities) is drawn inside its parent, and is still a row given to the
+  toolbar: it is counted, found by its own name, and opens its own page. Set
+  `parent_device_id` when registering it; the screen reads that, never the
+  shape of an id.
+- Opening the tab reads what the plugin already knows (`host.query`). It
+  never runs an action against the hub, and never on a timer; a plugin that
+  needs the hub's answer for a column keeps it and serves it as a query.
 - A plugin without this slot gets the app's table (name, kind, room, now, and
   battery, signal and model when its devices report `battery_pct`, `signal` or
   `rssi`, and a model), with the same toolbar. Declare the slot whenever the
@@ -690,7 +704,7 @@ with the reason and what happens next, never an empty list.
 `phone-guard.js` and `style-guard.js` pass. hc-yolink (`ui/src/Page.svelte`,
 `Devices.svelte`) is the example of a table, hc-sonos of cards, hc-espresense
 of several kinds of device on one screen. `plugin.devices` and
-`<hc-list-tools>` need the app after 0.1.124; an older app shows its own
+`<hc-list-tools>` need app 0.1.125 or later; an older app shows its own
 table on Devices, so until every house has the newer app the list is simply
 the app's.
 

@@ -236,9 +236,7 @@
 			>
 		</div>
 	{/if}
-	<hc-list-tools bind:this={tools} placeholder="Find a device" onchange={() => chose++}>
-		{#if admin}<button class="hc-btn" onclick={goSettings}>Read the repeater's layout</button>{/if}
-	</hc-list-tools>
+	<hc-list-tools bind:this={tools} placeholder="Find a device" onchange={() => chose++}></hc-list-tools>
 
 	{#if controls.length}
 		<section class="hc-panel">

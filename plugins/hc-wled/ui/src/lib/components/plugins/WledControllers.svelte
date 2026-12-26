@@ -242,7 +242,9 @@
 	const quiet = $derived(list.filter((d) => !d.available));
 	const lit = $derived(list.filter((d) => d.available && d.attributes.on === true));
 	const polled = $derived(list.filter((d) => d.available && d.attributes.connection !== 'push'));
-	const stats = $derived([
+	// One with `show` opens the Devices tab: '' for all of it, or narrowed to that chip.
+	type Stat = { label: string; value: string; detail: string; bad: boolean; show?: string };
+	const stats = $derived<Stat[]>([
 		{
 			label: 'Controllers',
 			value: String(list.length),
@@ -251,13 +253,15 @@
 				: quiet.length
 					? `${quiet.length} not answering`
 					: 'All answering',
-			bad: quiet.length > 0
+			bad: quiet.length > 0,
+			show: quiet.length ? 'quiet' : ''
 		},
 		{
 			label: 'On now',
 			value: `${lit.length} of ${list.length}`,
 			detail: lit.length ? lit.map((d) => displayName(d)).join(', ') : 'All dark',
-			bad: false
+			bad: false,
+			show: lit.length ? 'on' : undefined
 		},
 		{
 			label: 'Updates arrive',
@@ -265,13 +269,15 @@
 			detail: polled.length
 				? 'A polled controller is read every few seconds'
 				: 'Changes show the moment they happen',
-			bad: false
+			bad: false,
+			show: polled.length ? 'polled' : undefined
 		},
 		{
 			label: 'Firmware',
 			value: waiting.length ? `${waiting.length} can update` : 'Up to date',
 			detail: waiting.length ? waiting.map((d) => displayName(d)).join(', ') : 'Nothing waiting',
-			bad: false
+			bad: false,
+			show: waiting.length ? 'update' : undefined
 		}
 	]);
 
@@ -290,41 +296,36 @@
 <div class="page">
 	<section class="hc-stats" aria-label="WLED at a glance">
 		{#each stats as t (t.label)}
-			<div class="hc-stat" class:bad={t.bad}>
+			{#snippet figure()}
 				<span class="hc-eyebrow">{t.label}</span>
 				<span class="hc-stat-value">{t.value}</span>
 				<span class="hc-small">{t.detail}</span>
-			</div>
+			{/snippet}
+			{#if t.show !== undefined}
+				<button
+					type="button"
+					class="hc-stat"
+					class:bad={t.bad}
+					onclick={() => host().ui.navigate(devicesHref(t.show))}>{@render figure()}</button
+				>
+			{:else}
+				<div class="hc-stat" class:bad={t.bad}>{@render figure()}</div>
+			{/if}
 		{/each}
 	</section>
 
 	{#if note}<div class="hc-notice" role="status"><span class="hc-notice-text">{note}</span></div>{/if}
-	{#if !list.length}
-		<div class="hc-notice">
-			<span class="hc-notice-text"
-				>No controllers yet<span class="hc-small"
-					>{admin
-						? 'Look for them on the network, or add one by its address, in Devices.'
-						: 'An admin can add one in Devices.'}</span
-				></span
-			>
-			<button class="hc-btn small" onclick={() => host().ui.navigate(devicesHref())}
-				>Open Devices</button
-			>
-		</div>
-	{/if}
 	{#if silent.length}
 		<div class="hc-notice bad">
 			<span class="hc-notice-text"
-				>{silent.length === 1
-					? `${displayName(silent[0]!)} isn’t answering`
-					: `${silent.length} controllers aren’t answering`}<span class="hc-small"
-					>Check its power and Wi-Fi. If its address changed, set the new one on its row in
-					Devices.</span
+				>{silent.map((d) => displayName(d)).join(', ')}
+				{silent.length === 1 ? 'isn’t' : 'aren’t'} answering<span class="hc-small"
+					>Check {silent.length === 1 ? 'its' : 'their'} power and Wi-Fi. If an address changed,
+					set the new one on its row in Devices.</span
 				></span
 			>
 			<button class="hc-btn small" onclick={() => host().ui.navigate(devicesHref('quiet'))}
-				>Show {silent.length === 1 ? 'it' : 'them'} in Devices</button
+				>Show {silent.length === 1 ? 'it' : 'them'}</button
 			>
 		</div>
 	{/if}
@@ -484,6 +485,16 @@
 </div>
 
 <style>
+	/* A figure that opens the Devices tab is still a figure. */
+	button.hc-stat {
+		color: inherit;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	button.hc-stat:hover {
+		border-color: var(--line-strong);
+	}
 	/* Only what the shared parts leave open: the page's rhythm, and the few
 	   things that are this page's own. */
 	.page {
