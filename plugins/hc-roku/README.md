@@ -27,7 +27,8 @@ hc-roku carries its own screens; the app shows them in place of its generic
 ones. The channel icons need homeCore 0.1.92 and the app after 0.1.27 — before
 those, the screens show each channel's name on a coloured tile.
 
-- **The plugin page** (Settings › Plugins › Roku): how many Rokus answer, "Look
+- **The plugin page** (Settings › Plugins › Roku): each Roku drawn as its
+  screen with what is on and how far through; how many Rokus answer, "Look
   for Rokus now" and Settings; a card per Roku with what it is showing, its five
   most-used channels to open with one tap, its room, model, address and
   network, Roku OS, whether phone control is allowed, its channel and input

@@ -124,8 +124,9 @@ node is poor.
 ## Its screens
 
 `ui/` (Svelte 5 custom elements, built to `ui/dist`, served with
-`with_ui_dir`): `hc-zwave-page` (plugin.page: status, devices, controller,
-rebuild routes, backup, add/remove sheets), `hc-zwave-panel` (device.panel:
+`with_ui_dir`): `hc-zwave-page` (plugin.page: a live map of each device's route to the
+controller, signal, batteries and hops as drawn tiles, the controller with its
+traffic and radio noise, rebuild routes, backup, add/remove sheets), `hc-zwave-panel` (device.panel:
 Health and Settings; a lock's Lock, Codes, History), `hc-zwave-lock-card`
 (device.card for locks), `hc-zwave-network` ("Z-Wave network" dashboard.card),
 `hc-zwave-step` (rule.step for locks).
@@ -148,3 +149,8 @@ homeCore's `plugin.zwave.toml` points at a zwave-js-server stand-in on
 127.0.0.1 — a nine-node house with an HTTP control port for lock events,
 faults, inclusion and exclusion. Like the other plugins' stand-ins, it is not
 kept in this repository.
+
+For the screens alone, `standin/zwjs.mjs` is a smaller stand-in with no
+dependencies (`node standin/zwjs.mjs`, on `ws://127.0.0.1:3055`): a controller
+and thirteen nodes with routes, signal and traffic that move, enough to draw
+Overview's route map.

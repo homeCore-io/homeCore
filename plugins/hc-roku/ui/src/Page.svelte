@@ -14,6 +14,7 @@
 		nowOf,
 		rokusOf
 	} from './lib/roku.js';
+	import Screen from './lib/Screen.svelte';
 
 	let { host: hc } = $props();
 	const me = $host();
@@ -42,6 +43,14 @@
 			tick = Date.now();
 			void readStatus();
 		}, 15000);
+		return () => clearInterval(t);
+	});
+	// The clock a playing channel's bar is drawn from; it only runs while something plays.
+	let clockNow = $state(Date.now());
+	const anyPlaying = $derived(rokus.some((d) => nowOf(d).playing));
+	$effect(() => {
+		if (!anyPlaying) return;
+		const t = setInterval(() => (clockNow = Date.now()), 5000);
 		return () => clearInterval(t);
 	});
 	const about = (d) => status?.rokus?.find((x) => x.hc_id === d.device_id) ?? null;
@@ -96,6 +105,19 @@
 </script>
 
 <div class="page">
+	{#if rokus.length}
+		<section class="hc-panel">
+			<div class="hc-panel-head">
+				<h2>On the screens</h2>
+				<span class="hc-small">{on.length ? `${on.length} of ${rokus.length} on` : 'All off'}{playing.length ? ` · ${playing.length} playing` : ''}</span>
+			</div>
+			<div class="hc-panel-body wall">
+				{#each rokus as d (d.device_id)}
+					<Screen {hc} device={d} label={label(d)} room={d.room ?? ''} now={clockNow} onopen={(x) => hc.ui.openDevice(x.device_id)} />
+				{/each}
+			</div>
+		</section>
+	{/if}
 
 	<section class="hc-stats" aria-label="Roku at a glance">
 		{#each stats as t (t.label)}
@@ -181,6 +203,11 @@
 	}
 	.tip {
 		margin: 0;
+	}
+	.wall {
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(min(100%, 210px), 1fr));
+		gap: var(--space-3);
 	}
 	.hc-notice-text .hc-small {
 		display: block;

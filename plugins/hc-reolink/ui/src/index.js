@@ -785,6 +785,11 @@ const STATUS_AGAIN_MS = 30000;
 const SAW_AGAIN_MS = 60000;
 /** The detections Overview lists, newest first. */
 const SAW_SHOWN = 12;
+/** How far back Overview's timeline goes, and the most rows read per camera and kind. */
+const SAW_SPAN_MS = 24 * 3600_000;
+const SAW_ROWS = 300;
+/** Each kind of sighting's color on the timeline: the telling ones stand out, plain motion stays quiet. */
+const KIND_TONE = { Person: 'k-person', Vehicle: 'k-vehicle', Animal: 'k-animal', Package: 'k-package', Motion: 'k-motion' };
 
 /**
  * Overview, inside the frame the app draws (title, state, tabs): what needs a
@@ -866,7 +871,7 @@ class CamerasPage extends PluginTab {
 				if (k in d.attributes)
 					asks.push(
 						h.devices
-							.history(d.device_id, k, { limit: SAW_SHOWN })
+							.history(d.device_id, k, { from: new Date(Date.now() - SAW_SPAN_MS).toISOString(), limit: SAW_ROWS })
 							.catch((e) => ({ ok: false, error: String(e?.message ?? e) }))
 							.then((r) => ({ r, id: d.device_id, what }))
 					);
@@ -880,8 +885,8 @@ class CamerasPage extends PluginTab {
 			this.saw = out
 				.filter((x) => x.r.ok)
 				.flatMap((x) => x.r.data.filter((p) => p.value === true).map((p) => ({ id: x.id, what: x.what, at: p.at })))
-				.sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
-				.slice(0, SAW_SHOWN);
+				.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+			this.sawAt = Date.now();
 		}
 		this.draw();
 	}
@@ -897,16 +902,53 @@ class CamerasPage extends PluginTab {
 			this.shadowRoot.innerHTML = `<style>${STYLE}${PAGE_STYLE}
 					.when { flex: none; font-size: var(--text-small); color: var(--ink-muted); }
 					.pad { padding: var(--space-4); }
+					.wall { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr)); gap: var(--space-3); padding: var(--space-4); }
+					.cam { all: unset; box-sizing: border-box; position: relative; display: block; aspect-ratio: 16 / 9; border-radius: var(--r-l); overflow: hidden; cursor: pointer; background: var(--bg); border: 1px solid var(--line); }
+					.cam:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+					.cam:hover { border-color: var(--line-strong); }
+					.cam img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+					.cam .none { position: absolute; inset: 0; display: grid; place-items: center; color: var(--ink-muted); }
+					.cam.quiet img { filter: grayscale(1) brightness(0.55); }
+					.cam.seeing { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
+					/* style-guard: ok text over a photograph needs its own dark wash, whatever the look */
+					.cam .foot { position: absolute; left: 0; right: 0; bottom: 0; display: flex; align-items: flex-end; justify-content: space-between; gap: var(--space-2); padding: var(--space-4) var(--space-3) var(--space-2); background: linear-gradient(transparent, rgba(0, 0, 0, 0.78)); color: #fff; }
+					.cam .nm { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+					.cam .sub { display: block; font-size: var(--text-small); font-weight: 400; opacity: 0.85; }
+					.cam .badge { flex: none; font-size: var(--text-small); font-weight: 600; padding: 2px var(--space-2); border-radius: var(--r-pill); background: var(--accent); color: var(--bg); }
+					.cam .badge.off { background: var(--state-bad); color: #fff; }
+					.cam .dot { position: absolute; top: var(--space-2); right: var(--space-2); display: inline-flex; align-items: center; gap: var(--space-1); font-size: var(--text-small); padding: 2px var(--space-2); border-radius: var(--r-pill); background: rgba(0, 0, 0, 0.55); color: #fff; }
+					.cam .dot i { width: 7px; height: 7px; border-radius: var(--r-pill); background: var(--state-good); }
+					.cam .dot.stills i { background: var(--ink-muted); }
+					.cam .lamp { position: absolute; top: var(--space-2); left: var(--space-2); font-size: var(--text-small); padding: 2px var(--space-2); border-radius: var(--r-pill); background: var(--state-on, var(--accent)); color: var(--bg); font-weight: 600; }
+					.day { padding: var(--space-4); display: flex; flex-direction: column; gap: var(--space-2); border-bottom: 1px solid var(--line); }
+					.day .row { display: grid; grid-template-columns: minmax(80px, 150px) 1fr; align-items: center; gap: var(--space-3); }
+					.day .who { all: unset; cursor: pointer; font-size: var(--text-small); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+					.day .who:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--r-s); }
+					.day .track { position: relative; height: 22px; border-radius: var(--r-s); background: var(--surface-2); overflow: hidden; }
+					.day .track i { position: absolute; top: 3px; bottom: 3px; width: 3px; margin-left: -1px; border-radius: var(--r-pill); }
+					.day .track .tick { top: 0; bottom: 0; width: 1px; margin: 0; background: var(--line); border-radius: 0; }
+					.day .hours { display: grid; grid-template-columns: minmax(80px, 150px) 1fr; gap: var(--space-3); font-size: var(--text-small); color: var(--ink-muted); }
+					.day .hours span { display: flex; justify-content: space-between; }
+					.k-person { background: var(--accent); }
+					.k-vehicle { background: var(--state-media); }
+					.k-animal { background: var(--state-good); }
+					.k-package { background: var(--state-bad); }
+					.k-motion { background: var(--ink-muted); opacity: 0.6; }
+					.legend { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-3); font-size: var(--text-small); color: var(--ink-muted); }
+					.legend span { display: inline-flex; align-items: center; gap: var(--space-1); }
+					.legend i { width: 10px; height: 10px; border-radius: var(--r-pill); }
+					.kind { display: inline-block; width: 8px; height: 8px; border-radius: var(--r-pill); margin-right: var(--space-2); }
 				</style>
 				<div class="page">
 					<section class="hc-stats" aria-label="The cameras at a glance"></section>
 					<div class="notices"></div>
 					<section class="hc-panel">
-						<div class="hc-panel-head"><div><h2>Live video</h2><p class="hc-small video-sub"></p></div><span class="hc-state video-state"></span></div>
+						<div class="hc-panel-head"><div><h2>Cameras</h2><p class="hc-small video-sub"></p></div><span class="hc-state video-state"></span></div>
 						<div class="video-body"></div>
 					</section>
 					<section class="hc-panel">
-						<div class="hc-panel-head"><h2>Recent detections</h2><span class="hc-small">Newest first, from each camera’s history</span></div>
+						<div class="hc-panel-head"><h2>What the cameras saw</h2><span class="hc-small">The last 24 hours, from each camera’s history</span></div>
+						<div class="day-body"></div>
 						<div class="saw-body"></div>
 					</section>
 					<section class="hc-panel addresses" hidden>
@@ -932,6 +974,16 @@ class CamerasPage extends PluginTab {
 			});
 		}
 		const $ = (s) => this.shadowRoot.querySelector(s);
+		// A section is written only when what it says has changed: this runs on
+		// every change to any device, and writing the same pictures again would
+		// fetch and flash them each time.
+		const put = (sel, html) => {
+			const el = $(sel);
+			if (el.__said !== html) {
+				el.__said = html;
+				el.innerHTML = html;
+			}
+		};
 
 		// A camera started or stopped answering (or the page just opened):
 		// ask the plugin about its addresses.
@@ -967,16 +1019,16 @@ class CamerasPage extends PluginTab {
 				false
 			]
 		];
-		$('.hc-stats').innerHTML = stats
+		put('.hc-stats', stats
 			.map(([l, v, detail, bad, show]) => {
 				const inside = `<span class="hc-eyebrow">${l}</span><span class="hc-stat-value">${this.esc(v)}</span><span class="hc-small">${this.esc(detail)}</span>`;
 				return show === undefined ? `<div class="hc-stat ${bad ? 'bad' : ''}">${inside}</div>` : `<button type="button" class="hc-stat ${bad ? 'bad' : ''}" data-go="${show}">${inside}</button>`;
 			})
-			.join('');
+			.join(''));
 
 		const note = (tone, text, small, button) =>
 			`<div class="hc-notice ${tone}"${tone === 'bad' ? ' role="alert"' : ''}><span class="hc-notice-text">${this.esc(text)}${small ? `<span class="hc-small">${this.esc(small)}</span>` : ''}</span>${button ?? ''}</div>`;
-		$('.notices').innerHTML =
+		put('.notices',
 			(this.error ? note('bad', this.error) : '') +
 			(this.hostsError ? note('bad', `The plugin didn’t answer “status”: ${this.hostsError}`, 'Trying again every 30 seconds.') : '') +
 			sounding.map((x) => note('bad', `${label(x)} is sounding.`, '', `<button class="hc-btn small danger" data-stop="${this.esc(x.device_id)}">Stop the siren</button>`)).join('') +
@@ -1000,47 +1052,79 @@ class CamerasPage extends PluginTab {
 						'No cameras yet',
 						admin ? 'Add one with its address and password in Settings.' : 'Someone who can change plugins adds them in Settings.',
 						admin ? '<button class="hc-btn small go" data-go="settings">Add a camera</button>' : ''
-					));
+					)));
 
 		// ---- live video: go2rtc, and which cameras have it ----
 		const vs = $('.video-state');
 		vs.className = `hc-state video-state ${cams.length === 0 || !withVideo.length ? 'off' : withVideo.length === cams.length ? 'good' : 'on'}`;
 		vs.textContent = cams.length === 0 ? 'No cameras' : !withVideo.length ? 'Not set up' : withVideo.length === cams.length ? 'Ready' : `${withVideo.length} of ${cams.length}`;
 		$('.video-sub').textContent = !cams.length
-			? 'Through go2rtc, once a camera is added'
+			? 'Their pictures show here once one is added'
 			: withVideo.length
-				? `Through go2rtc, played from this app · up to ${LIVE_AT_ONCE} play at once on a screen, the rest show their newest still`
-				: 'go2rtc is not set up, so the cameras show their newest still';
-		// A summary, not a list: each camera is on the Devices tab.
-		const names = (list) => list.map((d) => label(d)).join(', ');
-		const answering = cams.filter((d) => d.available !== false);
-		const stillsOnly = answering.filter((d) => !d.attributes.stream);
-		const facts = [
-			['Live video', withVideo.length ? names(withVideo) : 'No camera'],
-			stillsOnly.length && ['Stills only', names(stillsOnly)],
-			answering.length < cams.length && ['Not answering', names(cams.filter((d) => d.available === false))]
-		].filter(Boolean);
-		$('.video-body').innerHTML = cams.length
-			? `<dl class="hc-kv">${facts.map(([k, v]) => `<dt>${k}</dt><dd>${this.esc(v)}</dd>`).join('')}</dl>${!withVideo.length && admin ? '<div class="hc-toolbar pad"><span class="hc-small grow">Set go2rtc’s address under Live video in Settings.</span><button class="hc-btn small" data-go="settings">Open Settings</button></div>' : ''}`
-			: `<div class="hc-empty"><span>Once a camera is added, this says which have live video.</span></div>`;
+				? `Each camera’s newest still · ${withVideo.length === cams.length ? 'all have' : `${withVideo.length} of ${cams.length} have`} live video through go2rtc, on their own pages and the Devices tab`
+				: 'Each camera’s newest still · go2rtc is not set up, so there is no live video';
+		// The wall: each camera's newest still, and what it is doing now. Stills,
+		// not video: the page is a glance, and a recorder allows few streams.
+		const tile = (d) => {
+			const a = d.attributes;
+			const off = d.available === false;
+			const sees = off ? [] : seeing(a);
+			const src = a.snapshot && h.fileUrl ? h.fileUrl(a.snapshot) : '';
+			const lamp = this.partOf(d, 'spotlight')?.attributes.on === true;
+			const sub = off ? 'Not answering' : sees.length ? `Seeing: ${sees.join(', ').toLowerCase()}` : a.snapshot_at ? `Still from ${when(a.snapshot_at)}` : 'No still yet';
+			return `<button class="cam ${off ? 'quiet' : ''} ${sees.length ? 'seeing' : ''}" data-open="${this.esc(d.device_id)}" aria-label="${this.esc(`${label(d)}: ${sub}`)}">
+				${src ? `<img src="${this.esc(src)}" alt="" loading="lazy" onerror="this.nextElementSibling.hidden = false; this.remove()" />` : ''}
+				<span class="none" ${src ? 'hidden' : ''}><svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h11l4-2v12l-4-2H3z"/><circle cx="8.5" cy="12" r="2.2"/></svg></span>
+				${lamp ? '<span class="lamp">Spotlight on</span>' : ''}
+				<span class="dot ${a.stream ? '' : 'stills'}"><i></i>${a.stream ? 'Live video' : 'Stills'}</span>
+				<span class="foot"><span class="nm">${this.esc(label(d))}<span class="sub">${this.esc(sub)}</span></span>${off ? '<span class="badge off">Offline</span>' : sees.length ? `<span class="badge">${this.esc(sees[0])}</span>` : ''}</span>
+			</button>`;
+		};
+		// Trouble and what is seeing something first, then by name.
+		const rank = (d) => (d.available === false ? 0 : seeing(d.attributes).length ? 1 : 2);
+		const walled = [...cams].sort((x, y) => rank(x) - rank(y) || label(x).localeCompare(label(y)));
+		put('.video-body', cams.length
+			? `<div class="wall">${walled.map(tile).join('')}</div>${!withVideo.length && admin ? '<div class="hc-toolbar pad"><span class="hc-small grow">Set go2rtc’s address in Settings for live video.</span><button class="hc-btn small" data-go="settings">Open Settings</button></div>' : ''}`
+			: `<div class="hc-empty"><span>Once a camera is added, its picture shows here.</span></div>`);
 
 		// ---- what the cameras saw ----
 		const byId = new Map(cams.map((d) => [d.device_id, d]));
 		const saw = (this.saw ?? []).filter((x) => byId.has(x.id));
-		$('.saw-body').innerHTML =
+		// The day, a row per camera: a mark at each sighting, colored by what it was.
+		const end = this.sawAt ?? Date.now();
+		const start = end - SAW_SPAN_MS;
+		const marks = (id) =>
+			saw
+				.filter((x) => x.id === id)
+				// Plain motion first, so a person or a vehicle is drawn over it.
+				.sort((x, y) => (x.what === 'Motion' ? 0 : 1) - (y.what === 'Motion' ? 0 : 1))
+				.map((x) => `<i class="${KIND_TONE[x.what] ?? 'k-motion'}" style="left:${(((Date.parse(x.at) - start) / SAW_SPAN_MS) * 100).toFixed(2)}%" title="${this.esc(`${x.what} · ${when(x.at)}`)}"></i>`)
+				.join('');
+		const ticks = [0.25, 0.5, 0.75].map((f) => `<i class="tick" style="left:${f * 100}%"></i>`).join('');
+		const hour = (ms) => new Date(ms).toLocaleTimeString(undefined, { hour: 'numeric' });
+		const kinds = [...new Set(saw.map((x) => x.what))];
+		put('.day-body', saw.length
+			? `<div class="day" role="img" aria-label="${this.esc(`${saw.length} sightings in the last 24 hours`)}">
+					${walled.filter((d) => saw.some((x) => x.id === d.device_id)).map((d) => `<div class="row"><button class="who" data-open="${this.esc(d.device_id)}">${this.esc(label(d))}</button><div class="track">${ticks}${marks(d.device_id)}</div></div>`).join('')}
+					<div class="hours"><span></span><span><b>${hour(start)}</b><b>${hour(start + SAW_SPAN_MS / 2)}</b><b>now</b></span></div>
+					<div class="legend">${DETECTS.filter(([, w]) => kinds.includes(w)).map(([, w]) => `<span><i class="${KIND_TONE[w]}"></i>${w}</span>`).join('')}</div>
+				</div>`
+			: '');
+		put('.saw-body',
 			(this.sawError ? `<div class="pad">${note('bad', this.sawError)}</div>` : '') +
 			(saw.length
 				? `<ul class="hc-list">${saw
-						.map((x) => `<li class="hc-item"><span class="hc-item-body"><button class="link" data-open="${this.esc(x.id)}">${this.esc(label(byId.get(x.id)))}</button><span class="hc-small">${this.esc(x.what)}</span></span><span class="when">${this.esc(when(x.at))}</span></li>`)
+						.slice(0, SAW_SHOWN)
+						.map((x) => `<li class="hc-item"><span class="hc-item-body"><button class="link" data-open="${this.esc(x.id)}">${this.esc(label(byId.get(x.id)))}</button><span class="hc-small"><i class="kind ${KIND_TONE[x.what] ?? 'k-motion'}"></i>${this.esc(x.what)}</span></span><span class="when">${this.esc(when(x.at))}</span></li>`)
 						.join('')}</ul>`
 				: this.sawError
 					? ''
-					: `<div class="hc-empty"><span>${!cams.length ? 'What the cameras see is listed here.' : this.saw === undefined ? 'Reading the cameras’ history' : seeingNow.length ? `Nothing in the history yet. ${seeingNow.map(label).join(', ')} ${seeingNow.length === 1 ? 'sees' : 'see'} something now.` : 'Nothing in the history yet, and every camera is quiet now.'}</span></div>`);
+					: `<div class="hc-empty"><span>${!cams.length ? 'What the cameras see is listed here.' : this.saw === undefined ? 'Reading the cameras’ history' : seeingNow.length ? `Nothing in the history yet. ${seeingNow.map(label).join(', ')} ${seeingNow.length === 1 ? 'sees' : 'see'} something now.` : 'Nothing in the history yet, and every camera is quiet now.'}</span></div>`));
 
 		// ---- the addresses the plugin signs in to ----
 		const hosts = Object.entries(this.hosts ?? {}).sort(([a], [b]) => a.localeCompare(b));
 		$('.addresses').hidden = !hosts.length;
-		$('.hosts-body').innerHTML = `<ul class="hc-list">${hosts
+		put('.hosts-body', `<ul class="hc-list">${hosts
 			.map(([id, v]) => {
 				const n = Array.isArray(v?.cameras) ? v.cameras.length : typeof v?.watching === 'number' ? v.watching : undefined;
 				const line = v?.ok
@@ -1048,7 +1132,7 @@ class CamerasPage extends PluginTab {
 					: v?.why || 'No reason given';
 				return `<li class="hc-item"><span class="hc-item-body">${this.esc(id)}<span class="hc-small">${this.esc(line)}</span></span><span class="hc-state ${v?.ok ? 'good' : 'bad'}">${v?.ok ? 'Answering' : 'Not answering'}</span></li>`;
 			})
-			.join('')}</ul>`;
+			.join('')}</ul>`);
 	}
 }
 

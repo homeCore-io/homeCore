@@ -103,7 +103,8 @@ The names are homeCore's shared device vocabulary (`hc_types::device_vocabulary`
 
 Built from `ui/` (`npm ci && npm run build` → `ui/dist`), served by the plugin:
 
-- **Plugin page** — the bridge connection (Reconnect for admins); *Lights and
+- **Plugin page** — the Smart Bridge drawn with its connection (Reconnect for
+  admins); every light and load drawn room by room as it is now; *Lights and
   plugs* with what each works as (its kind in Settings) and "dims — set it to
   Dimmer in Settings?" on a switch the bridge reports at a part level; each
   Pico's buttons and the automations they start; the bridge's scenes with Run

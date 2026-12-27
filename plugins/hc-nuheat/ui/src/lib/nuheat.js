@@ -13,7 +13,12 @@ export function adopt(el, hc) {
 export async function readStatus(hc) {
 	const r = await hc.query('status', {});
 	if (!r.ok) return { ok: false, error: r.error || 'it gave no reason' };
-	return { ok: true, status: r.data.result ?? r.data };
+	if (r.data?.status === 'error') return { ok: false, error: r.data.error || 'it gave no reason' };
+	const status = r.data?.result ?? r.data;
+	// Anything else that came back (an older plugin, a stand-in) is not a status:
+	// said so, instead of read as "not signed in".
+	if (typeof status?.linked !== 'boolean') return { ok: false, error: 'what came back was not its status (it does not say whether it is signed in)' };
+	return { ok: true, status: { ...status, thermostats: Array.isArray(status.thermostats) ? status.thermostats : [] } };
 }
 
 export const show = (hc, v) => (hc?.units ? hc.units.show(v, '°C').text : `${Math.round(v * 10) / 10}°C`);
@@ -32,6 +37,21 @@ export function doing(t, d) {
 	if (a.hvac_mode === 'off') return ['off', 'Off'];
 	if (a.hvac_action === 'idle') return ['off', 'Idle'];
 	return ['off', MODES[a.hvac_mode] ?? 'Idle'];
+}
+/**
+ * Whether it follows its schedule or holds, in words: `time` turns a moment
+ * (ms) into the clock time the person reads.
+ */
+export function scheduleOf(d, time) {
+	const a = d?.attributes ?? {};
+	if (a.hvac_mode === 'off') return '';
+	if (a.schedule_mode === 'auto') return 'Following its schedule';
+	if (a.schedule_mode === 'permanent_hold') return 'Holding until someone changes it';
+	if (a.schedule_mode === 'hold') {
+		const until = Date.parse(a.hold_until ?? '');
+		return Number.isFinite(until) ? `Holding until ${time(until)}` : 'Holding until its next scheduled change';
+	}
+	return '';
 }
 /** What needs a look on one thermostat: homeCore's alert on it, else the fault NuHeat reports. */
 export const noteOf = (alerts, t) => alerts.find((a) => a.device_id === t.device_id)?.reason ?? t.fault ?? '';

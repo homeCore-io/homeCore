@@ -21,6 +21,9 @@
 		start,
 		cancel
 	} from './lib/zwave.js';
+	import RouteMap from './lib/RouteMap.svelte';
+	import Stick from './lib/Stick.svelte';
+	import { hopCounts, rssiShare } from './lib/routes.js';
 
 	let { host: hc } = $props();
 	const me = $host();
@@ -35,9 +38,28 @@
 
 	let status = $state(null);
 	let statusError = $state('');
+	// A dot travels a device's route when it has just been heard or told something.
+	let pulses = $state([]);
+	let counts = new Map();
+	let pulseKey = 0;
+	function heard(nodes) {
+		const next = new Map();
+		const fresh = [];
+		for (const n of nodes) {
+			if (n.is_controller) continue;
+			const now = { sent: n.statistics?.sent ?? 0, received: n.statistics?.received ?? 0 };
+			const was = counts.get(n.node_id);
+			if (was && now.received > was.received) fresh.push({ key: ++pulseKey, id: n.node_id, back: true });
+			else if (was && now.sent > was.sent) fresh.push({ key: ++pulseKey, id: n.node_id, back: false });
+			next.set(n.node_id, now);
+		}
+		counts = next;
+		if (fresh.length) pulses = fresh.slice(0, 8);
+	}
 	async function readStatus() {
 		const r = await hc.query('status');
 		if (r.ok && r.data?.status !== 'error') {
+			heard(r.data.nodes ?? []);
 			status = r.data;
 			statusError = '';
 		} else statusError = failed(r);
@@ -45,7 +67,7 @@
 	$effect(() => {
 		if (!hc) return;
 		void readStatus();
-		const t = setInterval(() => void readStatus(), 10000);
+		const t = setInterval(() => void readStatus(), 5000);
 		return () => clearInterval(t);
 	});
 
@@ -108,48 +130,42 @@
 	const poor = $derived(rows.filter((r) => r.node.signal === 'poor'));
 	const fair = $derived(rows.filter((r) => r.node.signal === 'fair'));
 	const unmeasured = $derived(rows.filter((r) => !['good', 'fair', 'poor'].includes(r.node.signal)).length);
-	const stats = $derived.by(() => {
-		const conn = status?.connection ?? {};
-		const sleeping = asleep.length ? ` · ${asleep.length} asleep` : '';
-		return [
-			{
-				label: 'Devices',
-				show: dead.length ? 'dead' : '',
-				value: status ? String(rows.length) : 'Asking',
-				detail: !status ? 'Asking Z-Wave JS…' : dead.length ? `${dead.length} not answering${sleeping}` : rows.length ? `All answering${sleeping}` : 'None in the network yet',
-				bad: dead.length > 0
-			},
-			{
-				label: 'Signal',
-				show: poor.length || fair.length ? 'signal' : undefined,
-				value: poor.length ? `${poor.length} poor` : fair.length ? `${fair.length} fair` : rows.length && unmeasured < rows.length ? 'Good' : 'Not measured',
-				detail: poor.length
-					? `${fair.length ? `${fair.length} fair · ` : ''}rebuilding routes may help`
-					: fair.length
-						? 'Rebuilding routes may help'
-						: unmeasured
-							? `${unmeasured} not measured yet`
-							: rows.length
-								? 'Every device has a good signal'
-								: '',
-				bad: poor.length > 0,
-				// Advice, not the fault: the count above is what is wrong.
-				calm: true
-			},
-			{ label: 'Controller', value: c.model || 'Not known', detail: c.location ? `In ${c.location}` : (c.rf_region ?? ''), bad: false },
-			{
-				label: 'Z-Wave JS',
-				value: !status ? 'Asking' : connected ? 'Connected' : 'Not answering',
-				detail: connected ? (conn.server_version ? `Version ${conn.server_version}` : '') : (conn.last_error ?? ''),
-				bad: !!status && !connected
-			}
-		];
+	// ---- the figures drawn ----
+	const hops = $derived(hopCounts(status?.nodes ?? []));
+	const hopTotal = $derived(Math.max(1, hops[0] + hops[1] + hops[2]));
+	// Each device's signal strength, weakest first, as a bar.
+	const strengths = $derived(
+		rows
+			.map((r) => ({ id: r.node.device_id, name: nameOf(r), share: r.node.status === 'dead' ? 0.04 : rssiShare(r.node.statistics?.rssi), rssi: r.node.statistics?.rssi, tone: r.node.status === 'dead' || r.node.signal === 'poor' ? 'bad' : r.node.signal === 'fair' ? 'warn' : 'good' }))
+			.filter((x) => x.share !== null)
+			.sort((a, b) => a.share - b.share)
+	);
+	const batteries = $derived(rows.filter((r) => typeof r.node.battery_pct === 'number').sort((a, b) => a.node.battery_pct - b.node.battery_pct));
+	const lowCount = $derived(batteries.filter((r) => r.node.battery_pct <= 20).length);
+	const mains = $derived(rows.filter((r) => r.node.power === 'mains').length);
+	const open = (node) => (node.device_id ? hc.ui.openDevice(node.device_id) : hc.ui.navigate(devicesHref(hc)));
+	const mapName = (node) => {
+		const dev = devices.find((x) => x.device_id === node.device_id);
+		return dev ? label(dev) : node.name || `Node ${node.node_id}`;
+	};
+	// The stick's own traffic, and how quiet the air is around it.
+	const traffic = $derived.by(() => {
+		const t = c.statistics;
+		if (!t || typeof t.messagesTX !== 'number') return null;
+		const sent = t.messagesTX;
+		const lost = (t.messagesDroppedTX ?? 0) + (t.timeoutACK ?? 0) + (t.timeoutResponse ?? 0) + (t.timeoutCallback ?? 0) + (t.NAK ?? 0);
+		return { sent, received: t.messagesRX ?? 0, lostPct: sent ? (lost / sent) * 100 : 0 };
 	});
+	const noise = $derived(
+		Object.entries(c.statistics?.backgroundRSSI ?? {})
+			.filter(([k, v]) => k.startsWith('channel') && typeof v?.average === 'number')
+			.map(([k, v]) => ({ n: Number(k.slice(7)) + 1, dbm: v.average, share: Math.max(0.04, Math.min(1, (v.average + 110) / 50)), tone: v.average >= -75 ? 'bad' : v.average >= -88 ? 'warn' : 'good' }))
+	);
+	const count = (v) => (v >= 10000 ? `${(v / 1000).toFixed(1)}k` : String(v));
 
 	// The controller's facts; one with nothing known is left out.
 	const facts = $derived(
 		[
-			['Stick', [c.model, c.location].filter(Boolean).join(' · '), false],
 			['Home ID', c.home_id ?? '', true],
 			['Region', c.rf_region ?? '', false],
 			['Firmware', [c.firmware_version, c.sdk_version ? `SDK ${c.sdk_version}` : ''].filter(Boolean).join(' · '), false],
@@ -159,34 +175,79 @@
 </script>
 
 <div class="page">
-	<section class="hc-stats" aria-label="Z-Wave at a glance">
-		{#each stats as t (t.label)}
-			{#if t.show !== undefined}
-				<button type="button" class="hc-stat" class:bad={t.bad} onclick={() => hc.ui.navigate(devicesHref(hc, t.show))}>
-					<span class="hc-eyebrow">{t.label}</span>
-					<span class="hc-stat-value">{t.value}</span>
-					{#if t.detail}<span class="hc-small" class:calm={t.calm}>{t.detail}</span>{/if}
-				</button>
+	<section class={['hc-panel', 'hero', { off: status && !connected }]}>
+		<div class="lead">
+			<span class="livetag"><i class={{ on: connected }}></i>{!status ? 'ASKING' : connected ? 'LIVE' : 'NOT CONNECTED'}</span>
+			{#if !status}
+				<h2 class="big">Asking Z-Wave JS</h2>
+			{:else if !connected}
+				<h2 class="big">Z-Wave JS is not answering</h2>
+				<p class="hc-small">{status.connection?.last_error ?? 'Every Z-Wave device is offline until it is back.'}</p>
+			{:else if rows.length}
+				<h2 class="big"><b class={{ bad: dead.length > 0 }}>{answering} of {rows.length}</b> devices answering</h2>
+				<p class="hc-small">{dead.length ? `${listWords(dead.map(nameOf))} ${dead.length === 1 ? 'is' : 'are'} not.` : 'Everything is in reach.'}{asleep.length ? ` ${asleep.length} asleep to save their batteries.` : ''}</p>
 			{:else}
-				<div class="hc-stat" class:bad={t.bad}>
-					<span class="hc-eyebrow">{t.label}</span>
-					<span class="hc-stat-value">{t.value}</span>
-					{#if t.detail}<span class="hc-small" class:calm={t.calm}>{t.detail}</span>{/if}
-				</div>
+				<h2 class="big">No devices yet</h2>
+				<p class="hc-small">Add your first on the Devices tab.</p>
 			{/if}
-		{/each}
+			<div class="acts">
+				<button class="hc-btn go" onclick={() => hc.ui.navigate(devicesHref(hc))}>{rows.length ? 'All devices' : 'Add a device'}</button>
+				{#if dead.length}<button class="hc-btn" onclick={() => hc.ui.navigate(devicesHref(hc, 'dead'))}>Show what is not answering</button>{/if}
+			</div>
+			{#if rows.length}
+				<ul class="key" aria-label="What the map shows">
+					<li><i class="k disc"></i>Mains, repeats for others</li>
+					<li><i class="k ringk"></i>Battery</li>
+					<li><i class="k good"></i>Good</li>
+					<li><i class="k warn"></i>Fair</li>
+					<li><i class="k bad"></i>Poor or not answering</li>
+				</ul>
+			{/if}
+		</div>
+		{#if connected && rows.length}
+			<div class="mapbox"><RouteMap nodes={status.nodes} nameOf={mapName} {pulses} onopen={open} /></div>
+		{/if}
 	</section>
 
-	{#if statusError}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{statusError}</span></div>{/if}
-	{#if status && !connected}
-		<div class="hc-notice bad">
-			<span class="hc-notice-text"
-				>Every Z-Wave device is offline until Z-Wave JS answers<span class="hc-small"
-					>Commands are not kept for later: anything sent while it is away fails and says so. This page fills in again when it is back.</span
-				></span
-			>
-		</div>
+	{#if connected && rows.length}
+		<section class="four" aria-label="Z-Wave at a glance">
+			<button type="button" class="hc-stat" onclick={() => hc.ui.navigate(devicesHref(hc, dead.length ? 'dead' : ''))}>
+				<span class="hc-eyebrow">Devices</span>
+				<span class="hc-stat-value">{rows.length}{#if dead.length}<small class="badk">&nbsp;· {dead.length} not answering</small>{/if}</span>
+				<span class="split" aria-hidden="true"><i class="s-mains" style:flex={mains}></i><i class="s-batt" style:flex={rows.length - mains}></i></span>
+				<span class="hc-small">{mains} mains · {rows.length - mains} battery</span>
+			</button>
+			<button type="button" class="hc-stat" onclick={() => hc.ui.navigate(devicesHref(hc, 'signal'))}>
+				<span class="hc-eyebrow">Signal</span>
+				<span class="hc-stat-value">{poor.length ? `${poor.length} poor` : fair.length ? `${fair.length} fair` : strengths.length ? 'Good' : 'Not measured'}</span>
+				<span class="bars" role="img" aria-label="Each device's signal strength, weakest first">
+					{#each strengths as x (x.id)}<i class={x.tone} style:height="{Math.round(8 + x.share * 92)}%" title="{x.name}: {x.rssi ?? '?'} dBm"></i>{/each}
+				</span>
+				<span class="hc-small">{strengths.length ? 'each device, weakest first' : `${unmeasured} not measured yet`}</span>
+			</button>
+			<div class="hc-stat">
+				<span class="hc-eyebrow">Batteries</span>
+				{#if batteries.length}
+					<span class="hc-stat-value">{batteries.length - lowCount} fine{#if lowCount}<small class="badk">&nbsp;· {lowCount} low</small>{/if}</span>
+					<span class="cells" role="img" aria-label="Each battery, lowest first">
+						{#each batteries as r (r.node.device_id)}<i class={r.node.battery_pct <= 20 ? 'bad' : r.node.battery_pct <= 40 ? 'warn' : 'good'} title="{nameOf(r)}: {r.node.battery_pct}%"><b style:height="{Math.max(8, r.node.battery_pct)}%"></b></i>{/each}
+					</span>
+					<span class="hc-small">lowest is {nameOf(batteries[0])} at {batteries[0].node.battery_pct}%</span>
+				{:else}
+					<span class="hc-stat-value">None</span>
+					<span class="hc-small">No battery devices</span>
+				{/if}
+			</div>
+			<div class="hc-stat">
+				<span class="hc-eyebrow">Routes</span>
+				<span class="hc-stat-value">{hops[0]} direct</span>
+				<span class="split" aria-hidden="true"><i class="h0" style:flex={hops[0]}></i><i class="h1" style:flex={hops[1]}></i><i class="h2" style:flex={hops[2]}></i></span>
+				<span class="hc-small">{hops[1]} through one repeater · {hops[2]} through more{hopTotal < rows.length ? ` · ${rows.length - hopTotal} not known yet` : ''}</span>
+			</div>
+		</section>
 	{/if}
+
+	{#if statusError}<div class="hc-notice bad" role="alert"><span class="hc-notice-text">{statusError}</span></div>{/if}
 	{#each lows as r (r.node.device_id)}
 		<div class="hc-notice">
 			<span class="hc-notice-text"
@@ -226,6 +287,40 @@
 				<span class="hc-state tag {!status ? 'info' : connected ? 'good' : 'bad'}">{!status ? 'Asking' : connected ? 'Connected' : 'Not answering'}</span>
 			</div>
 			{#if facts.length}
+				<div class="stickrow">
+					<Stick state={connected ? 'good' : 'bad'} size={112} />
+					<div class="who">
+						<strong>{c.model || 'Z-Wave controller'}</strong>
+						{#if c.location}<span class="hc-small">In {c.location}</span>{/if}
+						<span class="chips">
+							{#if c.rf_region}<span class="hc-chip">{c.rf_region}</span>{/if}
+							{#if c.firmware_version}<span class="hc-chip">Firmware {c.firmware_version}</span>{/if}
+							{#if c.sdk_version}<span class="hc-chip">SDK {c.sdk_version}</span>{/if}
+						</span>
+					</div>
+				</div>
+				{#if traffic || noise.length}
+					<div class="health">
+						{#if traffic}
+							<div class="meter">
+								<span class="hc-eyebrow">Traffic</span>
+								<span class="mv">{count(traffic.sent)} sent · {count(traffic.received)} heard</span>
+								<span class="track"><i class={traffic.lostPct >= 5 ? 'bad' : traffic.lostPct >= 1 ? 'warn' : 'good'} style:width="{Math.max(2, 100 - traffic.lostPct * 10)}%"></i></span>
+								<span class="hc-small">{traffic.lostPct < 0.1 ? 'Nothing lost' : `${traffic.lostPct.toFixed(1)}% not delivered`}</span>
+							</div>
+						{/if}
+						{#if noise.length}
+							<div class="meter">
+								<span class="hc-eyebrow">Air around the stick</span>
+								<span class="mv">{noise.some((x) => x.tone === 'bad') ? 'Noisy' : noise.some((x) => x.tone === 'warn') ? 'Some noise' : 'Quiet'}</span>
+								<span class="noise" role="img" aria-label="Background noise on each channel">
+									{#each noise as x (x.n)}<i class={x.tone} style:height="{Math.round(x.share * 100)}%" title="Channel {x.n}: {x.dbm} dBm"></i>{/each}
+								</span>
+								<span class="hc-small">{noise.map((x) => `${x.dbm} dBm`).join(' · ')}{noise.some((x) => x.tone !== 'good') ? '. A USB extension cable moves the stick away from the noise.' : ''}</span>
+							</div>
+						{/if}
+					</div>
+				{/if}
 				<dl class="hc-kv">
 					{#each facts as [k, v, mono] (k)}
 						<dt>{k}</dt>
@@ -327,6 +422,246 @@
 	}
 	.hc-state {
 		white-space: normal;
+	}
+	.hero {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
+		gap: var(--space-4);
+		align-items: center;
+		padding: var(--space-4);
+		background: radial-gradient(120% 140% at 100% 0%, var(--tint), transparent 60%), var(--surface);
+	}
+	.hero.off {
+		grid-template-columns: 1fr;
+	}
+	.lead {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-3);
+		align-items: flex-start;
+		padding: var(--space-2);
+	}
+	.big {
+		margin: 0;
+		font-size: clamp(1.5rem, 1rem + 2vw, 2.3rem);
+		line-height: 1.15;
+	}
+	.big b {
+		color: var(--state-good-ink);
+	}
+	.big b.bad {
+		color: var(--state-bad-ink);
+	}
+	.lead p {
+		margin: 0;
+	}
+	.livetag {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-2);
+		font-size: var(--text-label);
+		font-weight: 600;
+		letter-spacing: 0.08em;
+		color: var(--ink-muted);
+	}
+	.livetag i {
+		width: 8px;
+		height: 8px;
+		border-radius: var(--r-pill);
+		background: var(--state-bad);
+	}
+	.livetag i.on {
+		background: var(--state-good);
+		animation: blink 2s ease-in-out infinite;
+	}
+	@keyframes blink {
+		50% {
+			opacity: 0.3;
+		}
+	}
+	.mapbox {
+		min-width: 0;
+		border: 1px solid var(--line);
+		border-radius: var(--r-l);
+		background: var(--bg);
+		padding: var(--space-2);
+	}
+	.key {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-2) var(--space-3);
+		font-size: var(--text-small);
+		color: var(--ink-muted);
+	}
+	.key li {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-1);
+	}
+	.k {
+		width: 10px;
+		height: 10px;
+		border-radius: var(--r-pill);
+		background: var(--ink-muted);
+	}
+	.k.ringk {
+		background: none;
+		border: 2.500px solid var(--ink-muted);
+	}
+	.k.good,
+	.bars .good,
+	.noise .good,
+	.track .good,
+	.cells .good b {
+		background: var(--state-good);
+	}
+	.k.warn,
+	.bars .warn,
+	.noise .warn,
+	.track .warn,
+	.cells .warn b {
+		background: var(--accent);
+	}
+	.k.bad,
+	.bars .bad,
+	.noise .bad,
+	.track .bad,
+	.cells .bad b {
+		background: var(--state-bad);
+	}
+	.four {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+		gap: var(--space-4);
+	}
+	.badk {
+		font-size: var(--text-small);
+		font-weight: 600;
+		color: var(--state-bad-ink);
+	}
+	.split {
+		display: flex;
+		gap: 2px;
+		height: 8px;
+		border-radius: var(--r-pill);
+		overflow: hidden;
+		background: var(--track-off);
+	}
+	.s-mains,
+	.h0 {
+		background: var(--state-good);
+	}
+	.s-batt,
+	.h1 {
+		background: var(--state-media);
+	}
+	.h2 {
+		background: var(--accent);
+	}
+	.bars,
+	.noise {
+		display: flex;
+		align-items: flex-end;
+		gap: 3px;
+		height: 44px;
+	}
+	.bars i,
+	.noise i {
+		flex: 1;
+		max-width: 18px;
+		border-radius: var(--r-s) var(--r-s) 0 0;
+	}
+	.cells {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-1);
+		height: 44px;
+		align-items: flex-end;
+	}
+	.cells i {
+		display: flex;
+		align-items: flex-end;
+		width: 14px;
+		height: 30px;
+		border: 1.500px solid var(--line-strong);
+		border-radius: var(--r-s);
+		padding: 1px;
+	}
+	.cells i.bad {
+		border-color: var(--state-bad);
+	}
+	.cells b {
+		width: 100%;
+		border-radius: 0;
+	}
+	.stickrow {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--space-4);
+		padding: var(--space-4);
+	}
+	.who {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-1);
+		flex: 1 1 160px;
+		min-width: 0;
+	}
+	.who strong {
+		font-size: 15px;
+	}
+	.chips {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-2);
+		margin-top: var(--space-2);
+	}
+	.hc-chip {
+		white-space: nowrap;
+	}
+	.health {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+		gap: var(--space-4);
+		padding: 0 var(--space-4) var(--space-4);
+	}
+	.meter {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-1);
+	}
+	.mv {
+		font-weight: 600;
+	}
+	.track {
+		height: 8px;
+		border-radius: var(--r-pill);
+		background: var(--track-off);
+		overflow: hidden;
+	}
+	.track i {
+		display: block;
+		height: 100%;
+	}
+	.noise {
+		height: 36px;
+	}
+	.noise i {
+		max-width: 40px;
+	}
+	@media (max-width: 860px) {
+		.hero {
+			grid-template-columns: 1fr;
+		}
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.livetag i.on {
+			animation: none;
+		}
 	}
 	.pair {
 		display: grid;

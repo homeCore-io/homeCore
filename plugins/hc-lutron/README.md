@@ -89,7 +89,7 @@ The plugin carries its own screens (`ui/`, Svelte custom elements built to
 
 | Slot | Element | What it is |
 |---|---|---|
-| `plugin.page` | `hc-lutron-page` | Whether the main repeater is connected and where; buttons nobody named yet; the scenes, grouped by the room they're in ("House" for none), lit as the repeater lights them, to run; the keypads drawn with their lights and last press; the Picos and visor receivers; a count of everything else with what is on now |
+| `plugin.page` | `hc-lutron-page` | The main repeater drawn, with whether it is connected and where; every light, switch, fan and shade drawn room by room as it is now; buttons nobody named yet; the scenes, grouped by the room they're in ("House" for none), lit as the repeater lights them, to run; the keypads drawn with their lights and last press; the Picos and visor receivers; a count of everything else with what is on now |
 | `device.panel` (keypad) | `hc-lutron-keypad` | The keypad as it is on the wall, lights live (flashing ones flash). Pick a button: press it, or set its light off/on/slow/fast. The last presses ("OH1 Toggle, held"), and the automations that start on that button |
 | `device.panel` (pico_remote) | `hc-lutron-pico` | Drawn from the buttons it reports (2-button On/Off, 5-button On/Raise/Favorite/Lower/Off), the last pressed lit; what each button starts; its last press. Sends nothing — a Pico takes no commands |
 | `device.panel` (vcrx) | `hc-lutron-vcrx` | Its buttons with their lights, to press; its contact inputs, Open or Closed and since when; its last press |
