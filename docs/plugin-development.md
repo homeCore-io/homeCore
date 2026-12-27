@@ -461,6 +461,7 @@ A plugin can carry web components that the web app puts in its place:
 | `plugin.tab` | a tab of its own on the same page, after Devices (needs `id` and `label`; several allowed) | `host` |
 | `plugin.settings` | the Settings tab of the same page, in place of the form made from its settings description | `host` |
 | `device.panel` | its devices' panel, in place of the generic controls | `host`, `deviceId` |
+| `device.section` | a section of its own on its devices' page, after the controls, readings and activity; nothing is replaced | `host`, `deviceId` |
 | `rule.step` | the automation editor's form for a step on its devices | `host`, `deviceIds`, `value` |
 | `device.card` | its devices' card on Home and the rooms | `host`, `deviceId`, `form` |
 | `dashboard.card` | a card of its own a household adds to a page | `host`, `form`, `config` |
@@ -709,6 +710,16 @@ of several kinds of device on one screen. `plugin.devices` and
 `<hc-list-tools>` need app 0.1.125 or later; an older app shows its own
 table on Devices, so until every house has the newer app the list is simply
 the app's.
+
+**A section on the device's page (`device.section`).** Use it for what only
+the plugin knows about a device and the app's controls do not cover: its
+radio and place in a mesh, its own options, upkeep (read again, remove).
+The app's controls, readings, chart and activity stay as they are, so do not
+draw the device's state or controls again; take `device.panel` only when the
+controls themselves must be yours. Like a panel it may name `device_types`.
+The page is a narrow column: one column, no wide tables. A section that
+fails to load shows nothing. Needs app 0.1.126 or later; an older app
+leaves it out.
 
 **Tabs of its own (`plugin.tab`) and its own settings (`plugin.settings`).**
 Most plugins need neither: Overview, Devices and the settings form cover

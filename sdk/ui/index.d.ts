@@ -10,7 +10,7 @@
  * - `host` — this object, on every element (all a `plugin.page`, a
  *   `plugin.devices`, a `plugin.tab` and a `plugin.settings` element are
  *   given);
- * - `deviceId` — on a `device.panel` element: the device being shown;
+ * - `deviceId` — on a `device.panel` or `device.section` element: the device being shown;
  * - `deviceIds` and `value` — on a `rule.step` element: the devices the step
  *   sets (one, or several at once) and what it sets the first to (its
  *   `state`). It answers with a `change` event whose `detail` is
@@ -522,7 +522,7 @@ export interface Thing {
 
 export interface PluginElement extends HTMLElement {
 	host: Host;
-	/** On a `device.panel` element. */
+	/** On a `device.panel` or `device.section` element. */
 	deviceId?: string;
 	/** On a `rule.step` element. */
 	deviceIds?: string[];
