@@ -45,7 +45,9 @@ asked every 30 seconds behind it. With `push = false`, they're asked every
 `poll_secs`.
 
 Its screens (`ui/`): a camera card and panel, and a "Cameras" dashboard card
-showing several cameras, live through the app's `/video` (go2rtc).
+showing several cameras, live through the app's `/video` (go2rtc). The plugin
+page's Overview is a wall of each camera's newest still and the last 24 hours
+of sightings as a row per camera.
 
 User docs: <https://homecore.io/docs/plugins/reolink>.
 
