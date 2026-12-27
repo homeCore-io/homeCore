@@ -123,7 +123,7 @@ use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
 pub use api_access::{ApiAccess, Caller};
-pub use hc_types::device::command_id;
+pub use hc_types::device::{command_fields, command_id, COMMAND_METADATA_KEYS};
 pub use hc_types::device_id::local_id;
 pub use not_answering::NotAnswering;
 pub use session::{command_of, Manifest, MqttDriver, Session};

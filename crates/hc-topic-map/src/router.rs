@@ -656,6 +656,24 @@ impl EcosystemRouter {
     ) -> Result<Vec<OutboundResult>> {
         let config = &entry.config;
 
+        // Core's own keys on a command (`_hc`, `correlation_id`) are for
+        // homeCore, not for a device that never heard of it: every mode below
+        // would pass them on as if they were settings.
+        let without_meta = serde_json::from_slice::<serde_json::Value>(raw_payload)
+            .ok()
+            .filter(|v| {
+                hc_types::device::COMMAND_METADATA_KEYS
+                    .iter()
+                    .any(|k| v.get(k).is_some())
+            })
+            .and_then(|v| {
+                serde_json::to_vec(&serde_json::Value::Object(
+                    hc_types::device::command_fields(&v),
+                ))
+                .ok()
+            });
+        let raw_payload = without_meta.as_deref().unwrap_or(raw_payload);
+
         // --- Standard single-target routing ---
 
         let target_topic = config
@@ -1135,6 +1153,21 @@ attribute = "on"
         assert_eq!(results[0].target_topic, "zigbee2mqtt/living_room_light/set");
         let body: Value = serde_json::from_slice(&results[0].payload).unwrap();
         assert_eq!(body["state"], "ON");
+    }
+
+    /// A device that never heard of homeCore is not sent homeCore's own keys.
+    #[test]
+    fn a_command_leaves_without_cores_own_keys() {
+        let router = make_router(Z2M_PROFILE);
+        let results = router
+            .route_outbound(
+                "homecore/devices/zigbee/living_room_light/cmd",
+                br#"{"on":true,"_hc":{"command_id":"c-1"},"correlation_id":"r-1"}"#,
+            )
+            .unwrap()
+            .unwrap();
+        let body: Value = serde_json::from_slice(&results[0].payload).unwrap();
+        assert_eq!(body, serde_json::json!({"state": "ON"}));
     }
 
     #[test]

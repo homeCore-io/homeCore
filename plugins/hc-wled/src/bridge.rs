@@ -441,16 +441,13 @@ async fn handle_command_until(
             match command::build(cmd, &strip) {
                 Some(b) => b,
                 None => {
-                    // `_hc` is homeCore's, not a word.
-                    let words: Vec<&str> = cmd
-                        .as_object()
-                        .map(|o| {
-                            o.keys()
-                                .map(String::as_str)
-                                .filter(|k| !k.starts_with('_'))
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    // homeCore's own keys are not words.
+                    let fields = plugin_sdk_rs::command_fields(cmd);
+                    let words: Vec<&str> = fields
+                        .keys()
+                        .map(String::as_str)
+                        .filter(|k| !k.starts_with('_'))
+                        .collect();
                     return Err(Refused(format!(
                         "nothing here is something a WLED takes: {}",
                         words.join(", ")
