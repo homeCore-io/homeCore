@@ -32,6 +32,10 @@ pub struct Desired {
     /// signed index.
     #[serde(default)]
     pub interpreter: Option<InterpreterRef>,
+    /// The engines it starts beside itself (Zigbee2MQTT for the Zigbee
+    /// plugin), in an interpreter's shape. Absent from cores before engines.
+    #[serde(default)]
+    pub engines: Vec<InterpreterRef>,
 }
 
 impl Desired {
@@ -40,14 +44,20 @@ impl Desired {
         self.package.as_deref().unwrap_or(&self.plugin_id)
     }
 
-    /// The directory this placement installs into: its version and its
-    /// interpreter. A change of either is a new install.
+    /// The directory this placement installs into: its version, its
+    /// interpreter and its engines. A change of any is a new install.
     pub fn install_key(&self) -> String {
+        let engines: Vec<(&str, &str)> = self
+            .engines
+            .iter()
+            .map(|e| (e.kind.as_str(), e.version.as_str()))
+            .collect();
         crate::install::install_key(
             &self.version,
             self.interpreter
                 .as_ref()
                 .map(|i| (i.kind.as_str(), i.version.as_str())),
+            &engines,
         )
     }
 }
@@ -202,6 +212,16 @@ impl CoreClient {
         );
         let what = format!("{} {}", interp.kind, interp.version);
         self.fetch_verified(&url, &what, &interp.sha256).await
+    }
+
+    /// Fetch an engine a placement names, verified the same way.
+    pub async fn engine(&self, engine: &InterpreterRef) -> Result<Vec<u8>> {
+        let url = format!(
+            "{}/api/v1/plugin-runtimes/{}/engines/{}/{}",
+            self.base_url, self.runtime_id, engine.kind, engine.version
+        );
+        let what = format!("{} {}", engine.kind, engine.version);
+        self.fetch_verified(&url, &what, &engine.sha256).await
     }
 
     async fn fetch_verified(

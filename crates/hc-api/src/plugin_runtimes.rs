@@ -177,11 +177,24 @@ impl BrokerLogins {
         let store =
             crate::managed_plugins::ManagedPluginStore::load(self.config_plugins_dir.clone());
         let records = store.records();
+        // A store that cannot be read gives its plugins no branch for now,
+        // which refuses their topics rather than opening anyone else's.
+        let placed = self.runtimes.all_placements().unwrap_or_else(|e| {
+            tracing::warn!(error = %e,
+                "Could not read which plugins are placed on runtimes ({e}); their own MQTT \
+                 topic branches are refused until the store reads again");
+            Vec::new()
+        });
         crate::topic_access::branch_owners(
             self.listed_topics
                 .iter()
                 .map(|(id, t)| (id.as_str(), t.as_slice()))
-                .chain(records.iter().map(|r| (r.id.as_str(), r.topics.as_slice()))),
+                .chain(records.iter().map(|r| (r.id.as_str(), r.topics.as_slice())))
+                .chain(
+                    placed
+                        .iter()
+                        .map(|p| (p.plugin_id.as_str(), p.topics.as_slice())),
+                ),
         )
     }
 

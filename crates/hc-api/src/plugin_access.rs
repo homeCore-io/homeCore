@@ -878,6 +878,8 @@ mod tests {
             config: String::new(),
             placed_at: Utc::now(),
             interpreter: None,
+            engines: Vec::new(),
+            topics: Vec::new(),
         })
         .unwrap();
         let g = grant_api_access(&store, "plugin.mcp", &["devices:read".into()], LOCAL, true)

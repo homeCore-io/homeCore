@@ -1369,6 +1369,10 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
             "/plugin-runtimes/{id}/interpreters/{kind}/{version}",
             get(plugin_runtime_handlers::get_placement_interpreter),
         )
+        .route(
+            "/plugin-runtimes/{id}/engines/{kind}/{version}",
+            get(plugin_runtime_handlers::get_placement_engine),
+        )
         // Webhooks are public — the path segment acts as the shared secret.
         // External services (cloud, IFTTT, etc.) POST here to fire rules.
         .route("/webhooks/{path}", post(handlers::receive_webhook));
@@ -1717,6 +1721,14 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
         .route(
             "/plugin-runtimes/{id}/interpreters/update",
             post(plugin_runtime_handlers::update_interpreter),
+        )
+        .route(
+            "/plugin-runtimes/engines",
+            get(plugin_runtime_handlers::list_engines),
+        )
+        .route(
+            "/plugin-runtimes/{id}/engines/update",
+            post(plugin_runtime_handlers::update_engine),
         )
         .route(
             "/plugin-runtimes/{id}",

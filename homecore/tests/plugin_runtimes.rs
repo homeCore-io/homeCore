@@ -393,6 +393,8 @@ async fn a_placed_plugins_config_is_cores_file_redacted_and_written_in_place() {
                 config: original.into(),
                 placed_at: chrono::Utc::now(),
                 interpreter: None,
+                engines: Vec::new(),
+                topics: Vec::new(),
             })
             .unwrap();
     })

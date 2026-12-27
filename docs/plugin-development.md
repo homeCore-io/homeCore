@@ -930,9 +930,25 @@ point — not the SDKs, which pass slots through.
   relies on something core only just started doing. A Python build refuses a
   value that isn't `X.Y.Z`.
 - **MQTT topics of its own**: `topics = ["espresense"]` in
-  `[package.metadata.homecore]` (Rust only, for now; see "Topics of its own"
-  in §4). Set `min_core` to 0.3.11 or later with it: an older homeCore
-  installs the package but never lets it use the branch.
+  `[package.metadata.homecore]` (Rust), or `"topics": ["zigbee2mqtt"]` under
+  `"homecore"` in `package.json` (Node); see "Topics of its own" in §4. Set
+  `min_core` to 0.3.11 or later with it (0.3.20 for a Node plugin): an older
+  homeCore installs the package but never lets it use the branch. homeCore
+  never opens a package that runs on a runtime, so for those the registry
+  entry carries the branches, and the release workflow sends them.
+- **An engine beside it** (plugins on a runtime): a program the plugin starts
+  itself that is too large, or too tied to one CPU, to ship inside it, such
+  as Zigbee2MQTT for the Zigbee plugin. Name it under `"homecore"` in
+  `package.json`: `"engines": { "zigbee2mqtt": "2" }` is any version of
+  series 2. The registry lists the builds (`engines` in its index, per CPU).
+  homeCore pins the newest of the series when the plugin is installed and
+  serves it to the runtime, which unpacks it once and starts the plugin with
+  `HC_ENGINE_ZIGBEE2MQTT` set to its folder (the program is in
+  `zigbee2mqtt/` inside). An engine changes version only when an admin says
+  so (`POST /plugin-runtimes/{id}/engines/update`), never with a plugin
+  update; the install before keeps its engine, as the way back. Without the
+  variable the plugin is on a runtime older than engines (homeCore 0.3.20):
+  say so in a notice rather than failing. Needs `min_core` 0.3.20.
 - **What is signed.** The registry's `index.json` is signed with ed25519, and
   homeCore checks that signature against `[registry] public_key`. Each entry
   pins its artifact by `sha256`, which homeCore checks after downloading.

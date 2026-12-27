@@ -11,11 +11,22 @@
 //! ├── config.toml   what core sent, verbatim
 //! ├── artifact.tar.zst  the package, for an interpreter update to reuse
 //! ├── .interpreter  the interpreter env/ was made from, when there is one
+//! ├── .engines      the engines it runs with, one `<kind>-<version>` a line
 //! └── .installed    written last, and only on success
 //! <data>/interpreters/python-3.13.18/
 //! ├── python/       the unpacked interpreter
 //! └── .installed
+//! <data>/engines/zigbee2mqtt-2.14.4/
+//! ├── zigbee2mqtt/  the unpacked engine, which the plugin starts itself
+//! └── .installed
 //! ```
+//!
+//! An engine is a program a plugin runs beside itself, too large or too tied
+//! to one CPU to ship inside it. The plugin is told where each is in
+//! `HC_ENGINE_<KIND>`. A plugin directory is named for its engines too
+//! (`0.1.0+node-24.22.3+zigbee2mqtt-2.14.4`, recorded in `.engines`), so an
+//! engine update is a new install beside the old one, and the old one, with
+//! its engine, is the way back.
 //!
 //! A directory is named for the plugin version and the interpreter together,
 //! because an environment belongs to the interpreter it was made from. An
@@ -63,6 +74,8 @@ pub struct Installed {
     pub pkg: PathBuf,
     /// The interpreter it was installed for, when there is one.
     pub interpreter: Option<PathBuf>,
+    /// Its engines, each as its kind and where it is unpacked.
+    pub engines: Vec<(String, PathBuf)>,
     pub entrypoint: String,
     pub config: PathBuf,
     /// The unpacked UI folder, when the package carries one.
@@ -88,11 +101,18 @@ impl Installed {
         vars
     }
 
-    /// The environment the plugin is started with: where its UI folder is.
+    /// The environment the plugin is started with: where its UI folder is,
+    /// and where each of its engines is (`HC_ENGINE_ZIGBEE2MQTT`).
     pub fn launch_env(&self) -> Vec<(String, String)> {
         self.ui_dir
             .iter()
             .map(|d| ("HC_PLUGIN_UI_DIR".to_string(), d.display().to_string()))
+            .chain(self.engines.iter().map(|(kind, dir)| {
+                (
+                    format!("HC_ENGINE_{}", kind.to_ascii_uppercase()),
+                    dir.display().to_string(),
+                )
+            }))
             .collect()
     }
 }
@@ -141,16 +161,57 @@ pub fn is_installed(root: &Path, plugin_id: &str, key: &str) -> bool {
 
 // ── Interpreters ─────────────────────────────────────────────────────────────
 
+/// One of the two stores of things plugins are installed with: each entry a
+/// `<kind>-<version>` directory, and each plugin install naming the entries
+/// it uses in a marker file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cache {
+    Interpreters,
+    Engines,
+}
+
+impl Cache {
+    fn folder(self) -> &'static str {
+        match self {
+            Cache::Interpreters => "interpreters",
+            Cache::Engines => "engines",
+        }
+    }
+    /// The file in a plugin's install directory that names what it uses.
+    fn marker(self) -> &'static str {
+        match self {
+            Cache::Interpreters => ".interpreter",
+            Cache::Engines => ".engines",
+        }
+    }
+    fn word(self) -> &'static str {
+        match self {
+            Cache::Interpreters => "interpreter",
+            Cache::Engines => "engine",
+        }
+    }
+}
+
+/// Where one cached interpreter or engine is unpacked.
+pub fn cached_dir(root: &Path, cache: Cache, kind: &str, version: &str) -> Result<PathBuf> {
+    check_path_component(&format!("{} kind", cache.word()), kind)?;
+    check_path_component(&format!("{} version", cache.word()), version)?;
+    Ok(root.join(cache.folder()).join(format!("{kind}-{version}")))
+}
+
+/// True when it finished unpacking.
+pub fn is_cached(root: &Path, cache: Cache, kind: &str, version: &str) -> bool {
+    cached_dir(root, cache, kind, version).is_ok_and(|d| d.join(".installed").exists())
+}
+
 /// Where one interpreter is unpacked.
 pub fn interpreter_dir(root: &Path, kind: &str, version: &str) -> Result<PathBuf> {
-    check_path_component("interpreter kind", kind)?;
-    check_path_component("interpreter version", version)?;
-    Ok(root.join("interpreters").join(format!("{kind}-{version}")))
+    cached_dir(root, Cache::Interpreters, kind, version)
 }
 
 /// True when this interpreter finished unpacking.
 pub fn is_interpreter_installed(root: &Path, kind: &str, version: &str) -> bool {
-    interpreter_dir(root, kind, version).is_ok_and(|d| d.join(".installed").exists())
+    is_cached(root, Cache::Interpreters, kind, version)
 }
 
 /// Unpack an interpreter archive, marking it installed last.
@@ -164,9 +225,21 @@ pub fn install_interpreter(
     version: &str,
     archive: &[u8],
 ) -> Result<PathBuf> {
-    let dir = interpreter_dir(root, kind, version)?;
+    install_cached(root, Cache::Interpreters, kind, version, archive)
+}
+
+/// Unpack an interpreter or engine archive into its store, marking it
+/// installed last.
+pub fn install_cached(
+    root: &Path,
+    cache: Cache,
+    kind: &str,
+    version: &str,
+    archive: &[u8],
+) -> Result<PathBuf> {
+    let dir = cached_dir(root, cache, kind, version)?;
     let scratch = root
-        .join("interpreters")
+        .join(cache.folder())
         .join(format!("{kind}-{version}.partial"));
     for stale in [&dir, &scratch] {
         if stale.exists() {
@@ -194,16 +267,22 @@ pub fn install_interpreter(
 /// directory of any plugin still records it, so a rollback target keeps its
 /// interpreter.
 pub fn prune_interpreters(root: &Path) -> Vec<String> {
+    prune_cached(root, Cache::Interpreters)
+}
+
+/// Remove the interpreters or engines no installed plugin directory names.
+/// A rollback target keeps its own, as it still names them.
+pub fn prune_cached(root: &Path, cache: Cache) -> Vec<String> {
     let mut in_use = std::collections::HashSet::new();
     for plugin in read_dirs(&root.join("plugins")) {
         for version in read_dirs(&plugin) {
-            if let Ok(name) = std::fs::read_to_string(version.join(".interpreter")) {
-                in_use.insert(name.trim().to_string());
+            if let Ok(names) = std::fs::read_to_string(version.join(cache.marker())) {
+                in_use.extend(names.lines().map(|n| n.trim().to_string()));
             }
         }
     }
     let mut removed = Vec::new();
-    for dir in read_dirs(&root.join("interpreters")) {
+    for dir in read_dirs(&root.join(cache.folder())) {
         let Some(name) = dir.file_name().map(|n| n.to_string_lossy().to_string()) else {
             continue;
         };
@@ -213,7 +292,7 @@ pub fn prune_interpreters(root: &Path) -> Vec<String> {
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => removed.push(name),
             Err(e) => {
-                tracing::warn!(dir = %dir.display(), error = %e, "could not remove an unused interpreter")
+                tracing::warn!(dir = %dir.display(), error = %e, "could not remove an unused {}", cache.word())
             }
         }
     }
@@ -282,14 +361,22 @@ pub struct Target<'a> {
     pub key: &'a str,
     /// The unpacked interpreter, handed to the adapter as `{interpreter}`.
     pub interpreter: Option<&'a Path>,
+    /// Its unpacked engines, each as its kind and directory.
+    pub engines: &'a [(String, PathBuf)],
 }
 
-/// The directory name for a plugin version on an interpreter.
-pub fn install_key(version: &str, interpreter: Option<(&str, &str)>) -> String {
-    match interpreter {
-        Some((kind, iv)) => format!("{version}+{kind}-{iv}"),
-        None => version.to_string(),
+/// The directory name for a plugin version on an interpreter, with its
+/// engines (in the order core lists them).
+pub fn install_key(
+    version: &str,
+    interpreter: Option<(&str, &str)>,
+    engines: &[(&str, &str)],
+) -> String {
+    let mut key = version.to_string();
+    for (kind, v) in interpreter.iter().chain(engines) {
+        key.push_str(&format!("+{kind}-{v}"));
     }
+    key
 }
 
 /// Unpack, provision an environment, and write the config, with no
@@ -310,6 +397,7 @@ pub async fn install(
         version,
         key: version,
         interpreter: None,
+        engines: &[],
     };
     install_target(root, adapter, &target, artifact, config).await
 }
@@ -408,6 +496,17 @@ async fn install_into(
         .with_context(|| format!("recording the interpreter of {}", dir.display()))?;
     }
 
+    if !target.engines.is_empty() {
+        let names: Vec<String> = target
+            .engines
+            .iter()
+            .filter_map(|(_, d)| d.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .collect();
+        std::fs::write(dir.join(Cache::Engines.marker()), names.join("\n"))
+            .with_context(|| format!("recording the engines of {}", dir.display()))?;
+    }
+
     // Last, and only now.
     std::fs::write(dir.join(".installed"), version)
         .with_context(|| format!("marking {} installed", dir.display()))?;
@@ -418,6 +517,7 @@ async fn install_into(
         env,
         ui_dir: ui_dir(&pkg, &manifest),
         interpreter: target.interpreter.map(Path::to_path_buf),
+        engines: target.engines.to_vec(),
         pkg,
         entrypoint: manifest.entrypoint,
         config: config_path,
@@ -439,6 +539,7 @@ pub fn existing(root: &Path, plugin_id: &str, key: &str) -> Result<Installed> {
         env: dir.join("env"),
         ui_dir: ui_dir(&pkg, &manifest),
         interpreter: recorded_interpreter(root, &dir),
+        engines: recorded_engines(root, &dir),
         pkg,
         entrypoint: manifest.entrypoint,
         config: dir.join("config.toml"),
@@ -452,6 +553,26 @@ fn recorded_interpreter(root: &Path, dir: &Path) -> Option<PathBuf> {
     let name = name.trim();
     check_path_component("interpreter", name).ok()?;
     Some(root.join("interpreters").join(name)).filter(|d| d.join(".installed").exists())
+}
+
+/// The engines a version directory records in `.engines` that are still
+/// unpacked here, each with its kind: the name up to the last `-`.
+fn recorded_engines(root: &Path, dir: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(names) = std::fs::read_to_string(dir.join(Cache::Engines.marker())) else {
+        return Vec::new();
+    };
+    names
+        .lines()
+        .map(str::trim)
+        .filter(|n| check_path_component("engine", n).is_ok())
+        .filter_map(|n| {
+            let (kind, _) = n.rsplit_once('-')?;
+            let at = root.join(Cache::Engines.folder()).join(n);
+            at.join(".installed")
+                .exists()
+                .then(|| (kind.to_string(), at))
+        })
+        .collect()
 }
 
 /// Write the config core sent, if it is not already exactly that.
@@ -696,6 +817,7 @@ package    = "hc-foo"
             version: "0.2.1",
             key: "0.2.1",
             interpreter: None,
+            engines: &[],
         };
         install_target(
             root.path(),
@@ -740,6 +862,7 @@ package    = "hc-foo"
             version: "0.2.1",
             key: "0.2.1+node-24.11.1",
             interpreter: Some(&interp),
+            engines: &[],
         };
         let installed = install_target(root.path(), &a, &target, &foo_artifact(), "")
             .await
@@ -865,16 +988,36 @@ package    = "hc-foo"
             env: pkg.join("env"),
             pkg: pkg.to_path_buf(),
             interpreter: None,
+            engines: vec![("zigbee2mqtt".into(), pkg.join("engines/zigbee2mqtt-2.14.4"))],
             entrypoint: "hc_foo.main".into(),
             config: pkg.join("config.toml"),
             ui_dir: Some(pkg.join("ui")),
         };
         assert_eq!(
             installed.launch_env(),
-            vec![(
-                "HC_PLUGIN_UI_DIR".to_string(),
-                pkg.join("ui").display().to_string()
-            )]
+            vec![
+                (
+                    "HC_PLUGIN_UI_DIR".to_string(),
+                    pkg.join("ui").display().to_string()
+                ),
+                (
+                    "HC_ENGINE_ZIGBEE2MQTT".to_string(),
+                    pkg.join("engines/zigbee2mqtt-2.14.4").display().to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_install_is_named_for_its_interpreter_and_engines() {
+        assert_eq!(install_key("0.1.0", None, &[]), "0.1.0");
+        assert_eq!(
+            install_key(
+                "0.1.0",
+                Some(("node", "24.22.3")),
+                &[("zigbee2mqtt", "2.14.4")]
+            ),
+            "0.1.0+node-24.22.3+zigbee2mqtt-2.14.4"
         );
     }
 

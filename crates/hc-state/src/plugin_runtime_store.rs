@@ -106,6 +106,14 @@ pub struct PlacementRecord {
     /// placement made before runtimes got their interpreters from the registry.
     #[serde(default)]
     pub interpreter: Option<PlacedInterpreter>,
+    /// The engines it runs beside itself (Zigbee2MQTT for the Zigbee plugin),
+    /// pinned like the interpreter: `kind` the engine, `abi` its series.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub engines: Vec<PlacedInterpreter>,
+    /// MQTT topic branches outside `homecore/` it owns, as the signed index
+    /// listed them when it was placed (`zigbee2mqtt`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topics: Vec<String>,
 }
 
 impl PlacementRecord {
@@ -371,6 +379,8 @@ mod tests {
             config: "[homecore]\n".into(),
             placed_at: Utc::now(),
             interpreter: None,
+            engines: Vec::new(),
+            topics: Vec::new(),
         }
     }
 
