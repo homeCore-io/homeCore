@@ -17,6 +17,10 @@
 		usesOf
 	} from './lib/caseta.js';
 
+	import Board from './lib/Board.svelte';
+	import Hub from './lib/Hub.svelte';
+	import { levelOf, roomsOf } from './lib/board.js';
+
 	let { host: hc } = $props();
 	const me = $host();
 	$effect(() => adopt(me, hc));
@@ -104,8 +108,12 @@
 	$effect(() => hc?.alerts?.subscribe((list) => (alerts = list)));
 	const open = $derived((alerts ?? []).filter((x) => !x.acknowledged));
 
+	// The house, room by room, as the board draws it.
+	const rooms = $derived(roomsOf(devices, label));
+
 	// The figures at the top.
 	const unused = $derived(picos.filter((p) => !picoOf(p)?.assumed && rows(p).every((b) => !b.rules.length)).length);
+	const onNow = $derived(lights.filter((d) => d.available !== false && levelOf(d) > 0).length);
 	const stats = $derived([
 		{
 			label: 'Smart Bridge',
@@ -117,7 +125,8 @@
 			label: 'Lights and loads',
 			show: 'lights',
 			value: lights.length,
-			detail: lights.length ? `${lights.filter((d) => d.attributes.on === true || (d.attributes.position ?? 0) > 0).length} on or open now` : 'None yet',
+			detail: lights.length ? `${onNow} on or open now` : 'None yet',
+			share: lights.length ? onNow / lights.length : 0,
 			bad: false
 		},
 		{
@@ -133,22 +142,32 @@
 </script>
 
 <div class="page">
-	<section class="hc-stats" aria-label="Caséta at a glance">
-		{#each stats as t (t.label)}
-			{#if t.show !== undefined}
-				<button type="button" class="hc-stat" class:bad={t.bad} onclick={() => goDevices(t.show)}>
-					<span class="hc-eyebrow">{t.label}</span>
-					<span class="hc-stat-value">{t.value}</span>
-					{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
-				</button>
-			{:else}
-				<div class="hc-stat" class:bad={t.bad}>
-					<span class="hc-eyebrow">{t.label}</span>
-					<span class="hc-stat-value">{t.value}</span>
-					{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
-				</div>
-			{/if}
-		{/each}
+	<section class="hc-panel hero" aria-label="Caséta at a glance">
+		<Hub kind="bridge" state={!status || status.state === 'connecting' ? 'trying' : link.good ? 'up' : 'down'} />
+		<div class="hero-words" class:bad={stats[0].bad}>
+			<span class="hc-eyebrow">{stats[0].label}</span>
+			<strong>{stats[0].value}</strong>
+			{#if stats[0].detail}<span class="hc-small">{stats[0].detail}</span>{/if}
+		</div>
+		<div class="figs">
+			{#each stats.slice(1) as t (t.label)}
+				{#if t.show !== undefined}
+					<button type="button" class="hc-stat" onclick={() => goDevices(t.show)}>
+						<span class="hc-eyebrow">{t.label}</span>
+						<span class="hc-stat-value">{t.value}</span>
+						{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
+						{#if t.share !== undefined}<span class="meter" aria-hidden="true"><i style:width={`${t.share * 100}%`}></i></span>{/if}
+					</button>
+				{:else}
+					<div class="hc-stat">
+						<span class="hc-eyebrow">{t.label}</span>
+						<span class="hc-stat-value">{t.value}</span>
+						{#if t.detail}<span class="hc-small">{t.detail}</span>{/if}
+						{#if t.share !== undefined}<span class="meter" aria-hidden="true"><i style:width={`${t.share * 100}%`}></i></span>{/if}
+					</div>
+				{/if}
+			{/each}
+		</div>
 	</section>
 
 	{#if status && !link.good && status.state !== 'connecting'}
@@ -182,6 +201,18 @@
 			>
 			<button class="hc-btn small" onclick={() => goDevices('heard')}>See {heard.length === 1 ? 'it' : 'them'}</button>
 		</div>
+	{/if}
+
+	{#if rooms.length}
+		<section class="hc-panel">
+			<div class="hc-panel-head">
+				<h2>The house now</h2>
+				<span class="hc-small">Every light and load, room by room. Tap one to open it.</span>
+			</div>
+			<div class="hc-panel-body">
+				<Board {rooms} {label} onopen={(d) => hc.ui.openDevice(d.device_id)} />
+			</div>
+		</section>
 	{/if}
 
 	{#if scenes.length}
@@ -264,6 +295,67 @@
 	/* Only what the shared parts leave open: the page's rhythm, the scene
 	   buttons, and the small drawing of a Pico. The same as hc-lutron's
 	   page where the two show the same thing. */
+	.hero {
+		display: grid;
+		grid-template-columns: auto minmax(0, 1fr) minmax(0, 2.2fr);
+		align-items: center;
+		gap: var(--space-4);
+		padding: var(--space-4);
+	}
+	.hero-words {
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+		min-width: 0;
+	}
+	.hero-words strong {
+		font-size: 1.35rem;
+		line-height: 1.2;
+	}
+	.hero-words.bad strong,
+	.hero-words.bad .hc-small {
+		color: var(--state-bad-ink);
+	}
+	.hero-words .hc-small {
+		overflow-wrap: anywhere;
+	}
+	.figs {
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		gap: var(--space-3);
+	}
+	.figs .hc-stat {
+		background: var(--surface-2);
+		min-width: 0;
+	}
+	.meter {
+		display: block;
+		height: 6px;
+		border-radius: var(--r-pill);
+		background: var(--track-off);
+		overflow: hidden;
+		margin-top: var(--space-1);
+	}
+	.meter i {
+		display: block;
+		height: 100%;
+		border-radius: var(--r-pill);
+		background: var(--state-on);
+		transition: width 0.4s;
+	}
+	@container (max-width: 760px) {
+		.hero {
+			grid-template-columns: auto minmax(0, 1fr);
+		}
+		.figs {
+			grid-column: 1 / -1;
+		}
+	}
+	@container (max-width: 460px) {
+		.figs {
+			grid-template-columns: minmax(0, 1fr);
+		}
+	}
 	/* A figure that opens the Devices tab is still a figure. */
 	button.hc-stat {
 		color: inherit;
