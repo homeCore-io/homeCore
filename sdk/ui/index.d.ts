@@ -7,8 +7,9 @@
  * files through. The web app loads the module and creates each element where
  * the manifest says it goes, then sets:
  *
- * - `host` — this object, on every element (all a `plugin.page` and a
- *   `plugin.devices` element are given);
+ * - `host` — this object, on every element (all a `plugin.page`, a
+ *   `plugin.devices`, a `plugin.tab` and a `plugin.settings` element are
+ *   given);
  * - `deviceId` — on a `device.panel` element: the device being shown;
  * - `deviceIds` and `value` — on a `rule.step` element: the devices the step
  *   sets (one, or several at once) and what it sets the first to (its
@@ -100,6 +101,16 @@
  * shows its own table there), and `<hc-list-tools>`, the search, sort and
  * chips every device screen uses (`ListToolsElement` below); check for
  * `customElements.get('hc-list-tools')`.
+ * Later (app 0.1.126): tabs of a plugin's own on its page, and its own
+ * settings screen. `{ "slot": "plugin.tab", "element": "…", "id": "network",
+ * "label": "Network" }` adds a tab after Devices, in the order declared;
+ * `id` (`[a-z][a-z0-9_-]*`, not `overview`, `devices`, `settings`, `logs` or
+ * `about`) is its name in the page's address. `{ "slot": "plugin.settings",
+ * "element": "…" }` is drawn on the Settings tab in place of the form made
+ * from the plugin's settings description; it reads and saves with
+ * `host.config`. The form still shows while the plugin is stopped or the
+ * element fails, so keep the description complete. An older app shows
+ * neither: nothing on a `plugin.tab` may be reachable only there.
  *
  * A component runs inside the app, as the person using it: what it can do is
  * what they can. Everything here is scoped to the plugin's own devices and

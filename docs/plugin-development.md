@@ -458,6 +458,8 @@ A plugin can carry web components that the web app puts in its place:
 |---|---|---|
 | `plugin.page` | the Overview tab of its page in Settings › Plugins, in place of the generic action list | `host` |
 | `plugin.devices` | the Devices tab of the same page, in place of the app's table of its devices | `host` |
+| `plugin.tab` | a tab of its own on the same page, after Devices (needs `id` and `label`; several allowed) | `host` |
+| `plugin.settings` | the Settings tab of the same page, in place of the form made from its settings description | `host` |
 | `device.panel` | its devices' panel, in place of the generic controls | `host`, `deviceId` |
 | `rule.step` | the automation editor's form for a step on its devices | `host`, `deviceIds`, `value` |
 | `device.card` | its devices' card on Home and the rooms | `host`, `deviceId`, `form` |
@@ -707,6 +709,21 @@ of several kinds of device on one screen. `plugin.devices` and
 `<hc-list-tools>` need app 0.1.125 or later; an older app shows its own
 table on Devices, so until every house has the newer app the list is simply
 the app's.
+
+**Tabs of its own (`plugin.tab`) and its own settings (`plugin.settings`).**
+Most plugins need neither: Overview, Devices and the settings form cover
+them. Add a tab only for something that is neither a device nor a setting and
+is too big for Overview (a mesh network's map, groups). Each needs an `id`
+(its name in the address, `?tab=network`) and a `label`; they sit after
+Devices in the order declared.
+
+Draw your own settings only when the form made from the settings description
+can't do the job (dozens of settings in groups, a choice that changes what
+the rest mean). It reads and saves with `host.config`, says when a change
+needs a restart, and keeps the app's patterns: save per section, errors
+beside the field. Keep the description complete anyway: the app shows its
+form whenever the plugin is stopped or the element fails, and that is exactly
+when someone needs to fix a setting. Both need app 0.1.126 or later.
 
 ### Contracts per slot
 
