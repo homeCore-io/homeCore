@@ -15,8 +15,12 @@
 	import { session } from '#lib/me.svelte.js';
 	import { ask } from '#lib/confirm.svelte.js';
 	import { lifecycle, loadConfig, runAction, saveConfig } from '#lib/pluginAdmin.js';
-	import { isWled, wledId } from '#lib/wled.js';
+	import { isWled, segmentsOf, wledId } from '#lib/wled.js';
 	import WledAutoUpdate from '#lib/components/wled/WledAutoUpdate.svelte';
+	import WledStrip from '#lib/components/wled/WledStrip.svelte';
+	import { wledCatalogs } from '#lib/wledCatalog.svelte.js';
+	import { dotsFor, runningWords, stripOf } from '#lib/strip.js';
+	import type { CoreDevice } from '#lib/devices.js';
 
 	const list = $derived(
 		Object.values(devices.byId)
@@ -285,6 +289,53 @@
 	const devicesHref = (chip?: string) =>
 		`/settings/plugins/${encodeURIComponent(wledId())}?tab=devices${chip ? `&show=${chip}` : ''}`;
 
+	// ---- the lights themselves ----
+	// The effect and palette catalog, once per controller: keyed on who answers,
+	// not on the list, which is made again whenever any device changes.
+	const answering = $derived(
+		list
+			.filter((d) => d.available)
+			.map((d) => d.device_id)
+			.join(' ')
+	);
+	$effect(() => {
+		for (const id of answering.split(' ').filter(Boolean)) {
+			const d = devices.byId[id];
+			if (d) wledCatalogs.ensure(d);
+		}
+	});
+	// A catalog that could not be read leaves a strip in its plain colors: say so, and ask again each minute.
+	const unread = $derived(
+		list.filter((d) => d.available && wledCatalogs.of(d).error !== undefined)
+	);
+	const unreadIds = $derived(unread.map((d) => d.device_id).join(' '));
+	$effect(() => {
+		const ids = unreadIds.split(' ').filter(Boolean);
+		if (!ids.length) return;
+		const t = setInterval(() => {
+			for (const id of ids) {
+				const d = devices.byId[id];
+				if (d?.available) void wledCatalogs.load(d, String(d.sw_version ?? ''));
+			}
+		}, 60_000);
+		return () => clearInterval(t);
+	});
+	const level = (d: CoreDevice) =>
+		typeof d.attributes.brightness_pct === 'number' ? Math.round(d.attributes.brightness_pct) : null;
+	const ledCount = (d: CoreDevice) =>
+		typeof d.attributes.led_count === 'number' ? d.attributes.led_count : null;
+	const canUpdate = (d: CoreDevice) => d.attributes.firmware_update_available === true;
+	const isOn = (d: CoreDevice) => d.available && d.attributes.on === true;
+	const lightsWords = $derived(
+		!list.length
+			? ''
+			: lit.length
+				? `${lit.length} of ${list.length} on`
+				: quiet.length === list.length
+					? 'None answering'
+					: 'All dark'
+	);
+
 	// ---- homeCore's alerts on its controllers ----
 	let alerts = $state<Alert[]>([]);
 	onMount(() => host().alerts?.subscribe((l) => (alerts = l ?? [])));
@@ -294,6 +345,56 @@
 </script>
 
 <div class="page">
+	{#if list.length}
+		<section class="hc-panel">
+			<div class="hc-panel-head">
+				<h2>The lights now</h2>
+				<span class="hc-small">{lightsWords}. Each strip is drawn in the colors it shows.</span>
+			</div>
+			<div class="hc-panel-body wall">
+				{#each list as d (d.device_id)}
+					{@const words = runningWords(d)}
+					<button
+						class="ctl"
+						class:on={isOn(d)}
+						class:gone={!d.available}
+						onclick={() => host().ui.openDevice(d.device_id)}
+						aria-label={`${displayName(d)}: ${words}`}
+					>
+						<WledStrip
+							parts={stripOf(d, wledCatalogs.of(d).catalog)}
+							dots={dotsFor(d.attributes.led_count)}
+							gone={!d.available}
+						/>
+						<span class="ctl-head">
+							<b>{displayName(d)}</b>
+							<span class="hc-state" class:on={isOn(d)} class:bad={!d.available} class:off={d.available && !isOn(d)}
+								>{words}</span
+							>
+						</span>
+						<span class="chips">
+							{#if isOn(d) && level(d) !== null}<span class="hc-chip">{level(d)}% bright</span>{/if}
+							{#if ledCount(d) !== null}<span class="hc-chip">{ledCount(d)} LEDs</span>{/if}
+							{#if segmentsOf(d).length > 1}<span class="hc-chip">{segmentsOf(d).length} segments</span>{/if}
+							{#if d.room}<span class="hc-chip">{d.room}</span>{/if}
+							{#if d.sw_version}<span class="hc-chip">WLED {d.sw_version}</span>{/if}
+							{#if canUpdate(d)}<span class="hc-chip new">{String(d.attributes.firmware_latest ?? 'An update')} is out</span>{/if}
+							{#if d.available && d.attributes.connection !== 'push'}<span class="hc-chip">Polled</span>{/if}
+						</span>
+					</button>
+				{/each}
+			</div>
+			{#if unread.length}
+				<p class="hc-small unread" role="status">
+					Couldn't read the palettes of {unread.map((d) => displayName(d)).join(', ')} ({wledCatalogs.of(
+						unread[0]!
+					).error}), so {unread.length === 1 ? 'it is' : 'they are'} drawn in plain colors. Trying
+					again each minute.
+				</p>
+			{/if}
+		</section>
+	{/if}
+
 	<section class="hc-stats" aria-label="WLED at a glance">
 		{#each stats as t (t.label)}
 			{#snippet figure()}
@@ -501,6 +602,58 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--space-4);
+	}
+	.wall {
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+		gap: var(--space-3);
+	}
+	.unread {
+		margin: 0;
+		padding: 0 var(--space-4) var(--space-3);
+	}
+	.ctl {
+		all: unset;
+		box-sizing: border-box;
+		cursor: pointer;
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
+		min-width: 0;
+		padding: var(--space-3) var(--space-4) var(--space-4);
+		border: 1px solid var(--line);
+		border-radius: var(--r-l);
+		background: var(--bg);
+	}
+	.ctl:hover {
+		border-color: var(--line-strong);
+	}
+	.ctl:focus-visible {
+		outline: 2px solid var(--accent);
+		outline-offset: 2px;
+	}
+	.ctl.gone {
+		border-color: var(--state-bad);
+	}
+	.ctl-head {
+		display: flex;
+		align-items: baseline;
+		justify-content: space-between;
+		gap: var(--space-2);
+		flex-wrap: wrap;
+	}
+	.ctl-head b {
+		font-weight: 600;
+		overflow-wrap: anywhere;
+	}
+	.chips {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-1) var(--space-2);
+	}
+	.hc-chip.new {
+		color: var(--accent);
+		border-color: var(--accent);
 	}
 	.hc-notice-text .hc-small,
 	.hc-item-body .hc-small {
