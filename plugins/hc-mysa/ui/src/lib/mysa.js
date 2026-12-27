@@ -13,7 +13,12 @@ export function adopt(el, hc) {
 export async function readStatus(hc) {
 	const r = await hc.query('status', {});
 	if (!r.ok) return { ok: false, error: r.error || 'it gave no reason' };
-	return { ok: true, status: r.data.result ?? r.data };
+	if (r.data?.status === 'error') return { ok: false, error: r.data.error || 'it gave no reason' };
+	const status = r.data?.result ?? r.data;
+	// Anything else that came back (an older plugin, a stand-in) is not a status:
+	// said so, instead of read as "not signed in".
+	if (typeof status?.linked !== 'boolean') return { ok: false, error: 'what came back was not its status (it does not say whether it is signed in)' };
+	return { ok: true, status: { ...status, thermostats: Array.isArray(status.thermostats) ? status.thermostats : [] } };
 }
 
 // Whole degrees in °F, as the Mysa app and the thermostat card show them;
@@ -68,6 +73,17 @@ export function thermostatRows(status, devices, label) {
 		.filter((d) => !seen.has(d.device_id))
 		.map((d) => ({ t: { device_id: d.device_id, name: label(d), model: d.model ?? d.attributes?.model ?? null }, d }));
 	return [...listed, ...rest];
+}
+
+/**
+ * How much of a sign-in is left, 0 to 1, from when it was made and when it
+ * ends; null when either isn't known.
+ */
+export function signInLife(linkedAt, relinkDue, now) {
+	const from = Date.parse(linkedAt ?? '');
+	const to = Date.parse(relinkDue ?? '');
+	if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) return null;
+	return Math.min(1, Math.max(0, (to - now) / (to - from)));
 }
 
 /** "5 minutes ago", from an ISO time. */
