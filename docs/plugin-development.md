@@ -458,7 +458,10 @@ A plugin can carry web components that the web app puts in its place:
 |---|---|---|
 | `plugin.page` | the Overview tab of its page in Settings › Plugins, in place of the generic action list | `host` |
 | `plugin.devices` | the Devices tab of the same page, in place of the app's table of its devices | `host` |
+| `plugin.tab` | a tab of its own on the same page, after Devices (needs `id` and `label`; several allowed) | `host` |
+| `plugin.settings` | the Settings tab of the same page, in place of the form made from its settings description | `host` |
 | `device.panel` | its devices' panel, in place of the generic controls | `host`, `deviceId` |
+| `device.section` | a section of its own on its devices' page, after the controls, readings and activity; nothing is replaced | `host`, `deviceId` |
 | `rule.step` | the automation editor's form for a step on its devices | `host`, `deviceIds`, `value` |
 | `device.card` | its devices' card on Home and the rooms | `host`, `deviceId`, `form` |
 | `dashboard.card` | a card of its own a household adds to a page | `host`, `form`, `config` |
@@ -708,6 +711,31 @@ of several kinds of device on one screen. `plugin.devices` and
 table on Devices, so until every house has the newer app the list is simply
 the app's.
 
+**A section on the device's page (`device.section`).** Use it for what only
+the plugin knows about a device and the app's controls do not cover: its
+radio and place in a mesh, its own options, upkeep (read again, remove).
+The app's controls, readings, chart and activity stay as they are, so do not
+draw the device's state or controls again; take `device.panel` only when the
+controls themselves must be yours. Like a panel it may name `device_types`.
+The page is a narrow column: one column, no wide tables. A section that
+fails to load shows nothing. Needs app 0.1.126 or later; an older app
+leaves it out.
+
+**Tabs of its own (`plugin.tab`) and its own settings (`plugin.settings`).**
+Most plugins need neither: Overview, Devices and the settings form cover
+them. Add a tab only for something that is neither a device nor a setting and
+is too big for Overview (a mesh network's map, groups). Each needs an `id`
+(its name in the address, `?tab=network`) and a `label`; they sit after
+Devices in the order declared.
+
+Draw your own settings only when the form made from the settings description
+can't do the job (dozens of settings in groups, a choice that changes what
+the rest mean). It reads and saves with `host.config`, says when a change
+needs a restart, and keeps the app's patterns: save per section, errors
+beside the field. Keep the description complete anyway: the app shows its
+form whenever the plugin is stopped or the element fails, and that is exactly
+when someone needs to fix a setting. Both need app 0.1.126 or later.
+
 ### Contracts per slot
 
 - **`rule.step`**: given `deviceIds` (one device, or several set at once) and
@@ -902,9 +930,25 @@ point — not the SDKs, which pass slots through.
   relies on something core only just started doing. A Python build refuses a
   value that isn't `X.Y.Z`.
 - **MQTT topics of its own**: `topics = ["espresense"]` in
-  `[package.metadata.homecore]` (Rust only, for now; see "Topics of its own"
-  in §4). Set `min_core` to 0.3.11 or later with it: an older homeCore
-  installs the package but never lets it use the branch.
+  `[package.metadata.homecore]` (Rust), or `"topics": ["zigbee2mqtt"]` under
+  `"homecore"` in `package.json` (Node); see "Topics of its own" in §4. Set
+  `min_core` to 0.3.11 or later with it (0.3.20 for a Node plugin): an older
+  homeCore installs the package but never lets it use the branch. homeCore
+  never opens a package that runs on a runtime, so for those the registry
+  entry carries the branches, and the release workflow sends them.
+- **An engine beside it** (plugins on a runtime): a program the plugin starts
+  itself that is too large, or too tied to one CPU, to ship inside it, such
+  as Zigbee2MQTT for the Zigbee plugin. Name it under `"homecore"` in
+  `package.json`: `"engines": { "zigbee2mqtt": "2" }` is any version of
+  series 2. The registry lists the builds (`engines` in its index, per CPU).
+  homeCore pins the newest of the series when the plugin is installed and
+  serves it to the runtime, which unpacks it once and starts the plugin with
+  `HC_ENGINE_ZIGBEE2MQTT` set to its folder (the program is in
+  `zigbee2mqtt/` inside). An engine changes version only when an admin says
+  so (`POST /plugin-runtimes/{id}/engines/update`), never with a plugin
+  update; the install before keeps its engine, as the way back. Without the
+  variable the plugin is on a runtime older than engines (homeCore 0.3.20):
+  say so in a notice rather than failing. Needs `min_core` 0.3.20.
 - **What is signed.** The registry's `index.json` is signed with ed25519, and
   homeCore checks that signature against `[registry] public_key`. Each entry
   pins its artifact by `sha256`, which homeCore checks after downloading.

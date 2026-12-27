@@ -2,7 +2,7 @@ openapi: "3.1.0"
 
 info:
   title: homeCore API
-  version: "0.3.19"
+  version: "0.3.20"
   description: |
     homeCore home automation platform REST + WebSocket API.
     All endpoints are under `/api/v1/`.
@@ -7532,6 +7532,115 @@ paths:
                         from: { type: string }
         "404":
           description: Unknown runtime, or the index lists no such series for it
+
+  /plugin-runtimes/engines:
+    get:
+      security:
+        - bearerAuth: []
+      operationId: listPluginRuntimeEngines
+      summary: The engines hosted plugins run beside themselves, and versions waiting
+      description: |
+        An engine is a program a plugin starts itself that is too large, or too
+        tied to one CPU, to ship inside the plugin: Zigbee2MQTT for the Zigbee
+        plugin. One entry per placed plugin and engine. `update` is the newest
+        version of its series the index lists when that is newer; `available`
+        is every version it can be moved to, newest first. Nothing moves an
+        engine on its own, a plugin update included.
+      tags: [plugins]
+      responses:
+        "200":
+          description: Engines in use
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  engines:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        runtime_id: { type: string }
+                        plugin_id: { type: string, example: plugin.zigbee }
+                        kind: { type: string, example: zigbee2mqtt }
+                        series: { type: string, example: "2" }
+                        version: { type: string, example: 2.14.4 }
+                        update: { type: [string, "null"], example: 2.15.0 }
+                        available:
+                          type: array
+                          items: { type: string }
+        "502":
+          description: Registry unreachable
+        "503":
+          description: No plugin registry is configured
+
+  /plugin-runtimes/{id}/engines/update:
+    post:
+      security:
+        - bearerAuth: []
+      operationId: updatePluginRuntimeEngine
+      summary: Move one plugin's engine to another version of its series
+      description: |
+        The placement keeps its plugin version and config and gets the engine
+        version asked for, or the newest of its series. The runtime fetches it,
+        installs the plugin beside its running install and restarts it there;
+        the install before stays, with its engine. An older `version` the index
+        still lists is the way back. Needs `plugins:write`.
+      tags: [plugins]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [plugin_id, kind]
+              properties:
+                plugin_id: { type: string, example: plugin.zigbee }
+                kind: { type: string, example: zigbee2mqtt }
+                version: { type: string, example: 2.15.0 }
+      responses:
+        "200":
+          description: The engine now placed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  plugin_id: { type: string }
+                  kind: { type: string }
+                  from: { type: string }
+                  version: { type: string }
+        "404":
+          description: Unknown runtime or plugin, or the index lists no such version
+
+  /plugin-runtimes/{id}/engines/{kind}/{version}:
+    get:
+      operationId: getPluginRuntimeEngine
+      summary: Fetch a verified engine one of the runtime's placements pins
+      description: |
+        For runtimes, with their own key, as
+        `/plugin-runtimes/{id}/interpreters/{kind}/{version}` is: core checks
+        the signed index and the sha256, and serves only an engine a placement
+        on this runtime names. `x-hc-sha256` carries the checksum.
+      tags: [plugins]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: kind, in: path, required: true, schema: { type: string } }
+        - { name: version, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: The engine archive (`.tar.zst`)
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        "404":
+          description: Unknown runtime, or no placement on it uses that engine
+        "409":
+          description: The registry no longer lists that engine for the runtime
+        "502":
+          description: Registry unreachable, or the engine failed verification
 
   /plugin-runtimes/{id}/artifacts/{plugin_id}:
     get:

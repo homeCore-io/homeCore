@@ -240,6 +240,9 @@ impl Reconciler {
             for gone in install::prune_interpreters(&self.root) {
                 tracing::info!(interpreter = %gone, "removed an interpreter nothing here uses");
             }
+            for gone in install::prune_cached(&self.root, install::Cache::Engines) {
+                tracing::info!(engine = %gone, "Removed the engine {gone}: no install here uses it");
+            }
         }
         pass
     }
@@ -288,6 +291,11 @@ impl Reconciler {
             None => None,
         };
 
+        let mut engines = Vec::new();
+        for e in &d.engines {
+            engines.push((e.kind.clone(), self.engine(e).await?));
+        }
+
         // A new interpreter for a version already here needs no download: the
         // package the old install was made from carries every wheel.
         let bytes = match self.reusable_artifact(d) {
@@ -306,6 +314,7 @@ impl Reconciler {
                 version: &d.version,
                 key: &key,
                 interpreter: interpreter.as_deref(),
+                engines: &engines,
             },
             &bytes,
             &d.config,
@@ -329,6 +338,23 @@ impl Reconciler {
             .await
             .with_context(|| format!("fetching {} {}", i.kind, i.version))?;
         install::install_interpreter(&self.root, &i.kind, &i.version, &bytes)
+    }
+
+    /// An engine a placement names, unpacked here, fetching it through core
+    /// the first time.
+    async fn engine(&self, e: &hc_api_types::plugin_runtimes::InterpreterRef) -> Result<PathBuf> {
+        use install::Cache::Engines;
+        if install::is_cached(&self.root, Engines, &e.kind, &e.version) {
+            return install::cached_dir(&self.root, Engines, &e.kind, &e.version);
+        }
+        tracing::info!(kind = %e.kind, version = %e.version,
+            "Fetching the {} {} engine from homeCore; a large one takes a few minutes", e.kind, e.version);
+        let bytes = self
+            .client
+            .engine(e)
+            .await
+            .with_context(|| format!("fetching the {} {} engine", e.kind, e.version))?;
+        install::install_cached(&self.root, Engines, &e.kind, &e.version, &bytes)
     }
 
     /// The artifact bytes of this version, rebuilt from an install already on
@@ -508,6 +534,7 @@ mod tests {
             sha256: "unused — already installed".into(),
             config: config.into(),
             interpreter: None,
+            engines: Vec::new(),
         }
     }
 
@@ -667,6 +694,90 @@ mod tests {
         }
     }
 
+    fn with_engine(d: Desired, version: &str) -> Desired {
+        Desired {
+            engines: vec![hc_api_types::plugin_runtimes::InterpreterRef {
+                kind: "zigbee2mqtt".into(),
+                version: version.into(),
+                sha256: "unused, already unpacked".into(),
+            }],
+            ..d
+        }
+    }
+
+    /// An engine update is a new install beside the old one, from the package
+    /// already on disk, started with the new engine. The install before keeps
+    /// its engine as the way back, and an engine nothing names goes.
+    #[tokio::test]
+    async fn an_engine_update_restarts_the_plugin_with_the_new_engine() {
+        use install::Cache::Engines;
+        let root = tempfile::tempdir().unwrap();
+        let unpack = |v: &str| {
+            install::install_cached(
+                root.path(),
+                Engines,
+                "zigbee2mqtt",
+                v,
+                &interpreter_archive(),
+            )
+            .unwrap();
+        };
+        unpack("2.14.4");
+        let bytes = artifact("plugin.t", "0.1.0");
+        let base = Desired {
+            sha256: hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes)),
+            ..desired("plugin.t", "0.1.0", "a = 1")
+        };
+        let first = with_engine(base.clone(), "2.14.4");
+        let key = first.install_key();
+        assert_eq!(key, "0.1.0+zigbee2mqtt-2.14.4");
+        let engine = install::cached_dir(root.path(), Engines, "zigbee2mqtt", "2.14.4").unwrap();
+        install::install_target(
+            root.path(),
+            &adapter(),
+            &install::Target {
+                plugin_id: "plugin.t",
+                package: "plugin.t",
+                version: "0.1.0",
+                key: &key,
+                interpreter: None,
+                engines: &[("zigbee2mqtt".to_string(), engine.clone())],
+            },
+            &bytes,
+            "a = 1",
+        )
+        .await
+        .expect("first install");
+        // After a restart of the host, the install still knows its engine.
+        let again = install::existing(root.path(), "plugin.t", &key).unwrap();
+        assert_eq!(again.engines, vec![("zigbee2mqtt".to_string(), engine)]);
+
+        let mut r = reconciler(root.path());
+        assert_eq!(r.converge(vec![first]).await.started, vec!["plugin.t"]);
+        unpack("2.15.0");
+        unpack("2.15.1");
+        let pass = r.converge(vec![with_engine(base.clone(), "2.15.0")]).await;
+        assert_eq!(pass.restarted, vec!["plugin.t"], "{pass:?}");
+        assert!(install::is_installed(root.path(), "plugin.t", &key));
+        assert!(install::is_cached(
+            root.path(),
+            Engines,
+            "zigbee2mqtt",
+            "2.14.4"
+        ));
+        assert!(install::is_cached(
+            root.path(),
+            Engines,
+            "zigbee2mqtt",
+            "2.15.0"
+        ));
+        assert!(
+            !install::is_cached(root.path(), Engines, "zigbee2mqtt", "2.15.1"),
+            "an engine no install names is removed"
+        );
+        r.stop_all().await;
+    }
+
     /// An interpreter update is a new environment beside the old one, made from
     /// the package already on disk. Nothing is downloaded but the interpreter,
     /// and that is already here, so the unreachable core is never asked.
@@ -689,6 +800,7 @@ mod tests {
                 interpreter: Some(
                     &install::interpreter_dir(root.path(), "python", "3.13.17").unwrap(),
                 ),
+                engines: &[],
             },
             &artifact("plugin.t", "0.1.0"),
             "a = 1",

@@ -6164,6 +6164,63 @@ pub async fn install_plugin(
                     return publisher_conflict_response(&c);
                 }
 
+                // The MQTT topic branches it owns outside homecore/, from the
+                // signed index: one plugin per branch, as for a native one.
+                let topics = index
+                    .plugin(id)
+                    .map(|p| p.topics.clone())
+                    .unwrap_or_default();
+                if let Err(e) = crate::topic_access::check_branches(&topics) {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({ "error": format!("the registry's entry for {id}: {e:#}") })),
+                    )
+                        .into_response();
+                }
+                let owners = {
+                    let records = mp.records();
+                    crate::topic_access::branch_owners(
+                        ctx.listed_topics
+                            .iter()
+                            .map(|(id, t)| (id.as_str(), t.as_slice()))
+                            .chain(records.iter().map(|r| (r.id.as_str(), r.topics.as_slice())))
+                            .chain(
+                                placements
+                                    .iter()
+                                    .map(|p| (p.plugin_id.as_str(), p.topics.as_slice())),
+                            ),
+                    )
+                };
+                if let Some((b, other)) = topics
+                    .iter()
+                    .find_map(|b| owners.get(b).filter(|o| **o != instance).map(|o| (b, o)))
+                {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({ "error": format!(
+                            "this plugin uses the MQTT topics {b}/, which {other} already has; \
+                             remove that plugin first"
+                        ) })),
+                    )
+                        .into_response();
+                }
+
+                // Its engines: the ones it already runs with, where the index
+                // still lists them, so a plugin update changes no engine.
+                let kept: Vec<(String, String)> = placements
+                    .iter()
+                    .filter(|p| p.plugin_id == instance)
+                    .flat_map(|p| p.engines.iter())
+                    .map(|e| (e.kind.clone(), e.version.clone()))
+                    .collect();
+                let engines = match index.engines_for(art, arch, &kept) {
+                    Ok(list) => list,
+                    Err(why) => {
+                        return (StatusCode::CONFLICT, Json(json!({ "error": why })))
+                            .into_response()
+                    }
+                };
+
                 if let Err(e) = crate::plugin_runtime_handlers::place_on_runtime(
                     &s,
                     &runtime_id,
@@ -6178,6 +6235,16 @@ pub async fn install_plugin(
                         abi: interp.abi.clone(),
                         sha256: interp.sha256.clone(),
                     }),
+                    engines
+                        .iter()
+                        .map(|e| hc_state::plugin_runtime_store::PlacedInterpreter {
+                            kind: e.kind.clone(),
+                            version: e.version.clone(),
+                            abi: e.abi.clone(),
+                            sha256: e.sha256.clone(),
+                        })
+                        .collect(),
+                    topics,
                 ) {
                     return (
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -6219,6 +6286,10 @@ pub async fn install_plugin(
                         "plugin_id": instance,
                         "version": pv.version,
                         "interpreter": format!("{} {}", interp.kind, interp.version),
+                        "engines": engines
+                            .iter()
+                            .map(|e| format!("{} {}", e.kind, e.version))
+                            .collect::<Vec<_>>(),
                         "note": "The runtime installs and starts it on its next reconcile.",
                     })),
                 )
@@ -6287,11 +6358,21 @@ pub async fn install_plugin(
     // broker sees it: homecore.toml's plugins first, then the installed ones.
     let branch_owners = {
         let records = mp.records();
+        let placed = s
+            .store
+            .plugin_runtimes()
+            .all_placements()
+            .unwrap_or_default();
         crate::topic_access::branch_owners(
             ctx.listed_topics
                 .iter()
                 .map(|(id, t)| (id.as_str(), t.as_slice()))
-                .chain(records.iter().map(|r| (r.id.as_str(), r.topics.as_slice()))),
+                .chain(records.iter().map(|r| (r.id.as_str(), r.topics.as_slice())))
+                .chain(
+                    placed
+                        .iter()
+                        .map(|p| (p.plugin_id.as_str(), p.topics.as_slice())),
+                ),
         )
     };
 

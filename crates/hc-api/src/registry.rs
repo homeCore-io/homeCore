@@ -42,6 +42,21 @@ pub struct ArtifactRef {
     /// Signing key id — single project key for now; enables per-publisher later.
     #[serde(default)]
     pub key_id: String,
+    /// Engines this build needs beside it on its runtime: programs too large
+    /// or too tied to one CPU to ship inside a plugin, which the plugin starts
+    /// itself (Zigbee2MQTT for the Zigbee plugin). Each names a kind and a
+    /// series; the index's `engines` lists the builds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub engines: Vec<EngineNeed>,
+}
+
+/// An engine a plugin build needs: any version of `series` of `kind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineNeed {
+    /// e.g. `zigbee2mqtt`.
+    pub kind: String,
+    /// The line of versions the plugin was written for, e.g. `2`.
+    pub series: String,
 }
 
 /// What `runtime` means when an index entry does not say.
@@ -81,6 +96,12 @@ pub struct RegistryPlugin {
     /// The package runs once per homeCore: no "Add another" for it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub single_instance: bool,
+    /// MQTT topic branches outside `homecore/` the plugin owns when it runs on
+    /// a runtime (`zigbee2mqtt`). Core never opens a runtime package, so it
+    /// reads them here; a package core installs itself says so in its own
+    /// `plugin.toml`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topics: Vec<String>,
 }
 
 /// An interpreter plugin runtimes run plugins on, built by
@@ -118,6 +139,11 @@ pub struct RegistryIndex {
     pub plugins: Vec<RegistryPlugin>,
     #[serde(default)]
     pub interpreters: Vec<Interpreter>,
+    /// Engines plugins run beside themselves on a runtime, in an
+    /// interpreter's shape: `kind` is the engine (`zigbee2mqtt`), `abi` its
+    /// series (`2`). Absent from an index written before engines existed.
+    #[serde(default)]
+    pub engines: Vec<Interpreter>,
 }
 
 impl RegistryIndex {
@@ -143,6 +169,54 @@ impl RegistryIndex {
         self.interpreters
             .iter()
             .find(|i| i.kind == kind && i.version == version && i.os == "linux" && i.arch == arch)
+    }
+
+    /// The newest engine of a series, for a runtime on `arch`.
+    pub fn newest_engine(&self, kind: &str, series: &str, arch: &str) -> Option<&Interpreter> {
+        self.engines
+            .iter()
+            .filter(|e| e.kind == kind && e.abi == series && e.os == "linux" && e.arch == arch)
+            .reduce(
+                |best, e| match compare_versions(&e.version, &best.version) {
+                    std::cmp::Ordering::Greater => e,
+                    _ => best,
+                },
+            )
+    }
+
+    /// One engine by its exact version.
+    pub fn engine(&self, kind: &str, version: &str, arch: &str) -> Option<&Interpreter> {
+        self.engines
+            .iter()
+            .find(|e| e.kind == kind && e.version == version && e.os == "linux" && e.arch == arch)
+    }
+
+    /// The engines a build needs, each at the version `keep` already pins when
+    /// the index still lists it, else the newest of its series. An engine
+    /// changes version only when an admin says so, so a plugin update leaves
+    /// it where it was. Err names the first need the index cannot meet.
+    pub fn engines_for<'a>(
+        &'a self,
+        art: &ArtifactRef,
+        arch: &str,
+        keep: &[(String, String)],
+    ) -> Result<Vec<&'a Interpreter>, String> {
+        art.engines
+            .iter()
+            .map(|need| {
+                keep.iter()
+                    .find(|(kind, _)| *kind == need.kind)
+                    .and_then(|(_, version)| self.engine(&need.kind, version, arch))
+                    .filter(|e| e.abi == need.series)
+                    .or_else(|| self.newest_engine(&need.kind, &need.series, arch))
+                    .ok_or_else(|| {
+                        format!(
+                            "the registry lists no {} {} for {arch}, which this plugin needs to run",
+                            need.kind, need.series
+                        )
+                    })
+            })
+            .collect()
     }
 
     /// What a runtime of `kind` on `platform` and `arch` would run of `pv`: the
@@ -655,6 +729,83 @@ mod tests {
         );
     }
 
+    fn engines_index() -> RegistryIndex {
+        serde_json::from_value(serde_json::json!({
+            "plugins": [{"id": "plugin.zigbee", "topics": ["zigbee2mqtt"], "versions": [{
+                "version": "0.1.0",
+                "artifacts": [{"os": "linux", "arch": "x86_64", "runtime": "node",
+                    "abi": "node24-glibc_2_28", "url": "p", "sha256": "0",
+                    "engines": [{"kind": "zigbee2mqtt", "series": "2"}]}]
+            }]}],
+            "engines": [
+                {"kind": "zigbee2mqtt", "version": "2.14.4", "abi": "2", "os": "linux",
+                 "arch": "x86_64", "url": "e", "sha256": "1"},
+                {"kind": "zigbee2mqtt", "version": "2.15.0", "abi": "2", "os": "linux",
+                 "arch": "x86_64", "url": "e", "sha256": "2"},
+                {"kind": "zigbee2mqtt", "version": "3.0.0", "abi": "3", "os": "linux",
+                 "arch": "x86_64", "url": "e", "sha256": "3"},
+                {"kind": "zigbee2mqtt", "version": "2.16.0", "abi": "2", "os": "linux",
+                 "arch": "aarch64", "url": "e", "sha256": "4"}
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_build_gets_the_newest_engine_of_its_series_for_the_runtimes_cpu() {
+        let index = engines_index();
+        let plugin = index.plugin("plugin.zigbee").unwrap();
+        assert_eq!(plugin.topics, vec!["zigbee2mqtt"]);
+        let art = &plugin.versions[0].artifacts[0];
+        let got = index.engines_for(art, "x86_64", &[]).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].version, "2.15.0");
+    }
+
+    #[test]
+    fn a_plugin_update_keeps_the_engine_it_already_runs() {
+        let index = engines_index();
+        let art = &index.plugins[0].versions[0].artifacts[0];
+        let keep = |v: &str| vec![("zigbee2mqtt".to_string(), v.to_string())];
+        assert_eq!(
+            index.engines_for(art, "x86_64", &keep("2.14.4")).unwrap()[0].version,
+            "2.14.4"
+        );
+        // One the index dropped, or of another series, gives way to the newest.
+        assert_eq!(
+            index.engines_for(art, "x86_64", &keep("2.13.0")).unwrap()[0].version,
+            "2.15.0"
+        );
+        assert_eq!(
+            index.engines_for(art, "x86_64", &keep("3.0.0")).unwrap()[0].version,
+            "2.15.0"
+        );
+    }
+
+    #[test]
+    fn a_build_whose_engine_the_index_lacks_says_which() {
+        let index = engines_index();
+        let art = &index.plugins[0].versions[0].artifacts[0];
+        let why = index.engines_for(art, "riscv64", &[]).unwrap_err();
+        assert!(
+            why.contains("zigbee2mqtt 2") && why.contains("riscv64"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn an_index_from_before_engines_still_reads() {
+        let index: RegistryIndex = serde_json::from_value(serde_json::json!({
+            "plugins": [{"id": "plugin.a", "versions": [{"version": "1.0.0", "artifacts": [
+                {"os": "linux", "arch": "x86_64", "url": "u", "sha256": "0"}]}]}]
+        }))
+        .unwrap();
+        assert!(index.engines.is_empty());
+        let art = &index.plugins[0].versions[0].artifacts[0];
+        assert!(art.engines.is_empty());
+        assert!(index.engines_for(art, "x86_64", &[]).unwrap().is_empty());
+    }
+
     fn plugin_with(versions: &[&str]) -> RegistryPlugin {
         RegistryPlugin {
             id: "plugin.demo".into(),
@@ -662,6 +813,7 @@ mod tests {
             description: String::new(),
             category: String::new(),
             single_instance: false,
+            topics: Vec::new(),
             versions: versions
                 .iter()
                 .map(|v| PluginVersion {

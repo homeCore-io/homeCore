@@ -698,6 +698,8 @@ pub fn place_on_runtime(
     artifact_url: &str,
     sha256: &str,
     interpreter: Option<PlacedInterpreter>,
+    engines: Vec<PlacedInterpreter>,
+    topics: Vec<String>,
 ) -> anyhow::Result<()> {
     let ctx = state
         .plugin_install
@@ -746,6 +748,8 @@ pub fn place_on_runtime(
         config: config_store.read(plugin_id)?,
         placed_at: Utc::now(),
         interpreter,
+        engines,
+        topics,
     })?;
     nudge_runtime(state, runtime_id);
     Ok(())
@@ -831,6 +835,7 @@ pub async fn list_all_placements(
                 "version": p.version,
                 "placed_at": p.placed_at,
                 "interpreter": p.interpreter.as_ref().map(|i| format!("{} {}", i.kind, i.version)),
+                "engines": p.engines.iter().map(|e| format!("{} {}", e.kind, e.version)).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -906,6 +911,14 @@ pub async fn list_placements(
                     "version": i.version,
                     "sha256": i.sha256,
                 })),
+                // The engines it starts beside itself, fetched the same way.
+                // A runtime older than engines ignores the key and starts the
+                // plugin without them, which the plugin reports.
+                "engines": p.engines.iter().map(|e| json!({
+                    "kind": e.kind,
+                    "version": e.version,
+                    "sha256": e.sha256,
+                })).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -1143,7 +1156,45 @@ pub async fn get_placement_interpreter(
     State(state): State<AppState>,
     Path((id, kind, version)): Path<(String, String, String)>,
     headers: axum::http::HeaderMap,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    serve_pinned(state, id, kind, version, headers, Pinned::Interpreter).await
+}
+
+/// `GET /plugin-runtimes/{id}/engines/{kind}/{version}`: serve an engine a
+/// placement on this runtime pins, checked the way an interpreter is.
+pub async fn get_placement_engine(
+    State(state): State<AppState>,
+    Path((id, kind, version)): Path<(String, String, String)>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    serve_pinned(state, id, kind, version, headers, Pinned::Engine).await
+}
+
+/// What a placement pins beside its own artifact.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pinned {
+    Interpreter,
+    Engine,
+}
+
+impl Pinned {
+    fn word(self) -> &'static str {
+        match self {
+            Pinned::Interpreter => "interpreter",
+            Pinned::Engine => "engine",
+        }
+    }
+}
+
+async fn serve_pinned(
+    state: AppState,
+    id: String,
+    kind: String,
+    version: String,
+    headers: axum::http::HeaderMap,
+    what: Pinned,
+) -> axum::response::Response {
+    let word = what.word();
     if !feature_enabled(&state) {
         return err(StatusCode::NOT_FOUND, "plugin runtimes are disabled");
     }
@@ -1157,16 +1208,21 @@ pub async fn get_placement_interpreter(
         );
     };
     let placed = match store(&state).placements_for(&rec.runtime_id) {
-        Ok(list) => list.into_iter().any(|p| {
-            p.interpreter
-                .is_some_and(|i| i.kind == kind && i.version == version)
+        Ok(list) => list.into_iter().any(|p| match what {
+            Pinned::Interpreter => p
+                .interpreter
+                .is_some_and(|i| i.kind == kind && i.version == version),
+            Pinned::Engine => p
+                .engines
+                .iter()
+                .any(|e| e.kind == kind && e.version == version),
         }),
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("store: {e}")),
     };
     if !placed {
         return err(
             StatusCode::NOT_FOUND,
-            "no placement on this runtime runs on that interpreter",
+            format!("no placement on this runtime uses that {word}"),
         );
     }
     let Some(arch) = rec.arch.as_deref() else {
@@ -1184,7 +1240,11 @@ pub async fn get_placement_interpreter(
             )
         }
     };
-    let Some(interp) = index.interpreter(&kind, &version, arch) else {
+    let listed = match what {
+        Pinned::Interpreter => index.interpreter(&kind, &version, arch),
+        Pinned::Engine => index.engine(&kind, &version, arch),
+    };
+    let Some(interp) = listed else {
         return err(
             StatusCode::CONFLICT,
             format!("the registry no longer lists {kind} {version} for {arch}"),
@@ -1195,7 +1255,7 @@ pub async fn get_placement_interpreter(
         Err(e) => {
             return err(
                 StatusCode::BAD_GATEWAY,
-                format!("interpreter download failed: {e:#}"),
+                format!("{word} download failed: {e:#}"),
             )
         }
     };
@@ -1204,14 +1264,14 @@ pub async fn get_placement_interpreter(
         Err(e) => {
             return err(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("reading verified interpreter: {e}"),
+                format!("reading verified {word}: {e}"),
             )
         }
     };
     tracing::info!(
         runtime_id = %rec.runtime_id, %kind, %version,
         bytes = bytes.len(),
-        "Served {kind} interpreter {version} ({} bytes, checksum verified) to runtime {}",
+        "Served {kind} {word} {version} ({} bytes, checksum verified) to runtime {}",
         bytes.len(), rec.runtime_id
     );
     (
@@ -1450,6 +1510,236 @@ pub async fn update_interpreter(
         .into_response()
 }
 
+// ── Engines (admin) ──────────────────────────────────────────────────────────
+
+/// One engine a placed plugin runs beside itself, against the index.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct EngineUse {
+    pub runtime_id: String,
+    pub plugin_id: String,
+    /// e.g. `zigbee2mqtt`.
+    pub kind: String,
+    /// e.g. `2`.
+    pub series: String,
+    /// The version it runs now.
+    pub version: String,
+    /// The newest the index lists, when it is newer than `version`.
+    pub update: Option<String>,
+    /// Every version of the series the index lists for this runtime, newest
+    /// first: what it can be moved to, back as well as forward.
+    pub available: Vec<String>,
+}
+
+/// Each placement's engines, against the index.
+pub fn engine_uses(
+    arch_of: impl Fn(&str) -> Option<String>,
+    placements: &[hc_state::plugin_runtime_store::PlacementRecord],
+    index: &crate::registry::RegistryIndex,
+) -> Vec<EngineUse> {
+    let mut out = Vec::new();
+    for p in placements {
+        let arch = arch_of(&p.runtime_id);
+        for e in &p.engines {
+            let mut available: Vec<String> = index
+                .engines
+                .iter()
+                .filter(|x| {
+                    x.kind == e.kind
+                        && x.abi == e.abi
+                        && x.os == "linux"
+                        && Some(&x.arch) == arch.as_ref()
+                })
+                .map(|x| x.version.clone())
+                .collect();
+            available.sort_by(|a, b| crate::registry::compare_versions(b, a));
+            available.dedup();
+            let update = available
+                .first()
+                .filter(|newest| {
+                    crate::registry::compare_versions(newest, &e.version)
+                        == std::cmp::Ordering::Greater
+                })
+                .cloned();
+            out.push(EngineUse {
+                runtime_id: p.runtime_id.clone(),
+                plugin_id: p.plugin_id.clone(),
+                kind: e.kind.clone(),
+                series: e.abi.clone(),
+                version: e.version.clone(),
+                update,
+                available,
+            });
+        }
+    }
+    out
+}
+
+/// `GET /plugin-runtimes/engines`: the engines placed plugins run beside
+/// themselves, and the versions waiting for them.
+///
+/// Nothing moves an engine on its own: a new Zigbee2MQTT restarts the Zigbee
+/// network's software, so an admin chooses when.
+pub async fn list_engines(
+    State(state): State<AppState>,
+    _: crate::auth_middleware::PluginsRead,
+) -> impl IntoResponse {
+    if !feature_enabled(&state) {
+        return err(StatusCode::NOT_FOUND, "plugin runtimes are disabled");
+    }
+    let store = store(&state);
+    let placements = match store.all_placements() {
+        Ok(p) => p,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("store: {e}")),
+    };
+    if placements.iter().all(|p| p.engines.is_empty()) {
+        return (StatusCode::OK, Json(json!({ "engines": [] }))).into_response();
+    }
+    let Some(reg) = state.registry.clone() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no plugin registry is configured",
+        );
+    };
+    let index = match reg.index().await {
+        Ok(i) => i,
+        Err(e) => {
+            return err(
+                StatusCode::BAD_GATEWAY,
+                format!("registry lookup failed: {e:#}"),
+            )
+        }
+    };
+    let runtimes = store.list().unwrap_or_default();
+    let uses = engine_uses(
+        |id| {
+            runtimes
+                .iter()
+                .find(|r| r.runtime_id == id)
+                .and_then(|r| r.arch.clone())
+        },
+        &placements,
+        &index,
+    );
+    (StatusCode::OK, Json(json!({ "engines": uses }))).into_response()
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct UpdateEngineRequest {
+    pub plugin_id: String,
+    /// e.g. `zigbee2mqtt`.
+    pub kind: String,
+    /// The version to move to; the newest of its series when absent. An older
+    /// one the index still lists is a way back.
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+/// `POST /plugin-runtimes/{id}/engines/update`: move one plugin's engine to
+/// another version of its series.
+///
+/// The runtime fetches it, installs the plugin beside its running install with
+/// the new engine and restarts it there; the install before stays, with its
+/// engine, as the way back.
+pub async fn update_engine(
+    State(state): State<AppState>,
+    PluginsWrite(claims): PluginsWrite,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateEngineRequest>,
+) -> impl IntoResponse {
+    if !feature_enabled(&state) {
+        return err(StatusCode::NOT_FOUND, "plugin runtimes are disabled");
+    }
+    let Some(reg) = state.registry.clone() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no plugin registry is configured",
+        );
+    };
+    let store = store(&state);
+    let Ok(Some(rec)) = store.get(&id) else {
+        return err(StatusCode::NOT_FOUND, "unknown runtime");
+    };
+    let Some(arch) = rec.arch.as_deref() else {
+        return err(
+            StatusCode::CONFLICT,
+            "this runtime has not said what it runs on yet; it does when it connects",
+        );
+    };
+    let placement = match store.placements_for(&id) {
+        Ok(list) => list.into_iter().find(|p| p.plugin_id == req.plugin_id),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("store: {e}")),
+    };
+    let Some(mut placement) = placement else {
+        return err(
+            StatusCode::NOT_FOUND,
+            format!("{} is not on this runtime", req.plugin_id),
+        );
+    };
+    let Some(at) = placement.engines.iter().position(|e| e.kind == req.kind) else {
+        return err(
+            StatusCode::NOT_FOUND,
+            format!("{} runs no {} engine", req.plugin_id, req.kind),
+        );
+    };
+    let series = placement.engines[at].abi.clone();
+    let from = placement.engines[at].version.clone();
+    let index = match reg.index().await {
+        Ok(i) => i,
+        Err(e) => {
+            return err(
+                StatusCode::BAD_GATEWAY,
+                format!("registry lookup failed: {e:#}"),
+            )
+        }
+    };
+    let target = match &req.version {
+        Some(v) => index.engine(&req.kind, v, arch).filter(|e| e.abi == series),
+        None => index.newest_engine(&req.kind, &series, arch),
+    };
+    let Some(target) = target else {
+        return err(
+            StatusCode::NOT_FOUND,
+            format!(
+                "the registry lists no {} {} for {arch} in series {series}",
+                req.kind,
+                req.version.as_deref().unwrap_or("build")
+            ),
+        );
+    };
+    if target.version != from {
+        placement.engines[at] = PlacedInterpreter {
+            kind: target.kind.clone(),
+            version: target.version.clone(),
+            abi: target.abi.clone(),
+            sha256: target.sha256.clone(),
+        };
+        if let Err(e) = store.place(&placement) {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, format!("store: {e}"));
+        }
+        nudge_runtime(&state, &id);
+        let e = crate::audit::entry_from_claims(&claims, "plugin_runtime.engine_updated")
+            .with_target("plugin", req.plugin_id.clone());
+        crate::audit::emit(&state, e).await;
+        tracing::info!(
+            runtime_id = %id, plugin_id = %req.plugin_id, kind = %req.kind,
+            from = %from, to = %target.version,
+            "Moved {}'s {} from {from} to {}, asked for by {}; runtime {id} fetches it and \
+             restarts the plugin with it at its next check-in",
+            req.plugin_id, req.kind, target.version, claims.sub
+        );
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "plugin_id": req.plugin_id,
+            "kind": req.kind,
+            "from": from,
+            "version": target.version,
+        })),
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod interpreter_tests {
     /// A runtime's key is verified once and then known, until it changes.
@@ -1488,6 +1778,8 @@ mod interpreter_tests {
                 abi: format!("cp{}", v.split('.').take(2).collect::<String>()),
                 sha256: String::new(),
             }),
+            engines: Vec::new(),
+            topics: Vec::new(),
         }
     }
 
@@ -1501,6 +1793,35 @@ mod interpreter_tests {
             ]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn an_engine_use_lists_what_it_can_move_to() {
+        let mut p = placed("rt-a", "plugin.zigbee", None);
+        p.engines = vec![PlacedInterpreter {
+            kind: "zigbee2mqtt".into(),
+            version: "2.14.4".into(),
+            abi: "2".into(),
+            sha256: String::new(),
+        }];
+        let index: crate::registry::RegistryIndex = serde_json::from_value(json!({
+            "engines": [
+                {"kind": "zigbee2mqtt", "version": "2.9.0", "abi": "2", "os": "linux", "arch": "x86_64", "url": "e", "sha256": "1"},
+                {"kind": "zigbee2mqtt", "version": "2.14.4", "abi": "2", "os": "linux", "arch": "x86_64", "url": "e", "sha256": "2"},
+                {"kind": "zigbee2mqtt", "version": "2.15.0", "abi": "2", "os": "linux", "arch": "x86_64", "url": "e", "sha256": "3"},
+                {"kind": "zigbee2mqtt", "version": "2.16.0", "abi": "2", "os": "linux", "arch": "aarch64", "url": "e", "sha256": "4"},
+                {"kind": "zigbee2mqtt", "version": "3.0.0", "abi": "3", "os": "linux", "arch": "x86_64", "url": "e", "sha256": "5"}
+            ]
+        }))
+        .unwrap();
+        let uses = engine_uses(|_| Some("x86_64".into()), &[p.clone()], &index);
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].update.as_deref(), Some("2.15.0"));
+        assert_eq!(uses[0].available, vec!["2.15.0", "2.14.4", "2.9.0"]);
+        // A runtime that has not said its CPU has nothing offered.
+        let unknown = engine_uses(|_| None, &[p], &index);
+        assert_eq!(unknown[0].update, None);
+        assert!(unknown[0].available.is_empty());
     }
 
     #[test]

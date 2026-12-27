@@ -288,6 +288,8 @@ mod tests {
             config: String::new(),
             placed_at: chrono::Utc::now(),
             interpreter: None,
+            engines: Vec::new(),
+            topics: Vec::new(),
         }
     }
 
