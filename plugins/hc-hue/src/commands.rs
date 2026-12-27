@@ -410,10 +410,12 @@ pub fn parse_homecore_command(payload: Value) -> PluginCommand {
     if payload.get("path").is_some() {
         return PluginCommand::Raw(payload);
     }
-    let names = payload
-        .as_object()
-        .map(|o| o.keys().cloned().collect::<Vec<_>>().join(", "))
-        .unwrap_or_default();
+    // Without homeCore's own keys, which are in every command.
+    let names = plugin_sdk_rs::command_fields(&payload)
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
     PluginCommand::Invalid(format!(
         "nothing a Hue device takes in this command ({names}): check each name and that its value has the right type"
     ))

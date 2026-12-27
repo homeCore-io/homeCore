@@ -185,6 +185,28 @@ pub fn command_id(payload: &JsonValue) -> Option<&str> {
         .and_then(JsonValue::as_str)
 }
 
+/// The keys core adds to every command for its own bookkeeping
+/// ([`with_command_change_metadata`]): `_hc` and `correlation_id`. They are
+/// not device attributes.
+pub const COMMAND_METADATA_KEYS: [&str; 2] = ["_hc", "correlation_id"];
+
+/// What a command asks of the device: the payload without core's own keys
+/// ([`COMMAND_METADATA_KEYS`]). A plugin that reports or refuses keys it does
+/// not know, or passes a command on to a device, works from this; otherwise it
+/// complains about every command. Read [`command_id`] from the raw payload
+/// first. Empty for a payload that is not an object.
+pub fn command_fields(payload: &JsonValue) -> serde_json::Map<String, JsonValue> {
+    payload
+        .as_object()
+        .map(|o| {
+            o.iter()
+                .filter(|(k, _)| !COMMAND_METADATA_KEYS.contains(&k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Add reserved homeCore state-change metadata to a state payload.
 ///
 /// Plugins should use this when they know the provenance of the state update,
@@ -667,6 +689,18 @@ pub enum RoomNamedBy {
 
 #[cfg(test)]
 mod tests {
+
+    /// What core stamps on a command is exactly what `command_fields` takes
+    /// back off: a key added to one and not the other shows up here.
+    #[test]
+    fn command_fields_is_the_command_without_what_core_added() {
+        let asked = serde_json::json!({"on": true, "brightness_pct": 40});
+        let change = DeviceChange::default().with_correlation_id(Some("r-1".into()));
+        let sent = with_command_change_metadata(asked.clone(), &change);
+        assert!(sent.get("_hc").is_some() && sent.get("correlation_id").is_some());
+        assert_eq!(JsonValue::Object(command_fields(&sent)), asked);
+        assert!(command_fields(&serde_json::json!([1])).is_empty());
+    }
 
     /// What a state report moves is not metadata; anything a person or a
     /// registration sets is — including a field added after this was written.
