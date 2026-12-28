@@ -160,8 +160,9 @@ pub async fn wait_for_supervisors(within: Duration) -> bool {
     .is_ok()
 }
 
-/// Long enough for a supervisor to ask its plugin to stop and then kill it.
-pub const STOP_ALL_WITHIN: Duration = Duration::from_secs(SHUTDOWN_GRACE.as_secs() * 2 + 1);
+/// Long enough for a supervisor to ask its plugin to stop, kill it if it
+/// stays, and end whatever the plugin left running ([`end_leftovers`]).
+pub const STOP_ALL_WITHIN: Duration = Duration::from_secs(SHUTDOWN_GRACE.as_secs() * 3 + 1);
 
 // ── Supervisor ─────────────────────────────────────────────────────────────
 
@@ -264,16 +265,21 @@ async fn supervise(
         // missing field and the path every single time. Core recorded
         // `code Some(1)` and nothing else, and the operator was left staring at
         // a plugin that was "offline" for no stated reason.
-        let mut child = match Command::new(&binary)
+        let mut command = Command::new(&binary);
+        let command = command
             .arg(&config)
             // Core's own id: a plugin started this way stops if core is gone
             // without stopping it first, rather than running beside the next
             // core's copy (plugin-sdk-rs `SUPERVISED_ENV`).
             .env("HOMECORE_SUPERVISED", std::process::id().to_string())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-        {
+            .stderr(std::process::Stdio::piped());
+        // Its own process group, so that what it starts can be found and
+        // ended with it: a plugin started through a wrapper script, or one
+        // that runs a helper, used to leave those running when it was stopped.
+        #[cfg(unix)]
+        let command = command.process_group(0);
+        let mut child = match command.spawn() {
             Ok(c) => c,
             Err(e) => {
                 error!(
@@ -301,6 +307,10 @@ async fn supervise(
                 continue;
             }
         };
+
+        // The plugin's process group is its own pid (`process_group(0)` above);
+        // kept now, because the pid is gone from `child` once it has ended.
+        let group = child.id();
 
         // Drain both streams: echo to our own stdout so a terminal still shows
         // plugin output as it always did, and keep the last few lines so the
@@ -372,6 +382,9 @@ async fn supervise(
             tokio::select! {
                 result = child.wait() => {
                     let uptime = started_at.elapsed();
+                    // Whatever it started must not outlive it into the next
+                    // launch, where there would then be two.
+                    end_leftovers(group, &entry.id, false).await;
                     match result {
                         Ok(status) if status.success() => {
                             ended = format!("it exited on its own (code 0) after {}", ago(uptime));
@@ -435,7 +448,7 @@ async fn supervise(
                         ago(started_at.elapsed())
                     );
                     set_status(&plugins, &event_bus, &entry.id, "not_responding").await;
-                    kill_child(&mut child, &entry.id).await;
+                    kill_child(&mut child, group, &entry.id).await;
                     went_quiet = true;
                     break 'wait started_at.elapsed()
                 }
@@ -443,7 +456,7 @@ async fn supervise(
                     match cmd {
                         Some(PluginCommand::Stop) => {
                             info!(plugin_id = %entry.id, "Stopping {}, as asked", entry.id);
-                            kill_child(&mut child, &entry.id).await;
+                            kill_child(&mut child, group, &entry.id).await;
                             stopped_by_command = true;
                             break 'wait started_at.elapsed()
                         }
@@ -451,7 +464,7 @@ async fn supervise(
                             info!(plugin_id = %entry.id, "Restarting {}, as asked (or its settings changed)", entry.id);
                             ended = "it was asked to restart".to_string();
                             asked = true;
-                            kill_child(&mut child, &entry.id).await;
+                            kill_child(&mut child, group, &entry.id).await;
                             backoff_secs = MIN_BACKOFF;
                             break 'wait started_at.elapsed()
                         }
@@ -460,14 +473,14 @@ async fn supervise(
                             continue 'wait;
                         }
                         None => {
-                            kill_child(&mut child, &entry.id).await;
+                            kill_child(&mut child, group, &entry.id).await;
                             return;
                         }
                     }
                 }
                 _ = wait_for_shutdown(&mut shutdown) => {
                     info!(plugin_id = %entry.id, "homeCore is shutting down; stopping {}", entry.id);
-                    kill_child(&mut child, &entry.id).await;
+                    kill_child(&mut child, group, &entry.id).await;
                     set_status(&plugins, &event_bus, &entry.id, "stopped").await;
                     return;
                 }
@@ -579,8 +592,10 @@ fn quiet(
 
 /// Stop a plugin: ask first (SIGTERM), so it can leave what it controls
 /// safe — hc-thermostat turns off the heaters it was running — and only kill
-/// it (SIGKILL) if it hasn't gone within [`SHUTDOWN_GRACE`].
-async fn kill_child(child: &mut tokio::process::Child, plugin_id: &str) {
+/// it (SIGKILL) if it hasn't gone within [`SHUTDOWN_GRACE`]. Then end
+/// anything it started that is still running ([`end_leftovers`]). `group` is
+/// its process group, as taken when it was started.
+async fn kill_child(child: &mut tokio::process::Child, group: Option<u32>, plugin_id: &str) {
     if ask_to_stop(child) {
         if let Ok(r) = tokio::time::timeout(SHUTDOWN_GRACE, child.wait()).await {
             if let Err(e) = r {
@@ -591,6 +606,7 @@ async fn kill_child(child: &mut tokio::process::Child, plugin_id: &str) {
                      it is taken as stopped"
                 );
             }
+            end_leftovers(group, plugin_id, false).await;
             return;
         }
         warn!(
@@ -621,6 +637,151 @@ async fn kill_child(child: &mut tokio::process::Child, plugin_id: &str) {
              running. Check for a leftover {plugin_id} process",
             SHUTDOWN_GRACE.as_secs()
         ),
+    }
+    // It had its chance to stop and was killed: what it started is not asked
+    // a second time.
+    end_leftovers(group, plugin_id, true).await;
+}
+
+/// How often [`end_leftovers`] looks again while it waits.
+const LEFTOVER_POLL: Duration = Duration::from_millis(50);
+
+/// End what a plugin left running after it ended itself: the real program
+/// behind a wrapper script that did not `exec` it, or a helper the plugin
+/// started. Nothing else stops these — a wrapper dies at SIGTERM without
+/// passing it on — and the next launch would run beside them.
+///
+/// The leftovers are asked first (SIGTERM) and get [`SHUTDOWN_GRACE`], unless
+/// `kill_now`: the plugin itself had to be killed, so they are killed too.
+#[cfg(unix)]
+async fn end_leftovers(group: Option<u32>, plugin_id: &str, kill_now: bool) {
+    use nix::sys::signal::{killpg, Signal};
+    use nix::unistd::Pid;
+    let Some(group) = group else { return };
+    let left = group_members(group);
+    if left.is_empty() {
+        return;
+    }
+    let pg = Pid::from_raw(group as i32);
+    if !kill_now {
+        warn!(
+            plugin_id,
+            pids = ?left,
+            "{plugin_id} has ended, but {} it started {} still running (pids in `pids`): it was \
+             started through a wrapper script, or left a helper behind. Asking {} to stop \
+             (SIGTERM), so the next start does not run beside {}",
+            count(left.len()),
+            if left.len() == 1 { "is" } else { "are" },
+            them(left.len()),
+            them(left.len()),
+        );
+        let _ = killpg(pg, Signal::SIGTERM);
+        let asked = std::time::Instant::now();
+        while asked.elapsed() < SHUTDOWN_GRACE {
+            tokio::time::sleep(LEFTOVER_POLL).await;
+            if group_members(group).is_empty() {
+                return;
+            }
+        }
+    }
+    let left = group_members(group);
+    if left.is_empty() {
+        return;
+    }
+    warn!(
+        plugin_id,
+        pids = ?left,
+        "Killing {} {plugin_id} started (pids in `pids`): {}",
+        count(left.len()),
+        if kill_now {
+            format!("{plugin_id} itself had to be killed, so what it started is not asked first")
+        } else {
+            format!(
+                "still running {} s after being asked to stop (SIGTERM)",
+                SHUTDOWN_GRACE.as_secs()
+            )
+        }
+    );
+    let _ = killpg(pg, Signal::SIGKILL);
+    let killed = std::time::Instant::now();
+    while killed.elapsed() < Duration::from_secs(1) {
+        tokio::time::sleep(LEFTOVER_POLL).await;
+        if group_members(group).is_empty() {
+            return;
+        }
+    }
+    warn!(
+        plugin_id,
+        pids = ?group_members(group),
+        "Processes {plugin_id} started were still there 1 s after being killed (SIGKILL; pids in \
+         `pids`); they may still be running. Check for them and end them by hand"
+    );
+}
+
+#[cfg(not(unix))]
+async fn end_leftovers(_group: Option<u32>, _plugin_id: &str, _kill_now: bool) {}
+
+#[cfg(unix)]
+fn count(n: usize) -> String {
+    if n == 1 {
+        "one process".to_string()
+    } else {
+        format!("{n} processes")
+    }
+}
+
+#[cfg(unix)]
+fn them(n: usize) -> &'static str {
+    if n == 1 {
+        "it"
+    } else {
+        "them"
+    }
+}
+
+/// The processes still running in a process group. Ended ones nobody has
+/// collected yet (zombies) are not counted: homeCore is process 1 in its
+/// container and inherits every orphan, so a plain "does the group exist"
+/// would say yes for ever.
+#[cfg(target_os = "linux")]
+fn group_members(group: u32) -> Vec<u32> {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| stat_state_and_group(&stat))
+                .is_some_and(|(state, pg)| pg == group && state != 'Z' && state != 'X')
+        })
+        .collect()
+}
+
+/// State and process group from a `/proc/<pid>/stat` line. The command name
+/// sits in brackets and may itself hold spaces and brackets, so the fields
+/// are counted from the last `)`.
+#[cfg(target_os = "linux")]
+fn stat_state_and_group(stat: &str) -> Option<(char, u32)> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let _parent = fields.next()?;
+    let group = fields.next()?.parse().ok()?;
+    Some((state, group))
+}
+
+/// Elsewhere there is no cheap list of a group's members: ask whether the
+/// group can still be signalled, and name the group itself.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn group_members(group: u32) -> Vec<u32> {
+    use nix::sys::signal::killpg;
+    use nix::unistd::Pid;
+    if killpg(Pid::from_raw(group as i32), None).is_ok() {
+        vec![group]
+    } else {
+        Vec::new()
     }
 }
 
@@ -829,7 +990,7 @@ mod stop_tests {
         tokio::io::AsyncReadExt::read_exact(&mut out, &mut buf)
             .await
             .unwrap();
-        kill_child(&mut child, "test").await;
+        kill_child(&mut child, None, "test").await;
         assert_eq!(std::fs::read_to_string(&mark).unwrap().trim(), "asked");
     }
 
@@ -848,9 +1009,114 @@ mod stop_tests {
             .await
             .unwrap();
         let t = std::time::Instant::now();
-        kill_child(&mut child, "test").await;
+        kill_child(&mut child, None, "test").await;
         assert!(child.try_wait().unwrap().is_some(), "still running");
         assert!(t.elapsed() >= SHUTDOWN_GRACE);
+    }
+
+    /// A wrapper script that does not `exec` its plugin, started as homeCore
+    /// starts one: in a process group of its own. Says "up" once the real
+    /// program behind it is running, and writes that program's pid to `pid`.
+    #[cfg(target_os = "linux")]
+    async fn wrapped(inner: &str, pid: &std::path::Path) -> (tokio::process::Child, u32) {
+        let script = format!(
+            "sh -c '{inner} echo $$ > {}; echo up; while true; do sleep 0.1; done' & wait",
+            pid.display()
+        );
+        let mut child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .stdout(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut out = child.stdout.take().unwrap();
+        let mut buf = [0u8; 3];
+        tokio::io::AsyncReadExt::read_exact(&mut out, &mut buf)
+            .await
+            .unwrap();
+        let inner_pid = std::fs::read_to_string(pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        (child, inner_pid)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn running(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|s| stat_state_and_group(&s))
+            .is_some_and(|(state, _)| state != 'Z' && state != 'X')
+    }
+
+    /// The wrapper dies at SIGTERM without passing it on. The program behind
+    /// it used to run on, beside the next launch; it is now asked to stop too.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn what_a_wrapper_started_is_stopped_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut child, inner) = wrapped("", &dir.path().join("pid")).await;
+        let group = child.id();
+        assert!(running(inner));
+        let t = std::time::Instant::now();
+        kill_child(&mut child, group, "test").await;
+        assert!(!running(inner), "the wrapped program is still running");
+        assert!(group_members(group.unwrap()).is_empty());
+        assert!(
+            t.elapsed() < SHUTDOWN_GRACE,
+            "one that stops when asked is not waited for: {:?}",
+            t.elapsed()
+        );
+    }
+
+    /// …and killed if it ignores the asking, within the time shutdown allows
+    /// each plugin.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn what_a_wrapper_started_is_killed_if_it_ignores_the_asking() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut child, inner) = wrapped("trap \"\" TERM;", &dir.path().join("pid")).await;
+        let group = child.id();
+        let t = std::time::Instant::now();
+        kill_child(&mut child, group, "test").await;
+        assert!(!running(inner), "the wrapped program is still running");
+        assert!(t.elapsed() >= SHUTDOWN_GRACE);
+        assert!(t.elapsed() < STOP_ALL_WITHIN, "{:?}", t.elapsed());
+    }
+
+    /// A plugin that ends by itself and leaves a helper behind: the helper is
+    /// ended before the plugin is started again.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn what_a_plugin_left_behind_is_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut child, inner) = wrapped("", &dir.path().join("pid")).await;
+        let group = child.id();
+        child.start_kill().unwrap();
+        child.wait().await.unwrap();
+        assert!(running(inner), "the helper outlives the plugin, as before");
+        end_leftovers(group, "test", false).await;
+        assert!(!running(inner));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stat_line_is_read_past_a_name_with_spaces_and_brackets() {
+        assert_eq!(
+            stat_state_and_group("4242 (my (odd) name) S 1 4200 4200 0 -1 4194560"),
+            Some(('S', 4200))
+        );
+        assert_eq!(stat_state_and_group("7 (sh) Z 1 7 7 0 -1"), Some(('Z', 7)));
+        assert_eq!(stat_state_and_group("nonsense"), None);
+    }
+
+    /// Stopping every plugin must fit in what shutdown waits for: asked, killed,
+    /// and its leftovers ended.
+    #[test]
+    fn shutdown_allows_for_every_step_of_stopping_a_plugin() {
+        assert!(STOP_ALL_WITHIN > SHUTDOWN_GRACE * 3);
     }
 }
 
