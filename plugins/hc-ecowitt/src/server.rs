@@ -116,11 +116,15 @@ async fn handle_report(
 }
 
 /// How long the receiver may hear nothing before it says so. A gateway posts
-/// every 60 s by default, so this is many missed reports, not a hiccup.
-const SILENCE_WARN_AFTER: Duration = Duration::from_secs(10 * 60);
+/// every 60 s by default, so this is three reports missed in a row.
+const SILENCE_WARN_AFTER: Duration = Duration::from_secs(3 * 60);
 
-/// How often the watchdog re-checks (and so how often it repeats a complaint).
-const SILENCE_CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
+/// How often the watchdog looks: often, so sensors are said offline soon
+/// after their readings stop.
+const SILENCE_CHECK_EVERY: Duration = Duration::from_secs(30);
+
+/// How many looks pass between repeats of the same complaint (five minutes).
+const SILENCE_REPEAT_EVERY: u32 = 10;
 
 /// What the silence watchdog needs to know to word its notices: where the
 /// receiver listens, and whether the gateway is also polled.
@@ -133,8 +137,8 @@ pub struct SilenceWatch {
 }
 
 impl SilenceWatch {
-    /// How long without a report counts as silence. Ten minutes, or three
-    /// missed polls when the poll interval is longer than that.
+    /// How long without a report counts as silence. Three minutes, or three
+    /// missed polls when the poll interval is longer than a minute.
     fn warn_after(&self) -> Duration {
         match self.poll {
             Some((_, secs)) => SILENCE_WARN_AFTER.max(Duration::from_secs(secs.saturating_mul(3))),
@@ -165,10 +169,27 @@ pub async fn watch_for_silence(
     watch: SilenceWatch,
     notices: PluginNotices,
 ) {
+    let started = Instant::now();
+    let mut was_silent = false;
+    let mut looks: u32 = 0;
     loop {
         tokio::time::sleep(SILENCE_CHECK_EVERY).await;
+        looks = looks.wrapping_add(1);
         let since = state.last_report.lock().await.map(|at| at.elapsed());
-        check_silence(since, &watch, &notices);
+        // Silent: no report for long enough, counted from the start when none
+        // has come this run.
+        let silent = since.unwrap_or_else(|| started.elapsed()) >= watch.warn_after();
+        // Said when it changes, then every five minutes while it lasts; and
+        // while data flows, each look clears what an earlier one raised.
+        if silent != was_silent || !silent || looks.is_multiple_of(SILENCE_REPEAT_EVERY) {
+            if silent || since.is_some() {
+                check_silence(since, &watch, &notices);
+            }
+            was_silent = silent;
+        }
+        // A notice is not enough: sensors whose readings have stopped must
+        // read offline too, or their last values look current for hours.
+        state.registry.lock().await.mark_stale().await;
     }
 }
 
@@ -238,7 +259,7 @@ pub fn check_silence(since: Option<Duration>, watch: &SilenceWatch, notices: &Pl
         (None, Some((gateway_ip, _))) => {
             warn!(
                 gateway_ip = %gateway_ip,
-                "No data has EVER arrived from the Ecowitt gateway at {gateway_ip}: no poll has \
+                "No data has arrived since the plugin started from the Ecowitt gateway at {gateway_ip}: no poll has \
                  returned readings and no upload has arrived. Earlier log lines say why each poll \
                  failed; check [ecowitt].gateway_ip is the gateway's address."
             );
@@ -261,7 +282,7 @@ pub fn check_silence(since: Option<Duration>, watch: &SilenceWatch, notices: &Pl
             warn!(
                 bind_addr = %bind_addr,
                 port,
-                "No gateway report has EVER arrived, and the receiver is bound to loopback, so a \
+                "No gateway report has arrived since the plugin started, and the receiver is bound to loopback, so a \
                  gateway anywhere else on the network cannot reach it, and its POSTs are being \
                  dropped with no error at either end. Set [ecowitt].bind_addr = \"0.0.0.0\" and \
                  list the gateway in [ecowitt].allowed_source_ips."
@@ -273,7 +294,7 @@ pub fn check_silence(since: Option<Duration>, watch: &SilenceWatch, notices: &Pl
                 PluginNotice::error(
                     "no_reports_received",
                     format!(
-                        "No gateway upload has ever arrived, and the receiver is bound to \
+                        "No gateway upload has arrived since the plugin started, and the receiver is bound to \
                          {bind_addr}:{port}, so a gateway elsewhere on the network cannot \
                          reach it."
                     ),
@@ -291,7 +312,7 @@ pub fn check_silence(since: Option<Duration>, watch: &SilenceWatch, notices: &Pl
             warn!(
                 bind_addr = %bind_addr,
                 port,
-                "No gateway report has EVER arrived. Check the gateway's custom-upload \
+                "No gateway report has arrived since the plugin started. Check the gateway's custom-upload \
                  settings point at this host and port (Protocol=Ecowitt, \
                  Path=/data/report/), and that nothing between them is blocking the port."
             );
@@ -301,7 +322,7 @@ pub fn check_silence(since: Option<Duration>, watch: &SilenceWatch, notices: &Pl
                 PluginNotice::error(
                     "no_reports_received",
                     format!(
-                        "No gateway upload has ever arrived. The receiver is listening on \
+                        "No gateway upload has arrived since the plugin started. The receiver is listening on \
                          {bind_addr}:{port}, so nothing is reaching it."
                     ),
                 )

@@ -1606,7 +1606,7 @@ dependencies = [
 
 [[package]]
 name = "hc-ecowitt"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
