@@ -603,6 +603,11 @@ one question, and nothing appears on both.
 
 **Overview (`plugin.page`): is it working, and what needs me?**
 
+- Draw the live state, don't list it. Open with a picture of what the plugin
+  runs as it is now: dials for thermostats, strips in their colors, a map of
+  the network, a wall of camera stills, a day's chart. Panels of text and
+  tables of numbers make a bland page nobody reads. See hc-wled (strips),
+  hc-zwave (route map), hc-thermostat (dials) and hc-hue (rooms) for the bar.
 - Figures at a glance (`hc-stats`), then what needs a look, each with a button
   that opens the device or the setting.
 - The hub, bridge, controller or account: how it is connected, and signing in

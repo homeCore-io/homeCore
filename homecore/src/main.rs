@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 /// Wait for SIGTERM or SIGINT and return.
@@ -57,6 +57,81 @@ async fn wait_for_shutdown_signal() {
              every plugin is stopped"
         );
     }
+}
+
+/// How long the saves at the very end may take (device state, last-heard
+/// times, queued history) before [`exit_if_shutdown_overruns`] gives up on
+/// them.
+const FINAL_SAVES_WITHIN: Duration = Duration::from_secs(10);
+
+/// After the first signal: a second one means "now". Whoever sends it has
+/// stopped waiting, so homeCore exits at once instead of finishing the
+/// orderly stop. Without this the second signal was swallowed — the handler
+/// stays installed once tokio has taken a signal over — and the only way
+/// left to end a stuck shutdown was SIGKILL.
+async fn exit_on_second_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (Ok(mut term), Ok(mut int)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+        ) else {
+            warn!(
+                "Could not listen for a second SIGTERM or SIGINT while stopping; if the stop \
+                 hangs it ends by its own time limit, or needs SIGKILL"
+            );
+            return;
+        };
+        let which = tokio::select! {
+            _ = term.recv() => "SIGTERM",
+            _ = int.recv() => "SIGINT",
+        };
+        error!(
+            "homeCore was asked to stop a second time ({which}) before it had finished \
+             stopping; exiting now without the rest of the orderly stop. Device changes from \
+             the last second may not be saved, and a plugin may still be running: each stops \
+             itself once homeCore is gone"
+        );
+        std::process::exit(1);
+    }
+    #[cfg(not(unix))]
+    {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            error!(
+                "homeCore was interrupted a second time (Ctrl-C) before it had finished \
+                 stopping; exiting now without the rest of the orderly stop"
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+/// The whole stop has a limit, however it was asked for (a signal, or a
+/// restart from the API): the API's drain, the plugins, and the last saves
+/// each have their own, and this is their sum. Past it something is waiting
+/// on what will never come, and Docker or systemd would kill homeCore
+/// anyway, without a word in the log about why.
+async fn exit_if_shutdown_overruns(
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    drain_timeout_secs: u64,
+) {
+    wait_for_shutdown_watch(shutdown).await;
+    let limit = Duration::from_secs(drain_timeout_secs + 1)
+        + plugin_manager::STOP_ALL_WITHIN
+        + FINAL_SAVES_WITHIN;
+    tokio::time::sleep(limit).await;
+    error!(
+        limit_secs = limit.as_secs(),
+        "homeCore had still not stopped {} s after it began to: the API gets {} s, the plugins \
+         {} s and the last saves {} s, and one of them is stuck. Exiting now. Device changes \
+         from the last second may not be saved; the lines above say which step was reached",
+        limit.as_secs(),
+        drain_timeout_secs + 1,
+        plugin_manager::STOP_ALL_WITHIN.as_secs(),
+        FINAL_SAVES_WITHIN.as_secs(),
+    );
+    std::process::exit(1);
 }
 
 async fn wait_for_shutdown_watch(mut shutdown: tokio::sync::watch::Receiver<bool>) {
@@ -906,7 +981,12 @@ async fn main() -> Result<()> {
     tokio::spawn(async move {
         wait_for_shutdown_signal().await;
         let _ = shutdown_tx_signal.send(true);
+        exit_on_second_signal().await;
     });
+    tokio::spawn(exit_if_shutdown_overruns(
+        shutdown_rx.clone(),
+        config.shutdown.drain_timeout_secs,
+    ));
 
     let calendar_dir = PathBuf::from(&config.calendars.dir);
     let calendar_expansion_days = config.calendars.expansion_days;
@@ -2007,6 +2087,11 @@ async fn main() -> Result<()> {
     if shutdown_requested && api_result.is_ok() {
         // Each plugin's supervisor began stopping it when shutdown was
         // signalled; exiting before they finish leaves plugins running.
+        info!(
+            "Stopping homeCore: the API server has stopped; waiting up to {} s for the plugins \
+             to stop",
+            plugin_manager::STOP_ALL_WITHIN.as_secs()
+        );
         if !plugin_manager::wait_for_supervisors(plugin_manager::STOP_ALL_WITHIN).await {
             warn!(
                 "Not every plugin had stopped within {} s when homeCore exited; check for \
@@ -2017,6 +2102,13 @@ async fn main() -> Result<()> {
     }
     // Saved however the API stopped: device state changed in the last second
     // and "last heard" times live only in memory until flushed.
+    if shutdown_requested {
+        info!(
+            "Stopping homeCore: saving device state, last-heard times and queued history \
+             (up to {} s)",
+            FINAL_SAVES_WITHIN.as_secs()
+        );
+    }
     if let Err(e) = seen_store.flush_devices().await {
         warn!(
             error = %e,

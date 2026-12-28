@@ -1,6 +1,6 @@
 [Unit]
 Description=homeCore Home Automation Server
-Documentation=https://github.com/homeCore-io/homeCore
+Documentation=https://homecore.io/docs/administration/systemd-deployment
 After=network-online.target
 Wants=network-online.target
 
