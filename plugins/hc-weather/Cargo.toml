@@ -13,6 +13,8 @@ min_core = "0.3.5"
 name = "Weather"
 # Where the web app's Catalog groups it.
 category = "Weather"
+# One per homeCore: one Weather plugin serves every place it is given.
+single_instance = true
 
 [[bin]]
 name = "hc-weather"

@@ -602,6 +602,16 @@ async fn say_alerts(s: &Shared, device_id: &str, patch: &Value, force: bool) {
 /// Run forever: connect, keep the network current, reconnect with back-off.
 pub async fn run(s: Arc<Shared>, cmd_rx: mpsc::Receiver<(String, Value)>) {
     tokio::spawn(command_intake(s.clone(), cmd_rx));
+    if s.cfg.server.url.trim().is_empty() {
+        // Nothing to dial: wait for an address, without a failed connection
+        // every few seconds. The notice on the plugin's page says the same.
+        s.net().connection.state = "not configured";
+        warn!(
+            "No zwave-js-server address is set, so nothing is connected and no Z-Wave device \
+             will appear. Set the server address in the plugin's Settings"
+        );
+        std::future::pending::<()>().await;
+    }
     let mut backoff = 2u64;
     let mut polled = false;
     loop {

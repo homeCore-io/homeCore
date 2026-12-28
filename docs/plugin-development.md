@@ -358,6 +358,11 @@ devices (`zwave-2.<local>`). The SDK builds ids and topics from
   twice. In a copy, leave discovery to an action the person presses, and
   give an address no default (a copy with nothing set raises a notice
   saying what to set).
+- **Copies are for plugins that drive one controller each** (Z-Wave, Zigbee,
+  Matter, Lutron, Caséta, an Ecowitt console). A plugin that serves every
+  controller it is given from one instance (Hue, Reolink, WLED, Roku, Sonos)
+  has nothing to gain from a copy and would list each device twice: mark it
+  install-once.
 - **A plugin that must run once** per homeCore says so:
   `single_instance = true` in `[package.metadata.homecore]` (Rust),
   `[tool.homecore]` (Python) or a hand-written `plugin.toml`.

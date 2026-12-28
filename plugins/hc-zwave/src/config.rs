@@ -189,8 +189,29 @@ impl Config {
     pub fn load(path: &str) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("Cannot read config {path}: {e}"))?;
-        toml::from_str(&text).map_err(|e| anyhow::anyhow!("Config parse error in {path}: {e}"))
+        Self::parse(&text).map_err(|e| anyhow::anyhow!("Config parse error in {path}: {e}"))
     }
+
+    /// The config as written, with one difference for a copy of the plugin
+    /// (`plugin.zwave-2`): an address that is not set stays empty. The
+    /// default address is where the first copy's zwave-js-server usually is,
+    /// and a second plugin on one server would list every node twice and
+    /// have two programs driving inclusion and the locks.
+    pub fn parse(text: &str) -> std::result::Result<Self, toml::de::Error> {
+        let mut cfg: Self = toml::from_str(text)?;
+        if cfg.homecore.plugin_id != PACKAGE && !sets_server_url(text) {
+            cfg.server.url.clear();
+        }
+        Ok(cfg)
+    }
+}
+
+/// Whether the file itself gives `[server] url`.
+fn sets_server_url(text: &str) -> bool {
+    text.parse::<toml::Table>()
+        .ok()
+        .and_then(|t| t.get("server")?.get("url").cloned())
+        .is_some()
 }
 
 // ---------------------------------------------------------------------------
@@ -307,6 +328,21 @@ mod tests {
     }
 
     use super::*;
+
+    /// A copy never starts on the address the first copy is probably using.
+    #[test]
+    fn a_copy_with_no_address_set_has_none() {
+        let copy = "[homecore]\nplugin_id = \"plugin.zwave-2\"\n";
+        assert_eq!(Config::parse(copy).unwrap().server.url, "");
+        // One it was given is kept, the default address included.
+        let set = format!("{copy}[server]\nurl = \"ws://localhost:3000\"\n");
+        assert_eq!(
+            Config::parse(&set).unwrap().server.url,
+            "ws://localhost:3000"
+        );
+        // The first copy keeps its default.
+        assert_eq!(Config::parse("").unwrap().server.url, "ws://localhost:3000");
+    }
 
     /// The descriptor is authoritative — the editor renders it instead of
     /// deriving a form from the schema — so anything it omits becomes
