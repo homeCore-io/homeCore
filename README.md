@@ -96,7 +96,7 @@ wscat -c "ws://localhost:8080/api/v1/events/stream?token=$TOKEN"
 
 | | |
 |---|---|
-| **Automations** | 22 kinds of trigger, 16 conditions (with `Not`, `And`, `Or`, `Xor` nesting) and 44 actions, plus Rhai scripts. Written in the app's editor or as RON files that reload when saved. Every run is kept with what it did and why. |
+| **Automations** | 22 trigger types, 16 condition types (with `Not`, `And`, `Or`, `Xor` nesting) and 44 action types, plus Rhai scripts. Written in the app's editor or as RON files that reload when saved. Every run is kept with what it did and why. |
 | **Scenes, modes and helpers** | homeCore's own scenes beside the ones your hubs already have. Modes that follow the sun or a switch. Timers and switches to build automations from. Rotations that step through choices. |
 | **Alerts** | A battery is low, a door was left open, a bridge stopped answering. Plugins raise their own. Each one can notify you or start an automation. |
 | **Plugins** | Separate programs, one per kind of hardware, installed from a signed catalog in the app. Written in Rust, Python, Node.js or .NET. Each signs in to the broker with its own login and may use only its own topics. |
