@@ -1,35 +1,43 @@
 # hc-hue
 
-[![CI](https://github.com/homeCore-io/hc-hue/actions/workflows/ci.yml/badge.svg)](https://github.com/homeCore-io/hc-hue/actions/workflows/ci.yml) [![Release](https://github.com/homeCore-io/hc-hue/actions/workflows/release.yml/badge.svg)](https://github.com/homeCore-io/hc-hue/actions/workflows/release.yml) [![Dashboard](https://img.shields.io/badge/builds-dashboard-blue?style=flat-square)](https://homecore-io.github.io/ci-glance/)
+**Philips Hue in homeCore.** Lights, rooms, scenes, sensors and switches from one bridge or several, live.
 
-Bridges Philips Hue devices into homeCore via the CLIP v2 API with real-time eventstream updates.
+<p align="center"><img src="docs/overview.webp" alt="The Hue plugin's Overview: how many lights are on, each room with its lights and its scenes as their colors" width="860"></p>
 
-## What it does
+[User guide](https://homecore.io/docs/plugins/hue) · [All plugins](https://homecore.io/docs/plugins/overview) · [Release notes](https://homecore.io/docs/release-notes) · [Writing a plugin](../../docs/plugin-development.md)
 
-- Lights — white, colour, gradient, Hue's effects — rooms and zones, scenes
-  (with their colours), motion sensors, switches (each button told apart),
-  contact sensors; several bridges at once.
-- Reads a bridge in one request (`GET /clip/v2/resource`) and follows its
-  event stream; a command is not followed by a read while the stream is up.
-- Its own screens in `ui/` (Svelte custom elements): the plugin page with
-  pairing, light / room / sensor panels, device cards, the "Hue scenes" card
-  and the automation step. Built with `npm run build` into `ui/dist`, which
-  the plugin serves.
-- Alerts: bridge not answering, light not answering, software update waiting.
-- Smart scenes; saving a room's lights as a scene, renaming and deleting
-  scenes; renames and moves made in the Hue app follow within seconds; a
-  bridge's address can be changed from its page (kept in learned state as
-  `address`, which wins over the config file's `host`).
+## What you get
+
+- **Every kind of Hue light.** White, color, gradient and Hue's own effects, with each room and zone as a device of its own.
+- **Scenes in their colors.** Run one, save a room as a new one, rename or delete it. Smart scenes too.
+- **Sensors and switches.** Motion, temperature, light level and contact, and each button on a switch told apart.
+- **Live, both ways.** The plugin follows the bridge's event stream, so a change made in the Hue app or at the wall shows within seconds.
+- **Several bridges** on one install, paired by pressing the bridge's button.
+- **Alerts** when a bridge or a light stops answering, or a software update is waiting.
+- **Its own screens.** A page that draws every room as it is now, panels for a light, a room and a sensor, device cards, a "Hue scenes" card and an automation step.
 
 ## Setup
 
-Install it from the web UI — **Settings › Plugins › Add** — then **Add a
+Install it from the app (**Settings › Plugins › Add a plugin**), then **Add a
 bridge** on its page and press the bridge's button. The app key is kept in
 homeCore's learned state, not the config file.
 
 homeCore owns the config file — `config/plugins/plugin.hue.toml` under its
 home directory — and watches it, restarting this plugin, and only this plugin,
 when it changes.
+
+## How it works
+
+- Speaks the bridge's CLIP v2 API. It reads a bridge in one request
+  (`GET /clip/v2/resource`) and follows its event stream; a command is not
+  followed by a read while the stream is up.
+- Renames and moves made in the Hue app follow within seconds.
+- A bridge's address can be changed from its page (kept in learned state as
+  `address`, which wins over the config file's `host`).
+- Its screens live in `ui/` (Svelte custom elements): the plugin page with
+  pairing and every room drawn, light / room / sensor panels, device cards,
+  the "Hue scenes" card and the automation step. Built with `npm run build`
+  into `ui/dist`, which the plugin serves.
 
 ## Notices
 

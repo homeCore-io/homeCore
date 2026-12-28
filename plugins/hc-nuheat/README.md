@@ -1,12 +1,28 @@
 # hc-nuheat
 
-NuHeat Signature floor-heating thermostats in [homeCore](https://github.com/homeCore-io/homeCore),
-through NuHeat's cloud OpenAPI.
+**NuHeat Signature floor heating in homeCore.** Each thermostat's temperature, target, whether it is heating, and whether it follows its schedule, through NuHeat's cloud.
 
-One `thermostat` device per thermostat on the account: its temperature (the floor's or the room's, as the thermostat is set up),
-target, whether it is heating, and whether it follows its schedule. A
-Signature talks to NuHeat and nothing else, so the cloud is the device here,
+<p align="center"><img src="docs/overview.webp" alt="The NuHeat plugin's Overview: whether a floor is heating, and each thermostat as a dial with its last 24 hours" width="860"></p>
+
+[User guide](https://homecore.io/docs/plugins/nuheat) · [All plugins](https://homecore.io/docs/plugins/overview) · [Release notes](https://homecore.io/docs/release-notes) · [Writing a plugin](../../docs/plugin-development.md)
+
+## What you get
+
+- **One thermostat device per floor**, with the floor's or the room's temperature, as the thermostat is set up.
+- **Set a target**, hold it, or go back to the schedule.
+- **Sign in on NuHeat's own site.** homeCore never sees your password. Nothing to configure first.
+- **Alerts and notices** when the account needs signing in again or a thermostat reports a fault.
+- **Its own page**: the sign-in, each thermostat as a dial with its last 24 hours, and upkeep.
+
+A Signature talks to NuHeat and nothing else, so the cloud is the device here,
 and everything is polled.
+
+## Install
+
+Install it from the app: **Settings › Plugins › Add a plugin**. Then press **Link NuHeat account** on its page.
+
+<details>
+<summary>Source layout</summary>
 
 ```
 src/
@@ -20,6 +36,8 @@ src/
 └── units.rs     NuHeat's integer temperatures ⇄ °C
 ui/              its plugin page (Svelte, built to ui/dist)
 ```
+
+</details>
 
 ## Signing in
 
@@ -172,9 +190,10 @@ instead of publishing it.
 
 ## Its page
 
-`ui/` builds the plugin page (`plugin.page`): whether it is signed in, the
-account and when it signed in, the thermostats with their reading,
-target and any fault, and Link, Refresh, Sign out and the paste fallback. Its
+`ui/` builds the plugin page (`plugin.page`): whether a floor is heating, each
+thermostat as a dial with its reading, target, any fault and its last 24
+hours, the account and when it signed in, and Link, Refresh, Sign out and the
+paste fallback. Its Devices tab lists the thermostats. Its
 settings stay the app's generic form below it. Its thermostats have no card of
 their own: the app draws them from their schema (`temperature` and `setpoint`
 on the card, the target slider and the schedule actions in their details).

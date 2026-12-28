@@ -1,18 +1,31 @@
 # hc-zwave
 
-[![CI](https://github.com/homeCore-io/hc-zwave/actions/workflows/ci.yml/badge.svg)](https://github.com/homeCore-io/hc-zwave/actions/workflows/ci.yml) [![Release](https://github.com/homeCore-io/hc-zwave/actions/workflows/release.yml/badge.svg)](https://github.com/homeCore-io/hc-zwave/actions/workflows/release.yml) [![Dashboard](https://img.shields.io/badge/builds-dashboard-blue?style=flat-square)](https://homecore-io.github.io/ci-glance/)
+**Z-Wave in homeCore, through Z-Wave JS.** Add and remove devices, see how each one reaches the controller, change a device's own settings, and manage a lock's codes and history.
 
-Bridges a Z-Wave network into homeCore through the zwave-js-server WebSocket
-API ([Z-Wave JS UI](https://zwave-js.github.io/zwave-js-ui/) or a standalone
-zwave-js-server). It adds and removes devices, shows their health, changes
-their own settings, and manages a lock's codes and history — with its own
-screens.
+<p align="center"><img src="docs/overview.webp" alt="The Z-Wave plugin's Overview: a live map of each device's route to the controller, with signal, batteries and routes as drawn tiles" width="860"></p>
 
-The operator documentation is `homeCore-io.github.io/docs/plugins/zwave.md`.
+[User guide](https://homecore.io/docs/plugins/zwave) · [All plugins](https://homecore.io/docs/plugins/overview) · [Release notes](https://homecore.io/docs/release-notes) · [Writing a plugin](../../docs/plugin-development.md)
+
+## What you get
+
+- **A live map of the network.** Each device's route to the controller, colored by signal, with sleeping and failing devices marked.
+- **Adding and removing from the app**, with S2 security and the device's PIN when it asks.
+- **Health for every device**: signal, lost messages, round trip and hops, judged the same way everywhere.
+- **A device's own parameters**, read and changed from its panel.
+- **Locks in full.** Lock and unlock, codes by slot with names, who or what last used it. Codes are never stored, logged or shown.
+- **Upkeep.** Rebuild routes, ping, re-interview, replace a failed device, back up the stick.
+- **Its own screens.** The page above, a device panel, a lock card, a "Z-Wave network" card and an automation step for locks.
+
+It talks to a running zwave-js-server: [Z-Wave JS UI](https://zwave-js.github.io/zwave-js-ui/) or a standalone server, over its WebSocket API.
 
 Each node's device id is the plugin's instance and its node number:
 `zwave.46`, the controller `zwave.1`. One instance talks to one controller;
 a second stick is a second instance (`zwave-2.5`).
+
+## Setup
+
+Install it from the app (**Settings › Plugins › Add a plugin**), then set `[server].url` to the
+zwave-js-server WebSocket address (`ws://host:3000`).
 
 ## How it talks to zwave-js
 
@@ -134,11 +147,6 @@ Health and Settings; a lock's Lock, Codes, History), `hc-zwave-lock-card`
 ```sh
 cd ui && npm ci && npm test && npm run build
 ```
-
-## Setup
-
-Install from **Settings › Plugins › Add**, then set `[server].url` to the
-zwave-js-server WebSocket address (`ws://host:3000`).
 
 ## Testing without a stick
 

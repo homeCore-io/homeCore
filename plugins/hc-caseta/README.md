@@ -1,10 +1,34 @@
 # hc-caseta
 
-[![CI](https://github.com/homeCore-io/hc-caseta/actions/workflows/ci.yml/badge.svg)](https://github.com/homeCore-io/hc-caseta/actions/workflows/ci.yml) [![Release](https://github.com/homeCore-io/hc-caseta/actions/workflows/release.yml/badge.svg)](https://github.com/homeCore-io/hc-caseta/actions/workflows/release.yml) [![Dashboard](https://img.shields.io/badge/builds-dashboard-blue?style=flat-square)](https://homecore-io.github.io/ci-glance/)
+**Lutron Caséta in homeCore, through the Smart Bridge Pro.** Dimmers, switches, fans, shades, Pico remotes, occupancy sensors and the bridge's scenes.
 
-Bridges Lutron Caseta Smart Bridge Pro devices into homeCore via the Lutron Integration Protocol (LIP) over telnet.
+<p align="center"><img src="docs/overview.webp" alt="The Caséta plugin's Overview: every light and load drawn room by room, and the bridge's scenes" width="860"></p>
 
-Requires the **Caseta Smart Bridge Pro** (L-BDGPRO2-WH). The standard Caseta bridge does not support telnet integration.
+[User guide](https://homecore.io/docs/plugins/caseta) · [All plugins](https://homecore.io/docs/plugins/overview) · [Release notes](https://homecore.io/docs/release-notes) · [Writing a plugin](../../docs/plugin-development.md)
+
+> Needs the **Caséta Smart Bridge Pro** (L-BDGPRO2-WH). The standard Caséta bridge has no telnet integration, which is what this plugin speaks (Lutron Integration Protocol, LIP).
+
+## What you get
+
+- **Every light and load, room by room**, as it is now. Dim, switch, set a fan's speed, move a shade.
+- **Pico remotes as triggers.** Press, hold and release of each button start automations, and homeCore can press a button itself.
+- **The bridge's scenes**, to run from a card or an automation.
+- **Setup by pasting.** Paste the Lutron app's integration report and the devices fill in.
+- **Commands that say how they went.** A command the bridge refuses says why, and nothing is queued and sent late while the bridge is offline.
+- **Its own screens.** The bridge drawn with its connection, the house's loads, each Pico's buttons and what they start, a "Caséta scenes" card and an automation step.
+
+## Setup
+
+Install it from the app (**Settings › Plugins › Add a plugin**), then open its
+**Settings** tab and set the bridge IP and credentials. Add devices by
+pasting the **integration report** (Lutron app → Settings → Advanced →
+Integration → Send Integration Report); re-pasting it fills in what existing
+rows lack (a Pico's buttons) and adds new ones, without changing what you set.
+(`DbXmlInfo.xml` is RadioRA 2's; a Caséta bridge has none.)
+
+homeCore records the install itself, so there is no `[[plugins]]` block to
+write. It owns the config file too — `config/plugins/plugin.caseta.toml` under
+homeCore's home directory — and restarts the plugin when that file changes.
 
 ## Supported device types
 
@@ -119,19 +143,6 @@ Built from `ui/` (`npm ci && npm run build` → `ui/dist`), served by the plugin
 
 The lights keep the app's own cards.
 
-## Setup
-
-Install it from the web UI — **Plugins → Add** — then open its
-**Configuration** tab and set the bridge IP and credentials. Add devices by
-pasting the **integration report** (Lutron app → Settings → Advanced →
-Integration → Send Integration Report); re-pasting it fills in what existing
-rows lack (a Pico's buttons) and adds new ones, without changing what you set.
-(`DbXmlInfo.xml` is RadioRA 2's; a Caséta bridge has none.)
-
-homeCore records the install itself, so there is no `[[plugins]]` block to
-write. It owns the config file too — `config/plugins/plugin.caseta.toml` under
-homeCore's home directory — and restarts the plugin when that file changes.
-
 ## Actions
 
 | Action | Who | What |
@@ -142,8 +153,7 @@ homeCore's home directory — and restarts the plugin when that file changes.
 
 ## Notices
 
-Problems are reported as **notices**, shown on the plugin's card in the web
-UI. They are state rather than log lines.
+Problems are reported as **notices**, shown on the plugin's page. They are state rather than log lines.
 
 | Code | Means |
 |---|---|

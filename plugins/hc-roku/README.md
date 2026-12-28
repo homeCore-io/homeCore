@@ -1,13 +1,24 @@
 # hc-roku
 
-[![CI](https://github.com/homeCore-io/hc-roku/actions/workflows/ci.yml/badge.svg)](https://github.com/homeCore-io/hc-roku/actions/workflows/ci.yml) [![Release](https://github.com/homeCore-io/hc-roku/actions/workflows/release.yml/badge.svg)](https://github.com/homeCore-io/hc-roku/actions/workflows/release.yml) [![Dashboard](https://img.shields.io/badge/builds-dashboard-blue?style=flat-square)](https://homecore-io.github.io/ci-glance/)
+**Roku players, TVs and soundbars in homeCore.** What each one is showing, a full remote, and channels to open with one tap.
 
-Brings Roku streaming players, Roku TVs and Roku soundbars into homeCore over
-the [External Control Protocol](https://developer.roku.com/dev/docs/external-control-api)
-(ECP) — a plain-HTTP API every Roku serves on port 8060.
+<p align="center"><img src="docs/overview.webp" alt="The Roku plugin's Overview: each Roku drawn as its screen with what is on" width="860"></p>
 
-Each Roku is one `media_player`. Rokus on the same network are found by
-themselves over SSDP; nothing needs configuring beyond the broker connection.
+[User guide](https://homecore.io/docs/plugins/roku) · [All plugins](https://homecore.io/docs/plugins/overview) · [Release notes](https://homecore.io/docs/release-notes) · [Writing a plugin](../../docs/plugin-development.md)
+
+## What you get
+
+- **Found by themselves.** Rokus on the same network appear within seconds. Nothing to configure.
+- **What is on, live**: the channel with its icon and how far into the video, or the TV input.
+- **A full remote**: arrows, OK, Back, Home, playback, volume, power, and typing with a keyboard.
+- **Channels and inputs by name**, the most used first, in the panel and in automations.
+- **TVs too.** Power, inputs and volume on a Roku TV, and waking one over the network.
+- **Alerts** when a Roku refuses control, with the setting that fixes it.
+- **Its own screens.** The page above, a Roku's panel, its card and an automation step.
+
+It speaks Roku's [External Control Protocol](https://developer.roku.com/dev/docs/external-control-api)
+(ECP), the plain-HTTP API every Roku serves on port 8060. Each Roku is one
+`media_player`, found over SSDP.
 
 ## Before you start
 
@@ -21,11 +32,21 @@ button press. homeCore shows that on the Roku's card on the plugin page and as
 an alert ("Roku refuses control") with the same fix, and says it on the device
 (`last_command_error`) when a command is refused.
 
+## Setup
+
+Install it from the app (**Settings › Plugins › Add a plugin**).
+Rokus on the network register themselves within a few seconds.
+
+`[[devices]]` in its settings is optional: to reach a Roku across a VLAN, or
+with `discovery_enabled = false` (then the listed Rokus are the whole list).
+A listed Roku is added once it says its serial: its id comes from the serial,
+not the address.
+
 ## Its screens
 
 hc-roku carries its own screens; the app shows them in place of its generic
 ones. The channel icons need homeCore 0.1.92 and the app after 0.1.27 — before
-those, the screens show each channel's name on a coloured tile.
+those, the screens show each channel's name on a colored tile.
 
 - **The plugin page** (Settings › Plugins › Roku): each Roku drawn as its
   screen with what is on and how far through; how many Rokus answer, "Look
@@ -54,7 +75,7 @@ those, the screens show each channel's name on a coloured tile.
 beside the plugin's settings (`.roku-files/icons/`, by channel and version), so
 they show while a Roku is off or unreachable and after a restart. A Roku whose
 phone control is disabled refuses icons; channels without one show their name
-on a coloured tile.
+on a colored tile.
 
 **"Most used"** counts the channels opened from homeCore on each Roku, kept
 across restarts; until there are any, it is the Roku's own home-screen order.
@@ -179,16 +200,6 @@ curl -X PATCH localhost:8080/api/v1/devices/roku.yn00ab123456/state \
 | `ecp_control_disabled` | The Roku's "Control by mobile apps" is disabled, or it refused a command: homeCore sees it but can't control it. Clears once a command goes through. |
 
 A Roku that stops answering is homeCore's own Offline alert.
-
-## Setup
-
-Install it from the registry — Plugins › Add — and set the broker connection.
-Rokus on the network register themselves within a few seconds.
-
-`[[devices]]` in its settings is optional: to reach a Roku across a VLAN, or
-with `discovery_enabled = false` (then the listed Rokus are the whole list).
-A listed Roku is added once it says its serial: its id comes from the serial,
-not the address.
 
 ## Moving, swapping, unplugging
 

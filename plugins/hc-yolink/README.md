@@ -1,8 +1,31 @@
 # hc-yolink
 
-[![CI](https://github.com/homeCore-io/hc-yolink/actions/workflows/ci.yml/badge.svg)](https://github.com/homeCore-io/hc-yolink/actions/workflows/ci.yml) [![Release](https://github.com/homeCore-io/hc-yolink/actions/workflows/release.yml/badge.svg)](https://github.com/homeCore-io/hc-yolink/actions/workflows/release.yml) [![Dashboard](https://img.shields.io/badge/builds-dashboard-blue?style=flat-square)](https://homecore-io.github.io/ci-glance/)
+**YoLink in homeCore, through the local hub or YoLink's cloud.** Leak, door, temperature, motion and vibration sensors, locks, plugs, switches and sirens.
 
-Bridges YoLink smart home devices into homeCore via the YS1606 local hub (LAN) or cloud MQTT.
+<p align="center"><img src="docs/overview.webp" alt="The YoLink plugin's Overview: how many devices report, the hub drawn with its connection, signal and batteries, and the doors and locks" width="860"></p>
+
+[User guide](https://homecore.io/docs/plugins/yolink) · [All plugins](https://homecore.io/docs/plugins/overview) · [Release notes](https://homecore.io/docs/release-notes) · [Writing a plugin](../../docs/plugin-development.md)
+
+## What you get
+
+- **Local first.** With a YS1606 hub the plugin talks to it on your network. Without one it uses YoLink's cloud.
+- **Events as they happen**, with a full check of every device behind them, so a sensor that goes quiet is noticed.
+- **Names and models from the YoLink app.** With a local hub, add the cloud credentials too and a rename in the app follows.
+- **Alerts** for a lock that failed, a door left open and a leak sensor's fault. Water, offline and low battery are homeCore's own alerts.
+- **"Tell me when"** on a temperature sensor makes a homeCore alert rule.
+- **Its own screens.** The hub drawn with its connection, doors and locks, water and climate at a glance, panels for locks and sensors, a "Water" card and an automation step for locks.
+
+## Setup
+
+Install it from the app (**Settings › Plugins › Add a plugin**), then on its **Settings** tab:
+
+1. Local hub (YS1606, recommended): its address, and the Client ID, Client
+   Secret and Network ID from the YoLink app (*Local Hub → Local Network →
+   Integrations → Local API*).
+2. Or YoLink cloud: a UAID and Secret Key (*Account → Advanced Settings →
+   Personal Access Credentials*).
+
+`mode` may be left out; the credentials present decide it.
 
 ## Supported device types
 
@@ -19,18 +42,6 @@ Bridges YoLink smart home devices into homeCore via the YS1606 local hub (LAN) o
 
 Each device's id is the plugin's instance and the YoLink deviceId:
 `yolink.d88b4c01000413df`.
-
-## Setup
-
-Install it from the web UI — **Plugins → Add** — then on its **Settings** tab:
-
-1. Local hub (YS1606, recommended): its address, and the Client ID, Client
-   Secret and Network ID from the YoLink app (*Local Hub → Local Network →
-   Integrations → Local API*).
-2. Or YoLink cloud: a UAID and Secret Key (*Account → Advanced Settings →
-   Personal Access Credentials*).
-
-`mode` may be left out; the credentials present decide it.
 
 ## How it talks to YoLink
 
@@ -134,7 +145,9 @@ same). Wet, offline and low battery are core's own.
 ## Its screens
 
 `ui/` (Svelte custom elements, built to `ui/dist`, served by the plugin):
-the plugin page, a device panel for locks, temperature sensors and leak
+the plugin page (Overview draws the hub with its connection, how many devices
+report, signal and batteries as bars, the doors and locks, water and climate;
+Devices lists everything to search, filter and sort), a device panel for locks, temperature sensors and leak
 sensors, a card for locks and temperature probes (room sensors keep the app's
 card — the card class's `accepts`), the "Water" dashboard card, and the
 automation step on a lock. "Tell me when" on a temperature sensor creates and

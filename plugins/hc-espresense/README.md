@@ -1,14 +1,27 @@
 # hc-espresense
 
-Room presence for homeCore from [ESPresense](https://espresense.com) nodes:
-small ESP32 boards, one per room, that hear Bluetooth phones, watches and
-tags and say how far away each one is.
+**Room presence for homeCore from [ESPresense](https://espresense.com) nodes.** Small ESP32 boards, one per room, hear Bluetooth phones, watches and tags and say how far away each one is.
+
+[User guide](https://homecore.io/docs/plugins/espresense) · [All plugins](https://homecore.io/docs/plugins/overview) · [Release notes](https://homecore.io/docs/release-notes) · [Writing a plugin](../../docs/plugin-development.md)
+
+## What you get
+
+- **Who is in which room**, from the nearest node, steady against walls and brief walk-throughs.
+- **Whose room it is.** Rank a room's people and it follows the top one present.
+- **Scenes that follow people.** A room runs its scene for whoever's room it is, at this time of day.
+- **Times of day** you name (morning, evening, night), as a device automations can read.
+- **Setup from the page.** Make a login for each node, enroll phones and watches, calibrate, and tune a node's settings without opening its own page.
+- **Its own screens.** A page with the house, its rooms and people live, and a card for a room.
 
 The nodes publish to homeCore's own broker, each signing in with its own
 device login. This plugin works out who is in which room and whose room it
 is, and it activates that room's homeCore scene for that person. It never
 commands another plugin's devices. Scenes do that, so lights, Sonos and
 thermostats stay with their own plugins.
+
+## Install
+
+Install it from the app: **Settings › Plugins › Add a plugin**. Its page has everything else: see [Setting up](#setting-up).
 
 ## What it adds to homeCore
 
@@ -224,6 +237,14 @@ The way to tune a house:
 A setting sent to a node and not echoed back within 20 s is listed as
 `unconfirmed`, and the log says so once: a node can hang and still look
 online. Power cycle it and send the setting again.
+
+## Its screens
+
+`ui/` (Svelte custom elements, built to `ui/dist` and served by the plugin):
+the plugin page (`hc-espresense-page`: the house with its rooms and people
+live, times of day, each room's scene grid, setting up nodes and enrolling
+phones), its Devices tab (`hc-espresense-devices`) and a card for a room
+(`hc-espresense-card`, on occupancy sensors).
 
 ## Settings
 

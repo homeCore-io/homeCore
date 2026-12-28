@@ -1,247 +1,257 @@
-# homeCore
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/img/homecore-wordmark-dark.svg">
+    <img src="docs/img/homecore-wordmark.svg" alt="homeCore" width="300">
+  </picture>
+</p>
 
-[![CI](https://github.com/homeCore-io/homeCore/actions/workflows/ci.yml/badge.svg)](https://github.com/homeCore-io/homeCore/actions/workflows/ci.yml) [![Release](https://github.com/homeCore-io/homeCore/actions/workflows/release.yml/badge.svg)](https://github.com/homeCore-io/homeCore/actions/workflows/release.yml) [![Dashboard](https://img.shields.io/badge/builds-dashboard-blue?style=flat-square)](https://homecore-io.github.io/ci-glance/)
+<p align="center">
+  <strong>Home automation that runs in your house, not in someone's cloud.</strong><br>
+  Fast, local, and built to be read: one Rust server, an app the whole household can use, and plugins that bring their own screens.
+</p>
 
-Open-source home automation built in Rust. MQTT-native, API-first, and fully local — no cloud required.
+<p align="center">
+  <a href="https://github.com/homeCore-io/homeCore/actions/workflows/ci.yml"><img src="https://github.com/homeCore-io/homeCore/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/homeCore-io/homeCore/actions/workflows/release.yml"><img src="https://github.com/homeCore-io/homeCore/actions/workflows/release.yml/badge.svg" alt="Release"></a>
+  <a href="https://homecore-io.github.io/ci-glance/"><img src="https://img.shields.io/badge/builds-dashboard-blue?style=flat-square" alt="Build dashboard"></a>
+</p>
 
-## What is homeCore?
+<p align="center">
+  <a href="https://homecore.io/docs/getting-started/quickstart">Quick start</a> ·
+  <a href="https://homecore.io/docs/plugins/overview">Plugins</a> ·
+  <a href="https://homecore.io/docs/rules/overview">Automations</a> ·
+  <a href="https://homecore.io/docs/release-notes">Release notes</a> ·
+  <a href="https://homecore.io">homecore.io</a>
+</p>
 
-homeCore is a home automation platform designed around three principles:
+<p align="center">
+  <img src="docs/img/app-home.webp" alt="homeCore's Home: the weather, every room drawn with its lights as they are, and what is playing" width="900">
+</p>
 
-- **Local-first** — all automation logic runs on your hardware. Solar events are computed from your configured lat/lon. No cloud accounts, no subscriptions, no internet dependency.
-- **MQTT as the fabric** — an embedded [rumqttd](https://github.com/bytebeamio/rumqtt) broker ships with the binary. Every device, plugin, and rule communicates over MQTT — the universal language of IoT.
-- **API-first** — every operation the system can perform is available over REST or WebSocket. The rule engine, device state, scenes, and system management are all accessible via a documented API. The web UI, [hc-web](https://github.com/homeCore-io/hc-web), is just another client.
+## What it is
 
-homeCore is written in async Rust (Tokio), stores device state in an embedded [redb](https://github.com/cberner/redb) database, and runs comfortably on a Raspberry Pi 4.
+homeCore runs your lights, locks, thermostats, cameras, speakers and sensors from one small server in your house.
 
----
+- **Local first.** Automations run on your hardware. Sunrise and sunset are worked out from your own coordinates. It needs no account and no internet to keep working.
+- **Fast.** An automation answers a device in under a millisecond on ordinary hardware. The server is async Rust with no garbage collector, and it runs comfortably on a Raspberry Pi 4.
+- **One app for everybody.** The household gets Home and its rooms. Whoever runs the house gets every setting in the same app, on a desktop, a tablet on the wall or a phone.
+- **Plugins bring their own screens.** A plugin ships its page, panels and cards with it, so Hue looks like Hue and a Z-Wave network is a map, not a table.
+- **Everything is an API.** Whatever the app can do, a script can do over REST or WebSocket, and so can the terminal UI, the command line and an AI assistant.
 
-## Features
+## A look around
 
-| Feature | Details |
-|---|---|
-| **Embedded MQTT broker** | rumqttd ships in the binary — no external broker needed for basic installs |
-| **Rule engine** | 22 trigger types, 16 condition types (including `Not`/`And`/`Or`/`Xor` nesting), 44 action types, Rhai scripting, per-rule fire history |
-| **Plugin architecture** | Connect devices via Rust, Python, Node.js, or .NET SDKs; plugins run as isolated processes with per-plugin MQTT credentials (topic ACL enforcement when paired with an external Mosquitto broker) |
-| **Plugin registry** | Browse and install signed plugins over the API from the [registry](https://homecore.io/registry/) — ed25519 signature plus per-artifact SHA-256, verified before install |
-| **Plugin notices** | Plugins surface actionable problems (missing credentials, unreachable hub, no devices yet) as structured notices the UI renders inline |
-| **Scenes** | Native homeCore scenes + plugin-managed scenes (Hue, Lutron, etc.) |
-| **Solar events & modes** | Sunrise/sunset triggers computed locally from lat/lon; solar and named boolean modes, hot-reloaded from `modes.toml` |
-| **Virtual devices** | Software timers, switches, and glue devices — creatable over the API and usable in rules like any other device |
-| **Calendars** | `.ics` calendars — local files or subscribed URLs — become `CalendarEvent` triggers and `CalendarActive` conditions |
-| **History & metrics** | Per-attribute time series in SQLite, Prometheus text at `/metrics`, optional InfluxDB v2 export |
-| **Backup & restore** | `POST /system/backup` streams a zip of state, history, config, and rules; `POST /system/restore` puts one back |
-| **REST + WebSocket API** | Every route is specified in [`docs/openapi.yaml`](docs/openapi.yaml), and a test fails the build if the two drift apart; live event and log streams over WebSocket |
-| **Multi-user** | Seven roles — `admin`, `user`, `read_only`, `observer`, `device_operator`, `rule_editor`, `service_operator` — with JWT auth, API keys, and an audit log |
-| **No GC pauses** | Async Tokio runtime — zero garbage collection, predictable latency |
+<table>
+  <tr>
+    <td width="33%"><img src="docs/img/app-room.webp" alt="A room: its lights as sliders, its switches, its scenes and a keypad"><br><sub><b>A room.</b> Its lights, switches, scenes and the keypad on its wall.</sub></td>
+    <td width="33%"><img src="docs/img/app-lights.webp" alt="Every light in the house, room by room, in the color it shows"><br><sub><b>Every light,</b> room by room, in the color it shows.</sub></td>
+    <td width="33%"><img src="docs/img/app-climate.webp" alt="Thermostats as dials, fans, and temperature sensors with their last day"><br><sub><b>Climate.</b> Thermostats as dials, and each sensor's last day.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="plugins/hc-zwave/docs/overview.webp" alt="The Z-Wave plugin's page: a live map of each device's route to the controller"><br><sub><b>Z-Wave,</b> as a live map of each device's route.</sub></td>
+    <td><img src="plugins/hc-hue/docs/overview.webp" alt="The Hue plugin's page: every room with its lights and its scenes as their colors"><br><sub><b>Hue,</b> with every room and its scenes in their colors.</sub></td>
+    <td><img src="docs/img/app-devices.webp" alt="Settings, Devices: every device by kind and by plugin, how many answer, and batteries"><br><sub><b>Running the house.</b> Every device, by kind and by plugin.</sub></td>
+  </tr>
+</table>
 
----
+## Start it
 
-## Quick start
-
-### Docker
-
-The quickest path is the published image, which runs core and the hc-web UI together:
+The quickest way is Docker. There is nothing to clone:
 
 ```sh
-git clone https://github.com/homeCore-io/docker homecore-docker
-cd homecore-docker
+mkdir homecore && cd homecore
+curl -fsSLO https://raw.githubusercontent.com/homeCore-io/docker/main/compose.yml
+mkdir homecore-data
 docker compose up -d
+
+cat homecore-data/INITIAL_ADMIN_PASSWORD
 ```
 
-See the [docker](https://github.com/homeCore-io/docker) repo for the compose files, volumes, and upgrade notes.
+Open `https://<host-ip>:8443`, sign in as `admin` with that password, then go to **Settings › Plugins › Catalog** and install what your hardware needs. The [docker](https://github.com/homeCore-io/docker) repo explains the compose files, host networking for plugins that discover devices, and upgrades. The docs cover [installing without Docker](https://homecore.io/docs/getting-started/installation) and [HTTPS](https://homecore.io/docs/getting-started/https).
 
 ### From source
 
-Prerequisites: Rust stable toolchain (`rustup install stable`) and Cargo.
-
 ```sh
 git clone https://github.com/homeCore-io/homeCore
-cd homeCore/core
-
-# Copy and edit the config
+cd homeCore
 cp config/homecore.toml.example config/homecore.toml
-
-# Build and run
-cargo run --release
-
-# API is available at http://localhost:8080
-# MQTT broker is available at localhost:1883
+cargo run --release -p homecore
 ```
 
-### First steps
+The API is at `http://localhost:8080` and the MQTT broker at `localhost:1883`. The first run creates an `admin` account, prints its generated password once, and writes it to `INITIAL_ADMIN_PASSWORD` beside the state database (mode `0600`). Delete that file after you sign in; homeCore does not write it again.
 
-On first run — meaning the user store is empty, not the first launch of a given build — homeCore creates an `admin` account, writes the generated password to `INITIAL_ADMIN_PASSWORD` next to the state DB (mode `0600`), and prints it once:
-
-```
-WARN ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-WARN   Default admin account created.
-WARN   Username : admin
-WARN   Password : <generated-password>
-WARN   Saved to : /var/lib/homecore/INITIAL_ADMIN_PASSWORD
-WARN   Change this password immediately after first login!
-WARN ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-```
-
-Delete that file once you've logged in; homeCore does not write it again.
+This is the server only. The app is [hc-web-svelte](https://github.com/homeCore-io/hc-web-svelte), which runs beside it.
 
 ```sh
-# Check system health (no auth required)
 curl http://localhost:8080/api/v1/health
 
-# Get a JWT token
-curl -s -X POST http://localhost:8080/api/v1/auth/login \
+TOKEN=$(curl -s -X POST http://localhost:8080/api/v1/auth/login \
   -H "Content-Type: application/json" \
-  -d '{"username":"admin","password":"<generated-password>"}' \
-  | jq -r '.token'
+  -d '{"username":"admin","password":"<generated-password>"}' | jq -r '.token')
 
-# Export the token for subsequent requests
-export TOKEN=<token-from-above>
-
-# List devices (empty on first run)
 curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/api/v1/devices
-
-# Watch the live event stream
 wscat -c "ws://localhost:8080/api/v1/events/stream?token=$TOKEN"
 ```
 
-Connect your first device by installing one of the [plugins](#plugins) — from the UI, or by POSTing to `/api/v1/plugins/install`.
+## What it does
 
----
+| | |
+|---|---|
+| **Automations** | 22 trigger types, 16 condition types (with `Not`, `And`, `Or`, `Xor` nesting) and 44 action types, plus Rhai scripts. Written in the app's editor or as RON files that reload when saved. Every run is kept with what it did and why. |
+| **Scenes, modes and helpers** | homeCore's own scenes beside the ones your hubs already have. Modes that follow the sun or a switch. Timers and switches to build automations from. Rotations that step through choices. |
+| **Alerts** | A battery is low, a door was left open, a bridge stopped answering. Plugins raise their own. Each one can notify you or start an automation. |
+| **Plugins** | Separate programs, one per kind of hardware, installed from a signed catalog in the app. Written in Rust, Python, Node.js or .NET. Each signs in to the broker with its own login and may use only its own topics. |
+| **Devices over MQTT** | Tasmota, Shelly and anything else that speaks MQTT, with no plugin, through a topic map. |
+| **The Assistant** | Ask about the house or tell it what to do in plain words, in the app. It uses the same API you do, as the person asking. |
+| **History and metrics** | Every reading over time, charts in the app, Prometheus text at `/metrics`, and optional InfluxDB export. |
+| **Backups** | One file with state, history, settings and automations, made on a schedule or by hand, and put back the same way. |
+| **People and access** | Eight roles from admin to read only, PINs for wall tablets, API keys, and an audit log of what was changed and by whom. |
+| **Calendars and the sun** | `.ics` calendars start automations. Sunrise and sunset come from your location, computed locally. |
+| **REST and WebSocket API** | Every route is in [`docs/openapi.yaml`](docs/openapi.yaml), and a test fails the build if the code and the document drift apart. |
 
 ## Plugins
 
-Plugins are separate processes that bridge device protocols to homeCore via MQTT. Each is its own repository and releases its own signed artifacts; core installs them from the [signed registry](https://homecore.io/registry/).
+Each plugin is its own program. homeCore downloads it from the [signed registry](https://homecore.io/registry/), checks its signature, runs it and restarts it if it stops. Most carry their own screens, which the app loads from the plugin itself.
 
-| Plugin | Protocol |
+| Plugin | What it brings in |
 |---|---|
-| [hc-hue](https://github.com/homeCore-io/hc-hue) | Philips Hue bridge |
-| [hc-lutron](https://github.com/homeCore-io/hc-lutron) | Lutron RadioRA2 / HomeWorks main repeater |
-| [hc-caseta](https://github.com/homeCore-io/hc-caseta) | Lutron Caséta Smart Bridge Pro |
-| [hc-yolink](https://github.com/homeCore-io/hc-yolink) | YoLink cloud MQTT |
-| [hc-zwave](https://github.com/homeCore-io/hc-zwave) | Z-Wave JS WebSocket |
-| [hc-isy](https://github.com/homeCore-io/hc-isy) | Universal Devices ISY/IoX (Insteon, Z-Wave) |
-| [hc-wled](https://github.com/homeCore-io/hc-wled) | WLED LED controllers |
-| [hc-sonos](https://github.com/homeCore-io/hc-sonos) | Sonos speakers |
-| [hc-roku](https://github.com/homeCore-io/hc-roku) | Roku TVs and players (ECP) |
-| [hc-ecowitt](https://github.com/homeCore-io/hc-ecowitt) | Ecowitt weather gateways |
-| [hc-thermostat](https://github.com/homeCore-io/hc-thermostat) | Virtual thermostat — sensors + actuator with hysteresis |
+| [Hue](plugins/hc-hue) | Philips Hue bridges: lights, rooms, scenes, sensors and switches |
+| [Lutron](plugins/hc-lutron) | RadioRA 2 through the main repeater, keypads included |
+| [Caséta](plugins/hc-caseta) | Lutron Caséta through the Smart Bridge Pro |
+| [Z-Wave](plugins/hc-zwave) | A Z-Wave network through Z-Wave JS, with locks and their codes |
+| [Zigbee](https://github.com/homeCore-io/hc-zigbee) | Zigbee through Zigbee2MQTT, built in or your own, with a live map |
+| [Matter](https://github.com/homeCore-io/hc-matter) | Matter devices |
+| [YoLink](plugins/hc-yolink) | YoLink sensors, locks and plugs, through the local hub or the cloud |
+| [WLED](plugins/hc-wled) | WLED controllers, all of it: segments, presets, firmware |
+| [ESPHome](https://github.com/homeCore-io/hc-plugins-py) | Boards running ESPHome |
+| [ESPresense](plugins/hc-espresense) | Who is in which room, from Bluetooth, and scenes that follow them |
+| [Sonos](plugins/hc-sonos) | Speakers, groups and favorites |
+| [Roku](plugins/hc-roku) | Players and TVs, with a full remote |
+| [Reolink](plugins/hc-reolink) | Cameras, NVRs and Home Hubs, with live video through go2rtc |
+| [Ecowitt](plugins/hc-ecowitt) | Weather stations and their sensors |
+| [Weather](plugins/hc-weather) | The forecast and official warnings for any place, with no account |
+| [Thermostat](plugins/hc-thermostat) | Software thermostats: any sensor running any plug |
+| [NuHeat](plugins/hc-nuheat) | NuHeat Signature floor heating |
+| [Mysa](plugins/hc-mysa) | Mysa thermostats |
+| [ISY](plugins/hc-isy) | Universal Devices ISY and IoX (Insteon) |
+| [Assistant](https://github.com/homeCore-io/hc-mcp) | The chat in the app, and an MCP server for AI tools |
 
-Plugin SDKs: [Rust](https://github.com/homeCore-io/hc-plugin-sdk-rs) (primary), [Python](https://github.com/homeCore-io/hc-plugin-sdk-py), [Node.js](https://github.com/homeCore-io/hc-plugin-sdk-js), and [.NET](https://github.com/homeCore-io/hc-plugin-sdk-dotnet). Start from [hc-plugin-template](https://github.com/homeCore-io/hc-plugin-template) — a working virtual-light plugin — then read [hc-wled](https://github.com/homeCore-io/hc-wled) for the smallest real one.
+### Write your own
 
----
+Start from [`plugins/hc-plugin-template`](plugins/hc-plugin-template), a working virtual light with its own screens, and read [`docs/plugin-development.md`](docs/plugin-development.md), which is the whole process: devices, actions, settings, alerts, screens and cards, testing and releasing. [`plugins/hc-wled`](plugins/hc-wled) is a complete real one.
 
-## Architecture
+The Rust SDK is in this repository at [`sdk/rust`](sdk/rust), and the types a plugin's screens are handed are in [`sdk/ui`](sdk/ui). There are SDKs for [Python](https://github.com/homeCore-io/hc-plugin-sdk-py), [Node.js](https://github.com/homeCore-io/hc-plugin-sdk-js) and [.NET](https://github.com/homeCore-io/hc-plugin-sdk-dotnet) too. Plugins in those languages run in a [plugin runtime](https://homecore.io/docs/plugins/runtimes), on the same machine or another one.
+
+## Ways in
+
+| | |
+|---|---|
+| [The app](https://github.com/homeCore-io/hc-web-svelte) | For the household and for running the house. Desktop, tablet and phone. |
+| [hc-tui](https://github.com/homeCore-io/hc-tui) | The house in a terminal. |
+| [hc-cli](https://homecore.io/docs/tools/hc-cli) | The command line, for scripts and for running the server. Built here, in `crates/hc-cli`. |
+| [hc-mcp](https://github.com/homeCore-io/hc-mcp) | The Assistant, and an MCP server for other AI tools. |
+| [The API](docs/openapi.yaml) | REST and WebSocket, all under `/api/v1`. |
+
+## How it fits together
 
 ```
-Physical devices (Zigbee, Z-Wave, WiFi, cloud APIs)
+Devices and hubs  (Zigbee, Z-Wave, Wi-Fi, vendor clouds)
         │
         ▼
-  Device plugins  (separate processes, any language)
+  Plugins  (separate programs, any language, each with its own screens)
         │  MQTT
         ▼
-  Embedded rumqttd broker  (ships in the homeCore binary)
+  The broker  (built into homeCore, or your own Mosquitto)
         │
         ▼
-  homeCore core kernel
-  ├── Rule engine      (triggers → conditions → actions)
-  ├── State store      (redb — device registry + canonical state)
-  ├── History          (SQLite time series; optional InfluxDB v2 export)
-  ├── Scheduler        (time, cron, solar, calendars, delays)
-  ├── Script runtime   (Rhai — sandboxed custom logic)
-  ├── Mode manager     (solar modes, named boolean flags)
-  ├── Glue devices     (timers, switches, virtual state for rules)
-  ├── Plugin supervisor (spawn, health, config, notices, registry install)
-  └── Auth             (JWT + API keys for REST, bcrypt credentials for MQTT)
+  homeCore
+  ├── Automations     triggers → conditions → actions, and Rhai scripts
+  ├── State           every device and what it last said (redb)
+  ├── History         readings over time (SQLite, optional InfluxDB)
+  ├── Scheduler       time, cron, the sun, calendars, delays
+  ├── Modes, scenes, timers, switches and rotations
+  ├── Plugin supervisor   install, start, restart, settings, alerts
+  └── Sign-in         people, roles, API keys, and the broker's logins
         │
         ▼
-  REST + WebSocket API  (axum)
+  REST and WebSocket API
         │
         ▼
-  Clients  (hc-web dashboard, hc-tui, hc-cli, hc-mcp, voice assistants)
+  The app, hc-tui, hc-cli, the Assistant, your scripts
 ```
 
-The workspace lives under `core/crates/`: `hc-types` (shared types and the plugin-facing ABI), `hc-broker`, `hc-mqtt-client`, `hc-topic-map`, `hc-core` (rule engine and managers), `hc-state`, `hc-api`, `hc-auth`, `hc-scripting`, `hc-notify`, `hc-logging`, `hc-influx`, `hc-config`, `hc-time`, and `hc-cli`.
+### In this repository
 
----
+```
+homecore/        the server binary: where everything is wired together
+crates/hc-*/     its parts: types, broker, state, automations, API, sign-in, …
+sdk/rust/        the Rust plugin SDK (crate plugin-sdk-rs)
+sdk/ui/          the types a plugin's screens are handed (@homecore/plugin-ui)
+plugins/hc-*/    every Rust plugin, each with its ui/
+config/          annotated example settings
+docs/            openapi.yaml, plugin-development.md, developer notes
+```
 
-## Security model
+The crates are `hc-types` (shared types and what plugins are built against), `hc-broker`, `hc-mqtt-client`, `hc-topic-map`, `hc-core` (automations and managers), `hc-state`, `hc-api`, `hc-api-types`, `hc-auth`, `hc-scripting`, `hc-notify`, `hc-logging`, `hc-influx`, `hc-config`, `hc-time`, `hc-web-admin` and `hc-cli`. The SDK and every Rust plugin are workspace members, so one command checks them all:
 
-homeCore is built for the single-operator homelab. The defaults are tuned for that — loopback-only, MQTT auth optional, scrape endpoints locked down. The points below are the parts where the deployment choice changes the security posture; read them before exposing homeCore beyond a single host.
+```sh
+just check        # fmt, clippy and tests across core, the SDK and the plugins
+```
 
-### MQTT broker — authn only, not authz
+## Security
 
-The embedded `rumqttd` broker enforces **CONNECT authentication only**. The `allow_pub` / `allow_sub` patterns in `[[broker.clients]]` are stored as metadata for documentation and for generating an external Mosquitto config — `rumqttd` itself does not enforce per-topic ACLs at publish or subscribe time.
+homeCore is built for one household on its own network. These are the places where how you deploy it changes how safe it is. Read them before you open it to anything wider.
 
-Implications:
-- A compromised or malicious plugin connected to the embedded broker can publish to any topic, including command topics for devices it doesn't own and core management topics.
-- Topic isolation between plugins requires deploying against an **external Mosquitto broker**. Generate a deployment-ready config with `hc-cli broker generate-mosquitto-config`, and see the [broker guide](https://homecore.io/docs/administration/broker) for the whole flow.
+### The broker
 
-### Broker bind address — default loopback
+The broker is built in and listens on `127.0.0.1` by default. Once it asks for logins, every login homeCore makes (plugins, runtimes, device logins) is checked on each publish and subscription: a plugin may use only its own topics and devices, and a device login stays outside `homecore/`. Entries you write yourself under `[[broker.clients]]` are checked at sign-in only.
 
-The default `[broker].host` is `127.0.0.1`. Plugins that run on the same host connect over loopback; the broker is unreachable from the LAN unless you change this.
+If you set `[broker].host` to an address other machines can reach, homeCore **refuses to start without broker logins**, because an anonymous broker on the network lets anything publish anything. `HC_ALLOW_ANONYMOUS_REMOTE_BROKER=1` forces it, for a broker on its own VLAN.
 
-If you set `[broker].host` to a non-loopback address (e.g. `0.0.0.0` for remote plugins), homeCore **refuses to start unless you also configure `[[broker.clients]]` credentials**. The combination "anonymous + LAN-reachable" means anything on your network can publish to any topic, and the embedded broker won't stop it. To force the unsafe combination (e.g. you've isolated MQTT on its own VLAN), set the env var `HC_ALLOW_ANONYMOUS_REMOTE_BROKER=1` — the warning still logs, but startup proceeds.
+The recommended broker for anything beyond one trusted host is an external Mosquitto, where homeCore keeps its own logins and the same topic rules. See the [broker guide](https://homecore.io/docs/administration/broker).
 
-### REST API — JWT bearer, rate limited
+### The API
 
-- Authentication is JWT HS256 with a persistent 32-byte secret auto-generated on first boot to `<state-db-parent>/jwt_secret` (mode `0600`). Tokens survive restarts.
-- Passwords are Argon2id (m=64MiB, t=3, p=4) with a per-password salt.
-- Changing or resetting a password bumps that user's `token_version`, which **invalidates every access token already issued to them**, and revokes their refresh tokens outright. A revoked token can no longer call the API or open a new event stream; a WebSocket that is already connected is authorised at upgrade time and lives until it disconnects.
-- The first-boot admin password is generated with the OS CSPRNG and written 0600 to `INITIAL_ADMIN_PASSWORD` next to the state DB. Delete it after first login; homeCore does not regenerate it.
-- `POST /api/v1/auth/login` is per-IP rate-limited (5 attempts per 60 s; further requests get HTTP 429 with `Retry-After`). Behind a reverse proxy that doesn't forward the client IP, this degrades to a global cap — pass the real IP through, or rate-limit at the proxy.
-- Refresh tokens rotate on every `/auth/refresh` and detect parent-chain reuse (token theft).
-- API keys (prefix `hc_sk_`) are hashed with Argon2id and verified per-request with lighter parameters.
-- Admin actions are recorded to an audit log (`GET /api/v1/audit`), pruned on `[auth].audit_retention_days` (default 365).
+- Sign-in gives a JWT (HS256) signed with a 32-byte secret made on first start and kept beside the state database (mode `0600`).
+- Passwords are hashed with Argon2id (64 MiB, 3 passes, 4 lanes) and a salt each.
+- Changing or resetting a password ends every session that person has. A WebSocket that is already open lives until it disconnects.
+- Sign-in is limited to 5 tries a minute for each address. Behind a proxy that hides the caller's address this becomes one limit for everybody, so pass the real address through.
+- Refresh tokens are used once each, and reuse of an old one ends the session.
+- API keys start with `hc_sk_` and are stored hashed.
+- What admins change is written to an audit log (`GET /api/v1/audit`), kept for `[auth].audit_retention_days` (365 by default).
 
-### `[auth].whitelist` — tokenless admin, deprecated
+### The app
 
-Any request whose source IP matches `[auth].whitelist` gets **full Admin access with no token at all**. It exists for same-host tooling and it is deprecated.
+The browser never holds a token. The app's own server signs in to homeCore for you and gives the browser a session cookie that is `HttpOnly` and `SameSite=Strict`, and a request that changes anything must come from the app's own address. It never passes on a request with no credential, so a whitelisted address (below) cannot be borrowed through it.
 
-Two things about it bite people:
+### `[auth].whitelist` is deprecated
 
-- **List explicit addresses, never a CIDR range.** `whitelist = ["192.168.1.0/24"]` hands unauthenticated admin to every device on that subnet — including anything that joins it later. Write out the individual hosts.
-- **It applies to the core port, wherever that is.** If a reverse proxy sits in front of homeCore, the proxy's own port may look authenticated-only while core's port is wide open to the whitelist. Check what is listening, not just what you browse to.
+A request from an address in `[auth].whitelist` is an admin with no token at all. It exists for tools on the same machine.
 
-Prefer `[auth.admin_uds]` — an admin-only Unix socket (default `/run/homecore/admin.sock`, group `homecore-admin`, mode `0660`) that gives `hc-cli` the same access with filesystem permissions instead of network identity.
+- **List single addresses, never a range.** `192.168.1.0/24` makes every device on that network an admin, including whatever joins it later.
+- **It applies to homeCore's own port.** A proxy in front may ask for sign-in while the port behind it is open to the whitelist. Check what is listening, not only what you browse to.
 
-### Prometheus metrics — IP whitelist, default deny
+Use `[auth.admin_uds]` in its place: a Unix socket for admins (`/run/homecore/admin.sock`, group `homecore-admin`, mode `0660`) that gives `hc-cli` the same access through file permissions.
 
-`GET /api/v1/metrics` is gated by source IP via `[metrics].whitelist` (CIDR or bare IP). The whitelist defaults to **empty**, which means every caller gets `403`. Prometheus scrapers can't easily set `Authorization` headers, so network identity is the access control. Unlike `[auth].whitelist`, this one grants nothing but the metrics text. Example:
+### Metrics
+
+`GET /api/v1/metrics` answers only addresses in `[metrics].whitelist`, which is empty by default, so everything gets a `403` until you add your Prometheus server. Unlike the one above, this list grants nothing but the metrics.
 
 ```toml
 [metrics]
 whitelist = ["127.0.0.1/32", "10.0.0.5/32"]
 ```
 
-### Web UI — token storage trade-off
+### Plugin settings hold secrets
 
-[hc-web](https://github.com/homeCore-io/hc-web), the Flutter web dashboard, stores the JWT in browser `localStorage`. This is a deliberate choice for the 0.1.x series:
+Each plugin's settings live in `config/plugins/<plugin id>.toml` under homeCore's home, outside the plugin's own folder so an upgrade cannot overwrite them. They hold what the plugin signs in to your hubs with. Keep that folder private on a shared machine. Plugin logs are sent to homeCore for the live log, so a plugin must never log a secret.
 
-- API requests carry the token via `Authorization: Bearer`. Cross-origin requests can't set custom headers, so this is CSRF-safe by browser CORS without needing a CSRF token flow.
-- WebSocket streams pass the token as a `?token=…` query parameter because the browser WebSocket API can't set custom headers on the upgrade request.
-- `localStorage` is JavaScript-readable. If an XSS bug is ever introduced in the UI, an attacker could exfiltrate the token. This remains a class of risk worth naming.
+### Found a hole?
 
-For homeCore's primary deployment model — single-operator homelab, one admin account — this trade-off is reasonable. An XSS in the UI would let the attacker act as the admin during the session regardless of where the token lives; token exfiltration only changes the recovery story, not the in-the-moment blast radius. Password change now revokes issued tokens (see above), so recovery is a password reset rather than a secret rotation.
+Report it privately at <https://github.com/homeCore-io/homeCore/security/advisories/new>, not as a public issue.
 
-If your deployment doesn't match the single-operator model — multi-user with reduced-trust roles, UI exposed on a less-trusted browsing context (work laptop, kiosk), or any internet-facing surface — the planned 0.2.0 migration to HttpOnly + Secure cookies with CSRF protection is the fix, and it also retires the `?token=` query-param mechanism on streaming endpoints.
+## Settings
 
-### Plugin secrets in config
-
-Plugin configuration is owned by core, not by the plugin: each plugin's `config.toml` lives at `<base>/config/plugins/<plugin_id>.toml` and the supervisor passes that path to the plugin at launch. Keeping it outside the plugin's own tree means a plugin upgrade can't clobber it, and the API, the settings editor, and an operator editing by hand all agree on one file. These files hold device-side credentials — Hue app keys, YoLink client secrets, Lutron integration passwords. Treat them as secrets:
-- Restrict `<base>/config/plugins/` on shared hosts.
-- The `config.toml.example` files in each plugin repo use placeholder values.
-- Plugin logs are forwarded over MQTT to `homecore/plugins/<id>/logs` for the live log stream. Do not log credentials from plugin code — they will be re-broadcast.
-
-### Reporting issues
-
-If you find a vulnerability, please report it through GitHub's private vulnerability reporting at <https://github.com/homeCore-io/homeCore/security/advisories/new> rather than opening a public issue.
-
----
-
-## Configuration
-
-The main config file is `config/homecore.toml`; `config/homecore.toml.example` is the annotated starting point. Key sections:
+Settings live in `config/homecore.toml`. [`config/homecore.toml.example`](config/homecore.toml.example) is the annotated starting point, and the app's **Settings › Configuration** edits the same file with a form.
 
 ```toml
 [server]
@@ -261,32 +271,27 @@ timezone  = "America/New_York"
 state_db_path   = "/var/lib/homecore/state.redb"
 history_db_path = "/var/lib/homecore/history.db"
 
-# Browse and install signed plugins. Both fields must be set;
-# otherwise the registry endpoints return 503.
+# The plugin catalog. Without both, the catalog is unavailable.
 [registry]
 url        = "https://homecore.io/registry/index.json"
 public_key = "<base64 ed25519 key from the registry repo>"
 ```
 
-Config is also readable and writable over the API (`/api/v1/system/config`), with a field descriptor (`/api/v1/system/config/descriptor`) that drives the UI's settings forms — so the file is the source of truth, not the only interface.
-
----
+Where homeCore looks for its files: `--home`, then `HOMECORE_HOME`, then the current folder. Paths in the file are relative to that unless they start with `/`.
 
 ## Documentation
 
-Full documentation is at **[homecore.io](https://homecore.io)**, including:
+Everything is at **[homecore.io](https://homecore.io)**:
 
-- [Quickstart guide](https://homecore.io/docs/getting-started/quickstart)
-- [Configuration reference](https://homecore.io/docs/getting-started/configuration)
-- [Rule engine](https://homecore.io/docs/rules/overview)
-- [Plugin development](https://homecore.io/docs/plugins/developing-plugins)
+- [Quick start](https://homecore.io/docs/getting-started/quickstart) and [Docker](https://homecore.io/docs/getting-started/docker)
+- [Settings reference](https://homecore.io/docs/getting-started/configuration)
+- [The app](https://homecore.io/docs/web-ui/overview)
+- [Automations](https://homecore.io/docs/rules/overview)
+- [Plugins](https://homecore.io/docs/plugins/overview) and [writing one](https://homecore.io/docs/plugins/developing-plugins)
+- [Running it](https://homecore.io/docs/administration/users-auth): people, the broker, backups, logs
 - [Architecture](https://homecore.io/docs/development/architecture)
-
-The REST API is specified in [`docs/openapi.yaml`](docs/openapi.yaml), which is checked against the router on every build — see `tests/openapi_covers_router_test.rs`.
-
----
+- [Release notes](https://homecore.io/docs/release-notes)
 
 ## License
 
-Dual-licensed under **MIT** or **Apache-2.0**, at your option. Both texts
-are in the repository as `LICENSE-MIT` and `LICENSE-APACHE`.
+MIT or Apache-2.0, at your option. Both texts are in the repository as `LICENSE-MIT` and `LICENSE-APACHE`.

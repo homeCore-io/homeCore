@@ -1,14 +1,22 @@
 # hc-thermostat
 
-[![CI](https://github.com/homeCore-io/hc-thermostat/actions/workflows/ci.yml/badge.svg)](https://github.com/homeCore-io/hc-thermostat/actions/workflows/ci.yml) [![Release](https://github.com/homeCore-io/hc-thermostat/actions/workflows/release.yml/badge.svg)](https://github.com/homeCore-io/hc-thermostat/actions/workflows/release.yml) [![Dashboard](https://img.shields.io/badge/builds-dashboard-blue?style=flat-square)](https://homecore-io.github.io/ci-glance/)
+**Software thermostats for homeCore.** A temperature sensor switches a plug or switch to hold a room at a temperature. The sensors and the plug can belong to any plugin.
 
-Software thermostats for [homeCore](https://github.com/homeCore-io/homeCore): a
-temperature sensor switches a plug or switch to hold a room at a temperature.
-The sensors and the plug can belong to any plugin.
+<p align="center"><img src="docs/overview.webp" alt="The Thermostat plugin's Overview: what is heating or cooling, and each thermostat as a dial with its last 24 hours" width="860"></p>
 
-Each thermostat runs **an AC, a heater or a fan** (its `kind`): an AC or a fan
-cools (modes Cool and Off), a heater heats (Heat and Off). It is a `thermostat`
-device, `<instance>.<id>` (`thermostat.office_ac`).
+[User guide](https://homecore.io/docs/plugins/thermostat) · [All plugins](https://homecore.io/docs/plugins/overview) · [Release notes](https://homecore.io/docs/release-notes) · [Writing a plugin](../../docs/plugin-development.md)
+
+## What you get
+
+- **Any sensor, any switch.** A YoLink sensor can run a Z-Wave plug. The thermostat is the logic between them.
+- **An AC, a heater or a fan.** An AC or a fan cools (Cool and Off), a heater heats (Heat and Off).
+- **It says why.** Each thermostat shows what it is doing and the reason: idle above the target, waiting out a guard, no reading.
+- **Safe when things go wrong.** A sensor that goes quiet, a switch that does not answer, or someone flipping the switch by hand is noticed, handled and raised as an alert. Heaters are turned off when the plugin stops.
+- **Holds** with one tap, and back to the usual target afterward.
+- **Its own screens.** The page above with a dial per thermostat, a thermostat's panel with today's chart, its card and an automation step.
+
+Each thermostat is a `thermostat` device, `<instance>.<id>`
+(`thermostat.office_ac`), with a `kind`: AC, heater or fan.
 
 A thermostat's sensors and switch are other plugins' devices, named in the
 settings by their full device ids (`yolink.d88b4c01000413df`, `zwave.38`). One
@@ -16,15 +24,21 @@ named by anything else (an id without its plugin's instance) is never heard
 from: the plugin page says which with a notice, and `set_sensors` and
 `set_actuator` refuse it.
 
+## Install
+
+Install it from the app: **Settings › Plugins › Add a plugin**. Then press **Add a thermostat** on its **Devices** tab: choose what it runs, the plug or switch, the sensors and the target.
+
 ## Its screens
 
 hc-thermostat carries its own screens (`ui/`, built to `ui/dist`); the app
 shows them in place of its generic ones.
 
-- **The plugin page** (Settings › Plugins › Thermostat): a card per thermostat —
-  the room's temperature, the target and mode, what it is doing and why, its
-  sensor and how old the reading is, its switch and whether it confirmed, today's
-  run, its guards, Open and Turn off — with "+ Add a thermostat" (what it runs →
+- **The plugin page** (Settings › Plugins › Thermostat). **Overview** says what
+  is heating or cooling now and draws each thermostat as a dial: the room's
+  temperature against its target, what it is doing and why, its switch, today's
+  run and the last 24 hours as a chart, with what every thermostat does when
+  something goes wrong below. **Devices** lists the thermostats, to search,
+  filter and sort, with "+ Add a thermostat" (what it runs →
   the plug or switch, plugs and switches only, ones already used marked → the
   sensors with their readings now → the target → the safety settings for its
   kind → "Add it"). A thermostat in Settings that can't run is shown with why,

@@ -1,8 +1,70 @@
 # hc-ecowitt
 
-[![CI](https://github.com/homeCore-io/hc-ecowitt/actions/workflows/ci.yml/badge.svg)](https://github.com/homeCore-io/hc-ecowitt/actions/workflows/ci.yml) [![Release](https://github.com/homeCore-io/hc-ecowitt/actions/workflows/release.yml/badge.svg)](https://github.com/homeCore-io/hc-ecowitt/actions/workflows/release.yml) [![Dashboard](https://img.shields.io/badge/builds-dashboard-blue?style=flat-square)](https://homecore-io.github.io/ci-glance/)
+**Ecowitt weather stations in homeCore.** Every sensor the gateway hears becomes a device by itself. Nothing to list by hand.
 
-Bridges Ecowitt weather station sensors into homeCore. Devices are dynamically discovered from incoming data — no manual sensor configuration needed.
+<p align="center"><img src="docs/overview.webp" alt="The Ecowitt plugin's Overview: the temperature outside, a wind compass, rain totals, sky and air readings, and the gateway" width="860"></p>
+
+[User guide](https://homecore.io/docs/plugins/ecowitt) · [All plugins](https://homecore.io/docs/plugins/overview) · [Release notes](https://homecore.io/docs/release-notes) · [Writing a plugin](../../docs/plugin-development.md)
+
+## What you get
+
+- **The whole station.** Outdoor and indoor readings, wind, rain (tipping bucket and piezo), lightning, soil, leaf wetness, leaks, water level, PM2.5 and CO2, and the extra temperature channels.
+- **Two ways to hear the gateway.** It uploads to the plugin, or the plugin polls it. Both publish the same devices, names and units.
+- **One set of units.** Readings are published in homeCore's shared units and the app shows each person their own.
+- **Batteries** for every sensor, with a warning when one runs low.
+- **Sensors that go quiet keep their device**, so a flat battery never costs a room or an automation.
+- **Its own screens.** The page above, a station panel, a device card and a weather card for any page.
+
+## Setup
+
+1. Install it from the app (**Settings › Plugins › Add a plugin**) and open its
+   **Settings** tab. homeCore records the install itself, so there is no
+   `[[plugins]]` block to write; it owns the config file
+   (`config/plugins/plugin.ecowitt.toml`) and restarts the plugin when it
+   changes.
+
+2. **Let the gateway reach the receiver.** `bind_addr` defaults to `127.0.0.1`,
+   so out of the box the plugin only accepts POSTs originating on its own host.
+   A gateway is a separate box on your network, so unless you change this its
+   uploads are dropped by the kernel — the gateway reports no error, the plugin
+   sees no request, and the sensors simply never update. Nothing fails loudly.
+
+   ```toml
+   [ecowitt]
+   bind_addr = "0.0.0.0"
+   allowed_source_ips = ["10.0.0.42"]   # the gateway's IP
+   ```
+
+   The loopback default is not an accident: Ecowitt's upload protocol has no
+   real authentication (PASSKEY is just the gateway's MAC, in cleartext), so an
+   open `0.0.0.0` bind would let any host on the LAN forge weather readings.
+   `allowed_source_ips` is what buys that protection back — give the gateway a
+   static DHCP lease so the entry doesn't go stale.
+
+   Prefer no inbound listener at all? Set `gateway_ip` and the plugin will poll
+   the gateway instead, leaving `bind_addr` on loopback.
+
+3. Configure the Ecowitt gateway's "Customized" upload: Protocol=Ecowitt,
+   Server=this machine's IP, Path=/data/report/, Port=8888.
+
+   Or skip it: run `set_custom_server` from the plugin's Actions and it pushes
+   its own listen URL into the gateway's settings for you.
+
+4. To let `set_custom_server` write to a console with a web-UI password, set
+   `gateway_password`. The console's login has no username.
+
+   **Upgrading:** `gateway_username` was never sent to the console and has
+   been removed. Delete it from the config; one that still has it loads and
+   the line is ignored.
+
+### In a container
+
+A Docker **bridge** network defeats two of the three paths. Gateway discovery
+is a UDP broadcast to `255.255.255.255:45000`, which a bridge does not forward,
+and the upload port is inbound — `compose.yml` does not publish `8888`, so
+`bind_addr = "0.0.0.0"` alone is not enough there, though it would be on bare
+metal. Use host networking, or set `gateway_ip` and let the plugin poll over
+ordinary outbound HTTP.
 
 ## Data ingestion
 
@@ -99,61 +161,25 @@ an item carries its own `voltage` (the piezo gauge, soil and leaf sensors),
 that is the voltage published. Either way a device publishes the same
 battery names polled or pushed.
 
-## Setup
+## Its screens
 
-1. Install it from the web UI — **Plugins → Add** — and open its
-   **Configuration** tab. homeCore records the install itself, so there is no
-   `[[plugins]]` block to write; it owns the config file
-   (`config/plugins/plugin.ecowitt.toml`) and restarts the plugin when it
-   changes.
+`ui/` (Svelte custom elements, built to `ui/dist` and served by the plugin):
 
-2. **Let the gateway reach the receiver.** `bind_addr` defaults to `127.0.0.1`,
-   so out of the box the plugin only accepts POSTs originating on its own host.
-   A gateway is a separate box on your network, so unless you change this its
-   uploads are dropped by the kernel — the gateway reports no error, the plugin
-   sees no request, and the sensors simply never update. Nothing fails loudly.
+| Slot | Element | What it is |
+|---|---|---|
+| `plugin.page` | `hc-ecowitt-page` | Overview: the temperature outside, a wind compass, rain totals, sky and air, the gateway and what it hears, and the receiver's settings |
+| `plugin.devices` | `hc-ecowitt-devices` | The Devices tab: every sensor, to search, filter and sort |
+| `device.panel` (weather station) | `hc-ecowitt-station` | The station in full |
+| `device.card` (weather station) | `hc-ecowitt-card` | The station on Home and in a room |
+| `dashboard.card` | `hc-ecowitt-weather` | "Weather now": outside, the wind and the rain, from your station |
 
-   ```toml
-   [ecowitt]
-   bind_addr = "0.0.0.0"
-   allowed_source_ips = ["10.0.0.42"]   # the gateway's IP
-   ```
-
-   The loopback default is not an accident: Ecowitt's upload protocol has no
-   real authentication (PASSKEY is just the gateway's MAC, in cleartext), so an
-   open `0.0.0.0` bind would let any host on the LAN forge weather readings.
-   `allowed_source_ips` is what buys that protection back — give the gateway a
-   static DHCP lease so the entry doesn't go stale.
-
-   Prefer no inbound listener at all? Set `gateway_ip` and the plugin will poll
-   the gateway instead, leaving `bind_addr` on loopback.
-
-3. Configure the Ecowitt gateway's "Customized" upload: Protocol=Ecowitt,
-   Server=this machine's IP, Path=/data/report/, Port=8888.
-
-   Or skip it: run `set_custom_server` from the plugin's Actions and it pushes
-   its own listen URL into the gateway's settings for you.
-
-4. To let `set_custom_server` write to a console with a web-UI password, set
-   `gateway_password`. The console's login has no username.
-
-   **Upgrading:** `gateway_username` was never sent to the console and has
-   been removed. Delete it from the config; one that still has it loads and
-   the line is ignored.
-
-### In a container
-
-A Docker **bridge** network defeats two of the three paths. Gateway discovery
-is a UDP broadcast to `255.255.255.255:45000`, which a bridge does not forward,
-and the upload port is inbound — `compose.yml` does not publish `8888`, so
-`bind_addr = "0.0.0.0"` alone is not enough there, though it would be on bare
-metal. Use host networking, or set `gateway_ip` and let the plugin poll over
-ordinary outbound HTTP.
+```sh
+cd ui && npm ci && npm run build
+```
 
 ## Notices
 
-Problems are reported as **notices**, shown on the plugin's card in the web
-UI. They are state rather than log lines — each clears when the condition
+Problems are reported as **notices**, shown on the plugin's page. They are state rather than log lines — each clears when the condition
 stops being true, so the card reflects the gateway's situation now rather than
 what it was at startup.
 

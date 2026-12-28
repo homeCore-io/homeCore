@@ -1,12 +1,25 @@
 # hc-sonos
 
-[![CI](https://github.com/homeCore-io/hc-sonos/actions/workflows/ci.yml/badge.svg)](https://github.com/homeCore-io/hc-sonos/actions/workflows/ci.yml) [![Release](https://github.com/homeCore-io/hc-sonos/actions/workflows/release.yml/badge.svg)](https://github.com/homeCore-io/hc-sonos/actions/workflows/release.yml) [![Dashboard](https://img.shields.io/badge/builds-dashboard-blue?style=flat-square)](https://homecore-io.github.io/ci-glance/)
+**Sonos in homeCore.** What every speaker plays, groups, volume, and your Sonos favorites with their artwork.
 
-`hc-sonos` bridges Sonos speakers into homeCore as `device_type=media_player` devices.
+<p align="center"><img src="docs/overview.webp" alt="The Sonos plugin's Overview: how many speakers answer, and the Sonos favorites with their artwork to play on any speaker" width="860"></p>
+
+[User guide](https://homecore.io/docs/plugins/sonos) · [All plugins](https://homecore.io/docs/plugins/overview) · [Release notes](https://homecore.io/docs/release-notes) · [Writing a plugin](../../docs/plugin-development.md)
+
+## What you get
+
+- **Found by themselves.** Speakers on the network appear without any setup.
+- **What plays, live**: the track with its progress and artwork, a radio station, or an input such as the TV or line-in.
+- **Groups.** Join, leave and move speakers between groups, and control a group as one.
+- **Favorites and playlists** from the Sonos app, to play on any speaker with one tap or from an automation.
+- **Speakers that move or get renamed** are followed by their own id, not their address or name.
+- **Its own screens.** The page above, a speaker's panel and card, "Sonos speakers" and "Sonos favourites" cards and an automation step.
+
+Each speaker is a `media_player` device.
 
 ## Setup
 
-Install it from the web UI — **Plugins → Add**. Speakers on the local network
+Install it from the app (**Settings › Plugins › Add a plugin**). Speakers on the local network
 are discovered automatically; there is nothing to configure beyond the broker
 connection, and no `[[plugins]]` block to write.
 
@@ -104,8 +117,8 @@ The plugin carries its screens (`ui/`, Svelte custom elements built to
 | `device.panel` | `hc-sonos-panel` | A speaker: what it plays (a track with its progress, a radio station, live, or an input — TV, line-in), the transport, mute and volume (and the group's), then tabs for its **Favourites**, its **Group** (tick the speakers that play its music) and its **Sound** (bass, treble, loudness, crossfade, the sleep timer; night mode and speech enhancement on a soundbar; *Play from* TV or line-in where it has one). A command the speaker refuses says why. |
 | `device.card` | `hc-sonos-card` | A speaker's card on Home and the rooms — artwork, what it plays, progress, play/pause and volume; compact is one row. A grouped speaker shows its group's music. |
 | `dashboard.card` | `hc-sonos-speakers` | "Sonos speakers": every speaker, or the ones its settings tick — what each plays, its volume, play/pause. |
-| `dashboard.card` | `hc-sonos-favourites` | "Sonos favourites": the favourites with their artwork; a tap plays one on the speaker its settings choose (**Play on**), or whichever is playing. |
-| `rule.step` | `hc-sonos-step` | An automation step on a speaker: play a favourite (and set the volume), set the volume, pause, or make its group. |
+| `dashboard.card` | `hc-sonos-favourites` | "Sonos favourites": the favorites with their artwork; a tap plays one on the speaker its settings choose (**Play on**), or whichever is playing. |
+| `rule.step` | `hc-sonos-step` | An automation step on a speaker: play a favorite (and set the volume), set the volume, pause, or make its group. |
 
 **Play together** (the page's *Group speakers…*, or *Change the group*): tick
 the speakers that should play the same music; the one marked *playing from*
@@ -151,8 +164,7 @@ doesn't answer is reported as `no_answer` and the rest still go ahead.
 
 ## Notices
 
-Problems are reported as **notices**, shown on the plugin's card in the web
-UI. They are state rather than log lines.
+Problems are reported as **notices**, shown on the plugin's page. They are state rather than log lines.
 
 | Code | Means |
 |---|---|
@@ -232,7 +244,7 @@ Volume is clamped to 0–100. Everything else is a declared action —
 | `set_sleep_timer` | `minutes` (0 cancels) | The group's. |
 | `set_night_mode`, `set_speech_enhancement` | `night_mode` / `speech_enhancement` | A soundbar's; declared only on one. |
 | `select_source` | `source`: `tv` / `line_in` | Declared with the inputs the speaker has. |
-| `play_favorite` | `favorite`, optional `volume` | The volume is set on this speaker first, even when the favourite plays on its coordinator. A station plays at once; an album or playlist goes through the queue, from the top. |
+| `play_favorite` | `favorite`, optional `volume` | The volume is set on this speaker first, even when the favorite plays on its coordinator. A station plays at once; an album or playlist goes through the queue, from the top. |
 | `play_playlist`, `play_uri` | `playlist` / `uri` | A Sonos playlist, or a container URI, through the queue. |
 | `join` | `coordinator` (device id) | Join that speaker's group. |
 | `unjoin` | — | Leave the group. |
@@ -240,7 +252,7 @@ Volume is clamped to 0–100. Everything else is a declared action —
 
 **A command says how it went.** One that fails — the speaker (or its group's
 coordinator) is not answering, an unknown action, a missing or wrong
-parameter, a favourite that does not exist, a speaker that refuses — sets the
+parameter, a favorite that does not exist, a speaker that refuses — sets the
 speaker's `last_command_error` and publishes a `plugin_command_result` event
 (`{plugin_id, device_id, operation, success, error, error_code}`;
 `error_code` is `no_answer`, `unknown_action`, `invalid_params`, `not_found`
@@ -290,4 +302,4 @@ Clients should treat the top-level generic media-player keys as the portable con
 - `set_treble`
 - `set_loudness`
 
-This is the preferred client capability signal for `hc-tui` and `hc-web`.
+This is the preferred client capability signal for `hc-tui` and the web app.
