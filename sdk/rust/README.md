@@ -42,11 +42,11 @@ on it by git tag, so core's `hc-types` — the plugin ABI it re-exports — cann
 change under you:
 
 ```toml
-plugin-sdk-rs = { git = "https://github.com/homeCore-io/homeCore", tag = "v0.1.29" }
+plugin-sdk-rs = { git = "https://github.com/homeCore-io/homeCore", tag = "v0.3.20" }
 ```
 
 No `path` key: cargo finds `plugin-sdk-rs` by package name among the repo's
-workspace members. The tag is a **core** release tag (`v0.1.29`), because the
+workspace members. The tag is a **core** release tag (`v0.3.20`), because the
 SDK ships with core now rather than on its own tags.
 
 ## Quick start
@@ -358,7 +358,14 @@ publisher
 ```
 
 It goes to `homecore/devices/<instance>/<local>/cmd/result`, QoS 1, not retained: once per
-command, after acting on it. A failure's message is shown on the rule run
+command, after acting on it.
+
+Core adds keys of its own to every command for its bookkeeping (`_hc` and
+`correlation_id`, listed in `COMMAND_METADATA_KEYS`). They are not device
+attributes. `command_id(&payload)` reads the command's own id from the raw
+payload, and `command_fields(&payload)` gives what the command asks of the
+device, without core's keys. A plugin that refuses or reports keys it does
+not know, or passes a command on to a device, works from `command_fields`. A failure's message is shown on the rule run
 that sent the command.
 
 ## Alerts
@@ -399,8 +406,9 @@ Alerts are retained and said again on every reconnect.
 
 ## Your own screens
 
-A plugin can carry web components — a page for itself, a panel for its devices
-— and serve them itself. Build them into a folder with one ES module and a
+A plugin can carry web components — a page for itself, its Devices tab, a
+panel and a card for its devices, a step for the automation editor, cards for
+any page — and serve them itself. Build them into a folder with one ES module and a
 `manifest.json` saying where each goes, ship the folder beside the program as
 `ui/`, and:
 

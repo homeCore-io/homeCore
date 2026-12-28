@@ -1,8 +1,32 @@
 # hc-lutron
 
-[![CI](https://github.com/homeCore-io/hc-lutron/actions/workflows/ci.yml/badge.svg)](https://github.com/homeCore-io/hc-lutron/actions/workflows/ci.yml) [![Release](https://github.com/homeCore-io/hc-lutron/actions/workflows/release.yml/badge.svg)](https://github.com/homeCore-io/hc-lutron/actions/workflows/release.yml) [![Dashboard](https://img.shields.io/badge/builds-dashboard-blue?style=flat-square)](https://homecore-io.github.io/ci-glance/)
+**Lutron RadioRA 2 in homeCore, through the main repeater.** Lights, fans, shades, keypads with their LEDs, Picos, occupancy and scenes, over the Lutron Integration Protocol (LIP, telnet).
 
-Bridges Lutron RadioRA2 devices into homeCore via the Lutron Integration Protocol (LIP) over telnet.
+<p align="center"><img src="docs/overview.webp" alt="The Lutron plugin's Overview: every light, switch, fan and shade drawn room by room as it is now" width="860"></p>
+
+[User guide](https://homecore.io/docs/plugins/lutron) · [All plugins](https://homecore.io/docs/plugins/overview) · [Release notes](https://homecore.io/docs/release-notes) · [Writing a plugin](../../docs/plugin-development.md)
+
+## What you get
+
+- **Lights, switches, fans and shades**, with fades and Lutron's own levels.
+- **Keypads as they are on the wall.** Each button and its LED, live. Press a button, or set a light off, on or flashing, from the app or an automation.
+- **Button presses as triggers**: press, release, hold and double tap, from keypads, Picos and visor receivers.
+- **Scenes and timeclock events** from the repeater, lit when the repeater says they are on.
+- **Button names** from the engraving, which the household can change.
+- **Import from the repeater's design**, so nobody types integration IDs by hand.
+- **Its own screens.** The repeater drawn with its connection, the house's loads room by room, the keypads, a "Lutron scenes" card and an automation step.
+
+## Setup
+
+Install it from the app (**Settings › Plugins › Add a plugin**), then open its
+**Settings** tab and set the main repeater's IP and integration
+credentials. Add device entries with the integration IDs from RadioRA2
+Designer, or from `http://{repeater_ip}/DbXmlInfo.xml`.
+
+Saving credentials restarts the plugin so it logs in with them. Core itself
+does not restart and no other plugin is touched — homeCore owns the config
+file (`config/plugins/plugin.lutron.toml`), watches it, and restarts just the
+plugin whose file changed.
 
 ## Supported device types
 
@@ -109,18 +133,6 @@ release packs it as `ui/`.
 
 `[[scenes]]` entries map phantom buttons on the Main Repeater to homeCore devices. Send `{"action": "activate"}` to trigger a scene. LED state is tracked automatically (+100 offset from button component) and published as `active`.
 
-## Setup
-
-Install it from the web UI — **Plugins → Add** — then open its
-**Configuration** tab and set the main repeater's IP and integration
-credentials. Add device entries with the integration IDs from RadioRA2
-Designer, or from `http://{repeater_ip}/DbXmlInfo.xml`.
-
-Saving credentials restarts the plugin so it logs in with them. Core itself
-does not restart and no other plugin is touched — homeCore owns the config
-file (`config/plugins/plugin.lutron.toml`), watches it, and restarts just the
-plugin whose file changed.
-
 ## Its own action
 
 | Action | Role | Answers |
@@ -132,8 +144,7 @@ unchanged.
 
 ## Notices
 
-Problems are reported as **notices**, shown on the plugin's card in the web
-UI. They are state rather than log lines.
+Problems are reported as **notices**, shown on the plugin's page. They are state rather than log lines.
 
 | Code | Means |
 |---|---|

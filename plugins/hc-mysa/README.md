@@ -1,18 +1,31 @@
 # hc-mysa
 
-Mysa thermostats in [homeCore](https://github.com/homeCore-io/homeCore),
-through the [Mysa Consumer API](https://consumer-api.mysa.cloud/v1/reference).
+**Mysa thermostats in homeCore.** Temperature, humidity, mode and targets for every thermostat on your Mysa account, through the [Mysa Consumer API](https://consumer-api.mysa.cloud/v1/reference).
 
-It signs in as homeCore's Mysa client (issued
-2026-11-01; Mysa's consent page names it "homeCore", published by Simplex
-Technology). From a home-network address the browser comes back to homeCore by
-itself after you sign in; from anywhere else you paste an address back
-(below).
+<p align="center"><img src="docs/overview.webp" alt="The Mysa plugin's Overview: each thermostat as a dial with its humidity and last 24 hours" width="860"></p>
 
-One `thermostat` device per thermostat the customer shared: its temperature,
-humidity, mode and targets, and whichever of fan, swing, keypad lock and
-display brightness the hardware has. Everything is polled; Mysa's API has no
-push.
+[User guide](https://homecore.io/docs/plugins/mysa) · [All plugins](https://homecore.io/docs/plugins/overview) · [Release notes](https://homecore.io/docs/release-notes) · [Writing a plugin](../../docs/plugin-development.md)
+
+## What you get
+
+- **One thermostat device per thermostat** you share: temperature, humidity, mode and targets, and whichever of fan, swing, keypad lock and display brightness the hardware has.
+- **Hold until the next change** and **Follow the schedule**, for thermostats with a schedule.
+- **Sign in on Mysa's own site.** homeCore never sees your password.
+- **Polite to Mysa.** One poll a minute reads everything, and writes are spread out to stay inside Mysa's limits.
+- **Its own page**: the sign-in and how long it lasts, each thermostat as a dial with its last 24 hours, and upkeep.
+
+It signs in as homeCore's Mysa client (issued 2026-11-01; Mysa's consent page
+names it "homeCore", published by Simplex Technology). From a home-network
+address the browser comes back to homeCore by itself after you sign in; from
+anywhere else you paste an address back (below). Everything is polled; Mysa's
+API has no push.
+
+## Install
+
+Install it from the app: **Settings › Plugins › Add a plugin**. Then press **Link Mysa account** on its page.
+
+<details>
+<summary>Source layout</summary>
 
 ```
 src/
@@ -26,6 +39,8 @@ src/
 └── units.rs     landing on the values a thermostat accepts
 ui/              its plugin page (Svelte, built to ui/dist)
 ```
+
+</details>
 
 ## Signing in
 
@@ -130,6 +145,6 @@ describes them; Mysa publishes no examples. For a sandbox, point
 `[mysa.endpoints]` and `[mysa.auth]` at a local stand-in and give it a client
 id. Never test against the real house.
 
-## Licence
+## License
 
 MIT or Apache-2.0, at your option. Mysa is a trademark of Empowered Homes Inc.

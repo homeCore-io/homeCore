@@ -1,14 +1,26 @@
 # hc-weather
 
-The weather for a place, as a homeCore device: the weather now, today's
-figures, seven days and the next 24 hours, and the air, from
-[Open-Meteo](https://open-meteo.com/); and the national weather service's
-warnings, as homeCore alerts. No account or key.
+**The weather for a place, as a homeCore device.** The weather now, today's figures, seven days, the next 24 hours and the air, from [Open-Meteo](https://open-meteo.com/), with the national weather service's warnings as homeCore alerts. No account or key.
+
+[User guide](https://homecore.io/docs/plugins/weather) · [All plugins](https://homecore.io/docs/plugins/overview) · [Release notes](https://homecore.io/docs/release-notes) · [Writing a plugin](../../docs/plugin-development.md)
+
+## What you get
+
+- **The house by default.** With no places set it reports the weather at the coordinates homeCore already has.
+- **Any other place**, by coordinates, a postal code and country, or a name.
+- **Rain before it starts**: "rain in 20 minutes" as a reading automations can use.
+- **Official warnings** from the US National Weather Service and MeteoAlarm, as alerts.
+- **Weather, animated.** A card that draws the sky as it is: sun or moon, clouds, rain or snow slanted by the wind.
+- **Readings in homeCore's shared names**, so the app's Weather card and Home's weather band read it like a weather station.
 
 With no places in its settings it reports **the house**, at the coordinates
 homeCore already has (`[location]` in `homecore.toml`, the same place sunrise
 and sunset come from). Add a place for anywhere else, by its coordinates, a
 postal code and country, or its name.
+
+## Install
+
+Install it from the app: **Settings › Plugins › Add a plugin**. It starts reporting the house's weather at once.
 
 ## What it publishes
 

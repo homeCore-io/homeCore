@@ -1,14 +1,31 @@
 # hc-wled
 
-[![CI](https://github.com/homeCore-io/homeCore/actions/workflows/ci.yml/badge.svg)](https://github.com/homeCore-io/homeCore/actions/workflows/ci.yml) [![Release](https://github.com/homeCore-io/homeCore/actions/workflows/release.yml/badge.svg)](https://github.com/homeCore-io/homeCore/actions/workflows/release.yml) [![Dashboard](https://img.shields.io/badge/builds-dashboard-blue?style=flat-square)](https://homecore-io.github.io/ci-glance/)
+**WLED in homeCore, all of it.** Every segment and its look, presets and playlists, nightlight, sync, live data, sound, the controller's own settings, backups and firmware.
 
-Bridges WLED LED controllers into homeCore — all of WLED's JSON API: every
-segment and its look, presets and playlists, nightlight, sync, live data,
-sound, the controller's own settings, backups, and firmware.
+<p align="center"><img src="docs/overview.webp" alt="The WLED plugin's Overview: each controller drawn as its LED strip in the colors it shows now" width="860"></p>
 
-Changes arrive over each controller's WebSocket as they happen, made in
-homeCore or anywhere else (WLED's app, a button, another WLED); a controller
-without one is polled.
+[User guide](https://homecore.io/docs/plugins/wled) · [All plugins](https://homecore.io/docs/plugins/overview) · [Release notes](https://homecore.io/docs/release-notes) · [Writing a plugin](../../docs/plugin-development.md)
+
+## What you get
+
+- **Each strip drawn as it is.** The Overview draws every controller's segments in the colors they show now.
+- **Live.** Changes arrive over each controller's WebSocket as they happen, whether made in homeCore, WLED's app, a button or another WLED. A controller without one is polled.
+- **Names, not numbers.** Presets, playlists, effects and palettes appear by name in every picker and automation.
+- **Commands that are retried** when a controller is slow to answer, as many times as you set.
+- **Firmware updates** from the build's own releases, with a backup taken first. They can install themselves at night, one controller at a time.
+- **Backups** of presets and settings, kept with the plugin and restorable.
+- **Its own screens.** The page above, a controller's panel, a device card, a "Quick presets" card and an automation step.
+
+## Setup
+
+Install it from the app (**Settings › Plugins › Add a plugin**). Controllers on the network
+are found by **Look for controllers** (mDNS, `_wled._tcp.local`); one on
+another VLAN is added by address. The plugin's page lists them, with the
+address it reaches each at, which can be changed there.
+
+homeCore records the install itself, so there is no `[[plugins]]` block to
+write. It owns the config file too — `config/plugins/plugin.wled.toml` under
+homeCore's home directory — and restarts the plugin when that file changes.
 
 ## Published state
 
@@ -35,7 +52,7 @@ Its state, on every change:
 - `connection` — `push` (WebSocket) or `poll`
 
 On a slow tick: `presets` and `playlists` by name (each preset with its
-colours and effect, each playlist with its steps), `effects` and `palettes`
+colors and effect, each playlist with its steps), `effects` and `palettes`
 by name, `power_on_preset_id`, the LED layout (`led_count`,
 `led_current_ma` — the LEDs' draw in milliamps as WLED's brightness limiter
 estimates it, 0 with the limiter off — and `led_max_current_ma`, its budget),
@@ -73,8 +90,8 @@ sound, identify, restart, install firmware.
 ## Plugin actions
 
 - **Read-only** (anyone who can see devices, through `/plugins/plugin.wled/query`):
-  `get_catalog` — each effect with the sliders, options, colours and palette it
-  uses, named as WLED names them, and each palette's colours; `firmware_status`;
+  `get_catalog` — each effect with the sliders, options, colors and palette it
+  uses, named as WLED names them, and each palette's colors; `firmware_status`;
   `nodes` (WLED-Sync peers).
 - **Admins:** `install_firmware_file` (a firmware file sent with the action:
   `POST /plugins/plugin.wled/upload/install_firmware_file`), `get_settings` /
@@ -86,8 +103,11 @@ sound, identify, restart, install firmware.
 
 ## Its own screens
 
-`ui/` is WLED's page, a controller's panel and the automation editor's WLED
-step — web components the plugin carries and serves (`with_ui_dir`), which the
+`ui/` is WLED's page, a controller's panel and card, the "Quick presets"
+card and the automation editor's WLED step. The page's Overview opens with
+**The lights now**: each controller drawn as its LED strip, segment by
+segment, in the colors it shows, dark when off and crossed out when it is
+not answering. They are web components the plugin carries and serves (`with_ui_dir`), which the
 app loads; `npm run build` in `ui/` makes `ui/dist`, which the release packs
 beside the program. Each controller's schema also names its presets,
 playlists, effects and palettes (`options` on `preset_id`, `playlist_id`,
@@ -112,17 +132,6 @@ never offered one.
 | `firmware_updating` | info | yes — for automations to hold off |
 | `firmware_update_failed` | error | yes |
 | `restarted` | warning | yes — its uptime went back with nobody asking |
-
-## Setup
-
-Install it from the web UI — **Plugins → Add**. Controllers on the network
-are found by **Look for controllers** (mDNS, `_wled._tcp.local`); one on
-another VLAN is added by address. The plugin's page lists them, with the
-address it reaches each at, which can be changed there.
-
-homeCore records the install itself, so there is no `[[plugins]]` block to
-write. It owns the config file too — `config/plugins/plugin.wled.toml` under
-homeCore's home directory — and restarts the plugin when that file changes.
 
 ## Notices
 

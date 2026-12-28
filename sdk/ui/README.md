@@ -3,7 +3,8 @@
 Types for a homeCore plugin's own screens. The whole process of building a
 plugin — screens and cards included — is in `docs/plugin-development.md`.
 
-A plugin can carry web components — a page for itself (`plugin.page`), a panel
+A plugin can carry web components — a page for itself (`plugin.page`), the
+Devices tab of that page (`plugin.devices`), a panel
 for its devices (`device.panel`), the automation editor's form for a step on its
 devices (`rule.step`), its devices' cards on Home and the rooms (`device.card`),
 and cards of its own a household adds to a page (`dashboard.card`) — and serve
