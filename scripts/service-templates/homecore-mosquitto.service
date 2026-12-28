@@ -1,6 +1,6 @@
 [Unit]
 Description=homeCore Home Automation Server (external Mosquitto)
-Documentation=https://homecore-io.github.io/administration/systemd-deployment
+Documentation=https://homecore.io/docs/administration/systemd-deployment
 After=network-online.target mosquitto.service
 Wants=network-online.target
 Requires=mosquitto.service
