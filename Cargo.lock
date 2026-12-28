@@ -1628,7 +1628,7 @@ dependencies = [
 
 [[package]]
 name = "hc-espresense"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1647,7 +1647,7 @@ dependencies = [
 
 [[package]]
 name = "hc-hue"
-version = "0.3.12"
+version = "0.3.13"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1833,7 +1833,7 @@ dependencies = [
 
 [[package]]
 name = "hc-reolink"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "aes",
  "anyhow",
@@ -1855,7 +1855,7 @@ dependencies = [
 
 [[package]]
 name = "hc-roku"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1913,7 +1913,7 @@ dependencies = [
 
 [[package]]
 name = "hc-sonos"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
@@ -1956,7 +1956,7 @@ dependencies = [
 
 [[package]]
 name = "hc-thermostat"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2014,7 +2014,7 @@ dependencies = [
 
 [[package]]
 name = "hc-weather"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2041,7 +2041,7 @@ dependencies = [
 
 [[package]]
 name = "hc-wled"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2087,7 +2087,7 @@ dependencies = [
 
 [[package]]
 name = "hc-zwave"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2127,7 +2127,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "homecore"
-version = "0.3.21"
+version = "0.3.22"
 dependencies = [
  "anyhow",
  "base64 0.23.0",
