@@ -156,9 +156,14 @@ them:
   listed by hand in `homecore.toml` takes the same `topics = [...]` on its
   `[[plugins]]` entry. A branch is one level, `[a-z0-9_-]`, at most 32, and
   never `homecore`.
-- **One plugin per branch.** A package with topics installs once
-  (`single_instance` is implied), and homeCore refuses one whose branch
-  another plugin already owns.
+- **One plugin per branch, and a copy has its own** (0.3.22+). The package
+  owns the branch as declared; a copy owns it with the copy's mark:
+  `plugin.zigbee-2` has `zigbee2mqtt-2`, never `zigbee2mqtt`
+  (`hc_api::topic_access::copy_branches`). Build the branch from the running
+  id the same way, as hc-zigbee's `baseTopicFor` does. homeCore refuses an
+  install whose branch another plugin already owns.
+- **Devices that can speak only one fixed branch** (ESPresense nodes) make
+  the package install-once: say `single_instance = true`, with the reason.
 - **What it may do:** publish, subscribe and receive anywhere under
   `<branch>/#`, on the embedded broker (`hc_api::topic_access`) and on
   Mosquitto (its `hc.plugin.<plugin_id>` role). Publishing to a wildcard is
@@ -348,8 +353,19 @@ devices (`zwave-2.<local>`). The SDK builds ids and topics from
 - **A port you listen on** needs to be a setting, and a taken port a notice
   that names it (Ecowitt's `receiver_port`, Sonos's `api_port`), never a
   restart loop.
+- **A copy claims no hardware by default.** The first copy may find and add
+  what is on the network; a copy that did the same would list every device
+  twice. In a copy, leave discovery to an action the person presses, and
+  give an address no default (a copy with nothing set raises a notice
+  saying what to set).
+- **Copies are for plugins that drive one controller each** (Z-Wave, Zigbee,
+  Matter, Lutron, Caséta, an Ecowitt console). A plugin that serves every
+  controller it is given from one instance (Hue, Reolink, WLED, Roku, Sonos)
+  has nothing to gain from a copy and would list each device twice: mark it
+  install-once.
 - **A plugin that must run once** per homeCore says so:
-  `single_instance = true` in `[tool.homecore]` (Python) or `plugin.toml`.
+  `single_instance = true` in `[package.metadata.homecore]` (Rust),
+  `[tool.homecore]` (Python) or a hand-written `plugin.toml`.
   homeCore then installs no copy of it.
 
 ## 7. Notices and alerts

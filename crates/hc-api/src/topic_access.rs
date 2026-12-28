@@ -401,6 +401,39 @@ pub fn check_branches(branches: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The branches a plugin has when it is installed as `id`: the package's own
+/// for the package itself, and for a copy each with the copy's mark
+/// (`zigbee2mqtt` → `zigbee2mqtt-2` for `plugin.zigbee-2`), so every copy has
+/// its own. The mark is what the copy's instance adds to the package's
+/// (`zigbee-2` → `-2`), or the whole instance when it shares no start.
+/// Refused when a marked branch is no longer a valid one (too long).
+pub fn copy_branches(package: &str, id: &str, branches: &[String]) -> anyhow::Result<Vec<String>> {
+    check_branches(branches)?;
+    if id == package {
+        return Ok(branches.to_vec());
+    }
+    let base = instance_of(package).replace('_', "-");
+    let instance = instance_of(id);
+    let mark = match instance.strip_prefix(base.as_str()) {
+        Some(rest) if rest.starts_with('-') && rest.len() > 1 => rest.to_string(),
+        _ => format!("-{instance}"),
+    };
+    branches
+        .iter()
+        .map(|b| {
+            let own = format!("{b}{mark}");
+            if valid_branch(&own) {
+                Ok(own)
+            } else {
+                anyhow::bail!(
+                    "{id} would need the MQTT topics {own}/, which is not a valid branch \
+                     (at most 32 characters); install it under a shorter name"
+                )
+            }
+        })
+        .collect()
+}
+
 /// Who owns each branch, from the plugins in order: the first to name one
 /// has it (an install claiming one already had is refused before this).
 pub fn branch_owners<'a>(
@@ -664,5 +697,39 @@ mod tests {
             "homecore/devices/hue/l/state",
             TopicUse::Publish
         ));
+    }
+    #[test]
+    fn a_copy_owns_its_own_branches() {
+        let b = vec!["zigbee2mqtt".to_string()];
+        assert_eq!(
+            copy_branches("plugin.zigbee", "plugin.zigbee", &b).unwrap(),
+            b
+        );
+        assert_eq!(
+            copy_branches("plugin.zigbee", "plugin.zigbee-2", &b).unwrap(),
+            vec!["zigbee2mqtt-2"]
+        );
+        // A copy named by hand, sharing no start with the package.
+        assert_eq!(
+            copy_branches("plugin.zigbee", "plugin.barn", &b).unwrap(),
+            vec!["zigbee2mqtt-barn"]
+        );
+        assert_eq!(
+            copy_branches(
+                "plugin.hello_node",
+                "plugin.hello-node-3",
+                &["hello".to_string()]
+            )
+            .unwrap(),
+            vec!["hello-3"]
+        );
+        // Nothing to mark.
+        assert!(copy_branches("plugin.hue", "plugin.hue-2", &[])
+            .unwrap()
+            .is_empty());
+        // Too long once marked, and a branch that was never one.
+        let long = vec!["a".repeat(31)];
+        assert!(copy_branches("plugin.x", "plugin.x-2", &long).is_err());
+        assert!(copy_branches("plugin.x", "plugin.x", &["homecore".to_string()]).is_err());
     }
 }

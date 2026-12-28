@@ -253,13 +253,17 @@ async fn try_start(
         notices.raise(
             PluginNotice::error(
                 "not_configured",
-                "No zwave-js-server URL is set, so this plugin has nothing to connect to.",
+                "No zwave-js-server address is set, so this plugin has nothing to connect to.",
             )
-            .with_remedy(
-                "Set [server].url to the zwave-js-server WebSocket address, e.g. \
-                 ws://192.168.1.10:3000. That server is a separate service and must be \
-                 running before this plugin can see any devices.",
-            ),
+            .with_remedy(if cfg.homecore.plugin_id == config::PACKAGE {
+                "In the plugin's Settings, set the server address to the zwave-js-server \
+                 WebSocket address, such as ws://192.168.1.10:3000. That server is a separate \
+                 service and must be running before this plugin can see any devices."
+            } else {
+                "This is another copy of the Z-Wave plugin, for a second Z-Wave network. In \
+                 its Settings, set the server address to that network's own zwave-js-server, \
+                 such as ws://192.168.1.10:3001. It must not be the server another copy uses."
+            }),
         );
     }
 

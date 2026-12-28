@@ -6170,13 +6170,19 @@ pub async fn install_plugin(
                     .plugin(id)
                     .map(|p| p.topics.clone())
                     .unwrap_or_default();
-                if let Err(e) = crate::topic_access::check_branches(&topics) {
-                    return (
-                        StatusCode::CONFLICT,
-                        Json(json!({ "error": format!("the registry's entry for {id}: {e:#}") })),
-                    )
-                        .into_response();
-                }
+                // A copy has its own: zigbee2mqtt-2 for plugin.zigbee-2.
+                let topics = match crate::topic_access::copy_branches(id, &instance, &topics) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(
+                                json!({ "error": format!("the registry's entry for {id}: {e:#}") }),
+                            ),
+                        )
+                            .into_response();
+                    }
+                };
                 let owners = {
                     let records = mp.records();
                     crate::topic_access::branch_owners(
@@ -6381,11 +6387,12 @@ pub async fn install_plugin(
     let origin_inner = origin.clone();
     let result = tokio::task::spawn_blocking(move || {
         let admit = |m: &crate::plugin_install::PluginManifest| -> anyhow::Result<String> {
-            // A package that owns a topic branch runs once: one owner each.
-            let single = m.single_instance || listed_single || !m.topics.is_empty();
+            // A copy has its own topic branches (espresense-2), so a package
+            // with branches installs again like any other.
+            let single = m.single_instance || listed_single;
             let id = choose(&m.id, single, &origin_inner)?;
-            if let Some((b, other)) = m
-                .topics
+            let own = crate::topic_access::copy_branches(&m.id, &id, &m.topics)?;
+            if let Some((b, other)) = own
                 .iter()
                 .find_map(|b| branch_owners.get(b).filter(|o| **o != id).map(|o| (b, o)))
             {
@@ -12266,6 +12273,21 @@ mod install_tests {
         let s = state(&root).await;
         let (st, body) = install(&s, json!({ "path": path })).await;
         assert_eq!(st, StatusCode::OK, "{body}");
+
+        // A second copy is not refused for the first's branch: it has its
+        // own, marked as its id is, and a third its own again.
+        for (n, branch) in [(2, "espresense-2"), (3, "espresense-3")] {
+            let (st, body) = install(&s, json!({ "path": path, "new_instance": true })).await;
+            assert_eq!(st, StatusCode::OK, "{body}");
+            let id = format!("plugin.esp-{n}");
+            assert_eq!(body["installed"], json!(id), "{body}");
+            let records = s.managed_plugins.as_ref().unwrap().records();
+            let copy = records.iter().find(|r| r.id == id).unwrap();
+            assert_eq!(copy.topics, vec![branch.to_string()]);
+        }
+        let records = s.managed_plugins.as_ref().unwrap().records();
+        let first = records.iter().find(|r| r.id == "plugin.esp").unwrap();
+        assert_eq!(first.topics, vec!["espresense".to_string()]);
     }
 }
 

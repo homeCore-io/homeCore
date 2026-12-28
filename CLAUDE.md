@@ -134,7 +134,9 @@ event, `refused` alert), and both brokers check topics against the login:
   use anything outside `homecore/`. A plugin whose package declares
   `topics = ["<branch>"]` (kept on its managed record, or on its
   `[[plugins]]` entry) also owns `<branch>/#` outside `homecore/`: one
-  plugin per branch, installed once (`topic_access::branch_owners`).
+  plugin per branch (`topic_access::branch_owners`), and a copy owns the
+  branch with its mark (`zigbee2mqtt-2` for `plugin.zigbee-2`,
+  `topic_access::copy_branches`).
   - **Embedded broker:** vendored rumqttd asks `hc_api::topic_access`
     (`TopicGate`) on every publish, subscription and will, whenever the
     broker asks for logins (any `[[broker.clients]]`). An anonymous

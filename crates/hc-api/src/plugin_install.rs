@@ -55,8 +55,8 @@ pub struct PluginManifest {
     #[serde(default)]
     pub single_instance: bool,
     /// MQTT topic branches outside `homecore/` it owns (`espresense`), for
-    /// devices that speak only their own topics. One plugin per branch, so
-    /// such a package also runs once.
+    /// devices that speak only their own topics. One plugin per branch: a
+    /// copy of the package owns each with its mark (`espresense-2`).
     #[serde(default)]
     pub topics: Vec<String>,
 }
@@ -411,6 +411,7 @@ pub fn install_from_archive(
         }
     }
     let id = admit(&manifest)?;
+    let topics = crate::topic_access::copy_branches(&manifest.id, &id, &manifest.topics)?;
     let package = manifest.id.clone();
     let version = if manifest.version.trim().is_empty() {
         "0.0.0".to_string()
@@ -509,7 +510,7 @@ pub fn install_from_archive(
         config: config_path,
         enabled: true,
         installed_at: String::new(), // stamped by the caller (no clock here)
-        topics: manifest.topics.clone(),
+        topics,
     };
 
     Ok(InstallOutcome { record, reinstall })

@@ -1,6 +1,6 @@
 [package]
 name        = "hc-thermostat"
-version = "0.2.6"
+version = "0.2.7"
 edition     = "2021"
 license     = "MIT OR Apache-2.0"
 description = "Software thermostats that read temperature sensors and drive a switch to a setpoint"
@@ -13,6 +13,8 @@ min_core = "0.3.5"
 name = "Thermostat"
 # Where the web app's Catalog groups it.
 category = "Climate"
+# One per homeCore: one Thermostat plugin runs every thermostat it is given.
+single_instance = true
 
 [[bin]]
 name = "hc-thermostat"
