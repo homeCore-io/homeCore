@@ -2,8 +2,9 @@
 
 use plugin_sdk_rs::{CommandResult, DevicePublisher};
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 use crate::parser::DeviceUpdate;
@@ -22,9 +23,72 @@ pub struct DeviceRegistry {
     published_attrs: std::collections::HashMap<String, Map<String, Value>>,
     /// Set by the `republish_devices` action; read once on the next report.
     force_republish: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// When each device's readings last arrived, this run.
+    last_reported: HashMap<String, Instant>,
+    /// Devices said offline because their readings stopped; said online
+    /// again by their next reading.
+    stale: HashSet<String>,
+    /// When the plugin started: what a device never reported this run is
+    /// measured from.
+    started: Instant,
+    /// When the last report was processed, and how far apart reports come.
+    last_batch: Option<Instant>,
+    report_every: Duration,
     publisher: DevicePublisher,
     #[allow(dead_code)]
     plugin_id: String,
+}
+
+/// How often the gateway is taken to report until two reports have been
+/// seen: its default upload interval.
+pub const DEFAULT_REPORT_EVERY: Duration = Duration::from_secs(60);
+
+/// How long a sensor may go without a reading before it is said offline:
+/// three reports missed in a row, and never less than 90 seconds.
+///
+/// The gateway reports on a fixed interval and repeats a sensor's last value
+/// through a few missed radio packets itself, so three reports without a
+/// sensor is a dead battery, a sensor out of range, or a gateway that has
+/// stopped reporting. With the usual 60 s interval that is three minutes.
+pub fn stale_after(report_every: Duration) -> Duration {
+    (report_every * 3).max(Duration::from_secs(90))
+}
+
+/// The gap between two reports, as an interval to judge silence by: kept
+/// between 10 seconds and 10 minutes, so an upload and a poll landing
+/// together, or one long outage, can't make the limit absurd.
+pub fn report_interval(gap: Duration) -> Duration {
+    gap.clamp(Duration::from_secs(10), Duration::from_secs(600))
+}
+
+/// The devices whose readings have stopped: every known sensor not said
+/// offline yet whose last reading (or, with none this run, the plugin's
+/// start) is `after` or more ago. The gateway's own device is left out; its
+/// reads decide whether it is online.
+pub fn newly_stale(
+    known: &HashSet<String>,
+    last_reported: &HashMap<String, Instant>,
+    already: &HashSet<String>,
+    started: Instant,
+    now: Instant,
+    after: Duration,
+) -> Vec<String> {
+    let mut out: Vec<String> = known
+        .iter()
+        .filter(|id| !already.contains(*id))
+        .filter(|id| {
+            !id.rsplit('.')
+                .next()
+                .is_some_and(|local| local.starts_with("gw_"))
+        })
+        .filter(|id| {
+            let last = last_reported.get(*id).copied().unwrap_or(started);
+            now.saturating_duration_since(last) >= after
+        })
+        .cloned()
+        .collect();
+    out.sort();
+    out
 }
 
 impl DeviceRegistry {
@@ -34,8 +98,48 @@ impl DeviceRegistry {
             registered: HashSet::new(),
             published_attrs: std::collections::HashMap::new(),
             force_republish: None,
+            last_reported: HashMap::new(),
+            stale: HashSet::new(),
+            started: Instant::now(),
+            last_batch: None,
+            report_every: DEFAULT_REPORT_EVERY,
             publisher,
             plugin_id,
+        }
+    }
+
+    /// How long without a reading makes a sensor offline, from how often the
+    /// gateway has been reporting.
+    pub fn stale_after(&self) -> Duration {
+        stale_after(self.report_every)
+    }
+
+    /// Say offline every sensor whose readings have stopped for
+    /// [`Self::stale_after`], once each. Without this a gateway that drops
+    /// off the network leaves its sensors looking online with old readings.
+    pub async fn mark_stale(&mut self) {
+        let mut known = self.publisher.known_devices();
+        known.extend(self.registered.iter().cloned());
+        let now = Instant::now();
+        let after = self.stale_after();
+        for id in newly_stale(
+            &known,
+            &self.last_reported,
+            &self.stale,
+            self.started,
+            now,
+            after,
+        ) {
+            let secs = after.as_secs();
+            match self.publisher.publish_availability(&id, false).await {
+                Ok(()) => {
+                    warn!(device_id = %id, silent_for_secs = secs, "No reading from {id} for {secs} seconds, three reports in a row, so it is marked offline in homeCore. Its battery may be flat, it may be out of range, or the gateway has stopped reporting. It is marked online again with its next reading");
+                    self.stale.insert(id);
+                }
+                Err(e) => {
+                    warn!(device_id = %id, error = %e, "Could not mark {id} offline in homeCore after {secs} seconds without a reading: {e}. Tried again in 30 seconds");
+                }
+            }
         }
     }
 
@@ -73,6 +177,14 @@ impl DeviceRegistry {
             self.forget_published_schemas();
         }
 
+        if !updates.is_empty() {
+            let now = Instant::now();
+            if let Some(last) = self.last_batch {
+                self.report_every = report_interval(now.saturating_duration_since(last));
+            }
+            self.last_batch = Some(now);
+        }
+
         for update in updates {
             let device_id = match self.publisher.device_id(&update.local_id) {
                 Ok(id) => id,
@@ -83,6 +195,18 @@ impl DeviceRegistry {
             };
             if !self.registered.contains(&device_id) {
                 self.register_device(&device_id, &update).await;
+            }
+            self.last_reported.insert(device_id.clone(), Instant::now());
+            if self.stale.contains(&device_id) {
+                match self.publisher.publish_availability(&device_id, true).await {
+                    Ok(()) => {
+                        info!(device_id = %device_id, "{} ({device_id}) is reporting again, so it is marked online in homeCore", update.name);
+                        self.stale.remove(&device_id);
+                    }
+                    Err(e) => {
+                        warn!(device_id = %device_id, error = %e, "Could not mark {} ({device_id}) online in homeCore now that it reports again: {e}. Tried again with the next report", update.name);
+                    }
+                }
             }
             self.publish_schema_if_changed(&device_id, &update).await;
             if let Err(e) = self
@@ -296,5 +420,86 @@ mod tests {
         // Nothing there is fine too.
         remove_dead_snapshot(config.to_str().unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod stale_tests {
+    use super::*;
+
+    fn ids(v: &[&str]) -> HashSet<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_sensor_with_no_reading_for_long_enough_is_stale_and_the_gateway_never_is() {
+        let started = Instant::now();
+        let now = started + Duration::from_secs(10 * 60);
+        let known = ids(&[
+            "ecowitt.temp_1",
+            "ecowitt.temp_3",
+            "ecowitt.gw_7c87cebe93c4",
+        ]);
+        // temp_1 reported a minute ago; temp_3 has said nothing this run.
+        let last = HashMap::from([("ecowitt.temp_1".to_string(), now - Duration::from_secs(60))]);
+        let stale = newly_stale(
+            &known,
+            &last,
+            &HashSet::new(),
+            started,
+            now,
+            Duration::from_secs(180),
+        );
+        assert_eq!(stale, ["ecowitt.temp_3"]);
+    }
+
+    #[test]
+    fn nothing_is_stale_just_after_starting_and_none_is_said_twice() {
+        let started = Instant::now();
+        let known = ids(&["ecowitt.temp_1", "ecowitt.weather"]);
+        let soon = started + Duration::from_secs(60);
+        assert!(newly_stale(
+            &known,
+            &HashMap::new(),
+            &HashSet::new(),
+            started,
+            soon,
+            Duration::from_secs(180),
+        )
+        .is_empty());
+
+        let later = started + Duration::from_secs(200);
+        let already = ids(&["ecowitt.temp_1"]);
+        let stale = newly_stale(
+            &known,
+            &HashMap::new(),
+            &already,
+            started,
+            later,
+            Duration::from_secs(180),
+        );
+        assert_eq!(stale, ["ecowitt.weather"]);
+    }
+
+    #[test]
+    fn three_missed_reports_make_a_sensor_offline_never_sooner_than_90_seconds() {
+        assert_eq!(stale_after(DEFAULT_REPORT_EVERY), Duration::from_secs(180));
+        assert_eq!(
+            stale_after(Duration::from_secs(16)),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            stale_after(Duration::from_secs(300)),
+            Duration::from_secs(900)
+        );
+        // An upload and a poll together, or an outage, don't set the pace.
+        assert_eq!(
+            report_interval(Duration::from_millis(200)),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            report_interval(Duration::from_secs(4 * 3600)),
+            Duration::from_secs(600)
+        );
     }
 }
