@@ -13,6 +13,9 @@ category = "Presence"
 # ESPresense nodes speak only their own MQTT topics: this plugin owns them on
 # homeCore's broker (the nodes sign in with a device login).
 topics = ["espresense"]
+# One per homeCore: a node's firmware speaks under `espresense/` and nowhere
+# else, so a second copy (which would own `espresense-2/`) would hear nothing.
+single_instance = true
 
 [[bin]]
 name = "hc-espresense"
