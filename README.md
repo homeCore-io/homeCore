@@ -114,6 +114,7 @@ Each plugin is its own program. homeCore downloads it from the [signed registry]
 
 | Plugin | What it brings in |
 |---|---|
+| [Shelly](plugins/hc-shelly) | Dimmer Gen3 over WebSocket, HTTP, MQTT or UDP |
 | [Hue](plugins/hc-hue) | Philips Hue bridges: lights, rooms, scenes, sensors and switches |
 | [Lutron](plugins/hc-lutron) | RadioRA 2 through the main repeater, keypads included |
 | [Caséta](plugins/hc-caseta) | Lutron Caséta through the Smart Bridge Pro |

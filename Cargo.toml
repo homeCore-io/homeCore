@@ -27,6 +27,7 @@ members = [
     "plugins/hc-mysa",
     "plugins/hc-nuheat",
     "plugins/hc-plugin-template",
+    "plugins/hc-shelly",
     "plugins/hc-reolink",
     "plugins/hc-roku",
     "plugins/hc-sonos",
