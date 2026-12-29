@@ -105,7 +105,8 @@ mine=$(scope_of "$base" HEAD)
 # A merge whose files are exactly the merged branch's.
 if merged=$(git rev-parse -q --verify 'HEAD^2' 2>/dev/null) \
     && [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "$merged^{tree}")" ]; then
-  run=$(api "repos/$REPO/actions/workflows/$WORKFLOW/runs?head_sha=$merged&status=success&per_page=5" -q '.workflow_runs[0].id')
+  run=$(api "repos/$REPO/actions/workflows/$WORKFLOW/runs?head_sha=$merged&event=push&status=success&per_page=5" -q '.workflow_runs[0].id')
+  # (A push's run, not one started by hand for part of the workspace.)
   if [ -n "$run" ]; then
     # What that run checked is in its Rust job's name: "(hc-a hc-b)" for
     # some plugins, no brackets for everything; a skipped job checked nothing.
