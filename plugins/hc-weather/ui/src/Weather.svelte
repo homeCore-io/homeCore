@@ -44,11 +44,14 @@
 	// The plugin looks its places up as it starts: until it has, an empty
 	// list is "not yet", and it is asked again in a few seconds.
 	let starting = $state(false);
+	// The plugin is asking a weather service right now.
+	let reading = $state(false);
 	async function load() {
 		const [s, m] = await Promise.all([hc.query('status', {}), hc.query('map', {})]);
 		if (s.ok) {
 			places = s.data.places ?? [];
 			starting = s.data.started === false;
+			reading = s.data.reading === true;
 			trouble = '';
 		} else trouble = s.error || 'it gave no reason';
 		// A plugin from before the map answers with an error: no map, the rest as it is.
@@ -59,10 +62,25 @@
 	});
 	// Again every minute; every few seconds while the plugin is starting or
 	// has no map pictures yet, so the page fills in as they arrive.
+	// Quicker still while it is fetching, so the progress moves.
+	const fetchingAny = $derived(maps.some((m) => m.layers?.some((l) => l.fetching)));
 	const settled = $derived(!starting && !trouble && maps.some((m) => m.layers?.some((l) => l.frames?.length)));
+	// Refresh: every reading and the map's pictures now, not on their next turn.
+	let asked = $state(false);
+	let refreshTrouble = $state('');
+	async function refresh() {
+		asked = true;
+		refreshTrouble = '';
+		const r = await hc.action('refresh', {});
+		if (!r.ok || r.data?.status === 'error') refreshTrouble = (r.ok ? r.data?.error : r.error) || 'the plugin gave no reason';
+		void load();
+		// Long enough to be seen, and for the first read to have begun.
+		setTimeout(() => (asked = false), 4000);
+	}
+	const refreshing = $derived(asked || reading || fetchingAny);
 	$effect(() => {
 		if (!hc) return;
-		const t = setInterval(load, settled ? 60_000 : 6_000);
+		const t = setInterval(load, refreshing ? 2_000 : settled ? 60_000 : 6_000);
 		return () => clearInterval(t);
 	});
 
@@ -258,16 +276,29 @@
 	<header class="top">
 		<div>
 			<h1>Weather</h1>
-			{#if place}<p class="hc-small">{place.name}{#if updated}{' · updated '}{agoText(updated, now).toLowerCase()}{/if}</p>{/if}
+			{#if place}
+				<p class="hc-small" aria-live="polite">
+					{place.name}{#if refreshing}{' · '}<span class="busy"><i class="spin" aria-hidden="true"></i>{fetchingAny && !reading && !asked ? 'Fetching map pictures' : 'Refreshing'}</span>{:else if updated}{' · updated '}{agoText(updated, now).toLowerCase()}{/if}
+				</p>
+			{/if}
 		</div>
-		{#if places && places.length > 1}
-			<div class="chips" role="group" aria-label="Place">
-				{#each places as p (p.id)}
-					<button type="button" class="hc-btn small" aria-pressed={p.id === place?.id} onclick={() => pick(p.id)}>{p.name}</button>
-				{/each}
-			</div>
-		{/if}
+		<div class="chips">
+			{#if places && places.length > 1}
+				<div class="chips" role="group" aria-label="Place">
+					{#each places as p (p.id)}
+						<button type="button" class="hc-btn small" aria-pressed={p.id === place?.id} onclick={() => pick(p.id)}>{p.name}</button>
+					{/each}
+				</div>
+			{/if}
+			{#if place}
+				<button type="button" class="hc-btn small" disabled={refreshing} onclick={refresh}>{refreshing ? 'Refreshing' : 'Refresh'}</button>
+			{/if}
+		</div>
 	</header>
+
+	{#if refreshTrouble}
+		<p class="hc-notice bad" role="alert"><span class="hc-notice-text">Couldn't refresh: {refreshTrouble}</span></p>
+	{/if}
 
 	{#if trouble}
 		<p class="hc-notice bad" role="alert"><span class="hc-notice-text">The Weather plugin did not answer: {trouble}<span class="hc-small">Asked again every minute.</span></span></p>
@@ -326,6 +357,18 @@
 					{#if frames.length}<span class="hc-small stamp">{clock(frames[at]?.time)} · {frameAge(frames[at]?.time, now)}</span>{/if}
 				</div>
 				<div class="mapview">
+					{#if shownLayer?.fetching}
+						<div
+							class="fetch"
+							role="progressbar"
+							aria-label="Fetching {shownLayer.label.toLowerCase()} pictures"
+							aria-valuemin="0"
+							aria-valuemax={shownLayer.fetching.want}
+							aria-valuenow={shownLayer.fetching.have}
+						>
+							<i style:width="{Math.round((shownLayer.fetching.have / Math.max(1, shownLayer.fetching.want)) * 100)}%"></i>
+						</div>
+					{/if}
 					{#if hasMap && !noMap}
 						<hc-map bind:this={mapEl}></hc-map>
 					{:else if frames.length && map?.bounds}
@@ -337,7 +380,7 @@
 					{:else if noMap}
 						<p class="over hc-small">No streets under the picture: {noMap}.</p>
 					{:else if shownLayer && !frames.length}
-						<p class="over hc-small">{shownLayer.failing ?? `The first ${shownLayer.label.toLowerCase()} pictures are on their way.`}</p>
+						<p class="over hc-small">{shownLayer.failing ?? (shownLayer.fetching ? `Fetching ${shownLayer.label.toLowerCase()} pictures, ${shownLayer.fetching.have} of ${shownLayer.fetching.want}` : `The first ${shownLayer.label.toLowerCase()} pictures are on their way.`)}</p>
 					{:else if !layers.length}
 						<p class="over hc-small">Radar and cloud pictures are turned off in the Weather plugin's settings, or it is older than the map.</p>
 					{/if}
@@ -375,6 +418,7 @@
 						<span>Clouds as the satellite sees them, about an hour behind.</span>
 					{/if}
 					<span class="credit">
+						{#if shownLayer?.fetching && frames.length}Fetching pictures, {shownLayer.fetching.have} of {shownLayer.fetching.want}.{' '}{/if}
 						{#if shownLayer?.failing && frames.length}{shownLayer.label} is behind: {shownLayer.failing}.{' '}{/if}
 						{#if streets}No street map: {streets}.{' '}{/if}
 						{#if shownLayer}{shownLayer.label} from {shownLayer.credit}{/if}
@@ -568,6 +612,47 @@
 		display: flex;
 		flex-wrap: wrap;
 		gap: var(--space-2);
+	}
+	.busy {
+		vertical-align: bottom;
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		color: var(--ink);
+	}
+	.spin {
+		width: 11px;
+		height: 11px;
+		border-radius: 999px;
+		border: 2px solid color-mix(in srgb, var(--ink) 20%, transparent);
+		border-top-color: var(--accent);
+		animation: wx-spin 0.9s linear infinite;
+	}
+	@keyframes wx-spin {
+		to {
+			transform: rotate(360deg);
+		}
+	}
+	.fetch {
+		position: absolute;
+		z-index: 3;
+		inset: 0 0 auto 0;
+		height: 3px;
+		background: color-mix(in srgb, var(--ink) 12%, transparent);
+	}
+	.fetch i {
+		display: block;
+		height: 100%;
+		background: var(--accent);
+		transition: width 0.4s ease;
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.spin {
+			animation: none;
+		}
+		.fetch i {
+			transition: none;
+		}
 	}
 	.hc-notice-text .hc-small {
 		display: block;
