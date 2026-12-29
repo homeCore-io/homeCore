@@ -137,6 +137,9 @@ struct Shared {
     said: Mutex<HashMap<String, Vec<alerts::WxAlert>>>,
     /// Woken by the `refresh` action: every timer runs now.
     refresh: Notify,
+    /// How many reads of the weather services are under way, for the
+    /// pages' "refreshing" sign.
+    reading: std::sync::atomic::AtomicUsize,
     /// Each place's radar and cloud pictures.
     maps: maps::Maps,
     /// The places' ids in the order the settings list them, which is the
@@ -430,7 +433,14 @@ async fn poll(shared: Arc<Shared>, place: Place, source: Source, every: Duration
     let mut failed = 0u32;
     let mut online = false;
     loop {
-        match read(&shared, &place, source).await {
+        shared
+            .reading
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let got = read(&shared, &place, source).await;
+        shared
+            .reading
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        match got {
             Ok(patch) => {
                 failed = 0;
                 shared.merge(&id, patch).await;
@@ -543,6 +553,7 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
         status: Mutex::new(BTreeMap::new()),
         said: Mutex::new(HashMap::new()),
         refresh: Notify::new(),
+        reading: Default::default(),
         maps: maps::Maps::new(files_dir(config_path, &cfg.homecore.plugin_id)),
         order: Mutex::new(Vec::new()),
         started: Default::default(),
@@ -1115,6 +1126,7 @@ fn status_of(shared: &Shared) -> Value {
     json!({
         "status": "ok",
         "started": shared.started.load(std::sync::atomic::Ordering::Relaxed),
+        "reading": shared.reading.load(std::sync::atomic::Ordering::Relaxed) > 0,
         "places": places,
     })
 }
@@ -1272,6 +1284,7 @@ mod place_tests {
             status: Mutex::new(BTreeMap::new()),
             said: Mutex::new(HashMap::new()),
             refresh: Notify::new(),
+            reading: Default::default(),
             maps: maps::Maps::new(std::env::temp_dir().join("hc-weather-test-files")),
             order: Mutex::new(Vec::new()),
             started: Default::default(),

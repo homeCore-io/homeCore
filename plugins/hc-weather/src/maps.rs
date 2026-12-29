@@ -239,6 +239,9 @@ struct LayerState {
     frames: Vec<Frame>,
     /// Why the last round could not get a frame, if it could not.
     failing: Option<String>,
+    /// While a round is fetching frames: how many it has of how many it
+    /// wants, for the page's progress line.
+    fetching: Option<(usize, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -293,6 +296,7 @@ impl Maps {
                         "file": f.file,
                     })).collect::<Vec<_>>(),
                     "failing": s.failing,
+                    "fetching": s.fetching.map(|(have, want)| json!({ "have": have, "want": want })),
                 })
             })
             .collect();
@@ -327,21 +331,36 @@ impl Maps {
         let folder = self.dir.join("maps").join(place);
         let mut trouble = Vec::new();
         let mut wanted: Vec<String> = Vec::new();
+        // Every layer is on the page from the first moment, with what is
+        // already here: the second is not hidden while the first is fetched.
+        for layer in Layer::ALL {
+            if layer.uncovered(lat, lon).is_none() && !self.known(place, layer) {
+                let times = frame_times(layer, now);
+                let here = self.kept(place, layer, &area, &times);
+                let fetching = (here.len() < times.len()).then_some((here.len(), times.len()));
+                self.set(place, area, layer, here, None, fetching);
+            }
+        }
         for layer in Layer::ALL {
             if let Some(why) = layer.uncovered(lat, lon) {
-                self.set(place, area, layer, Vec::new(), Some(why.to_string()));
+                self.set(place, area, layer, Vec::new(), Some(why.to_string()), None);
                 continue;
             }
             let times = frame_times(layer, now);
             wanted.extend(times.iter().map(|t| file_name(place, layer, *t, &area)));
-            // Say what is already here before fetching the rest.
-            self.set(
-                place,
-                area,
-                layer,
-                self.kept(place, layer, &area, &times),
-                None,
-            );
+            // Say what is already here, and how much is still to fetch,
+            // before fetching the rest.
+            let want = {
+                let gaps = self.gaps.lock().expect("gaps");
+                times
+                    .iter()
+                    .filter(|t| !gaps.contains(&file_name(place, layer, **t, &area)))
+                    .count()
+            };
+            let progress = |have: usize| (have < want).then_some((have, want));
+            let here = self.kept(place, layer, &area, &times);
+            let fetching = progress(here.len());
+            self.set(place, area, layer, here, None, fetching);
             let mut failing = None;
             for (i, t) in times.iter().enumerate() {
                 let file = file_name(place, layer, *t, &area);
@@ -357,6 +376,10 @@ impl Maps {
                             failing = Some(format!("could not save {}: {e}", path.display()));
                             break;
                         }
+                        // Each frame shows on the page as it lands.
+                        let here = self.kept(place, layer, &area, &times);
+                        let fetching = progress(here.len());
+                        self.set(place, area, layer, here, None, fetching);
                     }
                     // Nothing for that time. One of the newest is not
                     // published yet and is asked for again next round; an
@@ -385,6 +408,7 @@ impl Maps {
                 layer,
                 self.kept(place, layer, &area, &times),
                 failing,
+                None,
             );
         }
         self.forget_old(&folder, place, &wanted).await;
@@ -395,6 +419,13 @@ impl Maps {
         trouble
     }
 
+    /// Whether the page has been told of this layer yet.
+    fn known(&self, place: &str, layer: Layer) -> bool {
+        let all = self.places.lock().expect("maps");
+        all.get(place)
+            .is_some_and(|m| m.layers.contains_key(&layer))
+    }
+
     fn set(
         &self,
         place: &str,
@@ -402,6 +433,7 @@ impl Maps {
         layer: Layer,
         frames: Vec<Frame>,
         failing: Option<String>,
+        fetching: Option<(usize, usize)>,
     ) {
         let mut all = self.places.lock().expect("maps");
         let m = all.entry(place.to_string()).or_insert_with(|| PlaceMap {
@@ -409,7 +441,14 @@ impl Maps {
             layers: BTreeMap::new(),
         });
         m.area = area;
-        m.layers.insert(layer, LayerState { frames, failing });
+        m.layers.insert(
+            layer,
+            LayerState {
+                frames,
+                failing,
+                fetching,
+            },
+        );
     }
 
     /// Delete the place's files no frame wants any more.
@@ -631,8 +670,12 @@ mod tests {
             Layer::Radar,
             maps.kept("cabin", Layer::Radar, &a, &times),
             None,
+            Some((1, 13)),
         );
         let said = maps.describe("cabin").unwrap();
+        // A round under way says how far it is, for the page's progress.
+        assert_eq!(said["layers"][0]["fetching"]["have"], 1);
+        assert_eq!(said["layers"][0]["fetching"]["want"], 13);
         assert_eq!(said["layers"][0]["frames"][0]["file"], newest);
         assert_eq!(said["layers"][0]["frames"].as_array().unwrap().len(), 1);
         assert_eq!(said["bounds"].as_array().unwrap().len(), 4);
