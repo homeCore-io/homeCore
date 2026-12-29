@@ -16,6 +16,7 @@ use crate::core_client::{CoreClient, Desired};
 use crate::install::{self, Installed};
 use crate::supervisor::{self, Supervised};
 use anyhow::{Context, Result};
+use hc_api_types::plugin_runtimes::{InstallStep, InterpreterRef};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -232,6 +233,14 @@ impl Reconciler {
                 Err(e) => {
                     tracing::error!(plugin_id = %d.plugin_id, error = %format!("{e:#}"),
                         "could not provision a placed plugin; will retry");
+                    self.client
+                        .progress(
+                            &d.plugin_id,
+                            InstallStep::Failed,
+                            None,
+                            Some(format!("{e:#}")),
+                        )
+                        .await;
                     pass.failed.push((d.plugin_id, format!("{e:#}")));
                 }
             }
@@ -265,13 +274,20 @@ impl Reconciler {
         if replacing {
             self.stop(&d.plugin_id).await;
         }
+        self.said(d, InstallStep::Starting, None).await;
         self.start(d, argv, installed.launch_env());
+        self.said(d, InstallStep::Running, None).await;
 
         Ok(if replacing {
             Outcome::Restarted
         } else {
             Outcome::Started
         })
+    }
+
+    /// Tell homeCore the step this plugin's install is on.
+    async fn said(&self, d: &Desired, step: InstallStep, item: Option<&InterpreterRef>) {
+        self.client.progress(&d.plugin_id, step, item, None).await;
     }
 
     /// Get this version onto disk, reusing it when it is already there.
@@ -287,12 +303,20 @@ impl Reconciler {
         }
 
         let interpreter = match &d.interpreter {
-            Some(i) => Some(self.interpreter(i).await?),
+            Some(i) => {
+                if !install::is_interpreter_installed(&self.root, &i.kind, &i.version) {
+                    self.said(d, InstallStep::Interpreter, Some(i)).await;
+                }
+                Some(self.interpreter(i).await?)
+            }
             None => None,
         };
 
         let mut engines = Vec::new();
         for e in &d.engines {
+            if !install::is_cached(&self.root, install::Cache::Engines, &e.kind, &e.version) {
+                self.said(d, InstallStep::Engine, Some(e)).await;
+            }
             engines.push((e.kind.clone(), self.engine(e).await?));
         }
 
@@ -302,9 +326,11 @@ impl Reconciler {
             Some(bytes) => bytes,
             None => {
                 tracing::info!(plugin_id = %d.plugin_id, version = %d.version, "fetching artifact");
+                self.said(d, InstallStep::Package, None).await;
                 self.client.artifact(&d.plugin_id, &d.sha256).await?
             }
         };
+        self.said(d, InstallStep::Setup, None).await;
         install::install_target(
             &self.root,
             &self.adapter,

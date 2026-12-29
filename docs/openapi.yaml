@@ -2,7 +2,7 @@ openapi: "3.1.0"
 
 info:
   title: homeCore API
-  version: "0.3.22"
+  version: "0.3.23"
   description: |
     homeCore home automation platform REST + WebSocket API.
     All endpoints are under `/api/v1/`.
@@ -7728,8 +7728,84 @@ paths:
                         plugin_id: { type: string }
                         version: { type: string }
                         placed_at: { type: string, format: date-time }
+                        interpreter:
+                          type: [string, "null"]
+                          description: The interpreter it runs on, as `node 24.22.3`.
+                        engines:
+                          type: array
+                          items: { type: string }
+                          description: Programs it runs beside itself, as `zigbee2mqtt 2.14.4`.
+                        progress:
+                          description: |
+                            Where its runtime is with installing it (0.3.23, runtime
+                            host 0.2.12). Null once it runs, and from a runtime too
+                            old to say. Kept in memory only.
+                          oneOf:
+                            - { type: "null" }
+                            - type: object
+                              properties:
+                                step:
+                                  type: string
+                                  enum: [interpreter, engine, package, setup, starting, failed]
+                                kind:
+                                  type: [string, "null"]
+                                  description: What an interpreter or engine step fetches.
+                                version: { type: [string, "null"] }
+                                failed:
+                                  type: boolean
+                                  description: |
+                                    The last try failed on `step` and the runtime has
+                                    not started again yet (`step` is `failed` only when
+                                    it failed before saying any step).
+                                error:
+                                  type: [string, "null"]
+                                  description: Why the last try failed; kept while the runtime tries again.
+                                done_bytes: { type: [integer, "null"] }
+                                total_bytes: { type: [integer, "null"] }
+                                download_ms:
+                                  type: [integer, "null"]
+                                  description: How long this step's download from the registry has run.
+                                step_ms: { type: integer }
         "404":
           description: Plugin runtimes are disabled
+
+  /plugin-runtimes/{id}/progress:
+    post:
+      operationId: reportInstallProgress
+      summary: A runtime says which step of an install it is on
+      description: |
+        Called by a runtime with its own secret, for a plugin placed on it:
+        before it fetches the interpreter, an engine and the package, when it
+        sets the plugin up and starts it, once it runs (`running`, which clears
+        the record) and when a try fails (`failed`, with `error`). homeCore
+        adds the bytes of each download, which all come through it, and shows
+        the result as `progress` on `GET /plugin-runtimes/placements`.
+      tags: [plugins]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [plugin_id, step]
+              properties:
+                plugin_id: { type: string }
+                step:
+                  type: string
+                  enum: [interpreter, engine, package, setup, starting, running, failed]
+                kind: { type: string }
+                version: { type: string }
+                error: { type: string }
+      responses:
+        "204":
+          description: Taken
+        "404":
+          description: Unknown runtime, a plugin not placed on it, or runtimes are disabled
 
   /plugins/{id}/restart:
     post:
