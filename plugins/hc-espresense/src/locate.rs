@@ -14,7 +14,8 @@
 //! nodes hear them, and back a few seconds later.
 //!
 //! unless the current room's node has stopped hearing the device (`timeout`),
-//! when the nearest other room takes over at once. With no node hearing it
+//! when the nearest other room takes over at once. A node's lone reading
+//! near its reach takes nobody: walking past a room gives one and no more. With no node hearing it
 //! for `timeout` the device is in no room; for `away` it is not home.
 //!
 //! A node stops reporting a device past its reach (max distance). A last
@@ -44,13 +45,21 @@ pub struct Tuning {
 
 /// Smoothing by default: nodes report about every 2 s, so a median of three.
 pub const SMOOTH_SECS: i64 = 6;
-/// A node quiet for this many of its usual gaps between readings, while
-/// another node hears them, has stopped hearing them.
-const QUIET_GAPS: i32 = 4;
+/// A node quiet for half as long again as the longest of its recent gaps
+/// between readings, while another node hears them, has stopped hearing them.
+const QUIET_NUM: i32 = 3;
+const QUIET_DEN: i32 = 2;
 /// ...and for at least this long.
 const QUIET_MIN_SECS: i64 = 6;
 /// Gaps needed to know a node's usual one.
 const QUIET_LEAST: usize = 4;
+/// The recent gaps the longest is taken from.
+const QUIET_RECENT: usize = 8;
+/// A gap this many times the usual one is an absence (they left the room and
+/// came back), not the node's rhythm.
+const ABSENCE_GAPS: i32 = 3;
+/// A node's lone reading waits this long for a second one, at least.
+const LONE_MIN_SECS: i64 = 6;
 
 /// Readings kept per node for smoothing (up to 60 s of them), at most.
 const KEPT: usize = 64;
@@ -208,20 +217,43 @@ impl Locator {
         Some(gaps[gaps.len() / 2])
     }
 
+    /// The longest of the node's last `QUIET_RECENT` gaps between readings
+    /// of it, leaving out absences (gaps over `ABSENCE_GAPS` usual ones):
+    /// the longest it has lately gone between two readings while hearing it.
+    fn longest_recent_gap(&self, room: &str) -> Option<Duration> {
+        let usual = self.usual_gap(room, QUIET_LEAST)?;
+        let r = self.recent.get(room)?;
+        let gaps: Vec<Duration> = r
+            .iter()
+            .zip(r.iter().skip(1))
+            .map(|(a, b)| b.0 - a.0)
+            .filter(|g| *g > Duration::zero() && *g <= usual * ABSENCE_GAPS)
+            .collect();
+        gaps.iter()
+            .rev()
+            .take(QUIET_RECENT)
+            .max()
+            .copied()
+            .or(Some(usual))
+    }
+
     /// The node stopped reporting it while another node goes on hearing it:
-    /// quiet for `QUIET_GAPS` of its usual gaps (at least `QUIET_MIN_SECS`),
-    /// with a reading from another node since. Walking out of a node's
-    /// reach, its last reading can be anywhere inside it (a phone's distance
-    /// jumps), so the edge rule alone left that reading counting for the
-    /// whole timeout and kept them in the room they had left.
+    /// quiet for half as long again as the longest of its recent gaps (at
+    /// least `QUIET_MIN_SECS`), with a reading from another node since.
+    /// Walking out of a node's reach, its last reading can be anywhere
+    /// inside it (a phone's distance jumps), so the edge rule alone left
+    /// that reading counting for the whole timeout and kept them in the room
+    /// they had left. The wait follows the node's own rhythm: one that
+    /// reports every 2 s lets go after 6 s, one that alternates 2 s and 4 s
+    /// too, and a slow one takes longer.
     pub fn went_quiet(&self, room: &str, now: DateTime<Utc>, t: &Tuning) -> bool {
         let Some(h) = self.heard.get(room) else {
             return false;
         };
-        let Some(usual) = self.usual_gap(room, QUIET_LEAST) else {
+        let Some(longest) = self.longest_recent_gap(room) else {
             return false;
         };
-        let quiet = (usual * QUIET_GAPS)
+        let quiet = (longest * QUIET_NUM / QUIET_DEN)
             .max(Duration::seconds(QUIET_MIN_SECS))
             .min(t.timeout);
         now - h.at > quiet
@@ -229,6 +261,30 @@ impl Locator {
                 .heard
                 .iter()
                 .any(|(r, o)| r != room && o.at > h.at && o.counts(now, t, self.edge_for(r, t)))
+    }
+
+    /// A lone reading near the node's reach: the node heard it once at its
+    /// edge and not again yet. Walking past a room does that, and so does a
+    /// phone's signal jumping, so it moves nobody until a second reading
+    /// follows. It waits two of the node's usual gaps (at least
+    /// `LONE_MIN_SECS`) for one; the edge rule drops it after that anyway.
+    pub fn lone_at_edge(&self, room: &str, t: &Tuning) -> bool {
+        let Some(h) = self.heard.get(room) else {
+            return false;
+        };
+        if !h.at_edge() {
+            return false;
+        }
+        let wait = self
+            .usual_gap(room, 2)
+            .map_or(Duration::seconds(LONE_MIN_SECS), |g| {
+                (g * 2).max(Duration::seconds(LONE_MIN_SECS))
+            })
+            .min(t.timeout);
+        !self
+            .recent
+            .get(room)
+            .is_some_and(|r| r.iter().any(|(at, _)| *at < h.at && h.at - *at <= wait))
     }
 
     /// Whether a room's last reading still counts for choosing a room.
@@ -257,8 +313,12 @@ impl Locator {
         self.heard.retain(|_, h| now - h.at <= t.away);
         let heard = &self.heard;
         self.recent.retain(|r, _| heard.contains_key(r));
-        let fresh = self.fresh(now, t);
-        let Some(&(nearest, nearest_d)) = fresh.first() else {
+        let fresh: Vec<(String, f64)> = self
+            .fresh(now, t)
+            .into_iter()
+            .map(|(r, d)| (r.to_string(), d))
+            .collect();
+        if fresh.is_empty() {
             self.pending = None;
             // Heard by no node now: a phone lying still goes quiet. They
             // stay where they were last heard a while longer, not gone.
@@ -271,14 +331,31 @@ impl Locator {
                 self.room = None;
             }
             return self.room.clone();
-        };
+        }
         let current = self
             .room
             .as_deref()
-            .and_then(|r| fresh.iter().find(|(f, _)| *f == r).copied());
+            .and_then(|r| fresh.iter().find(|(f, _)| f == r).cloned());
+        // A lone reading at a node's edge moves nobody (see `lone_at_edge`).
+        let sure: Vec<&(String, f64)> = fresh
+            .iter()
+            .filter(|(r, _)| !self.lone_at_edge(r, t))
+            .collect();
         let Some((cur, cur_d)) = current else {
-            // In no room, or its room's node stopped hearing it: the nearest.
-            self.room = Some(nearest.to_string());
+            // In no room, or its room's node stopped hearing it: the nearest
+            // room that is sure of it. With only lone readings at an edge,
+            // someone already in a room waits there for a second reading
+            // (walking past a room gives one and no more); someone in no
+            // room takes the nearest, which beats nowhere.
+            self.pending = None;
+            if let Some((nearest, _)) = sure.first() {
+                self.room = Some(nearest.clone());
+            } else if self.room.is_none() {
+                self.room = Some(fresh[0].0.clone());
+            }
+            return self.room.clone();
+        };
+        let Some((nearest, nearest_d)) = sure.first().map(|(r, d)| (r.clone(), *d)) else {
             self.pending = None;
             return self.room.clone();
         };
@@ -287,18 +364,18 @@ impl Locator {
             return self.room.clone();
         }
         if t.hold <= Duration::zero() {
-            self.room = Some(nearest.to_string());
+            self.room = Some(nearest);
             self.pending = None;
             return self.room.clone();
         }
         match &self.pending {
-            Some((p, since)) if p == nearest => {
+            Some((p, since)) if *p == nearest => {
                 if now - *since >= t.hold {
-                    self.room = Some(nearest.to_string());
+                    self.room = Some(nearest);
                     self.pending = None;
                 }
             }
-            _ => self.pending = Some((nearest.to_string(), now)),
+            _ => self.pending = Some((nearest, now)),
         }
         self.room.clone()
     }
@@ -698,5 +775,174 @@ mod tests {
             l.hear("office", 1.9, Some(3.0), s(31));
             assert_eq!(l.decide(s(31), &t).as_deref(), Some("office"));
         }
+    }
+    /// The house's settings on 2026-12-29.
+    fn house() -> Tuning {
+        Tuning {
+            timeout: Duration::seconds(30),
+            stay: Duration::seconds(120),
+            away: Duration::seconds(300),
+            margin_m: 0.5,
+            hold: Duration::seconds(2),
+            edge: Duration::seconds(5),
+            smooth: Duration::seconds(6),
+        }
+    }
+
+    /// Plays readings `(second, room, distance, reach)` and decides every
+    /// second up to `until`; the room at each second.
+    fn play(
+        l: &mut Locator,
+        t: &Tuning,
+        readings: &[(i64, &str, f64, f64)],
+        from: i64,
+        until: i64,
+    ) -> Vec<(i64, Option<String>)> {
+        let mut out = Vec::new();
+        for sec in from..=until {
+            for (at, room, d, reach) in readings.iter().filter(|r| r.0 == sec) {
+                l.hear(room, *d, Some(*reach), s(*at));
+            }
+            out.push((sec, l.decide(s(sec), t)));
+        }
+        out
+    }
+
+    fn room_at(rooms: &[(i64, Option<String>)], sec: i64) -> Option<&str> {
+        rooms
+            .iter()
+            .find(|(at, _)| *at == sec)
+            .and_then(|(_, r)| r.as_deref())
+    }
+
+    /// The walk from the family room back to the office on 2026-12-29: the
+    /// bathroom and the master bedroom each heard the phone once at their
+    /// edge on the way past, and each took it for several seconds.
+    #[test]
+    fn walking_past_a_room_does_not_put_them_in_it() {
+        let t = house();
+        let mut l = Locator::default();
+        let mut r: Vec<(i64, &str, f64, f64)> = Vec::new();
+        for at in (0..=12).step_by(2) {
+            r.push((at, "family_room", 1.8, 2.0));
+        }
+        r.extend([
+            (14, "living_room", 2.9, 3.0),
+            (16, "living_room", 2.7, 3.0),
+            (19, "bathroom", 2.1, 2.5),
+            (20, "office", 2.5, 3.0),
+            (24, "office", 2.4, 3.0),
+            (26, "office", 2.0, 3.0),
+            (28, "master_bedroom", 1.8, 2.0),
+            (30, "office", 1.7, 3.0),
+            (32, "office", 1.7, 3.0),
+            (36, "office", 2.0, 3.0),
+            (38, "office", 2.0, 3.0),
+        ]);
+        let rooms = play(&mut l, &t, &r, 0, 40);
+        for (at, room) in &rooms {
+            assert_ne!(room.as_deref(), Some("bathroom"), "at {at}");
+            assert_ne!(room.as_deref(), Some("master_bedroom"), "at {at}");
+        }
+        // The office's second reading (24) makes it sure; it was 17 s after
+        // its first reading before.
+        assert_eq!(room_at(&rooms, 25), Some("office"));
+        assert_eq!(room_at(&rooms, 40), Some("office"));
+    }
+
+    /// Leaving the bathroom for the master bedroom on 2026-12-29: the plug
+    /// reported about every 4 s, and held them 19 s after its last reading
+    /// (four of its gaps).
+    #[test]
+    fn a_slower_node_lets_go_after_one_and_a_half_gaps() {
+        let t = house();
+        let mut l = Locator::default();
+        let mut r: Vec<(i64, &str, f64, f64)> = (0..=24)
+            .step_by(4)
+            .map(|at| (at, "bathroom", 0.9, 2.5))
+            .collect();
+        r.extend([
+            (26, "master_bedroom", 1.7, 2.0),
+            (30, "master_bedroom", 1.8, 2.0),
+            (32, "master_bedroom", 1.0, 2.0),
+            (34, "master_bedroom", 1.0, 2.0),
+            (36, "master_bedroom", 1.0, 2.0),
+        ]);
+        let rooms = play(&mut l, &t, &r, 0, 38);
+        // Quiet past 6 s (24 + 6), with the bedroom sure of them since 30.
+        assert_eq!(room_at(&rooms, 29), Some("bathroom"));
+        assert_eq!(room_at(&rooms, 32), Some("master_bedroom"));
+    }
+
+    #[test]
+    fn a_missed_reading_in_an_uneven_rhythm_keeps_them() {
+        let t = house();
+        let mut l = Locator::default();
+        let mut r: Vec<(i64, &str, f64, f64)> = [0, 4, 6, 10, 12, 16, 18, 22, 24]
+            .iter()
+            .map(|at| (*at, "bathroom", 0.9, 2.5))
+            .collect();
+        // The 28 reading is missed; the bedroom hears them faintly meanwhile.
+        r.extend([
+            (26, "master_bedroom", 1.2, 2.0),
+            (28, "master_bedroom", 1.2, 2.0),
+            (30, "bathroom", 0.9, 2.5),
+            (30, "master_bedroom", 1.2, 2.0),
+        ]);
+        let rooms = play(&mut l, &t, &r, 0, 32);
+        for (at, room) in &rooms {
+            assert_eq!(room.as_deref(), Some("bathroom"), "at {at}");
+        }
+    }
+
+    /// Back in a room after a minute away, the minute is not the node's
+    /// rhythm: leaving again is as quick as ever.
+    #[test]
+    fn an_absence_is_not_a_gap_between_readings() {
+        let t = house();
+        let mut l = Locator::default();
+        let mut r: Vec<(i64, &str, f64, f64)> = Vec::new();
+        for at in (0..=10).step_by(2) {
+            r.push((at, "bathroom", 0.9, 2.5));
+        }
+        for at in (12..=68).step_by(2) {
+            r.push((at, "office", 1.2, 3.0));
+        }
+        for at in (70..=80).step_by(2) {
+            r.push((at, "bathroom", 0.9, 2.5));
+        }
+        for at in (82..=96).step_by(2) {
+            r.push((at, "office", 1.2, 3.0));
+        }
+        let rooms = play(&mut l, &t, &r, 0, 96);
+        assert_eq!(room_at(&rooms, 80), Some("bathroom"));
+        assert_eq!(room_at(&rooms, 88), Some("office"));
+    }
+
+    #[test]
+    fn a_lone_reading_at_the_edge_places_someone_who_is_nowhere() {
+        let t = house();
+        let mut l = Locator::default();
+        l.hear("office", 2.8, Some(3.0), s(0));
+        assert_eq!(l.decide(s(0), &t).as_deref(), Some("office"));
+    }
+
+    /// Walking in, a node's first reading may be at its edge: the second one
+    /// moves them, not the first.
+    #[test]
+    fn a_second_reading_at_the_edge_moves_them() {
+        let t = house();
+        let mut l = Locator::default();
+        let mut r: Vec<(i64, &str, f64, f64)> = Vec::new();
+        for at in (0..=10).step_by(2) {
+            r.push((at, "office", 1.2, 3.0));
+        }
+        r.extend([(13, "bathroom", 2.3, 2.5), (15, "bathroom", 2.2, 2.5)]);
+        for at in (17..=30).step_by(2) {
+            r.push((at, "bathroom", 0.8, 2.5));
+        }
+        let rooms = play(&mut l, &t, &r, 0, 30);
+        assert_eq!(room_at(&rooms, 14), Some("office"));
+        assert_eq!(room_at(&rooms, 20), Some("bathroom"));
     }
 }
