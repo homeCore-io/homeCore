@@ -836,6 +836,8 @@ pub async fn list_all_placements(
                 "placed_at": p.placed_at,
                 "interpreter": p.interpreter.as_ref().map(|i| format!("{} {}", i.kind, i.version)),
                 "engines": p.engines.iter().map(|e| format!("{} {}", e.kind, e.version)).collect::<Vec<_>>(),
+                // Where its runtime is with installing it; absent once it runs.
+                "progress": crate::install_progress::of(&p.plugin_id),
             })
         })
         .collect();
@@ -1098,7 +1100,13 @@ pub async fn get_placement_artifact(
         );
     };
 
-    let file = match reg.download_artifact(art).await {
+    let counted = crate::install_progress::package_key(&plugin_id);
+    let file = match reg
+        .download_artifact_counted(art, &|done, total| {
+            crate::install_progress::downloading(&rec.runtime_id, &counted, done, total)
+        })
+        .await
+    {
         Ok(f) => f,
         Err(e) => {
             return err(
@@ -1143,6 +1151,45 @@ pub async fn get_placement_artifact(
         .into_response()
 }
 
+// ── POST /plugin-runtimes/{id}/progress ──────────────────────────────────────
+
+/// A runtime saying which step of an install it is on, or that one failed.
+///
+/// Kept in memory and shown on the placements list, so an admin who just
+/// installed a plugin sees it download and start instead of a blank wait.
+/// Only a plugin placed on this runtime is listened to.
+pub async fn report_install_progress(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(report): Json<hc_api_types::plugin_runtimes::InstallReport>,
+) -> axum::response::Response {
+    use hc_api_types::plugin_runtimes::InstallStep;
+    if !feature_enabled(&state) {
+        return err(StatusCode::NOT_FOUND, "plugin runtimes are disabled");
+    }
+    let Some(rec) = authenticate_runtime(&state, &id, &headers) else {
+        return err(StatusCode::NOT_FOUND, "unknown runtime");
+    };
+    let placed = match store(&state).placements_for(&rec.runtime_id) {
+        Ok(list) => list.iter().any(|p| p.plugin_id == report.plugin_id),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("store: {e}")),
+    };
+    if !placed {
+        return err(StatusCode::NOT_FOUND, "no such placement on this runtime");
+    }
+    if report.step == InstallStep::Failed {
+        tracing::warn!(
+            runtime_id = %rec.runtime_id, plugin_id = %report.plugin_id,
+            "Runtime {} could not install {}: {}. It tries again at its next check-in",
+            rec.runtime_id, report.plugin_id,
+            report.error.as_deref().unwrap_or("it gave no reason")
+        );
+    }
+    crate::install_progress::report(&rec.runtime_id, report);
+    StatusCode::NO_CONTENT.into_response()
+}
+
 // ── GET /plugin-runtimes/{id}/interpreters/{kind}/{version} ─────────────────
 
 /// Serve an interpreter a placement on this runtime runs on.
@@ -1182,6 +1229,14 @@ impl Pinned {
         match self {
             Pinned::Interpreter => "interpreter",
             Pinned::Engine => "engine",
+        }
+    }
+
+    fn step(self) -> hc_api_types::plugin_runtimes::InstallStep {
+        use hc_api_types::plugin_runtimes::InstallStep;
+        match self {
+            Pinned::Interpreter => InstallStep::Interpreter,
+            Pinned::Engine => InstallStep::Engine,
         }
     }
 }
@@ -1250,7 +1305,13 @@ async fn serve_pinned(
             format!("the registry no longer lists {kind} {version} for {arch}"),
         );
     };
-    let file = match reg.download_interpreter(interp).await {
+    let counted = crate::install_progress::fetch_key(what.step(), &kind, &version);
+    let file = match reg
+        .download_interpreter(interp, &|done, total| {
+            crate::install_progress::downloading(&rec.runtime_id, &counted, done, total)
+        })
+        .await
+    {
         Ok(f) => f,
         Err(e) => {
             return err(

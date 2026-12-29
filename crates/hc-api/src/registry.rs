@@ -452,10 +452,10 @@ impl RegistryClient {
     }
 
     async fn fetch_index(&self) -> Result<RegistryIndex> {
-        let bytes = fetch_bytes(&self.http, &self.url)
+        let bytes = fetch_bytes(&self.http, &self.url, 0, &|_, _| {})
             .await
             .with_context(|| format!("fetching registry index {}", self.url))?;
-        let sig_raw = fetch_bytes(&self.http, &format!("{}.sig", self.url))
+        let sig_raw = fetch_bytes(&self.http, &format!("{}.sig", self.url), 0, &|_, _| {})
             .await
             .context("fetching registry index signature (.sig)")?;
         // The .sig is base64 of the 64-byte detached signature.
@@ -523,19 +523,40 @@ impl RegistryClient {
     /// Download an artifact to a temp file and verify its sha256. Returns the
     /// temp file (kept alive by the caller until the install reads it).
     pub async fn download_artifact(&self, art: &ArtifactRef) -> Result<tempfile::NamedTempFile> {
-        self.download_verified(&art.url, &art.sha256).await
+        self.download_verified(&art.url, &art.sha256, art.size, &|_, _| {})
+            .await
     }
 
-    /// Download an interpreter and verify its sha256, as for an artifact.
+    /// The same, telling `progress` the bytes so far and the size as they
+    /// arrive: what a runtime's install shows while it waits.
+    pub async fn download_artifact_counted(
+        &self,
+        art: &ArtifactRef,
+        progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
+    ) -> Result<tempfile::NamedTempFile> {
+        self.download_verified(&art.url, &art.sha256, art.size, progress)
+            .await
+    }
+
+    /// Download an interpreter or an engine and verify its sha256, as for an
+    /// artifact, counted the same way.
     pub async fn download_interpreter(
         &self,
         interp: &Interpreter,
+        progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
     ) -> Result<tempfile::NamedTempFile> {
-        self.download_verified(&interp.url, &interp.sha256).await
+        self.download_verified(&interp.url, &interp.sha256, interp.size, progress)
+            .await
     }
 
-    async fn download_verified(&self, url: &str, sha256: &str) -> Result<tempfile::NamedTempFile> {
-        let bytes = fetch_bytes(&self.http, url)
+    async fn download_verified(
+        &self,
+        url: &str,
+        sha256: &str,
+        listed_size: u64,
+        progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
+    ) -> Result<tempfile::NamedTempFile> {
+        let bytes = fetch_bytes(&self.http, url, listed_size, progress)
             .await
             .with_context(|| format!("downloading artifact {url}"))?;
         let got = sha256_hex(&bytes);
@@ -580,16 +601,37 @@ fn version_in(
     Ok(pv.clone())
 }
 
-/// Fetch bytes from an `http(s)://` URL, a `file://` URL, or a plain local path.
-async fn fetch_bytes(http: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
+/// Fetch bytes from an `http(s)://` URL, a `file://` URL, or a plain local path,
+/// telling `progress` the bytes so far and the size (the server's, else the
+/// one the index lists) as they arrive.
+async fn fetch_bytes(
+    http: &reqwest::Client,
+    url: &str,
+    listed_size: u64,
+    progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
+) -> Result<Vec<u8>> {
+    let local = |path: &str| -> Result<Vec<u8>> {
+        let bytes = std::fs::read(path).with_context(|| format!("reading {path}"))?;
+        progress(bytes.len() as u64, Some(bytes.len() as u64));
+        Ok(bytes)
+    };
     if let Some(path) = url.strip_prefix("file://") {
-        return std::fs::read(path).with_context(|| format!("reading {path}"));
+        return local(path);
     }
     if url.starts_with("http://") || url.starts_with("https://") {
-        let resp = http.get(url).send().await?.error_for_status()?;
-        return Ok(resp.bytes().await?.to_vec());
+        let mut resp = http.get(url).send().await?.error_for_status()?;
+        let total = resp
+            .content_length()
+            .or((listed_size > 0).then_some(listed_size));
+        let mut bytes = Vec::with_capacity(total.unwrap_or(0).min(256 * 1024 * 1024) as usize);
+        progress(0, total);
+        while let Some(chunk) = resp.chunk().await? {
+            bytes.extend_from_slice(&chunk);
+            progress(bytes.len() as u64, total);
+        }
+        return Ok(bytes);
     }
-    std::fs::read(url).with_context(|| format!("reading {url}"))
+    local(url)
 }
 
 #[cfg(test)]

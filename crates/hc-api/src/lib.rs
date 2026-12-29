@@ -40,6 +40,7 @@ pub mod event_log;
 pub mod group_store;
 pub mod handlers;
 pub mod host_stats;
+pub mod install_progress;
 pub mod logs;
 pub mod managed_modes;
 pub mod managed_plugins;
@@ -1360,6 +1361,10 @@ pub fn router(state: AppState, web_admin_dist: Option<std::path::PathBuf>) -> Ro
         .route(
             "/plugin-runtimes/{id}/placements",
             get(plugin_runtime_handlers::list_placements),
+        )
+        .route(
+            "/plugin-runtimes/{id}/progress",
+            post(plugin_runtime_handlers::report_install_progress),
         )
         .route(
             "/plugin-runtimes/{id}/artifacts/{plugin_id}",

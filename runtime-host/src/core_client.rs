@@ -9,7 +9,9 @@
 //! exactly one runtime. There is no request here that could name someone else's.
 
 use anyhow::{bail, Context, Result};
-use hc_api_types::plugin_runtimes::{HelloRequest, HelloResponse, InterpreterRef};
+use hc_api_types::plugin_runtimes::{
+    HelloRequest, HelloResponse, InstallReport, InstallStep, InterpreterRef,
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -88,6 +90,9 @@ pub struct CoreClient {
     base_url: String,
     runtime_id: String,
     secret: String,
+    /// Set once a homeCore too old to take install progress has said so, so
+    /// it is asked once and not at every step.
+    no_progress: std::sync::atomic::AtomicBool,
 }
 
 impl CoreClient {
@@ -102,6 +107,7 @@ impl CoreClient {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             runtime_id: runtime_id.into(),
             secret: secret.into(),
+            no_progress: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -152,6 +158,61 @@ impl CoreClient {
                 self.base_url
             ),
             (status, None) => bail!("homeCore answered {status}"),
+        }
+    }
+
+    /// Tell homeCore which step of installing a plugin this runtime is on, for
+    /// the admin watching it in the Catalog. The install does not depend on
+    /// it: a report that cannot be sent is logged and the install goes on.
+    pub async fn progress(
+        &self,
+        plugin_id: &str,
+        step: InstallStep,
+        item: Option<&InterpreterRef>,
+        error: Option<String>,
+    ) {
+        use std::sync::atomic::Ordering;
+        if self.no_progress.load(Ordering::Relaxed) {
+            return;
+        }
+        let report = InstallReport {
+            plugin_id: plugin_id.to_string(),
+            step,
+            kind: item.map(|i| i.kind.clone()),
+            version: item.map(|i| i.version.clone()),
+            error,
+        };
+        let url = format!(
+            "{}/api/v1/plugin-runtimes/{}/progress",
+            self.base_url, self.runtime_id
+        );
+        let sent = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.secret)
+            .timeout(std::time::Duration::from_secs(5))
+            .json(&report)
+            .send()
+            .await;
+        match sent {
+            Ok(r) if r.status().is_success() => {}
+            Ok(r) if matches!(r.status().as_u16(), 404 | 405) => {
+                self.no_progress.store(true, Ordering::Relaxed);
+                tracing::info!(
+                    "homeCore did not take the install progress of {plugin_id} ({}): it is older \
+                     than 0.3.23 or no longer places that plugin here. The install goes on; \
+                     progress is not reported again until this runtime restarts",
+                    r.status()
+                );
+            }
+            Ok(r) => tracing::warn!(
+                "homeCore answered {} to the install progress of {plugin_id} ({}); the install goes on",
+                r.status(), step.word()
+            ),
+            Err(e) => tracing::warn!(
+                "Could not tell homeCore the install progress of {plugin_id} ({}): {}. The install goes on",
+                step.word(), e.without_url()
+            ),
         }
     }
 
@@ -244,7 +305,15 @@ impl CoreClient {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            bail!("core answered {status} for {plugin_id}'s artifact: {body}");
+            // homeCore's own words where it gave them: they say whether the
+            // registry, the download or the checksum was the problem.
+            let said = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string));
+            match said {
+                Some(said) => bail!("homeCore could not hand over {plugin_id}: {said}"),
+                None => bail!("homeCore answered {status} for {plugin_id}: {body}"),
+            }
         }
         let bytes = resp
             .bytes()

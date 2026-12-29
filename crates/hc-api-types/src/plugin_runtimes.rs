@@ -201,6 +201,55 @@ pub struct HelloResponse {
     pub min_host_version: Option<String>,
 }
 
+/// A step of installing a plugin on a runtime, in the order they happen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallStep {
+    /// Fetching the interpreter the plugin runs on (Node, Python).
+    Interpreter,
+    /// Fetching a program the plugin starts beside itself (Zigbee2MQTT).
+    Engine,
+    /// Fetching the plugin's own package.
+    Package,
+    /// Unpacking it and making its environment.
+    Setup,
+    /// Starting it.
+    Starting,
+    /// Started: the install is over.
+    Running,
+    /// This try failed; `error` says why, and the runtime tries again.
+    Failed,
+}
+
+impl InstallStep {
+    pub fn word(self) -> &'static str {
+        match self {
+            InstallStep::Interpreter => "interpreter",
+            InstallStep::Engine => "engine",
+            InstallStep::Package => "package",
+            InstallStep::Setup => "setup",
+            InstallStep::Starting => "starting",
+            InstallStep::Running => "running",
+            InstallStep::Failed => "failed",
+        }
+    }
+}
+
+/// `POST /plugin-runtimes/{id}/progress`: where a runtime is with one plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallReport {
+    pub plugin_id: String,
+    pub step: InstallStep,
+    /// What an interpreter or engine step fetches, e.g. `zigbee2mqtt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// With `failed`: why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// A runtime as the admin list shows it. Never carries the secret.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeSummary {
