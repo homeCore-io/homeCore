@@ -21,6 +21,7 @@ mod config;
 #[cfg(test)]
 mod fake;
 mod locations;
+mod maps;
 mod openmeteo;
 mod schema;
 
@@ -66,6 +67,19 @@ async fn main() {
         );
         std::process::exit(1);
     }
+}
+
+/// The folder the map pictures are kept in and served from: beside the
+/// config.
+fn files_dir(config_path: &str, plugin_id: &str) -> PathBuf {
+    plugin_sdk_rs::instance_file(
+        &Path::new(config_path)
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join(".weather-files"),
+        plugin_id,
+        config::PACKAGE,
+    )
 }
 
 fn snapshot_path(config_path: &str) -> PathBuf {
@@ -123,6 +137,27 @@ struct Shared {
     said: Mutex<HashMap<String, Vec<alerts::WxAlert>>>,
     /// Woken by the `refresh` action: every timer runs now.
     refresh: Notify,
+    /// Each place's radar and cloud pictures.
+    maps: maps::Maps,
+    /// The places' ids in the order the settings list them, which is the
+    /// order the pages show them in.
+    order: Mutex<Vec<String>>,
+    /// Set once every place has been looked up and started: until then an
+    /// empty list of places means "still starting", not "none".
+    started: std::sync::atomic::AtomicBool,
+}
+
+impl Shared {
+    /// The places as the settings list them (any other after, by id).
+    fn in_order<'a>(
+        &self,
+        all: &'a BTreeMap<String, PlaceStatus>,
+    ) -> Vec<(&'a String, &'a PlaceStatus)> {
+        let order = self.order.lock().expect("order");
+        let mut list: Vec<_> = all.iter().collect();
+        list.sort_by_key(|(id, _)| order.iter().position(|o| o == *id).unwrap_or(usize::MAX));
+        list
+    }
 }
 
 impl Shared {
@@ -508,6 +543,9 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
         status: Mutex::new(BTreeMap::new()),
         said: Mutex::new(HashMap::new()),
         refresh: Notify::new(),
+        maps: maps::Maps::new(files_dir(config_path, &cfg.homecore.plugin_id)),
+        order: Mutex::new(Vec::new()),
+        started: Default::default(),
     });
 
     let for_actions = shared.clone();
@@ -523,6 +561,7 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
         .with_alert_kinds(alerts::alert_kinds())
         .with_custom_handler(move |cmd| match cmd["action"].as_str()? {
             "status" => Some(status_of(&for_actions)),
+            "map" => Some(map_of(&for_actions)),
             "refresh" => {
                 for_actions.refresh.notify_waiters();
                 Some(json!({ "status": "ok" }))
@@ -533,7 +572,9 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
         Some(s) => mgmt.with_config_schema(s),
         None => mgmt,
     };
-    let mgmt = mgmt.with_config_descriptor(config::config_descriptor());
+    let mgmt = mgmt
+        .with_config_descriptor(config::config_descriptor())
+        .with_files_dir(shared.maps.dir());
     let mgmt = match plugin_sdk_rs::ui::find_dir(env!("CARGO_MANIFEST_DIR")) {
         Some(dir) => mgmt.with_ui_dir(dir, version),
         None => mgmt,
@@ -641,6 +682,11 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
         places.push(place_of(&notices, e, device_id, lat, lon, country));
     }
 
+    // Pictures kept for places that are no longer configured go.
+    let kept: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
+    shared.maps.forget_others(&kept).await;
+    *shared.order.lock().expect("order") = kept;
+
     // ---- their devices ----
     for p in &places {
         start_place(&shared, p).await?;
@@ -656,6 +702,10 @@ async fn run(config_path: &str, mqtt_logs: MqttLogHandle) -> Result<()> {
             );
         }
     }
+
+    shared
+        .started
+        .store(true, std::sync::atomic::Ordering::Relaxed);
 
     // ---- their timers ----
     let mut house_timers = Vec::new();
@@ -873,7 +923,81 @@ fn spawn_timers(shared: &Arc<Shared>, p: Place) -> Vec<tokio::task::JoinHandle<(
     ]
     .into_iter()
     .map(|(source, every)| tokio::spawn(poll(shared.clone(), p.clone(), source, every)))
+    .chain(
+        c.maps
+            .then(|| tokio::spawn(poll_maps(shared.clone(), p.clone()))),
+    )
     .collect()
+}
+
+/// A place's radar and cloud pictures, kept up: the frames that are missing
+/// fetched every five minutes (a minute after a failure), the old deleted.
+/// A layer that can't be had is said once on the plugin's page, and in the
+/// log when it starts and when it ends, not every round.
+async fn poll_maps(shared: Arc<Shared>, place: Place) {
+    let mut failing: BTreeMap<maps::Layer, String> = BTreeMap::new();
+    loop {
+        let trouble = shared
+            .maps
+            .round(
+                &shared.http,
+                &shared.cfg,
+                &place.id,
+                place.latitude,
+                place.longitude,
+                Utc::now(),
+            )
+            .await;
+        for layer in maps::Layer::ALL {
+            let code = format!("unreachable_map_{}_{}", layer.id(), place.id);
+            match trouble.iter().find(|t| t.layer == layer) {
+                Some(t) => {
+                    if failing.get(&layer) != Some(&t.why) {
+                        warn!(
+                            place = %place.id,
+                            layer = layer.id(),
+                            error = %t.why,
+                            "Can't get the {} pictures for {}'s map: {}. The frames already here stay on the map; asked again in a minute",
+                            layer.id(),
+                            place.name,
+                            t.why
+                        );
+                    }
+                    failing.insert(layer, t.why.clone());
+                    shared.notices.raise(
+                        PluginNotice::warning(
+                            code,
+                            format!(
+                                "Can't get the {} pictures for {}'s map: {}",
+                                layer.id(),
+                                place.name,
+                                t.why
+                            ),
+                        )
+                        .with_remedy(
+                            "It asks again every minute. Check this machine can reach the internet.",
+                        ),
+                    );
+                }
+                None => {
+                    if failing.remove(&layer).is_some() {
+                        info!(
+                            place = %place.id,
+                            layer = layer.id(),
+                            "The {} pictures for {}'s map are arriving again",
+                            layer.id(),
+                            place.name
+                        );
+                    }
+                    shared.notices.clear(&code);
+                }
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(maps::next_round(&trouble)) => {}
+            _ = shared.refresh.notified() => {}
+        }
+    }
 }
 
 const NO_HOUSE_LOCATION: &str = "no_house_location";
@@ -970,8 +1094,9 @@ async fn follow_house(
 fn status_of(shared: &Shared) -> Value {
     let said = shared.said.lock().expect("said").clone();
     let all = shared.status.lock().expect("status");
-    let places: Vec<Value> = all
-        .iter()
+    let places: Vec<Value> = shared
+        .in_order(&all)
+        .into_iter()
         .map(|(id, s)| {
             json!({
                 "id": id,
@@ -987,7 +1112,50 @@ fn status_of(shared: &Shared) -> Value {
             })
         })
         .collect();
-    json!({ "status": "ok", "places": places })
+    json!({
+        "status": "ok",
+        "started": shared.started.load(std::sync::atomic::Ordering::Relaxed),
+        "places": places,
+    })
+}
+
+/// The `map` action: for each place, where it is, the area its pictures
+/// cover, each layer's frames (files to ask homeCore for), and the outline
+/// of each warning the service drew one for.
+fn map_of(shared: &Shared) -> Value {
+    let said = shared.said.lock().expect("said").clone();
+    let all = shared.status.lock().expect("status");
+    let places: Vec<Value> = shared
+        .in_order(&all)
+        .into_iter()
+        .map(|(id, s)| {
+            let map = shared.maps.describe(id);
+            let shapes: Vec<Value> = said
+                .get(&s.device_id)
+                .into_iter()
+                .flatten()
+                .filter_map(|a| {
+                    Some(json!({
+                        "id": a.id,
+                        "event": a.event,
+                        "level": a.level,
+                        "shape": a.shape.clone()?,
+                    }))
+                })
+                .collect();
+            json!({
+                "id": id,
+                "device_id": s.device_id,
+                "name": s.name,
+                "latitude": s.latitude,
+                "longitude": s.longitude,
+                "bounds": map.as_ref().map(|m| m["bounds"].clone()),
+                "layers": map.map(|m| m["layers"].clone()).unwrap_or_else(|| json!([])),
+                "shapes": shapes,
+            })
+        })
+        .collect();
+    json!({ "status": "ok", "maps": shared.cfg.maps, "places": places })
 }
 
 /// The warnings in full, for the plugin's page: the alert list carries only
@@ -1035,6 +1203,12 @@ fn capabilities() -> plugin_sdk_rs::types::Capabilities {
                 "status",
                 "Status",
                 "Each place, where it is, whose warnings it gets, and when each reading was last fetched.",
+                RequiresRole::ReadOnly,
+            ),
+            action(
+                "map",
+                "Map",
+                "Each place's map: the area its radar and cloud pictures cover, their frames, and the outlines of its warnings.",
                 RequiresRole::ReadOnly,
             ),
             action(
@@ -1098,6 +1272,9 @@ mod place_tests {
             status: Mutex::new(BTreeMap::new()),
             said: Mutex::new(HashMap::new()),
             refresh: Notify::new(),
+            maps: maps::Maps::new(std::env::temp_dir().join("hc-weather-test-files")),
+            order: Mutex::new(Vec::new()),
+            started: Default::default(),
         }
     }
 
@@ -1111,6 +1288,7 @@ mod place_tests {
             until: Some(until),
             description: None,
             instruction: None,
+            shape: None,
         }
     }
 
@@ -1264,7 +1442,7 @@ mod conformance_tests {
     fn every_action_is_both_advertised_and_routed() {
         plugin_sdk_rs::conformance::check_actions_routed(
             &super::capabilities(),
-            &["status", "refresh"],
+            &["status", "map", "refresh"],
         )
         .assert_ok();
     }

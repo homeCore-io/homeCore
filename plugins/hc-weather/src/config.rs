@@ -77,6 +77,31 @@ pub fn config_descriptor() -> serde_json::Value {
             ),
         )
         .section(
+            Section::new("maps", "Maps")
+                .help(
+                    "The Weather page lays radar and cloud pictures over a map of each \
+                     place: a frame every ten minutes for the last two hours, fetched \
+                     here and kept on this machine (a few megabytes a place). Radar \
+                     covers the continental United States; clouds, the Americas.",
+                )
+                .field(
+                    Field::toggle("weather.maps")
+                        .label("Radar and cloud pictures")
+                        .default(true),
+                )
+                .field(
+                    Field::number("weather.map_span_km")
+                        .label("Area each picture covers")
+                        .unit("km")
+                        .min(200.0)
+                        .max(2000.0)
+                        .default(900.0)
+                        .help(
+                            "How far across. Wider shows more of what is coming, with less detail.",
+                        ),
+                ),
+        )
+        .section(
             Section::new("refresh", "How often")
                 .field(
                     Field::int("weather.current_interval_secs")
@@ -115,7 +140,13 @@ pub fn config_descriptor() -> serde_json::Value {
                 .field(Field::url("weather.air_quality_url").label("Open-Meteo air quality"))
                 .field(Field::url("weather.geocoding_url").label("Open-Meteo places"))
                 .field(Field::url("weather.nws_url").label("National Weather Service"))
-                .field(Field::url("weather.meteoalarm_url").label("MeteoAlarm")),
+                .field(Field::url("weather.meteoalarm_url").label("MeteoAlarm"))
+                .field(Field::url("weather.radar_url").label("Radar (NOAA)"))
+                .field(
+                    Field::url("weather.radar_fallback_url")
+                        .label("Radar, when NOAA is silent (Iowa State)"),
+                )
+                .field(Field::url("weather.clouds_url").label("Cloud pictures (NASA)")),
         )
         .section(
             Section::new("logging", "Logging").field(
@@ -205,6 +236,20 @@ pub struct WeatherSection {
     pub nws_url: String,
     #[serde(default = "d_meteoalarm_url")]
     pub meteoalarm_url: String,
+    /// Radar and cloud pictures for each place's map, fetched and kept here.
+    #[serde(default = "d_true")]
+    pub maps: bool,
+    /// How wide an area each picture covers, in km (200 to 2000).
+    #[serde(default = "d_map_span")]
+    pub map_span_km: f64,
+    /// NOAA's radar composite (a WMS), then the one asked when it is silent.
+    #[serde(default = "d_radar_url")]
+    pub radar_url: String,
+    #[serde(default = "d_radar_fallback_url")]
+    pub radar_fallback_url: String,
+    /// NASA's satellite pictures (a WMS).
+    #[serde(default = "d_clouds_url")]
+    pub clouds_url: String,
 }
 
 impl Default for WeatherSection {
@@ -290,6 +335,21 @@ fn d_nws_url() -> String {
 }
 fn d_meteoalarm_url() -> String {
     "https://feeds.meteoalarm.org/api/v1/warnings".into()
+}
+fn d_true() -> bool {
+    true
+}
+fn d_map_span() -> f64 {
+    900.0
+}
+fn d_radar_url() -> String {
+    "https://opengeo.ncep.noaa.gov/geoserver/conus/conus_bref_qcd/ows".into()
+}
+fn d_radar_fallback_url() -> String {
+    "https://mesonet.agron.iastate.edu/cgi-bin/wms/nexrad/n0q-t.cgi".into()
+}
+fn d_clouds_url() -> String {
+    "https://gibs.earthdata.nasa.gov/wms/epsg3857/best/wms.cgi".into()
 }
 
 impl Config {

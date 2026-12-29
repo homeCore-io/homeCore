@@ -111,6 +111,17 @@
  * `host.config`. The form still shows while the plugin is stopped or the
  * element fails, so keep the description complete. An older app shows
  * neither: nothing on a `plugin.tab` may be reachable only there.
+ * Later (app 0.1.134): a page of the plugin's own in the app, and the app's
+ * map as an element. `{ "slot": "app.page", "element": "…", "section":
+ * "everywhere", "id": "weather", "label": "Weather", "icon": "weather" }`
+ * adds a page to the app's navigation under Everywhere, at
+ * `/everywhere/{id}` (`id` as a tab's; the house's own five views keep
+ * theirs, and the first plugin to name an id has it). The element is given
+ * `host` and draws the whole page, its title included; on a phone it is
+ * under the Everywhere switcher. An older app lists no such page: nothing
+ * may be reachable only there. `<hc-map>` (`MapElement` below) is a street
+ * map a person pans and zooms, with pictures, outlines and markers of the
+ * plugin's laid over it; check for `customElements.get('hc-map')`.
  *
  * A component runs inside the app, as the person using it: what it can do is
  * what they can. Everything here is scoped to the plugin's own devices and
@@ -604,4 +615,37 @@ export interface ListSpec<T> {
 	sorts?: Record<string, (row: T) => string | number | undefined | null>;
 	/** The row's name: what equal rows are ordered by. */
 	name?: (row: T) => string;
+}
+
+/** An area on a map, in degrees: west, south, east, north. */
+export type MapBounds = [west: number, south: number, east: number, north: number];
+
+/**
+ * `<hc-map>`: the app's street map (OpenFreeMap, drawn by MapLibre, in the
+ * app's light or dark), for a plugin's screen to lay its own things over.
+ * Give it a size (it fills its box). The map's code is fetched when the
+ * first one is put on a page. Check `customElements.get('hc-map')`.
+ *
+ * It fires `ready` once drawn, and `fail` with `detail: { why, drawn }`:
+ * `drawn: true` when only the streets could not be had (the rest is drawn on
+ * a plain ground), `drawn: false` when the browser can't draw maps at all
+ * (no WebGL) and the element stays empty.
+ */
+export interface MapElement extends HTMLElement {
+	/** Where it looks: a center and zoom, or an area to fit. Set when it should move. */
+	view: { center?: [lon: number, lat: number]; zoom?: number; bounds?: MapBounds };
+	/**
+	 * Pictures laid over the map, under its place names: each loaded once and
+	 * kept, so switching `shown` between them plays without a flicker. `url`
+	 * is same-origin (`host.fileUrl(...)`); `id` is the picture's identity.
+	 */
+	images: { id: string; url: string; bounds: MapBounds }[];
+	/** The one picture that shows, by id; `null` for none. */
+	shown: string | null;
+	/** How solid the shown picture is, 0 to 1 (0.7 unless set). */
+	opacity: number;
+	/** Outlines: a GeoJSON geometry or feature each, in the tone's color. */
+	shapes: { id: string; geojson: unknown; tone?: 'warning' | 'danger' | 'info' }[];
+	/** Places marked with a dot and, with `label`, a name. */
+	markers: { lon: number; lat: number; label?: string }[];
 }

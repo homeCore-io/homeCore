@@ -129,6 +129,8 @@ pub fn device_schema() -> DeviceSchema {
             ..AttributeSchema::read_only(Enum)
         },
     );
+    put("sunrise", reading(String, "Sunrise", None));
+    put("sunset", reading(String, "Sunset", None));
     put("forecast", reading(Json, "Seven days", None));
     put("forecast_hourly", reading(Json, "The next 24 hours", None));
     put("alert_count", reading(Integer, "Weather warnings", None));
