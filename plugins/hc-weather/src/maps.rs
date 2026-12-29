@@ -74,7 +74,7 @@ impl Layer {
     fn credit(self) -> &'static str {
         match self {
             Layer::Radar => "NOAA",
-            Layer::Clouds => "NASA",
+            Layer::Clouds => "NASA GIBS",
         }
     }
     fn ext(self) -> &'static str {

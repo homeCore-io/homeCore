@@ -533,7 +533,7 @@
 		</div>
 
 		<p class="hc-small sources">
-			{#if elsewhere}Hours, days and the sun's times are {place.name}'s own clock{' · '}{/if}Weather and air quality from Open-Meteo{#if place.warnings_from && place.warnings_from !== 'none'}{' · '}Warnings from the {place.warnings_from}{/if}{' · '}Radar from NOAA{' · '}Clouds from NASA
+			{#if elsewhere}Hours, days and the sun's times are {place.name}'s own clock{' · '}{/if}Weather and air quality from Open-Meteo{#if place.warnings_from && place.warnings_from !== 'none'}{' · '}Warnings from the {place.warnings_from}{/if}{' · '}Radar from NOAA{' · '}Clouds from NASA GIBS
 		</p>
 	{/if}
 </div>
