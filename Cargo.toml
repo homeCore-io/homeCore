@@ -94,6 +94,21 @@ icalendar         = { version = "0.16", default-features = false, features = ["p
 # RFC 5545 recurrence (calendar RRULE/EXDATE/RDATE). 0.13 shares our chrono-tz 0.9.
 rrule             = { version = "0.13", default-features = false }
 
+# Password and key hashing is deliberately slow work, and unoptimized it is
+# about thirty times slower still: the tests that sign in, make API keys or
+# log a plugin in to the broker spent most of their time in these crates.
+# Optimized here in debug and test builds only; the code under test is not.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.bcrypt]
+opt-level = 3
+[profile.dev.package.blowfish]
+opt-level = 3
+[profile.dev.package.password-hash]
+opt-level = 3
+
 # Size-optimized release profile. Applies workspace-wide.
 # Strip removes debug symbols (~30-50% binary size reduction).
 # thin LTO catches cross-crate inlining without the build-time cost of

@@ -28,24 +28,66 @@ on:
 # more than its caller. rust-ci.yml opens/closes a tracking issue when develop
 # goes red, so without issues:write granted here the whole run fails at startup
 # with no jobs and no annotation.
+#
+# actions: read is for the scope job, which asks which earlier runs passed.
 permissions:
   contents: read
   issues: write
+  actions: read
+
+# A newer push to develop or to a pull request replaces the run of the one
+# before it. Nothing is lost by that: the next run's scope starts from the
+# last commit that *passed*, so a cancelled run's changes are still in it.
+# main is never cancelled: a release waits on it.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  # What this push needs checked: everything, only the plugins it changed,
+  # nothing Rust, or nothing at all because these exact files already passed
+  # on develop (a release merge). .github/scripts/ci-scope.sh explains each.
+  scope:
+    name: Scope
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.scope.outputs.mode }}
+      packages: ${{ steps.scope.outputs.packages }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Decide
+        id: scope
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          EVENT: ${{ github.event_name }}
+          WORKFLOW: ci.yml
+        run: .github/scripts/ci-scope.sh
+
   ci:
+    needs: scope
+    if: needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'packages'
     # No rust_version override — take rust-ci.yml's pinned default so CI
     # compiles with the same toolchain that ships (the Dockerfiles pin
     # rust:1.100-alpine by digest). Tracking "stable" here gated merges on a
     # compiler we never ship with, and turned CI red on Rust release day with
     # no code change. Bump the pin in hc-scripts deliberately.
-    uses: homeCore-io/hc-scripts/.github/workflows/rust-ci.yml@main
+    uses: homeCore-io/hc-scripts/.github/workflows/rust-ci.yml@ci-fast
+    with:
+      packages: ${{ needs.scope.outputs.packages }}
+      # A hundred test programs, run side by side instead of in a row.
+      nextest: true
 
   # A plugin that carries its own screens (`plugins/*/ui`) has them built by
   # the release when it is tagged; building them here too means a UI that
   # doesn't build is found on the commit, before the tag, not after it.
   plugin-ui:
     name: Plugin screens build
+    needs: scope
+    if: needs.scope.outputs.mode != 'skip'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
