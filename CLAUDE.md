@@ -569,6 +569,12 @@ was tagged off a commit that then failed CI on `clippy::question_mark`, a lint
 1.98 does not emit. It was recoverable only because the release run was
 cancelled before publishing. v0.1.66 was not, and had to be superseded.
 
+CI checks what a push changed, not always the whole workspace: only the
+plugins touched when nothing else was, and nothing at all on a release merge
+whose files already passed on `develop` (`.github/scripts/ci-scope.sh`; the
+run's summary says which and why). So `main` is usually green within a
+minute of the merge. `gh workflow run ci.yml --ref develop` checks everything.
+
 `gh workflow run release.yml --ref develop` builds the whole pipeline without
 creating a Release, if you want to prove it before choosing a version.
 
