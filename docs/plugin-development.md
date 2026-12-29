@@ -485,6 +485,7 @@ A plugin can carry web components that the web app puts in its place:
 | `look.piece` | a piece of a page's frame: a room's header, a display's rest view | `host`, `room` or `things` |
 | `look.symbol` | symbols a person can give any device | `host`, `name` |
 | `app.assistant` | a helper anyone signed in can open from any page | `host`, `mode` |
+| `app.page` | a page of its own in the app's navigation, under Everywhere (needs `section: "everywhere"`, `id` and `label`) | `host` |
 
 homeCore passes each slot to the app as you wrote it, unknown fields included,
 and checks only that its `slot` is a dotted lowercase name and its elements
@@ -536,6 +537,18 @@ when Escape is pressed inside it and the element did not `preventDefault` the
 key. One plugin's at a time: the first running plugin that offers the slot.
 hc-mcp (the Assistant) is the example. It needs the app after 0.1.73.
 
+**`app.page`** (`{ "slot": "app.page", "element": "…", "section":
+"everywhere", "id": "weather", "label": "Weather", "icon": "weather" }`) adds a
+page to the app itself: listed under Everywhere in the sidebar (and in the
+phone's Everywhere switcher), at `/everywhere/{id}`. The element draws the
+whole page, its title included. `id` follows a tab's rule; the house's own
+views (lights, media, climate, security, water) keep their names, and the
+first plugin to name an id has it. `icon` is one the app knows (`weather`),
+else a plain one. Use it for something a household opens for its own sake,
+not for settings: hc-weather's Weather page is the example. It needs the app
+after 0.1.133; an older app lists nothing, so nothing may be reachable only
+there.
+
 ### Pictures the plugin keeps
 
 Pictures fetched from devices while the plugin runs (hc-roku's channel icons)
@@ -546,6 +559,34 @@ can't be in the built UI. Keep them in a folder and serve it —
 `host.fileUrl(path)`. **A file's name is its identity**: it is cached for good,
 so name a file by what is in it (hc-roku: channel and version). Rust SDK only
 for now; never send pictures as data URIs over the management channel.
+
+A plugin that fetches pictures on a timer (hc-weather's radar and cloud
+frames) names each by what it shows (layer, time, area), writes it beside
+its name first and moves it into place, and deletes the ones that have aged
+out: the app keeps every name for good, so a name is never reused.
+
+### A map
+
+`<hc-map>` is the app's street map as an element (app after 0.1.133; check
+`customElements.get('hc-map')`): OpenFreeMap's streets drawn by MapLibre, in
+the app's light or dark, which a person pans and zooms. A screen lays its own
+things over it by setting properties (`MapElement` in `sdk/ui/index.d.ts`):
+
+```js
+map.view = { center: [lon, lat], zoom: 6.4 };          // or { bounds: [w, s, e, n] }
+map.images = frames.map((f) => ({ id: f.file, url: host.fileUrl(f.file), bounds }));
+map.shown = frames.at(-1).file;                         // one picture shows; switching is instant
+map.shapes = [{ id, geojson, tone: 'warning' }];        // outlines
+map.markers = [{ lon, lat, label: 'Home' }];
+```
+
+Give the element a size; it fills its box. It fires `fail` with
+`detail: { why, drawn }`: with `drawn: true` only the streets are missing (a
+house with no way out to the internet) and everything of yours is still
+drawn on a plain ground, so say why in a line; with `drawn: false` the
+browser can't draw maps at all, so show something else (hc-weather shows the
+newest picture alone). The map is the app's, never bundled in a plugin: it is
+large, and one copy serves every plugin.
 
 ### The `host`
 
@@ -887,7 +928,7 @@ is `src/lib/pluginUi/`: `uis.svelte.ts` (which plugins carry what, from
 `PluginSlot.svelte` / `PluginStep.svelte` (mounting), `kit.css` (the parts),
 `types.ts` (a copy of `sdk/ui/index.d.ts` — change both together),
 `describe.ts` (step words). The slots are placed in `Details.svelte`
-(device.panel), `routes/settings/plugins/[id]` (plugin.page), `StepEdit.svelte`
+(device.panel), `routes/settings/plugins/[id]` (plugin.page), `routes/everywhere/[view]` with `ConsoleShell.svelte`, `Shell.svelte` and `PhoneEverywhere.svelte` (app.page; `map.ts` is `<hc-map>`), `StepEdit.svelte`
 (rule.step), `DeviceCard.svelte` (device.card, in front of
 `GenericDeviceCard`), and for dashboard cards `AddCard.svelte`,
 `PluginCard.svelte`, `AddedCards.svelte`, Home's pins and `Tools.svelte` /

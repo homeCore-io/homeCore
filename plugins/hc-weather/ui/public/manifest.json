@@ -5,6 +5,14 @@
 		{ "slot": "plugin.page", "element": "hc-weather-page" },
 		{ "slot": "plugin.devices", "element": "hc-weather-devices" },
 		{
+			"slot": "app.page",
+			"element": "hc-weather-full",
+			"section": "everywhere",
+			"id": "weather",
+			"label": "Weather",
+			"icon": "weather"
+		},
+		{
 			"slot": "dashboard.card",
 			"element": "hc-weather-sky",
 			"label": "Weather, animated",

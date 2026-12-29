@@ -21,7 +21,8 @@ const CURRENT: &str = "temperature_2m,apparent_temperature,relative_humidity_2m,
 pressure_msl,wind_speed_10m,wind_gusts_10m,wind_direction_10m,precipitation,cloud_cover,is_day,\
 weather_code";
 const DAILY: &str = "weather_code,temperature_2m_max,temperature_2m_min,\
-precipitation_probability_max,precipitation_sum,snowfall_sum,wind_gusts_10m_max,uv_index_max";
+precipitation_probability_max,precipitation_sum,snowfall_sum,wind_gusts_10m_max,uv_index_max,\
+sunrise,sunset";
 const HOURLY: &str =
     "temperature_2m,precipitation_probability,precipitation,weather_code,wind_gusts_10m";
 
@@ -310,6 +311,11 @@ pub fn parse_forecast(v: &Value) -> Result<Map<String, Value>> {
     );
     out.insert("snow_today_mm".into(), snow_mm(&at("snowfall_sum", 0)));
     out.insert("uvi".into(), tenth(&at("uv_index_max", 0)));
+    // Today's, as real times; absent from an answer that leaves them out.
+    for name in ["sunrise", "sunset"] {
+        let when = at(name, 0).as_str().and_then(|t| local_time(t, zone));
+        out.insert(name.into(), when.map(Value::from).unwrap_or(Value::Null));
+    }
     out.insert("forecast".into(), Value::Array(days));
     out.insert("forecast_hourly".into(), Value::Array(hours));
     Ok(out)

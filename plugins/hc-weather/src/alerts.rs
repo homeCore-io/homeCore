@@ -32,6 +32,9 @@ pub struct WxAlert {
     /// The service's full text, and what it says to do.
     pub description: Option<String>,
     pub instruction: Option<String>,
+    /// The area it covers as the service drew it (GeoJSON), for the map.
+    /// Many warnings name counties instead and have none.
+    pub shape: Option<Value>,
 }
 
 fn time_of(p: &Value, keys: &[&str]) -> Option<DateTime<Utc>> {
@@ -160,6 +163,7 @@ pub fn parse_nws(v: &Value, now: DateTime<Utc>) -> Vec<WxAlert> {
                 until: time_of(p, &["ends", "expires"]),
                 description: text_of(p, "description"),
                 instruction: text_of(p, "instruction"),
+                shape: Some(f["geometry"].clone()).filter(|g| g["coordinates"].is_array()),
                 event,
             })
         })
@@ -264,6 +268,7 @@ pub fn parse_meteoalarm(v: &Value, area: &str, now: DateTime<Utc>) -> Vec<WxAler
                 until: time_of(info, &["expires"]),
                 description: text_of(info, "description"),
                 instruction: text_of(info, "instruction"),
+                shape: None,
                 event: event.to_string(),
             })
         })
