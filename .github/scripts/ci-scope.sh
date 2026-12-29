@@ -78,6 +78,15 @@ within() {
   done
 }
 
+# Asked for by hand: what was asked for.
+if [ "${EVENT:-}" = workflow_dispatch ] && [ -n "${ONLY:-}" ]; then
+  for p in $ONLY; do
+    [ -f "plugins/$p/Cargo.toml" ] || [ -d "crates/$p" ] || [ "$p" = homecore ] || [ "$p" = plugin-sdk-rs ] \
+      || { echo "::error::$p is not a package of this workspace"; exit 1; }
+  done
+  out packages "$ONLY" "asked for by hand"
+fi
+
 [ "${EVENT:-}" = push ] || out full "" "a ${EVENT:-manual} run checks everything"
 
 api() { gh api "$@" 2>/dev/null || true; }

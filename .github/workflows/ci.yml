@@ -23,6 +23,16 @@ on:
   # that had already been deleted.
   pull_request:
     branches: [main, develop]
+  # By hand: everything (leave the box empty), or only the packages named.
+  # `gh workflow run ci.yml --ref develop` is the way to check the whole
+  # workspace when a push's own run checked only part of it.
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: 'Only these packages (space-separated). Empty checks everything.'
+        required: false
+        default: ''
+        type: string
 
 # The default workflow token is read-only, and a called workflow can never hold
 # more than its caller. rust-ci.yml opens/closes a tracking issue when develop
@@ -65,6 +75,7 @@ jobs:
           BRANCH: ${{ github.ref_name }}
           EVENT: ${{ github.event_name }}
           WORKFLOW: ci.yml
+          ONLY: ${{ inputs.packages }}
         run: .github/scripts/ci-scope.sh
 
   ci:
@@ -75,7 +86,7 @@ jobs:
     # rust:1.100-alpine by digest). Tracking "stable" here gated merges on a
     # compiler we never ship with, and turned CI red on Rust release day with
     # no code change. Bump the pin in hc-scripts deliberately.
-    uses: homeCore-io/hc-scripts/.github/workflows/rust-ci.yml@ci-fast
+    uses: homeCore-io/hc-scripts/.github/workflows/rust-ci.yml@main
     with:
       packages: ${{ needs.scope.outputs.packages }}
       # A hundred test programs, run side by side instead of in a row.
