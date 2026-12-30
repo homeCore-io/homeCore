@@ -1050,8 +1050,33 @@ impl RuleEngine {
     }
 
     /// Fire a rule, returning `Ok(true)` if the rule chain should stop.
+    ///
+    /// A rule that cannot be checked (a script that does not compile, or
+    /// fails on a value that is not there) is that rule's failure alone: it
+    /// is logged by name and recorded in the rule's own history, and the
+    /// answer is "did not run". Passed up as an error, it ended the whole
+    /// event: every other rule the event matched was never looked at, and
+    /// the log named no rule.
     async fn fire_rule(&self, rule: &Rule, trigger_ctx: TriggerContext) -> Result<bool> {
-        self.fire(rule, trigger_ctx, Run::Event).await
+        match self.fire(rule, trigger_ctx.clone(), Run::Event).await {
+            Ok(stop) => Ok(stop),
+            Err(e) => {
+                warn!(
+                    rule_name = %rule.name, rule_id = %rule.id, error = %format!("{e:#}"),
+                    "Rule \"{}\" ({}) did not run: checking it failed: {e:#}. Other rules this event matched run as usual. Fix its script or the value it reads; it is tried again at its next trigger",
+                    rule.name, rule.id
+                );
+                let firing = self.early_firing(
+                    rule,
+                    &trigger_ctx,
+                    FireOutcome::Skipped {
+                        reason: format!("could not be checked: {e:#}"),
+                    },
+                );
+                self.push_history(rule.id, firing);
+                Ok(false)
+            }
+        }
     }
 
     /// Fire a rule because its moment came, or because someone asked.
@@ -1188,34 +1213,9 @@ impl RuleEngine {
                     return Ok(false);
                 }
             }
-            RunMode::Restart => {
-                // Stop the run in flight at its next step, then cut its
-                // cancellable delays short so it gets there now. Without the
-                // stop, the old run carried on after its delay was cut: "off
-                // in 5 minutes" turned the light off at once.
-                if let Some(old) = runs.latest.lock().unwrap().as_ref() {
-                    old.store(true, Ordering::SeqCst);
-                }
-                let prefix = format!("{}/", rule.id);
-                let keys: Vec<String> = self
-                    .delay_registry
-                    .iter()
-                    .filter(|e| e.key().starts_with(&prefix))
-                    .map(|e| e.key().clone())
-                    .collect();
-                if !keys.is_empty() {
-                    debug!(
-                        rule_name = %rule.name, rule_id = %rule.id,
-                        cancelled = keys.len(),
-                        "run_mode=restart: cancelling in-flight delays"
-                    );
-                    for k in keys {
-                        if let Some((_, n)) = self.delay_registry.remove(&k) {
-                            n.notify_one();
-                        }
-                    }
-                }
-            }
+            // Restart stops the run in flight, but only once this firing is
+            // known to run: see below, after the conditions.
+            RunMode::Restart => {}
         }
 
         let eval_start = Instant::now();
@@ -1285,6 +1285,40 @@ impl RuleEngine {
                 conditions = rule.conditions.len(), actions = rule.actions.len(), eval_ms,
                 "rule.eval"
             );
+        }
+
+        if matches!(rule.run_mode, RunMode::Restart) {
+            // Stop the run in flight at its next step, then cut its
+            // cancellable delays short so it gets there now. Without the
+            // stop, the old run carried on after its delay was cut: "off
+            // in 5 minutes" turned the light off at once.
+            //
+            // Only here, with the conditions passed. Done before them, a
+            // second trigger whose condition failed ("the light is off",
+            // and by now it is on) stopped the first run and started
+            // nothing: its "off" never came and the light stayed on.
+            if let Some(old) = runs.latest.lock().unwrap().as_ref() {
+                old.store(true, Ordering::SeqCst);
+            }
+            let prefix = format!("{}/", rule.id);
+            let keys: Vec<String> = self
+                .delay_registry
+                .iter()
+                .filter(|e| e.key().starts_with(&prefix))
+                .map(|e| e.key().clone())
+                .collect();
+            if !keys.is_empty() {
+                debug!(
+                    rule_name = %rule.name, rule_id = %rule.id,
+                    cancelled = keys.len(),
+                    "run_mode=restart: cancelling in-flight delays"
+                );
+                for k in keys {
+                    if let Some((_, n)) = self.delay_registry.remove(&k) {
+                        n.notify_one();
+                    }
+                }
+            }
         }
 
         let stop_chain = stops_the_chain(rule);
@@ -3976,6 +4010,93 @@ mod tests {
         assert!(
             engine.hub_vars.get("ran").is_none(),
             "a stopped run went on"
+        );
+    }
+
+    /// A Restart rule's second trigger whose condition fails starts nothing,
+    /// so it must stop nothing: the first run's "off in 10 minutes" was cut
+    /// and never came.
+    #[tokio::test]
+    async fn a_restart_that_does_not_run_leaves_the_run_in_flight() {
+        let text = r#"Rule(id: "6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d1c61", name: "hold", enabled: true, priority: 0,
+            trigger: ManualTrigger, run_mode: Restart,
+            conditions: [PrivateBooleanIs(name: "busy", value: false)],
+            actions: [
+                RuleAction(enabled: true, action: SetPrivateBoolean(name: "busy", value: true)),
+                RuleAction(enabled: true, action: Delay(duration_secs: 600, cancelable: true)),
+                RuleAction(enabled: true, action: SetHubVariable(name: "ran", value: true)),
+            ])"#;
+        let (engine, _dir) = an_engine(&[text]).await;
+        let rule: Rule = ron::from_str(text).unwrap();
+        engine
+            .fire_rule(&rule, TriggerContext::default())
+            .await
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        while engine
+            .priv_bools
+            .get(&(rule.id, "busy".to_string()))
+            .is_none()
+            && Instant::now() < until
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Again: the condition now fails.
+        engine
+            .fire_rule(&rule, TriggerContext::default())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let last = engine.fire_history.get(&rule.id).unwrap().back().cloned();
+        assert!(matches!(
+            last.unwrap().outcome,
+            FireOutcome::ConditionFailed { .. }
+        ));
+        assert_eq!(
+            engine.in_flight.load(Ordering::SeqCst),
+            1,
+            "the run in flight was stopped by a firing that did not run"
+        );
+        assert!(engine.hub_vars.get("ran").is_none(), "its delay was cut");
+    }
+
+    /// One rule's broken script is that rule's failure: the other rules the
+    /// event matched still run, and the broken one says so in its history.
+    #[tokio::test]
+    async fn a_rule_that_cannot_be_checked_does_not_stop_the_others() {
+        let broken = r#"Rule(id: "6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d1c62", name: "broken", enabled: true, priority: 10,
+            trigger: DeviceStateChanged(device_id: "t.lamp"),
+            conditions: [ScriptExpression(script: "this is not a script (")],
+            actions: [RuleAction(enabled: true, action: SetHubVariable(name: "broken_ran", value: true))])"#;
+        let fine = r#"Rule(id: "6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d1c63", name: "fine", enabled: true, priority: 0,
+            trigger: DeviceStateChanged(device_id: "t.lamp"),
+            actions: [RuleAction(enabled: true, action: SetHubVariable(name: "fine_ran", value: true))])"#;
+        let (engine, _dir) = an_engine(&[broken, fine]).await;
+        engine
+            .handle_event(&dsc_event("t.lamp", "on", json!(false), json!(true)))
+            .await
+            .expect("one rule's failure is not the event's");
+        let until = Instant::now() + Duration::from_secs(3);
+        while engine.hub_vars.get("fine_ran").is_none() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            engine.hub_vars.get("fine_ran").is_some(),
+            "the other rule never ran"
+        );
+        assert!(engine.hub_vars.get("broken_ran").is_none());
+        let id: Uuid = "6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d1c62".parse().unwrap();
+        let last = engine
+            .fire_history
+            .get(&id)
+            .unwrap()
+            .back()
+            .cloned()
+            .unwrap();
+        assert!(
+            matches!(&last.outcome, FireOutcome::Skipped { reason } if reason.contains("could not be checked")),
+            "the broken rule's history does not say why: {:?}",
+            last.outcome
         );
     }
 

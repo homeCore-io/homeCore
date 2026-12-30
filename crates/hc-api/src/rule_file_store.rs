@@ -181,7 +181,7 @@ impl RuleFileStore {
             // dropped the one that no longer had a file. Deleting the import
             // removed the shared file and took the original with it. Neither
             // step logged anything.
-            None => self.free_path(&slugify(&rule.name)),
+            None => self.free_path(&file_slug(rule)),
         };
 
         let content = serialize_rule(rule, &path)?;
@@ -268,8 +268,20 @@ impl RuleFileStore {
         // Find the existing file (by ID) before writing the new one.
         let existing_path = self.find_file(rule.id)?;
 
-        let new_slug = slugify(&rule.name);
-        let new_path = self.dir.join(format!("{new_slug}.ron"));
+        let new_slug = file_slug(rule);
+        let wanted = self.dir.join(format!("{new_slug}.ron"));
+        // The name decides the filename, and names are not unique. Writing
+        // to `{slug}.ron` whoever held it put this rule into another rule's
+        // file: the watcher then saw that file change hands and dropped the
+        // other rule from the engine, with a 200 and nothing logged. So:
+        // its own file when that already carries this name (`x.ron`, or the
+        // `x-2.ron` a twin was given), the plain name when it is free, and
+        // otherwise the next free one.
+        let new_path = match &existing_path {
+            Some(own) if names_this(own, &new_slug) => own.clone(),
+            _ if !wanted.exists() => wanted,
+            _ => self.free_path(&new_slug),
+        };
 
         let cfg = ron::ser::PrettyConfig::default().struct_names(true);
         let content = ron::ser::to_string_pretty(rule, cfg).context("serializing rule to RON")?;
@@ -331,6 +343,36 @@ pub fn slugify(name: &str) -> String {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("_")
+}
+
+/// The slug a rule's file is named by: its name's, or `rule-<id>` for a name
+/// with no letters or digits ("🌙", "!!!"). An empty slug made the file
+/// `.ron`, which has no extension as far as the loader and the watcher are
+/// concerned: the rule was gone at the next start, and a rename to such a
+/// name dropped it from the engine at once.
+fn file_slug(rule: &Rule) -> String {
+    let slug = slugify(&rule.name);
+    if slug.is_empty() {
+        format!("rule-{}", rule.id)
+    } else {
+        slug
+    }
+}
+
+/// Whether `path` is a file this slug names: `slug.ron`, or `slug-<n>.ron`
+/// as [`RuleFileStore::free_path`] gives a twin.
+fn names_this(path: &Path, slug: &str) -> bool {
+    if path.extension().and_then(|e| e.to_str()) != Some("ron") {
+        return false;
+    }
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    stem == slug
+        || stem
+            .strip_prefix(slug)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// Resolve the path of a rule file given its name, without reading the file.
@@ -645,6 +687,84 @@ mod tests {
             kept.contains(&original.id.to_string()),
             "the original's file no longer contains the original rule"
         );
+    }
+
+    fn plain(name: &str) -> super::Rule {
+        super::Rule {
+            id: uuid::Uuid::new_v4(),
+            name: name.to_string(),
+            enabled: true,
+            priority: 0,
+            tags: vec![],
+            trigger: hc_types::rule::Trigger::ManualTrigger,
+            triggers: Vec::new(),
+            conditions: vec![],
+            actions: vec![],
+            error: None,
+            cooldown_secs: None,
+            log_events: false,
+            log_triggers: false,
+            log_actions: false,
+            required_expression: None,
+            cancel_on_false: false,
+            trigger_condition: None,
+            variables: Default::default(),
+            trigger_label: None,
+            run_mode: Default::default(),
+        }
+    }
+
+    /// Saving a rule whose name makes the same filename as another rule's
+    /// wrote into that rule's file: the other rule was dropped from the
+    /// engine and from disk, by an edit that never mentioned it.
+    #[test]
+    fn saving_a_rule_never_writes_into_another_rules_file() {
+        use super::RuleFileStore;
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = RuleFileStore::new(dir.path());
+
+        let a = plain("Porch Light");
+        let a_file = store.write_rule(&a).unwrap();
+        let mut b = plain("Side door");
+        let b_file = store.write_rule(&b).unwrap();
+
+        // B is renamed to a name that makes A's filename.
+        b.name = "Porch-light".into();
+        let b_new = store.write_rule_renamed(&b, "Side door").unwrap();
+        assert_ne!(b_new, a_file, "B was written into A's file");
+        assert!(!b_file.exists(), "B's old file was left behind");
+        let kept = std::fs::read_to_string(&a_file).unwrap();
+        assert!(
+            kept.contains(&a.id.to_string()),
+            "A's file no longer holds A"
+        );
+        assert_eq!(store.find_file(b.id).unwrap(), Some(b_new.clone()));
+
+        // Saving B again keeps the file it has, rather than moving it each time.
+        let again = store.write_rule_renamed(&b, "Porch-light").unwrap();
+        assert_eq!(again, b_new);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    /// A name with no letters or digits made the file `.ron`, which nothing
+    /// reads as a rule file.
+    #[test]
+    fn a_name_with_no_letters_still_gets_a_file_that_is_read() {
+        use super::RuleFileStore;
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = RuleFileStore::new(dir.path());
+
+        let moon = plain("🌙");
+        let file = store.write_rule(&moon).unwrap();
+        assert!(super::is_rule_file(&file), "{} is not read", file.display());
+        assert_eq!(store.find_file(moon.id).unwrap(), Some(file));
+
+        let mut named = plain("Evening");
+        store.write_rule(&named).unwrap();
+        named.name = "!!!".into();
+        let file = store.write_rule_renamed(&named, "Evening").unwrap();
+        assert!(super::is_rule_file(&file), "{} is not read", file.display());
+        assert_eq!(store.find_file(named.id).unwrap(), Some(file));
     }
 
     #[test]

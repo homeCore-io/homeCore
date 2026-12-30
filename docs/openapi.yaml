@@ -2514,6 +2514,10 @@ paths:
           description: Wrong password
         "409":
           description: Someone else uses that PIN
+        "429":
+          description: >-
+            More than five tries at a PIN in fifteen minutes (saved ones
+            count). `retry-after` and `retry_after_seconds` say how long to wait.
     delete:
       operationId: clearPin
       summary: Remove your PIN
@@ -4457,6 +4461,10 @@ paths:
         The key's owner may rotate it. Rotating someone else's key requires the
         `api_keys:admin` scope (the `Admin` role) or the local admin UDS.
         A revoked key can't be rotated (409): rotating would make it work again.
+
+        Anyone but the owner signed in as a person (an API key, or a caller
+        rotating someone else's key) may only rotate a key that holds no
+        permission they lack (403 otherwise): the answer carries the new secret.
       tags: [auth]
       security:
         - bearerAuth: []

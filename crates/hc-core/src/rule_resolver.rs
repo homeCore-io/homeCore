@@ -351,34 +351,47 @@ fn visit_action(action: &mut Action, f: &mut Visit<'_>) -> Result<()> {
 /// are resolved.
 pub fn device_commands(rule: &Rule) -> Vec<(&str, &serde_json::Value)> {
     let mut out = Vec::new();
-    for step in &rule.actions {
-        collect_commands(&step.action, &mut out);
+    for action in all_actions(rule) {
+        match action {
+            Action::SetDeviceState {
+                device_id, state, ..
+            } => out.push((device_id.as_str(), state)),
+            Action::SetDeviceStatePerMode {
+                device_id,
+                modes,
+                default_state,
+            } => {
+                for entry in modes {
+                    out.push((device_id.as_str(), &entry.state));
+                }
+                if let Some(state) = default_state {
+                    out.push((device_id.as_str(), state));
+                }
+            }
+            _ => {}
+        }
     }
     out
 }
 
-fn collect_commands<'a>(action: &'a Action, out: &mut Vec<(&'a str, &'a serde_json::Value)>) {
-    let all = |actions: &'a [Action], out: &mut Vec<(&'a str, &'a serde_json::Value)>| {
+/// Every action in a rule, the ones inside other actions included, each
+/// before what it holds.
+pub fn all_actions(rule: &Rule) -> Vec<&Action> {
+    let mut out = Vec::new();
+    for step in &rule.actions {
+        collect_actions(&step.action, &mut out);
+    }
+    out
+}
+
+fn collect_actions<'a>(action: &'a Action, out: &mut Vec<&'a Action>) {
+    out.push(action);
+    let all = |actions: &'a [Action], out: &mut Vec<&'a Action>| {
         for a in actions {
-            collect_commands(a, out);
+            collect_actions(a, out);
         }
     };
     match action {
-        Action::SetDeviceState {
-            device_id, state, ..
-        } => out.push((device_id, state)),
-        Action::SetDeviceStatePerMode {
-            device_id,
-            modes,
-            default_state,
-        } => {
-            for entry in modes {
-                out.push((device_id, &entry.state));
-            }
-            if let Some(state) = default_state {
-                out.push((device_id, state));
-            }
-        }
         Action::Parallel { actions }
         | Action::RepeatUntil { actions, .. }
         | Action::RepeatWhile { actions, .. }

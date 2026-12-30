@@ -384,6 +384,25 @@ pub async fn set_pin(
     if !valid_pin(&body.pin) {
         return err(StatusCode::BAD_REQUEST, "a PIN is 4 to 8 digits");
     }
+    // "Someone else uses that PIN" has to be said, and so each try here is
+    // a guess at other people's PINs. Counted like a display's wrong PINs,
+    // per person and before the check: with no limit, any signed-in person
+    // could walk all 10,000 four-digit PINs and then unlock a display as an
+    // admin. A PIN that saves counts too: a free PIN is as much an answer
+    // as a taken one, so forgetting the count there would leave the walk open.
+    if let Err(wait) = take_attempt(user.id, Instant::now()) {
+        tracing::warn!(
+            user = %claims.sub,
+            "{} tried more than {PIN_MAX_FAILURES} PINs in {} minutes; refused with 429 for {wait} s",
+            claims.sub, PIN_WINDOW.as_secs() / 60
+        );
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("retry-after", wait.to_string())],
+            Json(json!({ "error": "too many tries at a PIN: wait and try again", "retry_after_seconds": wait })),
+        )
+            .into_response();
+    }
     let users = match s.store.list_users().await {
         Ok(u) => u,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
@@ -697,6 +716,31 @@ mod tests {
         assert_eq!(
             call(&h.app, "GET", "/auth/me", &key, json!(null)).await.0,
             StatusCode::UNAUTHORIZED
+        );
+    }
+
+    /// Setting a PIN says when someone else has it, so it is a way to guess
+    /// other people's PINs: a person gets a few tries, then waits.
+    #[tokio::test]
+    async fn setting_a_pin_cannot_be_used_to_walk_other_peoples_pins() {
+        let h = house().await;
+        for n in 0..PIN_MAX_FAILURES {
+            let body = json!({"pin": format!("77{n:02}"), "password": "correct horse"});
+            assert_eq!(
+                call(&h.app, "PUT", "/auth/pin", &h.person, body).await.0,
+                StatusCode::NO_CONTENT
+            );
+        }
+        let body = json!({"pin": "7799", "password": "correct horse"});
+        assert_eq!(
+            call(&h.app, "PUT", "/auth/pin", &h.person, body).await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // Someone else is not held up by it.
+        let body = json!({"pin": "8642", "password": "correct horse"});
+        assert_eq!(
+            call(&h.app, "PUT", "/auth/pin", &h.admin, body).await.0,
+            StatusCode::NO_CONTENT
         );
     }
 

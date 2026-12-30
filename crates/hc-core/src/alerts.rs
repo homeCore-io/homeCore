@@ -613,6 +613,10 @@ async fn run(
     // Automations a removed device turned off, as of an edit count.
     let mut off_seen: Option<(u64, Vec<RuleOff>)> = None;
     let mut primed = false;
+    let (outbox, inbox) = tokio::sync::mpsc::unbounded_channel::<Outgoing>();
+    if let Some(svc) = notify.service.clone() {
+        tokio::spawn(sender(svc, inbox));
+    }
     loop {
         tokio::select! {
             _ = tick.tick() => {}
@@ -699,9 +703,16 @@ async fn run(
             }
         }
 
+        // What to send is decided here; the sending is the sender's, after
+        // the alerts are published and stored below. Sent from this loop, a
+        // provider that did not answer held everything behind it: the alerts
+        // page stayed empty and "on a leak, close the valve" ran when the
+        // provider's timeout ran out, minutes late.
         if primed {
             for alert in after.values().filter(|a| !before.contains_key(&a.id)) {
-                send(&notify, &rules, &topics, &plugins, alert).await;
+                if let Some(out) = outgoing(&notify, &rules, &topics, &plugins, alert) {
+                    let _ = outbox.send(out);
+                }
             }
         }
         primed = true;
@@ -781,36 +792,78 @@ pub fn channel_for<'a>(
     .filter(|c| !c.trim().is_empty())
 }
 
-async fn send(
+/// One alert on its way to a notification channel.
+struct Outgoing {
+    alert_id: String,
+    channel: String,
+    title: &'static str,
+    message: String,
+}
+
+/// The notification a new alert calls for, if any.
+fn outgoing(
     notify: &AlertNotify,
     rules: &[AlertRule],
     topics: &[AlertTopicSetting],
     plugins: &PluginAlerts,
     alert: &Alert,
-) {
-    let Some(svc) = notify.service.as_ref() else {
-        return;
-    };
+) -> Option<Outgoing> {
+    notify.service.as_ref()?;
     let plugin_default = match (alert.plugin_id.as_deref(), alert.topic.as_deref()) {
         (Some(p), Some(t)) => plugins.kind(p, t).is_some_and(|k| k.notify_by_default),
         _ => false,
     };
-    let Some(channel) = channel_for(
+    let channel = channel_for(
         alert,
         rules,
         topics,
         notify.channel.as_deref(),
         plugin_default,
-    ) else {
-        return;
-    };
+    )?;
     let title = match alert.severity {
         AlertSeverity::Critical => "Alert",
         AlertSeverity::Info => "For your information",
         _ => "Needs attention",
     };
-    if let Err(e) = svc.notify(channel, title, &alert.message).await {
-        warn!(channel, alert = %alert.id, error = %e, "Could not send alert {} to notification channel {channel}: {e}. The alert stays on the alerts page; it is not sent again", alert.id);
+    Some(Outgoing {
+        alert_id: alert.id.clone(),
+        channel: channel.to_string(),
+        title,
+        message: alert.message.clone(),
+    })
+}
+
+/// How long to wait before each further try at sending an alert.
+const SEND_RETRY_WAITS: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(30)];
+
+/// Sends alerts, in the order they were raised, apart from the engine's
+/// loop. A send that fails is tried again twice: a provider's hiccup used to
+/// lose the one message about a leak.
+async fn sender(
+    svc: Arc<NotificationService>,
+    mut inbox: tokio::sync::mpsc::UnboundedReceiver<Outgoing>,
+) {
+    while let Some(out) = inbox.recv().await {
+        let Outgoing {
+            alert_id,
+            channel,
+            title,
+            message,
+        } = out;
+        let tries = SEND_RETRY_WAITS.len() + 1;
+        for attempt in 1..=tries {
+            match svc.notify(&channel, title, &message).await {
+                Ok(()) => break,
+                Err(e) if attempt < tries => {
+                    let wait = SEND_RETRY_WAITS[attempt - 1];
+                    warn!(channel, alert = %alert_id, error = %e, attempt, "Could not send alert {alert_id} to notification channel {channel} (try {attempt} of {tries}): {e}. The alert is on the alerts page; sending is tried again in {} s", wait.as_secs());
+                    tokio::time::sleep(wait).await;
+                }
+                Err(e) => {
+                    warn!(channel, alert = %alert_id, error = %e, "Could not send alert {alert_id} to notification channel {channel} after {tries} tries: {e}. The alert stays on the alerts page; it is not sent again. Check the channel under Settings and its provider");
+                }
+            }
+        }
     }
 }
 
@@ -1409,6 +1462,81 @@ fn lower_first(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A channel whose provider never answers.
+    struct Stuck;
+    #[async_trait::async_trait]
+    impl hc_notify::NotifyChannel for Stuck {
+        async fn send(&self, _title: &str, _message: &str) -> anyhow::Result<()> {
+            std::future::pending().await
+        }
+    }
+
+    /// A provider that does not answer holds up its own message only: the
+    /// alert is still published (automations) and listed (the alerts page).
+    #[tokio::test]
+    async fn a_stuck_notification_does_not_hold_up_the_alert() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateStore::open(
+            dir.path().join("state.redb").to_str().unwrap(),
+            dir.path().join("history.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let bus = EventBus::new(64);
+        let mut rx = bus.subscribe();
+        let handle = AlertsHandle::new();
+        let mut svc = NotificationService::new();
+        svc.register("phone", Stuck);
+        spawn(
+            bus.clone(),
+            state,
+            handle.clone(),
+            None,
+            AlertNotify {
+                service: Some(Arc::new(svc)),
+                channel: Some("phone".into()),
+            },
+        );
+        let problem = |entry: &str| crate::config_problems::ConfigProblem {
+            file: "glue.toml".into(),
+            entry: entry.into(),
+            what: "helper".into(),
+            problem: "its id is not a timer id".into(),
+            fix: "use core.timer_tea".into(),
+        };
+        async fn raised(rx: &mut tokio::sync::broadcast::Receiver<Event>, want: &str) -> bool {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(Event::AlertRaised { alert, .. }) = rx.recv().await {
+                        if alert.id.ends_with(want) {
+                            break;
+                        }
+                    }
+                }
+            })
+            .await
+            .is_ok()
+        }
+        // The first look sends nothing (what stands at start is not news).
+        handle.set_config_problems("glue.toml", vec![problem("one")]);
+        assert!(raised(&mut rx, ":one").await);
+        // These two are sent, and the first send never returns.
+        handle.set_config_problems("glue.toml", vec![problem("one"), problem("two")]);
+        assert!(
+            raised(&mut rx, ":two").await,
+            "the alert waited on its notification"
+        );
+        handle.set_config_problems(
+            "glue.toml",
+            vec![problem("one"), problem("two"), problem("three")],
+        );
+        assert!(
+            raised(&mut rx, ":three").await,
+            "a later alert waited on an earlier send"
+        );
+        assert_eq!(handle.list().len(), 3);
+    }
 
     /// A config file's entry left out is an alert from the engine, sent to
     /// the house's channel like the other built-in kinds, and cleared when
