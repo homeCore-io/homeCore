@@ -106,11 +106,9 @@ impl RotatingWriter {
 
         self.file.flush()?;
 
-        if period_changed {
-            self.period_counter = 0;
-            self.current_period = new_period;
-        }
-
+        // Named for the period the file holds, which is the one ending:
+        // taken after the period moved on, Monday's lines were filed as
+        // Tuesday's, and the last day of every log looked a day late.
         let rotated = self.next_rotated_path();
         let active = active_path(&self.dir, &self.prefix);
 
@@ -129,7 +127,12 @@ impl RotatingWriter {
 
         self.file = open_append(&active)?;
         self.bytes_written = 0;
-        self.period_counter += 1;
+        if period_changed {
+            self.period_counter = 0;
+            self.current_period = new_period;
+        } else {
+            self.period_counter += 1;
+        }
 
         if self.prune_after_days > 0 {
             prune_old_logs(&self.dir, &self.prefix, self.prune_after_days);
@@ -409,6 +412,36 @@ mod tests {
             active.starts_with("second\n") || active == "third\n",
             "{active:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The file put away when a day ends holds that day's lines, and is
+    /// named for it.
+    #[test]
+    fn a_rotated_file_is_named_for_the_period_it_holds() {
+        let dir = temp_dir("period-name");
+        let mut w = RotatingWriter::new(
+            dir.clone(),
+            "hc".into(),
+            RotationStrategy::Daily,
+            0,
+            false,
+            0,
+        )
+        .unwrap();
+        w.write_all(b"yesterday's line\n").unwrap();
+        w.flush().unwrap();
+        // As if that was written yesterday.
+        w.current_period = "2026-01-01".into();
+        w.write_all(b"today's line\n").unwrap();
+        w.flush().unwrap();
+        let put_away = std::fs::read_to_string(dir.join("hc.2026-01-01.log")).unwrap();
+        assert_eq!(put_away, "yesterday's line\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("hc.log")).unwrap(),
+            "today's line\n"
+        );
+        assert_eq!(w.current_period, period_str(&RotationStrategy::Daily));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -581,6 +581,36 @@ impl StateStore {
         Ok(())
     }
 
+    /// Change a device as it stands now and write it: for a person's edit to
+    /// a device (its name, room, icon…) or anything else that changes part of
+    /// a record. Returns the device as written, `None` if there is none.
+    ///
+    /// Use this, not `get_device` then `upsert_device`, wherever anything is
+    /// awaited between the two: that wrote the whole record back as it was
+    /// read and undid a state report made in between. `change` may be run
+    /// twice, so it must set values rather than toggle them. See
+    /// [`DeviceStore::update`].
+    pub async fn update_device(
+        &self,
+        device_id: &str,
+        change: impl Fn(&mut DeviceState) + Send + 'static,
+    ) -> Result<Option<DeviceState>> {
+        let store = Arc::clone(&self.devices);
+        let id = device_id.to_string();
+        let Some((kind, state)) =
+            tokio::task::spawn_blocking(move || store.update(&id, &change)).await??
+        else {
+            return Ok(None);
+        };
+        if kind == DeviceWrite::MetadataChanged {
+            self.announce(|| Event::DeviceMetadataChanged {
+                timestamp: chrono::Utc::now(),
+                device: Box::new(state.clone()),
+            });
+        }
+        Ok(Some(state))
+    }
+
     /// A report that changed nothing but when the device was last heard and
     /// its provenance: seen by reads at once, on disk at the next
     /// [`flush_seen`](Self::flush_seen). See [`DeviceStore::note_seen`].
@@ -1200,6 +1230,26 @@ mod change_tests {
         assert!(store.delete_device("lamp").await.unwrap());
         assert!(!store.delete_device("lamp").await.unwrap());
         assert_eq!(names(&seen), ["removed"], "only what was there is removed");
+    }
+
+    /// An edit made through `update_device` is announced as any metadata
+    /// change is, and only when it changed something.
+    #[tokio::test]
+    async fn a_change_to_a_device_is_announced_once_and_only_when_it_changed_something() {
+        let (_dir, store, seen) = store_with_sink().await;
+        store
+            .upsert_device(&DeviceState::new("lamp", "Lamp", "plugin.test"))
+            .await
+            .unwrap();
+        names(&seen);
+
+        let room = |d: &mut DeviceState| d.area_override = Some("den".into());
+        let written = store.update_device("lamp", room).await.unwrap().unwrap();
+        assert_eq!(written.area_override.as_deref(), Some("den"));
+        assert_eq!(names(&seen), ["metadata"]);
+        store.update_device("lamp", room).await.unwrap().unwrap();
+        assert!(names(&seen).is_empty(), "nothing changed");
+        assert!(store.update_device("ghost", room).await.unwrap().is_none());
     }
 
     #[tokio::test]

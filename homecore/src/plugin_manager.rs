@@ -30,6 +30,78 @@ use tokio::sync::{mpsc, watch, RwLock};
 /// How much of a dying plugin's output to keep for its obituary.
 const EXIT_CONTEXT_LINES: usize = 12;
 
+/// Read failures in a row after which a plugin's output is given up on.
+const OUTPUT_READ_ATTEMPTS: u32 = 10;
+
+/// Read a plugin's output to its end: echo each line, log it until the
+/// plugin is heard from over MQTT, and keep the last few for explaining an
+/// exit.
+///
+/// Lines are read as bytes and decoded leniently. They used to be read as
+/// UTF-8 text, and the first line that wasn't (a device name in another
+/// encoding, binary noise from a library) ended the reader as if the output
+/// had: the pipe closed, the plugin's next write failed or killed it, and
+/// nothing it said afterwards was seen. A read that really fails is logged
+/// and tried again, so the pipe stays drained.
+async fn drain_output<R: tokio::io::AsyncBufRead + Unpin>(
+    mut reader: R,
+    which: &str,
+    plugin_id: &str,
+    heard: &AtomicBool,
+    tail: &std::sync::Mutex<VecDeque<String>>,
+) {
+    let mut buf = Vec::new();
+    let mut failures = 0u32;
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) => break,
+            Ok(_) => failures = 0,
+            Err(e) => {
+                failures += 1;
+                if failures >= OUTPUT_READ_ATTEMPTS {
+                    error!(
+                        plugin_id = %plugin_id,
+                        error = %e,
+                        "Reading the {which} of {plugin_id} failed {failures} times in a row \
+                         ({e}); no longer reading it, so what it prints there from now on is \
+                         lost and its writes there may fail. Restart the plugin to get it back"
+                    );
+                    break;
+                }
+                warn!(
+                    plugin_id = %plugin_id,
+                    error = %e,
+                    "Reading the {which} of {plugin_id} failed ({e}); some of its output may be \
+                     missing. Trying again"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                // Whatever was read before the failure is still a line's start.
+                if buf.is_empty() {
+                    continue;
+                }
+            }
+        }
+        while buf.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+            buf.pop();
+        }
+        let line = String::from_utf8_lossy(&buf);
+        println!("{line}");
+        let line = strip_ansi(&line);
+        if !heard.load(Ordering::Relaxed) && !line.trim().is_empty() {
+            info!(plugin_id = %plugin_id, "{line}");
+        }
+        // Only ever held to push or read a line: still good after a panic.
+        let mut t = tail
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if t.len() == EXIT_CONTEXT_LINES {
+            t.pop_front();
+        }
+        t.push_back(line);
+    }
+}
+
 /// Drop ANSI colour from a captured line.
 ///
 /// Plugins colour their output whether or not anyone is looking — piping the
@@ -334,27 +406,15 @@ async fn supervise(
             let heard = Arc::clone(&heard);
             let plugin_id = entry.id.clone();
             tokio::spawn(async move {
-                let mut lines = match stream {
+                let (reader, which) = match stream {
                     OutputStream::Out(o) => {
-                        BufReader::new(Box::pin(o) as Pin<Box<dyn AsyncRead + Send>>).lines()
+                        (Box::pin(o) as Pin<Box<dyn AsyncRead + Send>>, "stdout")
                     }
                     OutputStream::Err(e) => {
-                        BufReader::new(Box::pin(e) as Pin<Box<dyn AsyncRead + Send>>).lines()
+                        (Box::pin(e) as Pin<Box<dyn AsyncRead + Send>>, "stderr")
                     }
                 };
-                while let Ok(Some(line)) = lines.next_line().await {
-                    println!("{line}");
-                    let line = strip_ansi(&line);
-                    if !heard.load(Ordering::Relaxed) && !line.trim().is_empty() {
-                        info!(plugin_id = %plugin_id, "{line}");
-                    }
-                    if let Ok(mut t) = tail.lock() {
-                        if t.len() == EXIT_CONTEXT_LINES {
-                            t.pop_front();
-                        }
-                        t.push_back(line);
-                    }
-                }
+                drain_output(BufReader::new(reader), which, &plugin_id, &heard, &tail).await;
             });
         }
 
@@ -921,6 +981,69 @@ async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
 #[cfg(test)]
 mod output_capture_tests {
     use super::*;
+
+    /// A line that isn't UTF-8 ended the reader as if the plugin's output
+    /// had ended: nothing after it was seen and the plugin's pipe closed.
+    /// It is kept, with the bad bytes marked, and so is everything after it.
+    #[tokio::test]
+    async fn a_line_that_is_not_utf8_does_not_end_the_reading() {
+        let output: &[u8] = b"starting\ncaf\xe9 \xff\xfe lamp\r\nstill here\nno newline at the end";
+        let tail = std::sync::Mutex::new(VecDeque::new());
+        let heard = AtomicBool::new(true);
+        drain_output(
+            BufReader::new(output),
+            "stdout",
+            "plugin.demo",
+            &heard,
+            &tail,
+        )
+        .await;
+        let lines: Vec<String> = tail.lock().unwrap().iter().cloned().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "starting",
+                "caf\u{fffd} \u{fffd}\u{fffd} lamp",
+                "still here",
+                "no newline at the end"
+            ]
+        );
+    }
+
+    /// A read that fails is not the end of the output either: it is tried
+    /// again, and what comes after is read.
+    #[tokio::test]
+    async fn a_read_that_fails_is_tried_again() {
+        struct FailsOnce {
+            failed: bool,
+            rest: &'static [u8],
+        }
+        impl AsyncRead for FailsOnce {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if !self.failed {
+                    self.failed = true;
+                    return std::task::Poll::Ready(Err(std::io::Error::other("pipe hiccup")));
+                }
+                let rest = self.rest;
+                buf.put_slice(rest);
+                self.rest = &[];
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let tail = std::sync::Mutex::new(VecDeque::new());
+        let heard = AtomicBool::new(true);
+        let reader = BufReader::new(FailsOnce {
+            failed: false,
+            rest: b"after the failure\n",
+        });
+        drain_output(reader, "stderr", "plugin.demo", &heard, &tail).await;
+        let lines: Vec<String> = tail.lock().unwrap().iter().cloned().collect();
+        assert_eq!(lines, vec!["after the failure"]);
+    }
 
     #[test]
     fn strips_colour_from_a_captured_line() {

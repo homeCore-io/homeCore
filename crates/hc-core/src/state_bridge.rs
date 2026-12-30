@@ -336,6 +336,9 @@ impl StateBridge {
             if let Some(router) = &router {
                 match router.route_outbound(topic, payload) {
                     Ok(Some(results)) => {
+                        if results.is_empty() {
+                            warn!(topic, "The command on {topic} is for an ecosystem profile's device, but the profile has no native topic for anything the command sets, so nothing was sent to the device. Add a cmd_topics entry for that attribute to the profile");
+                        }
                         for result in results {
                             debug!(from = topic, to = %result.target_topic, "Relaying cmd to native topic");
                             if let Some(p) = &self.profiles {
@@ -374,6 +377,18 @@ impl StateBridge {
                     partial,
                     device,
                 })) => {
+                    // Nothing in it (someone cleared the topic's retained
+                    // message, firmware with nothing to say): no reading,
+                    // and no sign of life either. Taken as a report, an
+                    // empty message made a device out of a plug long gone
+                    // and marked it online.
+                    if partial && json_payload.as_object().is_some_and(|m| m.is_empty()) {
+                        debug!(
+                            device_id,
+                            topic, "Empty payload on a profile state topic; no reading"
+                        );
+                        return Ok(());
+                    }
                     if let Some(p) = &self.profiles {
                         p.came_through(&device_id, &profile);
                     }
@@ -853,6 +868,7 @@ impl StateBridge {
         let previous = device.attributes.clone();
         let previous_name = device.name.clone();
         let had_canonical_name = device.canonical_name.is_some();
+        let as_read = existed.then(|| PersonSet::of(&device));
         let change = self.resolve_state_change(device_id, incoming);
         let mut attrs = attrs;
         // Keys a partial removes, named in its envelope: a null keeps the key
@@ -968,6 +984,14 @@ impl StateBridge {
             self.store
                 .note_device_seen(device_id, device.last_seen, device.last_change.clone());
         } else {
+            // What a person changed while this report was being worked out
+            // (a rename, a move to another room) is kept: the record goes
+            // back whole, and it was read before the waits above.
+            if let Some(as_read) = &as_read {
+                if let Some(now) = self.store.get_device(device_id).await? {
+                    as_read.keep_changes_since(&now, &mut device);
+                }
+            }
             self.store.upsert_device(&device).await?;
         }
 
@@ -1676,6 +1700,54 @@ impl StateBridge {
         }
 
         DeviceChange::unknown()
+    }
+}
+
+/// What a person sets on a device in the app, as it was when a report began
+/// to be handled.
+struct PersonSet {
+    canonical_name: Option<String>,
+    name_override: Option<String>,
+    area: Option<String>,
+    area_override: Option<String>,
+    ui_hint: Option<String>,
+    status_icon: Option<String>,
+    security: Option<bool>,
+}
+
+impl PersonSet {
+    fn of(d: &DeviceState) -> Self {
+        Self {
+            canonical_name: d.canonical_name.clone(),
+            name_override: d.name_override.clone(),
+            area: d.area.clone(),
+            area_override: d.area_override.clone(),
+            ui_hint: d.ui_hint.clone(),
+            status_icon: d.status_icon.clone(),
+            security: d.security,
+        }
+    }
+
+    /// Carry into `device` each of these that `now` (the record as it
+    /// stands) holds differently from when it was read: someone changed it
+    /// since, and that is not this report's to undo.
+    fn keep_changes_since(&self, now: &DeviceState, device: &mut DeviceState) {
+        macro_rules! keep {
+            ($($f:ident),*) => {$(
+                if now.$f != self.$f {
+                    device.$f.clone_from(&now.$f);
+                }
+            )*};
+        }
+        keep!(
+            canonical_name,
+            name_override,
+            area,
+            area_override,
+            ui_hint,
+            status_icon,
+            security
+        );
     }
 }
 
@@ -2422,6 +2494,27 @@ mod alert_tests {
             rx.try_recv().unwrap(),
             Event::PluginAlerts { alerts, .. } if alerts.is_empty()
         ));
+    }
+
+    /// A rename made while a report was being handled is not put back.
+    #[test]
+    fn an_edit_made_while_a_report_was_handled_is_kept() {
+        let read = DeviceState::new("hue.a", "Lamp", "plugin.hue");
+        let as_read = PersonSet::of(&read);
+        let mut now = read.clone();
+        now.name_override = Some("Reading lamp".into());
+        now.area_override = Some("den".into());
+        // The report's copy: the old record, with what the report set.
+        let mut device = read.clone();
+        device.canonical_name = Some("lamp".into());
+        device
+            .attributes
+            .insert("on".into(), serde_json::json!(true));
+        as_read.keep_changes_since(&now, &mut device);
+        assert_eq!(device.name_override.as_deref(), Some("Reading lamp"));
+        assert_eq!(device.area_override.as_deref(), Some("den"));
+        assert_eq!(device.canonical_name.as_deref(), Some("lamp"), "its own");
+        assert_eq!(device.attributes["on"], serde_json::json!(true));
     }
 
     /// A plugin that says "offline" as it stops is taken at its word; any other
@@ -3489,6 +3582,33 @@ mod profile_device_tests {
         assert!(set
             .heard_since(Utc::now() - chrono::Duration::minutes(5))
             .is_empty());
+    }
+
+    /// A cleared retained topic is no reading and no sign of life: it makes
+    /// no device.
+    #[tokio::test]
+    async fn an_empty_message_on_a_profile_topic_makes_no_device() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("plugs.toml"),
+            "[ecosystem]\nname = \"plugs\"\n\n\
+             [[ecosystem.state_topics]]\npattern = \"plugs/{device}/power\"\nattribute = \"on\"\n",
+        )
+        .unwrap();
+        let set = crate::profiles::ProfileSet::load(dir.path());
+        let db = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            &db.path().join("s.redb").to_string_lossy(),
+            &db.path().join("h.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let bridge = StateBridge::new(EventBus::new(64), EventBus::new(64), store.clone())
+            .with_profiles(Arc::clone(&set));
+        bridge.handle_mqtt("plugs/gone/power", b"").await.unwrap();
+        assert!(store.get_device("plugs.gone").await.unwrap().is_none());
+        bridge.handle_mqtt("plugs/here/power", b"on").await.unwrap();
+        assert!(store.get_device("plugs.here").await.unwrap().is_some());
     }
 
     /// Saying what a device is from the app applies at once, to a device that

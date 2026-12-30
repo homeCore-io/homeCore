@@ -26,6 +26,7 @@ pub mod household;
 pub mod live_devices;
 pub mod mode_manager;
 pub mod pictures;
+pub mod plugin_gone;
 pub mod plugin_health;
 pub mod plugin_identity;
 pub mod plugin_remediation;
@@ -143,6 +144,7 @@ pub struct Core {
     /// 0 disables catch-up entirely.  Default: 15.
     catchup_window_minutes: u32,
     scheduler_alive_file: Option<std::path::PathBuf>,
+    alerts_sent_file: Option<std::path::PathBuf>,
     /// Optional shutdown receiver — when `true` is sent the engine and scheduler
     /// will stop gracefully.  If not provided a never-firing channel is created.
     shutdown_rx: Option<watch::Receiver<bool>>,
@@ -202,6 +204,7 @@ impl Core {
             startup_delay_secs: 10,
             catchup_window_minutes: 15,
             scheduler_alive_file: None,
+            alerts_sent_file: None,
             shutdown_rx: None,
             drain_timeout_secs: 10,
             rules_dir: None,
@@ -356,6 +359,13 @@ impl Core {
 
     /// Where the scheduler notes the last minute it looked at, so a restart
     /// doesn't run again what ran just before it.
+    /// Where the alert engine notes the alerts already standing, so a
+    /// restart doesn't send them again.
+    pub fn with_alerts_sent_file(mut self, path: std::path::PathBuf) -> Self {
+        self.alerts_sent_file = Some(path);
+        self
+    }
+
     pub fn with_scheduler_alive_file(mut self, path: std::path::PathBuf) -> Self {
         self.scheduler_alive_file = Some(path);
         self
@@ -567,6 +577,9 @@ impl Core {
         .with_answers(answers.clone());
         tokio::spawn(timer_mgr.start());
 
+        // A plugin that goes offline takes its devices with it.
+        plugin_gone::spawn(self.pub_bus.clone(), self.state.clone());
+
         // Battery watcher: synthesizes DeviceBatteryLow/Recovered events from
         // DeviceStateChanged with hysteresis, latched in the BatteryStore.
         // Alert engine: works out what needs attention from the stored
@@ -580,6 +593,7 @@ impl Core {
                 alerts::AlertNotify {
                     service: self.notify.clone(),
                     channel: self.alert_channel.clone(),
+                    sent_file: self.alerts_sent_file.clone(),
                 },
             );
         }

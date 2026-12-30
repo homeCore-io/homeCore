@@ -1,9 +1,10 @@
 //! `hc-cli logs`: core's and plugins' recent log lines, and `-f` to follow.
 //!
 //! Reads `GET /logs`, the REST tail of core's in-memory ring, so it works
-//! over the admin socket as well as TCP. Following polls with `since=` the
-//! last line's time: a dropped connection retries and carries on from there,
-//! with nothing skipped and nothing printed twice. Lines older than the ring
+//! over the admin socket as well as TCP. Following polls with `since=` a few
+//! seconds behind the newest line seen and skips what it has printed (see
+//! `Cursor`): a dropped connection retries and carries on from there, with
+//! nothing skipped and nothing printed twice. Lines older than the ring
 //! are in core's log files or `docker logs`, not here.
 
 use anyhow::{bail, Result};
@@ -12,6 +13,7 @@ use clap::Args;
 use hc_cli::client::{ApiError, Client, Unreachable};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::io::IsTerminal;
 
 #[derive(Args, Debug)]
@@ -45,10 +47,11 @@ pub struct LogsArgs {
 pub async fn run(client: &Client, output: &str, args: &LogsArgs) -> Result<()> {
     let style = Style::new(output);
     let first = fetch(client, args, args.since, args.lines.min(1000)).await?;
-    let mut last = args.since;
+    let mut cursor = Cursor::new(args.since);
     for line in &first {
-        style.print(line)?;
-        last = line_time(line).or(last);
+        if cursor.is_new(line) {
+            style.print(line)?;
+        }
     }
     if !args.follow {
         return Ok(());
@@ -58,7 +61,7 @@ pub async fn run(client: &Client, output: &str, args: &LogsArgs) -> Result<()> {
     let mut warned = false;
     loop {
         tokio::time::sleep(delay).await;
-        match fetch(client, args, last, 1000).await {
+        match fetch(client, args, cursor.since(), 1000).await {
             Ok(lines) => {
                 if warned {
                     eprintln!("hc-cli: reconnected");
@@ -66,8 +69,9 @@ pub async fn run(client: &Client, output: &str, args: &LogsArgs) -> Result<()> {
                 }
                 delay = std::time::Duration::from_secs(1);
                 for line in &lines {
-                    style.print(line)?;
-                    last = line_time(line).or(last);
+                    if cursor.is_new(line) {
+                        style.print(line)?;
+                    }
                 }
             }
             Err(e) if e.downcast_ref::<Unreachable>().is_some() => {
@@ -79,6 +83,59 @@ pub async fn run(client: &Client, output: &str, args: &LogsArgs) -> Result<()> {
             }
             Err(e) => return Err(e),
         }
+    }
+}
+
+/// How far behind the newest line seen `--follow` asks again. homeCore
+/// returns lines in the order they reached it, and a plugin's lines carry the
+/// time the plugin wrote them, so a line can arrive after a newer one.
+const OVERLAP_SECS: i64 = 5;
+
+/// Where `--follow` has read to.
+///
+/// The next request used to ask for lines after the *last* line's time. The
+/// last line is not always the newest (see [`OVERLAP_SECS`]): after an older
+/// one, every newer line already printed came back and was printed again; and
+/// asking after the newest alone would never show a line that arrives late.
+/// So each request reaches back a few seconds behind the newest line seen,
+/// and the lines printed inside that reach are remembered and not repeated.
+struct Cursor {
+    /// The newest time seen: the `--since` given, until a line beats it.
+    newest: Option<DateTime<Utc>>,
+    /// The first request's `since`, which no later request may go behind.
+    floor: Option<DateTime<Utc>>,
+    /// Lines already printed that a later request may return again.
+    printed: HashMap<String, Option<DateTime<Utc>>>,
+}
+
+impl Cursor {
+    fn new(since: Option<DateTime<Utc>>) -> Self {
+        Self {
+            newest: since,
+            floor: since,
+            printed: HashMap::new(),
+        }
+    }
+
+    /// The `since` for the next request: none until a first line or a
+    /// `--since` gives a time.
+    fn since(&self) -> Option<DateTime<Utc>> {
+        let back = self.newest? - Duration::seconds(OVERLAP_SECS);
+        Some(self.floor.map_or(back, |floor| back.max(floor)))
+    }
+
+    /// Whether this line is still to print. Remembers it either way.
+    fn is_new(&mut self, line: &Value) -> bool {
+        let at = line_time(line);
+        if at > self.newest {
+            self.newest = at;
+        }
+        let new = self.printed.insert(line.to_string(), at).is_none();
+        // Forget what no later request can return: it is behind the reach.
+        if let Some(since) = self.since() {
+            self.printed.retain(|_, at| at.is_none_or(|at| at > since));
+        }
+        new
     }
 }
 
@@ -259,6 +316,72 @@ mod tests {
         assert!(parse_since("10µ").is_err());
         assert!(parse_since("99999999999999d").is_err());
         assert!(parse_since("").is_err());
+    }
+
+    fn at(time: &str, message: &str) -> Value {
+        json!({"timestamp": time, "level": "info", "target": "t", "message": message, "fields": {}})
+    }
+
+    /// A plugin's line that reaches homeCore after a newer one is last in the
+    /// answer. Its time was taken as where to read from next, so the newer
+    /// line came back with every request and was printed again each time.
+    #[test]
+    fn following_does_not_repeat_lines_after_one_that_arrived_late() {
+        let mut cursor = Cursor::new(None);
+        let newer = at("2026-11-18T09:00:02Z", "newer");
+        let late = at("2026-11-18T09:00:01Z", "late");
+        assert!(cursor.is_new(&newer));
+        assert!(cursor.is_new(&late));
+        // The next request reaches back from the newest line, not the last.
+        assert_eq!(
+            cursor.since().unwrap().to_rfc3339(),
+            "2026-11-18T08:59:57+00:00"
+        );
+        // …so both come back, and neither prints twice.
+        assert!(!cursor.is_new(&newer));
+        assert!(!cursor.is_new(&late));
+    }
+
+    /// Asking only for lines after the newest would lose one that arrives
+    /// late with an earlier time.
+    #[test]
+    fn following_shows_a_line_that_arrives_late() {
+        let mut cursor = Cursor::new(None);
+        assert!(cursor.is_new(&at("2026-11-18T09:00:10Z", "newest")));
+        let late = at("2026-11-18T09:00:08Z", "late");
+        assert!(line_time(&late).unwrap() > cursor.since().unwrap());
+        assert!(cursor.is_new(&late));
+        assert!(!cursor.is_new(&late));
+    }
+
+    #[test]
+    fn following_never_reads_from_before_the_since_given() {
+        let since = parse_since("2026-11-18T09:00:00Z").unwrap();
+        let mut cursor = Cursor::new(Some(since));
+        assert_eq!(cursor.since(), Some(since));
+        assert!(cursor.is_new(&at("2026-11-18T09:00:01Z", "first")));
+        assert_eq!(cursor.since(), Some(since));
+        assert!(cursor.is_new(&at("2026-11-18T09:01:00Z", "later")));
+        assert_eq!(
+            cursor.since().unwrap().to_rfc3339(),
+            "2026-11-18T09:00:55+00:00"
+        );
+    }
+
+    /// What is remembered stays small: only the lines a later request can
+    /// still return.
+    #[test]
+    fn following_forgets_lines_behind_its_reach() {
+        let mut cursor = Cursor::new(None);
+        for second in 0..60 {
+            let time = format!("2026-11-18T09:00:{second:02}Z");
+            assert!(cursor.is_new(&at(&time, "tick")));
+        }
+        assert!(
+            cursor.printed.len() <= OVERLAP_SECS as usize,
+            "{}",
+            cursor.printed.len()
+        );
     }
 
     #[test]

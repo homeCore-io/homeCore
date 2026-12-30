@@ -516,6 +516,97 @@ pub fn install_from_archive(
     Ok(InstallOutcome { record, reinstall })
 }
 
+/// Remove the version folders of `record`'s plugin other than the one its
+/// binary is in, once that record is saved. The names removed.
+///
+/// Every update installs into `plugins/<id>/<version>/` and nothing took the
+/// last version's folder away, so each plugin kept every build it had ever
+/// run: a binary and its screens per update, for good.
+///
+/// Only folders directly under `plugins/<id>/` are touched, and only when the
+/// record's binary is in one of them: a plugin whose binary lives elsewhere
+/// (declared by hand) has no folder here that is ours to clear. A plugin
+/// still running the old build keeps running it; the file is gone from the
+/// folder, not from the process. A folder that can't be removed is logged
+/// and tried again at the next install.
+pub fn remove_old_versions(ctx: &InstallContext, record: &ManagedRecord) -> Vec<String> {
+    let home = ctx.plugins_dir.join(&record.id);
+    let binary = Path::new(&record.binary);
+    let Some(keep) = binary
+        .parent()
+        .filter(|dir| dir.parent() == Some(home.as_path()))
+        .and_then(|dir| dir.file_name())
+    else {
+        return Vec::new();
+    };
+    let entries = match std::fs::read_dir(&home) {
+        Ok(e) => e,
+        Err(e) => {
+            tracing::warn!(
+                plugin_id = %record.id,
+                path = %home.display(),
+                error = %e,
+                "Could not list {} to remove the versions of {} installed before {} ({e}); they \
+                 stay on disk until its next install",
+                home.display(),
+                record.id,
+                record.version
+            );
+            return Vec::new();
+        }
+    };
+    let mut removed = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::warn!(
+                    plugin_id = %record.id,
+                    path = %home.display(),
+                    error = %e,
+                    "Could not read an entry of {} while removing old versions of {} ({e}); it \
+                     stays on disk until the plugin's next install",
+                    home.display(),
+                    record.id
+                );
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        // A link is not followed: only a real folder here is an old version.
+        if name == keep || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        let shown = name.to_string_lossy().into_owned();
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => {
+                tracing::info!(
+                    plugin_id = %record.id,
+                    path = %path.display(),
+                    "Removed {}, version {shown} of {}: version {} replaced it",
+                    path.display(),
+                    record.id,
+                    record.version
+                );
+                removed.push(shown);
+            }
+            Err(e) => tracing::warn!(
+                plugin_id = %record.id,
+                path = %path.display(),
+                error = %e,
+                "Could not remove {}, version {shown} of {} that version {} replaced ({e}); it \
+                 stays on disk and is tried again at the plugin's next install",
+                path.display(),
+                record.id,
+                record.version
+            ),
+        }
+    }
+    removed.sort();
+    removed
+}
+
 /// One file or folder name: no separator, not `.` or `..`.
 fn plain_name(s: &str) -> bool {
     let mut parts = Path::new(s).components();
@@ -809,6 +900,48 @@ mod tests {
         );
         assert!(!dir.join("ui/old.js").exists());
         assert!(!dir.join(".ui.new").exists());
+    }
+
+    /// Each update installs into a folder named for its version, and the
+    /// folders of the versions before it were never removed: a plugin kept
+    /// every build it had run. They go once the new one is installed; the new
+    /// one, other plugins and a binary kept elsewhere are left alone.
+    #[test]
+    fn the_versions_installed_before_are_removed_and_nothing_else() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = make_fixture(tmp.path());
+        let ctx = ctx(tmp.path());
+        let home = ctx.plugins_dir.join("plugin.demo");
+        for old in ["1.2.1", "1.2.2"] {
+            std::fs::create_dir_all(home.join(old).join("ui")).unwrap();
+            std::fs::write(home.join(old).join("hc-demo"), "old").unwrap();
+        }
+        std::fs::write(home.join("note.txt"), "not a version").unwrap();
+        let other = ctx.plugins_dir.join("plugin.other/0.1.0");
+        std::fs::create_dir_all(&other).unwrap();
+
+        let out =
+            install_from_archive(&archive, &ctx, &InstallOrigin::local(), &admit_any).unwrap();
+        assert_eq!(
+            remove_old_versions(&ctx, &out.record),
+            vec!["1.2.1", "1.2.2"]
+        );
+        assert!(home.join("1.2.3/hc-demo").is_file(), "the new one stays");
+        assert!(!home.join("1.2.1").exists());
+        assert!(!home.join("1.2.2").exists());
+        assert!(home.join("note.txt").is_file());
+        assert!(other.is_dir(), "another plugin's folder is not this one's");
+        assert!(remove_old_versions(&ctx, &out.record).is_empty());
+
+        // A binary that isn't in a version folder here: nothing is ours to clear.
+        let mut elsewhere = out.record.clone();
+        elsewhere.binary = tmp
+            .path()
+            .join("bin/hc-demo")
+            .to_string_lossy()
+            .into_owned();
+        assert!(remove_old_versions(&ctx, &elsewhere).is_empty());
+        assert!(home.join("1.2.3/hc-demo").is_file());
     }
 
     #[test]

@@ -26,13 +26,26 @@ use hc_types::event::Event;
 use hc_types::DeviceSchema;
 use serde::Serialize;
 use serde_json::{json, Map, Value as JsonValue};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
+use uuid::Uuid;
 
 /// Held while a room is switched, so two Room offs at once cannot both decide
-/// what to save from the same reading.
-static SWITCHING: Mutex<()> = Mutex::const_new(());
+/// what to save from the same reading. It holds when each room's lights were
+/// last saved by a Room off not yet followed by a Room on (see [`SETTLING`]).
+static SWITCHING: Mutex<BTreeMap<Uuid, Instant>> = Mutex::const_new(BTreeMap::new());
+
+/// How long after a Room off that saved the lights another Room off of the
+/// same room keeps that saving rather than making its own.
+///
+/// Lights report off one by one, over a second or several. A second Room off
+/// in that time (a double press, a rule and a person together) read a room
+/// with some lights off already and the rest still on, saved that over the
+/// first saving, and Room on then brought back only the lights that had been
+/// slowest to go off.
+const SETTLING: Duration = Duration::from_secs(10);
 
 /// One command, in the order it was sent.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -433,7 +446,8 @@ where
     F: FnMut(String, JsonValue) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
-    let _held = SWITCHING.lock().await;
+    let mut saved_off = SWITCHING.lock().await;
+    saved_off.retain(|_, at| at.elapsed() < SETTLING);
     let devices = store.list_devices().await?;
     let schemas: HashMap<String, DeviceSchema> =
         store.list_device_schemas().await?.into_iter().collect();
@@ -457,11 +471,28 @@ where
         outcome.covered_by_scenes = plan.covered_by_scenes;
         outcome.snapshot_used = plan.snapshot_used;
         outcome.commands = plan.commands;
+        // The saving has been used: the next Room off saves afresh.
+        saved_off.remove(&room.id);
     } else {
         let plan = plan_off(room, &devices, &schemas, Utc::now());
-        if let Some(snapshot) = &plan.save {
-            store.room_lights_put(snapshot).await?;
-            outcome.snapshot_saved = true;
+        match &plan.save {
+            // The room is still going off from the Room off that saved it a
+            // moment ago: what is on now is only what hasn't reported yet.
+            Some(_) if saved_off.contains_key(&room.id) => {
+                tracing::debug!(
+                    room_id = %room.id,
+                    "Room off for {:?} again within {} s of the last one: keeping the lights \
+                     saved then, since some are still going off",
+                    room.name,
+                    SETTLING.as_secs()
+                );
+            }
+            Some(snapshot) => {
+                store.room_lights_put(snapshot).await?;
+                outcome.snapshot_saved = true;
+                saved_off.insert(room.id, Instant::now());
+            }
+            None => {}
         }
         outcome.lights = plan.commands.iter().map(|c| c.device_id.clone()).collect();
         outcome.commands = plan.commands;
@@ -865,6 +896,65 @@ mod tests {
         let lights: Vec<&str> = both.lights.iter().map(|l| l.device_id.as_str()).collect();
         assert_eq!(lights, vec!["b", "a"]);
         assert_eq!(both.scenes, vec!["s2", "s1"]);
+    }
+
+    /// A second Room off while the lights were still reporting off (one off
+    /// already, one not yet) saved that half-off room over the first saving,
+    /// and Room on brought back only the slower light. The first saving is
+    /// kept; after a Room on, Room off saves afresh.
+    #[tokio::test]
+    async fn a_second_room_off_while_the_lights_go_off_keeps_the_first_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            dir.path().join("state.redb").to_str().unwrap(),
+            dir.path().join("history.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let r = room();
+        store.upsert_area(&r).await.unwrap();
+        for id in ["a", "b"] {
+            store
+                .upsert_device(&light(id, "den", json!({ "on": true })))
+                .await
+                .unwrap();
+        }
+        let origin = || Origin {
+            source: "api".into(),
+            correlation_id: None,
+        };
+        let send = |_: String, _: JsonValue| async { Ok(()) };
+
+        let off = switch(&store, None, &r, false, origin(), send)
+            .await
+            .unwrap();
+        assert!(off.snapshot_saved);
+        let first = store.room_lights_get(r.id).await.unwrap().unwrap();
+
+        // "a" has reported off; "b" hasn't yet.
+        store
+            .upsert_device(&light("a", "den", json!({ "on": false })))
+            .await
+            .unwrap();
+        let again = switch(&store, None, &r, false, origin(), send)
+            .await
+            .unwrap();
+        assert!(!again.snapshot_saved);
+        assert_eq!(again.lights, vec!["a", "b"], "both are still sent off");
+        assert_eq!(
+            store.room_lights_get(r.id).await.unwrap(),
+            Some(first),
+            "the half-off room was saved over the first saving"
+        );
+
+        // Room on uses the saving; a Room off after it saves what is on then.
+        switch(&store, None, &r, true, origin(), send)
+            .await
+            .unwrap();
+        let later = switch(&store, None, &r, false, origin(), send)
+            .await
+            .unwrap();
+        assert!(later.snapshot_saved);
     }
 
     /// The whole round, through the store: Room off saves and turns off; a

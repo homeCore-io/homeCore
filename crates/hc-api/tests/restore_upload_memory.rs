@@ -32,6 +32,7 @@ fn paths(dir: &Path) -> BackupPaths {
         rules_dir: dir.join("rules"),
         plugin_configs: Vec::new(),
         plugins_store: None,
+        profiles_dir: None,
         calendars_dir: None,
         kept: None,
     }

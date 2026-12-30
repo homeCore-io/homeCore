@@ -10,11 +10,19 @@
 //! - `config/mode_definitions.json` — criteria-mode definitions (if present)
 //! - `config/glue.toml`     — virtual devices (if present)
 //! - `rules/*.ron`          — all rule files (if present)
-//! - `plugins/<plugin_id>/config.toml` — each registered plugin's config
-//!   file (if present). Plugin IDs are used as the archive key so a
-//!   backup taken on host A can restore correctly to host B even when
-//!   the absolute config paths differ — destinations on restore come
-//!   from the *running host's* `[[plugins]]` table.
+//! - `rules/groups.json`    — the automation groups (if present)
+//! - `config/plugins/*.toml` — every file in the central plugin config
+//!   folder, read when the backup is made: each plugin's settings (installed
+//!   from the registry, placed on a runtime or listed in homecore.toml) and
+//!   `managed.toml`, the list of installed plugins.
+//! - `plugins/<plugin_id>/config.toml` — the config of a plugin listed in
+//!   homecore.toml that still keeps it outside the central folder. Plugin
+//!   IDs are used as the archive key so a backup taken on host A can restore
+//!   correctly to host B even when the absolute config paths differ —
+//!   destinations on restore come from the *running host's* `[[plugins]]`
+//!   table. (Older backups hold every plugin's config this way.)
+//! - `config/profiles/*.toml` — the ecosystem profiles and their device
+//!   logins (if present)
 //! - `calendars/*` — the calendars rules check (`.ics` and their `.meta.json`)
 //!
 //! Not included: the audit log (`audit.db`), which records what happened to
@@ -36,7 +44,10 @@
 //!   databases are open, and writing over them under a running homeCore could
 //!   leave a house half one and half the other. homeCore puts the backup in
 //!   place at its next start, before it opens anything ([`apply_pending`]),
-//!   so restart it (`POST /system/restart`) to finish.
+//!   so restart it (`POST /system/restart`) to finish. Every file is written
+//!   beside its place first and moved in only once all of them are, so a
+//!   restore that fails leaves the house as it was; the archive is then set
+//!   aside as `restore-failed.zip`.
 //!
 //! ```sh
 //! curl -X POST --data-binary @backup.zip \
@@ -80,16 +91,21 @@ pub struct BackupPaths {
     /// homecore.toml somewhere else, and these stay where they were.
     pub config_dir: PathBuf,
     pub rules_dir: PathBuf,
-    /// One entry per registered plugin. On backup, each entry's file is
-    /// archived under `plugins/<id>/config.toml`; on restore, the
-    /// destination path is looked up by `id` against this same table —
-    /// so cross-host restores work even when the absolute paths differ.
+    /// One entry per plugin listed in homecore.toml. On backup, an entry
+    /// with no file in the central folder is archived under
+    /// `plugins/<id>/config.toml`; on restore, the destination path is looked
+    /// up by `id` against this same table — so cross-host restores work even
+    /// when the absolute paths differ.
     pub plugin_configs: Vec<PluginConfigEntry>,
-    /// The central plugin config folder (`config/plugins`). A plugin in the
-    /// backup that isn't in `plugin_configs`, one installed from the registry
-    /// or any plugin on a fresh host, is restored here: it is where an
-    /// installed plugin reads its settings from first.
+    /// The central plugin config folder (`config/plugins`). A backup carries
+    /// every `*.toml` in it as it is when the backup is made, `managed.toml`
+    /// included. A plugin in the backup that isn't in `plugin_configs`, one
+    /// installed from the registry or any plugin on a fresh host, is restored
+    /// here: it is where an installed plugin reads its settings from first.
     pub plugins_store: Option<crate::PluginConfigStore>,
+    /// The ecosystem profiles folder (`config/profiles`), whose `*.toml` a
+    /// backup carries: the profiles and the device logins made for them.
+    pub profiles_dir: Option<PathBuf>,
     /// Where the calendars live, if anywhere.
     pub calendars_dir: Option<PathBuf>,
     /// Backups homeCore makes by itself (`[backup]`), and where it keeps them.
@@ -430,6 +446,9 @@ pub const PENDING: &str = "restore-pending.zip";
 /// What a staged restore becomes once applied — kept, one deep, so the last
 /// restore can be looked at afterwards.
 pub const APPLIED: &str = "restore-applied.zip";
+/// What a staged restore becomes when it could not be applied — kept, one
+/// deep, under a name that says so. It is not tried again by itself.
+pub const FAILED: &str = "restore-failed.zip";
 
 /// A single plugin's config file location, threaded into `BackupPaths`.
 #[derive(Clone)]
@@ -585,8 +604,11 @@ fn build_zip_to<W: Write + Seek>(paths: &BackupPaths, out: W) -> anyhow::Result<
             .filter_map(|e| e.ok())
             .map(|e| e.path())
             .filter(|p| {
+                // The groups live beside the rules they bundle. A backup used
+                // to leave them out, so a restored house had none.
                 p.extension()
                     .is_some_and(|ext| ext == "ron" || ext == "toml")
+                    || p.file_name().is_some_and(|n| n == GROUPS_FILE)
             })
             .collect();
         rule_files.sort();
@@ -599,11 +621,35 @@ fn build_zip_to<W: Write + Seek>(paths: &BackupPaths, out: W) -> anyhow::Result<
     }
 
     // ── Plugin configs ─────────────────────────────────────────────────────
+    // The central folder is read now, not from a list made at start: that
+    // list missed every plugin installed since, every plugin placed on a
+    // runtime, and `managed.toml` (which plugins are installed at all).
+    if let Some(store) = &paths.plugins_store {
+        for (path, name) in toml_files(store.dir())? {
+            add_file_opt(&mut zip, &path, &format!("{CENTRAL_PLUGINS}{name}"), opts)?;
+        }
+    }
+    // A plugin listed in homecore.toml that still keeps its config elsewhere.
     // Optional per entry — a freshly-added plugin may not have written its
     // config file yet, in which case add_file_opt skips silently.
     for plugin in &paths.plugin_configs {
+        if paths
+            .plugins_store
+            .as_ref()
+            .is_some_and(|s| s.exists(&plugin.id))
+        {
+            // Carried above; the central file is the one the plugin reads.
+            continue;
+        }
         let archive_name = format!("plugins/{}/config.toml", plugin.id);
         add_file_opt(&mut zip, &plugin.path, &archive_name, opts)?;
+    }
+
+    // ── Ecosystem profiles and their device logins ─────────────────────────
+    if let Some(dir) = &paths.profiles_dir {
+        for (path, name) in toml_files(dir)? {
+            add_file_opt(&mut zip, &path, &format!("{PROFILES}{name}"), opts)?;
+        }
     }
 
     // ── Calendars ──────────────────────────────────────────────────────────
@@ -628,6 +674,140 @@ fn build_zip_to<W: Write + Seek>(paths: &BackupPaths, out: W) -> anyhow::Result<
 /// `config/<name>`.
 const CONFIG_DIR_FILES: [&str; 3] = ["modes.toml", "mode_definitions.json", "glue.toml"];
 
+/// The automation groups' file in the rules folder
+/// ([`crate::group_store::groups_path`]).
+const GROUPS_FILE: &str = "groups.json";
+/// Archive folder of the central plugin config folder's files.
+const CENTRAL_PLUGINS: &str = "config/plugins/";
+/// Archive folder of the profiles folder's files.
+const PROFILES: &str = "config/profiles/";
+
+/// Whether `name` is a file a backup carries from a folder of TOML files: a
+/// plain `*.toml` name, not hidden (a write in progress is a dot file).
+fn toml_name_ok(name: &str) -> bool {
+    name.ends_with(".toml")
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// The `*.toml` files in `dir` as (path, file name), sorted. A folder that
+/// isn't there has none; one that can't be listed fails the backup, which
+/// would otherwise be made without them and look complete.
+fn toml_files(dir: &Path) -> anyhow::Result<Vec<(PathBuf, String)>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => anyhow::bail!("failed to list {}: {e}", dir.display()),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| anyhow::anyhow!("failed to list {}: {e}", dir.display()))?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let path = entry.path();
+        if toml_name_ok(&name) && path.is_file() {
+            out.push((path, name));
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Where a history snapshot is written while a backup copies it in: beside
+/// the database, under a name of this backup's own. Removed when dropped,
+/// however the backup ends.
+///
+/// Every backup used to share one name. Two at once (a scheduled one and a
+/// download, say) removed each other's snapshot: one archive got a
+/// half-written history or fell back to the raw file, and the other's
+/// snapshot could be left behind.
+struct SnapshotFile(PathBuf);
+
+impl SnapshotFile {
+    fn beside(history: &Path) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut name = snapshot_prefix(history);
+        name.push(format!("{}-{n}", std::process::id()));
+        Self(history.with_file_name(name))
+    }
+}
+
+impl Drop for SnapshotFile {
+    fn drop(&mut self) {
+        match std::fs::remove_file(&self.0) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!(
+                path = %self.0.display(),
+                error = %e,
+                "Could not remove {}, the history snapshot of a finished backup ({e}); remove it by hand to free the space",
+                self.0.display()
+            ),
+        }
+    }
+}
+
+/// What every snapshot of `history` is named, before its owner's process id
+/// and number: `history.db.backup-snapshot-`.
+fn snapshot_prefix(history: &Path) -> std::ffi::OsString {
+    let mut name = history
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| "history.db".into());
+    name.push(".backup-snapshot-");
+    name
+}
+
+/// Remove snapshots another homeCore process left beside `history`: one that
+/// was killed mid-backup can't have cleaned up, and each is as large as the
+/// history. This process's own are in use or already removed.
+fn remove_stale_snapshots(history: &Path) {
+    let Some(dir) = history.parent() else {
+        return;
+    };
+    let prefix = snapshot_prefix(history).to_string_lossy().into_owned();
+    let ours = format!("{}-", std::process::id());
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) => {
+            warn!(
+                path = %dir.display(),
+                error = %e,
+                "Could not list {} to look for history snapshots left by an earlier backup ({e}); the backup goes on, and any left there stay until the next one",
+                dir.display()
+            );
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(owner) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if owner.starts_with(&ours) {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => info!(
+                path = %entry.path().display(),
+                "Removed {}, a history snapshot left behind by a backup that never finished",
+                entry.path().display()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!(
+                path = %entry.path().display(),
+                error = %e,
+                "Could not remove {}, a history snapshot left behind by a backup that never finished ({e}); remove it by hand to free the space",
+                entry.path().display()
+            ),
+        }
+    }
+}
+
 /// The history database, as a consistent, compacted snapshot: the file
 /// itself can be mostly empty space and is missing what is still in its WAL.
 /// A file that won't snapshot — not SQLite, say — is copied as it is.
@@ -636,10 +816,11 @@ fn add_history<W: Write + Seek>(
     path: &Path,
     opts: SimpleFileOptions,
 ) -> anyhow::Result<()> {
-    let snap = path.with_extension("db.backup-snapshot");
-    let taken = hc_state::history::snapshot(path, &snap);
-    let result = match &taken {
-        Ok(()) => add_file(zip, &snap, "history.db", opts),
+    remove_stale_snapshots(path);
+    let snap = SnapshotFile::beside(path);
+    let taken = hc_state::history::snapshot(path, &snap.0);
+    match &taken {
+        Ok(()) => add_file(zip, &snap.0, "history.db", opts),
         Err(e) => {
             warn!(
                 error = %format!("{e:#}"),
@@ -649,9 +830,7 @@ fn add_history<W: Write + Seek>(
             );
             add_file(zip, path, "history.db", opts)
         }
-    };
-    let _ = std::fs::remove_file(&snap);
-    result
+    }
 }
 
 fn add_file<W: Write + Seek>(
@@ -1105,10 +1284,23 @@ fn destination(paths: &BackupPaths, name: &Path) -> Option<PathBuf> {
             let dir = paths.calendars_dir.as_ref()?;
             name.file_name().map(|n| dir.join(n))
         }
+        // A file of the central plugin config folder, `managed.toml` included,
+        // goes back there under its own name.
+        _ if name_str.starts_with(CENTRAL_PLUGINS) => {
+            let file = name_str.strip_prefix(CENTRAL_PLUGINS)?;
+            let store = paths.plugins_store.as_ref()?;
+            toml_name_ok(file).then(|| store.dir().join(file))
+        }
+        _ if name_str.starts_with(PROFILES) => {
+            let file = name_str.strip_prefix(PROFILES)?;
+            let dir = paths.profiles_dir.as_ref()?;
+            toml_name_ok(file).then(|| dir.join(file))
+        }
         // Archive shape: "plugins/<plugin_id>/config.toml". The destination
         // comes from the running host's plugin table (ids match across hosts,
         // paths don't), else the central folder. Only `plugin.*` ids go to the
-        // central folder, so an entry can't land on its managed.toml.
+        // central folder, so an entry of this shape can't land on its
+        // managed.toml.
         _ if name_str.starts_with("plugins/") => {
             let id = name_str
                 .strip_prefix("plugins/")
@@ -1228,7 +1420,9 @@ fn stage_file(paths: &BackupPaths, src: &Path) -> anyhow::Result<()> {
 
 /// At start, before anything is opened: put a staged restore in place.
 /// Returns what it did, or `None` when nothing was staged. The staged archive
-/// is kept as `restore-applied.zip`, so it isn't applied twice.
+/// is kept as `restore-applied.zip`, so it isn't applied twice — or, when it
+/// could not be applied, as `restore-failed.zip`: not tried again either (a
+/// start must never loop on a bad archive), but not named as if it had worked.
 pub fn apply_pending(paths: &BackupPaths) -> Option<anyhow::Result<serde_json::Value>> {
     let pending = paths.pending();
     let file = match std::fs::File::open(&pending) {
@@ -1244,16 +1438,25 @@ pub fn apply_pending(paths: &BackupPaths) -> Option<anyhow::Result<serde_json::V
     });
     drop(reader);
     // Applied or not, it mustn't be tried again on every start.
-    let applied = pending.with_file_name(APPLIED);
-    if let Err(e) = std::fs::rename(&pending, &applied) {
+    let aside = pending.with_file_name(if result.is_ok() { APPLIED } else { FAILED });
+    if let Err(e) = std::fs::rename(&pending, &aside) {
         warn!(
             error = %e,
-            "Could not rename the staged restore {} to {} after using it ({e}); removed it \
+            "Could not rename the staged restore {} to {} after using it ({e}); removing it \
              instead so it is not applied again at the next start",
             pending.display(),
-            applied.display()
+            aside.display()
         );
-        let _ = std::fs::remove_file(&pending);
+        if let Err(e) = std::fs::remove_file(&pending) {
+            // Logging may not be up this early in a start: say it there too.
+            let msg = format!(
+                "Could not remove the staged restore {} either ({e}); homeCore will try to apply \
+                 it again at its next start. Remove it by hand",
+                pending.display()
+            );
+            eprintln!("Warning: {msg}");
+            warn!(error = %e, "{msg}");
+        }
     }
     Some(result)
 }
@@ -1263,7 +1466,69 @@ fn extract_restore(paths: &BackupPaths, zip_bytes: &[u8]) -> anyhow::Result<serd
     extract_restore_from(paths, Cursor::new(zip_bytes))
 }
 
+/// One archive entry written out beside its place, waiting to be moved in.
+struct StagedEntry {
+    name: String,
+    tmp: PathBuf,
+    dest: PathBuf,
+}
+
+/// Remove the temporaries of a restore that is not going ahead.
+fn remove_staged(entries: &[StagedEntry]) {
+    for entry in entries {
+        match std::fs::remove_file(&entry.tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                let msg = format!(
+                    "Could not remove {}, a temporary file of a restore that failed ({e}); \
+                     remove it by hand to free the space",
+                    entry.tmp.display()
+                );
+                // Logging may not be up this early in a start: say it there too.
+                eprintln!("Warning: {msg}");
+                warn!(path = %entry.tmp.display(), error = %e, "{msg}");
+            }
+        }
+    }
+}
+
+/// Write one archive entry to a temporary beside `dest`, streamed and synced.
+fn write_staged<R: Read>(file: &mut R, name: &str, tmp: &Path, dest: &Path) -> anyhow::Result<()> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| anyhow::anyhow!("failed to create {}: {e}", parent.display()))?;
+    }
+    let failed = |e: std::io::Error| anyhow::anyhow!("failed to write {}: {e}", tmp.display());
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    let existing = std::fs::metadata(dest).ok();
+    // Config files carry secrets (a plugin's broker password, a cloud
+    // account's, the device logins): a new one is the owner's only, as it is
+    // when homeCore writes it. A restore used to create them readable by all.
+    #[cfg(unix)]
+    if existing.is_none() && (name.starts_with("config/") || name.starts_with("plugins/")) {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut out = opts.open(tmp).map_err(failed)?;
+    // One that exists keeps the permissions it was given.
+    if let Some(meta) = existing {
+        out.set_permissions(meta.permissions()).map_err(failed)?;
+    }
+    std::io::copy(file, &mut out).map_err(failed)?;
+    out.sync_all().map_err(failed)?;
+    Ok(())
+}
+
 /// Copy a backup's files to their places on this host, each streamed.
+///
+/// All or nothing, as far as a filesystem allows: every entry is first
+/// written to a temporary beside its place, and only when all of them are on
+/// disk is each renamed in. It used to write each file straight over the live
+/// one, in archive order, so a failure midway (a full disk, a folder that
+/// can't be written) left the new state database beside the old rules and
+/// config, with the history cut short.
 fn extract_restore_from<R: Read + Seek>(
     paths: &BackupPaths,
     reader: R,
@@ -1271,49 +1536,111 @@ fn extract_restore_from<R: Read + Seek>(
     let mut archive =
         zip::ZipArchive::new(reader).map_err(|e| anyhow::anyhow!("invalid ZIP archive: {e}"))?;
 
-    let mut restored = Vec::new();
+    let mut staged: Vec<StagedEntry> = Vec::new();
     let mut skipped = Vec::new();
 
-    for i in 0..archive.len() {
-        let mut file = archive.by_index(i)?;
-        let Some(name) = file.enclosed_name().map(|p| p.to_path_buf()) else {
-            skipped.push(format!("unsafe path at index {i}"));
-            continue;
-        };
-        let name_str = name.display().to_string();
-        let Some(dest) = destination(paths, &name) else {
-            skipped.push(name_str);
-            continue;
-        };
-
-        if let Some(parent) = dest.parent() {
-            let _ = std::fs::create_dir_all(parent);
+    // ── Write everything beside its place ──────────────────────────────────
+    let written = (|| -> anyhow::Result<()> {
+        for i in 0..archive.len() {
+            let mut file = archive.by_index(i)?;
+            let Some(name) = file.enclosed_name().map(|p| p.to_path_buf()) else {
+                skipped.push(format!("unsafe path at index {i}"));
+                continue;
+            };
+            let name_str = name.display().to_string();
+            let Some(dest) = destination(paths, &name) else {
+                skipped.push(name_str);
+                continue;
+            };
+            let Some(file_name) = dest.file_name() else {
+                anyhow::bail!("{} is not a file's path", dest.display());
+            };
+            // Numbered, so two entries bound for one place don't share one.
+            let mut tmp_name = std::ffi::OsString::from(".");
+            tmp_name.push(file_name);
+            tmp_name.push(format!(".restore-{i}.tmp"));
+            let tmp = dest.with_file_name(tmp_name);
+            // Listed before it is written, so a half-written one is removed.
+            staged.push(StagedEntry {
+                name: name_str,
+                tmp,
+                dest,
+            });
+            let entry = &staged[staged.len() - 1];
+            write_staged(&mut file, &entry.name, &entry.tmp, &entry.dest)?;
         }
-        let mut out = std::fs::File::create(&dest)
-            .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", dest.display()))?;
-        std::io::copy(&mut file, &mut out)
-            .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", dest.display()))?;
-        out.sync_all()
-            .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", dest.display()))?;
-        if name_str == "history.db" {
-            // A WAL left by the database being replaced belongs to it, not to
-            // this one: SQLite would replay it over the restored file.
-            for suffix in ["-wal", "-shm"] {
-                let mut side = dest.clone().into_os_string();
-                side.push(suffix);
-                let _ = std::fs::remove_file(side);
-            }
-        }
-
-        info!(
-            file = %name_str,
-            dest = %dest.display(),
-            "Restored {name_str} from the staged backup to {}",
-            dest.display()
-        );
-        restored.push(name_str);
+        Ok(())
+    })();
+    if let Err(e) = written {
+        remove_staged(&staged);
+        return Err(anyhow::anyhow!(
+            "{e:#}. The restore was stopped before anything was put in place: every file is as \
+             it was"
+        ));
     }
 
+    // ── Move everything in ─────────────────────────────────────────────────
+    for (n, entry) in staged.iter().enumerate() {
+        let moved = (|| -> anyhow::Result<()> {
+            if entry.name == "history.db" {
+                // A WAL left by the database being replaced belongs to it, not
+                // to this one: SQLite would replay it over the restored file.
+                // Removed first, so there is never a new database beside an
+                // old WAL.
+                for suffix in ["-wal", "-shm"] {
+                    let mut side = entry.dest.clone().into_os_string();
+                    side.push(suffix);
+                    match std::fs::remove_file(&side) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => anyhow::bail!(
+                            "failed to remove {}, left by the history being replaced: {e}",
+                            PathBuf::from(&side).display()
+                        ),
+                    }
+                }
+            }
+            std::fs::rename(&entry.tmp, &entry.dest).map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to move {} into place at {}: {e}",
+                    entry.name,
+                    entry.dest.display()
+                )
+            })
+        })();
+        if let Err(e) = moved {
+            remove_staged(&staged[n..]);
+            let names = |part: &[StagedEntry]| {
+                part.iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            return Err(if n == 0 {
+                anyhow::anyhow!(
+                    "{e:#}. The restore was stopped before anything was put in place: every \
+                     file is as it was"
+                )
+            } else {
+                anyhow::anyhow!(
+                    "{e:#}. The restore stopped partway: already put in place: {}; not \
+                     restored: {}. The house is part old and part restored, so fix the cause \
+                     and restore the backup again",
+                    names(&staged[..n]),
+                    names(&staged[n..])
+                )
+            });
+        }
+        info!(
+            file = %entry.name,
+            dest = %entry.dest.display(),
+            "Restored {} from the staged backup to {}",
+            entry.name,
+            entry.dest.display()
+        );
+    }
+
+    let restored: Vec<&str> = staged.iter().map(|s| s.name.as_str()).collect();
     Ok(json!({
         "restored": restored,
         "skipped": skipped,
@@ -1351,9 +1678,242 @@ mod tests {
             rules_dir,
             plugin_configs,
             plugins_store: None,
+            profiles_dir: Some(dir.join("config/profiles")),
             calendars_dir: Some(dir.join("config/calendars")),
             kept: None,
         }
+    }
+
+    /// Every file under `dir`, by path relative to it, sorted.
+    fn files_under(dir: &Path) -> Vec<String> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+            for e in fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(root, &p, out);
+                } else {
+                    out.push(p.strip_prefix(root).unwrap().display().to_string());
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, dir, &mut out);
+        out.sort();
+        out
+    }
+
+    /// A restore wrote each file straight over the live one, in archive
+    /// order: when one could not be written, the state database was already
+    /// the backup's while the rules and config were still the house's, and
+    /// the archive was renamed `restore-applied.zip` as if it had worked.
+    /// Now nothing live changes unless every file was written, and the
+    /// archive is set aside under a name that says it failed.
+    #[test]
+    fn a_restore_that_cannot_write_one_file_changes_none_and_says_it_failed() {
+        let src = tempdir().unwrap();
+        let src_paths = make_paths(src.path(), vec![]);
+        fs::write(src.path().join("rules/porch.ron"), b"(name: \"porch\")").unwrap();
+        fs::write(src.path().join("config/glue.toml"), b"# backup's glue\n").unwrap();
+        let bytes = build_zip(&src_paths).unwrap();
+
+        let dst = tempdir().unwrap();
+        let mut paths = make_paths(dst.path(), vec![]);
+        fs::write(&paths.state_db_path, b"live-redb").unwrap();
+        fs::write(&paths.history_db_path, b"live-history").unwrap();
+        fs::write(dst.path().join("config/glue.toml"), b"# live glue\n").unwrap();
+        // The rules folder's parent is a file: nothing can be written there.
+        fs::write(dst.path().join("blocked"), b"a file").unwrap();
+        paths.rules_dir = dst.path().join("blocked/rules");
+        let before = files_under(dst.path());
+
+        let err = extract_restore(&paths, &bytes).unwrap_err().to_string();
+        assert!(err.contains("every file is as it was"), "{err}");
+        assert_eq!(fs::read(&paths.state_db_path).unwrap(), b"live-redb");
+        assert_eq!(fs::read(&paths.history_db_path).unwrap(), b"live-history");
+        assert_eq!(
+            fs::read(dst.path().join("config/glue.toml")).unwrap(),
+            b"# live glue\n"
+        );
+        assert_eq!(files_under(dst.path()), before, "no temporaries left");
+
+        // Staged, it is tried once and set aside as failed, not as applied.
+        fs::write(paths.pending(), &bytes).unwrap();
+        assert!(apply_pending(&paths).expect("staged").is_err());
+        assert!(!paths.pending().exists());
+        assert!(dst.path().join(FAILED).exists());
+        assert!(!dst.path().join(APPLIED).exists());
+        assert_eq!(fs::read(&paths.state_db_path).unwrap(), b"live-redb");
+        assert!(apply_pending(&paths).is_none(), "not tried again");
+    }
+
+    /// A backup took its plugin configs from a list made when homeCore
+    /// started, so it missed every plugin installed since and every plugin on
+    /// a runtime, and it never held `managed.toml` (which plugins are
+    /// installed), the automation groups or the profiles folder. A house
+    /// restored from it had lost them.
+    #[test]
+    fn a_backup_carries_the_plugin_folder_as_it_is_now_the_groups_and_the_profiles() {
+        let src = tempdir().unwrap();
+        let mut src_paths = make_paths(src.path(), vec![]);
+        let store = crate::PluginConfigStore::new(src.path().join("config/plugins"));
+        src_paths.plugins_store = Some(store.clone());
+        // Listed at start with a config of its own, moved to the central
+        // folder since: carried once, from there.
+        let legacy = write_plugin_config(src.path(), "plugin.hue", "# legacy hue\n");
+        src_paths.plugin_configs = vec![
+            legacy,
+            write_plugin_config(src.path(), "plugin.yolink", "# legacy yolink\n"),
+        ];
+        // Everything below appears after the paths were built.
+        store.write("plugin.hue", "# central hue\n").unwrap();
+        store.write("plugin.zigbee", "# installed later\n").unwrap();
+        fs::write(store.dir().join("managed.toml"), b"# managed\n").unwrap();
+        fs::write(store.dir().join(".plugin.x.toml"), b"half written").unwrap();
+        fs::write(src.path().join("rules/groups.json"), b"[]").unwrap();
+        fs::create_dir_all(src.path().join("config/profiles")).unwrap();
+        fs::write(src.path().join("config/profiles/tasmota.toml"), b"# p\n").unwrap();
+        fs::write(src.path().join("config/profiles/logins.toml"), b"# l\n").unwrap();
+        fs::write(src.path().join("config/profiles/notes.txt"), b"no").unwrap();
+        let bytes = build_zip(&src_paths).unwrap();
+
+        let dst = tempdir().unwrap();
+        let mut paths = make_paths(dst.path(), vec![]);
+        let dst_store = crate::PluginConfigStore::new(dst.path().join("config/plugins"));
+        paths.plugins_store = Some(dst_store.clone());
+        let plan = plan_restore(&paths, &bytes).unwrap();
+        for name in [
+            "config/plugins/plugin.hue.toml",
+            "config/plugins/plugin.zigbee.toml",
+            "config/plugins/managed.toml",
+            "plugins/plugin.yolink/config.toml",
+            "rules/groups.json",
+            "config/profiles/tasmota.toml",
+            "config/profiles/logins.toml",
+        ] {
+            assert!(
+                plan.restored.contains(&name.to_string()),
+                "{name}: {plan:?}"
+            );
+        }
+        let all: Vec<&String> = plan.restored.iter().chain(&plan.skipped).collect();
+        assert!(
+            !all.iter().any(|n| n.contains("plugin.hue/")
+                || n.contains(".plugin.x")
+                || n.contains("notes.txt")),
+            "{all:?}"
+        );
+
+        extract_restore(&paths, &bytes).unwrap();
+        assert_eq!(dst_store.read("plugin.hue").unwrap(), "# central hue\n");
+        assert_eq!(
+            dst_store.read("plugin.zigbee").unwrap(),
+            "# installed later\n"
+        );
+        assert_eq!(
+            dst_store.read("plugin.yolink").unwrap(),
+            "# legacy yolink\n"
+        );
+        assert_eq!(
+            fs::read(dst_store.dir().join("managed.toml")).unwrap(),
+            b"# managed\n"
+        );
+        assert_eq!(
+            fs::read(dst.path().join("rules/groups.json")).unwrap(),
+            b"[]"
+        );
+        assert_eq!(
+            fs::read(dst.path().join("config/profiles/logins.toml")).unwrap(),
+            b"# l\n"
+        );
+        assert!(
+            !files_under(dst.path())
+                .iter()
+                .any(|f| f.contains(".restore-")),
+            "no temporaries left"
+        );
+
+        // A name that would leave the folder, or isn't a TOML file, is skipped.
+        for bad in [
+            "config/plugins/a/b.toml",
+            "config/plugins/x.sh",
+            "config/profiles/.h.toml",
+        ] {
+            assert!(destination(&paths, Path::new(bad)).is_none(), "{bad}");
+        }
+    }
+
+    /// A restore created plugin configs readable by everyone on the host;
+    /// they hold the plugin's broker password and its cloud account's. A new
+    /// one is the owner's only, and one that exists keeps what it was given.
+    #[cfg(unix)]
+    #[test]
+    fn a_restored_config_is_the_owners_only_and_an_existing_one_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let src = tempdir().unwrap();
+        let mut src_paths = make_paths(src.path(), vec![]);
+        let store = crate::PluginConfigStore::new(src.path().join("config/plugins"));
+        src_paths.plugins_store = Some(store.clone());
+        store
+            .write("plugin.hue", "[homecore]\npassword = \"s\"\n")
+            .unwrap();
+        fs::write(src.path().join("config/glue.toml"), b"# glue\n").unwrap();
+        let bytes = build_zip(&src_paths).unwrap();
+
+        let dst = tempdir().unwrap();
+        let mut paths = make_paths(dst.path(), vec![]);
+        let dst_store = crate::PluginConfigStore::new(dst.path().join("config/plugins"));
+        paths.plugins_store = Some(dst_store.clone());
+        let glue = dst.path().join("config/glue.toml");
+        fs::write(&glue, b"# old\n").unwrap();
+        fs::set_permissions(&glue, fs::Permissions::from_mode(0o640)).unwrap();
+        extract_restore(&paths, &bytes).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dst_store.path_for("plugin.hue")), 0o600);
+        assert_eq!(mode(&glue), 0o640);
+        assert_eq!(fs::read(&glue).unwrap(), b"# glue\n");
+    }
+
+    /// Every backup snapshotted the history to the same file. Two at once
+    /// removed each other's: one archive got a half-written history or fell
+    /// back to the raw file. Each has its own now, gone when the backup is,
+    /// and one left by a homeCore that was killed mid-backup is cleared.
+    #[test]
+    fn each_backup_snapshots_the_history_to_a_file_of_its_own_and_leaves_none() {
+        let dir = tempdir().unwrap();
+        let paths = make_paths(dir.path(), Vec::new());
+        fs::remove_file(&paths.history_db_path).unwrap();
+        let history =
+            hc_state::history::HistoryStore::open(paths.history_db_path.to_str().unwrap()).unwrap();
+        history.append("lamp", "on", &json!(true)).unwrap();
+
+        let (a, b) = (
+            SnapshotFile::beside(&paths.history_db_path),
+            SnapshotFile::beside(&paths.history_db_path),
+        );
+        assert_ne!(a.0, b.0);
+        fs::write(&a.0, b"another backup's, still being copied").unwrap();
+        // Left by a process that is gone (no process has id 0).
+        let stale = dir.path().join("history.db.backup-snapshot-0-7");
+        fs::write(&stale, b"left behind").unwrap();
+
+        let zip_bytes = build_zip(&paths).unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(&zip_bytes)).unwrap();
+        let mut db = Vec::new();
+        archive
+            .by_name("history.db")
+            .unwrap()
+            .read_to_end(&mut db)
+            .unwrap();
+        assert!(db.starts_with(b"SQLite format 3"), "a real database");
+        assert!(a.0.exists(), "a running backup's snapshot is left alone");
+        assert!(!stale.exists(), "a dead process's snapshot is cleared");
+        drop((a, b));
+        drop(history);
+        let left: Vec<String> = files_under(dir.path())
+            .into_iter()
+            .filter(|f| f.contains("backup-snapshot"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[test]

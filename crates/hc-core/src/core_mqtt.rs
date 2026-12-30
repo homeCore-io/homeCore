@@ -423,7 +423,12 @@ impl Publisher {
                             None => self.state.get_device_schema(&id).await.ok().flatten(),
                         };
                         if let Some(schema) = schema {
-                            match serde_json::to_vec(&schema) {
+                            // By way of a JSON value, whose maps are ordered:
+                            // a schema's attributes are a hash map, and its
+                            // bytes must come out the same each time for
+                            // `put` to see that nothing changed.
+                            match serde_json::to_value(&schema).and_then(|v| serde_json::to_vec(&v))
+                            {
                                 Ok(payload) => {
                                     if !self.put(&id, "schema", payload).await {
                                         failed |= SCHEMA;

@@ -42,6 +42,7 @@ mod telemetry;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod ui;
+mod unsent;
 pub mod upload;
 
 /// Re-exports of the `hc-types` surface plugins use directly. Plugins
@@ -792,6 +793,9 @@ impl DevicePublisher {
     ) -> Result<()> {
         let topic = device_topic(device_id, "cmd/result")?;
         let bytes = serde_json::to_vec(result).context("serialise command result")?;
+        // A result with a very long message: refused here, not sent to cost
+        // the connection.
+        check_fits(&topic, bytes.len())?;
         self.client
             .publish(&topic, QoS::AtLeastOnce, false, bytes)
             .await
@@ -851,6 +855,7 @@ impl DevicePublisher {
     /// `homecore/plugins/{id}/status` (retained).
     pub async fn publish_plugin_status(&self, status: &str) -> Result<()> {
         let topic = format!("homecore/plugins/{}/status", self.plugin_id);
+        check_fits(&topic, status.len())?;
         self.client
             .publish(&topic, QoS::AtLeastOnce, true, status.as_bytes())
             .await
@@ -1133,6 +1138,7 @@ impl DevicePublisher {
         if topic.starts_with("homecore/") || topic.contains(['#', '+']) {
             anyhow::bail!("publish_topic is for a topic outside homecore/, not {topic}");
         }
+        check_fits(topic, payload.len())?;
         self.client
             .publish(topic, QoS::AtLeastOnce, retain, payload.to_vec())
             .await
@@ -1682,6 +1688,38 @@ impl Default for PluginConfig {
     }
 }
 
+/// The MQTT options [`PluginClient::connect`] connects with.
+fn mqtt_options(config: &PluginConfig) -> MqttOptions {
+    let mut opts = MqttOptions::new(&config.plugin_id, &config.broker_host, config.broker_port);
+    opts.set_keep_alive(Duration::from_secs(30));
+    opts.set_clean_session(true);
+    // What the broker says for this plugin when its connection ends without
+    // a goodbye: the same retained "offline" on its status topic that
+    // `stopping::goodbye` publishes when it is asked to stop. Without it, a
+    // plugin that was killed, crashed, or lost its network read as running,
+    // its devices online, until its heartbeats were missed. The next
+    // heartbeat after it reconnects says it is back.
+    opts.set_last_will(rumqttc::LastWill::new(
+        format!("homecore/plugins/{}/status", config.plugin_id),
+        "offline",
+        QoS::AtLeastOnce,
+        true,
+    ));
+    // The default max packet size (~10 KB) silently drops a large capability
+    // manifest (rich config schema + actions) at the eventloop — the plugin
+    // stays connected (heartbeats are tiny) but its schema never publishes.
+    // Outgoing is capped at what homeCore's broker accepts: a larger
+    // packet makes the broker hang up within milliseconds, on every
+    // reconnect, which looks exactly like another client taking this
+    // plugin's id. Capped here, rumqttc refuses it on this side and says
+    // so. Incoming stays at 1 MiB for an external broker that allows more.
+    opts.set_max_packet_size(1024 * 1024, MAX_PUBLISH_BYTES);
+    if !config.password.is_empty() {
+        opts.set_credentials(&config.plugin_id, &config.password);
+    }
+    opts
+}
+
 /// Callback type invoked when a command arrives for a device.
 pub type CommandHandler = Box<dyn Fn(String, Value) + Send + Sync + 'static>;
 
@@ -1749,22 +1787,7 @@ impl PluginClient {
     pub async fn connect(config: PluginConfig) -> Result<Self> {
         let live = telemetry::claim(&config.plugin_id, &config.broker_host, config.broker_port)?;
         supervised::watch(&config.plugin_id);
-        let mut opts = MqttOptions::new(&config.plugin_id, &config.broker_host, config.broker_port);
-        opts.set_keep_alive(Duration::from_secs(30));
-        opts.set_clean_session(true);
-        // The default max packet size (~10 KB) silently drops a large capability
-        // manifest (rich config schema + actions) at the eventloop — the plugin
-        // stays connected (heartbeats are tiny) but its schema never publishes.
-        // Outgoing is capped at what homeCore's broker accepts: a larger
-        // packet makes the broker hang up within milliseconds, on every
-        // reconnect, which looks exactly like another client taking this
-        // plugin's id. Capped here, rumqttc refuses it on this side and says
-        // so. Incoming stays at 1 MiB for an external broker that allows more.
-        opts.set_max_packet_size(1024 * 1024, MAX_PUBLISH_BYTES);
-        if !config.password.is_empty() {
-            opts.set_credentials(&config.plugin_id, &config.password);
-        }
-
+        let opts = mqtt_options(&config);
         let (client, mut eventloop) = AsyncClient::new(opts, 64);
         // Reports go out as soon as they are made. With Nagle on, a report
         // sent while the one before was still unacknowledged waited for that
@@ -2188,6 +2211,7 @@ impl PluginClient {
     /// `homecore/plugins/{id}/status` (retained).
     pub async fn publish_plugin_status(&self, status: &str) -> Result<()> {
         let topic = format!("homecore/plugins/{}/status", self.config.plugin_id);
+        check_fits(&topic, status.len())?;
         self.client
             .publish(&topic, QoS::AtLeastOnce, true, status.as_bytes())
             .await
@@ -2464,6 +2488,8 @@ impl PluginClient {
         let stop_signal = stopping::signal();
         tokio::pin!(stop_signal);
         let mut stop_by: Option<tokio::time::Instant> = None;
+        // What a failed connection left unsent, for the next one.
+        let mut unsent = unsent::Unsent::default();
         loop {
             let event = tokio::select! {
                 event = self.eventloop.poll() => event,
@@ -2487,6 +2513,7 @@ impl PluginClient {
                     std::process::exit(0);
                 }
             };
+            unsent.after_poll(&plugin_id, &event, &mut self.eventloop);
             if stop_by.is_some() {
                 if let Ok(rumqttc::Event::Outgoing(rumqttc::Outgoing::Disconnect)) = event {
                     // One more turn so the write is flushed, then go.
@@ -2676,13 +2703,9 @@ impl PluginClient {
                                 let resp = dispatch_management_cmd(&mgmt, &client, &cmd).await;
                                 let resp_topic =
                                     format!("homecore/plugins/{}/manage/response", mgmt.plugin_id);
+                                let bytes = management_response_bytes(&resp_topic, &cmd, &resp);
                                 if let Err(e) = client
-                                    .publish(
-                                        &resp_topic,
-                                        QoS::AtLeastOnce,
-                                        false,
-                                        serde_json::to_vec(&resp).unwrap_or_default(),
-                                    )
+                                    .publish(&resp_topic, QoS::AtLeastOnce, false, bytes)
                                     .await
                                 {
                                     warn!(
@@ -3007,6 +3030,7 @@ pub(crate) fn spawn_heartbeat(
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
         let mut last_sent: Option<tokio::time::Instant> = None;
+        let mut too_large_said = false;
         loop {
             tokio::select! {
                 _ = interval.tick() => {}
@@ -3021,22 +3045,37 @@ pub(crate) fn spawn_heartbeat(
             }
             telemetry.evaluate(std::time::Instant::now(), &notices);
             let device_count = devices.lock().unwrap().len() as u64;
-            let payload = telemetry::heartbeat_payload(
-                version.as_deref(),
-                started_at.elapsed().as_secs(),
-                device_count,
-                &notices.current(),
-                &telemetry,
-            );
             let topic = format!("homecore/plugins/{plugin_id}/heartbeat");
-            let sent = client
-                .publish(
-                    &topic,
-                    QoS::AtMostOnce,
-                    false,
-                    serde_json::to_vec(&payload).unwrap_or_default(),
-                )
-                .await;
+            let beat = |notices: &[PluginNotice]| {
+                serde_json::to_vec(&telemetry::heartbeat_payload(
+                    version.as_deref(),
+                    started_at.elapsed().as_secs(),
+                    device_count,
+                    notices,
+                    &telemetry,
+                ))
+            };
+            let bytes = beat(&notices.current()).and_then(|bytes| {
+                if heartbeat_fits(&topic, bytes.len(), &mut too_large_said) {
+                    Ok(bytes)
+                } else {
+                    // Without its notices, so homeCore still hears the plugin
+                    // is alive: no heartbeat at all reads as a dead plugin.
+                    beat(&[])
+                }
+            });
+            let bytes = match bytes {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    error!(
+                        plugin_id = %plugin_id,
+                        error = %e,
+                        "Plugin {plugin_id} could not write its heartbeat as JSON: {e}. This one is not sent; the next is tried in {interval_secs} s, and homeCore counts the plugin stopped if they keep failing"
+                    );
+                    continue;
+                }
+            };
+            let sent = client.publish(&topic, QoS::AtMostOnce, false, bytes).await;
             if sent.is_err() {
                 // Only fails once the client's event loop is gone: a heartbeat
                 // for a client that no longer exists would tell core a plugin
@@ -3047,6 +3086,33 @@ pub(crate) fn spawn_heartbeat(
             last_sent = Some(tokio::time::Instant::now());
         }
     });
+}
+
+/// Whether a heartbeat of `len` bytes fits in a message. A heartbeat carries
+/// every notice the plugin has raised, so enough long ones made it too large,
+/// and it went out anyway: rumqttc refused it and ended the connection, at
+/// every beat. Said once when it stops fitting and once when it fits again,
+/// not at every beat.
+fn heartbeat_fits(topic: &str, len: usize, said: &mut bool) -> bool {
+    // Fixed header (≤5), topic length (2); QoS 0 has no packet id.
+    let size = len + topic.len() + 7;
+    let fits = size <= MAX_PUBLISH_BYTES;
+    if !fits && !*said {
+        error!(
+            topic,
+            size,
+            limit = MAX_PUBLISH_BYTES,
+            "Not sending a heartbeat of {size} bytes on {topic}: homeCore's broker accepts at most {MAX_PUBLISH_BYTES}, and a larger one would cost the connection. The plugin's notices are what make it this large; heartbeats go out without them, so homeCore shows none of this plugin's notices, until they fit again"
+        );
+    } else if fits && *said {
+        info!(
+            topic,
+            size,
+            "Heartbeats on {topic} fit in a message again ({size} bytes) and carry the plugin's notices as before"
+        );
+    }
+    *said = !fits;
+    fits
 }
 
 /// Unsubscribe from each of `topics`, trying them all; the first failure
@@ -3138,6 +3204,46 @@ pub(crate) fn check_registrable(plugin_id: &str, device_id: &str) -> Result<()> 
         device_id, "Plugin {plugin_id} is not registering device {device_id}: {refused}"
     );
     anyhow::bail!("not registering the device: {refused}")
+}
+
+/// The bytes of a management command's answer, for `topic`. An answer too
+/// large to send (an action that returns a whole file, say) used to go to
+/// rumqttc as it was, which refused it and ended the connection; the request
+/// then timed out with no answer. Now whoever asked gets an error in its
+/// place, under the same request id, saying how large the answer was.
+fn management_response_bytes(topic: &str, cmd: &Value, resp: &Value) -> Vec<u8> {
+    let bytes = match serde_json::to_vec(resp) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            error!(
+                topic,
+                error = %e,
+                "Could not write the answer to a management command on {topic} as JSON: {e}. Whoever asked gets an error instead"
+            );
+            return management_error_bytes(cmd, &format!("the plugin's answer is not JSON: {e}"));
+        }
+    };
+    // Logs the topic and the sizes when it does not fit.
+    if check_fits(topic, bytes.len()).is_ok() {
+        return bytes;
+    }
+    management_error_bytes(
+        cmd,
+        &format!(
+            "the plugin's answer is {} bytes, more than homeCore's broker accepts ({MAX_PUBLISH_BYTES}); it was not sent",
+            bytes.len()
+        ),
+    )
+}
+
+fn management_error_bytes(cmd: &Value, error: &str) -> Vec<u8> {
+    json!({
+        "request_id": cmd["request_id"].as_str().unwrap_or(""),
+        "status": "error",
+        "error": error,
+    })
+    .to_string()
+    .into_bytes()
 }
 
 /// The largest MQTT packet this client sends. Matches homeCore's broker,
@@ -4522,6 +4628,228 @@ mod robustness_tests {
         wtask.abort();
     }
 
+    /// As homeCore: follow `topics` on the broker and collect what arrives,
+    /// as `topic payload`.
+    async fn watch(port: u16, id: &str, topics: &[&str]) -> Arc<Mutex<Vec<String>>> {
+        let mut opts = MqttOptions::new(id, "127.0.0.1", port);
+        opts.set_credentials(id, "pw");
+        let (watcher, mut wloop) = AsyncClient::new(opts, 16);
+        for topic in topics {
+            watcher.subscribe(*topic, QoS::AtLeastOnce).await.unwrap();
+        }
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let s = Arc::clone(&seen);
+        let subscribed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let acks = Arc::clone(&subscribed);
+        tokio::spawn(async move {
+            // Holds the client, so its requests keep being served.
+            let _watcher = watcher;
+            while let Ok(e) = wloop.poll().await {
+                match e {
+                    rumqttc::Event::Incoming(Packet::Publish(p)) => s.lock().unwrap().push(
+                        format!("{} {}", p.topic, String::from_utf8_lossy(&p.payload)),
+                    ),
+                    rumqttc::Event::Incoming(Packet::SubAck(_)) => {
+                        acks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let wanted = topics.len();
+        wait_for("the watcher's subscriptions", 10, || {
+            subscribed.load(std::sync::atomic::Ordering::SeqCst) >= wanted
+        })
+        .await;
+        seen
+    }
+
+    /// A relay between a client and the broker that can lose what the client
+    /// sends and then hang up, as a network that fails does.
+    struct Relay {
+        port: u16,
+        losing: Arc<std::sync::atomic::AtomicBool>,
+        links: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    }
+
+    impl Relay {
+        async fn to(broker_port: u16) -> Self {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let losing = Arc::new(AtomicBool::new(false));
+            let links = Arc::new(Mutex::new(Vec::new()));
+            let (lose, all) = (Arc::clone(&losing), Arc::clone(&links));
+            tokio::spawn(async move {
+                while let Ok((mut client, _)) = listener.accept().await {
+                    let lose = Arc::clone(&lose);
+                    let link = tokio::spawn(async move {
+                        let Ok(mut broker) =
+                            tokio::net::TcpStream::connect(("127.0.0.1", broker_port)).await
+                        else {
+                            return;
+                        };
+                        let (mut up, mut down) = ([0u8; 4096], [0u8; 4096]);
+                        loop {
+                            tokio::select! {
+                                n = client.read(&mut up) => match n {
+                                    Ok(n) if n > 0 => {
+                                        if !lose.load(Ordering::SeqCst)
+                                            && broker.write_all(&up[..n]).await.is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    _ => return,
+                                },
+                                n = broker.read(&mut down) => match n {
+                                    Ok(n) if n > 0 => {
+                                        if client.write_all(&down[..n]).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    _ => return,
+                                },
+                            }
+                        }
+                    });
+                    all.lock().unwrap().push(link);
+                }
+            });
+            Self {
+                port,
+                losing,
+                links,
+            }
+        }
+
+        /// From now on, what the client sends goes nowhere.
+        fn lose_what_is_sent(&self) {
+            self.losing.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// Hang up on every connection; new ones work again.
+        fn hang_up(&self) {
+            for link in self.links.lock().unwrap().drain(..) {
+                link.abort();
+            }
+            self.losing
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// What a plugin had sent and not had acknowledged when its connection
+    /// failed never reached homeCore: rumqttc sets it aside for the session
+    /// to resume, and a plugin's session is a new one, which empties it. A
+    /// device's state and a command's result were lost without a word.
+    #[tokio::test]
+    async fn what_a_failed_connection_left_unsent_arrives_on_the_next_one() {
+        let port = real_broker();
+        let relay = Relay::to(port).await;
+        let seen = watch(
+            port,
+            "plugin.resend-watch",
+            &[
+                "homecore/devices/resend/d1/state",
+                "homecore/devices/resend/d1/cmd/result",
+            ],
+        )
+        .await;
+
+        let mut opts = MqttOptions::new("plugin.resend", "127.0.0.1", relay.port);
+        opts.set_credentials("plugin.resend", "pw");
+        opts.set_keep_alive(Duration::from_secs(5));
+        let client = PluginClient::with_mqtt_options("plugin.resend", opts, 64).unwrap();
+        let driver = client.start_mqtt(|_| {});
+        let mut connected = driver.connected();
+        tokio::time::timeout(Duration::from_secs(10), connected.wait_for(|c| *c))
+            .await
+            .expect("connected")
+            .unwrap();
+        let publisher = driver.session().publisher();
+        publisher
+            .register_device_full("resend.d1", "Resend", Some("switch"), None, None)
+            .await
+            .unwrap();
+        publisher
+            .publish_state("resend.d1", &json!({"n": 1}))
+            .await
+            .unwrap();
+        let has = |seen: &Arc<Mutex<Vec<String>>>, what: &str| {
+            seen.lock().unwrap().iter().any(|line| line.contains(what))
+        };
+        wait_for("the first state", 10, || has(&seen, r#""n":1"#)).await;
+
+        // The network stops carrying what the plugin sends, then drops.
+        relay.lose_what_is_sent();
+        publisher
+            .publish_state("resend.d1", &json!({"n": 2}))
+            .await
+            .unwrap();
+        publisher
+            .publish_command_result("resend.d1", &CommandResult::ok())
+            .await
+            .unwrap();
+        publisher
+            .publish_state("resend.d1", &json!({"n": 3}))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        relay.hang_up();
+
+        wait_for("the latest state after reconnecting", 20, || {
+            has(&seen, r#""n":3"#)
+        })
+        .await;
+        wait_for("the command's result after reconnecting", 10, || {
+            has(&seen, "cmd/result")
+        })
+        .await;
+        // The broker keeps one state per device: the older of the two is
+        // not sent again to be replaced at once.
+        assert!(!has(&seen, r#""n":2"#), "{:?}", seen.lock().unwrap());
+        driver.shutdown().await;
+    }
+
+    /// A plugin that is killed says no goodbye. The broker says it for the
+    /// plugin, from the Last Will the plugin connected with.
+    #[tokio::test]
+    async fn a_plugin_that_dies_is_reported_offline_by_the_broker() {
+        let port = real_broker();
+        let seen = watch(
+            port,
+            "plugin.will-watch",
+            &["homecore/plugins/plugin.will-test/status"],
+        )
+        .await;
+        let mut cfg = config("plugin.will-test", port);
+        cfg.password = "pw".into();
+        let mut client = PluginClient::connect(cfg).await.unwrap();
+        // Poll by hand until connected, then drop the connection with no
+        // DISCONNECT, as a killed process does.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(rumqttc::Event::Incoming(Packet::ConnAck(_))) =
+                    client.eventloop.poll().await
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("connected");
+        assert!(seen.lock().unwrap().is_empty());
+        drop(client);
+        wait_for("the broker to publish the plugin's will", 10, || {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|line| line == "homecore/plugins/plugin.will-test/status offline")
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn a_wrong_password_on_homecores_broker_reads_as_a_refused_login() {
         // rumqttd sends no CONNACK on a failed login; it hangs up. The plugin
@@ -4809,6 +5137,92 @@ mod robustness_tests {
             }
             other => panic!("expected a publish, got {other:?}"),
         }
+    }
+
+    /// These went to rumqttc whatever their size. One over the broker's
+    /// limit is refused there and ends the connection, with everything
+    /// queued behind it.
+    #[tokio::test]
+    async fn messages_too_large_for_the_broker_are_refused_not_sent() {
+        let (tx, rx) = flume::unbounded();
+        let mut p = DevicePublisher::test_instance("plugin.test");
+        p.client = AsyncClient::from_senders(tx);
+        let big = "x".repeat(MAX_PUBLISH_BYTES);
+
+        let e = p
+            .publish_command_result("light.a", &CommandResult::failed("failed", big.clone()))
+            .await
+            .unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("homecore/devices/light/a/cmd/result"),
+            "{e}"
+        );
+        let e = p
+            .publish_topic("espresense/rooms/kitchen/set", big.as_bytes(), false)
+            .await
+            .unwrap_err();
+        assert!(
+            e.to_string().contains("espresense/rooms/kitchen/set"),
+            "{e}"
+        );
+        let e = p.publish_plugin_status(&big).await.unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("homecore/plugins/plugin.test/status"),
+            "{e}"
+        );
+        assert!(rx.try_recv().is_err(), "nothing may be queued");
+    }
+
+    /// An action's answer too large to send cost the connection, and the
+    /// request timed out. Whoever asked now gets an error under its id.
+    #[test]
+    fn a_management_answer_too_large_for_the_broker_becomes_an_error_answer() {
+        let topic = "homecore/plugins/plugin.test/manage/response";
+        let cmd = json!({"action": "export", "request_id": "r-7"});
+        let big =
+            json!({"request_id": "r-7", "status": "ok", "data": "x".repeat(MAX_PUBLISH_BYTES)});
+        let bytes = management_response_bytes(topic, &cmd, &big);
+        let sent: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(sent["request_id"], "r-7");
+        assert_eq!(sent["status"], "error");
+        assert!(sent["error"]
+            .as_str()
+            .unwrap()
+            .contains("more than homeCore's broker accepts"));
+
+        let small = json!({"request_id": "r-7", "status": "ok"});
+        let bytes = management_response_bytes(topic, &cmd, &small);
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), small);
+    }
+
+    /// Said once when heartbeats stop fitting and once when they fit again.
+    #[test]
+    fn a_heartbeat_too_large_for_the_broker_is_not_sent_as_it_is() {
+        let topic = "homecore/plugins/plugin.test/heartbeat";
+        let mut said = false;
+        assert!(heartbeat_fits(topic, 400, &mut said));
+        assert!(!said);
+        assert!(!heartbeat_fits(topic, MAX_PUBLISH_BYTES, &mut said));
+        assert!(said);
+        assert!(!heartbeat_fits(topic, MAX_PUBLISH_BYTES, &mut said));
+        assert!(heartbeat_fits(topic, 400, &mut said));
+        assert!(!said);
+    }
+
+    /// A plugin that was killed, or whose machine dropped off the network,
+    /// said nothing: no Last Will, so it read as running until its
+    /// heartbeats were missed.
+    #[test]
+    fn a_plugin_leaves_a_last_will_that_says_offline_on_its_status_topic() {
+        let will = mqtt_options(&config("plugin.willed", 1883))
+            .last_will()
+            .expect("a Last Will");
+        assert_eq!(will.topic, "homecore/plugins/plugin.willed/status");
+        assert_eq!(&will.message[..], b"offline");
+        assert_eq!(will.qos, QoS::AtLeastOnce);
+        assert!(will.retain, "as the goodbye a stopping plugin publishes");
     }
 
     #[tokio::test]

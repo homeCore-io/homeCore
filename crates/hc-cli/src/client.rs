@@ -107,12 +107,15 @@ impl Client {
     }
 
     /// `DELETE {base}/api/v1/{path}` — no body, ignores response body.
+    ///
+    /// Only the body is ignored. A refusal (403, 404…) or a homeCore that
+    /// cannot be reached is an error like any other request's: this used to
+    /// answer `Ok` whatever happened, so `api-key revoke` and `user delete`
+    /// said they had worked when nothing was deleted.
     pub async fn delete(&self, path: &str) -> Result<()> {
-        let _: serde_json::Value = self
-            .request(Method::DELETE, path, Option::<&()>::None)
+        self.send(Method::DELETE, path, Option::<&()>::None)
             .await
-            .unwrap_or(serde_json::Value::Null);
-        Ok(())
+            .map(|_body| ())
     }
 
     /// `PUT {base}/api/v1/{path}` with a JSON body.
@@ -135,6 +138,27 @@ impl Client {
         path: &str,
         body: Option<&B>,
     ) -> Result<T> {
+        let bytes = self.send(method, path, body).await?;
+        if bytes.is_empty() {
+            // Some endpoints return 204 No Content. The generic deserialiser
+            // needs *something*; try the unit-typed Null fallback.
+            return serde_json::from_slice::<T>(b"null").map_err(|_| {
+                anyhow!("server returned empty body; expected a value of the requested type")
+            });
+        }
+        serde_json::from_slice(&bytes)
+            .with_context(|| format!("deserialising response from /api/v1{path}"))
+    }
+
+    /// Send one request and hand back the body of a successful answer.
+    /// Anything but a 2xx is an [`ApiError`]; no answer at all is
+    /// [`Unreachable`].
+    async fn send<B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<Vec<u8>> {
         let full_path = format!("/api/v1{path}");
         let (status, bytes) = match &self.transport {
             Transport::Tcp { base_url, token } => {
@@ -194,16 +218,7 @@ impl Client {
             }
             .into());
         }
-
-        if bytes.is_empty() {
-            // Some endpoints return 204 No Content. The generic deserialiser
-            // needs *something*; try the unit-typed Null fallback.
-            return serde_json::from_slice::<T>(b"null").map_err(|_| {
-                anyhow!("server returned empty body; expected a value of the requested type")
-            });
-        }
-        serde_json::from_slice(&bytes)
-            .with_context(|| format!("deserialising response from {full_path}"))
+        Ok(bytes)
     }
 }
 
@@ -245,4 +260,79 @@ pub async fn pick_local(
         .await
         .with_context(|| format!("TCP fallback at {tcp_fallback_url} unreachable"))?;
     Ok(c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A homeCore that answers one request with `response`, on a port of its
+    /// own on this machine.
+    async fn answering(response: &'static str) -> Client {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 1024];
+            // The request has no body: it ends at the blank line.
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                seen.extend_from_slice(&buf[..n]);
+            }
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        Client::new(Transport::Tcp {
+            base_url: format!("http://{addr}"),
+            token: None,
+        })
+    }
+
+    /// `delete` answered `Ok` whatever homeCore said, so `api-key revoke` and
+    /// `user delete` printed success for a key or a user that was still there.
+    #[tokio::test]
+    async fn a_refused_delete_is_an_error() {
+        let client = answering(
+            "HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\n\
+             content-length: 21\r\nconnection: close\r\n\r\n{\"error\":\"forbidden\"}",
+        )
+        .await;
+        let e = client.delete("/auth/users/1").await.unwrap_err();
+        let api = e.downcast_ref::<ApiError>().expect("an ApiError");
+        assert_eq!(api.status, 403);
+        assert!(api.body.contains("forbidden"), "{}", api.body);
+    }
+
+    #[tokio::test]
+    async fn a_delete_nothing_answers_is_an_error() {
+        // A port nothing listens on: bound, then let go.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let client = Client::new(Transport::Tcp {
+            base_url: format!("http://{addr}"),
+            token: None,
+        });
+        let e = client.delete("/auth/users/1").await.unwrap_err();
+        assert!(e.downcast_ref::<Unreachable>().is_some(), "{e:#}");
+    }
+
+    /// A delete that worked is still `Ok`, with or without a body, and
+    /// whatever the body holds.
+    #[tokio::test]
+    async fn a_delete_that_worked_is_ok_whatever_the_body() {
+        let empty = answering("HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n").await;
+        empty.delete("/auth/users/1").await.unwrap();
+        let text = answering(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 7\r\n\
+             connection: close\r\n\r\ndeleted",
+        )
+        .await;
+        text.delete("/auth/users/1").await.unwrap();
+    }
 }

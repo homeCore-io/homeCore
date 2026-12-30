@@ -498,26 +498,21 @@ impl RegistryClient {
         Ok((pv, idx))
     }
 
-    /// Resolve `(artifact, resolved_version)` for `id` (latest, or a specific
-    /// version) matching this host's os/arch.
-    pub async fn resolve(&self, id: &str, version: Option<&str>) -> Result<(ArtifactRef, String)> {
-        let idx = self.index().await?;
-        let plugin = idx
-            .plugin(id)
-            .ok_or_else(|| anyhow!("plugin `{id}` is not in the registry"))?;
-        let pv = match version {
-            Some(v) => plugin
-                .version(v)
-                .ok_or_else(|| anyhow!("version `{v}` of `{id}` not found"))?,
-            None => plugin
-                .latest()
-                .ok_or_else(|| anyhow!("`{id}` has no published versions"))?,
-        };
-        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
-        let art = pv
-            .artifact_for(os, arch)
-            .ok_or_else(|| anyhow!("no `{id}` {} artifact for {os}/{arch}", pv.version))?;
-        Ok((art.clone(), pv.version.clone()))
+    /// Resolve `(artifact, resolved_version)` for `id` matching this host's
+    /// os/arch: the version named, or the newest that runs on homeCore `core`.
+    ///
+    /// With no version named this used to take the newest of all, whatever
+    /// homeCore it needed, while the check before the download looked at the
+    /// newest that runs here: the install passed the check on one version and
+    /// downloaded another, one that needs a newer homeCore.
+    pub async fn resolve(
+        &self,
+        id: &str,
+        version: Option<&str>,
+        core: &str,
+    ) -> Result<(ArtifactRef, String)> {
+        let pv = self.version_of(id, version, core).await?;
+        Ok((host_artifact(&pv, id)?, pv.version))
     }
 
     /// Download an artifact to a temp file and verify its sha256. Returns the
@@ -571,6 +566,16 @@ impl RegistryClient {
 
 /// A version of `id` in `idx`: the one named, or the newest that runs on
 /// homeCore `core`.
+/// The artifact of `pv` (a version of plugin `id`) that this host can run.
+/// For a caller that has already chosen and checked the version: choosing
+/// again from the index could pick a different one.
+pub fn host_artifact(pv: &PluginVersion, id: &str) -> Result<ArtifactRef> {
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    pv.artifact_for(os, arch)
+        .cloned()
+        .ok_or_else(|| anyhow!("no `{id}` {} artifact for {os}/{arch}", pv.version))
+}
+
 fn version_in(
     idx: &RegistryIndex,
     id: &str,
@@ -985,7 +990,7 @@ mod tests {
         assert_eq!(idx.plugin("plugin.demo").unwrap().name, "Demo");
 
         // resolve for this host
-        let (art, ver) = client.resolve("plugin.demo", None).await.unwrap();
+        let (art, ver) = client.resolve("plugin.demo", None, "0.3.0").await.unwrap();
         assert_eq!(ver, "1.0.0");
         assert_eq!(art.sha256, sha);
 
@@ -999,7 +1004,47 @@ mod tests {
         assert!(client.download_artifact(&bad).await.is_err());
 
         // an unknown plugin / bad version fails resolution
-        assert!(client.resolve("plugin.nope", None).await.is_err());
-        assert!(client.resolve("plugin.demo", Some("9.9.9")).await.is_err());
+        assert!(client.resolve("plugin.nope", None, "0.3.0").await.is_err());
+        assert!(client
+            .resolve("plugin.demo", Some("9.9.9"), "0.3.0")
+            .await
+            .is_err());
+    }
+
+    /// Installing with no version named checked the newest version that runs
+    /// on this homeCore, then downloaded the newest of all: a build that
+    /// needs a newer homeCore.
+    #[tokio::test]
+    async fn resolving_with_no_version_takes_the_newest_that_runs_on_this_core() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        let artifact = |name: &str| {
+            format!(
+                r#"{{"os":"{os}","arch":"{arch}","url":"file:///nowhere/{name}","sha256":"{name}"}}"#
+            )
+        };
+        let index_json = format!(
+            r#"{{"schema":"1","plugins":[{{"id":"plugin.demo","name":"Demo","versions":[{{"version":"1.0.0","artifacts":[{}]}},{{"version":"2.0.0","min_core":"9.0.0","artifacts":[{}]}}]}}]}}"#,
+            artifact("old"),
+            artifact("new")
+        );
+        let index_path = tmp.path().join("index.json");
+        std::fs::write(&index_path, &index_json).unwrap();
+        let (sk, pk) = keypair(7);
+        let sig_b64 = base64::engine::general_purpose::STANDARD
+            .encode(sk.sign(index_json.as_bytes()).to_bytes());
+        std::fs::write(tmp.path().join("index.json.sig"), sig_b64).unwrap();
+        let client = RegistryClient::new(format!("file://{}", index_path.display()), pk);
+
+        let (art, ver) = client.resolve("plugin.demo", None, "0.3.0").await.unwrap();
+        assert_eq!((ver.as_str(), art.sha256.as_str()), ("1.0.0", "old"));
+        let (art, ver) = client.resolve("plugin.demo", None, "9.1.0").await.unwrap();
+        assert_eq!((ver.as_str(), art.sha256.as_str()), ("2.0.0", "new"));
+        // A version asked for by name is that version, for the caller to judge.
+        let (_, ver) = client
+            .resolve("plugin.demo", Some("2.0.0"), "0.3.0")
+            .await
+            .unwrap();
+        assert_eq!(ver, "2.0.0");
     }
 }

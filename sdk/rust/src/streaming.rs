@@ -389,6 +389,10 @@ impl StreamContext {
 
     async fn publish(&self, ev: Value) -> Result<()> {
         let bytes = serde_json::to_vec(&ev)?;
+        // An event too large for the broker is refused here (and logged,
+        // with the topic and sizes), not sent: rumqttc would refuse it and
+        // end the connection, taking the rest of the stream with it.
+        crate::check_fits(&self.stream_topic, bytes.len())?;
         // Logged here as well as returned: plugins often drop the result of
         // a progress line, and a failure must still leave a trace.
         self.client
@@ -404,6 +408,38 @@ impl StreamContext {
                 anyhow!("publish stream event failed: {e}")
             })
     }
+}
+
+/// The closing `error` event for a stream whose action ended without one.
+/// `message` carries the action's own error, which can be any length: one
+/// too large for the broker is cut to fit, so the stream still gets its end.
+fn closing_error_bytes(
+    stream_topic: &str,
+    request_id: &str,
+    clock: &StreamClock,
+    message: &str,
+) -> Vec<u8> {
+    let event = |message: &str| {
+        json!({
+            "stage": "error",
+            "request_id": request_id,
+            "ts": next_ts(clock),
+            "message": message,
+            "data": { "reason": "plugin_dropped_stream" },
+        })
+        .to_string()
+        .into_bytes()
+    };
+    let bytes = event(message);
+    // Logs the topic and the sizes when it does not fit.
+    if crate::check_fits(stream_topic, bytes.len()).is_ok() {
+        return bytes;
+    }
+    let start: String = message.chars().take(2000).collect();
+    event(&format!(
+        "{start}… (cut: the whole message was {} bytes, more than homeCore's broker accepts)",
+        message.len()
+    ))
 }
 
 /// Called by the dispatcher after the closure exits, whether normally or
@@ -425,14 +461,7 @@ pub(crate) async fn finalize_stream(
             Ok(()) => "plugin dropped stream without emitting a terminal stage".to_string(),
             Err(e) => format!("plugin action failed: {e}"),
         };
-        let ev = json!({
-            "stage": "error",
-            "request_id": request_id,
-            "ts": next_ts(clock),
-            "message": msg,
-            "data": { "reason": "plugin_dropped_stream" },
-        });
-        let bytes = serde_json::to_vec(&ev).unwrap_or_default();
+        let bytes = closing_error_bytes(stream_topic, request_id, clock, &msg);
         if let Err(e) = client
             .publish(stream_topic, QoS::AtLeastOnce, true, bytes)
             .await
@@ -481,5 +510,53 @@ mod tests {
             })
             .collect();
         assert!(times.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    fn context(client: AsyncClient) -> StreamContext {
+        let (_tx, rx) = mpsc::unbounded_channel();
+        StreamContext::new(
+            "req-1".into(),
+            "plugin.test".into(),
+            "scan".into(),
+            client,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            rx,
+        )
+    }
+
+    /// A progress event with more data than the broker accepts went to
+    /// rumqttc as it was, which refused it and ended the connection.
+    #[tokio::test]
+    async fn a_stream_event_too_large_for_the_broker_is_refused_not_sent() {
+        let (tx, rx) = flume::unbounded();
+        let ctx = context(AsyncClient::from_senders(tx));
+        let e = ctx
+            .item_add(json!({"blob": "x".repeat(crate::MAX_PUBLISH_BYTES)}))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("commands/req-1/events"), "{e}");
+        assert!(rx.try_recv().is_err(), "nothing may be queued");
+        // One that fits still goes.
+        ctx.item_add(json!({"n": 1})).await.unwrap();
+        assert!(rx.try_recv().is_ok());
+    }
+
+    /// The closing error carries the action's own error text, at any length.
+    #[test]
+    fn a_closing_error_too_large_for_the_broker_is_cut_to_fit() {
+        let clock: StreamClock = Arc::new(Mutex::new(None));
+        let topic = "homecore/plugins/plugin.test/commands/req-1/events";
+        let long = "é".repeat(crate::MAX_PUBLISH_BYTES);
+        let bytes = closing_error_bytes(topic, "req-1", &clock, &long);
+        assert!(crate::check_fits(topic, bytes.len()).is_ok());
+        let ev: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(ev["stage"], "error");
+        assert_eq!(ev["request_id"], "req-1");
+        assert!(ev["message"].as_str().unwrap().contains("(cut: "), "{ev}");
+
+        let short = closing_error_bytes(topic, "req-1", &clock, "plugin action failed: no");
+        let ev: Value = serde_json::from_slice(&short).unwrap();
+        assert_eq!(ev["message"], "plugin action failed: no");
     }
 }

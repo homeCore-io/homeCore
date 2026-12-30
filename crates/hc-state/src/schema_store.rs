@@ -19,6 +19,14 @@ pub struct SchemaStore {
     writing: Mutex<()>,
 }
 
+/// Whether two schemas say the same thing, whatever order their maps are in.
+fn same_schema(a: &DeviceSchema, b: &DeviceSchema) -> bool {
+    match (serde_json::to_value(a), serde_json::to_value(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 impl SchemaStore {
     pub fn new(db: Arc<Database>) -> Result<Self> {
         let write_txn = db.begin_write()?;
@@ -62,8 +70,11 @@ impl SchemaStore {
             .read()
             .unwrap()
             .get(device_id)
-            .and_then(|cached| serde_json::to_vec(&**cached).ok())
-            .is_some_and(|cached| cached == bytes);
+            // Compared as JSON values, whose maps are ordered. Compared as
+            // bytes, two equal schemas rarely matched: their attributes are
+            // a hash map, written out in a different order by each copy, so
+            // the commit this is here to skip ran for nearly every device.
+            .is_some_and(|cached| same_schema(cached, schema));
         if unchanged {
             return Ok(());
         }
@@ -118,6 +129,23 @@ mod tests {
     use super::*;
 
     /// One schema that no longer deserializes must not hide every other one.
+    /// The same schema read twice is the same schema, though each copy's
+    /// attribute map has an order of its own.
+    #[test]
+    fn a_schema_sent_again_is_seen_as_unchanged() {
+        let attributes: serde_json::Map<String, serde_json::Value> = (0..40)
+            .map(|n| (format!("attr_{n}"), serde_json::json!({ "kind": "bool" })))
+            .collect();
+        let text = serde_json::json!({ "attributes": attributes }).to_string();
+        let a: DeviceSchema = serde_json::from_str(&text).unwrap();
+        let b: DeviceSchema = serde_json::from_str(&text).unwrap();
+        assert!(super::same_schema(&a, &b));
+        let mut other: serde_json::Value = serde_json::from_str(&text).unwrap();
+        other["attributes"]["attr_0"]["kind"] = serde_json::json!("integer");
+        let c: DeviceSchema = serde_json::from_value(other).unwrap();
+        assert!(!super::same_schema(&a, &c));
+    }
+
     #[test]
     fn a_corrupt_schema_record_is_skipped_not_fatal() {
         let dir = tempfile::tempdir().unwrap();

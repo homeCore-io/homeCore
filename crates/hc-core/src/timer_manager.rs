@@ -254,6 +254,30 @@ impl TimerManager {
                             .await
                         {
                             warn!(device_id = %dev.device_id, error = %e, "Could not mark timer {} finished after it ran out while homeCore was stopped: {e}. It stays shown as running; start or cancel it again", dev.device_id);
+                        } else if repeat && duration_secs > 0 {
+                            // A repeating timer goes round again, as it does
+                            // when it runs out with homeCore up. Left
+                            // finished, whatever its rounds drove stopped at
+                            // every upgrade until someone started it by hand.
+                            info!(
+                                device_id = %dev.device_id,
+                                "Timer {} repeats; starting its next round of {duration_secs} s",
+                                dev.device_id
+                            );
+                            reset_for_repeat(
+                                &dev.device_id,
+                                duration_secs,
+                                &self.state,
+                                &self.pub_bus,
+                            )
+                            .await;
+                            self.spawn_timer_task(
+                                &dev.device_id,
+                                duration_secs,
+                                duration_secs,
+                                true,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -900,6 +924,25 @@ mod tests {
 
     /// A start for a timer that isn't there started a task anyway, which
     /// held a handle and later fired at nothing.
+    /// A repeating timer that ran out while homeCore was down goes round
+    /// again at the next start.
+    #[tokio::test]
+    async fn a_repeating_timer_that_ran_out_while_down_starts_again() {
+        let m = manager().await;
+        let mut d = m.state.get_device("core.timer_tea").await.unwrap().unwrap();
+        d.attributes
+            .insert("state".into(), serde_json::json!("running"));
+        d.attributes.insert(
+            "started_at".into(),
+            serde_json::json!((Utc::now() - chrono::Duration::hours(1)).to_rfc3339()),
+        );
+        m.state.upsert_device(&d).await.unwrap();
+        m.reconstruct_timers().await;
+        let a = attrs(&m).await;
+        assert_eq!(a["state"], "running", "left finished");
+        assert_eq!(a["remaining_secs"], 240);
+    }
+
     /// Writing the state a timer already has is no change, and no event.
     #[tokio::test]
     async fn a_state_written_again_is_not_announced() {

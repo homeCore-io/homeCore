@@ -87,42 +87,89 @@ impl NotifyChannel for EmailChannel {
     ) -> Result<()> {
         use lettre::message::{Attachment, MultiPart, SinglePart};
         let kind = ContentType::parse(&picture.mime).context("Email: the picture's type")?;
+        let mut failed = Vec::new();
         for recipient in &self.to {
-            let email = Message::builder()
-                .from(self.from.parse().context("Invalid SMTP from address")?)
-                .to(recipient.parse().context("Invalid SMTP to address")?)
-                .subject(title)
-                .multipart(
-                    MultiPart::mixed()
-                        .singlepart(SinglePart::plain(message.to_string()))
-                        .singlepart(
-                            Attachment::new(picture.name.clone())
-                                .body(picture.bytes.clone(), kind.clone()),
-                        ),
-                )
-                .context("Failed to build email message")?;
-            self.transport
-                .send(email)
-                .await
-                .context("SMTP send failed")?;
+            let sent: Result<()> = async {
+                let email = Message::builder()
+                    .from(self.from.parse().context("Invalid SMTP from address")?)
+                    .to(recipient.parse().context("Invalid SMTP to address")?)
+                    .subject(title)
+                    .multipart(
+                        MultiPart::mixed()
+                            .singlepart(SinglePart::plain(message.to_string()))
+                            .singlepart(
+                                Attachment::new(picture.name.clone())
+                                    .body(picture.bytes.clone(), kind.clone()),
+                            ),
+                    )
+                    .context("Failed to build email message")?;
+                self.transport
+                    .send(email)
+                    .await
+                    .context("SMTP send failed")?;
+                Ok(())
+            }
+            .await;
+            if let Err(e) = sent {
+                failed.push((recipient.clone(), e));
+            }
         }
-        Ok(())
+        outcome(self.to.len(), failed)
     }
 
     async fn send(&self, title: &str, message: &str) -> Result<()> {
+        let mut failed = Vec::new();
         for recipient in &self.to {
-            let email = Message::builder()
-                .from(self.from.parse().context("Invalid SMTP from address")?)
-                .to(recipient.parse().context("Invalid SMTP to address")?)
-                .subject(title)
-                .header(ContentType::TEXT_PLAIN)
-                .body(message.to_string())
-                .context("Failed to build email message")?;
-            self.transport
-                .send(email)
-                .await
-                .context("SMTP send failed")?;
+            let sent: Result<()> = async {
+                let email = Message::builder()
+                    .from(self.from.parse().context("Invalid SMTP from address")?)
+                    .to(recipient.parse().context("Invalid SMTP to address")?)
+                    .subject(title)
+                    .header(ContentType::TEXT_PLAIN)
+                    .body(message.to_string())
+                    .context("Failed to build email message")?;
+                self.transport
+                    .send(email)
+                    .await
+                    .context("SMTP send failed")?;
+                Ok(())
+            }
+            .await;
+            if let Err(e) = sent {
+                failed.push((recipient.clone(), e));
+            }
         }
-        Ok(())
+        outcome(self.to.len(), failed)
+    }
+}
+
+/// How a send to several people went. Everyone is tried: stopping at the
+/// first address the server refused left everyone after it without the
+/// message. Sent to some is sent (the rest are logged, each with why), so a
+/// retry doesn't mail the ones who have it again; sent to none is the error.
+fn outcome(recipients: usize, failed: Vec<(String, anyhow::Error)>) -> Result<()> {
+    if failed.is_empty() {
+        return Ok(());
+    }
+    if failed.len() == recipients {
+        let (who, why) = &failed[0];
+        anyhow::bail!("the email reached none of its {recipients} recipients; {who}: {why:#}");
+    }
+    for (who, why) in &failed {
+        tracing::warn!(recipient = %who, error = %format!("{why:#}"), "An email was not sent to {who}: {why:#}. The other recipients have it; it is not sent to {who} again. Check the address in the channel's settings");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::outcome;
+
+    #[test]
+    fn one_refused_address_does_not_fail_the_rest() {
+        assert!(outcome(2, vec![]).is_ok());
+        assert!(outcome(2, vec![("a@x".into(), anyhow::anyhow!("refused"))]).is_ok());
+        let none = outcome(1, vec![("a@x".into(), anyhow::anyhow!("refused"))]);
+        assert!(none.unwrap_err().to_string().contains("a@x"));
     }
 }

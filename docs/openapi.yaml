@@ -690,7 +690,9 @@ paths:
         device in a rule's trigger, conditions, or actions is replaced with the
         placeholder `DELETED:<device_id>`, the rule's `enabled` flag is forced
         to `false`, and the rule's `error` field is set to
-        `references deleted device: <device_id>`. The rewritten rule file is
+        `references deleted device: <device_id>` (ending `; it was already off`
+        for a rule that was off before, so repointing it later leaves it off).
+        The rewritten rule file is
         written back in place. References buried inside Rhai script strings are
         NOT rewritten. The names of every rule disabled this way are returned in
         `affected_rules` (deduplicated across the batch).
@@ -699,6 +701,8 @@ paths:
         more devices emits a `device.bulk_deleted` audit entry.
         Note the response reports a *count* in `deleted` — unlike single
         `DELETE /devices/{id}`, which returns `{"deleted": true, ...}`.
+        A built-in mode (`core.mode_day`, `core.mode_night`) cannot be deleted:
+        a list naming one is refused whole with 400, before anything is deleted.
       tags: [devices]
       security:
         - bearerAuth: []
@@ -754,6 +758,12 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "400":
+          description: The list names a built-in mode; nothing was deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "422":
           description: "`ids` array missing from the request body"
           content:
@@ -846,7 +856,8 @@ paths:
 
         **This cascades into rule files.** Every automation that references the
         device has the reference rewritten to `DELETED:{device_id}`, is set
-        `enabled: false`, and gets `error: "references deleted device: {id}"`.
+        `enabled: false`, and gets `error: "references deleted device: {id}"`
+        (ending `; it was already off` for a rule that was off before).
         The RON file is rewritten in place. References inside Rhai script strings
         are *not* rewritten. The names of the rules touched come back in
         `affected_rules`, so check it before assuming the delete was harmless —
@@ -854,6 +865,9 @@ paths:
 
         Note the shape differs from bulk delete: this returns `deleted: true`
         (boolean), whereas `DELETE /devices` returns `deleted: <count>`.
+
+        A built-in mode (`core.mode_day`, `core.mode_night`) cannot be deleted:
+        the answer is 400 with an `error` saying so, and nothing changes.
 
         Requires the `devices:write` scope.
       tags: [devices]
@@ -1217,6 +1231,10 @@ paths:
     get:
       operationId: listAutomations
       summary: List all automation rules
+      description: |
+        A rule saved as on that the engine could not prepare to run (it names
+        a device or mode the house does not have) is shown with the engine's
+        reason in `error`; `enabled` stays as saved.
       tags: [automations]
       security:
         - bearerAuth: []
@@ -1273,6 +1291,13 @@ paths:
         explicitly listed in `ids`.
         `enabled` is optional: if omitted, the selected rules are re-serialized
         and returned unchanged.
+
+        **Decided rule by rule.** A rule that can't be turned on because it
+        can't run as it is (it names a device or mode that is gone) is left as
+        it was, in its file and in the engine, and listed in `failed`; the
+        other rules are changed and listed in `rules`. The answer is 200
+        whenever any rule was changed, and 422 only when every selected rule
+        was refused. Turning rules off never fails this way.
       tags: [automations]
       security:
         - bearerAuth: []
@@ -1333,6 +1358,25 @@ paths:
                     description: The updated rules, in their post-patch form
                     items:
                       $ref: "#/components/schemas/Rule"
+                  failed:
+                    type: array
+                    description: |
+                      Rules that were asked to be turned on and were not,
+                      because they can't run as they are (for example, one
+                      names a device that is gone). Each is left as it was.
+                      Empty when turning rules off.
+                    items:
+                      type: object
+                      required: [id, name, error]
+                      properties:
+                        id:
+                          type: string
+                          format: uuid
+                        name:
+                          type: string
+                        error:
+                          type: string
+                          description: Why the rule can't run
         "400":
           description: |
             No selector given. Send `ids`, `?tag=`, or `?all=true` — patching
@@ -1346,7 +1390,10 @@ paths:
         "403":
           $ref: "#/components/responses/Forbidden"
         "422":
-          description: A selected rule failed to compile against the device registry
+          description: |
+            Every selected rule was refused: none can run as it is. Nothing
+            was changed. The body carries `error` and the same `updated` (0),
+            `rules` (empty) and `failed` fields as a 200.
           content:
             application/json:
               schema:
@@ -1461,6 +1508,10 @@ paths:
     get:
       operationId: exportAutomations
       summary: Export all rules as a JSON array (suitable for re-import)
+      description: |
+        A rule saved as on that the engine could not prepare to run (it names
+        a device or mode the house does not have) is shown with the engine's
+        reason in `error`; `enabled` stays as saved.
       tags: [automations]
       security:
         - bearerAuth: []
@@ -1478,6 +1529,10 @@ paths:
     get:
       operationId: getAutomation
       summary: Get a single automation rule
+      description: |
+        A rule saved as on that the engine could not prepare to run (it names
+        a device or mode the house does not have) is shown with the engine's
+        reason in `error`; `enabled` stays as saved.
       tags: [automations]
       security:
         - bearerAuth: []
@@ -1625,7 +1680,8 @@ paths:
         For a device replaced (a new sensor for an old one) or deleted: every
         rule that names `from` — as it is, or as the `DELETED:from` its
         deletion left — names `to` instead. A rule turned off only because
-        `from` was deleted is turned on again. Scripts aren't searched.
+        `from` was deleted is turned on again; one that was already off when
+        the device was deleted stays off. Scripts aren't searched.
         Since 0.1.82. Needs `automations:write`. Audited as
         `automation.repointed`.
       tags: [automations]
@@ -2690,6 +2746,15 @@ paths:
           description: No such alert is active — it may have cleared
         "409":
           description: The alert has no button
+        "503":
+          description: |
+            homeCore isn't connected to its MQTT broker, and wasn't again
+            within 3 s. The button's command was not sent, and won't be when
+            the broker comes back: press again.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /alerts/kinds:
     get:
@@ -3346,6 +3411,11 @@ paths:
         now (`GET /plugins/ui`), which is what lets the file be cached for
         good: a rebuilt UI has a new `build`.
 
+        Served by extension: `js`, `mjs`, `css`, `json`, `map`, `svg`, `png`,
+        `jpg`/`jpeg`, `gif`, `webp`, `woff`, `woff2`, `wasm`, and `riv` (a
+        Rive drawing, as `application/octet-stream`). Anything else is 404,
+        decided before the plugin is asked.
+
         Needs only `devices:read`. Added in core 0.1.86.
       tags: [plugins]
       security:
@@ -3362,7 +3432,7 @@ paths:
         "200":
           description: The file, with its content type; cacheable for good
         "404":
-          description: The plugin isn't running, carries no UI, or has no such file
+          description: The plugin isn't running, carries no UI, has no such file, or the file is not a kind a UI serves
         "410":
           description: The plugin carries another build now (its `build` is in the body)
         "502":
@@ -4820,6 +4890,11 @@ paths:
         to every rule listed in the group's `rule_ids`, and writes each changed rule back to
         its `.ron` file. Any other `action` value is rejected with 400.
 
+        Decided rule by rule: a rule that can't be turned on because it can't
+        run as it is (it names a device or mode that is gone) is left off and
+        listed in `failed`; the rest are changed. The answer is 422 only when
+        every rule in the group was refused.
+
         Requires the `automations:write` permission.
       tags: [automations]
       security:
@@ -4859,6 +4934,33 @@ paths:
                     description: The updated rules
                     items:
                       $ref: "#/components/schemas/Rule"
+                  failed:
+                    type: array
+                    description: |
+                      Rules that were asked to be turned on and were not,
+                      because they can't run as they are (for example, one
+                      names a device that is gone). Each is left as it was.
+                      Empty when turning rules off.
+                    items:
+                      type: object
+                      required: [id, name, error]
+                      properties:
+                        id:
+                          type: string
+                          format: uuid
+                        name:
+                          type: string
+                        error:
+                          type: string
+                          description: Why the rule can't run
+        "422":
+          description: |
+            No rule in the group could be turned on. The body carries `error`
+            and the same fields as a 200, with every rule in `failed`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "400":
           description: "Unknown action — only `enable` and `disable` are accepted"
           content:
@@ -6892,6 +6994,10 @@ paths:
         written or pushed. This is what makes fetch → edit → save safe for a
         client that was never shown the real values. Leave the placeholders
         exactly as they came; a literal `__redacted__` is never persisted.
+        A placeholder with no stored value behind it (a row added by copying
+        another, a section renamed) is refused with 422 and nothing is
+        written: type the real value in. For a remote plugin that doesn't
+        answer with what it holds, the save is refused with 504.
 
         Requires the `plugins:write` scope (`PluginsWrite` guard).
       tags: [plugins]
@@ -6971,8 +7077,19 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: |
+            A `patch` or `array_of_tables` that can't be applied, a result
+            that is not valid TOML, or a `__redacted__` placeholder with no
+            stored value to keep. Nothing was written.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "500":
-          description: Failed to write the config file
+          description: |
+            Failed to write the config file, or the current file is there but
+            can't be read (nothing was written)
           content:
             application/json:
               schema:
@@ -6984,7 +7101,11 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "504":
-          description: The remote plugin did not answer the `set_config` RPC (5 s timeout) or replied with an error
+          description: |
+            The remote plugin did not answer the `set_config` RPC (5 s timeout)
+            or replied with an error; or the body carried `__redacted__`
+            placeholders and the plugin did not answer `get_config` with the
+            values to keep (nothing was sent).
           content:
             application/json:
               schema:

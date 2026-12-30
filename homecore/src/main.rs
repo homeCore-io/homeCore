@@ -501,6 +501,7 @@ async fn main() -> Result<()> {
                 })
                 .collect(),
             plugins_store: Some(central.clone()),
+            profiles_dir: Some(PathBuf::from(&config.profiles.dir)),
             calendars_dir: Some(PathBuf::from(&config.calendars.dir)),
             kept: None,
         };
@@ -517,8 +518,8 @@ async fn main() -> Result<()> {
                 Some(Ok(done))
             }
             Some(Err(e)) => {
-                eprintln!("Warning: the staged restore could not be applied: {e}");
-                Some(Err(e.to_string()))
+                eprintln!("Warning: the staged restore could not be applied: {e:#}");
+                Some(Err(format!("{e:#}")))
             }
         }
     };
@@ -757,8 +758,8 @@ async fn main() -> Result<()> {
                     error = %err,
                     "The restore staged before this start was not applied: {err}. homeCore starts \
                      with the data it has; the archive was set aside as {} so it is not tried \
-                     again",
-                    hc_api::backup::APPLIED
+                     again at every start. Fix the cause and restore the backup again",
+                    hc_api::backup::FAILED
                 );
                 e.result = hc_state::AuditResult::Error;
                 e.detail = serde_json::json!({ "error": err });
@@ -1041,6 +1042,9 @@ async fn main() -> Result<()> {
     .with_startup_delay(config.startup.plugin_ready_delay_secs)
     .with_drain_timeout(config.shutdown.drain_timeout_secs)
     .with_catchup_window(config.scheduler.catchup_window_minutes)
+    .with_alerts_sent_file(
+        std::path::Path::new(&config.storage.state_db_path).with_file_name("alerts.sent"),
+    )
     .with_scheduler_alive_file(
         std::path::Path::new(&config.storage.state_db_path).with_file_name("scheduler.alive"),
     )
@@ -1710,6 +1714,7 @@ async fn main() -> Result<()> {
         rules_dir: rules_dir.clone(),
         plugin_configs,
         plugins_store: Some(backup_config_store.clone()),
+        profiles_dir: Some(std::path::PathBuf::from(&config.profiles.dir)),
         calendars_dir: Some(calendar_dir.clone()),
         kept: Some(hc_api::backup::KeptBackups {
             dir: {

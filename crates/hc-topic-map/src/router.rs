@@ -591,15 +591,28 @@ impl EcosystemRouter {
         topic: &str,
         payload: &[u8],
     ) -> Result<Option<Vec<OutboundResult>>> {
+        // The first entry whose source matches decides, as before: a
+        // profile lists the particular (`{device}_relay1`) before the
+        // general (`{device}`). But every entry with that same source has
+        // its say. A profile gives one entry per attribute on one source
+        // (POWER for `on`, Dimmer for `brightness_pct`); stopping at the
+        // first, a brightness command met the POWER entry, which has
+        // nothing to publish for it, and went nowhere, and a command
+        // setting both sent only the first.
+        let mut source: Option<&str> = None;
+        let mut results = Vec::new();
         for entry in &self.cmd_entries {
+            if source.is_some_and(|s| s != entry.config.source) {
+                continue;
+            }
             if let Some(mut vars) = match_segments(&entry.segments, topic) {
                 self.restore_raw_vars(topic, &mut vars);
-                let results = self.apply_cmd(entry, &vars, payload)?;
-                debug!(%topic, count = results.len(), "Cmd topic matched");
-                return Ok(Some(results));
+                source = Some(entry.config.source.as_str());
+                results.extend(self.apply_cmd(entry, &vars, payload)?);
             }
         }
-        Ok(None)
+        debug!(%topic, matched = source.is_some(), count = results.len(), "Cmd topic routed");
+        Ok(source.map(|_| results))
     }
 
     /// Remember the captures of an instance's topic that its ids change.
@@ -1248,6 +1261,42 @@ attribute = "on"
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].target_topic, "shellies/myplug/relay/0/command");
         assert_eq!(results[0].payload, b"1");
+    }
+
+    /// One source, an entry per attribute: each command goes to the entries
+    /// that carry what it sets, all of them.
+    #[test]
+    fn a_command_reaches_every_entry_on_its_source() {
+        let router = make_router(
+            r#"
+[ecosystem]
+name = "tasmota"
+
+[[ecosystem.cmd_topics]]
+source    = "homecore/devices/tasmota/{device}/cmd"
+target    = "cmnd/{device}/POWER"
+attribute = "on"
+
+[[ecosystem.cmd_topics]]
+source    = "homecore/devices/tasmota/{device}/cmd"
+target    = "cmnd/{device}/Dimmer"
+attribute = "brightness_pct"
+"#,
+        );
+        let send = |payload: &[u8]| {
+            let out = router
+                .route_outbound("homecore/devices/tasmota/lamp/cmd", payload)
+                .unwrap()
+                .unwrap();
+            out.into_iter().map(|r| r.target_topic).collect::<Vec<_>>()
+        };
+        assert_eq!(send(br#"{"brightness_pct":40}"#), ["cmnd/lamp/Dimmer"]);
+        assert_eq!(
+            send(br#"{"on":true,"brightness_pct":40}"#),
+            ["cmnd/lamp/POWER", "cmnd/lamp/Dimmer"]
+        );
+        // Matched, with nothing to send: the bridge says so.
+        assert!(send(br#"{"color_temp":3000}"#).is_empty());
     }
 
     #[test]

@@ -119,7 +119,7 @@ fn issue_key(state: &AppState, mut rec: RuntimeRecord) -> anyhow::Result<IssuedK
         .ok_or_else(|| anyhow::anyhow!("plugin install is not configured on this server"))?;
     let secret = hc_auth::api_key::generate()?;
     rec.key_hash = secret.hash;
-    store(state).upsert(&rec)?;
+    svc::put_record(&store(state), &rec)?;
     // An external broker learns the secret now: core keeps only its hash.
     if let Some(m) = state.mosquitto_logins.clone() {
         let (user, secret) = (rec.plugin_id.clone(), secret.full_token.clone());
@@ -432,7 +432,7 @@ pub async fn remove_runtime(
     let placed = store.placements_for(&id).unwrap_or_default();
     // The runtime's login goes first, so that when it is pushed off below its
     // reconnect is refused.
-    if let Err(e) = store.delete(&id) {
+    if let Err(e) = svc::delete_record(&store, &id) {
         return err(StatusCode::INTERNAL_SERVER_ERROR, format!("store: {e}"));
     }
     // And from an external broker, before the push-off below.
@@ -608,11 +608,10 @@ pub async fn hello(
             "plugin runtimes are turned off in homecore.toml",
         );
     }
-    let Some(mut rec) = authenticate_runtime(&state, &id, &headers) else {
-        return err(
-            StatusCode::UNAUTHORIZED,
-            "homeCore doesn't know this key: it was reset, or the runtime was removed",
-        );
+    const UNKNOWN_KEY: &str =
+        "homeCore doesn't know this key: it was reset, or the runtime was removed";
+    let Some(rec) = authenticate_runtime(&state, &id, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, UNKNOWN_KEY);
     };
     // An image that names an interpreter series brings its own interpreter,
     // which is how runtimes worked before interpreters came from the registry.
@@ -649,20 +648,29 @@ pub async fn hello(
     // A runtime added before interpreters came from the registry is stored
     // with the series it was pinned to (`cp312-manylinux_2_28`). Its image now
     // reports the platform alone, and so does its record from here on.
-    rec.abi = req.capabilities.abi.clone();
-    rec.arch = Some(req.capabilities.arch);
-    rec.host_version = Some(req.host_version);
-    rec.hostname = Some(req.hostname);
-    rec.network_mode = Some(req.network_mode);
-    rec.source_ip = Some(source);
-    rec.page_port = req.page_port;
-    rec.page_url = req
-        .page_url
-        .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
-    rec.last_seen_at = Some(Utc::now());
-    if let Err(e) = store(&state).upsert(&rec) {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("store: {e}"));
-    }
+    //
+    // Only what the runtime reports is written, on the record as it is now:
+    // the copy read above may be behind a rename, a Reset login or a removal
+    // made while this request was in hand, and must not put any of it back.
+    let saved = svc::check_in(&store(&state), &rec, |rec| {
+        rec.abi = req.capabilities.abi.clone();
+        rec.arch = Some(req.capabilities.arch);
+        rec.host_version = Some(req.host_version);
+        rec.hostname = Some(req.hostname);
+        rec.network_mode = Some(req.network_mode);
+        rec.source_ip = Some(source);
+        rec.page_port = req.page_port;
+        rec.page_url = req
+            .page_url
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+        rec.last_seen_at = Some(Utc::now());
+    });
+    let rec = match saved {
+        Ok(Some(rec)) => rec,
+        // Removed, or its key reset, since the key was checked.
+        Ok(None) => return err(StatusCode::UNAUTHORIZED, UNKNOWN_KEY),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("store: {e}")),
+    };
     (
         StatusCode::OK,
         Json(HelloResponse {
@@ -879,9 +887,23 @@ pub async fn list_placements(
     // Seeing its own placements is the runtime saying hello, so it counts as
     // being seen — the alternative is a healthy runtime looking stale on the
     // admin screen between heartbeats.
-    let mut touched = rec;
-    touched.last_seen_at = Some(Utc::now());
-    let _ = store.upsert(&touched);
+    //
+    // Only the time is written, on the record as it is now: writing back the
+    // copy read above brought a runtime removed in the meantime back to life,
+    // or undid a Reset login.
+    match svc::check_in(&store, &rec, |r| r.last_seen_at = Some(Utc::now())) {
+        Ok(Some(_)) => {}
+        // Removed, or its key reset, since the key was checked: as unknown.
+        Ok(None) => return err(StatusCode::NOT_FOUND, "unknown runtime"),
+        Err(e) => tracing::warn!(
+            runtime_id = %rec.runtime_id,
+            error = %e,
+            "Could not record that runtime {} ({}) checked in ({e}); it is served its plugins \
+             all the same, and may show as not seen until its next check-in is saved",
+            rec.name,
+            rec.runtime_id
+        ),
+    }
 
     // The config served is the one on disk now, not the copy taken when the
     // plugin was placed. Core owns that file and the operator edits it in the

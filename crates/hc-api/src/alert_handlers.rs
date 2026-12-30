@@ -47,6 +47,18 @@ fn failed(e: anyhow::Error) -> axum::response::Response {
         .into_response()
 }
 
+/// A button's command that wasn't sent: 503 while homeCore isn't connected
+/// to its broker (try again shortly), as any device command answers; 500
+/// otherwise. It used to be 500 for both, so a client that retries a 503 gave
+/// up on a press that would have worked a few seconds later.
+fn press_failed(e: anyhow::Error) -> axum::response::Response {
+    (
+        crate::handlers::command_status(&e),
+        Json(json!({ "error": e.to_string() })),
+    )
+        .into_response()
+}
+
 fn invalid(msg: String) -> axum::response::Response {
     (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
 }
@@ -595,7 +607,7 @@ pub async fn press_alert(
                     Json(json!({ "status": "accepted", "alert": alert.id })),
                 )
                     .into_response(),
-                Err(e) => failed(e),
+                Err(e) => press_failed(e),
             }
         }
         AlertActionTarget::Plugin => {
@@ -622,5 +634,20 @@ pub async fn press_alert(
             .await
             .into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pressing an alert's button while homeCore had lost its broker was
+    /// answered 500, where the same command sent to the device is 503.
+    #[test]
+    fn a_press_that_cannot_reach_the_broker_is_503_and_other_failures_are_500() {
+        let down = press_failed(hc_mqtt_client::BrokerUnavailable.into());
+        assert_eq!(down.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let other = press_failed(anyhow::anyhow!("not a device id"));
+        assert_eq!(other.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

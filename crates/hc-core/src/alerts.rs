@@ -47,6 +47,12 @@ pub const OFFLINE_AFTER: Duration = Duration::from_secs(5 * 60);
 /// How long a plugin must be down before it is an alert: long enough for a
 /// crash and its restart to pass unremarked.
 pub const PLUGIN_DOWN_AFTER: Duration = Duration::from_secs(60);
+/// How long a plugin that kept stopping must stay up to be called back.
+pub const PLUGIN_BACK_AFTER: Duration = Duration::from_secs(120);
+/// Stops within this long of each other are one run of trouble.
+const PLUGIN_DROPS_WITHIN: Duration = Duration::from_secs(600);
+/// This many stops in [`PLUGIN_DROPS_WITHIN`] is a plugin that keeps stopping.
+const PLUGIN_DROPS_LOOP: usize = 3;
 /// How often the whole set is worked out again, for rules that depend on
 /// the time of day or on how long something has lasted.
 const TICK: Duration = Duration::from_secs(30);
@@ -110,6 +116,8 @@ pub struct PluginAlerts {
     /// Plugins core runs that are down, by plugin id: exited, or running but
     /// not heard from. Starting again doesn't end it; being heard from does.
     pub down: BTreeMap<String, Down>,
+    /// When each plugin lately stopped, to tell one that keeps stopping.
+    pub drops: BTreeMap<String, Vec<DateTime<Utc>>>,
     /// Knocked off the broker lately, by plugin id: see [`crate::plugin_health`].
     pub knocked: BTreeMap<String, crate::plugin_health::Knocked>,
     /// When each plugin was last knocked off, kept past [`Self::knocked`]'s
@@ -147,10 +155,26 @@ pub struct Refusal {
 
 /// A plugin that is down: since when, and its last status ("offline",
 /// "not_responding").
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Down {
     pub since: DateTime<Utc>,
     pub status: String,
+    /// When it was last heard from again, for a plugin that keeps stopping:
+    /// it is down still, until it has stayed up for [`PLUGIN_BACK_AFTER`].
+    pub back: Option<DateTime<Utc>>,
+}
+
+impl Down {
+    /// Down long enough to say so, and not back for good.
+    pub fn is_down(&self, now: DateTime<Utc>) -> bool {
+        let long = (now - self.since)
+            .to_std()
+            .is_ok_and(|e| e >= PLUGIN_DOWN_AFTER);
+        let back = self
+            .back
+            .is_some_and(|b| (now - b).to_std().is_ok_and(|e| e >= PLUGIN_BACK_AFTER));
+        long && !back
+    }
 }
 
 /// One device's alerts, as its plugin last published them.
@@ -266,23 +290,76 @@ impl PluginAlerts {
                 ..
             } => match status.as_str() {
                 "offline" | "not_responding" => {
+                    // A stop after being up (or the first) is counted: a
+                    // plugin that starts, connects and dies every half
+                    // minute was "back" each time it connected, never down
+                    // for the minute an alert takes, and nobody was told.
+                    let was_up = self.down.get(plugin_id).is_none_or(|d| d.back.is_some());
+                    let drops = self.drops.entry(plugin_id.clone()).or_default();
+                    if was_up {
+                        drops.push(*timestamp);
+                    }
+                    drops.retain(|t| {
+                        (*timestamp - *t)
+                            .to_std()
+                            .is_ok_and(|e| e <= PLUGIN_DROPS_WITHIN)
+                    });
+                    let since = match drops.first() {
+                        Some(first) if drops.len() >= PLUGIN_DROPS_LOOP => *first,
+                        _ => *timestamp,
+                    };
                     let d = self.down.entry(plugin_id.clone()).or_insert(Down {
-                        since: *timestamp,
+                        since,
                         status: status.clone(),
+                        back: None,
                     });
                     d.status = status.clone();
+                    d.back = None;
                     true
                 }
-                // Stopped by someone is not down; active is back.
-                "active" => self.down.remove(plugin_id).is_some(),
+                // Stopped by someone is not down; active is back, unless it
+                // keeps stopping: then only staying up is (see `settle`).
+                "active" => {
+                    let looping = self
+                        .drops
+                        .get(plugin_id)
+                        .is_some_and(|d| d.len() >= PLUGIN_DROPS_LOOP);
+                    match self.down.get_mut(plugin_id) {
+                        Some(d) if looping => {
+                            d.back = Some(*timestamp);
+                            true
+                        }
+                        Some(_) => self.down.remove(plugin_id).is_some(),
+                        None => false,
+                    }
+                }
                 // And what a stopped plugin last said no longer holds.
                 "stopped" => {
+                    self.drops.remove(plugin_id);
                     let down = self.down.remove(plugin_id).is_some();
                     self.notices.remove(plugin_id).is_some() || down
                 }
                 _ => false,
             },
             _ => false,
+        }
+    }
+
+    /// Let go of plugins that kept stopping and have now stayed up.
+    pub fn settle(&mut self, now: DateTime<Utc>) {
+        let back = |d: &Down| {
+            d.back
+                .is_some_and(|b| (now - b).to_std().is_ok_and(|e| e >= PLUGIN_BACK_AFTER))
+        };
+        let gone: Vec<String> = self
+            .down
+            .iter()
+            .filter(|(_, d)| back(d))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in gone {
+            self.down.remove(&id);
+            self.drops.remove(&id);
         }
     }
 
@@ -563,6 +640,31 @@ pub struct AlertNotify {
     pub service: Option<Arc<NotificationService>>,
     /// For the built-in kinds other than a low battery.
     pub channel: Option<String>,
+    /// Where the alerts already standing are noted, so a restart doesn't
+    /// send them again.
+    pub sent_file: Option<std::path::PathBuf>,
+}
+
+/// After a start, how long alerts noted as standing are kept though not seen
+/// yet: a plugin's alerts come back only once it has started and reported.
+const STANDING_GRACE: Duration = Duration::from_secs(300);
+
+/// The alerts noted as standing by an earlier run.
+fn read_standing(path: &std::path::Path) -> std::collections::BTreeSet<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(ids) => ids,
+            Err(e) => {
+                warn!(file = %path.display(), error = %e, "The note of alerts already sent ({}) can't be read: {e}. Alerts still standing from before this start may be sent once more; the note is rewritten at the next change", path.display());
+                Default::default()
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(e) => {
+            warn!(file = %path.display(), error = %e, "Could not read the note of alerts already sent ({}): {e}. Alerts still standing from before this start may be sent once more", path.display());
+            Default::default()
+        }
+    }
 }
 
 fn rank(s: AlertSeverity) -> u8 {
@@ -613,6 +715,16 @@ async fn run(
     // Automations a removed device turned off, as of an edit count.
     let mut off_seen: Option<(u64, Vec<RuleOff>)> = None;
     let mut primed = false;
+    // Alerts already standing, from this run or the one before. Only the
+    // first look after a start was held back, so anything that took longer
+    // to come back (a plugin's alerts, "open for 10 minutes") was sent again
+    // at every restart.
+    let started = tokio::time::Instant::now();
+    let mut standing = notify
+        .sent_file
+        .as_deref()
+        .map(read_standing)
+        .unwrap_or_default();
     let (outbox, inbox) = tokio::sync::mpsc::unbounded_channel::<Outgoing>();
     if let Some(svc) = notify.service.clone() {
         tokio::spawn(sender(svc, inbox));
@@ -680,6 +792,9 @@ async fn run(
             &cfg,
             &mut memory,
         );
+        if let Ok(mut p) = handle.plugins.write() {
+            p.settle(now);
+        }
         let plugins = handle.plugins.read().map(|p| p.clone()).unwrap_or_default();
         after.extend(from_plugins(&devices, &plugins, &topics, &before, now));
         after.extend(plugins_down(&plugins.down, &before, now));
@@ -715,13 +830,29 @@ async fn run(
         // page stayed empty and "on a leak, close the valve" ran when the
         // provider's timeout ran out, minutes late.
         if primed {
-            for alert in after.values().filter(|a| !before.contains_key(&a.id)) {
+            for alert in after
+                .values()
+                .filter(|a| !before.contains_key(&a.id) && !standing.contains(&a.id))
+            {
                 if let Some(out) = outgoing(&notify, &rules, &topics, &plugins, alert) {
                     let _ = outbox.send(out);
                 }
             }
         }
         primed = true;
+        let mut now_standing: std::collections::BTreeSet<String> = after.keys().cloned().collect();
+        if started.elapsed() < STANDING_GRACE {
+            now_standing.extend(standing.iter().cloned());
+        }
+        if now_standing != standing {
+            standing = now_standing;
+            if let Some(path) = &notify.sent_file {
+                let text = serde_json::to_string(&standing).unwrap_or_else(|_| "[]".into());
+                if let Err(e) = std::fs::write(path, text) {
+                    warn!(file = %path.display(), error = %e, "Could not note the alerts already sent in {}: {e}. Alerts are unaffected now; after a restart, ones still standing may be sent once more. Written again at the next change", path.display());
+                }
+            }
+        }
 
         for (id, alert) in &after {
             if before.get(id) != Some(alert) {
@@ -897,7 +1028,7 @@ pub fn plugins_down(
     now: DateTime<Utc>,
 ) -> BTreeMap<String, Alert> {
     down.iter()
-        .filter(|(_, d)| (now - d.since).to_std().is_ok_and(|e| e >= PLUGIN_DOWN_AFTER))
+        .filter(|(_, d)| d.is_down(now))
         .map(|(id, d)| {
             let name = plugin_name(id);
             let reason = if d.status == "not_responding" {
@@ -1072,6 +1203,10 @@ pub fn desired(
     // ---- time rules ----
     let by_id: HashMap<&str, &DeviceState> =
         devices.iter().map(|d| (d.device_id.as_str(), d)).collect();
+    // What is held now. A first-seen time kept for a rule that was then
+    // turned off (or whose device went away) was still there when it came
+    // back: "above 30 for 10 minutes" raised at once, on a time from before.
+    let mut holding: std::collections::HashSet<String> = std::collections::HashSet::new();
     for rule in rules.iter().filter(|r| r.enabled) {
         for device_id in &rule.device_ids {
             let Some(d) = by_id.get(device_id.as_str()) else {
@@ -1094,6 +1229,7 @@ pub fn desired(
                 AlertOp::Eq => since(d, &rule.attribute),
                 _ => None,
             };
+            holding.insert(id.clone());
             let from =
                 changed.unwrap_or_else(|| *memory.held_since.entry(id.clone()).or_insert(now));
             let held = rule
@@ -1122,6 +1258,10 @@ pub fn desired(
             });
         }
     }
+    memory.held_since.retain(|id, _| holding.contains(id));
+    memory
+        .offline_since
+        .retain(|id, _| by_id.contains_key(id.as_str()));
     out
 }
 
@@ -1494,6 +1634,80 @@ mod tests {
         }
     }
 
+    /// A channel that keeps what it was asked to send.
+    struct Kept(Arc<std::sync::Mutex<Vec<String>>>);
+    #[async_trait::async_trait]
+    impl hc_notify::NotifyChannel for Kept {
+        async fn send(&self, _title: &str, message: &str) -> anyhow::Result<()> {
+            self.0.lock().unwrap().push(message.to_string());
+            Ok(())
+        }
+    }
+
+    /// An alert that was standing before a restart and comes back a little
+    /// after it is not news; one that is new is.
+    #[tokio::test]
+    async fn an_alert_standing_before_a_restart_is_not_sent_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateStore::open(
+            dir.path().join("state.redb").to_str().unwrap(),
+            dir.path().join("history.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let sent_file = dir.path().join("alerts.sent");
+        std::fs::write(&sent_file, r#"["config:glue.toml:two"]"#).unwrap();
+        let bus = EventBus::new(64);
+        let handle = AlertsHandle::new();
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut svc = NotificationService::new();
+        svc.register("phone", Kept(sent.clone()));
+        spawn(
+            bus.clone(),
+            state,
+            handle.clone(),
+            None,
+            AlertNotify {
+                service: Some(Arc::new(svc)),
+                channel: Some("phone".into()),
+                sent_file: Some(sent_file.clone()),
+            },
+        );
+        let problem = |entry: &str| crate::config_problems::ConfigProblem {
+            file: "glue.toml".into(),
+            entry: entry.into(),
+            what: "helper".into(),
+            problem: "its id is not a timer id".into(),
+            fix: "use core.timer_tea".into(),
+        };
+        let listed = |n: usize| {
+            let handle = handle.clone();
+            async move {
+                let until = tokio::time::Instant::now() + Duration::from_secs(5);
+                while handle.list().len() != n && tokio::time::Instant::now() < until {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                assert_eq!(handle.list().len(), n);
+            }
+        };
+        handle.set_config_problems("glue.toml", vec![problem("one")]);
+        listed(1).await;
+        // "two" comes back a moment after the start, and "three" is new.
+        handle.set_config_problems("glue.toml", vec![problem("one"), problem("two")]);
+        listed(2).await;
+        handle.set_config_problems(
+            "glue.toml",
+            vec![problem("one"), problem("two"), problem("three")],
+        );
+        listed(3).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let sent = sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("three"));
+        let noted = std::fs::read_to_string(&sent_file).unwrap();
+        assert!(noted.contains("three") && noted.contains("two"));
+    }
+
     /// A provider that does not answer holds up its own message only: the
     /// alert is still published (automations) and listed (the alerts page).
     #[tokio::test]
@@ -1518,6 +1732,7 @@ mod tests {
             AlertNotify {
                 service: Some(Arc::new(svc)),
                 channel: Some("phone".into()),
+                sent_file: None,
             },
         );
         let problem = |entry: &str| crate::config_problems::ConfigProblem {
@@ -1740,6 +1955,36 @@ mod tests {
         );
         assert!(p.absorb(&status("plugin.lutron", "active", t0 + Span::seconds(90))));
         assert!(plugins_down(&p.down, &none, t0 + Span::seconds(100)).is_empty());
+        // One that keeps stopping is down though it connects each time:
+        // three stops, each followed by a heartbeat within seconds.
+        let mut p = PluginAlerts::default();
+        for n in 0..3 {
+            p.absorb(&status(
+                "plugin.zwave",
+                "offline",
+                t0 + Span::seconds(n * 25),
+            ));
+            p.absorb(&status(
+                "plugin.zwave",
+                "active",
+                t0 + Span::seconds(n * 25 + 5),
+            ));
+        }
+        let out = plugins_down(&p.down, &none, t0 + Span::seconds(61));
+        assert!(
+            out.contains_key("offline:plugin.zwave"),
+            "a crash loop is not an alert"
+        );
+        assert_eq!(out["offline:plugin.zwave"].raised_at, t0);
+        // It stays up: back after two minutes, and let go of.
+        let up = t0 + Span::seconds(55 + 121);
+        assert!(plugins_down(&p.down, &none, up).is_empty());
+        p.settle(up);
+        assert!(p.down.is_empty());
+        // One restart is not a loop.
+        p.absorb(&status("plugin.sonos", "offline", t0));
+        p.absorb(&status("plugin.sonos", "active", t0 + Span::seconds(5)));
+        assert!(plugins_down(&p.down, &none, t0 + Span::seconds(61)).is_empty());
         // Stopped by someone is not an alert.
         p.absorb(&status("plugin.hue", "offline", t0));
         p.absorb(&status("plugin.hue", "stopped", t0 + Span::seconds(1)));
@@ -2162,6 +2407,48 @@ mod tests {
             &mut memory,
         );
         assert_eq!(first, again);
+    }
+
+    /// A rule turned off and on again counts "for 15 minutes" afresh.
+    #[test]
+    fn a_rule_turned_back_on_counts_its_minutes_again() {
+        let now = Utc::now();
+        let d = device("freezer", json!({"temperature": -4.0}));
+        let mut rule = AlertRule {
+            id: "r4".into(),
+            device_ids: vec!["freezer".into()],
+            attribute: "temperature".into(),
+            value: json!(-10),
+            op: AlertOp::Above,
+            state_label: None,
+            after: None,
+            until: None,
+            for_minutes: Some(15),
+            mode: None,
+            mode_on: true,
+            ..garage_rule()
+        };
+        let mut memory = Memory::default();
+        let mut look = |rule: &AlertRule, when| {
+            pass(
+                std::slice::from_ref(&d),
+                std::slice::from_ref(rule),
+                &BTreeMap::new(),
+                when,
+                at(3, 0),
+                &mut memory,
+            )
+        };
+        assert!(look(&rule, now).is_empty());
+        rule.enabled = false;
+        assert!(look(&rule, now + Span::minutes(1)).is_empty());
+        rule.enabled = true;
+        let back = now + Span::minutes(60);
+        assert!(
+            look(&rule, back).is_empty(),
+            "raised on a time from before it was off"
+        );
+        assert_eq!(look(&rule, back + Span::minutes(16)).len(), 1);
     }
 
     #[test]

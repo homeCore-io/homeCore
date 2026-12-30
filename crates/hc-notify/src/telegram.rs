@@ -89,30 +89,39 @@ impl NotifyChannel for TelegramChannel {
         picture: &crate::Picture,
     ) -> Result<()> {
         let url = self.url("sendPhoto");
-        let photo = reqwest::multipart::Part::bytes(picture.bytes.clone())
-            .file_name(picture.name.clone())
-            .mime_str(&picture.mime)
-            .context("Telegram: the picture's type")?;
-        let mut form = reqwest::multipart::Form::new()
-            .text("chat_id", self.cfg.chat_id.clone())
-            .text("caption", caption(title, message))
-            .part("photo", photo);
-        if self.cfg.markdown {
-            form = form.text("parse_mode", "MarkdownV2");
-        }
-        let resp = self
-            .client
-            .post(&url)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(request_failed)?;
-        if !resp.status().is_success() {
+        // See `send` for why a refused markdown message goes again as plain.
+        let mut markdown = self.cfg.markdown;
+        loop {
+            let photo = reqwest::multipart::Part::bytes(picture.bytes.clone())
+                .file_name(picture.name.clone())
+                .mime_str(&picture.mime)
+                .context("Telegram: the picture's type")?;
+            let mut form = reqwest::multipart::Form::new()
+                .text("chat_id", self.cfg.chat_id.clone())
+                .text("caption", caption(title, message))
+                .part("photo", photo);
+            if markdown {
+                form = form.text("parse_mode", "MarkdownV2");
+            }
+            let resp = self
+                .client
+                .post(&url)
+                .multipart(form)
+                .send()
+                .await
+                .map_err(request_failed)?;
+            if resp.status().is_success() {
+                return Ok(());
+            }
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
+            if markdown && not_markdown(status.as_u16(), &body) {
+                tracing::warn!(chat = %self.cfg.chat_id, "Telegram refused a picture's caption as MarkdownV2 ({body}); sending it again as plain text. Turn markdown off for this channel, or escape the characters MarkdownV2 reserves in your own messages");
+                markdown = false;
+                continue;
+            }
             anyhow::bail!("Telegram API returned {status}: {body}");
         }
-        Ok(())
     }
 
     async fn send(&self, title: &str, message: &str) -> Result<()> {
@@ -124,36 +133,59 @@ impl NotifyChannel for TelegramChannel {
 
         let url = self.url("sendMessage");
 
-        let body = SendMessage {
-            chat_id: &self.cfg.chat_id,
-            text: &text,
-            parse_mode: if self.cfg.markdown {
-                Some("MarkdownV2")
-            } else {
-                None
-            },
-        };
-
-        let resp = self
-            .client
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(request_failed)?;
-
-        if !resp.status().is_success() {
+        // With markdown on, the text is sent as MarkdownV2, where a full
+        // stop, a dash or a bracket not escaped is an error: Telegram
+        // refused nearly every alert ("Garage Door open after 22:00.") and
+        // nothing arrived. A message it can't read as markdown goes again
+        // as plain text, so the words get there either way.
+        let mut markdown = self.cfg.markdown;
+        loop {
+            let body = SendMessage {
+                chat_id: &self.cfg.chat_id,
+                text: &text,
+                parse_mode: markdown.then_some("MarkdownV2"),
+            };
+            let resp = self
+                .client
+                .post(&url)
+                .json(&body)
+                .send()
+                .await
+                .map_err(request_failed)?;
+            if resp.status().is_success() {
+                return Ok(());
+            }
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
+            if markdown && not_markdown(status.as_u16(), &body) {
+                tracing::warn!(chat = %self.cfg.chat_id, "Telegram refused a message as MarkdownV2 ({body}); sending it again as plain text. Turn markdown off for this channel, or escape the characters MarkdownV2 reserves in your own messages");
+                markdown = false;
+                continue;
+            }
             anyhow::bail!("Telegram API returned {status}: {body}");
         }
-        Ok(())
     }
+}
+
+/// Whether Telegram's answer says the text is not valid markdown.
+fn not_markdown(status: u16, body: &str) -> bool {
+    status == 400 && body.contains("can't parse entities")
 }
 
 #[cfg(test)]
 mod caption_tests {
     use super::caption;
+
+    #[test]
+    fn a_markdown_refusal_is_told_from_other_errors() {
+        let refused = r#"{"ok":false,"error_code":400,"description":"Bad Request: can't parse entities: Character '.' is reserved and must be escaped with the preceding '\\'"}"#;
+        assert!(super::not_markdown(400, refused));
+        assert!(!super::not_markdown(
+            400,
+            r#"{"description":"Bad Request: chat not found"}"#
+        ));
+        assert!(!super::not_markdown(429, refused));
+    }
 
     #[test]
     fn a_caption_fits_telegrams_limit() {

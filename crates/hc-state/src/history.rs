@@ -179,12 +179,34 @@ fn compact_if_mostly_empty(conn: &Connection, min_free_bytes: u64) -> bool {
 /// A consistent copy of the history database at `dest`, compacted — for a
 /// backup. Copying the file itself would miss what is still in its WAL, and
 /// could catch a write half done.
+///
+/// `dest` must be the caller's own: a file already there is refused, not
+/// replaced. This used to remove whatever was at `dest` first, so two
+/// backups given the same name deleted each other's snapshot mid-copy. A
+/// snapshot that fails partway is removed.
 pub fn snapshot(src: &std::path::Path, dest: &std::path::Path) -> Result<()> {
-    let _ = std::fs::remove_file(dest);
+    if dest.exists() {
+        anyhow::bail!(
+            "history snapshot: {} already exists (another backup's?)",
+            dest.display()
+        );
+    }
     let conn = Connection::open_with_flags(src, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
         .context("history snapshot: could not open the database")?;
-    conn.execute("VACUUM INTO ?1", params![dest.to_string_lossy()])
-        .context("history snapshot failed")?;
+    if let Err(e) = conn.execute("VACUUM INTO ?1", params![dest.to_string_lossy()]) {
+        // Half a snapshot of a large history is gigabytes of disk.
+        return Err(match std::fs::remove_file(dest) {
+            Ok(()) => anyhow::Error::new(e).context("history snapshot failed"),
+            Err(rm) if rm.kind() == std::io::ErrorKind::NotFound => {
+                anyhow::Error::new(e).context("history snapshot failed")
+            }
+            Err(rm) => anyhow::Error::new(e).context(format!(
+                "history snapshot failed, and what it left at {} could not be removed ({rm}); \
+                 remove it by hand",
+                dest.display()
+            )),
+        });
+    }
     Ok(())
 }
 
@@ -911,5 +933,22 @@ mod file_tests {
             .query_row("SELECT COUNT(*) FROM state_history", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 3);
+    }
+
+    /// A snapshot removed whatever was at its destination before it began.
+    /// Two backups given the same name deleted each other's snapshot while
+    /// it was being copied into an archive. A file already there is now
+    /// refused and left as it is.
+    #[test]
+    fn a_snapshot_never_replaces_a_file_that_is_already_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h.db");
+        let store = HistoryStore::open(path.to_str().unwrap()).unwrap();
+        fill(&store, 3, Utc::now());
+        let snap = dir.path().join("snap.db");
+        std::fs::write(&snap, b"another backup's snapshot").unwrap();
+        let err = snapshot(&path, &snap).unwrap_err();
+        assert!(format!("{err:#}").contains("already exists"), "{err:#}");
+        assert_eq!(std::fs::read(&snap).unwrap(), b"another backup's snapshot");
     }
 }

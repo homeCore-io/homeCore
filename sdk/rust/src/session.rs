@@ -263,8 +263,11 @@ impl MqttDriver {
         let (online, connected) = tokio::sync::watch::channel(false);
         let s = Arc::clone(&session);
         let task = tokio::spawn(async move {
+            // What a failed connection left unsent, for the next one.
+            let mut unsent = crate::unsent::Unsent::default();
             loop {
                 let event = eventloop.poll().await;
+                unsent.after_poll(s.plugin_id(), &event, &mut eventloop);
                 match &event {
                     Ok(Event::Incoming(Packet::ConnAck(_))) => {
                         online.send_replace(true);

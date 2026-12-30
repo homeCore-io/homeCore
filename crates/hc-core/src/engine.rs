@@ -4217,6 +4217,45 @@ mod tests {
         );
     }
 
+    /// Switching a rule off stops the steps it called from another rule too.
+    #[tokio::test]
+    async fn switching_a_rule_off_stops_the_steps_it_called() {
+        let called = r#"Rule(id: "6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d1c71", name: "called", enabled: true, priority: 0,
+            trigger: ManualTrigger,
+            actions: [
+                RuleAction(enabled: true, action: Delay(duration_secs: 600)),
+                RuleAction(enabled: true, action: SetHubVariable(name: "called_ran", value: true)),
+            ])"#;
+        let caller = |enabled: bool| {
+            format!(
+                r#"Rule(id: "6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d1c72", name: "caller", enabled: {enabled}, priority: 0,
+                trigger: ManualTrigger,
+                actions: [RuleAction(enabled: true, action: RunRuleActions(rule_id: "6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d1c71"))])"#
+            )
+        };
+        let (engine, _dir) = an_engine(&[called, &caller(true)]).await;
+        let rule: Rule = ron::from_str(&caller(true)).unwrap();
+        engine
+            .fire_rule(&rule, TriggerContext::default())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(engine.in_flight.load(Ordering::SeqCst), 1);
+
+        let off: Rule = ron::from_str(&caller(false)).unwrap();
+        (engine.purge_callback())(&[off]);
+        let until = Instant::now() + Duration::from_secs(3);
+        while engine.in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            engine.in_flight.load(Ordering::SeqCst),
+            0,
+            "the called steps are still waiting"
+        );
+        assert!(engine.hub_vars.get("called_ran").is_none());
+    }
+
     /// A run that panicked never gave back its place in the counts: shutdown
     /// waited its full timeout and a Single rule read "already in-flight"
     /// for good. Nor was the run recorded.

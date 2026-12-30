@@ -145,6 +145,60 @@ pub fn open_broker_in_config(text: &str) -> Result<String> {
     Ok(doc.to_string())
 }
 
+/// Held across every change to a runtime's record, so a change that reads
+/// the record first ([`check_in`]) sees the latest one and nothing lands
+/// between its read and its write. homeCore is the only process with the
+/// database open, so this is as good as one transaction.
+static RUNTIME_RECORDS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn runtime_records() -> std::sync::MutexGuard<'static, ()> {
+    // Nothing is kept behind the lock, so one a panic poisoned is still good.
+    RUNTIME_RECORDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Save a runtime's whole record: a new runtime, or a new key for one.
+pub fn put_record(
+    store: &hc_state::PluginRuntimeStore,
+    record: &hc_state::RuntimeRecord,
+) -> Result<()> {
+    let _held = runtime_records();
+    store.upsert(record)
+}
+
+/// Remove a runtime's record, which ends its key. Whether there was one.
+pub fn delete_record(store: &hc_state::PluginRuntimeStore, runtime_id: &str) -> Result<bool> {
+    let _held = runtime_records();
+    store.delete(runtime_id)
+}
+
+/// Record what a runtime said when it checked in. `seen` is the record its
+/// key was checked against; `report` sets the check-in fields on the record
+/// as it is now. The record as saved, or `None` when nothing was written: the
+/// runtime was removed, or its key reset, since `seen` was read.
+///
+/// A check-in used to write back the whole record it had read when the
+/// request arrived. A runtime checks in every few seconds, so one that was
+/// removed or had its key reset in that moment came back: the removed runtime
+/// reappeared with a working key, or the old key outlived its reset.
+pub fn check_in(
+    store: &hc_state::PluginRuntimeStore,
+    seen: &hc_state::RuntimeRecord,
+    report: impl FnOnce(&mut hc_state::RuntimeRecord),
+) -> Result<Option<hc_state::RuntimeRecord>> {
+    let _held = runtime_records();
+    let Some(mut now) = store.get(&seen.runtime_id)? else {
+        return Ok(None);
+    };
+    if now.key_hash != seen.key_hash {
+        return Ok(None);
+    }
+    report(&mut now);
+    store.upsert(&now)?;
+    Ok(Some(now))
+}
+
 /// Every login core makes, checked when someone connects to the broker.
 ///
 /// Two kinds, both answered from what is true now, so a login works the moment
@@ -482,6 +536,71 @@ mod tests {
         assert!(!l.accepts("tasmota-plug", "wrong"));
         devices.remove("tasmota-plug").unwrap();
         assert!(!l.accepts("tasmota-plug", &pw));
+    }
+
+    fn runtime(id: &str, key_hash: &str) -> hc_state::RuntimeRecord {
+        hc_state::RuntimeRecord {
+            runtime_id: id.into(),
+            name: "R".into(),
+            kind: "python".into(),
+            abi: String::new(),
+            plugin_id: format!("plugin.python-{id}"),
+            key_hash: key_hash.into(),
+            homecore_url: "http://h:8080".into(),
+            max_plugins: None,
+            created_at: chrono::Utc::now(),
+            arch: None,
+            host_version: None,
+            hostname: None,
+            network_mode: None,
+            source_ip: None,
+            page_port: None,
+            page_url: None,
+            last_seen_at: None,
+        }
+    }
+
+    /// A check-in wrote back the whole record it read when its request
+    /// arrived: a runtime removed, or given a new key, while that request was
+    /// in hand came back as it had been. It now changes only what the runtime
+    /// reported, on the record as it is, and writes nothing when the runtime
+    /// is gone or its key is no longer the one that was checked.
+    #[test]
+    fn a_check_in_never_brings_back_a_removed_runtime_or_an_old_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = logins(dir.path()).runtimes;
+        put_record(&store, &runtime("rt-1", "hash-1")).unwrap();
+        let seen = store.get("rt-1").unwrap().unwrap();
+
+        // Renamed since the request read it: the check-in keeps the new name.
+        let mut renamed = seen.clone();
+        renamed.name = "Garage".into();
+        put_record(&store, &renamed).unwrap();
+        let saved = check_in(&store, &seen, |r| r.hostname = Some("box".into()))
+            .unwrap()
+            .expect("still there, same key");
+        assert_eq!(saved.name, "Garage");
+        let stored = store.get("rt-1").unwrap().unwrap();
+        assert_eq!(stored.name, "Garage");
+        assert_eq!(stored.hostname.as_deref(), Some("box"));
+
+        // Key reset since: the old key's check-in changes nothing.
+        let mut reset = stored.clone();
+        reset.key_hash = "hash-2".into();
+        put_record(&store, &reset).unwrap();
+        assert!(check_in(&store, &seen, |r| r.hostname = Some("old".into()))
+            .unwrap()
+            .is_none());
+        let stored = store.get("rt-1").unwrap().unwrap();
+        assert_eq!(stored.key_hash, "hash-2");
+        assert_eq!(stored.hostname.as_deref(), Some("box"));
+
+        // Removed since: it stays removed.
+        assert!(delete_record(&store, "rt-1").unwrap());
+        assert!(check_in(&store, &reset, |r| r.hostname = Some("x".into()))
+            .unwrap()
+            .is_none());
+        assert!(store.get("rt-1").unwrap().is_none());
     }
 
     #[test]

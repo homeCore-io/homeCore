@@ -25,7 +25,7 @@ use hc_types::event::AlertSeverity;
 use hc_types::plugin_notice::{NoticeLevel, PluginNotice};
 use serde::{Deserialize, Serialize};
 
-use crate::alerts::{Down, PluginAlerts, PLUGIN_DOWN_AFTER};
+use crate::alerts::{Down, PluginAlerts};
 
 /// How far back knock-offs count.
 pub const KNOCKED_WINDOW: Duration = Duration::minutes(5);
@@ -233,10 +233,7 @@ fn follows_from_connection(code: &str) -> bool {
 
 fn not_running(down: Option<&Down>, runs: bool, now: DateTime<Utc>) -> Option<HealthProblem> {
     let d = down?;
-    let long = (now - d.since)
-        .to_std()
-        .is_ok_and(|e| e >= PLUGIN_DOWN_AFTER);
-    long.then(|| HealthProblem {
+    d.is_down(now).then(|| HealthProblem {
         code: NOT_RUNNING.into(),
         state: HealthState::Failing,
         message: match (runs, d.status == "not_responding") {
@@ -310,6 +307,18 @@ fn unconfirmed(
         .collect();
     let bad: Vec<_> = recent.iter().filter(|o| !o.ok).collect();
     if bad.len() < UNCONFIRMED_DEGRADED_AT {
+        return None;
+    }
+    // One device that doesn't answer (unplugged, out of range) is that
+    // device's trouble, and each command to it is announced as such. While
+    // the plugin's other devices take their commands, it is not the plugin
+    // failing: an automation retrying a dead bulb made its whole plugin read
+    // Failing and raised a plugin alert.
+    let one_device = bad.iter().all(|o| o.device_id == bad[0].device_id);
+    let others_work = recent
+        .iter()
+        .any(|o| o.ok && o.device_id != bad[0].device_id);
+    if one_device && others_work {
         return None;
     }
     // The newest few, all gone wrong: a confirmed one before them doesn't
@@ -572,6 +581,7 @@ mod tests {
             Down {
                 since: now - Duration::minutes(5),
                 status: "offline".into(),
+                back: None,
             },
         );
         assert_eq!(health("plugin.hue", &p, now).problems[0].code, NOT_RUNNING);
@@ -588,6 +598,7 @@ mod tests {
             Down {
                 since: now - Duration::minutes(5),
                 status: "offline".into(),
+                back: None,
             },
         );
         p.knocked.insert("plugin.roku".into(), knocked(10, now));
@@ -677,6 +688,7 @@ mod tests {
                 .map(|i| crate::command_confirm::CommandOutcome {
                     at: now - Duration::seconds(10 - i),
                     ok: false,
+                    device_id: String::new(),
                 })
                 .collect(),
         );
@@ -715,10 +727,36 @@ mod tests {
                 .map(|(i, &ok)| crate::command_confirm::CommandOutcome {
                     at: now - Duration::seconds(n - i as i64),
                     ok,
+                    device_id: String::new(),
                 })
                 .collect(),
         );
         p
+    }
+
+    /// A dead bulb is not a failing plugin while the other lamps answer.
+    #[test]
+    fn one_device_that_does_not_answer_is_not_the_plugin_failing() {
+        let now = Utc::now();
+        let outcome = |i: i64, device: &str, ok| crate::command_confirm::CommandOutcome {
+            at: now - Duration::seconds(20 - i),
+            ok,
+            device_id: device.into(),
+        };
+        let mut p = PluginAlerts::default();
+        let mut log: std::collections::VecDeque<_> =
+            (0..6).map(|i| outcome(i, "hue.dead", false)).collect();
+        log.push_front(outcome(-1, "hue.lamp", true));
+        p.commands.insert("plugin.hue".into(), log.clone());
+        assert_eq!(health("plugin.hue", &p, now).state, HealthState::Ok);
+        // Two devices not answering, or nothing else heard from: the plugin.
+        log.push_back(outcome(7, "hue.other", false));
+        p.commands.insert("plugin.hue".into(), log);
+        assert_ne!(health("plugin.hue", &p, now).state, HealthState::Ok);
+        let only: std::collections::VecDeque<_> =
+            (0..6).map(|i| outcome(i, "hue.dead", false)).collect();
+        p.commands.insert("plugin.hue".into(), only);
+        assert_ne!(health("plugin.hue", &p, now).state, HealthState::Ok);
     }
 
     #[test]

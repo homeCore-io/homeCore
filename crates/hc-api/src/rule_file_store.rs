@@ -402,6 +402,32 @@ fn serialize_rule(rule: &Rule, path: &Path) -> Result<String> {
 
 // ── Device-deletion cascading ─────────────────────────────────────────────────
 
+/// What a rule's `error` says after a device it names was deleted.
+const DELETED_DEVICE_ERROR: &str = "references deleted device: ";
+/// Added to that error when the rule was off before the deletion, so pointing
+/// it at another device later doesn't turn on a rule a person turned off.
+/// Files written before this was recorded have no such ending and behave as
+/// they always did: turned on again when repointed.
+const ALREADY_OFF: &str = "; it was already off";
+
+fn deleted_device_error(device_id: &str, turned_off_by_deletion: bool) -> String {
+    if turned_off_by_deletion {
+        format!("{DELETED_DEVICE_ERROR}{device_id}")
+    } else {
+        format!("{DELETED_DEVICE_ERROR}{device_id}{ALREADY_OFF}")
+    }
+}
+
+/// Whether a deletion is why `rule` is (or is about to be) off: it is on now,
+/// or an earlier deletion turned it off.
+fn turned_off_by_deletion(rule: &Rule) -> bool {
+    rule.enabled
+        || rule
+            .error
+            .as_deref()
+            .is_some_and(|e| e.starts_with(DELETED_DEVICE_ERROR) && !e.ends_with(ALREADY_OFF))
+}
+
 /// Scan every rule file and replace all references to `device_id` with a
 /// `"DELETED:{device_id}"` placeholder.  Affected rules are disabled and
 /// annotated with `error`.
@@ -435,8 +461,11 @@ pub fn nullify_device_refs(
 
         if rule_references_device(&rule, device_id, devices) {
             replace_device_refs(&mut rule, device_id, &placeholder, devices);
+            rule.error = Some(deleted_device_error(
+                device_id,
+                turned_off_by_deletion(&rule),
+            ));
             rule.enabled = false;
-            rule.error = Some(format!("references deleted device: {device_id}"));
 
             let updated = serialize_rule(&rule, &path)
                 .with_context(|| format!("serialising rule {}", rule.name))?;
@@ -550,10 +579,15 @@ fn repoint_many(
             }
             replace_device_refs(&mut rule, &placeholder, to, &known);
             replace_device_refs(&mut rule, from, to, &known);
-            let deleted_error = format!("references deleted device: {from}");
-            if rule.error.as_deref() == Some(deleted_error.as_str()) {
+            // Turned on again only if the deletion is what turned it off. A
+            // rule the person had off before the device went carries the
+            // "already off" form of the error and stays off: every rule naming
+            // the deleted device used to come back on, wanted or not.
+            if rule.error.as_deref() == Some(deleted_device_error(from, true).as_str()) {
                 rule.error = None;
                 rule.enabled = true;
+            } else if rule.error.as_deref() == Some(deleted_device_error(from, false).as_str()) {
+                rule.error = None;
             }
             tracing::info!(
                 rule_name = %rule.name,
@@ -841,6 +875,70 @@ mod tests {
             panic!()
         };
         assert_eq!(device_id, "other_door");
+    }
+
+    /// Pointing a deleted device's rules at its replacement used to turn on
+    /// every one of them, including a rule the person had turned off before
+    /// the device went. Only the rules the deletion turned off come back on;
+    /// a file written before this was recorded still comes back on.
+    #[test]
+    fn repointing_a_deleted_device_leaves_off_a_rule_that_was_off_before() {
+        use super::{nullify_device_refs, repoint_device_refs, Rule, RuleFileStore};
+        use hc_types::device::DeviceState;
+        use hc_types::rule::Action;
+
+        let rule = |name: &str, enabled: bool, error: Option<&str>| -> Rule {
+            serde_json::from_value(serde_json::json!({
+                "id": uuid::Uuid::new_v4(),
+                "name": name,
+                "enabled": enabled,
+                "error": error,
+                "priority": 0,
+                "tags": [],
+                "trigger": "ManualTrigger",
+                "actions": [{ "action": { "SetDeviceState": {
+                    "device_id": "lamp_1", "state": { "on": true }
+                } } }],
+            }))
+            .unwrap()
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = RuleFileStore::new(dir.path());
+        store.write_rule(&rule("Was on", true, None)).unwrap();
+        store.write_rule(&rule("Was off", false, None)).unwrap();
+        let read = || -> Vec<Rule> {
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(|e| {
+                    let path = e.unwrap().path();
+                    let text = std::fs::read_to_string(&path).ok()?;
+                    super::parse_rule_file(&path, &text)
+                })
+                .collect()
+        };
+        let devices = vec![DeviceState::new("lamp_1", "Lamp", "test")];
+
+        let off = nullify_device_refs(dir.path(), "lamp_1", &devices).unwrap();
+        assert_eq!(off.len(), 2);
+        assert!(read().iter().all(|r| !r.enabled
+            && r.error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("references deleted device: lamp_1"))));
+        // As a file from before this was recorded: off, with the plain error.
+        let mut old = rule("Old file", false, None);
+        old.error = Some("references deleted device: lamp_1".into());
+        let Action::SetDeviceState { device_id, .. } = &mut old.actions[0].action else {
+            panic!()
+        };
+        *device_id = "DELETED:lamp_1".into();
+        store.write_rule(&old).unwrap();
+
+        let changed = repoint_device_refs(dir.path(), "lamp_1", "lamp_2", &[]).unwrap();
+        assert_eq!(changed.len(), 3);
+        for r in read() {
+            assert!(r.error.is_none(), "{}: {:?}", r.name, r.error);
+            assert_eq!(r.enabled, r.name != "Was off", "{}", r.name);
+        }
     }
 
     /// Deleting a device turns off a rule that names it only in a field the

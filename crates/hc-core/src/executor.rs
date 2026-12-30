@@ -1336,6 +1336,20 @@ fn run_single_action(
                     debug!(script = %snippet, count = effects.len(), "action: RunScript — executing side effects");
                 }
                 for effect in effects {
+                    // A script's device command goes the way a step's does:
+                    // held for confirmation, and refused at once when the
+                    // broker is away. Sent straight to the broker, a command
+                    // the device never took was nobody's news.
+                    let effect = match effect {
+                        ScriptSideEffect::SetDeviceState { device_id, state } => {
+                            debug!(device = %device_id, payload = %state, "RunScript: set_device_state");
+                            let change = DeviceChange::homecore("script")
+                                .with_correlation_id(ctx.correlation_id.clone());
+                            publish_device_command(&ctx, &device_id, state, change).await?;
+                            continue;
+                        }
+                        other => other,
+                    };
                     execute_script_effect(
                         effect,
                         ctx.publish.clone(),
@@ -1644,6 +1658,7 @@ fn run_single_action(
                             confirm: ctx.confirm.clone(),
                         });
                         let sub_snapshot = ctx.device_cache.snapshot();
+                        let sub_exit = Arc::clone(&sub_ctx.exit_flag);
                         // Use execute_actions so per-action enabled flags are respected.
                         //
                         // On a task of its own, awaited here: each level of rules
@@ -1658,7 +1673,23 @@ fn run_single_action(
                             sub_snapshot,
                             call_depth + 1,
                         )));
-                        match (&mut nested.0).await {
+                        // The called steps have a stop of their own (their
+                        // ExitRule ends them, not the caller), so the
+                        // caller's stop is handed down: switched off,
+                        // restarted or deleted, the calling rule's run
+                        // stopped while the steps it had called went on to
+                        // turn the light off ten minutes later.
+                        let joined = loop {
+                            tokio::select! {
+                                joined = &mut nested.0 => break joined,
+                                _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                                    if ctx.exit_flag.load(Ordering::SeqCst) {
+                                        sub_exit.store(true, Ordering::SeqCst);
+                                    }
+                                }
+                            }
+                        };
+                        match joined {
                             Ok(result) => result?,
                             Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
                             Err(e) => {
@@ -2381,18 +2412,36 @@ fn run_single_action(
                     hold_ms = ?hold_duration_ms, "action: WaitForExpression — waiting"
                 );
                 let device_cache = Arc::clone(&ctx.device_cache);
+                let rule_name = ctx.rule_name.clone();
                 let wait_fut = async move {
                     let mut hold_start: Option<Instant> = None;
+                    // The last failure said, so each is said once. Read as
+                    // "not yet" without a word, an expression with a typo
+                    // waited for ever and nothing anywhere said why.
+                    let mut said: Option<String> = None;
                     loop {
                         let snap = device_cache.snapshot();
                         let expr = expression.clone();
-                        let result = tokio::task::spawn_blocking(move || {
+                        let checked = tokio::task::spawn_blocking(move || {
                             ScriptRuntime::new_with_devices(snap).eval_condition(&expr)
                         })
                         .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .unwrap_or(false);
+                        .map_err(|e| format!("the check stopped: {e}"))
+                        .and_then(|r| r.map_err(|e| format!("{e:#}")));
+                        let result = match checked {
+                            Ok(passed) => passed,
+                            Err(why) => {
+                                if said.as_deref() != Some(why.as_str()) {
+                                    warn!(
+                                        rule = %rule_name, expression = %crate::text::head(&expression, 120), error = %why,
+                                        "Rule '{rule_name}' is waiting for an expression that can't be worked out: {why}. It counts as not yet true and is checked again every {poll_ms} ms{}; fix the expression if this is a mistake in it",
+                                        if timeout_ms.is_some() { " until the step's timeout" } else { ", with no timeout, so the run waits until it is stopped" }
+                                    );
+                                    said = Some(why);
+                                }
+                                false
+                            }
+                        };
 
                         if result {
                             match hold_duration_ms {
