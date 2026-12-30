@@ -136,7 +136,7 @@ async fn came_back(bus: &EventBus, store: &StateStore, plugin_id: &str, marked: 
         back += 1;
     }
     if back > 0 {
-        info!(plugin_id, devices = back, "Plugin {plugin_id} is back without having restarted; its {back} devices that were marked unavailable are available again");
+        info!(plugin_id, devices = back, "Plugin {plugin_id} is back; its {back} devices that were marked unavailable and have not been heard from since are shown available again. Each one's own next report says otherwise if it is not");
     }
 }
 
