@@ -362,22 +362,26 @@ pub async fn update_runtime(
     Path(id): Path<String>,
     Json(req): Json<UpdateRuntimeRequest>,
 ) -> impl IntoResponse {
-    let Ok(Some(mut rec)) = store(&state).get(&id) else {
-        return err(StatusCode::NOT_FOUND, "unknown runtime");
+    let name = match req.name.as_deref().map(str::trim) {
+        Some("") => return err(StatusCode::UNPROCESSABLE_ENTITY, "give the runtime a name"),
+        other => other.map(str::to_string),
     };
-    if let Some(name) = req.name {
-        let name = name.trim();
-        if name.is_empty() {
-            return err(StatusCode::UNPROCESSABLE_ENTITY, "give the runtime a name");
+    let max_plugins = req.max_plugins;
+    let rec = match crate::plugin_runtimes::change_record(&store(&state), &id, |rec| {
+        if let Some(name) = name {
+            rec.name = name;
         }
-        rec.name = name.to_string();
-    }
-    if let Some(max) = req.max_plugins {
-        rec.max_plugins = max.filter(|n| *n > 0);
-    }
-    if let Err(e) = store(&state).upsert(&rec) {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("store: {e}"));
-    }
+        if let Some(max) = max_plugins {
+            rec.max_plugins = max.filter(|n| *n > 0);
+        }
+    }) {
+        Ok(Some(rec)) => rec,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "unknown runtime"),
+        Err(e) => {
+            tracing::error!(runtime_id = %id, error = %e, "Could not save the change to plugin runtime {id}: {e}. Nothing was changed; try again");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, format!("store: {e}"));
+        }
+    };
     (StatusCode::OK, Json(summary(&rec))).into_response()
 }
 

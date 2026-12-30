@@ -167,6 +167,25 @@ pub fn put_record(
     store.upsert(record)
 }
 
+/// Change a runtime's record as it is now (its name, its limit). The record
+/// as saved, or `None` when there is no such runtime.
+///
+/// A change used to write back the whole record it had read, so a rename
+/// that crossed a key reset put the old key back.
+pub fn change_record(
+    store: &hc_state::PluginRuntimeStore,
+    runtime_id: &str,
+    change: impl FnOnce(&mut hc_state::RuntimeRecord),
+) -> Result<Option<hc_state::RuntimeRecord>> {
+    let _held = runtime_records();
+    let Some(mut now) = store.get(runtime_id)? else {
+        return Ok(None);
+    };
+    change(&mut now);
+    store.upsert(&now)?;
+    Ok(Some(now))
+}
+
 /// Remove a runtime's record, which ends its key. Whether there was one.
 pub fn delete_record(store: &hc_state::PluginRuntimeStore, runtime_id: &str) -> Result<bool> {
     let _held = runtime_records();

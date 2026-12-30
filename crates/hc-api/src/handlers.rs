@@ -1260,6 +1260,39 @@ fn built_in_mode_refusal(id: &str) -> axum::response::Response {
         .into_response()
 }
 
+/// A mode a person made, deleted as a device: its entry in the modes file
+/// and its definition go too, as they do under `DELETE /modes/{id}`.
+///
+/// Only the device went before, so the mode came back at the next start (or
+/// the next change to the modes file) with nothing having asked for it.
+async fn forget_mode_deleted_as_device(s: &AppState, id: &str) {
+    if !hc_core::core_ids::is_core_kind(id, hc_core::mode_manager::MODE_PREFIX) {
+        return;
+    }
+    if let Some(path) = s.modes_path.as_ref() {
+        if let Err(e) = hc_core::mode_manager::remove_mode_if_listed(path, id) {
+            tracing::warn!(mode_id = %id, error = %e, "Deleted mode {id} as a device, but could not take it out of {} ({e}); if it is listed there it comes back at the next start. Delete it again from Modes", path.display());
+        }
+    }
+    let mut definitions = match load_mode_definitions(s) {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!(mode_id = %id, error = %e, "Deleted mode {id} as a device, but the mode definitions could not be read ({e}); a schedule made for it may be left behind");
+            return;
+        }
+    };
+    let Some(pos) = definitions.iter().position(|d| d.mode_id == id) else {
+        return;
+    };
+    let definition = definitions.remove(pos);
+    if let Err(e) = remove_managed_rules(s, &definition.generated_rule_ids).await {
+        tracing::warn!(mode_id = %id, error = %e, "Deleted mode {id} as a device, but the automations made for its schedule could not be removed ({e}); remove them from Automations");
+    }
+    if let Err(e) = save_mode_definitions(s, &definitions) {
+        tracing::warn!(mode_id = %id, error = %e, "Deleted mode {id} as a device, but its definition could not be removed ({e}); delete it again from Modes");
+    }
+}
+
 pub async fn delete_device(
     State(s): State<AppState>,
     _: DevicesWrite,
@@ -1297,6 +1330,7 @@ pub async fn delete_device(
         }
         Ok(true) => {}
     }
+    forget_mode_deleted_as_device(&s, &id).await;
 
     // Nullify references to this device in all rule files, then return a summary.
     let affected_rules = match &s.rule_file_store {
@@ -1466,6 +1500,7 @@ pub async fn bulk_delete_devices(
             }
             Ok(true) => {
                 deleted += 1;
+                forget_mode_deleted_as_device(&s, id).await;
                 if let Some(rfs) = &s.rule_file_store {
                     for name in rfs.device_removed(id, devices_before_delete.clone()).await {
                         if !affected_rules.contains(&name) {
@@ -6774,6 +6809,7 @@ pub async fn delete_plugin_devices(
         match s.store.delete_device(id).await {
             Ok(true) => {
                 deleted += 1;
+                forget_mode_deleted_as_device(&s, id).await;
                 if let Some(rfs) = &s.rule_file_store {
                     for name in rfs.device_removed(id, devices_before_delete.clone()).await {
                         if !affected_rules.contains(&name) {
@@ -13129,6 +13165,36 @@ mod route_tests {
         assert_eq!(st, StatusCode::OK, "{body}");
         assert_eq!(body["updated"], json!(2), "{body}");
         assert_eq!(body["failed"], json!([]));
+    }
+
+    /// A mode a person made, deleted from the device list, used to stay in
+    /// the modes file and come back at the next start.
+    #[tokio::test]
+    async fn a_mode_deleted_as_a_device_leaves_the_modes_file_too() {
+        let (_, token, mut s, dir) = app().await;
+        let modes = dir.path().join("modes.toml");
+        std::fs::write(
+            &modes,
+            "[[modes]]\nid = \"core.mode_guests\"\nname = \"Guests\"\nkind = \"manual\"\n",
+        )
+        .unwrap();
+        s.modes_path = Some(std::sync::Arc::new(modes.clone()));
+        s.store
+            .upsert_device(&DeviceState::new("core.mode_guests", "Guests", "core.mode"))
+            .await
+            .unwrap();
+        let app = crate::router(s.clone(), None);
+        let (st, body) = call(
+            &app,
+            &token,
+            "DELETE",
+            "/api/v1/devices/core.mode_guests",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let left = std::fs::read_to_string(&modes).unwrap();
+        assert!(!left.contains("core.mode_guests"), "{left}");
     }
 
     /// `DELETE /devices/core.mode_night` removed the built-in mode's device

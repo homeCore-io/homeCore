@@ -276,6 +276,18 @@ pub fn remove_mode(path: &Path, id: &str) -> Result<()> {
     write_modes(path, &modes)
 }
 
+/// Take the mode out of the modes file if it is listed there. Whether it was.
+pub fn remove_mode_if_listed(path: &Path, id: &str) -> Result<bool> {
+    let mut modes = read_modes_file(path)?;
+    let before = modes.len();
+    modes.retain(|m| m.id != id);
+    if modes.len() == before {
+        return Ok(false);
+    }
+    write_modes(path, &modes)?;
+    Ok(true)
+}
+
 // ── Solar helpers ──────────────────────────────────────────────────────────
 
 /// Whether a solar mode is currently active based on local clock.
