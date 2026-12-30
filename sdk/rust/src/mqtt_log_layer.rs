@@ -98,10 +98,37 @@ impl<S: Subscriber> Layer<S> for MqttLogLayer {
             },
         };
 
-        if let Ok(payload) = serde_json::to_vec(&line) {
+        if let Some(payload) = payload_that_fits(&state.topic, line) {
             self.client_try_publish(state, payload);
         }
     }
+}
+
+/// How much of a line's message is kept when the whole line is too large.
+const CUT_MESSAGE_CHARS: usize = 4000;
+
+/// The line as the bytes to publish on `topic`. A line too large for
+/// homeCore's broker (a plugin logging a whole response body) used to be sent
+/// as it was: rumqttc refused it and ended the plugin's connection. It is cut
+/// instead: the start of its message, without its fields, and a note of how
+/// large it was. Nothing is logged about it from here, because this runs
+/// inside the logger; the note in the line is the record.
+fn payload_that_fits(topic: &str, mut line: LogLine) -> Option<Vec<u8>> {
+    // A line that cannot be written as JSON cannot be reported through the
+    // logger it came from either; the plugin's own log file has it.
+    let payload = serde_json::to_vec(&line).ok()?;
+    // Fixed header (≤5), topic length (2); QoS 0 has no packet id.
+    let size = payload.len() + topic.len() + 7;
+    if size <= crate::MAX_PUBLISH_BYTES {
+        return Some(payload);
+    }
+    let start: String = line.message.chars().take(CUT_MESSAGE_CHARS).collect();
+    line.message = format!(
+        "{start}… (cut: this log line was {size} bytes, more than the {} homeCore's broker accepts; the plugin's own log file has all of it)",
+        crate::MAX_PUBLISH_BYTES
+    );
+    line.fields = serde_json::Value::Null;
+    serde_json::to_vec(&line).ok()
 }
 
 impl MqttLogLayer {
@@ -303,5 +330,57 @@ mod tests {
             Some("light.foo")
         );
         assert_eq!(v.fields.get("count").and_then(|x| x.as_i64()), Some(5));
+    }
+
+    fn line(message: String, fields: serde_json::Value) -> LogLine {
+        LogLine {
+            timestamp: chrono::Utc::now(),
+            level: "INFO".into(),
+            target: "hc_test".into(),
+            message,
+            fields,
+        }
+    }
+
+    /// A log line larger than the broker accepts was published as it was:
+    /// rumqttc refused it and the plugin lost its connection for logging.
+    #[test]
+    fn a_log_line_too_large_for_the_broker_is_cut_and_says_so() {
+        let topic = "homecore/plugins/plugin.test/logs";
+        let body = "ü".repeat(crate::MAX_PUBLISH_BYTES);
+        let payload = payload_that_fits(
+            topic,
+            line(
+                format!("Answer was {body}"),
+                serde_json::json!({"body": body}),
+            ),
+        )
+        .unwrap();
+        assert!(payload.len() + topic.len() + 7 <= crate::MAX_PUBLISH_BYTES);
+        let sent: LogLine = serde_json::from_slice(&payload).unwrap();
+        assert!(
+            sent.message.starts_with("Answer was üü"),
+            "{}",
+            sent.message
+        );
+        assert!(
+            sent.message.contains("(cut: this log line was "),
+            "{}",
+            sent.message
+        );
+        assert!(sent.fields.is_null());
+        assert_eq!(sent.target, "hc_test");
+    }
+
+    #[test]
+    fn a_log_line_that_fits_is_sent_whole() {
+        let payload = payload_that_fits(
+            "homecore/plugins/plugin.test/logs",
+            line("Lamp on".into(), serde_json::json!({"device": "hue.a"})),
+        )
+        .unwrap();
+        let sent: LogLine = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(sent.message, "Lamp on");
+        assert_eq!(sent.fields["device"], "hue.a");
     }
 }

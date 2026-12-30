@@ -132,11 +132,15 @@ impl Resolution {
 }
 
 /// One settled command, kept per plugin for its health.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandOutcome {
     pub at: DateTime<Utc>,
     /// Confirmed. `false` is unconfirmed or failed.
     pub ok: bool,
+    /// The device commanded: trouble with one device is told from trouble
+    /// with the plugin.
+    #[serde(default)]
+    pub device_id: String,
 }
 
 struct Pending {
@@ -646,7 +650,7 @@ impl CommandConfirm {
         // against (one turning on a mode that follows the sun is the
         // sender's mistake). Those not confirmed are still announced.
         if !is_core(&p.sent.device_id, &p.sent.plugin_id) {
-            self.record(&p.sent.plugin_id, ok);
+            self.record(&p.sent.plugin_id, &p.sent.device_id, ok);
         }
         if !ok {
             let (status, message, code) = match &r {
@@ -711,12 +715,16 @@ impl CommandConfirm {
 
     /// Count a settled command against its plugin; wake the alert engine
     /// when this one went differently from the last.
-    fn record(&self, plugin_id: &str, ok: bool) {
+    fn record(&self, plugin_id: &str, device_id: &str, ok: bool) {
         let changed = match self.inner.plugins.write() {
             Ok(mut plugins) => {
                 let log = plugins.commands.entry(plugin_id.to_string()).or_default();
                 let changed = log.back().map_or(!ok, |last| last.ok != ok);
-                log.push_back(CommandOutcome { at: Utc::now(), ok });
+                log.push_back(CommandOutcome {
+                    at: Utc::now(),
+                    ok,
+                    device_id: device_id.to_string(),
+                });
                 while log.len() > OUTCOMES_KEPT {
                     log.pop_front();
                 }

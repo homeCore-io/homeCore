@@ -537,11 +537,14 @@ fn to_json_number(f: f64) -> JsonValue {
 
 /// Execute a list of rule actions against the provided context and device snapshot.
 ///
-/// `snapshot` is a frozen-at-fire-time view of device state used by Rhai
-/// scripts.  It stays consistent across all script evaluations within one
-/// rule firing. `ctx.device_cache` (the devices as they are now) is used by
-/// `WaitForExpression`, `RunRuleActions` and the repeat loops, which need
-/// device states as they are now.
+/// `snapshot` is the devices as they were when the rule fired, read by Rhai
+/// scripts and if/otherwise questions. Steps that follow one another without
+/// waiting all read the same view. After a step that waits (a delay, a wait
+/// for an event, an expression or an alert, or steps holding one) the view
+/// is taken again from `ctx.device_cache`, the devices as they are now: what
+/// a rule asks after waiting, it asks about the house after the wait.
+/// `WaitForExpression`, `RunRuleActions` and the repeat loops read
+/// `ctx.device_cache` themselves.
 ///
 /// Actions with `enabled = false` are skipped and recorded as `Skipped` in the
 /// action trace.
@@ -565,10 +568,48 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+/// Whether the step waits, or holds steps that may: after it, time has
+/// passed and the devices are read again.
+fn may_wait(action: &Action) -> bool {
+    let any = |actions: &[Action]| actions.iter().any(may_wait);
+    match action {
+        Action::Delay { .. }
+        | Action::DelayPerMode { .. }
+        | Action::WaitForEvent { .. }
+        | Action::WaitForExpression { .. }
+        | Action::WaitAlertCleared { .. }
+        // Another rule's steps: not known here.
+        | Action::RunRuleActions { .. } => true,
+        Action::RepeatUntil {
+            actions,
+            interval_ms,
+            ..
+        }
+        | Action::RepeatWhile {
+            actions,
+            interval_ms,
+            ..
+        }
+        | Action::RepeatCount {
+            actions,
+            interval_ms,
+            ..
+        } => interval_ms.is_some_and(|ms| ms > 0) || any(actions),
+        Action::Parallel { actions } | Action::ForEachAlert { actions, .. } => any(actions),
+        Action::Conditional {
+            then_actions,
+            else_if,
+            else_actions,
+            ..
+        } => any(then_actions) || any(else_actions) || else_if.iter().any(|b| any(&b.actions)),
+        _ => false,
+    }
+}
+
 async fn execute_actions_at(
     actions: Vec<RuleAction>,
     ctx: Arc<ExecutorContext>,
-    snapshot: DeviceSnapshot,
+    mut snapshot: DeviceSnapshot,
     call_depth: u32,
 ) -> Result<()> {
     let total = actions.len();
@@ -600,6 +641,7 @@ async fn execute_actions_at(
             }
             continue;
         }
+        let waited = may_wait(&ra.action);
         execute_one(
             ra.action,
             idx,
@@ -609,6 +651,12 @@ async fn execute_actions_at(
             call_depth,
         )
         .await?;
+        // The steps after a wait used to read the devices as they were when
+        // the rule fired: "wait 10 minutes, then if the door is still open"
+        // asked about the door of ten minutes before, and always said yes.
+        if waited {
+            snapshot = ctx.device_cache.snapshot();
+        }
     }
     Ok(())
 }
@@ -642,7 +690,7 @@ fn mirrored(state: &JsonValue, trigger: &TriggerContext) -> JsonValue {
 }
 
 /// Whether an if/otherwise's question is answered yes, against the devices
-/// as they were when the rule fired.
+/// as they were when the rule fired, or after the rule's last wait.
 async fn if_passes(
     check: &IfCheck,
     snapshot: &DeviceSnapshot,
@@ -737,7 +785,7 @@ fn check_passes(cond: &Condition, snapshot: &DeviceSnapshot) -> Result<bool> {
 fn execute_actions_inner(
     actions: Vec<Action>,
     ctx: Arc<ExecutorContext>,
-    snapshot: DeviceSnapshot,
+    mut snapshot: DeviceSnapshot,
     call_depth: u32,
 ) -> BoxFut {
     Box::pin(async move {
@@ -747,6 +795,7 @@ fn execute_actions_inner(
                 debug!(rule = %ctx.rule_name, "execute_actions: ExitRule — stopping");
                 break;
             }
+            let waited = may_wait(&action);
             execute_one(
                 action,
                 idx,
@@ -756,6 +805,11 @@ fn execute_actions_inner(
                 call_depth,
             )
             .await?;
+            // As in `execute_actions_at`: after a wait, the devices as
+            // they are now.
+            if waited {
+                snapshot = ctx.device_cache.snapshot();
+            }
         }
         Ok(())
     })
@@ -1193,6 +1247,23 @@ fn run_single_action(
                     payload_len = payload.len(),
                     "action: PublishMqtt"
                 );
+                // A device command is for now. Retained, the broker sent it
+                // again to the plugin at every reconnect and every start, and
+                // the device did it again each time (a door that toggled).
+                let retain = if retain
+                    && hc_types::device_id::parse_device_topic(&topic)
+                        .is_some_and(|t| t.kind == "cmd")
+                {
+                    warn!(
+                        rule = %ctx.rule_name,
+                        topic,
+                        "Rule '{}' asked to publish a retained message to the device command topic {topic}; it is sent without retain, because a retained command is run again every time the device's plugin reconnects. Turn retain off in this step",
+                        ctx.rule_name
+                    );
+                    false
+                } else {
+                    retain
+                };
                 match &ctx.publish {
                     Some(ph) => {
                         if retain {
@@ -1336,6 +1407,20 @@ fn run_single_action(
                     debug!(script = %snippet, count = effects.len(), "action: RunScript — executing side effects");
                 }
                 for effect in effects {
+                    // A script's device command goes the way a step's does:
+                    // held for confirmation, and refused at once when the
+                    // broker is away. Sent straight to the broker, a command
+                    // the device never took was nobody's news.
+                    let effect = match effect {
+                        ScriptSideEffect::SetDeviceState { device_id, state } => {
+                            debug!(device = %device_id, payload = %state, "RunScript: set_device_state");
+                            let change = DeviceChange::homecore("script")
+                                .with_correlation_id(ctx.correlation_id.clone());
+                            publish_device_command(&ctx, &device_id, state, change).await?;
+                            continue;
+                        }
+                        other => other,
+                    };
                     execute_script_effect(
                         effect,
                         ctx.publish.clone(),
@@ -1644,6 +1729,7 @@ fn run_single_action(
                             confirm: ctx.confirm.clone(),
                         });
                         let sub_snapshot = ctx.device_cache.snapshot();
+                        let sub_exit = Arc::clone(&sub_ctx.exit_flag);
                         // Use execute_actions so per-action enabled flags are respected.
                         //
                         // On a task of its own, awaited here: each level of rules
@@ -1658,7 +1744,23 @@ fn run_single_action(
                             sub_snapshot,
                             call_depth + 1,
                         )));
-                        match (&mut nested.0).await {
+                        // The called steps have a stop of their own (their
+                        // ExitRule ends them, not the caller), so the
+                        // caller's stop is handed down: switched off,
+                        // restarted or deleted, the calling rule's run
+                        // stopped while the steps it had called went on to
+                        // turn the light off ten minutes later.
+                        let joined = loop {
+                            tokio::select! {
+                                joined = &mut nested.0 => break joined,
+                                _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                                    if ctx.exit_flag.load(Ordering::SeqCst) {
+                                        sub_exit.store(true, Ordering::SeqCst);
+                                    }
+                                }
+                            }
+                        };
+                        match joined {
                             Ok(result) => result?,
                             Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
                             Err(e) => {
@@ -1690,7 +1792,20 @@ fn run_single_action(
                 );
                 let mut rx = bus.subscribe();
                 let wait_fut = async {
-                    while let Ok(event) = rx.recv().await {
+                    loop {
+                        let event = match rx.recv().await {
+                            Ok(event) => event,
+                            // Skipped events ended the wait as if the event
+                            // had come: the rule carried on early. The one
+                            // waited for may be among the skipped, which
+                            // can't be known, so the wait goes on to the
+                            // next one or its timeout.
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                warn!(rule = %ctx.rule_name, skipped = n, "Rule '{}' is waiting for an event and homeCore skipped {n} events it was too busy to read; if the awaited one was among them, the rule waits for the next or for its timeout", ctx.rule_name);
+                                continue;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        };
                         let matched = match &event {
                             Event::Custom { event_type, .. } => {
                                 et.as_deref() == Some(event_type.as_str())
@@ -1738,18 +1853,22 @@ fn run_single_action(
                 alerts.sort_by_key(|a| a.raised_at);
                 debug!(rule = %ctx.rule_name, count = alerts.len(), "action: ForEachAlert");
                 let before = ctx.current_alert.lock().unwrap().clone();
-                for alert in alerts {
+                // A turn that waited leaves the next one the devices as
+                // they are now, not as they were when the rule fired.
+                let turns_wait = actions.iter().any(may_wait);
+                for (turn, alert) in alerts.into_iter().enumerate() {
                     if ctx.exit_flag.load(Ordering::SeqCst) {
                         break;
                     }
                     *ctx.current_alert.lock().unwrap() = Some(alert);
-                    let run = execute_actions_inner(
-                        actions.clone(),
-                        Arc::clone(&ctx),
-                        snapshot.clone(),
-                        call_depth,
-                    )
-                    .await;
+                    let view = if turns_wait && turn > 0 {
+                        ctx.device_cache.snapshot()
+                    } else {
+                        snapshot.clone()
+                    };
+                    let run =
+                        execute_actions_inner(actions.clone(), Arc::clone(&ctx), view, call_depth)
+                            .await;
                     if run.is_err() {
                         *ctx.current_alert.lock().unwrap() = before;
                         return run;
@@ -1827,10 +1946,31 @@ fn run_single_action(
                         } else {
                             let id = alert.id.clone();
                             let wait = async {
-                                while let Ok(e) = rx.recv().await {
-                                    if matches!(&e, Event::AlertCleared { alert_id, .. } if *alert_id == id)
-                                    {
-                                        return;
+                                loop {
+                                    match rx.recv().await {
+                                        Ok(Event::AlertCleared { alert_id, .. })
+                                            if alert_id == id =>
+                                        {
+                                            return
+                                        }
+                                        Ok(_) => {}
+                                        // Skipped events ended the wait as
+                                        // "cleared", so the otherwise steps
+                                        // (the escalation) never ran for an
+                                        // alert still standing. The alert
+                                        // itself says whether it cleared.
+                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(
+                                            _,
+                                        )) => {
+                                            if !still(&id) {
+                                                return;
+                                            }
+                                        }
+                                        // No more events will come: the
+                                        // timeout decides.
+                                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                            std::future::pending::<()>().await
+                                        }
                                     }
                                 }
                             };
@@ -2381,18 +2521,36 @@ fn run_single_action(
                     hold_ms = ?hold_duration_ms, "action: WaitForExpression — waiting"
                 );
                 let device_cache = Arc::clone(&ctx.device_cache);
+                let rule_name = ctx.rule_name.clone();
                 let wait_fut = async move {
                     let mut hold_start: Option<Instant> = None;
+                    // The last failure said, so each is said once. Read as
+                    // "not yet" without a word, an expression with a typo
+                    // waited for ever and nothing anywhere said why.
+                    let mut said: Option<String> = None;
                     loop {
                         let snap = device_cache.snapshot();
                         let expr = expression.clone();
-                        let result = tokio::task::spawn_blocking(move || {
+                        let checked = tokio::task::spawn_blocking(move || {
                             ScriptRuntime::new_with_devices(snap).eval_condition(&expr)
                         })
                         .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .unwrap_or(false);
+                        .map_err(|e| format!("the check stopped: {e}"))
+                        .and_then(|r| r.map_err(|e| format!("{e:#}")));
+                        let result = match checked {
+                            Ok(passed) => passed,
+                            Err(why) => {
+                                if said.as_deref() != Some(why.as_str()) {
+                                    warn!(
+                                        rule = %rule_name, expression = %crate::text::head(&expression, 120), error = %why,
+                                        "Rule '{rule_name}' is waiting for an expression that can't be worked out: {why}. It counts as not yet true and is checked again every {poll_ms} ms{}; fix the expression if this is a mistake in it",
+                                        if timeout_ms.is_some() { " until the step's timeout" } else { ", with no timeout, so the run waits until it is stopped" }
+                                    );
+                                    said = Some(why);
+                                }
+                                false
+                            }
+                        };
 
                         if result {
                             match hold_duration_ms {
@@ -2974,6 +3132,7 @@ mod alert_step_tests {
             alert_id: "a".into(),
             device_id: "wled_1".into(),
             alert: None,
+            reason: None,
         })
         .unwrap();
         tokio::time::timeout(Duration::from_secs(2), run)
@@ -2982,6 +3141,45 @@ mod alert_step_tests {
             .unwrap()
             .unwrap();
         assert!(!ctx.exit_flag.load(Ordering::SeqCst));
+    }
+
+    /// When homeCore skipped events it was too busy to read, the wait ended
+    /// as if the alert had cleared: the otherwise steps, the escalation,
+    /// never ran for an alert that was still standing.
+    #[tokio::test]
+    async fn skipped_events_do_not_end_a_wait_for_an_alert_as_cleared() {
+        let a = update("a", "wled_1");
+        let (ctx, bus) = ctx_with(vec![a.clone()], Some(&a));
+        let step = Action::WaitAlertCleared {
+            alert_id: None,
+            timeout_secs: 1,
+            otherwise: vec![Action::ExitRule],
+        };
+        let run = tokio::spawn(execute_actions_inner(
+            vec![step],
+            Arc::clone(&ctx),
+            DeviceSnapshot::new(),
+            0,
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // More than the bus holds, before the wait reads any.
+        for n in 0..200 {
+            bus.publish(Event::Custom {
+                timestamp: chrono::Utc::now(),
+                event_type: "noise".into(),
+                payload: serde_json::json!({ "n": n }),
+            })
+            .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            ctx.exit_flag.load(Ordering::SeqCst),
+            "still standing at the timeout: otherwise ran"
+        );
     }
 
     /// Switched off (its device removed, say) while waiting: the run ends at
@@ -3254,6 +3452,88 @@ mod tests {
             let n = passes(&ctx);
             assert!((1..20).contains(&n), "until={until}: {n} passes");
         }
+    }
+
+    /// Steps after a wait read the devices as they were when the rule fired:
+    /// "wait, then if the door is still open" asked about the door of before
+    /// the wait. Steps with no wait between them still share one view.
+    #[tokio::test]
+    async fn steps_after_a_wait_read_the_devices_as_they_are_now() {
+        let open = |v: bool| HashMap::from([("open".to_string(), serde_json::json!(v))]);
+        let if_open = || Action::Conditional {
+            condition: IfCheck::Script(r#"device_state("door")["open"] == true"#.into()),
+            then_actions: vec![count_pass()],
+            else_if: vec![],
+            else_actions: vec![],
+        };
+        let wait = || Action::WaitForExpression {
+            expression: "false".into(),
+            poll_interval_ms: Some(10),
+            timeout_ms: Some(120),
+            hold_duration_ms: None,
+        };
+        // The wait as a step of the rule, and inside an if.
+        let held = || Action::Conditional {
+            condition: IfCheck::Script("true".into()),
+            then_actions: vec![wait()],
+            else_if: vec![],
+            else_actions: vec![],
+        };
+        for the_wait in [wait(), held()] {
+            let ctx = ExecutorContext::for_test();
+            ctx.device_cache.insert("door".into(), open(true));
+            let fired = ctx.device_cache.snapshot();
+            // The door closes before the rule runs its first step; the
+            // steps before the wait still go by the rule's firing.
+            ctx.device_cache.insert("door".into(), open(false));
+            let steps = vec![ra(if_open()), ra(the_wait), ra(if_open())];
+            execute_actions(steps, Arc::clone(&ctx), fired)
+                .await
+                .unwrap();
+            assert_eq!(passes(&ctx), 1, "open at the firing, closed after the wait");
+        }
+    }
+
+    /// When homeCore skipped events it was too busy to read, a wait for an
+    /// event ended as if the event had come, and the rule carried on early.
+    #[tokio::test]
+    async fn skipped_events_do_not_end_a_wait_for_an_event() {
+        let bus = EventBus::new(64);
+        let mut ctx = Arc::try_unwrap(ExecutorContext::for_test()).ok().unwrap();
+        ctx.event_bus = Some(bus.clone());
+        let ctx = Arc::new(ctx);
+        let steps = vec![
+            ra(Action::WaitForEvent {
+                event_type: Some("go".into()),
+                device_id: None,
+                attribute: None,
+                timeout_ms: None,
+            }),
+            ra(count_pass()),
+        ];
+        let run = tokio::spawn(execute_actions(steps, Arc::clone(&ctx), empty_snapshot()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let send = |event_type: &str| {
+            bus.publish(Event::Custom {
+                timestamp: chrono::Utc::now(),
+                event_type: event_type.into(),
+                payload: serde_json::json!({}),
+            })
+            .unwrap();
+        };
+        // More than the bus holds, before the wait reads any.
+        for _ in 0..200 {
+            send("noise");
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(passes(&ctx), 0, "the wait goes on");
+        send("go");
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(passes(&ctx), 1);
     }
 
     /// A rule that runs itself stops at the depth limit. The depth used to

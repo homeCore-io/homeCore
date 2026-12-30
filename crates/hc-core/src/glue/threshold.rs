@@ -68,12 +68,24 @@ pub async fn recalculate(state: &StateStore, pub_bus: &EventBus, device_id: &str
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
+    // A source that isn't there said nothing: the threshold kept its last
+    // state for good, with no word of why (an id mistyped in glue.toml, a
+    // name where an id belongs, a device since removed).
     let source_val = match state.get_device(&source_id).await {
         Ok(Some(d)) => d.attributes.get(source_attr).and_then(|v| v.as_f64()),
-        _ => None,
+        Ok(None) => {
+            warn!(%device_id, source = %source_id, "Threshold {device_id} follows {source_id}, which is not a device homeCore knows (a source is named by its device id); it keeps its last state. Point it at a device that exists");
+            return;
+        }
+        Err(e) => {
+            warn!(%device_id, source = %source_id, error = %e, "Could not read {source_id}, the source of threshold {device_id}: {e}. It keeps its last state until its source changes again");
+            return;
+        }
     };
 
+    // No reading yet, or not a number: nothing to compare until it reports one.
     let Some(val) = source_val else {
+        tracing::debug!(%device_id, source = %source_id, attribute = source_attr, "Threshold source has no numeric reading yet");
         return;
     };
 

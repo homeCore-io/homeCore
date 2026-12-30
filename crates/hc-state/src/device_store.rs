@@ -302,12 +302,49 @@ impl DeviceStore {
         true
     }
 
+    /// Take in what `state` reports for a known device, in memory like
+    /// [`upsert_state_only`](Self::upsert_state_only), whatever its metadata
+    /// says: the name, room and the rest stay as the record holds them now.
+    /// `false` when there is no such device.
+    ///
+    /// For core's own devices (a timer counting, a helper changing): they
+    /// read the record, change its state and write it back whole. A rename
+    /// landing between the two was written over with the old name.
+    pub fn write_state(&self, state: &DeviceState) -> bool {
+        let mut cache = self.cache.write().unwrap();
+        let Some(current) = cache.get(&state.device_id) else {
+            return false;
+        };
+        let merged = current.with_state_of(state);
+        self.cache_insert(&mut cache, &merged);
+        self.dirty.lock().unwrap().insert(state.device_id.clone());
+        true
+    }
+
     /// Write a device, and say what kind of write it was — so the caller can
     /// announce a new device or changed metadata without a second read.
     ///
     /// The previous record is compared under `writing`, so two writers racing
     /// on one device each compare against what the other actually left.
     pub fn upsert(&self, state: &DeviceState) -> Result<DeviceWrite> {
+        Ok(self
+            .write(state, false)?
+            .expect("a write that may add a device always writes"))
+    }
+
+    /// [`upsert`](Self::upsert), but only if the device is still there:
+    /// `None`, and nothing written, when it is not.
+    ///
+    /// For a writer that read the device, worked on it and writes it back (a
+    /// state report, an availability). Someone removing the device in between
+    /// had it written straight back as a new device: it was in the list
+    /// again, and among the removed devices too. The check is made under the
+    /// lock [`delete`](Self::delete) holds, so the two cannot cross.
+    pub fn upsert_existing(&self, state: &DeviceState) -> Result<Option<DeviceWrite>> {
+        self.write(state, true)
+    }
+
+    fn write(&self, state: &DeviceState, only_existing: bool) -> Result<Option<DeviceWrite>> {
         let json = serde_json::to_string(state).context("device state serialisation failed")?;
         let _writing = self.writing.lock().unwrap();
         let write_txn = self.db.begin_write()?;
@@ -323,6 +360,8 @@ impl DeviceStore {
                 None if table.get(state.device_id.as_str())?.is_some() => {
                     DeviceWrite::MetadataChanged
                 }
+                // Dropping the transaction writes nothing.
+                None if only_existing => return Ok(None),
                 None => DeviceWrite::Added,
             };
             table.insert(state.device_id.as_str(), json.as_str())?;
@@ -334,7 +373,75 @@ impl DeviceStore {
         // Unmarked under the cache lock: a state-only change landing after
         // this marks its device again, and the next flush writes it.
         self.dirty.lock().unwrap().remove(&state.device_id);
-        Ok(kind)
+        Ok(Some(kind))
+    }
+
+    /// Change a device as it stands now: `change` is given the newest record
+    /// and what it leaves is written, all under the store's own write path.
+    /// `None` when there is no such device. The id can't be changed.
+    ///
+    /// **Why not read, change and [`upsert`](Self::upsert).** A caller that
+    /// read a device, waited on anything, then wrote its copy back put the
+    /// whole record back as it was read: a state report that arrived in
+    /// between was undone, so renaming a lamp or moving it to another room
+    /// could show it on again after it had gone off. Here only what `change`
+    /// touches is changed. `change` may be run twice (a report can land while
+    /// the write commits), so it must set values, not toggle them.
+    pub fn update(
+        &self,
+        device_id: &str,
+        change: &dyn Fn(&mut DeviceState),
+    ) -> Result<Option<(DeviceWrite, DeviceState)>> {
+        let apply = |current: &DeviceState| {
+            let mut state = current.clone();
+            change(&mut state);
+            state.device_id = current.device_id.clone();
+            state
+        };
+        let _writing = self.writing.lock().unwrap();
+        let Some(read) = self.cache.read().unwrap().get(device_id).cloned() else {
+            return Ok(None);
+        };
+        let state = apply(&read);
+        let json = serde_json::to_string(&state).context("device state serialisation failed")?;
+        let before = serde_json::to_string(&*read).context("device state serialisation failed")?;
+        if json == before {
+            return Ok(Some((DeviceWrite::StateOnly, state)));
+        }
+        let kind = if read.same_metadata(&state) {
+            DeviceWrite::StateOnly
+        } else {
+            DeviceWrite::MetadataChanged
+        };
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(DEVICES)?;
+            table.insert(device_id, json.as_str())?;
+        }
+        write_txn.commit()?;
+
+        let mut cache = self.cache.write().unwrap();
+        match cache.get(device_id) {
+            // Nothing landed while this committed: memory and disk agree.
+            Some(current) if Arc::ptr_eq(current, &read) => {
+                cache.insert(device_id.to_string(), Arc::new(state.clone()));
+                self.dirty.lock().unwrap().remove(device_id);
+                self.seen.lock().unwrap().remove(device_id);
+                Ok(Some((kind, state)))
+            }
+            // A report landed meanwhile (reports don't wait on `writing`):
+            // the change is laid over it rather than over what was read, and
+            // the next flush puts the newer state on disk.
+            Some(current) => {
+                let state = apply(current);
+                cache.insert(device_id.to_string(), Arc::new(state.clone()));
+                self.dirty.lock().unwrap().insert(device_id.to_string());
+                Ok(Some((kind, state)))
+            }
+            // Removals hold `writing`, so this can't be; said rather than
+            // putting back a device that is gone.
+            None => Ok(None),
+        }
     }
 
     /// Every device, each an owned copy. Readers that only look should use
@@ -525,6 +632,66 @@ mod seen_tests {
         assert_eq!(store.flush_seen().unwrap(), 0, "nothing left to write");
     }
 
+    /// A timer's tick written from a copy read before a rename keeps the rename.
+    #[test]
+    fn a_state_write_keeps_a_rename_made_since_the_device_was_read() {
+        let (_dir, _db, store) = store();
+        let timer = DeviceState::new("core.timer_tea", "Tea", "core.timer");
+        store.upsert(&timer).unwrap();
+        let mut read = store.get("core.timer_tea").unwrap().unwrap();
+        store
+            .update("core.timer_tea", &|d| {
+                d.name_override = Some("Kettle".into())
+            })
+            .unwrap();
+        read.attributes
+            .insert("state".into(), serde_json::json!("running"));
+        assert!(store.write_state(&read));
+        let now = store.get("core.timer_tea").unwrap().unwrap();
+        assert_eq!(now.name_override.as_deref(), Some("Kettle"));
+        assert_eq!(now.attributes["state"], serde_json::json!("running"));
+        assert!(!store.write_state(&DeviceState::new("ghost", "g", "p")));
+    }
+
+    /// A rename made from a copy read before a state report used to put the
+    /// whole old record back, undoing the report. A change through `update`
+    /// touches only what it names, and reaches disk.
+    #[test]
+    fn a_change_keeps_a_state_report_made_since_the_caller_read_the_device() {
+        let (_dir, db, store) = store();
+        let lamp = DeviceState::new("lamp", "Lamp", "plugin.x");
+        store.upsert(&lamp).unwrap();
+        // What a handler read before it waited on something else.
+        let _stale = store.get("lamp").unwrap().unwrap();
+
+        let mut report = lamp.clone();
+        report
+            .attributes
+            .insert("on".into(), serde_json::json!(true));
+        assert!(store.upsert_state_only(&report));
+
+        let (kind, written) = store
+            .update("lamp", &|d| d.name_override = Some("Reading lamp".into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(kind, DeviceWrite::MetadataChanged);
+        assert_eq!(written.attributes["on"], serde_json::json!(true));
+        let now = store.get("lamp").unwrap().unwrap();
+        assert_eq!(now.name_override.as_deref(), Some("Reading lamp"));
+        assert_eq!(now.attributes["on"], serde_json::json!(true));
+        let disk = on_disk(&db, "lamp");
+        assert_eq!(disk.name_override.as_deref(), Some("Reading lamp"));
+        assert_eq!(disk.attributes["on"], serde_json::json!(true));
+
+        // Nothing to change: nothing written, and said to be so.
+        let (kind, _) = store
+            .update("lamp", &|d| d.name_override = Some("Reading lamp".into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(kind, DeviceWrite::StateOnly);
+        assert!(store.update("ghost", &|_| {}).unwrap().is_none());
+    }
+
     #[test]
     fn a_newer_full_write_wins_and_an_older_one_does_not() {
         let (_dir, db, store) = store();
@@ -545,6 +712,38 @@ mod seen_tests {
             "the full write superseded it"
         );
         assert_eq!(on_disk(&db, "lamp").last_seen, lamp.last_seen);
+    }
+
+    /// A state report read the device, and wrote it back after someone had
+    /// removed it: the device was added again, listed and removed at once.
+    #[test]
+    fn a_device_removed_meanwhile_is_not_written_back() {
+        let (_dir, _db, store) = store();
+        let mut lamp = DeviceState::new("test.lamp", "Lamp", "plugin.test");
+        store.upsert(&lamp).unwrap();
+
+        // Still there: written, state or metadata.
+        lamp.attributes.insert("on".into(), serde_json::json!(true));
+        assert_eq!(
+            store.upsert_existing(&lamp).unwrap(),
+            Some(DeviceWrite::StateOnly)
+        );
+        lamp.name = "Lamp two".into();
+        assert_eq!(
+            store.upsert_existing(&lamp).unwrap(),
+            Some(DeviceWrite::MetadataChanged)
+        );
+
+        // Removed while the report was being worked out.
+        assert!(store.delete("test.lamp").unwrap());
+        lamp.attributes
+            .insert("on".into(), serde_json::json!(false));
+        assert!(!store.upsert_state_only(&lamp));
+        assert_eq!(store.upsert_existing(&lamp).unwrap(), None);
+        assert!(store.get("test.lamp").unwrap().is_none());
+        assert!(store.list().unwrap().is_empty());
+        // A new device still goes in the usual way.
+        assert_eq!(store.upsert(&lamp).unwrap(), DeviceWrite::Added);
     }
 
     #[test]

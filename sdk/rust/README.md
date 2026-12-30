@@ -296,9 +296,12 @@ without handing the session to `run`:
   `driver.session().publisher()` publishes, and `driver.shutdown()` marks
   your devices offline and disconnects within the stop deadline.
 - **You drive the session.** `Session::attach(client, plugin_id)` on your
-  own rumqttc client; pass every event of your event loop to
-  `session.observe(&event, &eventloop.pending)`, and wait as long as it
-  returns after a failed poll. Set `TCP_NODELAY` on your event loop.
+  own rumqttc client; after every poll of your event loop call
+  `session.after_poll(&event, &mut eventloop)`, and wait as long as it
+  returns after a failed poll. It also sends again what a failed connection
+  left unsent; the older `session.observe(&event, &eventloop.pending)` does
+  everything but that, so move to `after_poll`. Set `TCP_NODELAY` on your
+  event loop.
 
 Either way the session behaves like a plugin `run` drives: it subscribes
 again to what it tracks on every connect, says its alerts again, publishes

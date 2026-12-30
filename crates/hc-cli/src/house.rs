@@ -225,13 +225,22 @@ async fn find_device(client: &Client, wanted: &str) -> Result<Value> {
         .await
     {
         Ok(d) => return Ok(d),
-        Err(e) if is_status(&e, 404) => {}
+        Err(e) if not_found_by_id(&e) => {}
         Err(e) => return Err(e),
     }
     let devices: Vec<Value> = client.get("/devices").await?;
     pick(devices, wanted, "device", |d| {
         (str_of(d, "device_id"), device_name(d))
     })
+}
+
+/// Whether homeCore's answer to `GET /devices/{wanted}` means "look for it by
+/// name instead". 404 is an id no device has. 400 is what homeCore answers for
+/// anything that is not shaped like an id (`<instance>.<local id>`), which is
+/// every name: `Porch`, `Kitchen lamp`. Only 404 used to count, so every
+/// device command given a name stopped at the 400 and never searched.
+fn not_found_by_id(e: &anyhow::Error) -> bool {
+    is_status(e, 404) || is_status(e, 400)
 }
 
 fn device_name(d: &Value) -> String {
@@ -259,6 +268,23 @@ async fn room_names(client: &Client) -> HashMap<String, String> {
         .collect()
 }
 
+/// The attributes `state_summary` shows, by the names every plugin reports
+/// them under (`hc_types::device_vocabulary`). The list used to hold
+/// `brightness`, `contact` and `water`, names no device reports any more, so
+/// a dimmed light, a door sensor and a leak sensor showed nothing.
+const SUMMARY_ATTRIBUTES: [&str; 10] = [
+    "brightness_pct",
+    "position",
+    "locked",
+    "open",
+    "motion",
+    "water_detected",
+    "temperature",
+    "humidity",
+    "state",
+    "volume",
+];
+
 /// What a device is doing, in a few words: the attributes people check.
 fn state_summary(d: &Value) -> String {
     if d["available"] == json!(false) {
@@ -269,19 +295,7 @@ fn state_summary(d: &Value) -> String {
     if let Some(on) = a["on"].as_bool() {
         parts.push(if on { "on" } else { "off" }.to_string());
     }
-    for key in [
-        "brightness",
-        "position",
-        "locked",
-        "open",
-        "contact",
-        "motion",
-        "water",
-        "temperature",
-        "humidity",
-        "state",
-        "volume",
-    ] {
+    for key in SUMMARY_ATTRIBUTES {
         if parts.len() >= 3 {
             break;
         }
@@ -720,9 +734,46 @@ mod tests {
 
     #[test]
     fn summary_reads_the_usual_attributes() {
-        let d = json!({"available": true, "attributes": {"on": true, "brightness": 80}});
-        assert_eq!(state_summary(&d), "on brightness=80");
+        let d = json!({"available": true, "attributes": {"on": true, "brightness_pct": 80}});
+        assert_eq!(state_summary(&d), "on brightness_pct=80");
         let off = json!({"available": false, "attributes": {"on": true}});
         assert_eq!(state_summary(&off), "offline");
+    }
+
+    /// The summary read `brightness`, `contact` and `water`; devices report
+    /// `brightness_pct`, `open` and `water_detected`, so the column was empty
+    /// for them.
+    #[test]
+    fn summary_reads_the_shared_attribute_names() {
+        let door = json!({"available": true, "attributes": {"open": true, "battery_pct": 90}});
+        assert_eq!(state_summary(&door), "open=true");
+        let leak = json!({"available": true, "attributes": {"water_detected": false}});
+        assert_eq!(state_summary(&leak), "water_detected=false");
+        let old = json!({
+            "available": true,
+            "attributes": {"brightness": 80, "contact": true, "water": true}
+        });
+        assert_eq!(state_summary(&old), "");
+    }
+
+    /// homeCore answers 400, not 404, for a name in the id's place. Only 404
+    /// led to the search by name, so `hc-cli device get Porch` always failed.
+    #[test]
+    fn a_name_in_the_ids_place_leads_to_the_search_by_name() {
+        let answer = |status: u16| -> anyhow::Error {
+            ApiError {
+                status,
+                method: "GET".into(),
+                path: "/api/v1/devices/Porch".into(),
+                body: String::new(),
+            }
+            .into()
+        };
+        assert!(not_found_by_id(&answer(400)));
+        assert!(not_found_by_id(&answer(404)));
+        assert!(!not_found_by_id(&answer(401)));
+        assert!(!not_found_by_id(&answer(403)));
+        assert!(!not_found_by_id(&answer(500)));
+        assert!(!not_found_by_id(&anyhow::anyhow!("no route to host")));
     }
 }

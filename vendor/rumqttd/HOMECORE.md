@@ -33,7 +33,12 @@ subscribe to. homeCore needs that to keep one plugin off another's devices
   checked before it is appended, a refused one dropped without
   disconnecting (`RouterError::NotAuthorized`); every subscription filter
   is checked, a refused one answered with failure (0x80); a will is checked
-  at connect and dropped if refused.
+  at connect and dropped if refused; a saved session (`clean_session =
+  false`) is given back only if the login connecting now may subscribe to
+  every filter it holds, and is dropped otherwise (the client starts a new
+  session, `session_present = false`). rumqttd keeps a session under its
+  client id alone, so without this a login that connected with another
+  login's client id was sent that one's subscriptions.
 
 With no authorizer set, rumqttd behaves as published. Tests:
 `crates/hc-broker/tests/topic_checks.rs`.

@@ -424,6 +424,41 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
+/// How long the registry's server has to take a connection.
+const CONNECT_WITHIN: std::time::Duration = std::time::Duration::from_secs(15);
+/// How long it may send nothing, before its answer or in the middle of one.
+/// Not a limit on the whole download: a runtime is hundreds of megabytes.
+const IDLE_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The HTTP client the registry is fetched with: one that gives up on a
+/// server that stops answering.
+///
+/// It had no time limit of any kind. A registry that took the connection and
+/// then said nothing (or a download whose route went away halfway) left the
+/// install waiting for good, holding the lock that lets one install run at a
+/// time, so every later install waited behind it; nothing was logged.
+fn http_client(
+    connect_within: std::time::Duration,
+    idle_for: std::time::Duration,
+) -> reqwest::Client {
+    match reqwest::Client::builder()
+        .connect_timeout(connect_within)
+        .read_timeout(idle_for)
+        .build()
+    {
+        Ok(client) => client,
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                "Could not build the registry's HTTP client with its time limits ({e}); using \
+                 one without, so a registry that stops answering can hold an install up until \
+                 the request is given up"
+            );
+            reqwest::Client::new()
+        }
+    }
+}
+
 /// A client for a remote (or local) signed registry index.
 ///
 /// The index is fetched and signature-checked **fresh on every call** — never
@@ -441,7 +476,7 @@ impl RegistryClient {
         Self {
             url,
             public_key,
-            http: reqwest::Client::new(),
+            http: http_client(CONNECT_WITHIN, IDLE_FOR),
         }
     }
 
@@ -498,26 +533,21 @@ impl RegistryClient {
         Ok((pv, idx))
     }
 
-    /// Resolve `(artifact, resolved_version)` for `id` (latest, or a specific
-    /// version) matching this host's os/arch.
-    pub async fn resolve(&self, id: &str, version: Option<&str>) -> Result<(ArtifactRef, String)> {
-        let idx = self.index().await?;
-        let plugin = idx
-            .plugin(id)
-            .ok_or_else(|| anyhow!("plugin `{id}` is not in the registry"))?;
-        let pv = match version {
-            Some(v) => plugin
-                .version(v)
-                .ok_or_else(|| anyhow!("version `{v}` of `{id}` not found"))?,
-            None => plugin
-                .latest()
-                .ok_or_else(|| anyhow!("`{id}` has no published versions"))?,
-        };
-        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
-        let art = pv
-            .artifact_for(os, arch)
-            .ok_or_else(|| anyhow!("no `{id}` {} artifact for {os}/{arch}", pv.version))?;
-        Ok((art.clone(), pv.version.clone()))
+    /// Resolve `(artifact, resolved_version)` for `id` matching this host's
+    /// os/arch: the version named, or the newest that runs on homeCore `core`.
+    ///
+    /// With no version named this used to take the newest of all, whatever
+    /// homeCore it needed, while the check before the download looked at the
+    /// newest that runs here: the install passed the check on one version and
+    /// downloaded another, one that needs a newer homeCore.
+    pub async fn resolve(
+        &self,
+        id: &str,
+        version: Option<&str>,
+        core: &str,
+    ) -> Result<(ArtifactRef, String)> {
+        let pv = self.version_of(id, version, core).await?;
+        Ok((host_artifact(&pv, id)?, pv.version))
     }
 
     /// Download an artifact to a temp file and verify its sha256. Returns the
@@ -571,6 +601,16 @@ impl RegistryClient {
 
 /// A version of `id` in `idx`: the one named, or the newest that runs on
 /// homeCore `core`.
+/// The artifact of `pv` (a version of plugin `id`) that this host can run.
+/// For a caller that has already chosen and checked the version: choosing
+/// again from the index could pick a different one.
+pub fn host_artifact(pv: &PluginVersion, id: &str) -> Result<ArtifactRef> {
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    pv.artifact_for(os, arch)
+        .cloned()
+        .ok_or_else(|| anyhow!("no `{id}` {} artifact for {os}/{arch}", pv.version))
+}
+
 fn version_in(
     idx: &RegistryIndex,
     id: &str,
@@ -619,13 +659,29 @@ async fn fetch_bytes(
         return local(path);
     }
     if url.starts_with("http://") || url.starts_with("https://") {
-        let mut resp = http.get(url).send().await?.error_for_status()?;
+        // Said in words: reqwest's own "operation timed out" names neither
+        // who stopped nor what was being waited for.
+        let stalled = |e: reqwest::Error, got: usize| {
+            if e.is_timeout() {
+                anyhow::anyhow!(
+                    "the server stopped answering after {got} bytes of {url}; try again"
+                )
+            } else {
+                anyhow::Error::from(e)
+            }
+        };
+        let mut resp = http
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| stalled(e, 0))?
+            .error_for_status()?;
         let total = resp
             .content_length()
             .or((listed_size > 0).then_some(listed_size));
         let mut bytes = Vec::with_capacity(total.unwrap_or(0).min(256 * 1024 * 1024) as usize);
         progress(0, total);
-        while let Some(chunk) = resp.chunk().await? {
+        while let Some(chunk) = resp.chunk().await.map_err(|e| stalled(e, bytes.len()))? {
             bytes.extend_from_slice(&chunk);
             progress(bytes.len() as u64, total);
         }
@@ -648,6 +704,48 @@ mod tests {
 
     fn sample() -> Vec<u8> {
         br#"{"schema":"1","plugins":[{"id":"plugin.lutron","name":"Lutron","versions":[{"version":"1.2.0","artifacts":[{"os":"linux","arch":"x86_64","url":"https://x/hc-lutron.tar.zst","sha256":"ab"}]}]}]}"#.to_vec()
+    }
+
+    /// The registry client had no time limit: a server that took the
+    /// connection and never answered, or stopped partway through a file,
+    /// held the install (and the one-install-at-a-time lock) for good.
+    #[tokio::test]
+    async fn a_registry_that_stops_answering_fails_the_fetch_instead_of_hanging() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            let mut n = 0;
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request).await;
+                if n == 1 {
+                    // The second time: start a file, then go quiet.
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nhalf")
+                        .await
+                        .unwrap();
+                }
+                held.push(stream);
+                n += 1;
+            }
+        });
+        let short = std::time::Duration::from_millis(200);
+        let http = http_client(short, short);
+        let url = format!("http://{addr}/index.json");
+        for what in ["never answers", "stops partway"] {
+            let got = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                fetch_bytes(&http, &url, 0, &|_, _| {}),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("a server that {what} was waited on for good"));
+            let e = format!("{:#}", got.expect_err(what));
+            assert!(e.contains("stopped answering"), "{what}: {e}");
+        }
+        server.abort();
     }
 
     #[test]
@@ -985,7 +1083,7 @@ mod tests {
         assert_eq!(idx.plugin("plugin.demo").unwrap().name, "Demo");
 
         // resolve for this host
-        let (art, ver) = client.resolve("plugin.demo", None).await.unwrap();
+        let (art, ver) = client.resolve("plugin.demo", None, "0.3.0").await.unwrap();
         assert_eq!(ver, "1.0.0");
         assert_eq!(art.sha256, sha);
 
@@ -999,7 +1097,47 @@ mod tests {
         assert!(client.download_artifact(&bad).await.is_err());
 
         // an unknown plugin / bad version fails resolution
-        assert!(client.resolve("plugin.nope", None).await.is_err());
-        assert!(client.resolve("plugin.demo", Some("9.9.9")).await.is_err());
+        assert!(client.resolve("plugin.nope", None, "0.3.0").await.is_err());
+        assert!(client
+            .resolve("plugin.demo", Some("9.9.9"), "0.3.0")
+            .await
+            .is_err());
+    }
+
+    /// Installing with no version named checked the newest version that runs
+    /// on this homeCore, then downloaded the newest of all: a build that
+    /// needs a newer homeCore.
+    #[tokio::test]
+    async fn resolving_with_no_version_takes_the_newest_that_runs_on_this_core() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        let artifact = |name: &str| {
+            format!(
+                r#"{{"os":"{os}","arch":"{arch}","url":"file:///nowhere/{name}","sha256":"{name}"}}"#
+            )
+        };
+        let index_json = format!(
+            r#"{{"schema":"1","plugins":[{{"id":"plugin.demo","name":"Demo","versions":[{{"version":"1.0.0","artifacts":[{}]}},{{"version":"2.0.0","min_core":"9.0.0","artifacts":[{}]}}]}}]}}"#,
+            artifact("old"),
+            artifact("new")
+        );
+        let index_path = tmp.path().join("index.json");
+        std::fs::write(&index_path, &index_json).unwrap();
+        let (sk, pk) = keypair(7);
+        let sig_b64 = base64::engine::general_purpose::STANDARD
+            .encode(sk.sign(index_json.as_bytes()).to_bytes());
+        std::fs::write(tmp.path().join("index.json.sig"), sig_b64).unwrap();
+        let client = RegistryClient::new(format!("file://{}", index_path.display()), pk);
+
+        let (art, ver) = client.resolve("plugin.demo", None, "0.3.0").await.unwrap();
+        assert_eq!((ver.as_str(), art.sha256.as_str()), ("1.0.0", "old"));
+        let (art, ver) = client.resolve("plugin.demo", None, "9.1.0").await.unwrap();
+        assert_eq!((ver.as_str(), art.sha256.as_str()), ("2.0.0", "new"));
+        // A version asked for by name is that version, for the caller to judge.
+        let (_, ver) = client
+            .resolve("plugin.demo", Some("2.0.0"), "0.3.0")
+            .await
+            .unwrap();
+        assert_eq!(ver, "2.0.0");
     }
 }

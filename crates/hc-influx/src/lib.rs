@@ -198,7 +198,11 @@ async fn writer_loop(config: InfluxConfig, mut rx: mpsc::Receiver<String>) {
         urlencode(&config.bucket),
     );
 
+    // How many points wait for InfluxDB while it can't be reached: as many
+    // as the queue behind this holds, and never less than one batch.
+    let keep = config.channel_capacity.max(config.batch_size);
     let mut buf: Vec<String> = Vec::with_capacity(config.batch_size);
+    let mut outage = Outage::default();
     let mut flush = interval(Duration::from_secs(config.flush_interval_secs));
     flush.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -208,14 +212,25 @@ async fn writer_loop(config: InfluxConfig, mut rx: mpsc::Receiver<String>) {
                 match line {
                     Some(l) => {
                         buf.push(l);
-                        if buf.len() >= config.batch_size {
-                            send_batch(&client, &endpoint, &config.token, &mut buf).await;
+                        // While InfluxDB is away the kept points are tried
+                        // again at each flush, not at every new point.
+                        if outage.failing {
+                            outage.dropped += trim_oldest(&mut buf, keep);
+                        } else if buf.len() >= config.batch_size {
+                            send_batch(&client, &endpoint, &config.token, &mut buf, &mut outage, keep).await;
                         }
                     }
                     None => {
                         // Channel closed — final flush + exit.
                         if !buf.is_empty() {
-                            send_batch(&client, &endpoint, &config.token, &mut buf).await;
+                            send_batch(&client, &endpoint, &config.token, &mut buf, &mut outage, keep).await;
+                        }
+                        if !buf.is_empty() {
+                            warn!(
+                                count = buf.len(),
+                                "InfluxDB export stopped with {} points it could not send; they are not in InfluxDB",
+                                buf.len()
+                            );
                         }
                         return;
                     }
@@ -223,17 +238,52 @@ async fn writer_loop(config: InfluxConfig, mut rx: mpsc::Receiver<String>) {
             }
             _ = flush.tick() => {
                 if !buf.is_empty() {
-                    send_batch(&client, &endpoint, &config.token, &mut buf).await;
+                    send_batch(&client, &endpoint, &config.token, &mut buf, &mut outage, keep).await;
                 }
             }
         }
     }
 }
 
-async fn send_batch(client: &reqwest::Client, endpoint: &str, token: &str, buf: &mut Vec<String>) {
+/// Whether InfluxDB is failing to take points, and how many were let go
+/// meanwhile: said once when it starts and once, with the count, when a
+/// batch gets through again.
+#[derive(Default)]
+struct Outage {
+    failing: bool,
+    dropped: u64,
+}
+
+/// Keep the newest `keep` lines, and say how many older ones went.
+fn trim_oldest(buf: &mut Vec<String>, keep: usize) -> u64 {
+    let over = buf.len().saturating_sub(keep);
+    buf.drain(..over);
+    over as u64
+}
+
+/// Whether sending the same points again can work: InfluxDB is busy, down or
+/// restarting. Any other refusal is about the points or the settings, and
+/// would be refused again for ever.
+fn worth_retrying(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+}
+
+/// Send what `buf` holds. Sent, or refused for good, it is emptied. When
+/// InfluxDB can't be reached or is busy the points stay in `buf` (the newest
+/// `keep` of them) for the next flush: they were dropped on any failure, so
+/// a 20-second InfluxDB restart left a hole in every chart.
+async fn send_batch(
+    client: &reqwest::Client,
+    endpoint: &str,
+    token: &str,
+    buf: &mut Vec<String>,
+    outage: &mut Outage,
+    keep: usize,
+) {
     let body = buf.join("\n");
     let count = buf.len();
-    buf.clear();
 
     let result = client
         .post(endpoint)
@@ -243,27 +293,50 @@ async fn send_batch(client: &reqwest::Client, endpoint: &str, token: &str, buf: 
         .send()
         .await;
 
-    match result {
+    let why = match result {
         Ok(resp) if resp.status().is_success() => {
+            buf.clear();
             debug!(count, "hc-influx flushed batch");
+            if outage.failing {
+                let dropped = outage.dropped;
+                info!(
+                    count,
+                    dropped,
+                    "InfluxDB takes points again: the {count} kept while it was away are sent; {dropped} older ones did not fit and are not in InfluxDB"
+                );
+                *outage = Outage::default();
+            }
+            return;
         }
-        Ok(resp) => {
+        Ok(resp) if !worth_retrying(resp.status()) => {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = resp
+                .text()
+                .await
+                .unwrap_or_else(|e| format!("(its answer could not be read: {e})"));
+            buf.clear();
             warn!(
                 count,
                 %status,
                 %body,
-                "InfluxDB refused a batch of {count} points with HTTP {status}: {body}. Those points are dropped; check the [influx] url, org, bucket and token"
+                "InfluxDB refused a batch of {count} points with HTTP {status}: {body}. Those points are dropped, as sending them again would be refused again; check the [influx] url, org, bucket and token"
             );
+            return;
         }
-        Err(e) => {
-            warn!(
-                count,
-                error = %e,
-                "Could not send a batch of {count} points to InfluxDB: {e}. Those points are dropped; the next batch is tried as usual"
-            );
-        }
+        Ok(resp) => format!("it answered HTTP {}", resp.status()),
+        Err(e) => e.to_string(),
+    };
+
+    outage.dropped += trim_oldest(buf, keep);
+    if !outage.failing {
+        outage.failing = true;
+        warn!(
+            count,
+            error = %why,
+            "Could not send {count} points to InfluxDB: {why}. They are kept, with up to {keep} in all, and sent again at every flush until InfluxDB takes them; the oldest are dropped past that. A line follows when it does"
+        );
+    } else {
+        debug!(count, error = %why, "InfluxDB still not taking points; kept for the next flush");
     }
 }
 
@@ -301,6 +374,99 @@ mod tests {
         assert!(note_send(&mut dropped, true), "catching up is said");
         assert_eq!(dropped, 0);
         assert!(!note_send(&mut dropped, true));
+    }
+
+    /// One request to a stand-in InfluxDB: its body, answered with `status`.
+    async fn take_one(listener: &tokio::net::TcpListener, status: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut got = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let body = loop {
+            let n = sock.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "the request ended early");
+            got.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&got).into_owned();
+            let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                continue;
+            };
+            let len: usize = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().unwrap())
+                })
+                .unwrap();
+            if body.len() >= len {
+                break body.to_string();
+            }
+        };
+        let answer = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        sock.write_all(answer.as_bytes()).await.unwrap();
+        body
+    }
+
+    fn config_for(url: String, batch: usize, capacity: usize) -> InfluxConfig {
+        InfluxConfig {
+            enabled: true,
+            url,
+            token: "t".into(),
+            org: "o".into(),
+            bucket: "b".into(),
+            flush_interval_secs: 1,
+            batch_size: batch,
+            channel_capacity: capacity,
+            include_devices: vec![],
+            exclude_attributes: vec![],
+            export_bools: true,
+        }
+    }
+
+    /// A batch InfluxDB could not take was dropped: while it restarted, every
+    /// point was lost. It is kept and sent again; one InfluxDB refuses as
+    /// wrong is not, as it would be refused for ever.
+    #[tokio::test]
+    async fn a_batch_influx_could_not_take_is_sent_again() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = mpsc::channel(10);
+        let writer = tokio::spawn(writer_loop(config_for(url, 2, 10), rx));
+
+        tx.send("a value=1".to_string()).await.unwrap();
+        tx.send("b value=2".to_string()).await.unwrap();
+        assert_eq!(
+            take_one(&listener, "503 Service Unavailable").await,
+            "a value=1\nb value=2"
+        );
+        // Sent again at the next flush.
+        assert_eq!(
+            take_one(&listener, "204 No Content").await,
+            "a value=1\nb value=2"
+        );
+        // Refused as wrong: not sent again.
+        tx.send("d value=4".to_string()).await.unwrap();
+        tx.send("e value=5".to_string()).await.unwrap();
+        assert_eq!(
+            take_one(&listener, "400 Bad Request").await,
+            "d value=4\ne value=5"
+        );
+        tx.send("f value=6".to_string()).await.unwrap();
+        drop(tx);
+        assert_eq!(take_one(&listener, "204 No Content").await, "f value=6");
+        writer.await.unwrap();
+    }
+
+    #[test]
+    fn only_the_newest_points_are_kept_while_influx_is_away() {
+        let mut buf: Vec<String> = (0..5).map(|i| i.to_string()).collect();
+        assert_eq!(trim_oldest(&mut buf, 3), 2);
+        assert_eq!(buf, ["2", "3", "4"]);
+        assert_eq!(trim_oldest(&mut buf, 3), 0);
+        assert!(worth_retrying(reqwest::StatusCode::SERVICE_UNAVAILABLE));
+        assert!(worth_retrying(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert!(!worth_retrying(reqwest::StatusCode::UNAUTHORIZED));
+        assert!(!worth_retrying(reqwest::StatusCode::BAD_REQUEST));
     }
 
     #[test]

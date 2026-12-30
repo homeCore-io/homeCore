@@ -45,15 +45,7 @@ pub(crate) fn event_class(event: &Event) -> EventClass {
         Event::AlertCleared { .. } => AlertCleared,
         Event::AlertAcknowledged { .. } => AlertAcknowledged,
         Event::MqttMessage { .. } => Mqtt,
-        Event::Custom { event_type, .. } => match event_type.as_str() {
-            "webhook" => Webhook,
-            "hub_variable_changed" => HubVariable,
-            "calendar_event" => Calendar,
-            "system_started" => SystemStarted,
-            "mode_changed" => ModeChanged,
-            // Unknown or user-emitted events can only match CustomEvent triggers.
-            _ => Custom,
-        },
+        Event::Custom { event_type, .. } => custom_class(event_type),
         _ => Other,
     }
 }
@@ -84,8 +76,25 @@ pub(crate) fn trigger_class(trigger: &Trigger) -> Option<EventClass> {
         Trigger::CalendarEvent { .. } => Calendar,
         Trigger::SystemStarted => SystemStarted,
         Trigger::ModeChanged { .. } => ModeChanged,
-        Trigger::CustomEvent { .. } => Custom,
+        // Filed where its event is: "on the custom event mode_changed" is
+        // matched by the engine, but under Custom it was never looked at.
+        Trigger::CustomEvent { event_type } => custom_class(event_type),
     })
+}
+
+/// The class a custom event of this type is filed under: core's own events
+/// travel as custom events with a type of their own.
+fn custom_class(event_type: &str) -> EventClass {
+    use EventClass::*;
+    match event_type {
+        "webhook" => Webhook,
+        "hub_variable_changed" => HubVariable,
+        "calendar_event" => Calendar,
+        "system_started" => SystemStarted,
+        "mode_changed" => ModeChanged,
+        // Unknown or user-emitted events can only match CustomEvent triggers.
+        _ => Custom,
+    }
 }
 
 /// Whether a moment of this kind could match the event at all.
@@ -255,6 +264,25 @@ mod tests {
 
     fn names(rules: Vec<Arc<Rule>>) -> Vec<String> {
         rules.iter().map(|r| r.name.clone()).collect()
+    }
+
+    /// A custom-event moment on one of core's own event types is offered
+    /// that event.
+    #[test]
+    fn a_custom_event_moment_on_a_core_event_type_is_a_candidate() {
+        let rules = vec![
+            rule("mode", true, r#"CustomEvent(event_type: "mode_changed")"#),
+            rule("mine", true, r#"CustomEvent(event_type: "laundry_done")"#),
+        ];
+        let index = RuleIndex::build(&rules, 0);
+        let custom = |t: &str| Event::Custom {
+            timestamp: Utc::now(),
+            event_type: t.into(),
+            payload: serde_json::json!({}),
+        };
+        assert_eq!(names(index.candidates(&custom("mode_changed"))), ["mode"]);
+        assert_eq!(names(index.candidates(&custom("laundry_done"))), ["mine"]);
+        assert!(can_match(&rules[0].trigger, &custom("mode_changed")));
     }
 
     #[test]

@@ -336,6 +336,9 @@ impl StateBridge {
             if let Some(router) = &router {
                 match router.route_outbound(topic, payload) {
                     Ok(Some(results)) => {
+                        if results.is_empty() {
+                            warn!(topic, "The command on {topic} is for an ecosystem profile's device, but the profile has no native topic for anything the command sets, so nothing was sent to the device. Add a cmd_topics entry for that attribute to the profile");
+                        }
                         for result in results {
                             debug!(from = topic, to = %result.target_topic, "Relaying cmd to native topic");
                             if let Some(p) = &self.profiles {
@@ -374,6 +377,18 @@ impl StateBridge {
                     partial,
                     device,
                 })) => {
+                    // Nothing in it (someone cleared the topic's retained
+                    // message, firmware with nothing to say): no reading,
+                    // and no sign of life either. Taken as a report, an
+                    // empty message made a device out of a plug long gone
+                    // and marked it online.
+                    if partial && json_payload.as_object().is_some_and(|m| m.is_empty()) {
+                        debug!(
+                            device_id,
+                            topic, "Empty payload on a profile state topic; no reading"
+                        );
+                        return Ok(());
+                    }
                     if let Some(p) = &self.profiles {
                         p.came_through(&device_id, &profile);
                     }
@@ -382,7 +397,9 @@ impl StateBridge {
                             warn!(device_id, error = %e, "Could not register {device_id} with the type and name its ecosystem profile ({profile}) gives it: {e}. Its reading is still stored; registration is tried again on its next report");
                         }
                     }
-                    return self.handle_state(&device_id, &json_payload, partial).await;
+                    return self
+                        .handle_state(&device_id, &json_payload, partial, retain)
+                        .await;
                 }
                 Ok(Some(InboundResult::Availability {
                     profile,
@@ -441,7 +458,7 @@ impl StateBridge {
                 "state" | "state/partial" => {
                     let json: serde_json::Value = serde_json::from_slice(payload)?;
                     return self
-                        .handle_state(device_id, &json, dt.kind == "state/partial")
+                        .handle_state(device_id, &json, dt.kind == "state/partial", retain)
                         .await;
                 }
                 "availability" => {
@@ -671,15 +688,18 @@ impl StateBridge {
                     sink(&line);
                 }
                 if let Some(ref tx) = self.log_tx {
-                    // Push into ring buffer for late subscribers.
-                    if let Some(ref ring) = self.log_ring {
-                        if let Ok(mut r) = ring.lock() {
-                            if r.len() >= r.capacity() {
-                                r.pop_front();
-                            }
-                            r.push_back(line.clone());
+                    // Into the ring for late subscribers and out to live
+                    // ones under the ring's lock, as core's own lines go: a
+                    // log stream that subscribes and copies the ring under
+                    // that lock then gets each line once.
+                    let mut ring = self.log_ring.as_ref().and_then(|r| r.lock().ok());
+                    if let Some(r) = ring.as_mut() {
+                        if r.len() >= r.capacity() {
+                            r.pop_front();
                         }
+                        r.push_back(line.clone());
                     }
+                    // No one listening is the usual case, not a failure.
                     let _ = tx.send(line);
                 }
             }
@@ -823,6 +843,7 @@ impl StateBridge {
         device_id: &str,
         incoming: &serde_json::Value,
         partial: bool,
+        retained: bool,
     ) -> Result<()> {
         let attrs = match incoming.as_object() {
             Some(m) => m.clone(),
@@ -850,6 +871,7 @@ impl StateBridge {
         let previous = device.attributes.clone();
         let previous_name = device.name.clone();
         let had_canonical_name = device.canonical_name.is_some();
+        let as_read = existed.then(|| PersonSet::of(&device));
         let change = self.resolve_state_change(device_id, incoming);
         let mut attrs = attrs;
         // Keys a partial removes, named in its envelope: a null keeps the key
@@ -896,12 +918,21 @@ impl StateBridge {
         for key in ["_hc", "origin", "correlation_id"] {
             device.attributes.remove(key);
         }
-        device.last_seen = Utc::now();
         // A report means the device is there. Say so when that is news: the
         // "online" its plugin sends next then changes nothing, and without this
         // a client that saw it registered unavailable would never hear it came up.
-        let came_online = !device.available;
-        device.available = true;
+        //
+        // Not one the broker kept and handed over as core subscribed: that is
+        // what the device last said, perhaps days ago. Taken as a live
+        // report, it marked an offline device online whenever it came after
+        // the kept "offline" (with nothing left to say otherwise if the
+        // plugin was stopped), fired "came online" automations, and made
+        // every device look heard from just now.
+        let came_online = !retained && !device.available;
+        if !retained {
+            device.last_seen = Utc::now();
+            device.available = true;
+        }
         device.last_change = Some(change.clone());
 
         // Sync display name from the "name" attribute when it arrives in a state
@@ -956,7 +987,17 @@ impl StateBridge {
             self.store
                 .note_device_seen(device_id, device.last_seen, device.last_change.clone());
         } else {
-            self.store.upsert_device(&device).await?;
+            // What a person changed while this report was being worked out
+            // (a rename, a move to another room) is kept: the record goes
+            // back whole, and it was read before the waits above.
+            if let Some(as_read) = &as_read {
+                if let Some(now) = self.store.get_device(device_id).await? {
+                    as_read.keep_changes_since(&now, &mut device);
+                }
+            }
+            if !self.write_back(&device, existed).await? {
+                return Ok(());
+            }
         }
 
         if came_online {
@@ -1580,6 +1621,26 @@ impl StateBridge {
         Ok(())
     }
 
+    /// Write a device a report was worked out for. One that was read from
+    /// the store (`existed`) is written only if it is still there: `false`
+    /// when someone removed it while the report was handled, and then
+    /// nothing follows from the report. It used to be written back whole,
+    /// so a device removed at the wrong moment was added again at once.
+    async fn write_back(&self, device: &DeviceState, existed: bool) -> Result<bool> {
+        if !existed {
+            self.store.upsert_device(device).await?;
+            return Ok(true);
+        }
+        let written = self.store.upsert_known_device(device).await?;
+        if !written {
+            debug!(
+                device_id = %device.device_id,
+                "Device removed while its report was handled; the report is dropped"
+            );
+        }
+        Ok(written)
+    }
+
     async fn handle_availability(&self, device_id: &str, available: bool) -> Result<()> {
         let stored = self.store.get_device(device_id).await?;
         let existed = stored.is_some();
@@ -1606,7 +1667,9 @@ impl StateBridge {
             let devices = self.store.list_devices().await?;
             device.canonical_name = Some(ensure_unique_canonical_name(&device, &devices));
         }
-        self.store.upsert_device(&device).await?;
+        if !self.write_back(&device, existed).await? {
+            return Ok(());
+        }
 
         // Only emit an event when availability actually changes — plugins
         // re-publish availability on every refresh cycle, and emitting an
@@ -1664,6 +1727,54 @@ impl StateBridge {
         }
 
         DeviceChange::unknown()
+    }
+}
+
+/// What a person sets on a device in the app, as it was when a report began
+/// to be handled.
+struct PersonSet {
+    canonical_name: Option<String>,
+    name_override: Option<String>,
+    area: Option<String>,
+    area_override: Option<String>,
+    ui_hint: Option<String>,
+    status_icon: Option<String>,
+    security: Option<bool>,
+}
+
+impl PersonSet {
+    fn of(d: &DeviceState) -> Self {
+        Self {
+            canonical_name: d.canonical_name.clone(),
+            name_override: d.name_override.clone(),
+            area: d.area.clone(),
+            area_override: d.area_override.clone(),
+            ui_hint: d.ui_hint.clone(),
+            status_icon: d.status_icon.clone(),
+            security: d.security,
+        }
+    }
+
+    /// Carry into `device` each of these that `now` (the record as it
+    /// stands) holds differently from when it was read: someone changed it
+    /// since, and that is not this report's to undo.
+    fn keep_changes_since(&self, now: &DeviceState, device: &mut DeviceState) {
+        macro_rules! keep {
+            ($($f:ident),*) => {$(
+                if now.$f != self.$f {
+                    device.$f.clone_from(&now.$f);
+                }
+            )*};
+        }
+        keep!(
+            canonical_name,
+            name_override,
+            area,
+            area_override,
+            ui_hint,
+            status_icon,
+            security
+        );
     }
 }
 
@@ -2412,6 +2523,27 @@ mod alert_tests {
         ));
     }
 
+    /// A rename made while a report was being handled is not put back.
+    #[test]
+    fn an_edit_made_while_a_report_was_handled_is_kept() {
+        let read = DeviceState::new("hue.a", "Lamp", "plugin.hue");
+        let as_read = PersonSet::of(&read);
+        let mut now = read.clone();
+        now.name_override = Some("Reading lamp".into());
+        now.area_override = Some("den".into());
+        // The report's copy: the old record, with what the report set.
+        let mut device = read.clone();
+        device.canonical_name = Some("lamp".into());
+        device
+            .attributes
+            .insert("on".into(), serde_json::json!(true));
+        as_read.keep_changes_since(&now, &mut device);
+        assert_eq!(device.name_override.as_deref(), Some("Reading lamp"));
+        assert_eq!(device.area_override.as_deref(), Some("den"));
+        assert_eq!(device.canonical_name.as_deref(), Some("lamp"), "its own");
+        assert_eq!(device.attributes["on"], serde_json::json!(true));
+    }
+
     /// A plugin that says "offline" as it stops is taken at its word; any other
     /// status it publishes is left to its heartbeat.
     #[tokio::test]
@@ -2995,6 +3127,56 @@ mod alert_tests {
         assert_eq!(stored.attributes["active"], serde_json::json!(true));
     }
 
+    /// A report read the device, someone removed it, and the report wrote it
+    /// back: the device was added again the moment it had been removed.
+    #[tokio::test]
+    async fn a_report_for_a_device_removed_meanwhile_does_not_bring_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            &dir.path().join("s.redb").to_string_lossy(),
+            &dir.path().join("h.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let pub_bus = EventBus::new(16);
+        let announce = pub_bus.clone();
+        store.on_change(move |e| {
+            let _ = announce.publish(e);
+        });
+        let bridge = StateBridge::new(EventBus::new(16), pub_bus.clone(), store.clone());
+        let topic = "homecore/devices/yolink/door_1/state";
+        bridge
+            .handle_mqtt(topic, br#"{"open":false}"#)
+            .await
+            .unwrap();
+
+        // As the report had it when it began, then the removal, then its write.
+        let mut read = store.get_device("yolink.door_1").await.unwrap().unwrap();
+        assert!(store.delete_device("yolink.door_1").await.unwrap());
+        let mut rx = pub_bus.subscribe();
+        read.attributes
+            .insert("open".into(), serde_json::json!(true));
+        assert!(!bridge.write_back(&read, true).await.unwrap());
+        read.available = false;
+        assert!(!bridge.write_back(&read, true).await.unwrap());
+        assert!(store.get_device("yolink.door_1").await.unwrap().is_none());
+        assert!(
+            !matches!(rx.try_recv(), Ok(Event::DeviceAdded { .. })),
+            "nothing is announced as added"
+        );
+        // A device still there is written as before.
+        bridge
+            .handle_mqtt("homecore/devices/yolink/door_2/state", br#"{"open":false}"#)
+            .await
+            .unwrap();
+        let mut two = store.get_device("yolink.door_2").await.unwrap().unwrap();
+        two.attributes
+            .insert("open".into(), serde_json::json!(true));
+        assert!(bridge.write_back(&two, true).await.unwrap());
+        let now = store.get_device("yolink.door_2").await.unwrap().unwrap();
+        assert_eq!(now.attributes["open"], serde_json::json!(true));
+    }
+
     /// A plugin repeating "online" for a device already online is noted, not
     /// written; going offline is written at once.
     #[tokio::test]
@@ -3104,6 +3286,41 @@ mod alert_tests {
         .unwrap();
         let bridge = StateBridge::new(EventBus::new(16), EventBus::new(64), store.clone());
         (dir, store, bridge)
+    }
+
+    /// What the broker kept is what the device last said, not a sign of life.
+    #[tokio::test]
+    async fn a_kept_state_does_not_bring_a_device_online() {
+        let (_dir, store, bridge) = identity_bridge().await;
+        let state = "homecore/devices/hue/x/state";
+        bridge.handle_mqtt(state, br#"{"on":true}"#).await.unwrap();
+        bridge
+            .handle_mqtt("homecore/devices/hue/x/availability", b"offline")
+            .await
+            .unwrap();
+        let before = store.get_device("hue.x").await.unwrap().unwrap();
+        assert!(!before.available);
+
+        // Core subscribes again and is handed the kept state.
+        bridge
+            .handle_message(state, br#"{"on":false}"#, true)
+            .await
+            .unwrap();
+        let kept = store.get_device("hue.x").await.unwrap().unwrap();
+        assert_eq!(
+            kept.attributes["on"],
+            serde_json::json!(false),
+            "still read"
+        );
+        assert!(!kept.available, "a kept state brought the device online");
+        assert_eq!(
+            kept.last_seen, before.last_seen,
+            "nor was it heard just now"
+        );
+
+        // A live report does.
+        bridge.handle_mqtt(state, br#"{"on":true}"#).await.unwrap();
+        assert!(store.get_device("hue.x").await.unwrap().unwrap().available);
     }
 
     /// Unregistering follows the rule registering does: an id with an
@@ -3442,6 +3659,33 @@ mod profile_device_tests {
         assert!(set
             .heard_since(Utc::now() - chrono::Duration::minutes(5))
             .is_empty());
+    }
+
+    /// A cleared retained topic is no reading and no sign of life: it makes
+    /// no device.
+    #[tokio::test]
+    async fn an_empty_message_on_a_profile_topic_makes_no_device() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("plugs.toml"),
+            "[ecosystem]\nname = \"plugs\"\n\n\
+             [[ecosystem.state_topics]]\npattern = \"plugs/{device}/power\"\nattribute = \"on\"\n",
+        )
+        .unwrap();
+        let set = crate::profiles::ProfileSet::load(dir.path());
+        let db = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            &db.path().join("s.redb").to_string_lossy(),
+            &db.path().join("h.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let bridge = StateBridge::new(EventBus::new(64), EventBus::new(64), store.clone())
+            .with_profiles(Arc::clone(&set));
+        bridge.handle_mqtt("plugs/gone/power", b"").await.unwrap();
+        assert!(store.get_device("plugs.gone").await.unwrap().is_none());
+        bridge.handle_mqtt("plugs/here/power", b"on").await.unwrap();
+        assert!(store.get_device("plugs.here").await.unwrap().is_some());
     }
 
     /// Saying what a device is from the app applies at once, to a device that

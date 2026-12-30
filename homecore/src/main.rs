@@ -481,8 +481,10 @@ async fn main() -> Result<()> {
     // homecore.toml, that is the config this start runs with.
     let staged_restore = {
         let central = hc_api::PluginConfigStore::new(base_dir.join("config").join("plugins"));
-        let paths = hc_api::backup::BackupPaths {
+        let paths_by = |config: &AppConfig| hc_api::backup::BackupPaths {
             state_db_path: PathBuf::from(&config.storage.state_db_path),
+            // Nothing has it open yet.
+            state_db: None,
             history_db_path: PathBuf::from(&config.storage.history_db_path),
             with_history: true,
             config_path: config_path.clone(),
@@ -501,10 +503,34 @@ async fn main() -> Result<()> {
                 })
                 .collect(),
             plugins_store: Some(central.clone()),
+            profiles_dir: Some(PathBuf::from(&config.profiles.dir)),
             calendars_dir: Some(PathBuf::from(&config.calendars.dir)),
             kept: None,
         };
-        match hc_api::backup::apply_pending(&paths) {
+        // Staged beside the state database of the config in use when it was
+        // uploaded: this one.
+        let staged_by = paths_by(&config);
+        // Its files go where its own homecore.toml says, since that is the
+        // config this start goes on with. They used to go where this one
+        // says: a backup that keeps its databases or rules elsewhere was
+        // restored to places the start then never looked in.
+        let paths = match hc_api::backup::pending_config(&staged_by) {
+            None => staged_by.clone(),
+            Some(text) => match toml::from_str::<AppConfig>(&text) {
+                Ok(mut restored) => {
+                    restored.resolve_paths(&base_dir);
+                    paths_by(&restored)
+                }
+                Err(e) => {
+                    eprintln!(
+                        "Warning: the homecore.toml in the staged restore does not parse ({e}); \
+                         its files are put where the config in use says"
+                    );
+                    staged_by.clone()
+                }
+            },
+        };
+        match hc_api::backup::apply_pending_at(&paths, &staged_by.pending()) {
             None => None,
             Some(Ok(done)) => {
                 eprintln!("Restored a staged backup: {done}");
@@ -517,8 +543,13 @@ async fn main() -> Result<()> {
                 Some(Ok(done))
             }
             Some(Err(e)) => {
-                eprintln!("Warning: the staged restore could not be applied: {e}");
-                Some(Err(e.to_string()))
+                eprintln!("Warning: the staged restore could not be applied: {e:#}");
+                // Undoing a restore that an earlier start left unfinished may
+                // have put the old homecore.toml back: this start read the
+                // restored one above, and would go on with paths the file on
+                // disk no longer names.
+                config = load_config();
+                Some(Err(format!("{e:#}")))
             }
         }
     };
@@ -718,6 +749,9 @@ async fn main() -> Result<()> {
     };
     let (mut mqtt_client, mut mqtt_rx) = MqttClient::new(mqtt_cfg.clone());
     let publish_handle = mqtt_client.publish_handle();
+    // The plugin supervisors don't count time core is off its broker as a
+    // plugin's silence.
+    plugin_manager::follow_core_link(publish_handle.link());
 
     // Set up a ready signal so plugins are launched only after the internal
     // MQTT client has subscribed to homecore/#.  This prevents registration
@@ -756,9 +790,10 @@ async fn main() -> Result<()> {
                 tracing::error!(
                     error = %err,
                     "The restore staged before this start was not applied: {err}. homeCore starts \
-                     with the data it has; the archive was set aside as {} so it is not tried \
-                     again",
-                    hc_api::backup::APPLIED
+                     with the data it has; a staged archive, if one was still waiting, was set \
+                     aside as {} so it is not tried again at every start. Fix the cause and \
+                     restore the backup again",
+                    hc_api::backup::FAILED
                 );
                 e.result = hc_state::AuditResult::Error;
                 e.detail = serde_json::json!({ "error": err });
@@ -825,9 +860,21 @@ async fn main() -> Result<()> {
 
     // Devices and scenes added, edited or removed — by anything — are
     // announced from the store, so no edit path can forget to.
+    // A device added, or one whose name or other details changed, is also
+    // the moment to look again at automations held off for naming a device
+    // homeCore did not know (`rule_resolver::spawn_recompile_held`, below).
+    let devices_changed = Arc::new(tokio::sync::Notify::new());
     {
         let bus = pub_bus.clone();
+        let devices_changed = Arc::clone(&devices_changed);
         store.on_change(move |event| {
+            if matches!(
+                event,
+                hc_types::event::Event::DeviceAdded { .. }
+                    | hc_types::event::Event::DeviceMetadataChanged { .. }
+            ) {
+                devices_changed.notify_one();
+            }
             let _ = bus.publish(event);
         });
     }
@@ -1041,6 +1088,12 @@ async fn main() -> Result<()> {
     .with_startup_delay(config.startup.plugin_ready_delay_secs)
     .with_drain_timeout(config.shutdown.drain_timeout_secs)
     .with_catchup_window(config.scheduler.catchup_window_minutes)
+    .with_alerts_sent_file(
+        std::path::Path::new(&config.storage.state_db_path).with_file_name("alerts.sent"),
+    )
+    .with_scheduler_alive_file(
+        std::path::Path::new(&config.storage.state_db_path).with_file_name("scheduler.alive"),
+    )
     .with_rules_dir(rules_dir.clone())
     .with_calendar_dir(calendar_dir.clone())
     .with_calendar_expansion_days(calendar_expansion_days)
@@ -1534,8 +1587,15 @@ async fn main() -> Result<()> {
         store.clone(),
         std::sync::Arc::clone(&source_rules_handle),
         std::sync::Arc::clone(&rules_handle),
-        Some(purge_fn),
+        Some(purge_fn.clone()),
     )?;
+    rule_resolver::spawn_recompile_held(
+        devices_changed,
+        store.clone(),
+        std::sync::Arc::clone(&source_rules_handle),
+        std::sync::Arc::clone(&rules_handle),
+        Some(purge_fn),
+    );
 
     // Hot-reload plugin config: an operator editing config/plugins/<id>.toml (or
     // an API PUT) restarts that plugin so it re-reads its config. Bound at
@@ -1629,6 +1689,19 @@ async fn main() -> Result<()> {
         );
     }
 
+    // Whose X-Forwarded-For the sign-in limit reads its caller from. It
+    // grants nothing, so ranges are fine here.
+    let trusted_proxies = hc_api::rate_limit::parse_trusted_proxies(&config.auth.trusted_proxies);
+    if !trusted_proxies.is_empty() {
+        info!(
+            count = trusted_proxies.len(),
+            entries = %trusted_proxies.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", "),
+            "[auth] trusted_proxies: sign-in tries through {} are counted per caller, by the \
+             address each reports in X-Forwarded-For",
+            trusted_proxies.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ")
+        );
+    }
+
     // Parse the separate metrics whitelist — same lenient parser as the auth
     // whitelist (CIDR or bare IP). Empty list means /metrics is unreachable.
     let metrics_whitelist: Vec<IpNet> = config
@@ -1700,6 +1773,7 @@ async fn main() -> Result<()> {
         .collect();
     let backup_paths = hc_api::backup::BackupPaths {
         state_db_path: std::path::PathBuf::from(&config.storage.state_db_path),
+        state_db: Some(store.state_db()),
         history_db_path: std::path::PathBuf::from(&config.storage.history_db_path),
         with_history: true,
         config_path: config_path.clone(),
@@ -1707,6 +1781,7 @@ async fn main() -> Result<()> {
         rules_dir: rules_dir.clone(),
         plugin_configs,
         plugins_store: Some(backup_config_store.clone()),
+        profiles_dir: Some(std::path::PathBuf::from(&config.profiles.dir)),
         calendars_dir: Some(calendar_dir.clone()),
         kept: Some(hc_api::backup::KeptBackups {
             dir: {
@@ -1809,7 +1884,8 @@ async fn main() -> Result<()> {
         &config.auth.admin_uds.allowed_uids,
     ))
     .with_refresh_token_expiry_days(config.auth.refresh_token_expiry_days)
-    .with_metrics_whitelist(metrics_whitelist);
+    .with_metrics_whitelist(metrics_whitelist)
+    .with_trusted_proxies(trusted_proxies);
 
     // The same notification service the rule executor holds, so a send-test
     // exercises the channel that actually delivers.

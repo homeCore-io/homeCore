@@ -783,6 +783,19 @@ pub async fn command_device(
     DeviceIdPath(id): DeviceIdPath,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
+    // A command is a JSON object: an attribute write or `{"action": …}`.
+    // Anything else (`"on"`, `42`, a list) used to be answered "accepted"
+    // and published as it was, with no command id to answer it by; no plugin
+    // can act on it, so moments later it was reported as a command the
+    // plugin never confirmed.
+    if !body.is_object() {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "error": "a command is a JSON object, such as {\"on\": true} or {\"action\": \"start\"}"
+            })),
+        );
+    }
     // A command to a device homeCore doesn't know went out on MQTT anyway and
     // answered "accepted", so a mistyped id looked like it worked. The spec
     // has always said 404. An id that can't be a device at all is 400
@@ -1108,8 +1121,52 @@ pub async fn update_device(
                     }
                 }
             }
-            match s.store.upsert_device(&device).await {
-                Ok(_) => (StatusCode::OK, Json(json!(device))),
+            // Only the fields this request named are written, onto the
+            // device as it stands in the store now. `device` was read before
+            // the awaits above (making a room, listing every device); written
+            // back whole, it undid a state report that arrived in between, so
+            // a lamp renamed just as it went off showed on until its next
+            // report.
+            let named = |key: &str| body.get(key).is_some();
+            let (security, name, status_icon, area, ui_hint, button_names, canonical_name) = (
+                named("security"),
+                named("name"),
+                named("status_icon"),
+                named("area"),
+                named("ui_hint"),
+                named("button_names"),
+                named("canonical_name"),
+            );
+            let edited = device;
+            let change = move |current: &mut DeviceState| {
+                if security {
+                    current.security = edited.security;
+                }
+                if name {
+                    current.name_override = edited.name_override.clone();
+                }
+                if status_icon {
+                    current.status_icon = edited.status_icon.clone();
+                }
+                if area {
+                    current.area_override = edited.area_override.clone();
+                }
+                if ui_hint {
+                    current.ui_hint = edited.ui_hint.clone();
+                }
+                if button_names {
+                    current.button_names = edited.button_names.clone();
+                }
+                if canonical_name || current.canonical_name.is_none() {
+                    current.canonical_name = edited.canonical_name.clone();
+                }
+            };
+            match s.store.update_device(&id, change).await {
+                Ok(Some(device)) => (StatusCode::OK, Json(json!(device))),
+                Ok(None) => (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "error": "device not found" })),
+                ),
                 Err(e) => (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(json!({ "error": e.to_string() })),
@@ -1192,11 +1249,71 @@ pub async fn bring_back_device(
     }
 }
 
+/// The modes homeCore defines itself (day and night): they can't be deleted,
+/// here or under `/modes`.
+fn is_built_in_mode(id: &str) -> bool {
+    matches!(
+        id,
+        hc_core::mode_manager::MODE_NIGHT_ID | hc_core::mode_manager::MODE_DAY_ID
+    )
+}
+
+/// The answer to deleting a built-in mode as a device.
+///
+/// `DELETE /modes/{id}` has always refused these, but `DELETE /devices/{id}`
+/// took them: the mode's device went, every automation naming it was turned
+/// off, and the mode itself stayed in the modes file with nothing to show it.
+fn built_in_mode_refusal(id: &str) -> axum::response::Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": format!("{id} is a built-in mode and cannot be deleted")
+        })),
+    )
+        .into_response()
+}
+
+/// A mode a person made, deleted as a device: its entry in the modes file
+/// and its definition go too, as they do under `DELETE /modes/{id}`.
+///
+/// Only the device went before, so the mode came back at the next start (or
+/// the next change to the modes file) with nothing having asked for it.
+async fn forget_mode_deleted_as_device(s: &AppState, id: &str) {
+    if !hc_core::core_ids::is_core_kind(id, hc_core::mode_manager::MODE_PREFIX) {
+        return;
+    }
+    if let Some(path) = s.modes_path.as_ref() {
+        if let Err(e) = hc_core::mode_manager::remove_mode_if_listed(path, id) {
+            tracing::warn!(mode_id = %id, error = %e, "Deleted mode {id} as a device, but could not take it out of {} ({e}); if it is listed there it comes back at the next start. Delete it again from Modes", path.display());
+        }
+    }
+    let mut definitions = match load_mode_definitions(s) {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!(mode_id = %id, error = %e, "Deleted mode {id} as a device, but the mode definitions could not be read ({e}); a schedule made for it may be left behind");
+            return;
+        }
+    };
+    let Some(pos) = definitions.iter().position(|d| d.mode_id == id) else {
+        return;
+    };
+    let definition = definitions.remove(pos);
+    if let Err(e) = remove_managed_rules(s, &definition.generated_rule_ids).await {
+        tracing::warn!(mode_id = %id, error = %e, "Deleted mode {id} as a device, but the automations made for its schedule could not be removed ({e}); remove them from Automations");
+    }
+    if let Err(e) = save_mode_definitions(s, &definitions) {
+        tracing::warn!(mode_id = %id, error = %e, "Deleted mode {id} as a device, but its definition could not be removed ({e}); delete it again from Modes");
+    }
+}
+
 pub async fn delete_device(
     State(s): State<AppState>,
     _: DevicesWrite,
     DeviceIdPath(id): DeviceIdPath,
 ) -> impl IntoResponse {
+    if is_built_in_mode(&id) {
+        return built_in_mode_refusal(&id);
+    }
     let devices_before_delete = match s.store.list_devices().await {
         Ok(devices) => devices,
         Err(e) => {
@@ -1226,6 +1343,7 @@ pub async fn delete_device(
         }
         Ok(true) => {}
     }
+    forget_mode_deleted_as_device(&s, &id).await;
 
     // Nullify references to this device in all rule files, then return a summary.
     let affected_rules = match &s.rule_file_store {
@@ -1305,23 +1423,19 @@ pub async fn bulk_patch_devices(
     let mut not_found: Vec<String> = Vec::new();
 
     for id in &ids {
-        match s.store.get_device(id).await {
-            Ok(Some(mut device)) => {
-                if let Some(ref area) = new_area {
-                    device.area_override = match area {
-                        Some(a) if Some(a.as_str()) == device.area.as_deref() => None,
-                        other => other.clone(),
-                    };
-                }
-                if let Err(e) = s.store.upsert_device(&device).await {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({ "error": e.to_string() })),
-                    )
-                        .into_response();
-                }
-                updated += 1;
+        // Changed as the device stands in the store, not read and written
+        // back whole: that undid a state report made in between.
+        let area = new_area.clone();
+        let change = move |device: &mut DeviceState| {
+            if let Some(ref area) = area {
+                device.area_override = match area {
+                    Some(a) if Some(a.as_str()) == device.area.as_deref() => None,
+                    other => other.clone(),
+                };
             }
+        };
+        match s.store.update_device(id, change).await {
+            Ok(Some(_)) => updated += 1,
             Ok(None) => not_found.push(id.clone()),
             Err(e) => {
                 return (
@@ -1367,6 +1481,11 @@ pub async fn bulk_delete_devices(
         }
     };
 
+    // Refused before anything is deleted, so the answer is all or nothing.
+    if let Some(id) = ids.iter().find(|id| is_built_in_mode(id)) {
+        return built_in_mode_refusal(id);
+    }
+
     let mut deleted = 0usize;
     let mut not_found: Vec<String> = Vec::new();
     let mut affected_rules: Vec<String> = Vec::new();
@@ -1394,6 +1513,7 @@ pub async fn bulk_delete_devices(
             }
             Ok(true) => {
                 deleted += 1;
+                forget_mode_deleted_as_device(&s, id).await;
                 if let Some(rfs) = &s.rule_file_store {
                     for name in rfs.device_removed(id, devices_before_delete.clone()).await {
                         if !affected_rules.contains(&name) {
@@ -1841,6 +1961,18 @@ pub async fn create_glue(
                  shows no members active until one of them changes"
             );
         }
+    }
+    // The same for a threshold, which is worked out when its source reports.
+    // A new one said `above: false` whatever its source read, until the
+    // source next changed: one made over a reading already past the line
+    // (a freezer already warm) stayed "below" and started nothing.
+    if dev.device_type.as_deref() == Some("threshold") {
+        hc_core::glue::threshold::recalculate(&s.store, &s.event_bus, &device_id).await;
+    }
+    // And a schedule: one made inside one of its own blocks said
+    // `active: false` until the next minute's tick.
+    if dev.device_type.as_deref() == Some("schedule") {
+        hc_core::glue::schedule::recalculate(&s.store, &s.event_bus, &device_id).await;
     }
 
     // Re-read, so the response carries the evaluated counts rather than the
@@ -2824,11 +2956,16 @@ pub async fn patch_mode(
     // The device keeps the name it was made with, so it is renamed too —
     // and a name given it as a device is dropped, this one being the mode's.
     if let Some(name) = name {
-        if let Ok(Some(mut device)) = s.store.get_device(&id).await {
+        if let Ok(Some(device)) = s.store.get_device(&id).await {
             let previous = device.effective_name().to_string();
-            device.name = name.clone();
-            device.name_override = None;
-            if let Err(e) = s.store.upsert_device(&device).await {
+            // Renamed as it stands in the store: the copy read above, written
+            // back whole, could turn the mode back to what it was a moment ago.
+            let renamed = name.clone();
+            let rename = move |device: &mut DeviceState| {
+                device.name = renamed.clone();
+                device.name_override = None;
+            };
+            if let Err(e) = s.store.update_device(&id, rename).await {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(json!({ "error": e.to_string() })),
@@ -2855,17 +2992,8 @@ pub async fn delete_mode(
     _: DevicesWrite,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    if matches!(
-        id.as_str(),
-        hc_core::mode_manager::MODE_NIGHT_ID | hc_core::mode_manager::MODE_DAY_ID
-    ) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": format!("{id} is a built-in mode and cannot be deleted")
-            })),
-        )
-            .into_response();
+    if is_built_in_mode(&id) {
+        return built_in_mode_refusal(&id);
     }
     let mut definitions = match load_mode_definitions_response(&s) {
         Ok(definitions) => definitions,
@@ -3082,6 +3210,42 @@ pub struct AutomationListQuery {
     pub offset: Option<usize>,
 }
 
+/// The rules the engine could not prepare to run, and why, by id.
+///
+/// A rule that names a device the house does not have (or a mode that is
+/// gone) is turned off when it is compiled, with the reason in `error` — but
+/// on the engine's copy only. The copy the API reads kept `enabled: true` and
+/// no error, so the list showed a rule as on and healthy that never ran.
+async fn rules_not_running(s: &AppState) -> HashMap<Uuid, String> {
+    match &s.rules_handle {
+        Some(rh) => rh
+            .read()
+            .await
+            .iter()
+            .filter(|r| !r.enabled)
+            .filter_map(|r| Some((r.id, r.error.clone()?)))
+            .collect(),
+        None => HashMap::new(),
+    }
+}
+
+/// Show `rule` with the engine's reason when it is saved as on but could not
+/// be prepared to run. A rule saved as off is left as saved. See
+/// [`rules_not_running`].
+///
+/// `enabled` stays as saved: it is the person's choice, and a client that
+/// reads a rule and saves it back whole would otherwise turn it off for
+/// good, so it stayed off after its device came back. The `error` is what
+/// says it is not running.
+fn as_the_engine_runs_it(mut rule: Rule, not_running: &HashMap<Uuid, String>) -> Rule {
+    if rule.enabled {
+        if let Some(why) = not_running.get(&rule.id) {
+            rule.error = Some(why.clone());
+        }
+    }
+    rule
+}
+
 pub async fn list_automations(
     State(s): State<AppState>,
     _: AutomationsRead,
@@ -3104,9 +3268,17 @@ pub async fn list_automations(
         Vec::new()
     };
 
+    // Read before the saved rules are, so the two locks are never held at once.
+    let not_running = rules_not_running(&s).await;
     match &s.source_rules_handle {
         Some(rh) => {
-            let rules = rh.read().await;
+            let rules: Vec<Rule> = rh
+                .read()
+                .await
+                .iter()
+                .cloned()
+                .map(|r| as_the_engine_runs_it(r, &not_running))
+                .collect();
             let filtered: Vec<_> = rules
                 .iter()
                 .filter(|r| {
@@ -3462,9 +3634,14 @@ pub async fn get_automation(
         )
             .into_response();
     };
+    let not_running = rules_not_running(&s).await;
     let rules = rh.read().await;
     match rules.iter().find(|r| r.id == id).cloned() {
-        Some(rule) => (StatusCode::OK, Json(json!(rule))).into_response(),
+        Some(rule) => (
+            StatusCode::OK,
+            Json(json!(as_the_engine_runs_it(rule, &not_running))),
+        )
+            .into_response(),
         None => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "rule not found" })),
@@ -3981,6 +4158,14 @@ pub async fn import_scenes(
     ScenesWrite(claims): ScenesWrite,
     Json(scenes): Json<Vec<hc_types::rule::Scene>>,
 ) -> impl IntoResponse {
+    // The same check as creating or changing one scene. An import used to
+    // skip it, so a scene naming something that is no device id (`lamp`, from
+    // an export made before ids had an instance) was stored, and every time
+    // it ran it failed at that entry with some of its devices commanded and
+    // the rest not.
+    if let Some(bad) = not_device_ids(scenes.iter().flat_map(|scene| scene.states.keys())) {
+        return bad.into_response();
+    }
     // All or none: judged before any is stored.
     for scene in &scenes {
         if let Err(no) = crate::device_action_roles::may_save_scene(&s, &claims, scene).await {
@@ -4851,8 +5036,18 @@ pub async fn export_automations(
     State(s): State<AppState>,
     _: AutomationsRead,
 ) -> impl IntoResponse {
+    let not_running = rules_not_running(&s).await;
     match &s.source_rules_handle {
-        Some(rh) => (StatusCode::OK, Json(json!(rh.read().await.clone()))),
+        Some(rh) => {
+            let rules: Vec<Rule> = rh
+                .read()
+                .await
+                .iter()
+                .cloned()
+                .map(|r| as_the_engine_runs_it(r, &not_running))
+                .collect();
+            (StatusCode::OK, Json(json!(rules)))
+        }
         None => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": "rule engine not available" })),
@@ -5089,20 +5284,14 @@ pub async fn get_plugin_ui_file(
     if !hc_types::plugin_ui::relative_path(&file) {
         return not_found("no such file");
     }
+    // Decided before the plugin is asked: a file that would be refused was
+    // fetched whole first, up to 20 MB in pieces over MQTT.
+    let Some(content_type) = ui_content_type(&file) else {
+        return not_found("not a kind of file a UI serves");
+    };
     let bytes = match fetch_plugin_file(&s, &id, "ui_file", &file).await {
         Ok(b) => b,
         Err((code, body)) => return (code, Json(body)).into_response(),
-    };
-    let ext = file.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    let content_type = match ext.as_str() {
-        "js" | "mjs" => "text/javascript; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "json" | "map" => "application/json",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "webp" => "image/webp",
-        "woff2" => "font/woff2",
-        _ => return not_found("not a kind of file a UI serves"),
     };
     (
         StatusCode::OK,
@@ -5119,7 +5308,31 @@ pub async fn get_plugin_ui_file(
         .into_response()
 }
 
-/// Ask a running plugin for one of its files over the management channel —
+/// The content type a plugin's UI file is served with, by its extension;
+/// `None` for a kind of file a UI doesn't serve.
+///
+/// Rive drawings (`.riv`, which the plugin guide tells authors to ship), JPEG
+/// and GIF pictures, `.woff` fonts and WebAssembly used to be refused, so a
+/// screen that carried one showed a broken picture or never started.
+fn ui_content_type(file: &str) -> Option<&'static str> {
+    let ext = file.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" | "map" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "wasm" => "application/wasm",
+        "riv" => "application/octet-stream",
+        _ => return None,
+    })
+}
+
 /// `ui_file` (its UI) or `plugin_file` (files it keeps while it runs) — in
 /// pieces, and put them together. The error is the status and body to send.
 async fn fetch_plugin_file(
@@ -5178,9 +5391,58 @@ pub(crate) async fn fetch_plugin_file_with(
                 json!({ "error": "the file is too large" }),
             ));
         }
-        if reply["done"].as_bool() != Some(false) || piece.is_empty() {
-            return Ok(bytes);
+        match plugin_file_ended(reply["done"].as_bool(), piece.is_empty()) {
+            Ok(true) => return Ok(bytes),
+            Ok(false) => {}
+            Err(why) => {
+                tracing::warn!(
+                    plugin_id = %id,
+                    file,
+                    bytes = bytes.len(),
+                    "Plugin {id} stopped sending {file} after {} bytes: {why}. The request gets \
+                     502 rather than part of the file; asking again starts over",
+                    bytes.len()
+                );
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    json!({ "error": format!("the plugin stopped sending the file: {why}") }),
+                ));
+            }
         }
+    }
+}
+
+/// Whether a piece is a file's last: the plugin says `done`, or says nothing
+/// of it (a plugin that sends a file whole).
+///
+/// An empty piece that said more was to come also ended the file, as if it
+/// were whole: the part fetched so far was served with a 200 and cached for a
+/// year under an address that never changes.
+fn plugin_file_ended(done: Option<bool>, piece_is_empty: bool) -> Result<bool, &'static str> {
+    match (done, piece_is_empty) {
+        (Some(false), true) => Err("it sent an empty piece and said there was more"),
+        (Some(false), false) => Ok(false),
+        _ => Ok(true),
+    }
+}
+
+#[cfg(test)]
+mod plugin_file_tests {
+    use super::plugin_file_ended;
+
+    /// An empty piece with more promised used to end the file as if it were
+    /// complete, so a cut-off file was served and cached for good.
+    #[test]
+    fn an_empty_piece_with_more_promised_is_an_error_not_the_end() {
+        assert_eq!(plugin_file_ended(Some(false), false), Ok(false));
+        assert_eq!(plugin_file_ended(Some(true), false), Ok(true));
+        assert_eq!(
+            plugin_file_ended(Some(true), true),
+            Ok(true),
+            "an empty file"
+        );
+        assert_eq!(plugin_file_ended(None, false), Ok(true), "sent whole");
+        assert!(plugin_file_ended(Some(false), true).is_err());
     }
 }
 
@@ -5540,6 +5802,13 @@ pub async fn deregister_plugin(
     Path(id): Path<String>,
     Query(q): Query<UninstallQuery>,
 ) -> impl IntoResponse {
+    // Not while an install or update runs. An uninstall in the middle of an
+    // update of the same plugin (its download can take minutes) removed the
+    // plugin, its settings and its files, and the update then finished:
+    // the plugin was back, running, with fresh settings. The other way
+    // round, this removed the files of a plugin just recorded as installed.
+    let _installing = crate::config_writer::plugin_install_lock().lock().await;
+
     // 1. Stop the managed child if we supervise it (best-effort). Stopping first
     //    prevents the plugin re-registering devices we're about to delete.
     //    Its channel goes too: after the Stop its supervisor sees the channel
@@ -5960,9 +6229,9 @@ pub async fn install_plugin(
 
     // One install at a time: each chooses its id from what is there when it
     // starts, so two "Add another" at once both took `plugin.zwave-2`, and
-    // two installs of one id staged the same files.
-    static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _installing = INSTALLING.lock().await;
+    // two installs of one id staged the same files. An uninstall waits for
+    // it too (see `plugin_install_lock`).
+    let _installing = crate::config_writer::plugin_install_lock().lock().await;
 
     // A package must come from the publisher of what it installs over, unless
     // the operator replaces the publisher on purpose.
@@ -6259,6 +6528,8 @@ pub async fn install_plugin(
                         .into_response();
                 }
                 bring_back_uninstalled(&s, &instance).await;
+                // Not refused (the instance is the plugin's), but said.
+                let profile_warning = crate::profile_handlers::profile_in_the_way(&s, &instance);
 
                 if instance != id && mp.name_of(&instance).is_none() {
                     let package_name = index
@@ -6297,6 +6568,7 @@ pub async fn install_plugin(
                             .map(|e| format!("{} {}", e.kind, e.version))
                             .collect::<Vec<_>>(),
                         "note": "The runtime installs and starts it on its next reconcile.",
+                        "warning": profile_warning,
                     })),
                 )
                     .into_response();
@@ -6321,7 +6593,11 @@ pub async fn install_plugin(
             }
         }
 
-        let (art, _ver) = match reg.resolve(id, version).await {
+        // The artifact of the version chosen and checked above (`pv`).
+        // Choosing again here, with no version named, took the newest of all
+        // rather than the newest this homeCore can run, so the check passed
+        // on one version and another was downloaded.
+        let art = match crate::registry::host_artifact(&pv, id) {
             Ok(x) => x,
             Err(e) => {
                 return (
@@ -6453,6 +6729,9 @@ pub async fn install_plugin(
             .into_response();
     }
     bring_back_uninstalled(&s, &record.id).await;
+    // An ecosystem profile that is on in this plugin's instance is now in its
+    // way. Not refused (the instance is the plugin's), but said.
+    let profile_warning = crate::profile_handlers::profile_in_the_way(&s, &record.id);
     // A copy is shown as "Z-Wave 2" until someone names it.
     if !record.package.is_empty() && mp.name_of(&record.id).is_none() {
         if let Err(e) = mp.set_name(&record.id, &record.name) {
@@ -6487,6 +6766,10 @@ pub async fn install_plugin(
             entry.log_level = crate::configured_log_level(&record.config);
         }
         entry.installed_version = Some(record.version.clone());
+        // Installed again: "its program is missing" no longer holds. A
+        // plugin that is on clears this itself when it starts; one
+        // turned off would keep saying it.
+        entry.notices.retain(|n| n.code != "needs_reinstall");
         entry.enabled = record.enabled;
     }
     // Already supervised (reinstall / upgrade) → Restart relaunches the new
@@ -6516,6 +6799,37 @@ pub async fn install_plugin(
         }
     };
 
+    // The folders of the versions this replaces, now that the record points
+    // at the new one and the restart is on its way. Each folder it can't
+    // remove is logged there and tried again at the next install.
+    {
+        let ctx = (*ctx).clone();
+        let installed = record.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::plugin_install::remove_old_versions(&ctx, &installed)
+        })
+        .await
+        {
+            Ok(removed) if !removed.is_empty() => tracing::info!(
+                plugin_id = %record.id,
+                version = %record.version,
+                removed = ?removed,
+                "Removed the older versions {removed:?} of {} from disk; it runs {} now",
+                record.id,
+                record.version
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(
+                plugin_id = %record.id,
+                error = %e,
+                "Installed {} {}, but removing its older versions from disk did not finish \
+                 ({e}); they stay on disk until its next install",
+                record.id,
+                record.version
+            ),
+        }
+    }
+
     (
         StatusCode::OK,
         Json(json!({
@@ -6531,6 +6845,7 @@ pub async fn install_plugin(
             } else {
                 "installed; activate on next core start"
             },
+            "warning": profile_warning,
         })),
     )
         .into_response()
@@ -6594,6 +6909,7 @@ pub async fn delete_plugin_devices(
         match s.store.delete_device(id).await {
             Ok(true) => {
                 deleted += 1;
+                forget_mode_deleted_as_device(&s, id).await;
                 if let Some(rfs) = &s.rule_file_store {
                     for name in rfs.device_removed(id, devices_before_delete.clone()).await {
                         if !affected_rules.contains(&name) {
@@ -6792,10 +7108,14 @@ pub async fn get_plugin_stream_sse(
     // `ws::authenticate_ws` so the streaming endpoints behave similarly,
     // plus header fallback so programmatic clients can reuse their Bearer
     // token without URL-encoding it.
+    // The scheme in any case (`bearer_of`), as everywhere else. Matched
+    // exactly here, `bearer <key>` was no token at all, and from a
+    // whitelisted address the caller read any stream as a local admin,
+    // whatever the key was narrowed to.
     let bearer = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
+        .and_then(crate::auth_middleware::bearer_of)
         .map(str::to_string);
     let claims = match crate::auth_middleware::peer(&s, marker, addr) {
         Err(resp) => return *resp,
@@ -6861,94 +7181,120 @@ pub async fn get_plugin_stream_sse(
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<SseEvent, Infallible>>(64);
     // Subscribe BEFORE reading the cache so any event that lands between
     // the snapshot and the first recv() is still captured on the live bus.
-    let mut bus_rx = s.raw_bus.subscribe();
+    let bus_rx = s.raw_bus.subscribe();
     let cache_snapshot = s.stream_cache.snapshot(&plugin_id, &request_id).await;
 
-    tokio::spawn(async move {
-        // Step 1: replay cached events. The plan's "retained last event
-        // is the resilience floor" is implemented by this cache (rather
-        // than by MQTT retained) so late subscribers see the full history
-        // up to the cache limit.
-        let mut last_terminal = false;
-        for val in &cache_snapshot {
-            let stage = val.get("stage").and_then(|s| s.as_str()).unwrap_or("");
-            let data = serde_json::to_string(val).unwrap_or_default();
-            let sse_event = SseEvent::default().event("stream").data(data);
-            // Bounded: a client that stops reading would hold this task
-            // and its bus receiver for good.
-            if tx
-                .send_timeout(Ok(sse_event), crate::ws::SEND_TIMEOUT)
-                .await
-                .is_err()
-            {
-                return;
-            }
-            if matches!(stage, "complete" | "error" | "canceled" | "timeout") {
-                last_terminal = true;
-            }
-        }
-        if last_terminal {
-            return;
-        }
-
-        // Step 2: forward live events, skipping the ones the replay already
-        // sent. bus_rx was subscribed before the snapshot, so the live
-        // channel can open with the snapshot's tail, in order; nothing else
-        // is skipped, so events that share a `ts` (fast text deltas) all
-        // arrive.
-        let mut replayed = crate::streaming::ReplayOverlap::new(cache_snapshot);
-        loop {
-            match bus_rx.recv().await {
-                Ok(hc_types::event::Event::MqttMessage { topic, payload, .. })
-                    if topic == target_topic =>
-                {
-                    if payload.is_empty() {
-                        continue;
-                    }
-                    let Ok(val) = serde_json::from_slice::<Value>(&payload) else {
-                        continue;
-                    };
-                    if replayed.already_sent(&val) {
-                        continue;
-                    }
-                    let stage = val
-                        .get("stage")
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let text = serde_json::to_string(&val).unwrap_or_default();
-                    let sse_event = SseEvent::default().event("stream").data(text);
-                    if tx
-                        .send_timeout(Ok(sse_event), crate::ws::SEND_TIMEOUT)
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                    if matches!(
-                        stage.as_str(),
-                        "complete" | "error" | "canceled" | "timeout"
-                    ) {
-                        return;
-                    }
-                }
-                Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!(
-                        missed = n,
-                        "Progress stream: fell behind the event bus and missed {n} events; some \
-                         progress updates were not sent to the client"
-                    );
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
-            }
-        }
-    });
+    tokio::spawn(forward_stream_events(
+        tx,
+        bus_rx,
+        cache_snapshot,
+        target_topic,
+    ));
 
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
     axum::response::Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+/// What a progress stream sends its reader: the events kept so far, then
+/// each new one on `target_topic`, until a terminal stage or the reader
+/// leaves.
+async fn forward_stream_events(
+    tx: tokio::sync::mpsc::Sender<Result<axum::response::sse::Event, std::convert::Infallible>>,
+    mut bus_rx: tokio::sync::broadcast::Receiver<hc_types::event::Event>,
+    cache_snapshot: Vec<Value>,
+    target_topic: String,
+) {
+    use axum::response::sse::Event as SseEvent;
+    // Step 1: replay cached events. The plan's "retained last event
+    // is the resilience floor" is implemented by this cache (rather
+    // than by MQTT retained) so late subscribers see the full history
+    // up to the cache limit.
+    let mut last_terminal = false;
+    for val in &cache_snapshot {
+        let stage = val.get("stage").and_then(|s| s.as_str()).unwrap_or("");
+        let data = serde_json::to_string(val).unwrap_or_default();
+        let sse_event = SseEvent::default().event("stream").data(data);
+        // Bounded: a client that stops reading would hold this task
+        // and its bus receiver for good.
+        if tx
+            .send_timeout(Ok(sse_event), crate::ws::SEND_TIMEOUT)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if matches!(stage, "complete" | "error" | "canceled" | "timeout") {
+            last_terminal = true;
+        }
+    }
+    if last_terminal {
+        return;
+    }
+
+    // Step 2: forward live events, skipping the ones the replay already
+    // sent. bus_rx was subscribed before the snapshot, so the live
+    // channel can open with the snapshot's tail, in order; nothing else
+    // is skipped, so events that share a `ts` (fast text deltas) all
+    // arrive.
+    let mut replayed = crate::streaming::ReplayOverlap::new(cache_snapshot);
+    loop {
+        // Whichever comes first: the next event, or the reader gone.
+        // This loop used to notice a reader had left only when it next
+        // had an event for it. For a request id nothing more is said
+        // about (a mistyped one, or a plugin that died mid-action) that
+        // is never: the task and its bus receiver stayed until homeCore
+        // restarted, woken by every MQTT message.
+        let next = tokio::select! {
+            () = tx.closed() => return,
+            next = bus_rx.recv() => next,
+        };
+        match next {
+            Ok(hc_types::event::Event::MqttMessage { topic, payload, .. })
+                if topic == target_topic =>
+            {
+                if payload.is_empty() {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_slice::<Value>(&payload) else {
+                    continue;
+                };
+                if replayed.already_sent(&val) {
+                    continue;
+                }
+                let stage = val
+                    .get("stage")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let text = serde_json::to_string(&val).unwrap_or_default();
+                let sse_event = SseEvent::default().event("stream").data(text);
+                if tx
+                    .send_timeout(Ok(sse_event), crate::ws::SEND_TIMEOUT)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                if matches!(
+                    stage.as_str(),
+                    "complete" | "error" | "canceled" | "timeout"
+                ) {
+                    return;
+                }
+            }
+            Ok(_) => {}
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                tracing::warn!(
+                    missed = n,
+                    "Progress stream: fell behind the event bus and missed {n} events; some \
+                         progress updates were not sent to the client"
+                );
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+        }
+    }
 }
 
 pub async fn start_plugin(
@@ -7261,13 +7607,11 @@ pub async fn patch_plugin(
     if let Some(level) = body["log_level"].as_str() {
         if let Some(path) = new_rec.config_path.as_ref() {
             let patch = json!({ "logging": { "level": level } });
-            let written = std::fs::read_to_string(path)
-                .map_err(anyhow::Error::from)
-                .and_then(|current| crate::config_writer::apply_section_patch(&current, &patch))
-                .and_then(|next| {
-                    crate::config_writer::write_atomic(std::path::Path::new(path), next.as_bytes())
-                        .map_err(anyhow::Error::from)
-                });
+            // Read, changed and written under the plugin config lock: a save
+            // of the plugin's settings at the same moment used to lose one
+            // of the two changes.
+            let written =
+                crate::config_writer::patch_plugin_config_file(std::path::Path::new(path), &patch);
             if let Err(e) = written {
                 tracing::warn!(
                     plugin = %id,
@@ -7691,6 +8035,18 @@ pub async fn get_plugin_config(
     }
 }
 
+/// The answer to a configuration that still carries a `__redacted__`
+/// placeholder after the stored values were put back.
+fn hidden_value_refusal() -> axum::response::Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({
+            "error": "a hidden value (__redacted__) has no stored value to keep; type the real value in"
+        })),
+    )
+        .into_response()
+}
+
 pub async fn put_plugin_config(
     State(s): State<AppState>,
     _: PluginsWrite,
@@ -7727,7 +8083,40 @@ pub async fn put_plugin_config(
         // them. Restore the stored value wherever it echoed the placeholder back
         // — otherwise round-tripping a config through the editor would silently
         // overwrite every credential in it with "__redacted__".
-        let current = std::fs::read_to_string(path).unwrap_or_default();
+        //
+        // A config that isn't there yet is an empty one. One that is there
+        // and can't be read is an error: read as empty, a patch replaced the
+        // whole file with just the patch, and a masked secret had nothing to
+        // be restored from.
+        //
+        // Held from this read to the write below, which nothing waits
+        // between: two saves at once (or a save and a log level change) each
+        // read the file and wrote it whole, and the first one's change was
+        // lost.
+        let _edit = crate::config_writer::plugin_config_lock();
+        // And against the plugin itself, which may be saving to this file.
+        let _file = crate::config_writer::lock_plugin_config_file(std::path::Path::new(path));
+        let current = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                tracing::error!(
+                    plugin_id = %id,
+                    path = %path,
+                    error = %e,
+                    "Did not save the configuration of plugin {id}: its current file {path} \
+                     can't be read ({e}), so the change can't be laid over it. Nothing was \
+                     written; fix the file's permissions or the disk, then save again"
+                );
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "error": format!("the plugin's current configuration can't be read: {e}")
+                    })),
+                )
+                    .into_response();
+            }
+        };
 
         // Accept { "patch": {...} } or { "array_of_tables": {...} } — the
         // shapes `PUT /system/config` takes, written in place so comments and
@@ -7826,12 +8215,22 @@ pub async fn put_plugin_config(
 
         // A typo in the raw editor used to be written with a 200, and a placed
         // plugin's runtime restarted it on the broken file.
-        if let Err(e) = toml::from_str::<toml::Value>(&toml_str) {
-            return (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(json!({ "error": format!("not valid TOML: {e}") })),
-            )
-                .into_response();
+        let parsed = match toml::from_str::<toml::Value>(&toml_str) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({ "error": format!("not valid TOML: {e}") })),
+                )
+                    .into_response();
+            }
+        };
+        // A placeholder still there has no stored value to stand for: a row
+        // added by copying another, or a current file that doesn't parse.
+        // It used to be written as the secret itself, and the plugin then
+        // signed in with "__redacted__".
+        if serde_json::to_value(&parsed).is_ok_and(|v| has_redaction(&v)) {
+            return hidden_value_refusal();
         }
 
         // Atomic: a runtime may be reading this file for its check-in.
@@ -7865,15 +8264,50 @@ pub async fn put_plugin_config(
             other => has_redaction(other),
         };
         if masked {
-            if let Ok(current) = rpc.get_config(&id).await {
-                let current = current.get("data").cloned().unwrap_or(current);
-                match (&config, &current) {
-                    // The file as text, as GET hands it out for these plugins.
-                    (Value::String(text), Value::String(held)) => {
-                        config = Value::String(restore_toml_secrets(text, held));
-                    }
-                    _ => restore_json_secrets(&mut config, &current),
+            // What the plugin holds can't be asked for: refused, where the
+            // document used to be sent on with the placeholders in it and
+            // the plugin kept "__redacted__" as its credentials.
+            let current = match rpc.get_config(&id).await {
+                Ok(current) => current,
+                Err(e) => {
+                    tracing::warn!(
+                        plugin_id = %id,
+                        error = %e,
+                        "Did not save the configuration of plugin {id}: it has hidden values \
+                         to keep, and the plugin did not answer with what it holds now ({e}). \
+                         Nothing was sent; save again when the plugin is running"
+                    );
+                    return (
+                        StatusCode::GATEWAY_TIMEOUT,
+                        Json(json!({
+                            "error": format!(
+                                "the plugin did not answer with its current configuration, so \
+                                 its hidden values can't be kept: {e}"
+                            )
+                        })),
+                    )
+                        .into_response();
                 }
+            };
+            let current = current.get("data").cloned().unwrap_or(current);
+            match (&config, &current) {
+                // The file as text, as GET hands it out for these plugins.
+                (Value::String(text), Value::String(held)) => {
+                    config = Value::String(restore_toml_secrets(text, held));
+                }
+                _ => restore_json_secrets(&mut config, &current),
+            }
+            let still_masked = match &config {
+                // As text, only a secret's own value counts: a comment may
+                // say the word.
+                Value::String(text) => toml::from_str::<toml::Value>(text)
+                    .ok()
+                    .and_then(|v| serde_json::to_value(v).ok())
+                    .is_some_and(|v| has_redaction(&v)),
+                other => has_redaction(other),
+            };
+            if still_masked {
+                return hidden_value_refusal();
             }
         }
         match rpc.set_config(&id, config).await {
@@ -8136,8 +8570,26 @@ async fn run_plugin_action(
         .unwrap_or(hc_types::Concurrency::Multi);
     let timeout_ms = action_meta.as_ref().and_then(|a| a.timeout_ms);
 
-    if is_streaming && matches!(concurrency, hc_types::Concurrency::Single) {
-        if let Some(active_rid) = s.streaming_registry.active_single(&id, &action).await {
+    // Mint the request_id here so streaming slot reservation races cleanly.
+    let request_id = uuid::Uuid::new_v4().to_string();
+
+    if is_streaming {
+        // Looking for a run in progress and taking the slot are one step
+        // (`try_reserve`). They used to be two, so two requests for a
+        // one-at-a-time action sent together both found it free and both
+        // went to the plugin, which has no guard of its own.
+        let reserved = s
+            .streaming_registry
+            .try_reserve(
+                request_id.clone(),
+                crate::streaming::StreamingEntry {
+                    plugin_id: id.clone(),
+                    action_id: action.clone(),
+                    concurrency,
+                },
+            )
+            .await;
+        if let Err(active_rid) = reserved {
             let stream_topic = format!("homecore/plugins/{id}/commands/{active_rid}/events",);
             return (
                 StatusCode::CONFLICT,
@@ -8149,12 +8601,6 @@ async fn run_plugin_action(
             )
                 .into_response();
         }
-    }
-
-    // Mint the request_id here so streaming slot reservation races cleanly.
-    let request_id = uuid::Uuid::new_v4().to_string();
-
-    if is_streaming {
         s.streaming_registry
             .record_owner(
                 request_id.clone(),
@@ -8164,16 +8610,6 @@ async fn run_plugin_action(
                     crate::plugin_access::starter_key(&claims),
                     crate::plugin_access::is_open(action_meta.as_ref().map(|a| a.requires_role)),
                 ),
-            )
-            .await;
-        s.streaming_registry
-            .reserve(
-                request_id.clone(),
-                crate::streaming::StreamingEntry {
-                    plugin_id: id.clone(),
-                    action_id: action.clone(),
-                    concurrency,
-                },
             )
             .await;
         if let (Some(ms), Some(pub_handle)) = (timeout_ms, s.publish.clone()) {
@@ -8283,6 +8719,18 @@ pub async fn patch_automation(
         rule.enabled = enabled;
     }
     if let Some(priority) = patch.priority {
+        // The same range as creating or replacing a rule. Without it a
+        // priority outside the range was taken here, and from then on every
+        // save of the whole rule was refused for it.
+        if !(-1000..=1000).contains(&priority) {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({
+                    "error": "priority must be between -1000 and 1000"
+                })),
+            )
+                .into_response();
+        }
         rule.priority = priority;
     }
 
@@ -8290,7 +8738,14 @@ pub async fn patch_automation(
     // (a device deleted, its alert deleted) is refused and changes nothing.
     // Turned off, it is kept as it is, saying why.
     let compiled_rule = match rule_resolver::compile_rule_for_store(&s.store, &rule).await {
-        Ok(compiled) => compiled,
+        Ok(compiled) => {
+            // One that can run carries no error. A rule saved off with a
+            // reason (its device was gone) kept that reason when it was
+            // turned on here after the device came back: it ran, and was
+            // shown as not running.
+            rule.error = None;
+            compiled
+        }
         Err(e) if !rule.enabled => {
             rule.error = Some(e.to_string());
             rule.clone()
@@ -8368,7 +8823,10 @@ pub struct BulkPatchBody {
 /// blast radius of the default was the whole system, so the default is now to
 /// refuse.
 ///
-/// Returns `{ "updated": N, "rules": [...] }`.
+/// Returns `{ "updated": N, "rules": [...], "failed": [{ id, name, error }] }`: a
+/// rule that can't be turned on (it names a device that is gone) is left as it
+/// was and listed in `failed`; the rest are changed. 422 only when every rule
+/// asked for was refused.
 pub async fn bulk_patch_automations(
     State(s): State<AppState>,
     _: AutomationsWrite,
@@ -8409,24 +8867,97 @@ pub async fn bulk_patch_automations(
         }
     };
 
+    let mut wanted = Vec::new();
+    for rule in source_rh.read().await.iter() {
+        let selected = if let Some(ref ids) = patch.ids {
+            ids.contains(&rule.id)
+        } else if let Some(ref tag) = params.tag {
+            rule.tags.contains(tag)
+        } else {
+            // Only reachable with ?all=true — the no-selector case was
+            // rejected above.
+            params.all
+        };
+        if selected && !managed_rule_ids.contains(&rule.id) {
+            let mut rule = rule.clone();
+            if let Some(enabled) = patch.enabled {
+                rule.enabled = enabled;
+            }
+            wanted.push(rule);
+        }
+    }
+
+    let (updated, failed) =
+        match apply_rules_enabled(&s, source_rh, wanted, patch.enabled == Some(true)).await {
+            Ok(done) => done,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+        };
+    bulk_enabled_answer(json!({}), updated, failed)
+}
+
+/// Save and apply `wanted` (rules as they should now be, differing from the
+/// saved ones in `enabled` only), one rule at a time. Returns the rules that
+/// were changed and, for each that was not, `{ id, name, error }`.
+///
+/// `turning_on`: a rule that can't be prepared to run (it names a device the
+/// house does not have) is left as it was and reported. Turning rules on in
+/// bulk used to change them all in memory, write every file, and only then
+/// find that one didn't compile: the answer was 422 for the lot while the
+/// files said on, the engine still held the old copies, and a group's rules
+/// were switched on in the engine with their references unresolved. Turning a
+/// rule off always works; one that doesn't compile is held off with its reason.
+async fn apply_rules_enabled(
+    s: &AppState,
+    source_rh: &hc_core::RuleSet,
+    wanted: Vec<Rule>,
+    turning_on: bool,
+) -> anyhow::Result<(Vec<Rule>, Vec<Value>)> {
+    let devices = s.store.list_devices().await?;
     let mut updated = Vec::new();
-    {
-        let mut rules = source_rh.write().await;
-        for rule in rules.iter_mut() {
-            let selected = if let Some(ref ids) = patch.ids {
-                ids.contains(&rule.id)
-            } else if let Some(ref tag) = params.tag {
-                rule.tags.contains(tag)
-            } else {
-                // Only reachable with ?all=true — the no-selector case was
-                // rejected above.
-                params.all
-            };
-            if selected && !managed_rule_ids.contains(&rule.id) {
-                if let Some(enabled) = patch.enabled {
-                    rule.enabled = enabled;
+    let mut compiled = Vec::new();
+    let mut failed = Vec::new();
+    // Rules saved with a reason they couldn't run that can run now.
+    let mut runs_again = HashSet::new();
+    for mut rule in wanted {
+        match rule_resolver::compile_rule(&rule, &devices) {
+            Ok(ready) => {
+                // One that can run carries no error. Kept, a rule held off
+                // while its device was gone was turned on here once the
+                // device was back and still shown as not running.
+                if rule.error.take().is_some() {
+                    runs_again.insert(rule.id);
                 }
-                updated.push(rule.clone());
+                compiled.push(ready);
+                updated.push(rule);
+            }
+            Err(e) if turning_on => {
+                tracing::warn!(
+                    rule_id = %rule.id,
+                    error = %e,
+                    "Did not turn on rule {:?} ({}): it can't run as it is ({e}). It is left \
+                     off; the other rules in the request are turned on. Fix what it names, \
+                     then turn it on",
+                    rule.name,
+                    rule.id
+                );
+                failed.push(json!({
+                    "id": rule.id,
+                    "name": rule.name,
+                    "error": e.to_string(),
+                }));
+            }
+            Err(e) => {
+                let mut held = rule.clone();
+                held.enabled = false;
+                held.error = Some(e.to_string());
+                compiled.push(held);
+                updated.push(rule);
             }
         }
     }
@@ -8447,35 +8978,57 @@ pub async fn bulk_patch_automations(
         }
     }
 
-    if let Some(rh) = &s.rules_handle {
-        let mut compiled_updates = Vec::with_capacity(updated.len());
+    {
+        // Only `enabled` is set (and an error that no longer holds taken
+        // off), on the rule as it is now: one edited since it was read above
+        // keeps that edit.
+        let mut rules = source_rh.write().await;
         for rule in &updated {
-            match rule_resolver::compile_rule_for_store(&s.store, rule).await {
-                Ok(rule) => compiled_updates.push(rule),
-                Err(e) => {
-                    return (
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        Json(json!({ "error": e.to_string() })),
-                    )
-                        .into_response();
+            if let Some(current) = rules.iter_mut().find(|r| r.id == rule.id) {
+                current.enabled = rule.enabled;
+                if runs_again.contains(&rule.id) {
+                    current.error = None;
                 }
             }
         }
-
+    }
+    if let Some(rh) = &s.rules_handle {
         let mut compiled_rules = rh.write().await;
-        for compiled_rule in compiled_updates {
+        for compiled_rule in compiled {
             if let Some(pos) = compiled_rules.iter().position(|r| r.id == compiled_rule.id) {
                 compiled_rules[pos] = compiled_rule;
             }
         }
     }
 
-    announce_rules(&s, &updated.iter().map(|r| r.id).collect::<Vec<_>>()).await;
-    (
-        StatusCode::OK,
-        Json(json!({ "updated": updated.len(), "rules": updated })),
-    )
-        .into_response()
+    announce_rules(s, &updated.iter().map(|r| r.id).collect::<Vec<_>>()).await;
+    Ok((updated, failed))
+}
+
+/// The answer to a bulk enable/disable: `{ updated, rules, failed }` on top of
+/// `extra`. 200 when any rule changed or none was refused; 422 (with the same
+/// fields and an `error`) when every rule asked for was refused.
+fn bulk_enabled_answer(
+    mut extra: Value,
+    updated: Vec<Rule>,
+    failed: Vec<Value>,
+) -> axum::response::Response {
+    let status = if updated.is_empty() && !failed.is_empty() {
+        extra["error"] = json!(format!(
+            "none of the {} rules could be turned on: {}",
+            failed.len(),
+            failed[0]["error"]
+                .as_str()
+                .unwrap_or("it can't run as it is")
+        ));
+        StatusCode::UNPROCESSABLE_ENTITY
+    } else {
+        StatusCode::OK
+    };
+    extra["updated"] = json!(updated.len());
+    extra["rules"] = json!(updated);
+    extra["failed"] = json!(failed);
+    (status, Json(extra)).into_response()
 }
 
 // ---------- Automation fire history ----------
@@ -8604,12 +9157,25 @@ pub async fn clone_automation(
     cloned.name = format!("Copy of {}", original.name);
     cloned.enabled = false; // disabled until operator reviews
     cloned.error = None;
-    // A copy is the copier's to enable: they must be one who may save it.
-    if let Ok(compiled) = rule_resolver::compile_rule_for_store(&s.store, &cloned).await {
-        if let Err(no) = crate::device_action_roles::may_save_rule(&s, &claims, &compiled).await {
-            return no.into_response();
+    // Decided once, before anything is written. A copy of a rule that can't
+    // run (its device is gone) used to be written and listed, and only then
+    // found not to compile: the answer was 422, so the copy looked like it
+    // had failed, and every retry made one more. It is off anyway, so it is
+    // kept like any rule saved off that can't run: with its reason.
+    let compiled = match rule_resolver::compile_rule_for_store(&s.store, &cloned).await {
+        Ok(compiled) => {
+            // A copy is the copier's to enable: they must be one who may save it.
+            if let Err(no) = crate::device_action_roles::may_save_rule(&s, &claims, &compiled).await
+            {
+                return no.into_response();
+            }
+            compiled
         }
-    }
+        Err(e) => {
+            cloned.error = Some(e.to_string());
+            cloned.clone()
+        }
+    };
 
     if let Some(fs) = &s.rule_file_store {
         if let Err(e) = fs.write_rule(&cloned) {
@@ -8623,16 +9189,7 @@ pub async fn clone_automation(
 
     hc_core::rule_loader::upsert_rules(&mut *source_rh.write().await, [cloned.clone()]);
     if let Some(rh) = &s.rules_handle {
-        match rule_resolver::compile_rule_for_store(&s.store, &cloned).await {
-            Ok(compiled) => hc_core::rule_loader::upsert_rules(&mut *rh.write().await, [compiled]),
-            Err(e) => {
-                return (
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    Json(json!({ "error": e.to_string() })),
-                )
-                    .into_response();
-            }
-        }
+        hc_core::rule_loader::upsert_rules(&mut *rh.write().await, [compiled]);
     }
     announce_rules(&s, &[cloned.id]).await;
     (StatusCode::CREATED, Json(json!(cloned))).into_response()
@@ -9032,48 +9589,31 @@ pub async fn set_group_enabled(
             .into_response();
     };
 
-    let mut updated = Vec::new();
-    {
-        let mut rules = source_rh.write().await;
-        for rule in rules.iter_mut() {
-            if rule_ids.contains(&rule.id) {
-                rule.enabled = enabled;
-                updated.push(rule.clone());
-            }
+    let wanted: Vec<Rule> = source_rh
+        .read()
+        .await
+        .iter()
+        .filter(|r| rule_ids.contains(&r.id))
+        .cloned()
+        .map(|mut r| {
+            r.enabled = enabled;
+            r
+        })
+        .collect();
+    // Each rule is compiled again, and one that can't run is left off and
+    // reported: this used to set `enabled` on the engine's copy as it was, so
+    // a rule the engine was holding off for a missing device was switched on
+    // with its references unresolved.
+    match apply_rules_enabled(&s, source_rh, wanted, enabled).await {
+        Ok((updated, failed)) => {
+            bulk_enabled_answer(json!({ "enabled": enabled }), updated, failed)
         }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
     }
-
-    if let Some(fs) = &s.rule_file_store {
-        for rule in &updated {
-            if let Err(e) = fs.write_rule(rule) {
-                tracing::warn!(
-                    rule_id = %rule.id,
-                    error = %e,
-                    "Turning an automation group's rules {}: could not save rule {:?} ({}) to its \
-                     file ({e}); the change applies now but is lost when homeCore restarts",
-                    if enabled { "on" } else { "off" },
-                    rule.name,
-                    rule.id
-                );
-            }
-        }
-    }
-
-    // Only `enabled` changed, so the compiled rules need no recompiling.
-    if let Some(rh) = &s.rules_handle {
-        for rule in rh.write().await.iter_mut() {
-            if rule_ids.contains(&rule.id) {
-                rule.enabled = enabled;
-            }
-        }
-    }
-
-    announce_rules(&s, &updated.iter().map(|r| r.id).collect::<Vec<_>>()).await;
-    (
-        StatusCode::OK,
-        Json(json!({ "enabled": enabled, "updated": updated.len(), "rules": updated })),
-    )
-        .into_response()
 }
 
 // ---------- Webhooks ----------
@@ -9140,22 +9680,55 @@ pub async fn list_events(
 
 // ---------- Calendars ----------
 
+/// Where a fetched calendar comes from, without what makes its address a
+/// secret: `https://calendar.google.com` for a private iCal address there.
+///
+/// A calendar's subscription address is the key to it (the long token in a
+/// Google or iCloud private address). The list used to give it whole to
+/// anyone who may read automations: a read-only account or a household
+/// member could copy it and keep reading the calendar from anywhere, after
+/// their account was gone too. An address that can't be read as one is not
+/// shown at all.
+fn calendar_source_site(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(parsed) => match parsed.host_str() {
+            Some(host) => match parsed.port() {
+                Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+                None => format!("{}://{host}", parsed.scheme()),
+            },
+            None => format!("{}:", parsed.scheme()),
+        },
+        Err(_) => "hidden".to_string(),
+    }
+}
+
 /// `GET /api/v1/calendars`
 ///
 /// Lists all loaded calendars with metadata and event counts.
-pub async fn list_calendars(State(s): State<AppState>, _: AutomationsRead) -> impl IntoResponse {
+///
+/// `source_url` is whole only for a caller who may fetch calendars
+/// (`automations:write`); anyone else gets where it is from and no more.
+pub async fn list_calendars(
+    State(s): State<AppState>,
+    AutomationsRead(claims): AutomationsRead,
+) -> impl IntoResponse {
     let Some(cal_handle) = &s.calendar else {
         return (StatusCode::OK, Json(json!([]))).into_response();
     };
+    let whole = claims.has_scope("automations:write");
     let calendars = cal_handle.read().await;
     let list: Vec<Value> = calendars
         .iter()
         .map(|c| {
+            let source_url = match &c.source_url {
+                Some(url) if !whole => Some(calendar_source_site(url)),
+                other => other.clone(),
+            };
             json!({
                 "id":            c.id,
                 "event_count":   c.events.len(),
                 "upcoming_count": c.upcoming_count(),
-                "source_url":    c.source_url,
+                "source_url":    source_url,
                 "fetched_at":    c.fetched_at,
                 "refresh_hours": c.refresh_hours,
                 "loaded_at":     c.loaded_at,
@@ -12658,6 +13231,306 @@ mod route_tests {
         }
     }
 
+    /// A rule that sets one device, as a person would save it.
+    pub(super) fn rule_for(name: &str, device: &str, enabled: bool) -> Rule {
+        serde_json::from_value(json!({
+            "id": Uuid::new_v4(),
+            "name": name,
+            "enabled": enabled,
+            "priority": 0,
+            "tags": [],
+            "trigger": "ManualTrigger",
+            "actions": [{ "action": { "SetDeviceState": {
+                "device_id": device, "state": { "on": true }
+            } } }],
+        }))
+        .unwrap()
+    }
+
+    /// The router again, over `rules` as saved and as the engine compiled
+    /// them against the store's devices.
+    pub(super) async fn with_rules(mut s: AppState, rules: Vec<Rule>) -> (axum::Router, AppState) {
+        let compiled = rule_resolver::compile_rules_for_store(&s.store, rules.clone())
+            .await
+            .unwrap();
+        s.source_rules_handle = Some(std::sync::Arc::new(hc_core::RuleSet::new(rules)));
+        s.rules_handle = Some(std::sync::Arc::new(hc_core::RuleSet::new(compiled)));
+        (crate::router(s.clone(), None), s)
+    }
+
+    /// A rule naming a device the house does not have is turned off by the
+    /// engine when it is compiled, but the list, the rule itself and the
+    /// export all showed it as on with no error: it looked healthy and never
+    /// ran.
+    #[tokio::test]
+    async fn a_rule_the_engine_holds_off_is_shown_with_its_reason() {
+        let (_, token, s, _dir) = app().await;
+        s.store
+            .upsert_device(&DeviceState::new("test.lamp", "Lamp", "plugin.test"))
+            .await
+            .unwrap();
+        let good = rule_for("Good", "test.lamp", true);
+        let broken = rule_for("Broken", "test.ghost", true);
+        let (app, _s) = with_rules(s, vec![good.clone(), broken.clone()]).await;
+
+        for uri in ["/api/v1/automations", "/api/v1/automations/export"] {
+            let (st, body) = call(&app, &token, "GET", uri, None).await;
+            assert_eq!(st, StatusCode::OK, "{uri}: {body}");
+            let by_name = |name: &str| {
+                body.as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["name"] == name)
+                    .unwrap()
+                    .clone()
+            };
+            assert_eq!(by_name("Good")["enabled"], json!(true), "{uri}");
+            assert!(by_name("Good")["error"].is_null(), "{uri}");
+            // As saved: reading it and saving it back must not turn it off.
+            assert_eq!(by_name("Broken")["enabled"], json!(true), "{uri}");
+            assert!(by_name("Broken")["error"].is_string(), "{uri}: {body}");
+        }
+        let uri = format!("/api/v1/automations/{}", broken.id);
+        let (st, body) = call(&app, &token, "GET", &uri, None).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["enabled"], json!(true));
+        assert!(body["error"].is_string(), "{body}");
+        let (_, body) = call(&app, &token, "GET", "/api/v1/automations?stale=true", None).await;
+        assert_eq!(body.as_array().unwrap().len(), 1, "{body}");
+    }
+
+    /// Turning rules on in bulk wrote every file as on, then answered 422 for
+    /// the lot when one of them didn't compile, leaving the engine on the old
+    /// copies. Each rule is decided on its own: what can run is turned on,
+    /// what can't is left as it was and named.
+    #[tokio::test]
+    async fn bulk_enable_turns_on_what_can_run_and_names_what_cannot() {
+        let (_, token, mut s, dir) = app().await;
+        s.store
+            .upsert_device(&DeviceState::new("test.lamp", "Lamp", "plugin.test"))
+            .await
+            .unwrap();
+        let files = crate::rule_file_store::RuleFileStore::new(dir.path().join("rules"));
+        std::fs::create_dir_all(dir.path().join("rules")).unwrap();
+        let good = rule_for("Good", "test.lamp", false);
+        let broken = rule_for("Broken", "test.ghost", false);
+        files.write_rule(&good).unwrap();
+        let broken_file = files.write_rule(&broken).unwrap();
+        let broken_before = std::fs::read_to_string(&broken_file).unwrap();
+        s.rule_file_store = Some(files);
+        let (app, s) = with_rules(s, vec![good.clone(), broken.clone()]).await;
+
+        let (st, body) = call(
+            &app,
+            &token,
+            "PATCH",
+            "/api/v1/automations",
+            Some(json!({ "ids": [good.id, broken.id], "enabled": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["updated"], json!(1), "{body}");
+        assert_eq!(body["rules"][0]["name"], json!("Good"));
+        assert_eq!(body["failed"].as_array().unwrap().len(), 1, "{body}");
+        assert_eq!(body["failed"][0]["id"], json!(broken.id));
+        assert!(body["failed"][0]["error"].is_string(), "{body}");
+
+        let on = |set: &[Rule], id: Uuid| set.iter().find(|r| r.id == id).unwrap().enabled;
+        let saved = s.source_rules_handle.as_ref().unwrap().read().await.clone();
+        let live = s.rules_handle.as_ref().unwrap().read().await.clone();
+        assert!(on(&saved, good.id) && on(&live, good.id));
+        assert!(!on(&saved, broken.id) && !on(&live, broken.id));
+        assert_eq!(
+            std::fs::read_to_string(&broken_file).unwrap(),
+            broken_before,
+            "the rule that can't run was written as on"
+        );
+
+        // Nothing could be turned on: that is the one case answered 422.
+        let (st, body) = call(
+            &app,
+            &token,
+            "PATCH",
+            "/api/v1/automations",
+            Some(json!({ "ids": [broken.id], "enabled": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["updated"], json!(0));
+        assert!(body["error"].is_string(), "{body}");
+
+        // Turning off always works, whatever the rule names.
+        let (st, body) = call(
+            &app,
+            &token,
+            "PATCH",
+            "/api/v1/automations",
+            Some(json!({ "ids": [good.id, broken.id], "enabled": false })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["updated"], json!(2), "{body}");
+        assert_eq!(body["failed"], json!([]));
+    }
+
+    /// A mode a person made, deleted from the device list, used to stay in
+    /// the modes file and come back at the next start.
+    #[tokio::test]
+    async fn a_mode_deleted_as_a_device_leaves_the_modes_file_too() {
+        let (_, token, mut s, dir) = app().await;
+        let modes = dir.path().join("modes.toml");
+        std::fs::write(
+            &modes,
+            "[[modes]]\nid = \"core.mode_guests\"\nname = \"Guests\"\nkind = \"manual\"\n",
+        )
+        .unwrap();
+        s.modes_path = Some(std::sync::Arc::new(modes.clone()));
+        s.store
+            .upsert_device(&DeviceState::new("core.mode_guests", "Guests", "core.mode"))
+            .await
+            .unwrap();
+        let app = crate::router(s.clone(), None);
+        let (st, body) = call(
+            &app,
+            &token,
+            "DELETE",
+            "/api/v1/devices/core.mode_guests",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let left = std::fs::read_to_string(&modes).unwrap();
+        assert!(!left.contains("core.mode_guests"), "{left}");
+    }
+
+    /// `DELETE /devices/core.mode_night` removed the built-in mode's device
+    /// and turned off every automation naming it, though `DELETE /modes/…`
+    /// refuses the same mode. A helper a person made still goes.
+    #[tokio::test]
+    async fn a_built_in_mode_cannot_be_deleted_as_a_device() {
+        let (app, token, s, _dir) = app().await;
+        for (id, plugin) in [
+            ("core.mode_night", "core.mode"),
+            ("core.switch_porch", "core.glue"),
+            ("test.lamp", "plugin.test"),
+        ] {
+            s.store
+                .upsert_device(&DeviceState::new(id, id, plugin))
+                .await
+                .unwrap();
+        }
+        let (st, body) = call(
+            &app,
+            &token,
+            "DELETE",
+            "/api/v1/devices/core.mode_night",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("built-in mode"));
+
+        // In a list, it refuses the whole list before anything is deleted.
+        let (st, body) = call(
+            &app,
+            &token,
+            "DELETE",
+            "/api/v1/devices",
+            Some(json!({ "ids": ["test.lamp", "core.mode_night"] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        for id in ["core.mode_night", "test.lamp"] {
+            assert!(s.store.get_device(id).await.unwrap().is_some(), "{id}");
+        }
+
+        let (st, body) = call(
+            &app,
+            &token,
+            "DELETE",
+            "/api/v1/devices/core.switch_porch",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(s
+            .store
+            .get_device("core.switch_porch")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// A row added by copying another carries the other's masked secret, with
+    /// no stored value behind it: it was saved as the secret itself, and the
+    /// plugin signed in with "__redacted__". And a config file that is there
+    /// but can't be read was treated as empty and replaced by the patch.
+    #[tokio::test]
+    async fn a_hidden_value_with_nothing_behind_it_is_refused_not_saved() {
+        let (app, token, s, dir) = app().await;
+        let path = dir.path().join("demo.toml");
+        let stored = "[[bridges]]\nname = \"Upstairs\"\napp_key = \"K1\"\n";
+        std::fs::write(&path, stored).unwrap();
+        let record = |config: &std::path::Path| {
+            crate::PluginRecord::managed_seed(
+                "plugin.demo".into(),
+                Some(config.to_string_lossy().into_owned()),
+                None,
+                true,
+                None,
+            )
+        };
+        s.plugins
+            .write()
+            .await
+            .insert("plugin.demo".into(), record(&path));
+        let put = |body: Value| {
+            let (app, token) = (app.clone(), token.clone());
+            async move {
+                call(
+                    &app,
+                    &token,
+                    "PUT",
+                    "/api/v1/plugins/plugin.demo/config",
+                    Some(body),
+                )
+                .await
+            }
+        };
+
+        let masked = super::REDACTED_SECRET;
+        let (st, body) = put(json!({ "config": { "bridges": [
+            { "name": "Upstairs", "app_key": masked },
+            { "name": "Downstairs", "app_key": masked },
+        ] } }))
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), stored);
+
+        // With a stored value behind each placeholder it is kept.
+        let (st, body) = put(json!({ "config": { "bridges": [
+            { "name": "Upstairs", "app_key": masked, "host": "10.0.0.2" },
+        ] } }))
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            written.contains("K1") && !written.contains(masked),
+            "{written}"
+        );
+
+        // A folder where the file should be: there, and unreadable.
+        let folder = dir.path().join("unreadable.toml");
+        std::fs::create_dir(&folder).unwrap();
+        s.plugins
+            .write()
+            .await
+            .insert("plugin.demo".into(), record(&folder));
+        let (st, body) = put(json!({ "patch": { "poll": { "seconds": 5 } } })).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(folder.is_dir(), "the unreadable config was replaced");
+    }
+
     /// The stale reference report names a mode that is gone as it does a
     /// device, but not one a deletion already marked `DELETED:`.
     #[tokio::test]
@@ -12692,5 +13565,440 @@ mod route_tests {
             json!(["core.mode_away"]),
             "{body}"
         );
+    }
+}
+
+#[cfg(test)]
+mod refused_and_kept_tests {
+    //! Requests that used to be taken and then went wrong later, and answers
+    //! that said one thing while another had happened.
+    use super::route_tests::{app, call, rule_for, with_rules};
+    use super::*;
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    /// A progress stream's task noticed its reader had left only when it next
+    /// had an event to send. For a request nothing more is said about, that
+    /// was never: the task and its place on the event bus stayed for good.
+    #[tokio::test]
+    async fn a_progress_stream_ends_when_its_reader_leaves() {
+        let bus = hc_core::EventBus::new(16);
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let task = tokio::spawn(forward_stream_events(
+            tx,
+            bus.subscribe(),
+            Vec::new(),
+            "homecore/plugins/plugin.test/commands/r-1/events".to_string(),
+        ));
+        // Reading, it stays: other traffic on the bus does not end it.
+        bus.publish(hc_types::event::Event::MqttMessage {
+            timestamp: chrono::Utc::now(),
+            topic: "homecore/devices/test/lamp/state".into(),
+            payload: b"{}".to_vec(),
+            retain: false,
+        })
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!task.is_finished());
+
+        drop(rx);
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("the task went on after its reader left")
+            .unwrap();
+    }
+
+    /// `Authorization: bearer <token>` (the scheme in lower case) was no
+    /// token at all on the progress stream, so from a whitelisted address the
+    /// caller read it as the address's admin, whatever its own token allowed.
+    #[tokio::test]
+    async fn a_lower_case_bearer_is_still_its_own_token_on_a_progress_stream() {
+        let (_, _admin, mut s, _dir) = app().await;
+        s.whitelist = std::sync::Arc::new(vec!["192.168.1.200/32".parse().unwrap()]);
+        let reader = hc_auth::User {
+            id: Uuid::new_v4(),
+            username: "guest".into(),
+            password_hash: String::new(),
+            role: hc_auth::Role::ReadOnly,
+            created_at: chrono::Utc::now(),
+            token_version: 0,
+            pin_hash: None,
+        };
+        s.store.create_user(&reader).await.unwrap();
+        let token = s
+            .jwt
+            .issue(&reader.id.to_string(), &reader.username, reader.role, 0)
+            .unwrap();
+        let app = crate::router(s.clone(), None);
+        for scheme in ["Bearer", "bearer", "BEARER"] {
+            let mut req = Request::builder()
+                .uri("/api/v1/plugins/plugin.test/command/r-1/stream")
+                .header("authorization", format!("{scheme} {token}"))
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(std::net::SocketAddr::from((
+                    [192, 168, 1, 200],
+                    1234,
+                ))));
+            let res = app.clone().oneshot(req).await.unwrap();
+            // A read-only account holds no `plugins:read`.
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{scheme}");
+        }
+    }
+
+    /// A command that is not a JSON object was answered "accepted" and sent
+    /// as it was; nothing can act on it, and it then counted as a command its
+    /// plugin never confirmed.
+    #[tokio::test]
+    async fn a_command_that_is_not_an_object_is_refused() {
+        let (app, token, s, _dir) = app().await;
+        s.store
+            .upsert_device(&DeviceState::new("test.lamp", "Lamp", "plugin.test"))
+            .await
+            .unwrap();
+        for body in [json!("on"), json!(42), json!([{ "on": true }]), json!(null)] {
+            let (st, answer) = call(
+                &app,
+                &token,
+                "PATCH",
+                "/api/v1/devices/test.lamp/state",
+                Some(body.clone()),
+            )
+            .await;
+            assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {answer}");
+            assert!(answer["error"].is_string(), "{answer}");
+        }
+        let (st, answer) = call(
+            &app,
+            &token,
+            "PATCH",
+            "/api/v1/devices/test.lamp/state",
+            Some(json!({ "on": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{answer}");
+    }
+
+    /// An import skipped the check every other way of saving a scene makes:
+    /// a scene naming something that is no device id was stored, and failed
+    /// part way each time it ran.
+    #[tokio::test]
+    async fn an_imported_scene_names_device_ids_or_nothing_is_stored() {
+        let (app, token, s, _dir) = app().await;
+        let scenes = json!([
+            { "id": Uuid::new_v4(), "name": "Good", "states": { "test.lamp": { "on": true } } },
+            { "id": Uuid::new_v4(), "name": "Old", "states": { "lamp": { "on": true } } },
+        ]);
+        let (st, answer) = call(&app, &token, "POST", "/api/v1/scenes/import", Some(scenes)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{answer}");
+        assert_eq!(answer["invalid_device_ids"], json!(["lamp"]), "{answer}");
+        assert!(s.store.list_scenes().await.unwrap().is_empty());
+
+        let good = json!([
+            { "id": Uuid::new_v4(), "name": "Good", "states": { "test.lamp": { "on": true } } },
+        ]);
+        let (st, answer) = call(&app, &token, "POST", "/api/v1/scenes/import", Some(good)).await;
+        assert_eq!(st, StatusCode::CREATED, "{answer}");
+        assert_eq!(s.store.list_scenes().await.unwrap().len(), 1);
+    }
+
+    /// `PATCH /automations/{id}` took any priority, and a rule given one
+    /// outside the range could no longer be saved whole.
+    #[tokio::test]
+    async fn a_priority_out_of_range_is_refused_on_a_patch_too() {
+        let (_, token, s, _dir) = app().await;
+        s.store
+            .upsert_device(&DeviceState::new("test.lamp", "Lamp", "plugin.test"))
+            .await
+            .unwrap();
+        let rule = rule_for("Lamp on", "test.lamp", true);
+        let (app, s) = with_rules(s, vec![rule.clone()]).await;
+        let uri = format!("/api/v1/automations/{}", rule.id);
+        for priority in [1001, -1001, 5000] {
+            let (st, answer) = call(
+                &app,
+                &token,
+                "PATCH",
+                &uri,
+                Some(json!({ "priority": priority })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{priority}: {answer}");
+        }
+        let saved = s.source_rules_handle.as_ref().unwrap().read().await.clone();
+        assert_eq!(saved[0].priority, 0);
+        let (st, answer) = call(
+            &app,
+            &token,
+            "PATCH",
+            &uri,
+            Some(json!({ "priority": 1000 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{answer}");
+        assert_eq!(answer["priority"], json!(1000));
+    }
+
+    /// A rule saved off with the reason it couldn't run kept that reason when
+    /// it was turned on after its device came back, alone or in bulk: it ran
+    /// and was shown as not running.
+    #[tokio::test]
+    async fn turning_on_a_rule_that_can_run_again_takes_its_old_error_off() {
+        let (_, token, s, _dir) = app().await;
+        s.store
+            .upsert_device(&DeviceState::new("test.lamp", "Lamp", "plugin.test"))
+            .await
+            .unwrap();
+        let mut one = rule_for("One", "test.lamp", false);
+        one.error = Some("references a device that is gone".into());
+        let mut two = rule_for("Two", "test.lamp", false);
+        two.error = Some("references a device that is gone".into());
+        let (app, s) = with_rules(s, vec![one.clone(), two.clone()]).await;
+
+        let uri = format!("/api/v1/automations/{}", one.id);
+        let (st, answer) = call(
+            &app,
+            &token,
+            "PATCH",
+            &uri,
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{answer}");
+        assert_eq!(answer["enabled"], json!(true));
+        assert!(answer["error"].is_null(), "{answer}");
+
+        let (st, answer) = call(
+            &app,
+            &token,
+            "PATCH",
+            "/api/v1/automations",
+            Some(json!({ "ids": [two.id], "enabled": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{answer}");
+        assert!(answer["rules"][0]["error"].is_null(), "{answer}");
+
+        let saved = s.source_rules_handle.as_ref().unwrap().read().await.clone();
+        for rule in &saved {
+            assert!(rule.enabled, "{}", rule.name);
+            assert_eq!(rule.error, None, "{}", rule.name);
+        }
+        let (_, listed) = call(&app, &token, "GET", "/api/v1/automations", None).await;
+        for rule in listed.as_array().unwrap() {
+            assert!(rule["error"].is_null(), "{rule}");
+        }
+    }
+
+    /// A copy of a rule that can't run was written and listed, and then
+    /// answered 422 as if it had not been made; each retry made another.
+    #[tokio::test]
+    async fn a_copy_of_a_rule_that_cannot_run_is_made_and_says_why() {
+        let (_, token, mut s, dir) = app().await;
+        let files = crate::rule_file_store::RuleFileStore::new(dir.path().join("rules"));
+        std::fs::create_dir_all(dir.path().join("rules")).unwrap();
+        let broken = rule_for("Broken", "test.ghost", false);
+        files.write_rule(&broken).unwrap();
+        s.rule_file_store = Some(files);
+        let (app, s) = with_rules(s, vec![broken.clone()]).await;
+
+        let uri = format!("/api/v1/automations/{}/clone", broken.id);
+        let (st, copy) = call(&app, &token, "POST", &uri, None).await;
+        assert_eq!(st, StatusCode::CREATED, "{copy}");
+        assert_eq!(copy["name"], json!("Copy of Broken"));
+        assert_eq!(copy["enabled"], json!(false));
+        assert!(copy["error"].is_string(), "{copy}");
+
+        let id: Uuid = serde_json::from_value(copy["id"].clone()).unwrap();
+        let saved = s.source_rules_handle.as_ref().unwrap().read().await.clone();
+        let live = s.rules_handle.as_ref().unwrap().read().await.clone();
+        assert_eq!(saved.len(), 2);
+        assert!(saved.iter().any(|r| r.id == id && r.error.is_some()));
+        // The engine holds it too, off.
+        assert!(live.iter().any(|r| r.id == id && !r.enabled));
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("rules")).unwrap().count(),
+            2
+        );
+    }
+
+    /// A calendar's subscription address is the key to it. The list gave it
+    /// whole to anyone who may read automations.
+    #[tokio::test]
+    async fn only_who_may_fetch_calendars_is_given_their_addresses() {
+        let (_, admin, mut s, _dir) = app().await;
+        let entry = |id: &str, source_url: Option<&str>| hc_core::calendar_store::CalendarEntry {
+            id: id.into(),
+            path: std::path::PathBuf::from(format!("{id}.ics")),
+            source_url: source_url.map(str::to_string),
+            fetched_at: None,
+            refresh_hours: Some(24),
+            events: Vec::new(),
+            loaded_at: chrono::Utc::now(),
+        };
+        const SECRET: &str =
+            "https://calendar.google.com/calendar/ical/someone/private-0123abcd/basic.ics?key=k";
+        s.calendar = Some(std::sync::Arc::new(tokio::sync::RwLock::new(vec![
+            entry("family", Some(SECRET)),
+            entry("holidays", None),
+        ])));
+        let reader = hc_auth::User {
+            id: Uuid::new_v4(),
+            username: "guest".into(),
+            password_hash: String::new(),
+            role: hc_auth::Role::ReadOnly,
+            created_at: chrono::Utc::now(),
+            token_version: 0,
+            pin_hash: None,
+        };
+        s.store.create_user(&reader).await.unwrap();
+        let guest = s
+            .jwt
+            .issue(&reader.id.to_string(), &reader.username, reader.role, 0)
+            .unwrap();
+        let app = crate::router(s.clone(), None);
+
+        let (st, list) = call(&app, &admin, "GET", "/api/v1/calendars", None).await;
+        assert_eq!(st, StatusCode::OK, "{list}");
+        assert_eq!(list[0]["source_url"], json!(SECRET));
+        assert!(list[1]["source_url"].is_null());
+
+        let (st, list) = call(&app, &guest, "GET", "/api/v1/calendars", None).await;
+        assert_eq!(st, StatusCode::OK, "{list}");
+        assert_eq!(list[0]["source_url"], json!("https://calendar.google.com"));
+        assert!(!list.to_string().contains("private-0123abcd"), "{list}");
+        // An uploaded one still reads as uploaded.
+        assert!(list[1]["source_url"].is_null());
+    }
+
+    #[test]
+    fn a_calendars_site_holds_no_path_login_or_key() {
+        assert_eq!(
+            calendar_source_site("https://user:pw@p12-caldav.icloud.com:8443/published/2/abc?x=1"),
+            "https://p12-caldav.icloud.com:8443"
+        );
+        assert_eq!(
+            calendar_source_site("webcal://example.org/a/secret.ics"),
+            "webcal://example.org"
+        );
+        assert_eq!(calendar_source_site("not an address/secret"), "hidden");
+    }
+
+    /// `[auth] whitelist` makes a request with no credential an admin's. Any
+    /// web page open in a browser at such an address could send one (no JSON
+    /// body, so no preflight) and have it run: a scene, a plugin stopped,
+    /// homeCore restarted. A program there is still let in.
+    #[tokio::test]
+    async fn the_whitelist_does_not_cover_another_sites_page_in_a_browser() {
+        let (_, _token, mut s, _dir) = app().await;
+        s.whitelist = std::sync::Arc::new(vec!["192.168.1.200/32".parse().unwrap()]);
+        let app = crate::router(s.clone(), None);
+        let ask =
+            |method: &'static str, uri: String, marks: &'static [(&'static str, &'static str)]| {
+                let app = app.clone();
+                async move {
+                    let mut req = Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("host", "core.lan:8080");
+                    for (name, value) in marks {
+                        req = req.header(*name, *value);
+                    }
+                    let mut req = req.body(Body::empty()).unwrap();
+                    req.extensions_mut()
+                        .insert(ConnectInfo(std::net::SocketAddr::from((
+                            [192, 168, 1, 200],
+                            1234,
+                        ))));
+                    app.oneshot(req).await.unwrap().status()
+                }
+            };
+        let run_scene = || format!("/api/v1/scenes/{}/activate", Uuid::new_v4());
+
+        // A script, and the web app's server (Node marks its requests so).
+        assert_eq!(
+            ask("POST", run_scene(), &[]).await,
+            StatusCode::NOT_FOUND,
+            "let in, and there is no such scene"
+        );
+        assert_eq!(
+            ask(
+                "GET",
+                "/api/v1/devices".into(),
+                &[("sec-fetch-mode", "cors")]
+            )
+            .await,
+            StatusCode::OK
+        );
+        // A page homeCore itself served.
+        assert_eq!(
+            ask("POST", run_scene(), &[("origin", "http://core.lan:8080")]).await,
+            StatusCode::NOT_FOUND
+        );
+        // Another site's page.
+        for marks in [
+            &[("sec-fetch-site", "cross-site")][..],
+            &[("sec-fetch-site", "same-site")][..],
+            &[("origin", "https://evil.example")][..],
+            &[("origin", "null")][..],
+        ] {
+            assert_eq!(
+                ask("POST", run_scene(), marks).await,
+                StatusCode::FORBIDDEN,
+                "{marks:?}"
+            );
+        }
+    }
+
+    /// A new threshold said `above: false` whatever its source read, until
+    /// the source next changed.
+    #[tokio::test]
+    async fn a_new_threshold_is_worked_out_as_it_is_made() {
+        let (_, _token, s, _dir) = app().await;
+        let mut freezer = DeviceState::new("test.freezer", "Freezer", "plugin.test");
+        freezer.attributes.insert("temperature".into(), json!(-2.0));
+        s.store.upsert_device(&freezer).await.unwrap();
+        let made = |name: &str, line: f64| CreateGlueBody {
+            glue_type: "threshold".into(),
+            id: format!("core.threshold_{name}"),
+            name: name.into(),
+            config: json!({
+                "source_device_id": "test.freezer",
+                "source_attribute": "temperature",
+                "threshold": line,
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+        };
+        for (name, line, above) in [("warm", -10.0, true), ("fine", 5.0, false)] {
+            let resp = create_glue(
+                State(s.clone()),
+                DevicesWrite(crate::auth_middleware::whitelist_claims()),
+                Json(made(name, line)),
+            )
+            .await
+            .into_response();
+            assert_eq!(resp.status(), StatusCode::CREATED);
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let answer: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                answer["attributes"]["above"],
+                json!(above),
+                "{name}: {answer}"
+            );
+            let kept = s
+                .store
+                .get_device(&format!("core.threshold_{name}"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(kept.attributes["above"], json!(above), "{name}");
+        }
     }
 }

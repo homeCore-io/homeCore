@@ -30,6 +30,78 @@ use tokio::sync::{mpsc, watch, RwLock};
 /// How much of a dying plugin's output to keep for its obituary.
 const EXIT_CONTEXT_LINES: usize = 12;
 
+/// Read failures in a row after which a plugin's output is given up on.
+const OUTPUT_READ_ATTEMPTS: u32 = 10;
+
+/// Read a plugin's output to its end: echo each line, log it until the
+/// plugin is heard from over MQTT, and keep the last few for explaining an
+/// exit.
+///
+/// Lines are read as bytes and decoded leniently. They used to be read as
+/// UTF-8 text, and the first line that wasn't (a device name in another
+/// encoding, binary noise from a library) ended the reader as if the output
+/// had: the pipe closed, the plugin's next write failed or killed it, and
+/// nothing it said afterwards was seen. A read that really fails is logged
+/// and tried again, so the pipe stays drained.
+async fn drain_output<R: tokio::io::AsyncBufRead + Unpin>(
+    mut reader: R,
+    which: &str,
+    plugin_id: &str,
+    heard: &AtomicBool,
+    tail: &std::sync::Mutex<VecDeque<String>>,
+) {
+    let mut buf = Vec::new();
+    let mut failures = 0u32;
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) => break,
+            Ok(_) => failures = 0,
+            Err(e) => {
+                failures += 1;
+                if failures >= OUTPUT_READ_ATTEMPTS {
+                    error!(
+                        plugin_id = %plugin_id,
+                        error = %e,
+                        "Reading the {which} of {plugin_id} failed {failures} times in a row \
+                         ({e}); no longer reading it, so what it prints there from now on is \
+                         lost and its writes there may fail. Restart the plugin to get it back"
+                    );
+                    break;
+                }
+                warn!(
+                    plugin_id = %plugin_id,
+                    error = %e,
+                    "Reading the {which} of {plugin_id} failed ({e}); some of its output may be \
+                     missing. Trying again"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                // Whatever was read before the failure is still a line's start.
+                if buf.is_empty() {
+                    continue;
+                }
+            }
+        }
+        while buf.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+            buf.pop();
+        }
+        let line = String::from_utf8_lossy(&buf);
+        println!("{line}");
+        let line = strip_ansi(&line);
+        if !heard.load(Ordering::Relaxed) && !line.trim().is_empty() {
+            info!(plugin_id = %plugin_id, "{line}");
+        }
+        // Only ever held to push or read a line: still good after a panic.
+        let mut t = tail
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if t.len() == EXIT_CONTEXT_LINES {
+            t.pop_front();
+        }
+        t.push_back(line);
+    }
+}
+
 /// Drop ANSI colour from a captured line.
 ///
 /// Plugins colour their output whether or not anyone is looking — piping the
@@ -179,6 +251,9 @@ async fn supervise(
     // If not enabled, wait for a Start command.
     if !running {
         set_status(&plugins, &event_bus, &entry.id, "stopped").await;
+        // A turned-off plugin is never launched, so this is the only look at
+        // whether it could be.
+        note_missing_program(&plugins, &entry.id, &entry.binary).await;
         loop {
             tokio::select! {
                 cmd = cmd_rx.recv() => {
@@ -282,15 +357,19 @@ async fn supervise(
         let mut child = match command.spawn() {
             Ok(c) => c,
             Err(e) => {
-                error!(
-                    plugin_id = %entry.id,
-                    binary    = %entry.binary.display(),
-                    error     = %e,
-                    "Could not start {}: running {} failed ({e}). Trying again in \
-                     {backoff_secs} s; check the file is there and may be run",
-                    entry.id,
-                    binary.display()
-                );
+                // A program that is not there is its own case, said on the
+                // plugin itself and logged there once ([`note_missing_program`]).
+                if !note_missing_program(&plugins, &entry.id, &binary).await {
+                    error!(
+                        plugin_id = %entry.id,
+                        binary    = %entry.binary.display(),
+                        error     = %e,
+                        "Could not start {}: running {} failed ({e}). Trying again in \
+                         {backoff_secs} s; check the file is there and may be run",
+                        entry.id,
+                        binary.display()
+                    );
+                }
                 set_status(&plugins, &event_bus, &entry.id, "offline").await;
                 backoff_secs = (backoff_secs * 2).min(MAX_BACKOFF);
                 match backoff_sleep(backoff_secs, &mut cmd_rx, &mut shutdown).await {
@@ -308,6 +387,9 @@ async fn supervise(
             }
         };
 
+        // It launched, so its program is there: reinstalled, or put back.
+        note_missing_program(&plugins, &entry.id, &binary).await;
+
         // The plugin's process group is its own pid (`process_group(0)` above);
         // kept now, because the pid is gone from `child` once it has ended.
         let group = child.id();
@@ -322,7 +404,14 @@ async fn supervise(
         // of it, so it goes into our log, where the app shows it. After that
         // the same lines arrive over MQTT and only the tail is kept.
         let heard = Arc::new(AtomicBool::new(false));
-        let launched = Utc::now();
+        // The heartbeat on record from the run before this one, so that it is
+        // not taken for this run's first.
+        let on_record = plugins
+            .read()
+            .await
+            .get(&entry.id)
+            .and_then(|r| r.last_heartbeat);
+        let mut silence = Silence::since(Instant::now(), on_record);
         for stream in [
             child.stdout.take().map(OutputStream::Out),
             child.stderr.take().map(OutputStream::Err),
@@ -334,27 +423,15 @@ async fn supervise(
             let heard = Arc::clone(&heard);
             let plugin_id = entry.id.clone();
             tokio::spawn(async move {
-                let mut lines = match stream {
+                let (reader, which) = match stream {
                     OutputStream::Out(o) => {
-                        BufReader::new(Box::pin(o) as Pin<Box<dyn AsyncRead + Send>>).lines()
+                        (Box::pin(o) as Pin<Box<dyn AsyncRead + Send>>, "stdout")
                     }
                     OutputStream::Err(e) => {
-                        BufReader::new(Box::pin(e) as Pin<Box<dyn AsyncRead + Send>>).lines()
+                        (Box::pin(e) as Pin<Box<dyn AsyncRead + Send>>, "stderr")
                     }
                 };
-                while let Ok(Some(line)) = lines.next_line().await {
-                    println!("{line}");
-                    let line = strip_ansi(&line);
-                    if !heard.load(Ordering::Relaxed) && !line.trim().is_empty() {
-                        info!(plugin_id = %plugin_id, "{line}");
-                    }
-                    if let Ok(mut t) = tail.lock() {
-                        if t.len() == EXIT_CONTEXT_LINES {
-                            t.pop_front();
-                        }
-                        t.push_back(line);
-                    }
-                }
+                drain_output(BufReader::new(reader), which, &plugin_id, &heard, &tail).await;
             });
         }
 
@@ -432,7 +509,7 @@ async fn supervise(
                     }
                     break 'wait uptime
                 }
-                why = gone_quiet(&plugins, &entry.id, launched, &heard) => {
+                why = gone_quiet(&plugins, &entry.id, &heard, &mut silence) => {
                     // Running but silent is the worst way to fail: it looks fine.
                     // Say so, with what it printed, and start it again.
                     let last = tail
@@ -536,28 +613,124 @@ async fn supervise(
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
+/// Whether core is on its broker, as [`follow_core_link`] was told. `true`
+/// until it is told anything.
+static CORE_LINK: std::sync::OnceLock<watch::Receiver<bool>> = std::sync::OnceLock::new();
+
+/// Give the supervisors core's own broker connection to follow, so they do
+/// not take a plugin as hung while core itself can hear no one. Call once,
+/// before any plugin is started.
+pub fn follow_core_link(link: watch::Receiver<bool>) {
+    if CORE_LINK.set(link).is_err() {
+        warn!(
+            "The plugin supervisors were given homeCore's broker connection to follow a second \
+             time; they keep following the first"
+        );
+    }
+}
+
+fn core_linked() -> bool {
+    CORE_LINK.get().is_none_or(|link| *link.borrow())
+}
+
 /// Resolves only when a running plugin has gone quiet: no heartbeat within
 /// [`CONNECT_GRACE`] of its launch, or none for [`SILENT_AFTER`] since its
-/// last. Says which. Sets `heard` once one arrives.
+/// last. Says which. Sets `heard` once one arrives. `silence` is kept by the
+/// caller for the whole run, since this future is made again on every pass
+/// of the supervisor's loop.
 async fn gone_quiet(
     plugins: &Arc<RwLock<HashMap<String, PluginRecord>>>,
     plugin_id: &str,
-    launched: chrono::DateTime<Utc>,
     heard: &AtomicBool,
+    silence: &mut Silence,
 ) -> &'static str {
     loop {
         tokio::time::sleep(QUIET_CHECK).await;
-        let beat = plugins
+        let on_record = plugins
             .read()
             .await
             .get(plugin_id)
-            .and_then(|r| r.last_heartbeat)
-            .filter(|t| *t >= launched);
-        if let Some(why) = quiet(launched, beat, Utc::now()) {
+            .and_then(|r| r.last_heartbeat);
+        if let Some(why) = silence.look(on_record, core_linked(), Instant::now()) {
             return why;
         }
-        if beat.is_some() {
+        if silence.heard() {
             heard.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// How long a running plugin has said nothing, counted on a clock that only
+/// runs forward at one pace.
+///
+/// The heartbeat's time of day used to be compared with the time of day now.
+/// When the system clock was set forward by more than [`SILENT_AFTER`] (the
+/// first time sync on a machine with no clock of its own, a resume from
+/// sleep), every plugin's last heartbeat was at once "five minutes old", and
+/// every plugin was stopped and started again. The same happened when core
+/// lost its own broker connection for that long: it heard no heartbeat
+/// because it heard nothing, and restarted plugins that were fine.
+///
+/// Which heartbeats belong to this run was also told by the time of day: only
+/// one stamped at or after the launch counted. A system clock set backward
+/// after the launch (a time sync correcting a fast clock) stamped every
+/// heartbeat "before the launch", so a plugin that was beating looked as if
+/// it had never connected and was restarted every two minutes until the
+/// clock passed the launch time again. A heartbeat is this run's when it is
+/// not the one that was on record at the launch, whatever its stamp.
+struct Silence {
+    /// The heartbeat on record when the plugin was launched: the run
+    /// before's, never this run's.
+    before_launch: Option<chrono::DateTime<Utc>>,
+    /// The last heartbeat of this run seen, to tell a new one by.
+    last: Option<chrono::DateTime<Utc>>,
+    /// When a new heartbeat was last seen; the launch, until the first.
+    since: Instant,
+}
+
+impl Silence {
+    /// `on_record` is the plugin's last heartbeat on record at the launch.
+    fn since(launch: Instant, on_record: Option<chrono::DateTime<Utc>>) -> Self {
+        Self {
+            before_launch: on_record,
+            last: None,
+            since: launch,
+        }
+    }
+
+    /// Whether a heartbeat of this run has been seen.
+    fn heard(&self) -> bool {
+        self.last.is_some()
+    }
+
+    /// Take one look: `on_record` is the plugin's last heartbeat on record,
+    /// `core_linked` whether core is on its broker. Whether the plugin has
+    /// gone quiet as of `now`, and why.
+    fn look(
+        &mut self,
+        on_record: Option<chrono::DateTime<Utc>>,
+        core_linked: bool,
+        now: Instant,
+    ) -> Option<&'static str> {
+        // Until this run's first, the one from the run before is no beat.
+        let beat = on_record.filter(|_| self.last.is_some() || on_record != self.before_launch);
+        if beat.is_some() && beat != self.last {
+            self.last = beat;
+            self.since = now;
+        }
+        if !core_linked {
+            // Core can hear no plugin now: none of this time counts against
+            // one, and each gets a full wait once core is back.
+            self.since = now;
+            return None;
+        }
+        let silent = now.saturating_duration_since(self.since);
+        match self.last {
+            None if silent > CONNECT_GRACE => {
+                Some("hasn't connected to homeCore's broker since it started")
+            }
+            Some(_) if silent > SILENT_AFTER => Some("has stopped answering homeCore's checks"),
+            _ => None,
         }
     }
 }
@@ -569,24 +742,6 @@ fn ago(d: Duration) -> String {
         0..=119 => format!("{s} s"),
         120..=7199 => format!("{} min", s / 60),
         _ => format!("{} h", s / 3600),
-    }
-}
-
-/// Whether a plugin launched at `launched`, last heard at `beat`, is quiet
-/// `now`, and why.
-fn quiet(
-    launched: chrono::DateTime<Utc>,
-    beat: Option<chrono::DateTime<Utc>>,
-    now: chrono::DateTime<Utc>,
-) -> Option<&'static str> {
-    let past =
-        |since: chrono::DateTime<Utc>, d: Duration| (now - since).to_std().is_ok_and(|e| e > d);
-    match beat {
-        None if past(launched, CONNECT_GRACE) => {
-            Some("hasn't connected to homeCore's broker since it started")
-        }
-        Some(t) if past(t, SILENT_AFTER) => Some("has stopped answering homeCore's checks"),
-        _ => None,
     }
 }
 
@@ -892,6 +1047,79 @@ async fn set_status(
     }
 }
 
+/// The notice homeCore puts on a plugin whose program is not on this machine.
+pub const NEEDS_REINSTALL: &str = "needs_reinstall";
+
+/// Say on the plugin itself whether its program is missing, and return
+/// whether it is. The notice is raised when `binary` is not there and taken
+/// away when it is.
+///
+/// The list of installed plugins can name a program this machine does not
+/// have: a backup restored from another machine, or one taken before an
+/// update whose old version folder has since been removed. Such a plugin was
+/// "offline", relaunched forever, with only a log line every minute to say
+/// why. Its record, its settings and its devices are all kept; what it needs
+/// is its program, which installing it again brings back.
+async fn note_missing_program(
+    plugins: &Arc<RwLock<HashMap<String, PluginRecord>>>,
+    plugin_id: &str,
+    binary: &std::path::Path,
+) -> bool {
+    // Only a clear "not there": a folder that can't be looked into is some
+    // other trouble, and reinstalling would not be the cure.
+    let missing = matches!(binary.try_exists(), Ok(false));
+    let mut map = plugins.write().await;
+    let Some(rec) = map.get_mut(plugin_id) else {
+        return missing;
+    };
+    let noted = rec.notices.iter().any(|n| n.code == NEEDS_REINSTALL);
+    if !missing {
+        if noted {
+            rec.notices.retain(|n| n.code != NEEDS_REINSTALL);
+            info!(
+                plugin_id,
+                binary = %binary.display(),
+                "{plugin_id}'s program {} is there again, so it no longer needs installing again",
+                binary.display()
+            );
+        }
+        return false;
+    }
+    if noted {
+        return true;
+    }
+    let version = rec
+        .installed_version
+        .as_deref()
+        .map(|v| format!(" {v}"))
+        .unwrap_or_default();
+    error!(
+        plugin_id,
+        binary = %binary.display(),
+        "{plugin_id} cannot run: its program {} is not on this machine, though the plugin is \
+         on the list of installed ones (as after restoring a backup made on another machine, \
+         or before an update). Its settings and devices are kept. Install {plugin_id}{version} \
+         again to bring the program back; homeCore keeps looking for it meanwhile",
+        binary.display()
+    );
+    rec.notices.push(
+        hc_types::PluginNotice::error(
+            NEEDS_REINSTALL,
+            format!(
+                "This plugin needs to be installed again: its program is not on this machine \
+                 ({}). That happens after restoring a backup made on another machine, or one \
+                 from before an update. Its settings and devices are kept.",
+                binary.display()
+            ),
+        )
+        .with_remedy(format!(
+            "Install{version} again from the Catalog. It starts by itself once its program is \
+             back."
+        )),
+    );
+    true
+}
+
 async fn record_restart(plugins: &Arc<RwLock<HashMap<String, PluginRecord>>>, plugin_id: &str) {
     let mut map = plugins.write().await;
     if let Some(rec) = map.get_mut(plugin_id) {
@@ -921,6 +1149,69 @@ async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
 #[cfg(test)]
 mod output_capture_tests {
     use super::*;
+
+    /// A line that isn't UTF-8 ended the reader as if the plugin's output
+    /// had ended: nothing after it was seen and the plugin's pipe closed.
+    /// It is kept, with the bad bytes marked, and so is everything after it.
+    #[tokio::test]
+    async fn a_line_that_is_not_utf8_does_not_end_the_reading() {
+        let output: &[u8] = b"starting\ncaf\xe9 \xff\xfe lamp\r\nstill here\nno newline at the end";
+        let tail = std::sync::Mutex::new(VecDeque::new());
+        let heard = AtomicBool::new(true);
+        drain_output(
+            BufReader::new(output),
+            "stdout",
+            "plugin.demo",
+            &heard,
+            &tail,
+        )
+        .await;
+        let lines: Vec<String> = tail.lock().unwrap().iter().cloned().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "starting",
+                "caf\u{fffd} \u{fffd}\u{fffd} lamp",
+                "still here",
+                "no newline at the end"
+            ]
+        );
+    }
+
+    /// A read that fails is not the end of the output either: it is tried
+    /// again, and what comes after is read.
+    #[tokio::test]
+    async fn a_read_that_fails_is_tried_again() {
+        struct FailsOnce {
+            failed: bool,
+            rest: &'static [u8],
+        }
+        impl AsyncRead for FailsOnce {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if !self.failed {
+                    self.failed = true;
+                    return std::task::Poll::Ready(Err(std::io::Error::other("pipe hiccup")));
+                }
+                let rest = self.rest;
+                buf.put_slice(rest);
+                self.rest = &[];
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let tail = std::sync::Mutex::new(VecDeque::new());
+        let heard = AtomicBool::new(true);
+        let reader = BufReader::new(FailsOnce {
+            failed: false,
+            rest: b"after the failure\n",
+        });
+        drain_output(reader, "stderr", "plugin.demo", &heard, &tail).await;
+        let lines: Vec<String> = tail.lock().unwrap().iter().cloned().collect();
+        assert_eq!(lines, vec!["after the failure"]);
+    }
 
     #[test]
     fn strips_colour_from_a_captured_line() {
@@ -1127,21 +1418,104 @@ mod quiet_tests {
 
     #[test]
     fn a_plugin_that_never_beats_is_quiet_after_the_grace() {
-        let t0 = Utc.with_ymd_and_hms(2026, 11, 10, 19, 0, 0).unwrap();
-        assert_eq!(quiet(t0, None, t0 + Span::seconds(60)), None);
+        let t0 = Instant::now();
+        let mut s = Silence::since(t0, None);
+        assert_eq!(s.look(None, true, t0 + Duration::from_secs(60)), None);
         assert_eq!(
-            quiet(t0, None, t0 + Span::seconds(121)),
+            s.look(None, true, t0 + Duration::from_secs(121)),
             Some("hasn't connected to homeCore's broker since it started")
         );
     }
 
     #[test]
     fn a_plugin_that_beat_is_quiet_only_once_it_stops() {
-        let t0 = Utc.with_ymd_and_hms(2026, 11, 10, 19, 0, 0).unwrap();
-        let beat = t0 + Span::seconds(1);
-        assert_eq!(quiet(t0, Some(beat), t0 + Span::seconds(200)), None);
+        let t0 = Instant::now();
+        let wall = Utc.with_ymd_and_hms(2026, 11, 10, 19, 0, 0).unwrap();
+        let mut s = Silence::since(t0, None);
+        let beat = Some(wall + Span::seconds(1));
+        assert_eq!(s.look(beat, true, t0 + Duration::from_secs(1)), None);
+        assert_eq!(s.look(beat, true, t0 + Duration::from_secs(200)), None);
+        // A new beat starts the wait again.
+        let next = Some(wall + Span::seconds(260));
+        assert_eq!(s.look(next, true, t0 + Duration::from_secs(260)), None);
+        assert_eq!(s.look(next, true, t0 + Duration::from_secs(500)), None);
         assert_eq!(
-            quiet(t0, Some(beat), beat + Span::seconds(301)),
+            s.look(next, true, t0 + Duration::from_secs(561)),
+            Some("has stopped answering homeCore's checks")
+        );
+    }
+
+    /// The heartbeat's time of day was compared with the time of day now, so
+    /// a system clock set forward (a first time sync, a resume from sleep)
+    /// made every plugin look silent and restarted all of them. Only time
+    /// that passed here counts now, whatever the heartbeat's stamp says.
+    #[test]
+    fn a_clock_set_forward_does_not_make_a_plugin_quiet() {
+        let t0 = Instant::now();
+        let wall = Utc.with_ymd_and_hms(2026, 11, 10, 19, 0, 0).unwrap();
+        let mut s = Silence::since(t0, None);
+        // Stamped a day before "now" by the clock on the wall, heard a
+        // moment ago by ours.
+        let beat = Some(wall - Span::days(1));
+        assert_eq!(s.look(beat, true, t0 + Duration::from_secs(10)), None);
+        assert_eq!(s.look(beat, true, t0 + Duration::from_secs(15)), None);
+    }
+
+    /// Only a heartbeat stamped at or after the launch counted as this
+    /// run's. A system clock set backward after the launch stamped every one
+    /// earlier than that, so a plugin that was beating was restarted as
+    /// "hasn't connected". The stamp is not asked now.
+    #[test]
+    fn a_clock_set_backward_after_launch_does_not_hide_the_heartbeats() {
+        let t0 = Instant::now();
+        let launch = Utc.with_ymd_and_hms(2026, 11, 10, 19, 0, 0).unwrap();
+        let mut s = Silence::since(t0, Some(launch - Span::minutes(3)));
+        // The clock went back an hour: each beat is stamped before the launch.
+        let first = Some(launch - Span::minutes(59));
+        assert_eq!(s.look(first, true, t0 + Duration::from_secs(60)), None);
+        assert!(s.heard());
+        let second = Some(launch - Span::minutes(58));
+        assert_eq!(s.look(second, true, t0 + Duration::from_secs(120)), None);
+        assert_eq!(s.look(second, true, t0 + Duration::from_secs(400)), None);
+        assert_eq!(
+            s.look(second, true, t0 + Duration::from_secs(421)),
+            Some("has stopped answering homeCore's checks")
+        );
+    }
+
+    /// The heartbeat left on record by the run before is not this run's: a
+    /// plugin that never connects after a restart is still caught.
+    #[test]
+    fn the_heartbeat_of_the_run_before_is_not_this_runs() {
+        let t0 = Instant::now();
+        let wall = Utc.with_ymd_and_hms(2026, 11, 10, 19, 0, 0).unwrap();
+        let old = Some(wall);
+        let mut s = Silence::since(t0, old);
+        assert_eq!(s.look(old, true, t0 + Duration::from_secs(60)), None);
+        assert!(!s.heard());
+        assert_eq!(
+            s.look(old, true, t0 + Duration::from_secs(121)),
+            Some("hasn't connected to homeCore's broker since it started")
+        );
+    }
+
+    /// While core is off its own broker it hears no heartbeat from anyone:
+    /// after five minutes of that it restarted every plugin, though each
+    /// would have carried on once the broker was back.
+    #[test]
+    fn time_core_is_off_its_broker_does_not_count_against_a_plugin() {
+        let t0 = Instant::now();
+        let wall = Utc.with_ymd_and_hms(2026, 11, 10, 19, 0, 0).unwrap();
+        let mut s = Silence::since(t0, None);
+        let beat = Some(wall);
+        assert_eq!(s.look(beat, true, t0 + Duration::from_secs(5)), None);
+        for at in [100, 400, 900] {
+            assert_eq!(s.look(beat, false, t0 + Duration::from_secs(at)), None);
+        }
+        // Back on the broker: a full wait from here, then it is quiet.
+        assert_eq!(s.look(beat, true, t0 + Duration::from_secs(1100)), None);
+        assert_eq!(
+            s.look(beat, true, t0 + Duration::from_secs(1201)),
             Some("has stopped answering homeCore's checks")
         );
     }
@@ -1247,6 +1621,131 @@ mod reload_tests {
 mod start_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    /// A plugin on the list of installed ones whose program is not on this
+    /// machine (a restored backup from another machine, or from before an
+    /// update) was only "offline", relaunched forever with nothing on it to
+    /// say why. It now says it needs installing again, keeps its record, and
+    /// starts by itself, the notice gone, once the program is there.
+    #[tokio::test]
+    async fn a_plugin_whose_program_is_missing_says_it_needs_installing_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("0.2.1").join("plugin.sh");
+        let config = dir.path().join("plugin.toml");
+        std::fs::write(&config, "").unwrap();
+        let mark = PathBuf::from(format!("{}.ran", config.display()));
+        let plugins = Arc::new(RwLock::new(HashMap::from([(
+            "plugin.test".to_string(),
+            PluginRecord::managed_seed(
+                "plugin.test".into(),
+                Some(config.display().to_string()),
+                Some(bin.display().to_string()),
+                true,
+                Some("0.2.1".into()),
+            ),
+        )])));
+        let notice = || async {
+            plugins.read().await["plugin.test"]
+                .notices
+                .iter()
+                .find(|n| n.code == NEEDS_REINSTALL)
+                .cloned()
+        };
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(supervise(
+            PluginProcess {
+                id: "plugin.test".into(),
+                binary: bin.clone(),
+                config: config.clone(),
+                enabled: true,
+            },
+            cmd_rx,
+            Arc::clone(&plugins),
+            EventBus::new(16),
+            shutdown_rx,
+        ));
+
+        let t = Instant::now();
+        let raised = loop {
+            if let Some(n) = notice().await {
+                break n;
+            }
+            assert!(t.elapsed() < Duration::from_secs(5), "no notice was raised");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(raised.level, hc_types::NoticeLevel::Error);
+        assert!(raised.message.contains("installed again"), "{raised:?}");
+        assert!(raised.remedy.as_deref().unwrap().contains("0.2.1"));
+        // The record is kept as it was: nothing of the plugin is dropped.
+        {
+            let map = plugins.read().await;
+            let rec = &map["plugin.test"];
+            assert_eq!(
+                rec.binary_path.as_deref(),
+                Some(&*bin.display().to_string())
+            );
+            assert_eq!(rec.installed_version.as_deref(), Some("0.2.1"));
+            assert!(rec.enabled);
+        }
+
+        // Installed again: the program is back and the plugin is restarted.
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, "#!/bin/sh\ntouch \"$1.ran\"\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        cmd_tx.send(PluginCommand::Restart).await.unwrap();
+        let t = Instant::now();
+        while !mark.exists() || notice().await.is_some() {
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "it did not start, or still says it needs installing again"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        shutdown_tx.send(true).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+    }
+
+    /// A turned-off plugin is never launched, so nothing found out that its
+    /// program was missing until someone turned it on.
+    #[tokio::test]
+    async fn a_turned_off_plugin_whose_program_is_missing_says_so_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("gone");
+        let plugins = Arc::new(RwLock::new(HashMap::from([(
+            "plugin.test".to_string(),
+            PluginRecord::managed_seed("plugin.test".into(), None, None, false, None),
+        )])));
+        let (_cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(supervise(
+            PluginProcess {
+                id: "plugin.test".into(),
+                binary: bin,
+                config: dir.path().join("plugin.toml"),
+                enabled: false,
+            },
+            cmd_rx,
+            Arc::clone(&plugins),
+            EventBus::new(16),
+            shutdown_rx,
+        ));
+        let t = Instant::now();
+        loop {
+            let map = plugins.read().await;
+            let rec = &map["plugin.test"];
+            if rec.notices.iter().any(|n| n.code == NEEDS_REINSTALL) {
+                assert_eq!(rec.status, "stopped");
+                break;
+            }
+            drop(map);
+            assert!(t.elapsed() < Duration::from_secs(5), "no notice was raised");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        shutdown_tx.send(true).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+    }
 
     /// A Start for a plugin already running is ignored. It used to leave
     /// the wait and launch a second copy beside the first, which was never

@@ -425,31 +425,8 @@ impl RuleEngine {
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
         // Pre-populate device cache from current state store.
-        match self.state.list_devices().await {
-            Ok(devices) => {
-                let count = devices.len();
-                for d in devices {
-                    // **What the device record remembers beats what this
-                    // process just started.** Seeding every attribute with
-                    // `last_seen` made a `TimeElapsed` condition read as if
-                    // the whole house had changed at boot, so "no motion for
-                    // 20 minutes" could not be true until 20 minutes after a
-                    // restart. `attributes_changed_at` is persisted for
-                    // exactly this; `last_seen` remains the fallback for an
-                    // attribute that has not moved since the field existed.
-                    let baseline = d.last_seen;
-                    let ts_map: HashMap<String, DateTime<Utc>> = d
-                        .attributes
-                        .keys()
-                        .map(|k| {
-                            let at = d.attributes_changed_at.get(k).copied().unwrap_or(baseline);
-                            (k.clone(), at)
-                        })
-                        .collect();
-                    self.attr_changed_at.insert(d.device_id.clone(), ts_map);
-                    self.device_cache
-                        .insert(d.device_id, d.attributes.into_iter().collect());
-                }
+        match self.load_device_cache().await {
+            Ok(count) => {
                 info!(count, "Rule engine loaded the current state of {count} devices from the state store, so conditions see them from the start");
             }
             Err(e) => {
@@ -499,7 +476,7 @@ impl RuleEngine {
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                                warn!(skipped = n, "Rule engine fell behind and skipped {n} events on the internal bus; rules those events would have triggered did not run. The system may be overloaded");
+                                self.fell_behind("internal", n).await;
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
@@ -512,7 +489,7 @@ impl RuleEngine {
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                                warn!(skipped = n, "Rule engine fell behind and skipped {n} events on the public bus; rules those events would have triggered did not run. The system may be overloaded");
+                                self.fell_behind("public", n).await;
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
@@ -529,7 +506,7 @@ impl RuleEngine {
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                                warn!(skipped = n, "Rule engine fell behind and skipped {n} events on the internal bus; rules those events would have triggered did not run. The system may be overloaded");
+                                self.fell_behind("internal", n).await;
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
@@ -542,7 +519,7 @@ impl RuleEngine {
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                                warn!(skipped = n, "Rule engine fell behind and skipped {n} events on the public bus; rules those events would have triggered did not run. The system may be overloaded");
+                                self.fell_behind("public", n).await;
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
@@ -569,6 +546,59 @@ impl RuleEngine {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         info!("Rule engine stopped; no rules run until homeCore starts again");
+    }
+
+    /// Fill what rules read of every device from the state store: at start,
+    /// and after events were skipped. Returns how many devices there are.
+    async fn load_device_cache(&self) -> Result<usize> {
+        let devices = self.state.list_devices().await?;
+        let count = devices.len();
+        let known: std::collections::HashSet<&str> =
+            devices.iter().map(|d| d.device_id.as_str()).collect();
+        // One removed meanwhile (its `DeviceRemoved` among the skipped).
+        for gone in self
+            .device_cache
+            .ids()
+            .into_iter()
+            .filter(|id| !known.contains(id.as_str()))
+        {
+            self.device_cache.remove(&gone);
+            self.attr_changed_at.remove(&gone);
+        }
+        for d in devices {
+            // **What the device record remembers beats what this
+            // process just started.** Seeding every attribute with
+            // `last_seen` made a `TimeElapsed` condition read as if
+            // the whole house had changed at boot, so "no motion for
+            // 20 minutes" could not be true until 20 minutes after a
+            // restart. `attributes_changed_at` is persisted for
+            // exactly this; `last_seen` remains the fallback for an
+            // attribute that has not moved since the field existed.
+            let baseline = d.last_seen;
+            let ts_map: HashMap<String, DateTime<Utc>> = d
+                .attributes
+                .keys()
+                .map(|k| {
+                    let at = d.attributes_changed_at.get(k).copied().unwrap_or(baseline);
+                    (k.clone(), at)
+                })
+                .collect();
+            self.attr_changed_at.insert(d.device_id.clone(), ts_map);
+            self.device_cache
+                .insert(d.device_id, d.attributes.into_iter().collect());
+        }
+        Ok(count)
+    }
+
+    /// Events were skipped (`n` of them, on `bus`): say so, and read every
+    /// device's state from the store again. A device whose change was among
+    /// the skipped kept its old state in what conditions read until it next
+    /// reported, which for a door that had just closed could be hours.
+    async fn fell_behind(&self, bus: &str, n: u64) {
+        warn!(skipped = n, "Rule engine fell behind and skipped {n} events on the {bus} bus; rules those events would have triggered did not run. The system may be overloaded. Device states are read from the state store again, so conditions go by what each device says now");
+        if let Err(e) = self.load_device_cache().await {
+            warn!(error = %e, "Rule engine could not read device states from the state store after skipping events: {e}. A condition may go by a device's old state until that device next reports");
+        }
     }
 
     async fn handle_event(&self, event: &Event) -> Result<()> {
@@ -730,10 +760,15 @@ impl RuleEngine {
                             if still_matches_for_duration(trigger, &self.device_cache, changed)
                                 && availability_held(&self.state, trigger, held).await
                             {
-                                let tctx = TriggerContext {
-                                    trigger_index: (!rule.triggers.is_empty()).then_some(index),
-                                    ..TriggerContext::default()
-                                };
+                                let tctx = payload
+                                    .get("context")
+                                    .and_then(|c| {
+                                        serde_json::from_value::<TriggerContext>(c.clone()).ok()
+                                    })
+                                    .unwrap_or_else(|| TriggerContext {
+                                        trigger_index: (!rule.triggers.is_empty()).then_some(index),
+                                        ..TriggerContext::default()
+                                    });
                                 let _ = self.fire_rule(rule, tctx).await?;
                             } else {
                                 debug!(rule_name = %rule.name, "deferred_rule_fire: device state changed, not firing");
@@ -796,6 +831,10 @@ impl RuleEngine {
             let tctx = extract_trigger_ctx(event, rule, trigger, index);
             // Check for_duration_secs — if set, defer the fire
             let for_dur = trigger_for_duration(trigger);
+            // What started the wait goes with it, to be the run's context:
+            // "either door open for 5 minutes" ran knowing neither which
+            // door nor its value, so `{{trigger.device_id}}` was empty.
+            let held_ctx = serde_json::to_value(&tctx).unwrap_or(JsonValue::Null);
             matching.push((rule, tctx, for_dur.is_some()));
 
             if let Some(dur_secs) = for_dur {
@@ -860,6 +899,7 @@ impl RuleEngine {
                                 "trigger_index": index,
                                 "available": held,
                                 "device_id": changed,
+                                "context": held_ctx,
                             }),
                         });
                     } else {
@@ -1050,8 +1090,33 @@ impl RuleEngine {
     }
 
     /// Fire a rule, returning `Ok(true)` if the rule chain should stop.
+    ///
+    /// A rule that cannot be checked (a script that does not compile, or
+    /// fails on a value that is not there) is that rule's failure alone: it
+    /// is logged by name and recorded in the rule's own history, and the
+    /// answer is "did not run". Passed up as an error, it ended the whole
+    /// event: every other rule the event matched was never looked at, and
+    /// the log named no rule.
     async fn fire_rule(&self, rule: &Rule, trigger_ctx: TriggerContext) -> Result<bool> {
-        self.fire(rule, trigger_ctx, Run::Event).await
+        match self.fire(rule, trigger_ctx.clone(), Run::Event).await {
+            Ok(stop) => Ok(stop),
+            Err(e) => {
+                warn!(
+                    rule_name = %rule.name, rule_id = %rule.id, error = %format!("{e:#}"),
+                    "Rule \"{}\" ({}) did not run: checking it failed: {e:#}. Other rules this event matched run as usual. Fix its script or the value it reads; it is tried again at its next trigger",
+                    rule.name, rule.id
+                );
+                let firing = self.early_firing(
+                    rule,
+                    &trigger_ctx,
+                    FireOutcome::Skipped {
+                        reason: format!("could not be checked: {e:#}"),
+                    },
+                );
+                self.push_history(rule.id, firing);
+                Ok(false)
+            }
+        }
     }
 
     /// Fire a rule because its moment came, or because someone asked.
@@ -1188,34 +1253,9 @@ impl RuleEngine {
                     return Ok(false);
                 }
             }
-            RunMode::Restart => {
-                // Stop the run in flight at its next step, then cut its
-                // cancellable delays short so it gets there now. Without the
-                // stop, the old run carried on after its delay was cut: "off
-                // in 5 minutes" turned the light off at once.
-                if let Some(old) = runs.latest.lock().unwrap().as_ref() {
-                    old.store(true, Ordering::SeqCst);
-                }
-                let prefix = format!("{}/", rule.id);
-                let keys: Vec<String> = self
-                    .delay_registry
-                    .iter()
-                    .filter(|e| e.key().starts_with(&prefix))
-                    .map(|e| e.key().clone())
-                    .collect();
-                if !keys.is_empty() {
-                    debug!(
-                        rule_name = %rule.name, rule_id = %rule.id,
-                        cancelled = keys.len(),
-                        "run_mode=restart: cancelling in-flight delays"
-                    );
-                    for k in keys {
-                        if let Some((_, n)) = self.delay_registry.remove(&k) {
-                            n.notify_one();
-                        }
-                    }
-                }
-            }
+            // Restart stops the run in flight, but only once this firing is
+            // known to run: see below, after the conditions.
+            RunMode::Restart => {}
         }
 
         let eval_start = Instant::now();
@@ -1285,6 +1325,40 @@ impl RuleEngine {
                 conditions = rule.conditions.len(), actions = rule.actions.len(), eval_ms,
                 "rule.eval"
             );
+        }
+
+        if matches!(rule.run_mode, RunMode::Restart) {
+            // Stop the run in flight at its next step, then cut its
+            // cancellable delays short so it gets there now. Without the
+            // stop, the old run carried on after its delay was cut: "off
+            // in 5 minutes" turned the light off at once.
+            //
+            // Only here, with the conditions passed. Done before them, a
+            // second trigger whose condition failed ("the light is off",
+            // and by now it is on) stopped the first run and started
+            // nothing: its "off" never came and the light stayed on.
+            if let Some(old) = runs.latest.lock().unwrap().as_ref() {
+                old.store(true, Ordering::SeqCst);
+            }
+            let prefix = format!("{}/", rule.id);
+            let keys: Vec<String> = self
+                .delay_registry
+                .iter()
+                .filter(|e| e.key().starts_with(&prefix))
+                .map(|e| e.key().clone())
+                .collect();
+            if !keys.is_empty() {
+                debug!(
+                    rule_name = %rule.name, rule_id = %rule.id,
+                    cancelled = keys.len(),
+                    "run_mode=restart: cancelling in-flight delays"
+                );
+                for k in keys {
+                    if let Some((_, n)) = self.delay_registry.remove(&k) {
+                        n.notify_one();
+                    }
+                }
+            }
         }
 
         let stop_chain = stops_the_chain(rule);
@@ -2578,12 +2652,12 @@ fn still_matches_for_duration(
                 return false;
             };
             if let Some(expected) = to {
-                if curr != expected {
+                if !same_value(curr, expected) {
                     return false;
                 }
             }
             if let Some(excluded) = not_to {
-                if curr == excluded {
+                if same_value(curr, excluded) {
                     return false;
                 }
             }
@@ -2765,26 +2839,26 @@ fn trigger_check(trigger: &Trigger, event: &Event) -> TriggerResult {
                     };
                     let prev_val = previous.get(attr.as_str());
                     // Must have changed
-                    if prev_val == Some(curr_val) {
+                    if prev_val.is_some_and(|p| same_value(p, curr_val)) {
                         return NoMatch("attribute value unchanged");
                     }
                     if let Some(expected) = to {
-                        if curr_val != expected {
+                        if !same_value(curr_val, expected) {
                             return NoMatch("attribute did not change to expected value (to)");
                         }
                     }
                     if let Some(excluded) = not_to {
-                        if curr_val == excluded {
+                        if same_value(curr_val, excluded) {
                             return NoMatch("attribute changed to excluded value (not_to)");
                         }
                     }
                     if let Some(expected_from) = from {
-                        if prev_val != Some(expected_from) {
+                        if !prev_val.is_some_and(|p| same_value(p, expected_from)) {
                             return NoMatch("previous value does not match 'from' filter");
                         }
                     }
                     if let Some(excluded_from) = not_from {
-                        if prev_val == Some(excluded_from) {
+                        if prev_val.is_some_and(|p| same_value(p, excluded_from)) {
                             return NoMatch("previous value matches 'not_from' exclusion");
                         }
                     }
@@ -3080,6 +3154,15 @@ fn trigger_check(trigger: &Trigger, event: &Event) -> TriggerResult {
                 NoMatch("not an alert like that")
             }
         }
+        // Ignored, or its alert rule turned off: gone from the list, but the
+        // leak is still a leak. "When the wet alert clears, open the valve"
+        // ran on a person pressing Ignore, with the sensor wet.
+        (
+            Trigger::AlertCleared { .. },
+            Event::AlertCleared {
+                reason: Some(_), ..
+            },
+        ) => NoMatch("the alert was hidden, its condition did not end"),
         (Trigger::AlertCleared { filter }, Event::AlertCleared { alert, .. }) => {
             match alert.as_deref() {
                 Some(a) if filter.matches(a) => Matched,
@@ -3129,8 +3212,8 @@ fn compare_op_symbol(op: &CompareOp) -> &'static str {
 
 pub(crate) fn compare(actual: &JsonValue, op: &CompareOp, expected: &JsonValue) -> bool {
     match op {
-        CompareOp::Eq => actual == expected,
-        CompareOp::Ne => actual != expected,
+        CompareOp::Eq => same_value(actual, expected),
+        CompareOp::Ne => !same_value(actual, expected),
         CompareOp::Gt => num_cmp(actual, expected) == Some(std::cmp::Ordering::Greater),
         CompareOp::Gte => matches!(
             num_cmp(actual, expected),
@@ -3141,6 +3224,18 @@ pub(crate) fn compare(actual: &JsonValue, op: &CompareOp, expected: &JsonValue) 
             num_cmp(actual, expected),
             Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
         ),
+    }
+}
+
+/// Equal as a person means it: two numbers are equal by value. As JSON, 20
+/// and 20.0 are different numbers, so "setpoint == 20" never held for a
+/// device that reports 20.0 (and "!= 20" always did).
+fn same_value(a: &JsonValue, b: &JsonValue) -> bool {
+    match (a, b) {
+        (JsonValue::Number(_), JsonValue::Number(_)) => {
+            num_cmp(a, b) == Some(std::cmp::Ordering::Equal)
+        }
+        _ => a == b,
     }
 }
 
@@ -3326,7 +3421,27 @@ mod tests {
             alert_id: "fw".into(),
             device_id: "wled_1".into(),
             alert: Some(Box::new(update.clone())),
+            reason: None,
         };
+        let hidden = Event::AlertCleared {
+            timestamp: Utc::now(),
+            alert_id: "fw".into(),
+            device_id: "wled_1".into(),
+            alert: Some(Box::new(update.clone())),
+            reason: Some("ignored".into()),
+        };
+        assert!(
+            !matches!(
+                trigger_check(
+                    &Trigger::AlertCleared {
+                        filter: AlertFilter::default()
+                    },
+                    &hidden
+                ),
+                TriggerResult::Matched
+            ),
+            "an ignored alert is not a cleared one"
+        );
         let on_clear = Trigger::AlertCleared {
             filter: AlertFilter {
                 topic: Some("firmware_update".into()),
@@ -3914,6 +4029,72 @@ mod tests {
         assert_eq!(deferred_fires(&mut rx, Duration::from_millis(800)).await, 1);
     }
 
+    /// 20 and 20.0 are the same number to whoever wrote the rule.
+    #[test]
+    fn numbers_are_equal_by_value() {
+        assert!(compare(&json!(20.0), &CompareOp::Eq, &json!(20)));
+        assert!(!compare(&json!(20.0), &CompareOp::Ne, &json!(20)));
+        assert!(compare(&json!(20.5), &CompareOp::Ne, &json!(20)));
+        assert!(!compare(&json!("20"), &CompareOp::Eq, &json!(20)));
+        let trigger: Trigger = serde_json::from_value(json!({ "DeviceStateChanged": {
+            "device_id": "stat", "attribute": "setpoint", "to": 20
+        }}))
+        .unwrap();
+        let to_20 = dsc_event("stat", "setpoint", json!(19.5), json!(20.0));
+        assert!(matches!(
+            trigger_check(&trigger, &to_20),
+            TriggerResult::Matched
+        ));
+        let same = dsc_event("stat", "setpoint", json!(20), json!(20.0));
+        assert!(!matches!(
+            trigger_check(&trigger, &same),
+            TriggerResult::Matched
+        ));
+    }
+
+    /// A run started by "open for 1 second" knows which door and its value.
+    #[tokio::test]
+    async fn a_held_trigger_runs_with_what_started_it() {
+        let id = "6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d1c64";
+        let (engine, _dir) = an_engine(&[&format!(r#"Rule(id: "{id}", name: "door", enabled: true, priority: 0,
+            trigger: DeviceStateChanged(device_id: "door", attribute: Some("open"), to: Some(true), for_duration_secs: Some(1)),
+            actions: [])"#)])
+        .await;
+        let mut rx = engine.pub_bus.subscribe();
+        engine
+            .device_cache
+            .insert("door".into(), HashMap::from([("open".into(), json!(true))]));
+        engine
+            .handle_event(&dsc_event("door", "open", json!(false), json!(true)))
+            .await
+            .unwrap();
+        let fire = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let e = rx.recv().await.unwrap();
+                if matches!(&e, Event::Custom { event_type, .. } if event_type == "deferred_rule_fire") {
+                    break e;
+                }
+            }
+        })
+        .await
+        .expect("the wait ended");
+        engine.handle_event(&fire).await.unwrap();
+        let rule_id: Uuid = id.parse().unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        while engine.fire_history.get(&rule_id).is_none() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let last = engine
+            .fire_history
+            .get(&rule_id)
+            .unwrap()
+            .back()
+            .cloned()
+            .unwrap();
+        assert_eq!(last.trigger_context.device_id.as_deref(), Some("door"));
+        assert_eq!(last.trigger_context.value, Some(json!(true)));
+    }
+
     /// "Above 30 for 1 second": every report while above started a wait of
     /// its own, so a sensor reporting three times fired the rule three times.
     #[tokio::test]
@@ -3977,6 +4158,132 @@ mod tests {
             engine.hub_vars.get("ran").is_none(),
             "a stopped run went on"
         );
+    }
+
+    /// A Restart rule's second trigger whose condition fails starts nothing,
+    /// so it must stop nothing: the first run's "off in 10 minutes" was cut
+    /// and never came.
+    #[tokio::test]
+    async fn a_restart_that_does_not_run_leaves_the_run_in_flight() {
+        let text = r#"Rule(id: "6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d1c61", name: "hold", enabled: true, priority: 0,
+            trigger: ManualTrigger, run_mode: Restart,
+            conditions: [PrivateBooleanIs(name: "busy", value: false)],
+            actions: [
+                RuleAction(enabled: true, action: SetPrivateBoolean(name: "busy", value: true)),
+                RuleAction(enabled: true, action: Delay(duration_secs: 600, cancelable: true)),
+                RuleAction(enabled: true, action: SetHubVariable(name: "ran", value: true)),
+            ])"#;
+        let (engine, _dir) = an_engine(&[text]).await;
+        let rule: Rule = ron::from_str(text).unwrap();
+        engine
+            .fire_rule(&rule, TriggerContext::default())
+            .await
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        while engine
+            .priv_bools
+            .get(&(rule.id, "busy".to_string()))
+            .is_none()
+            && Instant::now() < until
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Again: the condition now fails.
+        engine
+            .fire_rule(&rule, TriggerContext::default())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let last = engine.fire_history.get(&rule.id).unwrap().back().cloned();
+        assert!(matches!(
+            last.unwrap().outcome,
+            FireOutcome::ConditionFailed { .. }
+        ));
+        assert_eq!(
+            engine.in_flight.load(Ordering::SeqCst),
+            1,
+            "the run in flight was stopped by a firing that did not run"
+        );
+        assert!(engine.hub_vars.get("ran").is_none(), "its delay was cut");
+    }
+
+    /// One rule's broken script is that rule's failure: the other rules the
+    /// event matched still run, and the broken one says so in its history.
+    #[tokio::test]
+    async fn a_rule_that_cannot_be_checked_does_not_stop_the_others() {
+        let broken = r#"Rule(id: "6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d1c62", name: "broken", enabled: true, priority: 10,
+            trigger: DeviceStateChanged(device_id: "t.lamp"),
+            conditions: [ScriptExpression(script: "this is not a script (")],
+            actions: [RuleAction(enabled: true, action: SetHubVariable(name: "broken_ran", value: true))])"#;
+        let fine = r#"Rule(id: "6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d1c63", name: "fine", enabled: true, priority: 0,
+            trigger: DeviceStateChanged(device_id: "t.lamp"),
+            actions: [RuleAction(enabled: true, action: SetHubVariable(name: "fine_ran", value: true))])"#;
+        let (engine, _dir) = an_engine(&[broken, fine]).await;
+        engine
+            .handle_event(&dsc_event("t.lamp", "on", json!(false), json!(true)))
+            .await
+            .expect("one rule's failure is not the event's");
+        let until = Instant::now() + Duration::from_secs(3);
+        while engine.hub_vars.get("fine_ran").is_none() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            engine.hub_vars.get("fine_ran").is_some(),
+            "the other rule never ran"
+        );
+        assert!(engine.hub_vars.get("broken_ran").is_none());
+        let id: Uuid = "6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d1c62".parse().unwrap();
+        let last = engine
+            .fire_history
+            .get(&id)
+            .unwrap()
+            .back()
+            .cloned()
+            .unwrap();
+        assert!(
+            matches!(&last.outcome, FireOutcome::Skipped { reason } if reason.contains("could not be checked")),
+            "the broken rule's history does not say why: {:?}",
+            last.outcome
+        );
+    }
+
+    /// Switching a rule off stops the steps it called from another rule too.
+    #[tokio::test]
+    async fn switching_a_rule_off_stops_the_steps_it_called() {
+        let called = r#"Rule(id: "6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d1c71", name: "called", enabled: true, priority: 0,
+            trigger: ManualTrigger,
+            actions: [
+                RuleAction(enabled: true, action: Delay(duration_secs: 600)),
+                RuleAction(enabled: true, action: SetHubVariable(name: "called_ran", value: true)),
+            ])"#;
+        let caller = |enabled: bool| {
+            format!(
+                r#"Rule(id: "6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d1c72", name: "caller", enabled: {enabled}, priority: 0,
+                trigger: ManualTrigger,
+                actions: [RuleAction(enabled: true, action: RunRuleActions(rule_id: "6f2f1a3e-6b1f-4f0c-9a7e-3b6b0a2d1c71"))])"#
+            )
+        };
+        let (engine, _dir) = an_engine(&[called, &caller(true)]).await;
+        let rule: Rule = ron::from_str(&caller(true)).unwrap();
+        engine
+            .fire_rule(&rule, TriggerContext::default())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(engine.in_flight.load(Ordering::SeqCst), 1);
+
+        let off: Rule = ron::from_str(&caller(false)).unwrap();
+        (engine.purge_callback())(&[off]);
+        let until = Instant::now() + Duration::from_secs(3);
+        while engine.in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            engine.in_flight.load(Ordering::SeqCst),
+            0,
+            "the called steps are still waiting"
+        );
+        assert!(engine.hub_vars.get("called_ran").is_none());
     }
 
     /// A run that panicked never gave back its place in the counts: shutdown
@@ -4283,6 +4590,52 @@ mod tests {
         assert!(engine.device_cache.get("core.mode_guest").is_none());
         assert!(!engine.snapshot_from_cache().contains_key("core.mode_guest"));
         assert!(engine.attr_changed_at.get("core.mode_guest").is_none());
+    }
+
+    /// When the engine fell behind and events were skipped, a device whose
+    /// change was among them kept its old state in what conditions read
+    /// until it next reported. The states are read from the store again.
+    #[tokio::test]
+    async fn after_skipped_events_conditions_go_by_the_stored_device_states() {
+        let (engine, _dir) = an_engine(&[]).await;
+        let mut door = hc_types::device::DeviceState::new("test.door", "Door", "plugin.test");
+        door.attributes.insert("open".into(), json!(true));
+        engine.state.upsert_device(&door).await.unwrap();
+        let gone = hc_types::device::DeviceState::new("test.gone", "Gone", "plugin.test");
+        engine.state.upsert_device(&gone).await.unwrap();
+        engine.load_device_cache().await.unwrap();
+        let open = |engine: &RuleEngine| {
+            engine
+                .device_cache
+                .get("test.door")
+                .and_then(|a| a.get("open").cloned())
+        };
+        assert_eq!(open(&engine), Some(json!(true)));
+
+        // The door closes and a device is removed; the engine misses both.
+        door.attributes.insert("open".into(), json!(false));
+        engine.state.upsert_device(&door).await.unwrap();
+        engine.state.delete_device("test.gone").await.unwrap();
+        assert_eq!(open(&engine), Some(json!(true)));
+
+        // More events than the bus holds before the engine reads any.
+        let bus = engine.pub_bus.clone();
+        let task = tokio::spawn(engine.clone().run(tokio::sync::watch::channel(false).1));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for i in 0..200 {
+            let _ = bus.publish(Event::Custom {
+                timestamp: Utc::now(),
+                event_type: "noise".into(),
+                payload: json!({ "n": i }),
+            });
+        }
+        let until = tokio::time::Instant::now() + Duration::from_secs(5);
+        while open(&engine) != Some(json!(false)) && tokio::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(open(&engine), Some(json!(false)));
+        assert!(engine.device_cache.get("test.gone").is_none());
+        task.abort();
     }
 
     /// A helper made while core ran was "not found" by every condition on it

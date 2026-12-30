@@ -729,6 +729,18 @@ pub struct AuthSection {
     /// tooling. This option will be removed in a future release.
     #[serde(default)]
     pub whitelist: Vec<String>,
+    /// Addresses or CIDR ranges of the reverse proxies and UI servers that
+    /// sign people in on their behalf. Only a request from one of these has
+    /// its `X-Forwarded-For` header read, and only to count sign-in tries
+    /// per caller instead of per proxy: the caller is the right-most entry
+    /// that is not itself a trusted proxy. It grants nothing: not sign-in,
+    /// not `whitelist` access.
+    /// Example: ["127.0.0.1", "172.18.0.0/16"]
+    ///
+    /// Empty (the default): the header is never read, and everyone signing
+    /// in through one proxy shares that proxy's five tries a minute.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
     /// Admin-only Unix domain socket listener for `hc-cli` and other
     /// same-host admin tooling. Replaces the CIDR whitelist.
     #[serde(default)]
@@ -807,6 +819,7 @@ impl Default for AuthSection {
             refresh_token_expiry_days: 30,
             audit_retention_days: 365,
             whitelist: vec![],
+            trusted_proxies: vec![],
             admin_uds: AdminUdsSection::default(),
             initial_admin_password_file: None,
         }

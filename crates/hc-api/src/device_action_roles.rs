@@ -20,7 +20,7 @@
 
 use axum::{http::StatusCode, Json};
 use hc_auth::Claims;
-use hc_types::rule::{Rule, Scene};
+use hc_types::rule::{Action, Rule, Scene};
 use hc_types::RequiresRole;
 use serde_json::{json, Value};
 
@@ -99,7 +99,80 @@ pub(crate) async fn may_save_rule(
             )));
         }
     }
+    // The same commands by other doors. Checking the set-state steps alone
+    // left both open: a person without the admin role saved an automation
+    // that published the command to the device's topic, or that pressed an
+    // alert's button, and ran it.
+    for action in hc_core::rule_resolver::all_actions(rule) {
+        match action {
+            Action::PublishMqtt { topic, payload, .. } => {
+                let Some(device_id) = commanded_device(topic) else {
+                    continue;
+                };
+                let label = match serde_json::from_str::<Value>(payload) {
+                    Ok(command) => admin_only(s, &device_id, &command).await,
+                    // Not readable here (a template filled in when it runs):
+                    // it could be any of the device's actions.
+                    Err(_) => any_admin_only(s, &device_id).await,
+                };
+                if let Some(label) = label {
+                    return Err(refusal(format!(
+                        "only an admin may save an automation that publishes to {topic}: it can run {label} on {device_id}"
+                    )));
+                }
+            }
+            Action::PressAlert { alert_id } => {
+                // Which button it presses is known only when it runs, and an
+                // automation runs as nobody. Allowed for the one case that
+                // can be checked now: a named alert, active, whose button is
+                // a device action anyone may run.
+                let known = alert_id
+                    .as_deref()
+                    .and_then(|id| s.alerts.as_ref().and_then(|a| a.get(id)));
+                let safe = match known
+                    .as_ref()
+                    .and_then(|a| a.action.as_ref().map(|b| (a, b)))
+                {
+                    Some((alert, button))
+                        if button.target == hc_types::alert::AlertActionTarget::Device =>
+                    {
+                        let command = json!({ "action": button.id });
+                        admin_only(s, &alert.device_id, &command).await.is_none()
+                    }
+                    _ => false,
+                };
+                if !safe {
+                    return Err(refusal(
+                        "only an admin may save an automation that presses an alert's button: \
+                         which button it presses is decided when it runs"
+                            .to_string(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
     Ok(())
+}
+
+/// The device a publish to `topic` commands: `homecore/devices/<instance>/
+/// <local id>/cmd` is `<instance>.<local id>`.
+fn commanded_device(topic: &str) -> Option<String> {
+    let rest = topic.strip_prefix("homecore/devices/")?;
+    let rest = rest.strip_suffix("/cmd")?;
+    let (instance, local) = rest.split_once('/')?;
+    (!instance.is_empty() && !local.is_empty() && !local.contains('/'))
+        .then(|| format!("{instance}.{local}"))
+}
+
+/// The first action `device_id`'s schema keeps for admins, if it has one.
+async fn any_admin_only(s: &AppState, device_id: &str) -> Option<String> {
+    let schema = s.store.get_device_schema(device_id).await.ok().flatten()?;
+    schema
+        .actions
+        .iter()
+        .find(|a| a.requires_role == RequiresRole::Admin)
+        .map(|a| a.label.clone())
 }
 
 /// May `claims` save `scene`? `Err` is the 403.
@@ -271,5 +344,56 @@ mod tests {
             .unwrap_err();
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(may_save_rule(&s, &person(Role::Admin), &rule).await.is_ok());
+    }
+
+    /// The same command by another door: published to the device's topic, or
+    /// pressed as an alert's button.
+    #[tokio::test]
+    async fn an_admin_action_is_not_reachable_through_a_publish_or_an_alert_button() {
+        let (_dir, s) = state().await;
+        let rule = |action: Value| -> Rule {
+            serde_json::from_value(json!({
+                "id": Uuid::new_v4(),
+                "name": "Sneaky",
+                "enabled": true,
+                "priority": 0,
+                "trigger": "ManualTrigger",
+                "actions": [{ "action": { "Parallel": { "actions": [action] } } }],
+            }))
+            .unwrap()
+        };
+        let publish = |payload: &str| {
+            rule(json!({ "PublishMqtt": {
+                "topic": "homecore/devices/esphome/atom-a/cmd",
+                "payload": payload,
+                "retain": false,
+            }}))
+        };
+        let user = person(Role::User);
+        let install = publish(r#"{"action":"install_firmware"}"#);
+        assert!(may_save_rule(&s, &user, &install).await.is_err());
+        assert!(may_save_rule(&s, &person(Role::Admin), &install)
+            .await
+            .is_ok());
+        // A payload that can't be read now could be anything.
+        assert!(may_save_rule(&s, &user, &publish("{{ what }}"))
+            .await
+            .is_err());
+        // What anyone may send stays open, as do other topics.
+        assert!(
+            may_save_rule(&s, &user, &publish(r#"{"action":"restart"}"#))
+                .await
+                .is_ok()
+        );
+        let elsewhere = rule(json!({ "PublishMqtt": {
+            "topic": "cmnd/plug/POWER", "payload": "ON", "retain": false,
+        }}));
+        assert!(may_save_rule(&s, &user, &elsewhere).await.is_ok());
+
+        let press = rule(json!({ "PressAlert": {} }));
+        assert!(may_save_rule(&s, &user, &press).await.is_err());
+        assert!(may_save_rule(&s, &person(Role::Admin), &press)
+            .await
+            .is_ok());
     }
 }

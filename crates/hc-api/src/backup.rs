@@ -10,11 +10,19 @@
 //! - `config/mode_definitions.json` — criteria-mode definitions (if present)
 //! - `config/glue.toml`     — virtual devices (if present)
 //! - `rules/*.ron`          — all rule files (if present)
-//! - `plugins/<plugin_id>/config.toml` — each registered plugin's config
-//!   file (if present). Plugin IDs are used as the archive key so a
-//!   backup taken on host A can restore correctly to host B even when
-//!   the absolute config paths differ — destinations on restore come
-//!   from the *running host's* `[[plugins]]` table.
+//! - `rules/groups.json`    — the automation groups (if present)
+//! - `config/plugins/*.toml` — every file in the central plugin config
+//!   folder, read when the backup is made: each plugin's settings (installed
+//!   from the registry, placed on a runtime or listed in homecore.toml) and
+//!   `managed.toml`, the list of installed plugins.
+//! - `plugins/<plugin_id>/config.toml` — the config of a plugin listed in
+//!   homecore.toml that still keeps it outside the central folder. Plugin
+//!   IDs are used as the archive key so a backup taken on host A can restore
+//!   correctly to host B even when the absolute config paths differ —
+//!   destinations on restore come from the *running host's* `[[plugins]]`
+//!   table. (Older backups hold every plugin's config this way.)
+//! - `config/profiles/*.toml` — the ecosystem profiles and their device
+//!   logins (if present)
 //! - `calendars/*` — the calendars rules check (`.ics` and their `.meta.json`)
 //!
 //! Not included: the audit log (`audit.db`), which records what happened to
@@ -36,7 +44,14 @@
 //!   databases are open, and writing over them under a running homeCore could
 //!   leave a house half one and half the other. homeCore puts the backup in
 //!   place at its next start, before it opens anything ([`apply_pending`]),
-//!   so restart it (`POST /system/restart`) to finish.
+//!   so restart it (`POST /system/restart`) to finish. Every file is written
+//!   beside its place first and moved in only once all of them are, each
+//!   file it replaces kept beside it until the last is in, so a restore that
+//!   fails is undone and leaves the house as it was; the archive is then set
+//!   aside as `restore-failed.zip`. The moves are listed in
+//!   `restore-journal.json`, beside `homecore.toml`, while they are made: a
+//!   start that finds the list (homeCore stopped in the middle) puts every
+//!   file back first.
 //!
 //! ```sh
 //! curl -X POST --data-binary @backup.zip \
@@ -69,6 +84,10 @@ use crate::{audit, auth_middleware::AuthUser, AppState};
 #[derive(Clone)]
 pub struct BackupPaths {
     pub state_db_path: PathBuf,
+    /// The open state database, so a backup copies it as of one commit
+    /// ([`hc_state::state_snapshot`]). `None` where nothing has it open: at
+    /// start, when a staged restore is put in place.
+    pub state_db: Option<hc_state::state_snapshot::StateDb>,
     pub history_db_path: PathBuf,
     /// Whether the archive holds the history. A backup made only to undo a
     /// change that leaves history alone (or changes it reversibly) skips it:
@@ -80,16 +99,21 @@ pub struct BackupPaths {
     /// homecore.toml somewhere else, and these stay where they were.
     pub config_dir: PathBuf,
     pub rules_dir: PathBuf,
-    /// One entry per registered plugin. On backup, each entry's file is
-    /// archived under `plugins/<id>/config.toml`; on restore, the
-    /// destination path is looked up by `id` against this same table —
-    /// so cross-host restores work even when the absolute paths differ.
+    /// One entry per plugin listed in homecore.toml. On backup, an entry
+    /// with no file in the central folder is archived under
+    /// `plugins/<id>/config.toml`; on restore, the destination path is looked
+    /// up by `id` against this same table — so cross-host restores work even
+    /// when the absolute paths differ.
     pub plugin_configs: Vec<PluginConfigEntry>,
-    /// The central plugin config folder (`config/plugins`). A plugin in the
-    /// backup that isn't in `plugin_configs`, one installed from the registry
-    /// or any plugin on a fresh host, is restored here: it is where an
-    /// installed plugin reads its settings from first.
+    /// The central plugin config folder (`config/plugins`). A backup carries
+    /// every `*.toml` in it as it is when the backup is made, `managed.toml`
+    /// included. A plugin in the backup that isn't in `plugin_configs`, one
+    /// installed from the registry or any plugin on a fresh host, is restored
+    /// here: it is where an installed plugin reads its settings from first.
     pub plugins_store: Option<crate::PluginConfigStore>,
+    /// The ecosystem profiles folder (`config/profiles`), whose `*.toml` a
+    /// backup carries: the profiles and the device logins made for them.
+    pub profiles_dir: Option<PathBuf>,
     /// Where the calendars live, if anywhere.
     pub calendars_dir: Option<PathBuf>,
     /// Backups homeCore makes by itself (`[backup]`), and where it keeps them.
@@ -430,6 +454,25 @@ pub const PENDING: &str = "restore-pending.zip";
 /// What a staged restore becomes once applied — kept, one deep, so the last
 /// restore can be looked at afterwards.
 pub const APPLIED: &str = "restore-applied.zip";
+/// What a staged restore becomes when it could not be applied — kept, one
+/// deep, under a name that says so. It is not tried again by itself.
+pub const FAILED: &str = "restore-failed.zip";
+/// The list of files a restore is moving, kept beside `homecore.toml`
+/// ([`journal_place`]) from before the first move until after the last
+/// ([`recover`]).
+pub const JOURNAL: &str = "restore-journal.json";
+
+/// Where a restore keeps its journal: beside `homecore.toml`, the one place a
+/// start knows before it has read any config.
+///
+/// It was kept beside the staged archive, which is beside the state database,
+/// which is wherever the config says. A restore whose `homecore.toml` names
+/// another folder for the state database, stopped just after that config went
+/// in, left its journal where the next start (reading the new config) never
+/// looked: the files it had set aside and the journal stayed for good.
+fn journal_place(paths: &BackupPaths) -> PathBuf {
+    paths.config_path.with_file_name(JOURNAL)
+}
 
 /// A single plugin's config file location, threaded into `BackupPaths`.
 #[derive(Clone)]
@@ -562,7 +605,7 @@ fn build_zip_to<W: Write + Seek>(paths: &BackupPaths, out: W) -> anyhow::Result<
         .last_modified_time(taken);
 
     // ── Databases ──────────────────────────────────────────────────────────
-    add_file(&mut zip, &paths.state_db_path, "state.redb", opts)?;
+    add_state_db(&mut zip, paths, opts)?;
     if paths.with_history {
         add_history(&mut zip, &paths.history_db_path, opts)?;
     }
@@ -585,8 +628,11 @@ fn build_zip_to<W: Write + Seek>(paths: &BackupPaths, out: W) -> anyhow::Result<
             .filter_map(|e| e.ok())
             .map(|e| e.path())
             .filter(|p| {
+                // The groups live beside the rules they bundle. A backup used
+                // to leave them out, so a restored house had none.
                 p.extension()
                     .is_some_and(|ext| ext == "ron" || ext == "toml")
+                    || p.file_name().is_some_and(|n| n == GROUPS_FILE)
             })
             .collect();
         rule_files.sort();
@@ -599,11 +645,35 @@ fn build_zip_to<W: Write + Seek>(paths: &BackupPaths, out: W) -> anyhow::Result<
     }
 
     // ── Plugin configs ─────────────────────────────────────────────────────
+    // The central folder is read now, not from a list made at start: that
+    // list missed every plugin installed since, every plugin placed on a
+    // runtime, and `managed.toml` (which plugins are installed at all).
+    if let Some(store) = &paths.plugins_store {
+        for (path, name) in toml_files(store.dir())? {
+            add_file_opt(&mut zip, &path, &format!("{CENTRAL_PLUGINS}{name}"), opts)?;
+        }
+    }
+    // A plugin listed in homecore.toml that still keeps its config elsewhere.
     // Optional per entry — a freshly-added plugin may not have written its
     // config file yet, in which case add_file_opt skips silently.
     for plugin in &paths.plugin_configs {
+        if paths
+            .plugins_store
+            .as_ref()
+            .is_some_and(|s| s.exists(&plugin.id))
+        {
+            // Carried above; the central file is the one the plugin reads.
+            continue;
+        }
         let archive_name = format!("plugins/{}/config.toml", plugin.id);
         add_file_opt(&mut zip, &plugin.path, &archive_name, opts)?;
+    }
+
+    // ── Ecosystem profiles and their device logins ─────────────────────────
+    if let Some(dir) = &paths.profiles_dir {
+        for (path, name) in toml_files(dir)? {
+            add_file_opt(&mut zip, &path, &format!("{PROFILES}{name}"), opts)?;
+        }
     }
 
     // ── Calendars ──────────────────────────────────────────────────────────
@@ -628,6 +698,205 @@ fn build_zip_to<W: Write + Seek>(paths: &BackupPaths, out: W) -> anyhow::Result<
 /// `config/<name>`.
 const CONFIG_DIR_FILES: [&str; 3] = ["modes.toml", "mode_definitions.json", "glue.toml"];
 
+/// The automation groups' file in the rules folder
+/// ([`crate::group_store::groups_path`]).
+const GROUPS_FILE: &str = "groups.json";
+/// Archive folder of the central plugin config folder's files.
+const CENTRAL_PLUGINS: &str = "config/plugins/";
+/// Archive folder of the profiles folder's files.
+const PROFILES: &str = "config/profiles/";
+
+/// Whether `name` is a file a backup carries from a folder of TOML files: a
+/// plain `*.toml` name, not hidden (a write in progress is a dot file).
+fn toml_name_ok(name: &str) -> bool {
+    name.ends_with(".toml")
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// The `*.toml` files in `dir` as (path, file name), sorted. A folder that
+/// isn't there has none; one that can't be listed fails the backup, which
+/// would otherwise be made without them and look complete.
+fn toml_files(dir: &Path) -> anyhow::Result<Vec<(PathBuf, String)>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => anyhow::bail!("failed to list {}: {e}", dir.display()),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| anyhow::anyhow!("failed to list {}: {e}", dir.display()))?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let path = entry.path();
+        if toml_name_ok(&name) && path.is_file() {
+            out.push((path, name));
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Where a history snapshot is written while a backup copies it in: beside
+/// the database, under a name of this backup's own. Removed when dropped,
+/// however the backup ends.
+///
+/// Every backup used to share one name. Two at once (a scheduled one and a
+/// download, say) removed each other's snapshot: one archive got a
+/// half-written history or fell back to the raw file, and the other's
+/// snapshot could be left behind.
+struct SnapshotFile(PathBuf);
+
+impl SnapshotFile {
+    fn beside(history: &Path) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut name = snapshot_prefix(history);
+        name.push(format!("{}-{n}", std::process::id()));
+        Self(history.with_file_name(name))
+    }
+}
+
+impl Drop for SnapshotFile {
+    fn drop(&mut self) {
+        match std::fs::remove_file(&self.0) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!(
+                path = %self.0.display(),
+                error = %e,
+                "Could not remove {}, the snapshot of a finished backup ({e}); remove it by hand to free the space",
+                self.0.display()
+            ),
+        }
+    }
+}
+
+/// What every snapshot of `history` is named, before its owner's process id
+/// and number: `history.db.backup-snapshot-`.
+fn snapshot_prefix(history: &Path) -> std::ffi::OsString {
+    let mut name = history
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| "history.db".into());
+    name.push(".backup-snapshot-");
+    name
+}
+
+/// Remove snapshots another homeCore process left beside `history`: one that
+/// was killed mid-backup can't have cleaned up, and each is as large as the
+/// history. This process's own are in use or already removed.
+fn remove_stale_snapshots(history: &Path) {
+    let Some(dir) = history.parent() else {
+        return;
+    };
+    let prefix = snapshot_prefix(history).to_string_lossy().into_owned();
+    let ours = format!("{}-", std::process::id());
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) => {
+            warn!(
+                path = %dir.display(),
+                error = %e,
+                "Could not list {} to look for snapshots left by an earlier backup ({e}); the backup goes on, and any left there stay until the next one",
+                dir.display()
+            );
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(owner) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if owner.starts_with(&ours) {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => info!(
+                path = %entry.path().display(),
+                "Removed {}, a snapshot left behind by a backup that never finished",
+                entry.path().display()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!(
+                path = %entry.path().display(),
+                error = %e,
+                "Could not remove {}, a snapshot left behind by a backup that never finished ({e}); remove it by hand to free the space",
+                entry.path().display()
+            ),
+        }
+    }
+}
+
+/// The state database, as it stood after one commit.
+///
+/// It used to be read like any other file, while homeCore went on committing
+/// to it. redb keeps the pages of one commit back and no more, so two commits
+/// during the read (the device flush every second, a plugin registering its
+/// devices) left an archive whose state database did not open, or opened
+/// empty: a backup that could not be restored, found out at the restore.
+///
+/// With the database open here, it is copied beside itself with writes held
+/// off, and the copy goes in the archive. Unlike the history, there is no
+/// falling back to the raw file: a copy that can't be made fails the backup,
+/// which is said, where a torn one is not.
+fn add_state_db<W: Write + Seek>(
+    zip: &mut ZipWriter<W>,
+    paths: &BackupPaths,
+    opts: SimpleFileOptions,
+) -> anyhow::Result<()> {
+    let Some(db) = &paths.state_db else {
+        // Nothing has it open (a test, a tool): the file is at rest.
+        return add_file(zip, &paths.state_db_path, "state.redb", opts);
+    };
+    remove_stale_snapshots(&paths.state_db_path);
+    let snap = SnapshotFile::beside(&paths.state_db_path);
+    db.copy_to(&snap.0).map_err(|e| {
+        anyhow::anyhow!(
+            "could not copy the state database {} for the backup: {e:#}",
+            paths.state_db_path.display()
+        )
+    })?;
+    add_file(zip, &snap.0, "state.redb", opts)
+}
+
+/// Refuse an archive whose state database does not open, or opens empty,
+/// before it replaces a working one. `entry` is the archive's `state.redb`.
+///
+/// A backup made before the state database was copied safely
+/// ([`add_state_db`]) can hold a torn one. Restoring it put a file homeCore
+/// could not open in the live database's place, and the house did not start.
+fn check_state_db<R: Read>(paths: &BackupPaths, entry: &mut R) -> anyhow::Result<()> {
+    let dir = paths
+        .state_db_path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)
+        .map_err(|e| anyhow::anyhow!("failed to create {}: {e}", dir.display()))?;
+    // Written out to be opened, and gone when dropped.
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| {
+        anyhow::anyhow!(
+            "could not make a file in {} to check the backup's state database: {e}",
+            dir.display()
+        )
+    })?;
+    std::io::copy(entry, &mut tmp).map_err(|e| {
+        anyhow::anyhow!("could not read the backup's state database to check it: {e}")
+    })?;
+    tmp.flush()?;
+    hc_state::state_snapshot::check_opens(tmp.path()).map_err(|e| {
+        anyhow::anyhow!(
+            "this backup's state database is damaged ({e:#}), so it is not restored and \
+             everything stays as it is. Restore another backup"
+        )
+    })
+}
+
 /// The history database, as a consistent, compacted snapshot: the file
 /// itself can be mostly empty space and is missing what is still in its WAL.
 /// A file that won't snapshot — not SQLite, say — is copied as it is.
@@ -636,10 +905,11 @@ fn add_history<W: Write + Seek>(
     path: &Path,
     opts: SimpleFileOptions,
 ) -> anyhow::Result<()> {
-    let snap = path.with_extension("db.backup-snapshot");
-    let taken = hc_state::history::snapshot(path, &snap);
-    let result = match &taken {
-        Ok(()) => add_file(zip, &snap, "history.db", opts),
+    remove_stale_snapshots(path);
+    let snap = SnapshotFile::beside(path);
+    let taken = hc_state::history::snapshot(path, &snap.0);
+    match &taken {
+        Ok(()) => add_file(zip, &snap.0, "history.db", opts),
         Err(e) => {
             warn!(
                 error = %format!("{e:#}"),
@@ -649,9 +919,7 @@ fn add_history<W: Write + Seek>(
             );
             add_file(zip, path, "history.db", opts)
         }
-    };
-    let _ = std::fs::remove_file(&snap);
-    result
+    }
 }
 
 fn add_file<W: Write + Seek>(
@@ -1105,10 +1373,23 @@ fn destination(paths: &BackupPaths, name: &Path) -> Option<PathBuf> {
             let dir = paths.calendars_dir.as_ref()?;
             name.file_name().map(|n| dir.join(n))
         }
+        // A file of the central plugin config folder, `managed.toml` included,
+        // goes back there under its own name.
+        _ if name_str.starts_with(CENTRAL_PLUGINS) => {
+            let file = name_str.strip_prefix(CENTRAL_PLUGINS)?;
+            let store = paths.plugins_store.as_ref()?;
+            toml_name_ok(file).then(|| store.dir().join(file))
+        }
+        _ if name_str.starts_with(PROFILES) => {
+            let file = name_str.strip_prefix(PROFILES)?;
+            let dir = paths.profiles_dir.as_ref()?;
+            toml_name_ok(file).then(|| dir.join(file))
+        }
         // Archive shape: "plugins/<plugin_id>/config.toml". The destination
         // comes from the running host's plugin table (ids match across hosts,
         // paths don't), else the central folder. Only `plugin.*` ids go to the
-        // central folder, so an entry can't land on its managed.toml.
+        // central folder, so an entry of this shape can't land on its
+        // managed.toml.
         _ if name_str.starts_with("plugins/") => {
             let id = name_str
                 .strip_prefix("plugins/")
@@ -1147,13 +1428,14 @@ fn plan_restore_from<R: Read + Seek>(
         taken_at: None,
     };
     for i in 0..archive.len() {
-        let file = archive.by_index(i)?;
+        let mut file = archive.by_index(i)?;
         let Some(name) = file.enclosed_name().map(|p| p.to_path_buf()) else {
             plan.skipped.push(format!("unsafe path at index {i}"));
             continue;
         };
         let name_str = name.display().to_string();
         if name_str == "state.redb" {
+            check_state_db(paths, &mut file)?;
             // Backups from before entries were stamped say 1980: unknown.
             plan.taken_at = file
                 .last_modified()
@@ -1228,9 +1510,86 @@ fn stage_file(paths: &BackupPaths, src: &Path) -> anyhow::Result<()> {
 
 /// At start, before anything is opened: put a staged restore in place.
 /// Returns what it did, or `None` when nothing was staged. The staged archive
-/// is kept as `restore-applied.zip`, so it isn't applied twice.
+/// is kept as `restore-applied.zip`, so it isn't applied twice — or, when it
+/// could not be applied, as `restore-failed.zip`: not tried again either (a
+/// start must never loop on a bad archive), but not named as if it had worked.
 pub fn apply_pending(paths: &BackupPaths) -> Option<anyhow::Result<serde_json::Value>> {
-    let pending = paths.pending();
+    apply_pending_at(paths, &paths.pending())
+}
+
+/// The `homecore.toml` a staged restore carries, if one is staged and has
+/// one: the paths in it are where this start will look for the databases and
+/// rules once it is restored, so they are where the restore must put them
+/// ([`apply_pending_at`]).
+pub fn pending_config(paths: &BackupPaths) -> Option<String> {
+    let file = std::fs::File::open(paths.pending()).ok()?;
+    // An archive that can't be read is said by `apply_pending`, which fails on it.
+    let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file)).ok()?;
+    let mut text = String::new();
+    archive
+        .by_name("config/homecore.toml")
+        .ok()?
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
+/// [`apply_pending`], with the staged archive's own place given: `pending` is
+/// where it was staged (beside the state database of the config in use when
+/// it was uploaded), `paths` where its files go.
+///
+/// The two were one. A backup whose `homecore.toml` names other places for
+/// the databases or the rules (one from another machine, or from before they
+/// were moved) was put where the old config said; the start then went on
+/// with the restored config, opened whatever was at its paths, an old or
+/// empty database, and called the restore applied.
+pub fn apply_pending_at(
+    paths: &BackupPaths,
+    pending: &Path,
+) -> Option<anyhow::Result<serde_json::Value>> {
+    let pending = pending.to_path_buf();
+    let journal = journal_place(paths);
+    // A restore that an earlier start left unfinished comes first: its files
+    // are put back (or its leftovers removed) before anything else is read.
+    // Its journal is beside homecore.toml; one beside the staged archive was
+    // written by a homeCore from before the journal moved, and is honored too.
+    let mut places = vec![journal.clone()];
+    let old_place = pending.with_file_name(JOURNAL);
+    if old_place != journal {
+        places.push(old_place);
+    }
+    for place in &places {
+        let mut staged_at = None;
+        let found = recover(place, &mut staged_at);
+        // The archive that restore came from: where its journal says. The
+        // config now in use may be the restored one, or the one just put
+        // back, and either may name another folder than the one it was
+        // staged in. A journal from before it said so was beside the archive.
+        let archive = staged_at.unwrap_or_else(|| pending.clone());
+        match found {
+            Recovered::Nothing => {}
+            Recovered::Finished(done) => {
+                // The archive is still staged only when homeCore stopped
+                // between putting the last file in place and setting the
+                // archive aside.
+                match archive.try_exists() {
+                    Ok(false) => {}
+                    _ => {
+                        set_staged_aside(&archive, true);
+                        return Some(Ok(done));
+                    }
+                }
+            }
+            Recovered::Undone(why) => {
+                // Not tried again by itself: whatever stopped homeCore in the
+                // middle of it may do so at every start.
+                if !matches!(archive.try_exists(), Ok(false)) {
+                    set_staged_aside(&archive, false);
+                }
+                return Some(Err(why));
+            }
+        }
+    }
     let file = match std::fs::File::open(&pending) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
@@ -1240,83 +1599,604 @@ pub fn apply_pending(paths: &BackupPaths) -> Option<anyhow::Result<serde_json::V
     let mut reader = std::io::BufReader::new(file);
     let result = plan_restore_from(paths, &mut reader).and_then(|_| {
         reader.seek(std::io::SeekFrom::Start(0))?;
-        extract_restore_from(paths, &mut reader)
+        extract_restore_from(paths, &mut reader, &journal, Some(&pending))
     });
     drop(reader);
     // Applied or not, it mustn't be tried again on every start.
-    let applied = pending.with_file_name(APPLIED);
-    if let Err(e) = std::fs::rename(&pending, &applied) {
+    set_staged_aside(&pending, result.is_ok());
+    Some(result)
+}
+
+/// Rename the staged archive to `restore-applied.zip` or `restore-failed.zip`
+/// once it has been used, so no later start applies it again.
+fn set_staged_aside(pending: &Path, applied: bool) {
+    let aside = pending.with_file_name(if applied { APPLIED } else { FAILED });
+    if let Err(e) = std::fs::rename(pending, &aside) {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return;
+        }
         warn!(
             error = %e,
-            "Could not rename the staged restore {} to {} after using it ({e}); removed it \
+            "Could not rename the staged restore {} to {} after using it ({e}); removing it \
              instead so it is not applied again at the next start",
             pending.display(),
-            applied.display()
+            aside.display()
         );
-        let _ = std::fs::remove_file(&pending);
+        if let Err(e) = std::fs::remove_file(pending) {
+            // Logging may not be up this early in a start: say it there too.
+            let msg = format!(
+                "Could not remove the staged restore {} either ({e}); homeCore will try to apply \
+                 it again at its next start. Remove it by hand",
+                pending.display()
+            );
+            eprintln!("Warning: {msg}");
+            warn!(error = %e, "{msg}");
+        }
     }
-    Some(result)
 }
 
 #[cfg(test)]
 fn extract_restore(paths: &BackupPaths, zip_bytes: &[u8]) -> anyhow::Result<serde_json::Value> {
-    extract_restore_from(paths, Cursor::new(zip_bytes))
+    extract_restore_from(paths, Cursor::new(zip_bytes), &journal_place(paths), None)
+}
+
+/// One archive entry written out beside its place, waiting to be moved in.
+struct StagedEntry {
+    name: String,
+    tmp: PathBuf,
+    dest: PathBuf,
+    /// Where the file now at `dest` waits while this restore is not final.
+    aside: PathBuf,
+}
+
+/// Remove the temporaries of a restore that is not going ahead.
+fn remove_staged(entries: &[StagedEntry]) {
+    for entry in entries {
+        match std::fs::remove_file(&entry.tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                let msg = format!(
+                    "Could not remove {}, a temporary file of a restore that failed ({e}); \
+                     remove it by hand to free the space",
+                    entry.tmp.display()
+                );
+                // Logging may not be up this early in a start: say it there too.
+                eprintln!("Warning: {msg}");
+                warn!(path = %entry.tmp.display(), error = %e, "{msg}");
+            }
+        }
+    }
+}
+
+/// Write one archive entry to a temporary beside `dest`, streamed and synced.
+fn write_staged<R: Read>(file: &mut R, name: &str, tmp: &Path, dest: &Path) -> anyhow::Result<()> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| anyhow::anyhow!("failed to create {}: {e}", parent.display()))?;
+    }
+    let failed = |e: std::io::Error| anyhow::anyhow!("failed to write {}: {e}", tmp.display());
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    let existing = std::fs::metadata(dest).ok();
+    // Config files carry secrets (a plugin's broker password, a cloud
+    // account's, the device logins): a new one is the owner's only, as it is
+    // when homeCore writes it. A restore used to create them readable by all.
+    #[cfg(unix)]
+    if existing.is_none() && (name.starts_with("config/") || name.starts_with("plugins/")) {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut out = opts.open(tmp).map_err(failed)?;
+    // One that exists keeps the permissions it was given.
+    if let Some(meta) = existing {
+        out.set_permissions(meta.permissions()).map_err(failed)?;
+    }
+    std::io::copy(file, &mut out).map_err(failed)?;
+    out.sync_all().map_err(failed)?;
+    Ok(())
+}
+
+/// One move of a restore's second half: the file at `dest` is kept as
+/// `aside`, then `tmp` takes its place.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct MoveStep {
+    /// The archive entry, or the file's own name for one only set aside.
+    name: String,
+    /// The restored file waiting beside its place. `None` for a file that is
+    /// only set aside: the WAL of the history being replaced.
+    tmp: Option<PathBuf>,
+    dest: PathBuf,
+    aside: PathBuf,
+    /// Whether anything was at `dest` before the restore moved a file. When
+    /// nothing was, undoing the step removes what was put there.
+    had_live: bool,
+}
+
+/// What a restore is about to move, written beside `homecore.toml` before
+/// the first file is moved and removed after the last: a start that finds it
+/// knows an earlier one stopped in between, and what to put back.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct RestoreJournal {
+    /// The staged archive this restore reads, so the start that finishes or
+    /// undoes it can set that archive aside whatever folder the config then
+    /// in use names. Absent in a journal from before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    staged: Option<PathBuf>,
+    /// Set once every file is in place: from then on what is left to do is
+    /// remove the files set aside, never put them back.
+    committed: bool,
+    steps: Vec<MoveStep>,
+    restored: Vec<String>,
+    skipped: Vec<String>,
+}
+
+/// Whether anything is at `path`, a failure to look being an error.
+fn there(path: &Path) -> anyhow::Result<bool> {
+    path.try_exists()
+        .map_err(|e| anyhow::anyhow!("could not look for {}: {e}", path.display()))
+}
+
+/// Remove `path`; one that is already gone is as good.
+fn remove_if_there(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Write the journal whole, and to the disk: through a temporary, synced,
+/// renamed in, with the folder synced, so no start ever reads half of one.
+fn write_journal(path: &Path, journal: &RestoreJournal) -> anyhow::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    let written = (|| -> anyhow::Result<()> {
+        // The config folder may not be there yet on a house with no config.
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut out = std::fs::File::create(&tmp)?;
+        out.write_all(&serde_json::to_vec_pretty(journal)?)?;
+        out.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        Ok(())
+    })();
+    written.map_err(|e| {
+        if let Err(gone) = remove_if_there(&tmp) {
+            warn!(
+                path = %tmp.display(),
+                error = %gone,
+                "Could not remove {}, a temporary file of a restore ({gone}); it is small and \
+                 is written over by the next restore",
+                tmp.display()
+            );
+        }
+        anyhow::anyhow!(
+            "could not write {}, the record of what this restore moves: {e:#}",
+            path.display()
+        )
+    })
+}
+
+/// What a test does before a step of moving a restore in.
+#[cfg(test)]
+type StepHook = Box<dyn Fn(&MoveStep) -> anyhow::Result<()>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Called before each step of moving a restore in: a test makes one fail,
+    /// or stops there as a power cut would.
+    static BEFORE_STEP: std::cell::RefCell<Option<StepHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Do one step: keep the live file as `aside`, put the restored one in.
+fn take_step(step: &MoveStep) -> anyhow::Result<()> {
+    #[cfg(test)]
+    BEFORE_STEP.with(|hook| match hook.borrow().as_ref() {
+        Some(hook) => hook(step),
+        None => Ok(()),
+    })?;
+    if step.had_live {
+        // A second name for the live file where the filesystem has them, so
+        // the restored one replaces it in a single move and there is never a
+        // moment without, say, a homecore.toml. Else it is moved.
+        // A file that is only set aside (no restored one follows) is moved.
+        let linked = step.tmp.is_some() && std::fs::hard_link(&step.dest, &step.aside).is_ok();
+        let kept = if linked {
+            Ok(())
+        } else {
+            std::fs::rename(&step.dest, &step.aside)
+        };
+        kept.map_err(|e| {
+            anyhow::anyhow!(
+                "failed to set {} aside as {} before replacing it: {e}",
+                step.dest.display(),
+                step.aside.display()
+            )
+        })?;
+    }
+    if let Some(tmp) = &step.tmp {
+        std::fs::rename(tmp, &step.dest).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to move {} into place at {}: {e}",
+                step.name,
+                step.dest.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Undo every step, last first, whether or not it was taken: put back what
+/// was set aside, remove what was put where nothing had been, remove the
+/// restored files still waiting. Safe to run again after stopping partway.
+/// Returns what could not be undone, one sentence a file.
+fn roll_back(steps: &[MoveStep]) -> Vec<String> {
+    let mut failed = Vec::new();
+    for step in steps.iter().rev() {
+        let undone = (|| -> anyhow::Result<()> {
+            if there(&step.aside)? {
+                std::fs::rename(&step.aside, &step.dest).map_err(|e| {
+                    anyhow::anyhow!(
+                        "{} is not the file from before the restore: that one could not be \
+                         moved back from {} ({e}); move it back by hand",
+                        step.dest.display(),
+                        step.aside.display()
+                    )
+                })?;
+                // Moving one name of a file onto its other name does nothing
+                // and leaves both: the step had not replaced the file yet.
+                remove_if_there(&step.aside).map_err(|e| {
+                    anyhow::anyhow!(
+                        "{}, a second name of {} made by the restore, could not be removed \
+                         ({e}); remove it by hand",
+                        step.aside.display(),
+                        step.dest.display()
+                    )
+                })?;
+            } else if let (false, Some(tmp)) = (step.had_live, &step.tmp) {
+                // Nothing was here before. The restored file is here if it is
+                // no longer waiting beside.
+                if !there(tmp)? {
+                    remove_if_there(&step.dest).map_err(|e| {
+                        anyhow::anyhow!(
+                            "{} was put there by the restore and could not be removed ({e}); \
+                             nothing was there before, so remove it by hand",
+                            step.dest.display()
+                        )
+                    })?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = undone {
+            failed.push(format!("{e:#}"));
+            // The restored file still waiting stays too: which of the two
+            // homeCore has is then plain from what is on disk.
+            continue;
+        }
+        if let Some(tmp) = &step.tmp {
+            if let Err(e) = remove_if_there(tmp) {
+                failed.push(format!(
+                    "{}, a temporary file of the restore, could not be removed ({e}); remove \
+                     it by hand to free the space",
+                    tmp.display()
+                ));
+            }
+        }
+    }
+    failed
+}
+
+/// Remove the files a finished restore set aside, and its journal. A file
+/// that cannot be removed does not make the restore fail: it is said.
+fn clean_up(journal_path: &Path, journal: &RestoreJournal) {
+    let mut left: Vec<(PathBuf, std::io::Error)> = Vec::new();
+    for step in &journal.steps {
+        if let Err(e) = remove_if_there(&step.aside) {
+            left.push((step.aside.clone(), e));
+        }
+    }
+    if let Err(e) = remove_if_there(journal_path) {
+        left.push((journal_path.to_path_buf(), e));
+    }
+    for (path, e) in left {
+        let msg = format!(
+            "The restore is in place, but {} could not be removed afterwards ({e}). It is a \
+             file from before the restore, or the restore's own record, and is not used; \
+             remove it by hand to free the space",
+            path.display()
+        );
+        // Logging may not be up this early in a start: say it there too.
+        eprintln!("Warning: {msg}");
+        warn!(path = %path.display(), error = %e, "{msg}");
+    }
+}
+
+/// What a start found of an earlier, unfinished restore.
+enum Recovered {
+    /// No journal: no restore was stopped while moving files.
+    Nothing,
+    /// Every file was already in place; the files set aside are removed.
+    Finished(serde_json::Value),
+    /// It stopped partway and was undone, or could not be: the error says
+    /// which, file by file.
+    Undone(anyhow::Error),
+}
+
+/// Finish what a restore left when homeCore stopped while it moved files in.
+///
+/// A restore that was cut short there (power, a kill, a crash) used to leave
+/// the house part old and part restored with nothing to say so: the next
+/// start opened whatever it found. Now the journal written before the first
+/// move says which files were being replaced, and this puts every one back.
+///
+/// Every path it works on is the one the journal recorded, never one worked
+/// out from the config in use: that config may be the one being undone.
+/// `staged_at` is set to the staged archive the journal names, if it names one.
+fn recover(journal_path: &Path, staged_at: &mut Option<PathBuf>) -> Recovered {
+    let text = match std::fs::read_to_string(journal_path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Recovered::Nothing,
+        Err(e) => {
+            return Recovered::Undone(anyhow::anyhow!(
+                "a restore was stopped while it moved files into place, and its record {} \
+                 cannot be read ({e}), so homeCore cannot put the files back and tries again \
+                 at its next start. Until then the house may be part old and part restored",
+                journal_path.display()
+            ))
+        }
+    };
+    let journal: RestoreJournal = match serde_json::from_str(&text) {
+        Ok(journal) => journal,
+        Err(e) => {
+            // Kept under another name, so a start does not stop on it forever.
+            let kept = journal_path.with_extension("json.unreadable");
+            let kept_as = match std::fs::rename(journal_path, &kept) {
+                Ok(()) => format!("It is kept as {}", kept.display()),
+                Err(e) => format!(
+                    "It could not be renamed to {} either ({e}), so this is said again at \
+                     every start until it is removed",
+                    kept.display()
+                ),
+            };
+            return Recovered::Undone(anyhow::anyhow!(
+                "a restore was stopped while it moved files into place, and its record {} \
+                 does not parse ({e}), so homeCore cannot put the files back. {kept_as}. The \
+                 house may be part old and part restored: files named `.<name>.restore-<n>.old` \
+                 beside the databases, config and rules are the ones from before the restore",
+                journal_path.display()
+            ));
+        }
+    };
+    staged_at.clone_from(&journal.staged);
+    if journal.committed {
+        clean_up(journal_path, &journal);
+        info!(
+            journal = %journal_path.display(),
+            "A restore had put every file in place when homeCore stopped; removed the files \
+             it had set aside and its record {}",
+            journal_path.display()
+        );
+        return Recovered::Finished(json!({
+            "restored": journal.restored,
+            "skipped": journal.skipped,
+        }));
+    }
+    let failed = roll_back(&journal.steps);
+    if failed.is_empty() {
+        if let Err(e) = remove_if_there(journal_path) {
+            return Recovered::Undone(anyhow::anyhow!(
+                "homeCore stopped while a restore was being put in place. It has been undone: \
+                 every file is as it was before the restore. Its record {} could not be \
+                 removed ({e}), so this is checked and said again at the next start; remove \
+                 it by hand, then restore the backup again",
+                journal_path.display()
+            ));
+        }
+        return Recovered::Undone(anyhow::anyhow!(
+            "homeCore stopped while a restore was being put in place. It has been undone: \
+             every file is as it was before the restore. Restore the backup again"
+        ));
+    }
+    Recovered::Undone(anyhow::anyhow!(
+        "homeCore stopped while a restore was being put in place, and undoing it did not \
+         finish: {}. The house is part old and part restored until that is put right; \
+         homeCore tries to undo the rest again at its next start",
+        failed.join("; ")
+    ))
 }
 
 /// Copy a backup's files to their places on this host, each streamed.
+///
+/// All or nothing: every entry is first written to a temporary beside its
+/// place; only when all of them are on disk is each moved in, the file it
+/// replaces kept beside it until the last one is in. It used to write each
+/// file straight over the live one, in archive order, so a failure midway (a
+/// full disk, a folder that can't be written) left the new state database
+/// beside the old rules and config, with the history cut short. Later, a
+/// move that failed midway was only reported, the files already moved in
+/// staying: now every one of them is put back, and what cannot be is named.
+///
+/// `journal_path` is where the list of moves is kept while they are made, for
+/// a start after a stop in the middle ([`recover`]); `staged_at` is the staged
+/// archive being read, written in that list so that start can set it aside.
 fn extract_restore_from<R: Read + Seek>(
     paths: &BackupPaths,
     reader: R,
+    journal_path: &Path,
+    staged_at: Option<&Path>,
 ) -> anyhow::Result<serde_json::Value> {
     let mut archive =
         zip::ZipArchive::new(reader).map_err(|e| anyhow::anyhow!("invalid ZIP archive: {e}"))?;
 
-    let mut restored = Vec::new();
+    let mut staged: Vec<StagedEntry> = Vec::new();
     let mut skipped = Vec::new();
 
-    for i in 0..archive.len() {
-        let mut file = archive.by_index(i)?;
-        let Some(name) = file.enclosed_name().map(|p| p.to_path_buf()) else {
-            skipped.push(format!("unsafe path at index {i}"));
-            continue;
-        };
-        let name_str = name.display().to_string();
-        let Some(dest) = destination(paths, &name) else {
-            skipped.push(name_str);
-            continue;
-        };
-
-        if let Some(parent) = dest.parent() {
-            let _ = std::fs::create_dir_all(parent);
+    // ── Write everything beside its place ──────────────────────────────────
+    let written = (|| -> anyhow::Result<()> {
+        for i in 0..archive.len() {
+            let mut file = archive.by_index(i)?;
+            let Some(name) = file.enclosed_name().map(|p| p.to_path_buf()) else {
+                skipped.push(format!("unsafe path at index {i}"));
+                continue;
+            };
+            let name_str = name.display().to_string();
+            let Some(dest) = destination(paths, &name) else {
+                skipped.push(name_str);
+                continue;
+            };
+            let Some(file_name) = dest.file_name() else {
+                anyhow::bail!("{} is not a file's path", dest.display());
+            };
+            // Numbered, so two entries bound for one place don't share one.
+            let beside = |ending: &str| {
+                let mut hidden = std::ffi::OsString::from(".");
+                hidden.push(file_name);
+                hidden.push(format!(".restore-{i}.{ending}"));
+                dest.with_file_name(hidden)
+            };
+            let (tmp, aside) = (beside("tmp"), beside("old"));
+            // Listed before it is written, so a half-written one is removed.
+            staged.push(StagedEntry {
+                name: name_str,
+                tmp,
+                dest,
+                aside,
+            });
+            let entry = &staged[staged.len() - 1];
+            write_staged(&mut file, &entry.name, &entry.tmp, &entry.dest)?;
         }
-        let mut out = std::fs::File::create(&dest)
-            .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", dest.display()))?;
-        std::io::copy(&mut file, &mut out)
-            .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", dest.display()))?;
-        out.sync_all()
-            .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", dest.display()))?;
-        if name_str == "history.db" {
-            // A WAL left by the database being replaced belongs to it, not to
-            // this one: SQLite would replay it over the restored file.
-            for suffix in ["-wal", "-shm"] {
-                let mut side = dest.clone().into_os_string();
-                side.push(suffix);
-                let _ = std::fs::remove_file(side);
-            }
-        }
-
-        info!(
-            file = %name_str,
-            dest = %dest.display(),
-            "Restored {name_str} from the staged backup to {}",
-            dest.display()
-        );
-        restored.push(name_str);
+        Ok(())
+    })();
+    let untouched = |e: anyhow::Error| {
+        anyhow::anyhow!(
+            "{e:#}. The restore was stopped before anything was put in place: every file is as \
+             it was"
+        )
+    };
+    if let Err(e) = written {
+        remove_staged(&staged);
+        return Err(untouched(e));
     }
 
+    // ── List the moves, and write the list down ────────────────────────────
+    let listed = (|| -> anyhow::Result<Vec<MoveStep>> {
+        let mut steps = Vec::new();
+        for entry in &staged {
+            if entry.name == "history.db" {
+                // A WAL left by the database being replaced belongs to it, not
+                // to this one: SQLite would replay it over the restored file.
+                // Set aside first, so there is never a new database beside an
+                // old WAL, and kept, so undoing the restore brings it back.
+                for suffix in ["-wal", "-shm"] {
+                    let side = |of: &Path| {
+                        let mut side = of.to_path_buf().into_os_string();
+                        side.push(suffix);
+                        PathBuf::from(side)
+                    };
+                    let dest = side(&entry.dest);
+                    if there(&dest)? {
+                        steps.push(MoveStep {
+                            name: format!("history.db{suffix}"),
+                            tmp: None,
+                            dest,
+                            aside: side(&entry.aside),
+                            had_live: true,
+                        });
+                    }
+                }
+            }
+            steps.push(MoveStep {
+                name: entry.name.clone(),
+                tmp: Some(entry.tmp.clone()),
+                dest: entry.dest.clone(),
+                aside: entry.aside.clone(),
+                had_live: there(&entry.dest)?,
+            });
+        }
+        // homecore.toml goes last. It says where the databases are, and so
+        // where a start looks for the staged archive: with it still the old
+        // one, a start after a stop in the middle finds the archive where it
+        // was staged. (The journal no longer depends on it: it is beside
+        // homecore.toml and names the archive itself.)
+        steps.sort_by_key(|s| s.name == "config/homecore.toml");
+        for step in &steps {
+            // Left by a restore long ago; in the way of this one's own.
+            remove_if_there(&step.aside).map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to remove {}, left by an earlier restore: {e}",
+                    step.aside.display()
+                )
+            })?;
+        }
+        Ok(steps)
+    })();
+    let mut journal = match listed {
+        Ok(steps) => RestoreJournal {
+            staged: staged_at.map(Path::to_path_buf),
+            committed: false,
+            steps,
+            restored: staged.iter().map(|s| s.name.clone()).collect(),
+            skipped,
+        },
+        Err(e) => {
+            remove_staged(&staged);
+            return Err(untouched(e));
+        }
+    };
+    if let Err(e) = write_journal(journal_path, &journal) {
+        remove_staged(&staged);
+        return Err(untouched(e));
+    }
+
+    // ── Move everything in, then say so in the journal ─────────────────────
+    let moved = journal.steps.iter().try_for_each(take_step).and_then(|()| {
+        journal.committed = true;
+        write_journal(journal_path, &journal)
+    });
+    if let Err(e) = moved {
+        let failed = roll_back(&journal.steps);
+        if !failed.is_empty() {
+            // The journal stays: the next start tries the rest again.
+            return Err(anyhow::anyhow!(
+                "{e:#}. The restore was undone, except: {}. The house is part old and part \
+                 restored until that is put right; homeCore tries to undo the rest again at \
+                 its next start",
+                failed.join("; ")
+            ));
+        }
+        return Err(match remove_if_there(journal_path) {
+            Ok(()) => anyhow::anyhow!(
+                "{e:#}. The restore was undone: every file is as it was. Fix the cause and \
+                 restore the backup again"
+            ),
+            Err(gone) => anyhow::anyhow!(
+                "{e:#}. The restore was undone: every file is as it was. Its record {} could \
+                 not be removed ({gone}), so the next start checks the files again; fix the \
+                 cause and restore the backup again",
+                journal_path.display()
+            ),
+        });
+    }
+    for step in journal.steps.iter().filter(|s| s.tmp.is_some()) {
+        info!(
+            file = %step.name,
+            dest = %step.dest.display(),
+            "Restored {} from the staged backup to {}",
+            step.name,
+            step.dest.display()
+        );
+    }
+    clean_up(journal_path, &journal);
+
     Ok(json!({
-        "restored": restored,
-        "skipped": skipped,
+        "restored": journal.restored,
+        "skipped": journal.skipped,
     }))
 }
 
@@ -1339,11 +2219,12 @@ mod tests {
         fs::create_dir_all(rules_dir.parent().unwrap()).unwrap();
         fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         fs::create_dir_all(&rules_dir).unwrap();
-        fs::write(&state_db, b"redb-bytes").unwrap();
+        write_state_db(&state_db, "redb-bytes");
         fs::write(&history_db, b"sqlite-bytes").unwrap();
         fs::write(&config_path, b"# core config\n").unwrap();
         BackupPaths {
             state_db_path: state_db,
+            state_db: None,
             history_db_path: history_db,
             with_history: true,
             config_path,
@@ -1351,9 +2232,600 @@ mod tests {
             rules_dir,
             plugin_configs,
             plugins_store: None,
+            profiles_dir: Some(dir.join("config/profiles")),
             calendars_dir: Some(dir.join("config/calendars")),
             kept: None,
         }
+    }
+
+    const MARK: redb::TableDefinition<&str, &str> = redb::TableDefinition::new("mark");
+
+    /// A real state database at `path` (a restore opens the one it is given
+    /// before putting it in place), holding `mark` to tell it by.
+    fn write_state_db(path: &Path, mark: &str) {
+        let _ = fs::remove_file(path);
+        let db = redb::Database::create(path).unwrap();
+        let w = db.begin_write().unwrap();
+        w.open_table(MARK).unwrap().insert("mark", mark).unwrap();
+        w.commit().unwrap();
+    }
+
+    /// The mark of the state database at `path`; what a file that is no
+    /// database holds instead, as text.
+    fn state_mark(path: &Path) -> String {
+        use redb::ReadableDatabase;
+        let Ok(db) = redb::Database::open(path) else {
+            return String::from_utf8_lossy(&fs::read(path).unwrap()).into_owned();
+        };
+        let r = db.begin_read().unwrap();
+        let t = r.open_table(MARK).unwrap();
+        let mark = t.get("mark").unwrap().unwrap().value().to_string();
+        mark
+    }
+
+    /// Every file under `dir`, by path relative to it, sorted.
+    fn files_under(dir: &Path) -> Vec<String> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+            for e in fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(root, &p, out);
+                } else {
+                    out.push(p.strip_prefix(root).unwrap().display().to_string());
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, dir, &mut out);
+        out.sort();
+        out
+    }
+
+    /// A restore wrote each file straight over the live one, in archive
+    /// order: when one could not be written, the state database was already
+    /// the backup's while the rules and config were still the house's, and
+    /// the archive was renamed `restore-applied.zip` as if it had worked.
+    /// Now nothing live changes unless every file was written, and the
+    /// archive is set aside under a name that says it failed.
+    #[test]
+    fn a_restore_that_cannot_write_one_file_changes_none_and_says_it_failed() {
+        let src = tempdir().unwrap();
+        let src_paths = make_paths(src.path(), vec![]);
+        fs::write(src.path().join("rules/porch.ron"), b"(name: \"porch\")").unwrap();
+        fs::write(src.path().join("config/glue.toml"), b"# backup's glue\n").unwrap();
+        let bytes = build_zip(&src_paths).unwrap();
+
+        let dst = tempdir().unwrap();
+        let mut paths = make_paths(dst.path(), vec![]);
+        fs::write(&paths.state_db_path, b"live-redb").unwrap();
+        fs::write(&paths.history_db_path, b"live-history").unwrap();
+        fs::write(dst.path().join("config/glue.toml"), b"# live glue\n").unwrap();
+        // The rules folder's parent is a file: nothing can be written there.
+        fs::write(dst.path().join("blocked"), b"a file").unwrap();
+        paths.rules_dir = dst.path().join("blocked/rules");
+        let before = files_under(dst.path());
+
+        let err = extract_restore(&paths, &bytes).unwrap_err().to_string();
+        assert!(err.contains("every file is as it was"), "{err}");
+        assert_eq!(fs::read(&paths.state_db_path).unwrap(), b"live-redb");
+        assert_eq!(fs::read(&paths.history_db_path).unwrap(), b"live-history");
+        assert_eq!(
+            fs::read(dst.path().join("config/glue.toml")).unwrap(),
+            b"# live glue\n"
+        );
+        assert_eq!(files_under(dst.path()), before, "no temporaries left");
+
+        // Staged, it is tried once and set aside as failed, not as applied.
+        fs::write(paths.pending(), &bytes).unwrap();
+        assert!(apply_pending(&paths).expect("staged").is_err());
+        assert!(!paths.pending().exists());
+        assert!(dst.path().join(FAILED).exists());
+        assert!(!dst.path().join(APPLIED).exists());
+        assert_eq!(fs::read(&paths.state_db_path).unwrap(), b"live-redb");
+        assert!(apply_pending(&paths).is_none(), "not tried again");
+    }
+
+    /// Files by their path, with what each holds.
+    type Files = Vec<(String, Vec<u8>)>;
+
+    /// A backup and a live house that differs from it in every file, with a
+    /// rule the house does not have and a WAL beside the live history.
+    /// Returns the archive, the house's paths and its files as they are.
+    fn a_house_to_restore_over(dst: &Path) -> (Vec<u8>, BackupPaths, Files) {
+        let src = tempdir().unwrap();
+        let src_paths = make_paths(src.path(), vec![]);
+        fs::write(src.path().join("rules/porch.ron"), b"(name: \"porch\")").unwrap();
+        fs::write(src.path().join("config/glue.toml"), b"# backup's glue\n").unwrap();
+        let bytes = build_zip(&src_paths).unwrap();
+
+        let paths = make_paths(dst, vec![]);
+        write_state_db(&paths.state_db_path, "live");
+        fs::write(&paths.history_db_path, b"live-history").unwrap();
+        fs::write(dst.join("history.db-wal"), b"live-wal").unwrap();
+        fs::write(dst.join("config/glue.toml"), b"# live glue\n").unwrap();
+        fs::write(dst.join("config/homecore.toml"), b"# live config\n").unwrap();
+        let before = contents_under(dst);
+        (bytes, paths, before)
+    }
+
+    /// Every file under `dir` with what it holds; the state database by its
+    /// mark, since opening one to read it rewrites some of its bytes.
+    fn contents_under(dir: &Path) -> Files {
+        files_under(dir)
+            .into_iter()
+            .map(|f| {
+                let bytes = if f == "state.redb" {
+                    state_mark(&dir.join(&f)).into_bytes()
+                } else {
+                    fs::read(dir.join(&f)).unwrap()
+                };
+                (f, bytes)
+            })
+            .collect()
+    }
+
+    /// `before`, plus the staged archive under the name it has once used.
+    fn with_archive(before: &Files, name: &str, bytes: &[u8]) -> Files {
+        let mut all = before.clone();
+        all.push((name.to_string(), bytes.to_vec()));
+        all.sort();
+        all
+    }
+
+    fn before_step(hook: Option<StepHook>) {
+        BEFORE_STEP.with(|h| *h.borrow_mut() = hook);
+    }
+
+    /// Once every file was written beside its place they were renamed in one
+    /// by one, and a rename that failed midway was only reported: the state
+    /// database was the backup's, the rules still the house's. Now the files
+    /// already moved in are taken out again and the ones they replaced put
+    /// back, a file with nothing before it removed, the old WAL returned.
+    #[test]
+    fn a_move_that_fails_midway_puts_every_file_back() {
+        let dst = tempdir().unwrap();
+        let (bytes, paths, before) = a_house_to_restore_over(dst.path());
+        fs::write(paths.pending(), &bytes).unwrap();
+
+        // The state database and the history go in first; then this fails.
+        before_step(Some(Box::new(|step| {
+            if step.name == "rules/porch.ron" {
+                anyhow::bail!("the disk went away");
+            }
+            Ok(())
+        })));
+        let err = apply_pending(&paths).expect("staged").unwrap_err();
+        before_step(None);
+        let err = format!("{err:#}");
+        assert!(err.contains("the disk went away"), "{err}");
+        assert!(err.contains("undone: every file is as it was"), "{err}");
+
+        assert_eq!(state_mark(&paths.state_db_path), "live");
+        assert_eq!(
+            contents_under(dst.path()),
+            with_archive(&before, FAILED, &bytes),
+            "every file as it was, nothing of the restore left but its archive"
+        );
+        assert!(apply_pending(&paths).is_none(), "not tried again");
+    }
+
+    /// homeCore stopping (power, a kill) while a restore moved its files in
+    /// left the house part restored, and the next start opened it as it was.
+    /// Now the list of moves is on disk before the first one, and the next
+    /// start puts every file back before it reads anything.
+    #[test]
+    fn a_restore_cut_short_by_a_stop_is_undone_at_the_next_start() {
+        let dst = tempdir().unwrap();
+        let (bytes, paths, before) = a_house_to_restore_over(dst.path());
+        fs::write(paths.pending(), &bytes).unwrap();
+
+        before_step(Some(Box::new(|step| {
+            if step.name == "rules/porch.ron" {
+                panic!("homeCore stops here");
+            }
+            Ok(())
+        })));
+        let stopped =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply_pending(&paths)));
+        before_step(None);
+        assert!(stopped.is_err(), "the restore was cut short");
+        // Part restored, with the record of it and the archive still staged.
+        assert_eq!(state_mark(&paths.state_db_path), "redb-bytes");
+        assert!(journal_place(&paths).exists());
+        assert!(paths.pending().exists());
+
+        let err = apply_pending(&paths).expect("found").unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("homeCore stopped while a restore"), "{err}");
+        assert!(err.contains("every file is as it was"), "{err}");
+        assert_eq!(state_mark(&paths.state_db_path), "live");
+        assert_eq!(
+            contents_under(dst.path()),
+            with_archive(&before, FAILED, &bytes),
+            "every file as it was; the archive set aside, not applied again"
+        );
+        assert!(apply_pending(&paths).is_none(), "nothing left to do");
+    }
+
+    /// A file that cannot be put back is named, with why, and the record of
+    /// the restore stays so the next start tries again: nothing is called
+    /// undone that isn't.
+    #[test]
+    fn what_cannot_be_put_back_is_named_and_tried_again_at_the_next_start() {
+        let dst = tempdir().unwrap();
+        let (bytes, paths, before) = a_house_to_restore_over(dst.path());
+        fs::write(paths.pending(), &bytes).unwrap();
+
+        // When the move fails, something is in the way of putting the state
+        // database back: a folder, with a file in it, where it goes.
+        let state_db = paths.state_db_path.clone();
+        before_step(Some(Box::new(move |step| {
+            if step.name == "rules/porch.ron" {
+                fs::remove_file(&state_db).unwrap();
+                fs::create_dir(&state_db).unwrap();
+                fs::write(state_db.join("in-the-way"), b"x").unwrap();
+                anyhow::bail!("the disk went away");
+            }
+            Ok(())
+        })));
+        let err = apply_pending(&paths).expect("staged").unwrap_err();
+        before_step(None);
+        let err = format!("{err:#}");
+        assert!(err.contains("The restore was undone, except"), "{err}");
+        assert!(
+            err.contains(&paths.state_db_path.display().to_string()),
+            "{err}"
+        );
+        assert!(!err.contains("history.db"), "only what failed: {err}");
+        assert!(journal_place(&paths).exists(), "kept for the next start");
+        // The rest is back.
+        assert_eq!(fs::read(&paths.history_db_path).unwrap(), b"live-history");
+        assert_eq!(
+            fs::read(dst.path().join("config/glue.toml")).unwrap(),
+            b"# live glue\n"
+        );
+
+        // With the way cleared, the next start finishes it.
+        fs::remove_dir_all(&paths.state_db_path).unwrap();
+        let err = apply_pending(&paths).expect("found").unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("every file is as it was"), "{err}");
+        assert_eq!(state_mark(&paths.state_db_path), "live");
+        assert_eq!(
+            contents_under(dst.path()),
+            with_archive(&before, FAILED, &bytes)
+        );
+    }
+
+    /// A stop after the last file went in, before the files set aside were
+    /// removed, is a restore that worked: the next start removes them and
+    /// says it was applied, and puts nothing back.
+    ///
+    /// The journal here is where a homeCore from before it moved beside
+    /// homecore.toml wrote it, beside the staged archive, and does not name
+    /// the archive: a restore that version left unfinished is still finished.
+    #[test]
+    fn a_restore_stopped_after_its_last_move_is_finished_not_undone() {
+        let dst = tempdir().unwrap();
+        let (bytes, paths, _) = a_house_to_restore_over(dst.path());
+        fs::write(paths.pending(), &bytes).unwrap();
+        let aside = dst.path().join(".history.db.restore-1.old");
+        fs::write(&aside, b"the history from before").unwrap();
+        let journal = RestoreJournal {
+            staged: None,
+            committed: true,
+            steps: vec![MoveStep {
+                name: "history.db".into(),
+                tmp: Some(dst.path().join(".history.db.restore-1.tmp")),
+                dest: paths.history_db_path.clone(),
+                aside: aside.clone(),
+                had_live: true,
+            }],
+            restored: vec!["history.db".into()],
+            skipped: vec![],
+        };
+        write_journal(&dst.path().join(JOURNAL), &journal).unwrap();
+
+        let done = apply_pending(&paths).expect("found").unwrap();
+        assert_eq!(done["restored"], json!(["history.db"]));
+        assert_eq!(fs::read(&paths.history_db_path).unwrap(), b"live-history");
+        assert!(!aside.exists());
+        assert!(!dst.path().join(JOURNAL).exists());
+        assert!(dst.path().join(APPLIED).exists());
+        assert!(apply_pending(&paths).is_none(), "applied only once");
+    }
+
+    /// A house whose restore is stopped once its own `homecore.toml` is in
+    /// place: that config keeps the databases in `elsewhere/`. Returns the
+    /// archive, the paths by the config in use before, the paths by the
+    /// restored one, and the house's files as they were.
+    fn a_restore_stopped_with_its_config_just_in(
+        dst: &Path,
+    ) -> (Vec<u8>, BackupPaths, BackupPaths, Files) {
+        let (bytes, host, before) = a_house_to_restore_over(dst);
+        fs::write(host.pending(), &bytes).unwrap();
+        let mut by_backup = host.clone();
+        by_backup.state_db_path = dst.join("elsewhere/state.redb");
+        by_backup.history_db_path = dst.join("elsewhere/history.db");
+        by_backup.rules_dir = dst.join("elsewhere/rules");
+
+        // homeCore stops as it reaches the config, the last file to go in...
+        before_step(Some(Box::new(|step| {
+            if step.name == "config/homecore.toml" {
+                panic!("homeCore stops here");
+            }
+            Ok(())
+        })));
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            apply_pending_at(&by_backup, &host.pending())
+        }));
+        before_step(None);
+        assert!(stopped.is_err(), "the restore was cut short");
+        // ...or rather just after it: the config goes in, and nothing more.
+        let journal: RestoreJournal =
+            serde_json::from_slice(&fs::read(journal_place(&host)).unwrap()).unwrap();
+        let config = journal.steps.last().unwrap();
+        assert_eq!(config.name, "config/homecore.toml");
+        take_step(config).unwrap();
+        assert_ne!(fs::read(&host.config_path).unwrap(), b"# live config\n");
+        assert!(!journal.committed);
+        (bytes, host, by_backup, before)
+    }
+
+    /// A restore whose `homecore.toml` keeps the state database in another
+    /// folder, stopped just after that config went in, was never finished or
+    /// undone: its journal was beside the staged archive, in the old folder,
+    /// and the next start (reading the restored config) looked for it in the
+    /// new one. The files set aside, the journal and the staged archive
+    /// stayed for good. Now the journal is beside `homecore.toml` and names
+    /// the archive, so the next start undoes the restore whatever it reads.
+    #[test]
+    fn a_restore_stopped_after_its_config_moved_the_state_folder_is_still_undone() {
+        let dst = tempdir().unwrap();
+        let (bytes, host, by_backup, before) =
+            a_restore_stopped_with_its_config_just_in(dst.path());
+
+        // The next start reads the restored config: everything by its paths,
+        // the staged archive included, and none is staged there.
+        assert!(!by_backup.pending().exists());
+        let err = apply_pending_at(&by_backup, &by_backup.pending())
+            .expect("the unfinished restore is found")
+            .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("every file is as it was"), "{err}");
+        assert_eq!(state_mark(&host.state_db_path), "live");
+        assert_eq!(
+            contents_under(dst.path()),
+            with_archive(&before, FAILED, &bytes),
+            "every file as it was, the config too; the archive set aside where it was staged"
+        );
+        // The config is the old one again, and a start by it finds nothing.
+        assert!(apply_pending(&host).is_none(), "not applied again");
+    }
+
+    /// The same stop, a moment later: the journal says every file is in. The
+    /// next start, by the restored config, removes what was set aside in the
+    /// old folders and the journal, and sets the archive aside as applied.
+    #[test]
+    fn a_finished_restore_that_moved_the_state_folder_is_cleaned_up_at_the_next_start() {
+        let dst = tempdir().unwrap();
+        let (_, host, by_backup, _) = a_restore_stopped_with_its_config_just_in(dst.path());
+        let place = journal_place(&host);
+        let mut journal: RestoreJournal =
+            serde_json::from_slice(&fs::read(&place).unwrap()).unwrap();
+        journal.committed = true;
+        write_journal(&place, &journal).unwrap();
+
+        let done = apply_pending_at(&by_backup, &by_backup.pending())
+            .expect("the finished restore is found")
+            .unwrap();
+        assert!(done["restored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n == "config/homecore.toml"));
+        assert_eq!(state_mark(&by_backup.state_db_path), "redb-bytes");
+        let left = files_under(dst.path());
+        assert!(
+            !left
+                .iter()
+                .any(|f| f.contains(".restore-") || f.ends_with(JOURNAL)),
+            "nothing of the restore left behind: {left:?}"
+        );
+        assert!(!host.pending().exists());
+        assert!(dst.path().join(APPLIED).exists());
+        assert!(apply_pending_at(&by_backup, &by_backup.pending()).is_none());
+    }
+
+    /// A restore that goes through leaves none of its own files: no journal,
+    /// nothing set aside, and no WAL of the history it replaced.
+    #[test]
+    fn a_restore_that_works_leaves_only_the_restored_files() {
+        let dst = tempdir().unwrap();
+        let (bytes, paths, before) = a_house_to_restore_over(dst.path());
+        fs::write(paths.pending(), &bytes).unwrap();
+
+        apply_pending(&paths).expect("staged").unwrap();
+        assert_eq!(state_mark(&paths.state_db_path), "redb-bytes");
+        assert_eq!(fs::read(&paths.history_db_path).unwrap(), b"sqlite-bytes");
+        let mut expected: Vec<String> = before
+            .iter()
+            .map(|(f, _)| f.clone())
+            .filter(|f| f != "history.db-wal")
+            .chain([APPLIED.to_string(), "rules/porch.ron".to_string()])
+            .collect();
+        expected.sort();
+        assert_eq!(files_under(dst.path()), expected);
+    }
+
+    /// A backup took its plugin configs from a list made when homeCore
+    /// started, so it missed every plugin installed since and every plugin on
+    /// a runtime, and it never held `managed.toml` (which plugins are
+    /// installed), the automation groups or the profiles folder. A house
+    /// restored from it had lost them.
+    #[test]
+    fn a_backup_carries_the_plugin_folder_as_it_is_now_the_groups_and_the_profiles() {
+        let src = tempdir().unwrap();
+        let mut src_paths = make_paths(src.path(), vec![]);
+        let store = crate::PluginConfigStore::new(src.path().join("config/plugins"));
+        src_paths.plugins_store = Some(store.clone());
+        // Listed at start with a config of its own, moved to the central
+        // folder since: carried once, from there.
+        let legacy = write_plugin_config(src.path(), "plugin.hue", "# legacy hue\n");
+        src_paths.plugin_configs = vec![
+            legacy,
+            write_plugin_config(src.path(), "plugin.yolink", "# legacy yolink\n"),
+        ];
+        // Everything below appears after the paths were built.
+        store.write("plugin.hue", "# central hue\n").unwrap();
+        store.write("plugin.zigbee", "# installed later\n").unwrap();
+        fs::write(store.dir().join("managed.toml"), b"# managed\n").unwrap();
+        fs::write(store.dir().join(".plugin.x.toml"), b"half written").unwrap();
+        fs::write(src.path().join("rules/groups.json"), b"[]").unwrap();
+        fs::create_dir_all(src.path().join("config/profiles")).unwrap();
+        fs::write(src.path().join("config/profiles/tasmota.toml"), b"# p\n").unwrap();
+        fs::write(src.path().join("config/profiles/logins.toml"), b"# l\n").unwrap();
+        fs::write(src.path().join("config/profiles/notes.txt"), b"no").unwrap();
+        let bytes = build_zip(&src_paths).unwrap();
+
+        let dst = tempdir().unwrap();
+        let mut paths = make_paths(dst.path(), vec![]);
+        let dst_store = crate::PluginConfigStore::new(dst.path().join("config/plugins"));
+        paths.plugins_store = Some(dst_store.clone());
+        let plan = plan_restore(&paths, &bytes).unwrap();
+        for name in [
+            "config/plugins/plugin.hue.toml",
+            "config/plugins/plugin.zigbee.toml",
+            "config/plugins/managed.toml",
+            "plugins/plugin.yolink/config.toml",
+            "rules/groups.json",
+            "config/profiles/tasmota.toml",
+            "config/profiles/logins.toml",
+        ] {
+            assert!(
+                plan.restored.contains(&name.to_string()),
+                "{name}: {plan:?}"
+            );
+        }
+        let all: Vec<&String> = plan.restored.iter().chain(&plan.skipped).collect();
+        assert!(
+            !all.iter().any(|n| n.contains("plugin.hue/")
+                || n.contains(".plugin.x")
+                || n.contains("notes.txt")),
+            "{all:?}"
+        );
+
+        extract_restore(&paths, &bytes).unwrap();
+        assert_eq!(dst_store.read("plugin.hue").unwrap(), "# central hue\n");
+        assert_eq!(
+            dst_store.read("plugin.zigbee").unwrap(),
+            "# installed later\n"
+        );
+        assert_eq!(
+            dst_store.read("plugin.yolink").unwrap(),
+            "# legacy yolink\n"
+        );
+        assert_eq!(
+            fs::read(dst_store.dir().join("managed.toml")).unwrap(),
+            b"# managed\n"
+        );
+        assert_eq!(
+            fs::read(dst.path().join("rules/groups.json")).unwrap(),
+            b"[]"
+        );
+        assert_eq!(
+            fs::read(dst.path().join("config/profiles/logins.toml")).unwrap(),
+            b"# l\n"
+        );
+        assert!(
+            !files_under(dst.path())
+                .iter()
+                .any(|f| f.contains(".restore-")),
+            "no temporaries left"
+        );
+
+        // A name that would leave the folder, or isn't a TOML file, is skipped.
+        for bad in [
+            "config/plugins/a/b.toml",
+            "config/plugins/x.sh",
+            "config/profiles/.h.toml",
+        ] {
+            assert!(destination(&paths, Path::new(bad)).is_none(), "{bad}");
+        }
+    }
+
+    /// A restore created plugin configs readable by everyone on the host;
+    /// they hold the plugin's broker password and its cloud account's. A new
+    /// one is the owner's only, and one that exists keeps what it was given.
+    #[cfg(unix)]
+    #[test]
+    fn a_restored_config_is_the_owners_only_and_an_existing_one_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let src = tempdir().unwrap();
+        let mut src_paths = make_paths(src.path(), vec![]);
+        let store = crate::PluginConfigStore::new(src.path().join("config/plugins"));
+        src_paths.plugins_store = Some(store.clone());
+        store
+            .write("plugin.hue", "[homecore]\npassword = \"s\"\n")
+            .unwrap();
+        fs::write(src.path().join("config/glue.toml"), b"# glue\n").unwrap();
+        let bytes = build_zip(&src_paths).unwrap();
+
+        let dst = tempdir().unwrap();
+        let mut paths = make_paths(dst.path(), vec![]);
+        let dst_store = crate::PluginConfigStore::new(dst.path().join("config/plugins"));
+        paths.plugins_store = Some(dst_store.clone());
+        let glue = dst.path().join("config/glue.toml");
+        fs::write(&glue, b"# old\n").unwrap();
+        fs::set_permissions(&glue, fs::Permissions::from_mode(0o640)).unwrap();
+        extract_restore(&paths, &bytes).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dst_store.path_for("plugin.hue")), 0o600);
+        assert_eq!(mode(&glue), 0o640);
+        assert_eq!(fs::read(&glue).unwrap(), b"# glue\n");
+    }
+
+    /// Every backup snapshotted the history to the same file. Two at once
+    /// removed each other's: one archive got a half-written history or fell
+    /// back to the raw file. Each has its own now, gone when the backup is,
+    /// and one left by a homeCore that was killed mid-backup is cleared.
+    #[test]
+    fn each_backup_snapshots_the_history_to_a_file_of_its_own_and_leaves_none() {
+        let dir = tempdir().unwrap();
+        let paths = make_paths(dir.path(), Vec::new());
+        fs::remove_file(&paths.history_db_path).unwrap();
+        let history =
+            hc_state::history::HistoryStore::open(paths.history_db_path.to_str().unwrap()).unwrap();
+        history.append("lamp", "on", &json!(true)).unwrap();
+
+        let (a, b) = (
+            SnapshotFile::beside(&paths.history_db_path),
+            SnapshotFile::beside(&paths.history_db_path),
+        );
+        assert_ne!(a.0, b.0);
+        fs::write(&a.0, b"another backup's, still being copied").unwrap();
+        // Left by a process that is gone (no process has id 0).
+        let stale = dir.path().join("history.db.backup-snapshot-0-7");
+        fs::write(&stale, b"left behind").unwrap();
+
+        let zip_bytes = build_zip(&paths).unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(&zip_bytes)).unwrap();
+        let mut db = Vec::new();
+        archive
+            .by_name("history.db")
+            .unwrap()
+            .read_to_end(&mut db)
+            .unwrap();
+        assert!(db.starts_with(b"SQLite format 3"), "a real database");
+        assert!(a.0.exists(), "a running backup's snapshot is left alone");
+        assert!(!stale.exists(), "a dead process's snapshot is cleared");
+        drop((a, b));
+        drop(history);
+        let left: Vec<String> = files_under(dir.path())
+            .into_iter()
+            .filter(|f| f.contains("backup-snapshot"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[test]
@@ -1661,7 +3133,7 @@ mod tests {
             .expect("something was staged")
             .unwrap();
         assert!(done["restored"].as_array().unwrap().len() >= 4, "{done}");
-        assert_eq!(fs::read(&paths.state_db_path).unwrap(), b"redb-bytes");
+        assert_eq!(state_mark(&paths.state_db_path), "redb-bytes");
         assert!(dst.path().join("config/calendars/bins.ics").exists());
         assert!(!paths.pending().exists());
         assert!(dst.path().join(APPLIED).exists());
@@ -1705,6 +3177,109 @@ mod tests {
             b"[[timers]]\nid = \"t\"\n"
         );
         assert!(dst.path().join("config/modes.toml").exists());
+    }
+
+    /// The state database was read like any other file while homeCore went
+    /// on committing to it, and a copy torn that way did not open. With the
+    /// database open, the archive holds a copy made with writes held off, and
+    /// the copy made beside the database is gone afterwards.
+    #[tokio::test]
+    async fn a_backup_of_the_open_state_database_holds_a_copy_that_opens() {
+        let dir = tempdir().unwrap();
+        let mut paths = make_paths(dir.path(), vec![]);
+        fs::remove_file(&paths.state_db_path).unwrap();
+        let store = hc_state::StateStore::open(
+            &paths.state_db_path.to_string_lossy(),
+            &dir.path().join("h/history.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        paths.state_db = Some(store.state_db());
+        paths.with_history = false;
+
+        let bytes = build_zip(&paths).unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        check_state_db(&paths, &mut archive.by_name("state.redb").unwrap())
+            .expect("the archived state database opens");
+        let left: Vec<String> = files_under(dir.path())
+            .into_iter()
+            .filter(|f| f.contains("backup-snapshot"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// A backup whose state database is torn (any made while homeCore was
+    /// busy, before backups copied it safely) was staged and put in place:
+    /// the house then had a state database it could not open.
+    #[test]
+    fn a_backup_whose_state_database_does_not_open_is_refused_and_nothing_changes() {
+        let src = tempdir().unwrap();
+        let src_paths = make_paths(src.path(), vec![]);
+        fs::write(&src_paths.state_db_path, b"torn").unwrap();
+        let bytes = build_zip(&src_paths).unwrap();
+
+        let dst = tempdir().unwrap();
+        let paths = make_paths(dst.path(), vec![]);
+        write_state_db(&paths.state_db_path, "live");
+        let e = format!("{:#}", plan_restore(&paths, &bytes).unwrap_err());
+        assert!(e.contains("state database is damaged"), "{e}");
+
+        // One staged all the same (by an older homeCore, say) is not applied.
+        fs::write(paths.pending(), &bytes).unwrap();
+        let e = apply_pending(&paths).expect("something was staged");
+        assert!(e.is_err(), "{e:?}");
+        assert_eq!(state_mark(&paths.state_db_path), "live");
+        assert_eq!(
+            fs::read(&paths.config_path).unwrap(),
+            b"# core config\n",
+            "nothing else was put in place either"
+        );
+        assert!(dst.path().join(FAILED).exists());
+        let left: Vec<String> = files_under(dst.path())
+            .into_iter()
+            .filter(|f| f.contains(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// A backup whose homecore.toml keeps the databases somewhere else was
+    /// put where the config in use said, and the start then ran with the
+    /// restored config: on whatever was at its paths, not on what was restored.
+    #[test]
+    fn a_staged_restore_goes_where_its_own_config_says() {
+        let src = tempdir().unwrap();
+        let src_paths = make_paths(src.path(), vec![]);
+        fs::write(&src_paths.config_path, b"# from the backup\n").unwrap();
+        fs::write(src.path().join("rules/porch.ron"), b"(name: \"porch\")").unwrap();
+        let bytes = build_zip(&src_paths).unwrap();
+
+        // Staged beside the state database of the config in use.
+        let dst = tempdir().unwrap();
+        let host = make_paths(dst.path(), vec![]);
+        write_state_db(&host.state_db_path, "live");
+        fs::write(host.pending(), &bytes).unwrap();
+        assert_eq!(
+            pending_config(&host).as_deref(),
+            Some("# from the backup\n")
+        );
+
+        // The backup's config names other places.
+        let mut by_backup = host.clone();
+        by_backup.state_db_path = dst.path().join("elsewhere/state.redb");
+        by_backup.history_db_path = dst.path().join("elsewhere/history.db");
+        by_backup.rules_dir = dst.path().join("elsewhere/rules");
+        apply_pending_at(&by_backup, &host.pending())
+            .expect("something was staged")
+            .unwrap();
+        assert_eq!(state_mark(&by_backup.state_db_path), "redb-bytes");
+        assert!(by_backup.history_db_path.exists());
+        assert!(by_backup.rules_dir.join("porch.ron").exists());
+        assert_eq!(state_mark(&host.state_db_path), "live");
+        assert_eq!(fs::read(&host.config_path).unwrap(), b"# from the backup\n");
+        // Used up where it was staged, so it is not applied again.
+        assert!(!host.pending().exists());
+        assert!(dst.path().join(APPLIED).exists());
+        assert!(pending_config(&host).is_none());
     }
 
     /// A backup that fails part way leaves no half-written file behind.

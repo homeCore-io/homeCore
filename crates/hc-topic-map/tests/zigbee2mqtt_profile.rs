@@ -42,12 +42,9 @@ fn a_command_goes_to_the_devices_own_name() {
     else {
         panic!("no state");
     };
-    assert_eq!(device_id, "zigbee.living_room");
+    assert_eq!(device_id, "z2m.living_room");
     let out = r
-        .route_outbound(
-            "homecore/devices/zigbee/living_room/cmd",
-            br#"{"on":false}"#,
-        )
+        .route_outbound("homecore/devices/z2m/living_room/cmd", br#"{"on":false}"#)
         .unwrap()
         .unwrap();
     assert_eq!(out[0].target_topic, "zigbee2mqtt/Living Room/set");

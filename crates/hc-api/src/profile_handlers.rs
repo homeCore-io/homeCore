@@ -18,6 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{Duration, Utc};
 use hc_auth::Claims;
+use hc_core::config_problems::ProfileInstanceClash;
 use hc_core::profiles::{DeviceEntryChange, ProfileFileStatus, ProfileSet};
 use hc_types::device::DeviceState;
 use serde::Deserialize;
@@ -279,9 +280,66 @@ async fn change_then_apply(
                 .await;
             Json(v).into_response()
         }
-        Ok(Err(e)) => err(StatusCode::BAD_REQUEST, format!("{e:#}")),
+        Ok(Err(e)) => err(refusal_status(&e), format!("{e:#}")),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+/// The status a refused change is answered with: 409 for a profile in a
+/// plugin's instance (the text is fine, the house already has that
+/// instance), 400 for anything else wrong with what was sent.
+fn refusal_status(e: &anyhow::Error) -> StatusCode {
+    if e.downcast_ref::<ProfileInstanceClash>().is_some() {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::BAD_REQUEST
+    }
+}
+
+/// Every plugin this homeCore has: the ones it knows of (configured,
+/// registered), the ones installed, and the ones placed on a runtime. A
+/// profile may not be in the instance of any of them.
+async fn plugin_ids(s: &AppState) -> Vec<String> {
+    let mut ids: std::collections::BTreeSet<String> =
+        s.plugins.read().await.keys().cloned().collect();
+    if let Some(mp) = &s.managed_plugins {
+        ids.extend(mp.records().into_iter().map(|r| r.id));
+    }
+    match s.store.plugin_runtimes().all_placements() {
+        Ok(placed) => ids.extend(placed.into_iter().map(|p| p.plugin_id)),
+        Err(e) => tracing::warn!(
+            error = %e,
+            "Could not read which plugins are placed on runtimes ({e:#}), so a profile is \
+             checked only against the plugins homeCore runs itself; one in the instance of a \
+             plugin on a runtime is raised as an alert once that plugin is heard from"
+        ),
+    }
+    ids.into_iter().collect()
+}
+
+/// What to say when `plugin_id` was just installed into the instance of a
+/// profile that is on: the install goes through (the instance is the
+/// plugin's), and the profile is now in its way. Logged here; `None` when no
+/// profile is.
+pub(crate) fn profile_in_the_way(s: &AppState, plugin_id: &str) -> Option<String> {
+    let files = s.profiles.as_ref()?.files();
+    let problems =
+        hc_core::config_problems::profile_instance_problems(&files, std::iter::once(plugin_id));
+    if problems.is_empty() {
+        return None;
+    }
+    let said = problems
+        .iter()
+        .map(|p| p.sentence())
+        .collect::<Vec<_>>()
+        .join(" ");
+    tracing::warn!(
+        plugin_id,
+        profiles = ?problems.iter().map(|p| p.file.as_str()).collect::<Vec<_>>(),
+        "Installed {plugin_id} beside an ecosystem profile in its instance. {said} Until then \
+         an alert says so"
+    );
+    Some(said)
 }
 
 #[derive(Deserialize)]
@@ -299,8 +357,10 @@ pub async fn turn_on(
         Ok(p) => p,
         Err(r) => return *r,
     };
+    // Refused in a plugin's instance: see `ProfileInstanceClash`.
+    let plugins = plugin_ids(&s).await;
     change_then_apply(set, move |p| {
-        p.turn_on(&body.file)?;
+        p.turn_on_beside(&body.file, &plugins)?;
         Ok(json!({ "ok": true }))
     })
     .await
@@ -384,8 +444,10 @@ pub async fn put_file(
         Ok(p) => p,
         Err(r) => return *r,
     };
+    // Refused in a plugin's instance: see `ProfileInstanceClash`.
+    let plugins = plugin_ids(&s).await;
     change_then_apply(set, move |p| {
-        p.save(&file, &body.text)?;
+        p.save_beside(&file, &body.text, &plugins)?;
         Ok(json!({ "ok": true }))
     })
     .await
@@ -619,8 +681,10 @@ pub async fn take_shipped(
         Ok(p) => p,
         Err(r) => return *r,
     };
+    // Refused when it would move the copy into a plugin's instance.
+    let plugins = plugin_ids(&s).await;
     change_then_apply(set, move |p| {
-        p.take_shipped(&file)?;
+        p.take_shipped_beside(&file, &plugins)?;
         Ok(json!({ "ok": true }))
     })
     .await
@@ -668,5 +732,56 @@ mod tests {
         );
         assert_eq!(profile_for(&set, &files, &d("hue.1", "hue")), None);
         assert_eq!(profile_for(&set, &files, &d("tasmota.1", "tasmota")), None);
+    }
+    /// Turning on or saving a profile in a plugin's instance answered 200
+    /// and left an alert behind. It is a 409 now, saying which plugin and
+    /// what to do; a file that doesn't load is still a 400.
+    #[tokio::test]
+    async fn a_profile_in_a_plugin_s_instance_is_answered_409_naming_the_plugin() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = ProfileSet::load(dir.path());
+        let plugins = vec!["plugin.tasmota".to_string()];
+        let body = |r: Response| async move {
+            let status = r.status();
+            let bytes = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+            let v: Value = serde_json::from_slice(&bytes).unwrap();
+            (status, v["error"].as_str().unwrap_or_default().to_string())
+        };
+
+        let p = plugins.clone();
+        let r = change_then_apply(Arc::clone(&set), move |s| {
+            s.turn_on_beside("tasmota.toml", &p)?;
+            Ok(json!({ "ok": true }))
+        })
+        .await;
+        let (status, said) = body(r).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(said.starts_with("tasmota.toml is left off: "), "{said}");
+        assert!(said.contains("plugin.tasmota"), "{said}");
+        assert!(
+            said.ends_with("Give the profile another `instance` (not `tasmota`)"),
+            "{said}"
+        );
+        assert!(set.files().is_empty());
+
+        let text = "[ecosystem]\nname = \"tasmota\"\n\n[[ecosystem.state_topics]]\n\
+                    pattern = \"t/{device}/power\"\nattribute = \"on\"\n";
+        let p = plugins.clone();
+        let r = change_then_apply(Arc::clone(&set), move |s| {
+            s.save_beside("mine.toml", text, &p)?;
+            Ok(json!({ "ok": true }))
+        })
+        .await;
+        let (status, said) = body(r).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(said.starts_with("mine.toml is not saved: "), "{said}");
+        assert!(!dir.path().join("mine.toml").exists());
+
+        let r = change_then_apply(Arc::clone(&set), move |s| {
+            s.save_beside("mine.toml", "[ecosystem]\nname = \n", &plugins)?;
+            Ok(json!({ "ok": true }))
+        })
+        .await;
+        assert_eq!(body(r).await.0, StatusCode::BAD_REQUEST);
     }
 }

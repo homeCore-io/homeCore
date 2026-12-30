@@ -49,6 +49,11 @@ impl LiveDevices {
         self.attrs.remove(device_id);
     }
 
+    /// The ids of every device held.
+    pub fn ids(&self) -> Vec<String> {
+        self.attrs.iter().map(|e| e.key().clone()).collect()
+    }
+
     /// Every device as it is now, unchanged by later reports.
     pub fn snapshot(&self) -> DeviceSnapshot {
         self.snapshot

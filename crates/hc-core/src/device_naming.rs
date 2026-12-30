@@ -112,9 +112,19 @@ pub async fn backfill_missing_canonical_names(store: &StateStore) -> Result<usiz
         }
 
         let canonical_name = ensure_unique_canonical_name(&devices[idx], &devices);
-        devices[idx].canonical_name = Some(canonical_name);
-        store.upsert_device(&devices[idx]).await?;
-        updated += 1;
+        devices[idx].canonical_name = Some(canonical_name.clone());
+        // Set on the record as it stands now: these sweeps run while
+        // reports arrive, and writing back the copy listed above undid them.
+        let set = store
+            .update_device(&devices[idx].device_id, move |d| {
+                if d.canonical_name.is_none() {
+                    d.canonical_name = Some(canonical_name.clone());
+                }
+            })
+            .await?;
+        if set.is_some() {
+            updated += 1;
+        }
     }
 
     Ok(updated)
@@ -137,7 +147,7 @@ pub async fn migrate_area_names(store: &StateStore) -> Result<usize> {
     let devices = store.list_devices().await?;
     let mut updated = 0usize;
 
-    for mut device in devices {
+    for device in devices {
         let Some(area) = device.area.as_deref() else {
             continue;
         };
@@ -146,13 +156,20 @@ pub async fn migrate_area_names(store: &StateStore) -> Result<usize> {
             continue;
         }
 
-        device.area = if normalized.is_empty() {
-            None
-        } else {
-            Some(normalized)
-        };
-        store.upsert_device(&device).await?;
-        updated += 1;
+        let was = area.to_string();
+        let area = (!normalized.is_empty()).then_some(normalized);
+        let set = store
+            .update_device(&device.device_id, move |d| {
+                // Only if it still holds what was read: someone may have
+                // moved it since.
+                if d.area.as_deref() == Some(was.as_str()) {
+                    d.area.clone_from(&area);
+                }
+            })
+            .await?;
+        if set.is_some() {
+            updated += 1;
+        }
     }
 
     Ok(updated)

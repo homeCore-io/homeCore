@@ -276,6 +276,18 @@ pub fn remove_mode(path: &Path, id: &str) -> Result<()> {
     write_modes(path, &modes)
 }
 
+/// Take the mode out of the modes file if it is listed there. Whether it was.
+pub fn remove_mode_if_listed(path: &Path, id: &str) -> Result<bool> {
+    let mut modes = read_modes_file(path)?;
+    let before = modes.len();
+    modes.retain(|m| m.id != id);
+    if modes.len() == before {
+        return Ok(false);
+    }
+    write_modes(path, &modes)?;
+    Ok(true)
+}
+
 // ── Solar helpers ──────────────────────────────────────────────────────────
 
 /// Whether a solar mode is currently active based on local clock.
@@ -384,6 +396,19 @@ pub struct ModeManager {
     answers: CoreAnswers,
     /// Where what modes.toml's load leaves out is reported.
     alerts: Option<crate::alerts::AlertsHandle>,
+}
+
+/// The longest the mode loop sleeps before it looks at the clock again.
+const LOOK_AGAIN: Duration = Duration::from_secs(60);
+
+/// How often every mode is worked out again from the sun with no transition
+/// due: the daily refresh of "today" times, and anything missed.
+const RECONCILE_EVERY: Duration = Duration::from_secs(3600);
+
+/// How long to sleep towards a transition `until` away: no more than a
+/// minute, so a clock that steps is noticed within one.
+fn nap(until: Duration) -> Duration {
+    until.min(LOOK_AGAIN)
 }
 
 impl ModeManager {
@@ -500,14 +525,30 @@ impl ModeManager {
             self.modes_path.display()
         );
 
+        let mut reconciled = tokio::time::Instant::now();
         loop {
             let (sleep_dur, next_transition) = self.compute_sleep(&modes);
 
             tokio::select! {
                 // ── Solar transition ──────────────────────────────────────
-                _ = tokio::time::sleep(sleep_dur) => {
-                    if let Some((_, ref mode_id, new_on)) = next_transition {
-                        self.flip_mode(mode_id, new_on, &modes).await;
+                // The wait is worked out from the wall clock and slept on
+                // one that never steps. Slept in one piece, hours long, a
+                // clock put right meanwhile (a board with no clock of its
+                // own that started three hours behind, a machine paused)
+                // left the mode that much late; a clock put back flipped
+                // it early, and the reconcile below flipped it back. So
+                // the clock is looked at again every minute, and a mode
+                // flips only once the clock says its time has come.
+                _ = tokio::time::sleep(nap(sleep_dur)) => {
+                    let due = next_transition
+                        .as_ref()
+                        .is_some_and(|(at, _, _)| hc_time::now_local() >= *at);
+                    if !due && reconciled.elapsed() < RECONCILE_EVERY {
+                        continue;
+                    }
+                    reconciled = tokio::time::Instant::now();
+                    if let (true, Some((_, ref mode_id, new_on))) = (due, &next_transition) {
+                        self.flip_mode(mode_id, *new_on, &modes).await;
                     }
                     // Reconcile every mode against the current solar position.
                     // Handles the simultaneous-edge case (e.g. sunset =
@@ -717,6 +758,12 @@ impl ModeManager {
             });
         }
 
+        // Nothing changed, nothing to say. Every sun mode is written again at
+        // each sunrise, sunset and start; announcing those made a rule on
+        // "the night mode changed" (no attribute named) run again each time.
+        if changed.is_empty() {
+            return Ok(());
+        }
         let _ = self.pub_bus.publish(Event::DeviceStateChanged {
             timestamp: chrono::Utc::now(),
             device_id: mode.id.clone(),
@@ -944,6 +991,22 @@ mod tests {
 
     fn naive_time(h: u32, m: u32) -> chrono::NaiveTime {
         chrono::NaiveTime::from_hms_opt(h, m, 0).unwrap()
+    }
+
+    /// The wait for a sun time was slept in one piece, worked out from the
+    /// wall clock and slept on one that never steps: hours long, so a clock
+    /// put right meanwhile (a board started three hours behind) left the
+    /// mode that much late. The clock is looked at again within a minute.
+    #[test]
+    fn the_wait_for_a_sun_time_looks_at_the_clock_every_minute() {
+        assert_eq!(nap(Duration::from_secs(8 * 3600)), Duration::from_secs(60));
+        assert_eq!(nap(Duration::from_secs(60)), Duration::from_secs(60));
+        // The last stretch is slept exactly, so the mode flips on time.
+        assert_eq!(
+            nap(Duration::from_millis(12_345)),
+            Duration::from_millis(12_345)
+        );
+        assert_eq!(nap(Duration::ZERO), Duration::ZERO);
     }
 
     #[test]
@@ -1196,6 +1259,75 @@ mod tests {
             .expect("a manual mode turns on");
         let guest = state.get_device("core.mode_guest").await.unwrap().unwrap();
         assert_eq!(guest.attributes.get("on"), Some(&json!(true)));
+    }
+
+    /// The loop itself, on a clock that is run forward: waking from its
+    /// minute's sleep with no sun time come, it changes nothing (it used to
+    /// flip the mode whenever its sleep ended, whatever the clock said), and
+    /// once an hour it works every mode out again and puts right one that is
+    /// wrong.
+    #[tokio::test(start_paused = true)]
+    async fn the_mode_loop_leaves_modes_alone_between_sun_times_and_puts_them_right_each_hour() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateStore::open(
+            dir.path().join("state.redb").to_str().unwrap(),
+            dir.path().join("history.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let manager = ModeManager::new(
+            EventBus::new(64),
+            EventBus::new(64),
+            state.clone(),
+            LocationConfig::default(),
+            dir.path().join("modes.toml"),
+            0,
+        );
+        let running = tokio::spawn(manager.start());
+        let night_is = |state: StateStore| async move {
+            let d = state.get_device(MODE_NIGHT_ID).await.unwrap()?;
+            d.attributes.get("on").and_then(|v| v.as_bool())
+        };
+        // Real time for the store's writes, a millisecond of the test's
+        // clock a turn: far from the loop's minute.
+        let settle = || async {
+            std::thread::sleep(Duration::from_millis(2));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        let mut right = None;
+        for _ in 0..2500 {
+            right = night_is(state.clone()).await;
+            if right.is_some() {
+                break;
+            }
+            settle().await;
+        }
+        let right = right.expect("the loop gives the night mode its state at start");
+
+        // Someone (a write gone wrong, a missed wake) leaves it wrong.
+        let mut d = state.get_device(MODE_NIGHT_ID).await.unwrap().unwrap();
+        d.attributes.insert("on".into(), json!(!right));
+        state.upsert_device(&d).await.unwrap();
+
+        // Thirty wakes later nothing has been touched: no sun time has come
+        // by the real clock, and the hour is not up. (Only a sunrise or
+        // sunset in the very milliseconds this test runs would say otherwise.)
+        tokio::time::sleep(Duration::from_secs(30 * 60)).await;
+        settle().await;
+        assert_eq!(night_is(state.clone()).await, Some(!right));
+
+        // Past the hour it is worked out again.
+        tokio::time::sleep(Duration::from_secs(31 * 60)).await;
+        let mut now = None;
+        for _ in 0..2500 {
+            now = night_is(state.clone()).await;
+            if now == Some(right) {
+                break;
+            }
+            settle().await;
+        }
+        assert_eq!(now, Some(right), "put right at the hourly look");
+        running.abort();
     }
 
     #[test]

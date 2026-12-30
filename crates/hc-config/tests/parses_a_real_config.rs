@@ -159,3 +159,16 @@ fn a_location_with_only_a_temperature_unit_loads() {
     assert_eq!(c.location.latitude, d.location.latitude);
     assert_eq!(c.location.longitude, d.location.longitude);
 }
+
+/// `[auth] trusted_proxies` is off unless asked for: a file that says nothing
+/// reads no `X-Forwarded-For` from anyone.
+#[test]
+fn trusted_proxies_are_empty_unless_listed() {
+    let c: AppConfig = toml::from_str(include_str!("homecore.full.toml")).expect("parses");
+    assert!(c.auth.trusted_proxies.is_empty());
+
+    let c: AppConfig =
+        toml::from_str("[auth]\ntrusted_proxies = [\"127.0.0.1\", \"172.18.0.0/16\"]\n")
+            .expect("parses");
+    assert_eq!(c.auth.trusted_proxies, ["127.0.0.1", "172.18.0.0/16"]);
+}

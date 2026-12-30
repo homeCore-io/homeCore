@@ -25,13 +25,15 @@ fn paths(dir: &Path) -> BackupPaths {
     std::fs::create_dir_all(dir.join("rules")).unwrap();
     BackupPaths {
         state_db_path: dir.join("state.redb"),
+        state_db: None,
         history_db_path: dir.join("history.db"),
-        with_history: false,
+        with_history: true,
         config_path: dir.join("config/homecore.toml"),
         config_dir: dir.join("config"),
         rules_dir: dir.join("rules"),
         plugin_configs: Vec::new(),
         plugins_store: None,
+        profiles_dir: None,
         calendars_dir: None,
         kept: None,
     }
@@ -43,9 +45,20 @@ async fn a_large_uploaded_restore_stays_out_of_memory() {
     const SIZE_MIB: usize = 80;
     let src = tempfile::tempdir().unwrap();
     let src_paths = paths(src.path());
+    // The state database is a real one, and small: a restore opens the one
+    // it is given before putting it in place. The history is the large file.
+    {
+        let db = redb::Database::create(&src_paths.state_db_path).unwrap();
+        let w = db.begin_write().unwrap();
+        w.open_table(redb::TableDefinition::<&str, &str>::new("mark"))
+            .unwrap()
+            .insert("mark", "here")
+            .unwrap();
+        w.commit().unwrap();
+    }
     {
         // Noise, so the archive is as large as the file.
-        let mut f = std::fs::File::create(&src_paths.state_db_path).unwrap();
+        let mut f = std::fs::File::create(&src_paths.history_db_path).unwrap();
         let mut chunk = vec![0u8; MIB];
         let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
         for _ in 0..SIZE_MIB {

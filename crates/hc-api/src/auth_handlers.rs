@@ -68,6 +68,11 @@ async fn revoke_all_sessions(s: &AppState, user_id: Uuid) -> usize {
     revoked
 }
 
+/// Held from counting the admins to the change that count allowed. Two
+/// admins demoting (or removing) each other at the same moment each saw the
+/// other still an admin, and the house was left with none.
+static ADMINS_COUNTED: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Whether the house would still have an admin if `id` became `role` (or, with
 /// `None`, were removed). Someone has to be able to manage people, plugins and
 /// keys; an install with no admin can only be recovered from the command line.
@@ -493,6 +498,48 @@ async fn refresh_record_for(s: &AppState, token: &str) -> Option<RefreshTokenRec
         .then_some(rec)
 }
 
+/// Change some fields of one user, on the record as it is at that moment,
+/// and return it as written. `Err` is the answer to give: 404 when there is
+/// no such user, 500 when the store failed.
+///
+/// Every handler here used to read the user, do its checks (some hash a
+/// password, which takes a while) and write the whole record back. Two such
+/// changes to one person at once, say a role taken away while their PIN or
+/// password was being set, ended with the later write putting the other's
+/// fields back as they had been: the role returned, and with the old
+/// `token_version` so did the sessions the change had ended.
+async fn change_user(
+    s: &AppState,
+    id: Uuid,
+    change: impl FnOnce(&mut User) + Send + 'static,
+) -> Result<User, Box<axum::response::Response>> {
+    match s.store.update_user_with(id, change).await {
+        Ok(Some(user)) => Ok(user),
+        Ok(None) => Err(Box::new(
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "user not found" })),
+            )
+                .into_response(),
+        )),
+        Err(e) => {
+            tracing::warn!(
+                user_id = %id,
+                error = %e,
+                "Could not save a change to user {id} in the store: {e}. Nothing was changed \
+                 and the request got 500; check the data directory's disk"
+            );
+            Err(Box::new(
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": e.to_string() })),
+                )
+                    .into_response(),
+            ))
+        }
+    }
+}
+
 /// `POST /api/v1/auth/sessions/end-all` — sign out everywhere, this one
 /// included: every refresh token goes, and every access token issued before
 /// now stops working at once.
@@ -514,30 +561,8 @@ pub async fn end_all_sessions(
         )
             .into_response();
     }
-    let mut user = match s.store.get_user_by_id(uid).await {
-        Ok(Some(u)) => u,
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "error": "no such person" })),
-            )
-                .into_response()
-        }
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e.to_string() })),
-            )
-                .into_response()
-        }
-    };
-    user.token_version += 1;
-    if let Err(e) = s.store.update_user(&user).await {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response();
+    if let Err(no) = change_user(&s, uid, |u| u.token_version += 1).await {
+        return *no;
     }
     let revoked = revoke_all_sessions(&s, uid).await;
     let mut e = audit::entry_from_claims(&claims, "auth.signed_out_everywhere")
@@ -950,7 +975,7 @@ pub async fn change_password(
         }
     };
 
-    let mut user = match s.store.get_user_by_id(uid).await {
+    let user = match s.store.get_user_by_id(uid).await {
         Ok(Some(u)) => u,
         Ok(None) => {
             return (
@@ -1002,14 +1027,17 @@ pub async fn change_password(
         }
     };
 
-    user.password_hash = new_hash;
     // Invalidates every access token issued before this moment, including the
     // one that authenticated this very request — the caller must sign in again.
     // That is the point: "change my password" is worthless as a response to a
     // stolen session if the stolen session survives it.
-    user.token_version += 1;
-    match s.store.update_user(&user).await {
-        Ok(_) => {
+    let changed = change_user(&s, uid, move |u| {
+        u.password_hash = new_hash;
+        u.token_version += 1;
+    })
+    .await;
+    match changed {
+        Ok(user) => {
             let revoked = revoke_all_sessions(&s, uid).await;
             // user.created, user.deleted and user.role_changed were all audited;
             // a password change was the one account change that left no trace.
@@ -1023,11 +1051,7 @@ pub async fn change_password(
             audit::emit(&s, e).await;
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(no) => *no,
     }
 }
 
@@ -1165,6 +1189,7 @@ pub async fn delete_user(
     }
     // The caller is usually an admin who stays one, but a whitelisted local
     // admin or an admin key is not a person, and could remove the last.
+    let _admins = ADMINS_COUNTED.lock().await;
     match keeps_an_admin(&s, id, None).await {
         Ok(true) => {}
         Ok(false) => {
@@ -1219,7 +1244,7 @@ pub async fn set_user_role(
         )
             .into_response();
     }
-    let mut user = match s.store.get_user_by_id(id).await {
+    let user = match s.store.get_user_by_id(id).await {
         Ok(Some(u)) => u,
         Ok(None) => {
             return (
@@ -1240,6 +1265,7 @@ pub async fn set_user_role(
     if old_role == body.role {
         return (StatusCode::OK, Json(json!(UserInfo::from(&user)))).into_response();
     }
+    let _admins = ADMINS_COUNTED.lock().await;
     if old_role == hc_auth::Role::Admin {
         match keeps_an_admin(&s, id, Some(body.role)).await {
             Ok(true) => {}
@@ -1259,13 +1285,17 @@ pub async fn set_user_role(
             }
         }
     }
-    user.role = body.role;
     // A token carries the scopes of the role it was minted under, so a new
     // role only applies once the old tokens stop working: end every session,
     // exactly as a password reset does. They sign in again under the new role.
-    user.token_version += 1;
-    match s.store.update_user(&user).await {
-        Ok(_) => {
+    let new_role = body.role;
+    let changed = change_user(&s, id, move |u| {
+        u.role = new_role;
+        u.token_version += 1;
+    })
+    .await;
+    match changed {
+        Ok(user) => {
             let sessions = revoke_all_sessions(&s, id).await;
             let keys = bring_keys_within(&s, id, Some(user.role)).await;
             let mut e = audit::entry_from_claims(&claims, "user.role_changed")
@@ -1279,11 +1309,7 @@ pub async fn set_user_role(
             audit::emit(&s, e).await;
             (StatusCode::OK, Json(json!(UserInfo::from(&user)))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(no) => *no,
     }
 }
 
@@ -1333,8 +1359,9 @@ pub async fn set_user_password(
             .into_response();
     }
 
-    let mut user = match s.store.get_user_by_id(id).await {
-        Ok(Some(u)) => u,
+    // Asked first, so that a wrong id is not a password hashed for nothing.
+    match s.store.get_user_by_id(id).await {
+        Ok(Some(_)) => {}
         Ok(None) => {
             return (
                 StatusCode::NOT_FOUND,
@@ -1349,7 +1376,7 @@ pub async fn set_user_password(
             )
                 .into_response()
         }
-    };
+    }
 
     let new_pass = body.new_password.clone();
     let new_hash = match tokio::task::spawn_blocking(move || hash_password(&new_pass)).await {
@@ -1370,12 +1397,15 @@ pub async fn set_user_password(
         }
     };
 
-    user.password_hash = new_hash;
     // An admin reset is the compromised-account path, so it must terminate the
     // target's live sessions rather than just change what they'd type next time.
-    user.token_version += 1;
-    match s.store.update_user(&user).await {
-        Ok(_) => {
+    let changed = change_user(&s, id, move |u| {
+        u.password_hash = new_hash;
+        u.token_version += 1;
+    })
+    .await;
+    match changed {
+        Ok(user) => {
             let revoked = revoke_all_sessions(&s, id).await;
             // Records who reset whose, never the password. `self` distinguishes
             // an admin resetting their own account from an admin reaching into
@@ -1391,11 +1421,7 @@ pub async fn set_user_password(
             audit::emit(&s, e).await;
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(no) => *no,
     }
 }
 
@@ -1711,6 +1737,70 @@ mod people_tests {
             .as_array()
             .unwrap()
             .contains(&json!("automations:write")));
+    }
+
+    /// A new role, a new password and "sign out everywhere" each wrote back
+    /// the whole user record as read a moment before, so one of them undid
+    /// what another had just changed. Each now changes only its own fields:
+    /// a PIN set in between stays, and every change's session cut-off counts.
+    #[tokio::test]
+    async fn changes_to_one_person_do_not_undo_each_other() {
+        let h = house(&[("ada", Role::Admin), ("bo", Role::User)]).await;
+        let admin = h.token(&h.people[0]);
+        let id = h.people[1].id;
+        h.store
+            .update_user_with(id, |u| u.pin_hash = Some("a-pin".into()))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (st, body) = call(
+            &h.app,
+            "PATCH",
+            &format!("/auth/users/{id}/role"),
+            &admin,
+            json!({"role": "read_only"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let (st, body) = call(
+            &h.app,
+            "PATCH",
+            &format!("/auth/users/{id}/password"),
+            &admin,
+            json!({"new_password": "a new long password"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NO_CONTENT, "{body}");
+        let bo = h.store.get_user_by_id(id).await.unwrap().unwrap();
+        let (st, _) = call(
+            &h.app,
+            "POST",
+            "/auth/sessions/end-all",
+            &h.token(&bo),
+            json!({}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+
+        let bo = h.store.get_user_by_id(id).await.unwrap().unwrap();
+        assert_eq!(bo.role, Role::ReadOnly);
+        assert_eq!(bo.token_version, 3);
+        assert_eq!(bo.pin_hash.as_deref(), Some("a-pin"));
+        assert_ne!(bo.password_hash, h.people[1].password_hash);
+
+        // Someone who is not there is told so, and no record is made.
+        let nobody = Uuid::new_v4();
+        let (st, _) = call(
+            &h.app,
+            "PATCH",
+            &format!("/auth/users/{nobody}/role"),
+            &admin,
+            json!({"role": "read_only"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert!(h.store.get_user_by_id(nobody).await.unwrap().is_none());
     }
 
     #[tokio::test]

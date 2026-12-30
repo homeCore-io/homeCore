@@ -306,7 +306,7 @@ impl Router {
         // Retrieve previous connection state from graveyard
         let saved = self.graveyard.retrieve(&client_id);
         let clean_session = connection.clean;
-        let previous_session = saved.as_ref().is_some_and(|s| s.session_state.is_some());
+        let mut previous_session = saved.as_ref().is_some_and(|s| s.session_state.is_some());
         // for qos2 pending pubrels
         let mut pending_acks = VecDeque::new();
 
@@ -317,6 +317,37 @@ impl Router {
                 connection.events = saved.metrics;
                 saved.session_state
             });
+
+            // homeCore: a saved session is kept under its client id alone,
+            // and came back with its subscriptions to whoever next connected
+            // with that id: another login (a plugin using a device's client
+            // id) was sent topics it may not subscribe to, without ever
+            // asking for them. Each saved filter is checked for the login
+            // connecting now; if any is refused the session is dropped and
+            // this one starts new, as with a clean session.
+            let saved_state = saved_state.filter(|session| {
+                let Some(auth) = &self.config.authorizer else {
+                    return true;
+                };
+                let refused = session.subscriptions.iter().find(|filter| {
+                    !(auth.0)(
+                        connection.username.as_deref(),
+                        &client_id,
+                        filter.as_str(),
+                        crate::Access::Subscribe,
+                    )
+                });
+                if let Some(filter) = refused {
+                    warn!(
+                        filter,
+                        "Saved session of client {client_id:?} dropped: this login may not subscribe to {filter:?}, which the session holds. It starts a new session and must subscribe again"
+                    );
+                }
+                refused.is_none()
+            });
+            if saved_state.is_none() {
+                previous_session = false;
+            }
 
             // if session's state is present, restore that session
             // otherwise, just start new one

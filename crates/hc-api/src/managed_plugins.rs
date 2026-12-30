@@ -95,21 +95,75 @@ struct ManagedDoc {
 /// File-backed store; all mutations persist immediately.
 pub struct ManagedPluginStore {
     path: PathBuf,
+    /// Set when the file on disk is unusable and still in place: nothing is
+    /// written over it.
+    blocked: Option<String>,
     doc: RwLock<ManagedDoc>,
 }
 
 impl ManagedPluginStore {
-    /// Load `<config_plugins_dir>/managed.toml`. A missing or unparseable file
-    /// yields an empty store (logged by the caller if it matters).
+    /// Load `<config_plugins_dir>/managed.toml`. No file is a house with
+    /// nothing installed yet: an empty store.
+    ///
+    /// A file that is there but cannot be read or understood is something
+    /// else, and used to be treated the same: every installed plugin was
+    /// silently gone at that start, and the next install, rename or switch
+    /// wrote the near-empty list over the old one. Now it is said, at error
+    /// level, and the file is moved aside (`managed.toml.unreadable-<time>`)
+    /// so nothing written afterwards can destroy it. If it cannot even be
+    /// moved, nothing is written at all until someone looks.
     pub fn load(config_plugins_dir: PathBuf) -> Self {
         let path = config_plugins_dir.join("managed.toml");
-        let doc = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| toml::from_str::<ManagedDoc>(&s).ok())
-            .unwrap_or_default();
+        let mut blocked = None;
+        let doc = match std::fs::read_to_string(&path) {
+            Ok(text) => match toml::from_str::<ManagedDoc>(&text) {
+                Ok(doc) => doc,
+                Err(e) => {
+                    blocked = Self::set_aside(&path, &format!("it is not valid: {e}"));
+                    ManagedDoc::default()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ManagedDoc::default(),
+            Err(e) => {
+                blocked = Self::set_aside(&path, &format!("it could not be read: {e}"));
+                ManagedDoc::default()
+            }
+        };
         Self {
             path,
             doc: RwLock::new(doc),
+            blocked,
+        }
+    }
+
+    /// Move an unusable list aside and say so. Returns why nothing may be
+    /// written, when the move itself failed.
+    fn set_aside(path: &std::path::Path, why: &str) -> Option<String> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let aside = path.with_file_name(format!("managed.toml.unreadable-{stamp}"));
+        match std::fs::rename(path, &aside) {
+            Ok(()) => {
+                tracing::error!(
+                    file = %path.display(), kept = %aside.display(),
+                    "The list of installed plugins ({}) can't be used: {why}. homeCore starts with no installed plugins, so none of them run. The file is kept as {}: repair it and move it back, or restore a backup, then restart homeCore",
+                    path.display(), aside.display()
+                );
+                None
+            }
+            Err(e) => {
+                tracing::error!(
+                    file = %path.display(), error = %e,
+                    "The list of installed plugins ({}) can't be used: {why}. It couldn't be moved aside either ({e}), so homeCore starts with no installed plugins and will not save any change to them, to leave the file as it is. Repair or remove the file, then restart homeCore",
+                    path.display()
+                );
+                Some(format!(
+                    "{} can't be used ({why}) and couldn't be moved aside ({e}); repair or remove it and restart homeCore",
+                    path.display()
+                ))
+            }
         }
     }
 
@@ -236,8 +290,13 @@ impl ManagedPluginStore {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        if let Some(why) = &self.blocked {
+            return Err(std::io::Error::other(why.clone()));
+        }
         let s = toml::to_string_pretty(&*doc).map_err(std::io::Error::other)?;
-        std::fs::write(&self.path, s)
+        // Whole or not at all: a plain write truncates first, and a full
+        // disk or a kill at that moment left an empty list.
+        crate::config_writer::write_atomic(&self.path, s.as_bytes())
     }
 }
 
@@ -264,6 +323,40 @@ fn version_from_install_path(id: &str, binary: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A list that is there but damaged read as "nothing installed", and the
+    /// next change saved that over it.
+    #[test]
+    fn a_damaged_list_is_kept_aside_not_written_over() {
+        let dir = tmp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("managed.toml");
+        std::fs::write(&file, "[[plugins]]\nid = \"plugin.hue\"\nvers").unwrap();
+
+        let store = ManagedPluginStore::load(dir.clone());
+        assert!(store.records().is_empty());
+        let kept: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("managed.toml.unreadable-"))
+            .collect();
+        assert_eq!(kept.len(), 1, "the damaged list was not kept");
+        let text = std::fs::read_to_string(dir.join(&kept[0])).unwrap();
+        assert!(text.contains("plugin.hue"));
+
+        // A later install writes a new list and leaves the kept one alone.
+        store
+            .install(ManagedRecord {
+                id: "plugin.wled".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(std::fs::read_to_string(dir.join(&kept[0]))
+            .unwrap()
+            .contains("plugin.hue"));
+        assert_eq!(ManagedPluginStore::load(dir).records().len(), 1);
+    }
 
     #[test]
     fn a_stopped_plugin_still_has_its_installed_version() {

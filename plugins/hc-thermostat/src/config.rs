@@ -894,10 +894,18 @@ fn read_doc(path: &str) -> Result<toml_edit::DocumentMut> {
 }
 
 fn write_doc(path: &str, doc: &toml_edit::DocumentMut) -> Result<()> {
-    let tmp = format!("{path}.partial");
-    std::fs::write(&tmp, doc.to_string()).with_context(|| format!("writing {tmp}"))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("replacing {path}"))?;
-    Ok(())
+    plugin_sdk_rs::config_file::write(std::path::Path::new(path), doc.to_string().as_bytes())
+        .with_context(|| format!("writing {path}"))
+}
+
+/// Held by each edit below from reading the file to writing it back.
+///
+/// homeCore writes this file too (a save in the plugin's settings, its log
+/// level). Each side read it and wrote it whole with nothing between them, so
+/// a setpoint saved while homeCore saved put homeCore's change back to what
+/// it was, or the other way round. Both now take the same lock.
+fn lock_file(path: &str) -> plugin_sdk_rs::config_file::ConfigLock {
+    plugin_sdk_rs::config_file::lock(std::path::Path::new(path))
 }
 
 fn thermostats_mut(doc: &mut toml_edit::DocumentMut) -> Result<&mut toml_edit::ArrayOfTables> {
@@ -914,6 +922,7 @@ fn thermostats_mut(doc: &mut toml_edit::DocumentMut) -> Result<&mut toml_edit::A
 
 /// Add a `[[thermostat]]` at the end of the file's list.
 pub fn append_entry(path: &str, entry: &ThermostatEntry) -> Result<()> {
+    let _held = lock_file(path);
     let mut doc = read_doc(path)?;
     let one: toml_edit::DocumentMut = toml::to_string(entry)?.parse()?;
     let table = one.as_table().clone();
@@ -923,6 +932,7 @@ pub fn append_entry(path: &str, entry: &ThermostatEntry) -> Result<()> {
 
 /// Remove the `[[thermostat]]` with this id. Returns whether one was there.
 pub fn remove_entry(path: &str, id: &str) -> Result<bool> {
+    let _held = lock_file(path);
     let mut doc = read_doc(path)?;
     let list = thermostats_mut(&mut doc)?;
     let before = list.len();
@@ -941,6 +951,7 @@ pub fn set_entry_setpoint(path: &str, index: usize, id: Option<&str>, celsius: f
     if setpoint_problem(celsius).is_some() {
         return Err(anyhow!("{celsius} °C is not a target a thermostat takes"));
     }
+    let _held = lock_file(path);
     let mut doc = read_doc(path)?;
     let list = thermostats_mut(&mut doc)?;
     let t = list
@@ -1234,6 +1245,49 @@ setpoint = 20.0
         assert!(!remove_entry(path, "a").unwrap());
         let l = Config::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(l.config.thermostats[0].id, "b");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A setpoint saved while homeCore saved the plugin's settings: each read
+    /// the file and wrote it whole, so whichever wrote last undid the other.
+    /// Here "homeCore" holds the lock it takes across its own read and
+    /// write; the setpoint waits for it, and both changes are in the file.
+    #[test]
+    fn a_setpoint_saved_while_homecore_saves_keeps_both_changes() {
+        let dir = std::env::temp_dir().join(format!("hc-thermo-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("c.toml");
+        let path = file.to_str().unwrap().to_string();
+        std::fs::write(
+            &path,
+            "[logging]\nlevel = \"info\"\n\n[[thermostat]]\nid = \"a\"\nname = \"A\"\nsetpoint = 18.0\n",
+        )
+        .unwrap();
+
+        // homeCore holds the lock: the lock file exists, made by it alone.
+        let lock = plugin_sdk_rs::config_file::lock_path(&file);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock)
+            .unwrap();
+        let core_read = std::fs::read_to_string(&path).unwrap();
+        let plugin = {
+            let path = path.clone();
+            std::thread::spawn(move || set_entry_setpoint(&path, 0, Some("a"), 21.0).unwrap())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!plugin.is_finished(), "the setpoint did not wait");
+        std::fs::write(&path, core_read.replace("info", "debug")).unwrap();
+        std::fs::remove_file(&lock).unwrap();
+        plugin.join().unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("level = \"debug\""),
+            "homeCore's change: {text}"
+        );
+        assert!(text.contains("setpoint = 21.0"), "the setpoint: {text}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

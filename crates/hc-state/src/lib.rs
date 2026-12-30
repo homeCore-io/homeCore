@@ -29,6 +29,7 @@ pub mod room_lights_store;
 pub mod rotation_store;
 pub mod rule_store;
 pub mod schema_store;
+pub mod state_snapshot;
 pub mod user_store;
 
 use alert_rule_store::AlertRuleStore;
@@ -85,6 +86,8 @@ pub struct StateStore {
     plugin_runtimes: Arc<PluginRuntimeStore>,
     room_lights: Arc<RoomLightsStore>,
     rotations: Arc<RotationStore>,
+    /// The database itself, for a backup to copy.
+    state_db: state_snapshot::StateDb,
     /// Where changes to the house's catalogue are announced. See [`on_change`].
     ///
     /// [`on_change`]: StateStore::on_change
@@ -161,6 +164,7 @@ impl StateStore {
             plugin_runtimes,
             room_lights,
             rotations,
+            state_db,
         ) = tokio::task::spawn_blocking(move || {
             // Ensure parent directories exist before opening databases.
             if let Some(parent) = std::path::Path::new(&state_path).parent() {
@@ -215,6 +219,7 @@ impl StateStore {
                 plugin_runtimes,
                 room_lights,
                 rotations,
+                state_snapshot::StateDb::new(db, &state_path),
             ))
         })
         .await??;
@@ -240,8 +245,15 @@ impl StateStore {
             plugin_runtimes: Arc::new(plugin_runtimes),
             room_lights: Arc::new(room_lights),
             rotations: Arc::new(rotations),
+            state_db,
             changes: Arc::new(OnceLock::new()),
         })
+    }
+
+    /// The state database, for a backup to copy while homeCore runs. See
+    /// [`state_snapshot`].
+    pub fn state_db(&self) -> state_snapshot::StateDb {
+        self.state_db.clone()
     }
 
     // --- Plugin-learned state (D8 split, leg 2) ---
@@ -579,6 +591,71 @@ impl StateStore {
             DeviceWrite::StateOnly => {}
         }
         Ok(())
+    }
+
+    /// [`upsert_device`](Self::upsert_device) for a device the caller read
+    /// and is writing back (a state report, an availability): written only
+    /// if it is still there. `false`, and nothing written or announced, when
+    /// someone removed it meanwhile; written whole, it came back as a new
+    /// device, listed again though it had just been removed.
+    pub async fn upsert_known_device(&self, state: &DeviceState) -> Result<bool> {
+        if self.devices.upsert_state_only(state) {
+            return Ok(true);
+        }
+        let store = Arc::clone(&self.devices);
+        let s = state.clone();
+        let Some(kind) = tokio::task::spawn_blocking(move || store.upsert_existing(&s)).await??
+        else {
+            return Ok(false);
+        };
+        if kind == DeviceWrite::MetadataChanged {
+            self.announce(|| Event::DeviceMetadataChanged {
+                timestamp: chrono::Utc::now(),
+                device: Box::new(state.clone()),
+            });
+        }
+        Ok(true)
+    }
+
+    /// Write what a known device reports, keeping its name, room and other
+    /// metadata as they stand now; a device not there yet is written whole.
+    /// In memory, like a state report: nothing is waited on. See
+    /// [`DeviceStore::write_state`].
+    pub async fn write_device_state(&self, state: &DeviceState) -> Result<()> {
+        if self.devices.write_state(state) {
+            return Ok(());
+        }
+        self.upsert_device(state).await
+    }
+
+    /// Change a device as it stands now and write it: for a person's edit to
+    /// a device (its name, room, icon…) or anything else that changes part of
+    /// a record. Returns the device as written, `None` if there is none.
+    ///
+    /// Use this, not `get_device` then `upsert_device`, wherever anything is
+    /// awaited between the two: that wrote the whole record back as it was
+    /// read and undid a state report made in between. `change` may be run
+    /// twice, so it must set values rather than toggle them. See
+    /// [`DeviceStore::update`].
+    pub async fn update_device(
+        &self,
+        device_id: &str,
+        change: impl Fn(&mut DeviceState) + Send + 'static,
+    ) -> Result<Option<DeviceState>> {
+        let store = Arc::clone(&self.devices);
+        let id = device_id.to_string();
+        let Some((kind, state)) =
+            tokio::task::spawn_blocking(move || store.update(&id, &change)).await??
+        else {
+            return Ok(None);
+        };
+        if kind == DeviceWrite::MetadataChanged {
+            self.announce(|| Event::DeviceMetadataChanged {
+                timestamp: chrono::Utc::now(),
+                device: Box::new(state.clone()),
+            });
+        }
+        Ok(Some(state))
     }
 
     /// A report that changed nothing but when the device was last heard and
@@ -1038,6 +1115,18 @@ impl StateStore {
         tokio::task::spawn_blocking(move || store.update_user(&u)).await?
     }
 
+    /// Change some of a user's fields on the record as it is now, in one
+    /// step (see [`user_store::UserStore::update_user_with`]): what else was
+    /// changed since the caller last read the user is kept. Returns the
+    /// record as written, `None` if there is no such user.
+    pub async fn update_user_with<F>(&self, id: Uuid, change: F) -> Result<Option<User>>
+    where
+        F: FnOnce(&mut User) + Send + 'static,
+    {
+        let store = Arc::clone(&self.users);
+        tokio::task::spawn_blocking(move || store.update_user_with(id, change)).await?
+    }
+
     pub async fn delete_user(&self, id: Uuid) -> Result<bool> {
         let store = Arc::clone(&self.users);
         tokio::task::spawn_blocking(move || store.delete_user(id)).await?
@@ -1200,6 +1289,26 @@ mod change_tests {
         assert!(store.delete_device("lamp").await.unwrap());
         assert!(!store.delete_device("lamp").await.unwrap());
         assert_eq!(names(&seen), ["removed"], "only what was there is removed");
+    }
+
+    /// An edit made through `update_device` is announced as any metadata
+    /// change is, and only when it changed something.
+    #[tokio::test]
+    async fn a_change_to_a_device_is_announced_once_and_only_when_it_changed_something() {
+        let (_dir, store, seen) = store_with_sink().await;
+        store
+            .upsert_device(&DeviceState::new("lamp", "Lamp", "plugin.test"))
+            .await
+            .unwrap();
+        names(&seen);
+
+        let room = |d: &mut DeviceState| d.area_override = Some("den".into());
+        let written = store.update_device("lamp", room).await.unwrap().unwrap();
+        assert_eq!(written.area_override.as_deref(), Some("den"));
+        assert_eq!(names(&seen), ["metadata"]);
+        store.update_device("lamp", room).await.unwrap().unwrap();
+        assert!(names(&seen).is_empty(), "nothing changed");
+        assert!(store.update_device("ghost", room).await.unwrap().is_none());
     }
 
     #[tokio::test]

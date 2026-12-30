@@ -32,5 +32,7 @@ rrule        = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
+# `test-util` for a paused clock: the mode loop's hour is tested in no time.
+tokio = { workspace = true, features = ["test-util"] }
 mockito = "1"
 tempfile = "3"

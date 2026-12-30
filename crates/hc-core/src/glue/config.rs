@@ -366,6 +366,21 @@ pub async fn load_glue_config(
                     dev.attributes.insert((*key).to_string(), v.clone());
                 }
             }
+            // And what a person gave it in the app, which no entry holds.
+            // The device was built again from nothing, so its room, its
+            // own name and icon and its security choice were gone at every
+            // start, and a changed canonical name went back to the default
+            // (automations naming it stopped finding it).
+            dev.canonical_name = old.canonical_name.clone();
+            dev.name_override = old.name_override.clone();
+            dev.area = old.area.clone();
+            dev.area_override = old.area_override.clone();
+            dev.ui_hint = old.ui_hint.clone();
+            dev.status_icon = old.status_icon.clone();
+            dev.security = old.security;
+            dev.attributes_changed_at = old.attributes_changed_at.clone();
+            dev.last_change = old.last_change.clone();
+            dev.last_seen = old.last_seen;
         }
 
         let is_override = matches!(mode, SeedMode::Override);
@@ -404,6 +419,8 @@ fn runtime_keys_for(glue_type: &str) -> &'static [&'static str] {
         "timer" => &[
             "state",
             "duration_secs",
+            "default_secs",
+            "label",
             "remaining_secs",
             "started_at",
             "repeat",
@@ -418,5 +435,59 @@ fn runtime_keys_for(glue_type: &str) -> &'static [&'static str] {
         "threshold" => &["above", "source_value"],
         "schedule" => &["active"],
         _ => &[],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "Reapply this entry" keeps the live state, and also what a person
+    /// gave the helper in the app.
+    #[tokio::test]
+    async fn reapplying_an_entry_keeps_what_a_person_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            dir.path().join("s.redb").to_str().unwrap(),
+            dir.path().join("h.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let file = dir.path().join("glue.toml");
+        std::fs::write(
+            &file,
+            r#"
+[[glue]]
+type = "counter"
+id = "core.counter_visits"
+name = "Visits"
+override_from_config = true
+step = 2
+"#,
+        )
+        .unwrap();
+        load_glue_config(&file, &store).await.unwrap();
+        let mut d = store
+            .get_device("core.counter_visits")
+            .await
+            .unwrap()
+            .expect("created");
+        d.attributes.insert("count".into(), json!(7));
+        d.area_override = Some("hall".into());
+        d.name_override = Some("Front door visits".into());
+        d.canonical_name = Some("front_visits".into());
+        store.upsert_device(&d).await.unwrap();
+
+        load_glue_config(&file, &store).await.unwrap();
+        let d = store
+            .get_device("core.counter_visits")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.attributes["count"], json!(7), "live state");
+        assert_eq!(d.attributes["step"], json!(2), "the entry's settings");
+        assert_eq!(d.area_override.as_deref(), Some("hall"));
+        assert_eq!(d.name_override.as_deref(), Some("Front door visits"));
+        assert_eq!(d.canonical_name.as_deref(), Some("front_visits"));
     }
 }

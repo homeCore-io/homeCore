@@ -351,34 +351,47 @@ fn visit_action(action: &mut Action, f: &mut Visit<'_>) -> Result<()> {
 /// are resolved.
 pub fn device_commands(rule: &Rule) -> Vec<(&str, &serde_json::Value)> {
     let mut out = Vec::new();
-    for step in &rule.actions {
-        collect_commands(&step.action, &mut out);
+    for action in all_actions(rule) {
+        match action {
+            Action::SetDeviceState {
+                device_id, state, ..
+            } => out.push((device_id.as_str(), state)),
+            Action::SetDeviceStatePerMode {
+                device_id,
+                modes,
+                default_state,
+            } => {
+                for entry in modes {
+                    out.push((device_id.as_str(), &entry.state));
+                }
+                if let Some(state) = default_state {
+                    out.push((device_id.as_str(), state));
+                }
+            }
+            _ => {}
+        }
     }
     out
 }
 
-fn collect_commands<'a>(action: &'a Action, out: &mut Vec<(&'a str, &'a serde_json::Value)>) {
-    let all = |actions: &'a [Action], out: &mut Vec<(&'a str, &'a serde_json::Value)>| {
+/// Every action in a rule, the ones inside other actions included, each
+/// before what it holds.
+pub fn all_actions(rule: &Rule) -> Vec<&Action> {
+    let mut out = Vec::new();
+    for step in &rule.actions {
+        collect_actions(&step.action, &mut out);
+    }
+    out
+}
+
+fn collect_actions<'a>(action: &'a Action, out: &mut Vec<&'a Action>) {
+    out.push(action);
+    let all = |actions: &'a [Action], out: &mut Vec<&'a Action>| {
         for a in actions {
-            collect_commands(a, out);
+            collect_actions(a, out);
         }
     };
     match action {
-        Action::SetDeviceState {
-            device_id, state, ..
-        } => out.push((device_id, state)),
-        Action::SetDeviceStatePerMode {
-            device_id,
-            modes,
-            default_state,
-        } => {
-            for entry in modes {
-                out.push((device_id, &entry.state));
-            }
-            if let Some(state) = default_state {
-                out.push((device_id, state));
-            }
-        }
         Action::Parallel { actions }
         | Action::RepeatUntil { actions, .. }
         | Action::RepeatWhile { actions, .. }
@@ -449,6 +462,99 @@ pub async fn compile_rule_for_store(store: &StateStore, rule: &Rule) -> Result<R
 pub async fn compile_rules_for_store(store: &StateStore, rules: Vec<Rule>) -> Result<Vec<Rule>> {
     let devices = store.list_devices().await?;
     Ok(compile_rules(rules, &devices))
+}
+
+/// Compile again the rules held off with an error, now that the devices
+/// have changed, and put those that now compile into `live`. Returns the
+/// names of the rules that run again.
+///
+/// A rule naming a device homeCore did not know (or a name two devices
+/// shared) was held off when it was compiled, at start or when its file was
+/// loaded, and nothing looked at it again: when the device registered a
+/// moment later, or was renamed so the name was one device's, the rule stayed
+/// off until homeCore restarted or its file was saved. Rules brought to a
+/// new house came up all off, though every device arrived within seconds.
+pub async fn recompile_held(
+    store: &StateStore,
+    source: &crate::RuleSet,
+    live: &crate::RuleSet,
+) -> Result<Vec<String>> {
+    let held: Vec<uuid::Uuid> = live
+        .read()
+        .await
+        .iter()
+        .filter(|r| r.error.is_some())
+        .map(|r| r.id)
+        .collect();
+    if held.is_empty() {
+        return Ok(Vec::new());
+    }
+    // As written: the live copy of a held rule is off, whatever its file says.
+    let written: Vec<Rule> = source
+        .read()
+        .await
+        .iter()
+        .filter(|r| held.contains(&r.id))
+        .cloned()
+        .collect();
+    let devices = store.list_devices().await?;
+    let compiled: Vec<Rule> = written
+        .iter()
+        .filter_map(|r| compile_rule(r, &devices).ok())
+        .collect();
+    if compiled.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut back = Vec::new();
+    let mut live = live.write().await;
+    for rule in compiled {
+        // Only one still held: a reload since may have replaced it.
+        if let Some(slot) = live
+            .iter_mut()
+            .find(|r| r.id == rule.id && r.error.is_some())
+        {
+            back.push(rule.name.clone());
+            *slot = rule;
+        }
+    }
+    Ok(back)
+}
+
+/// Run [`recompile_held`] whenever `wake` is notified (a device was added,
+/// or one's name or other details changed), a moment later so a plugin
+/// registering a houseful of devices costs one pass. `on_reload` is told
+/// the rules as they then run, as after a rule file's reload.
+pub fn spawn_recompile_held(
+    wake: std::sync::Arc<tokio::sync::Notify>,
+    store: StateStore,
+    source: std::sync::Arc<crate::RuleSet>,
+    live: std::sync::Arc<crate::RuleSet>,
+    on_reload: Option<crate::rule_loader::RulesReloadCallback>,
+) {
+    tokio::spawn(async move {
+        loop {
+            wake.notified().await;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            match recompile_held(&store, &source, &live).await {
+                Ok(back) if back.is_empty() => {}
+                Ok(back) => {
+                    if let Some(cb) = &on_reload {
+                        cb(&live.read().await);
+                    }
+                    tracing::info!(
+                        count = back.len(),
+                        rules = ?back,
+                        "{} automations that were held off for naming a device homeCore did not know run again, now that the device is there: {}",
+                        back.len(),
+                        back.join(", ")
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "Could not look again at the automations held off for an unknown device: {e}. They stay off; the next device added or renamed tries again")
+                }
+            }
+        }
+    });
 }
 
 pub fn reference_points_to_device(
@@ -750,6 +856,59 @@ mod tests {
             let err = rule.error.expect("the reason is reported");
             assert!(err.contains("'Gone' did not match"), "{err}");
         }
+    }
+
+    /// A rule naming a device homeCore did not know yet was held off for
+    /// good: nothing compiled it again when the device registered.
+    #[tokio::test]
+    async fn a_rule_held_off_for_an_unknown_device_runs_once_the_device_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = hc_state::StateStore::open(
+            dir.path().join("s.redb").to_str().unwrap(),
+            dir.path().join("h.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let waiting = sample_rule("test.lamp");
+        let mut ghost = sample_rule("test.ghost");
+        ghost.name = "Ghost".into();
+        let written = vec![waiting.clone(), ghost.clone()];
+        let source = crate::RuleSet::new(written.clone());
+        let live = crate::RuleSet::new(
+            super::compile_rules_for_store(&store, written)
+                .await
+                .unwrap(),
+        );
+        assert!(live
+            .read()
+            .await
+            .iter()
+            .all(|r| !r.enabled && r.error.is_some()));
+        // Nothing new: nothing changes.
+        assert!(super::recompile_held(&store, &source, &live)
+            .await
+            .unwrap()
+            .is_empty());
+
+        store
+            .upsert_device(&DeviceState::new("test.lamp", "Lamp", "plugin.test"))
+            .await
+            .unwrap();
+        let edits = live.edits();
+        let back = super::recompile_held(&store, &source, &live).await.unwrap();
+        assert_eq!(back, std::slice::from_ref(&waiting.name));
+        let now = live.read().await.clone();
+        assert!(now[0].enabled && now[0].error.is_none());
+        assert!(
+            !now[1].enabled && now[1].error.is_some(),
+            "the other still waits"
+        );
+        assert_ne!(live.edits(), edits, "the engine sees the change");
+        // And once more changes nothing.
+        assert!(super::recompile_held(&store, &source, &live)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

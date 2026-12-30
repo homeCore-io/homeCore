@@ -4,8 +4,8 @@
 //! Two ways, with the same behaviour as a plugin the SDK runs:
 //!
 //! - **The service drives its own session** ([`Session::attach`]): it owns
-//!   the rumqttc client and event loop, and passes every event to
-//!   [`Session::observe`].
+//!   the rumqttc client and event loop, and after every poll calls
+//!   [`Session::after_poll`] with the event and the event loop.
 //! - **The SDK drives the session, the service handles the messages**
 //!   ([`PluginClient::start_mqtt`](crate::PluginClient::start_mqtt)): the SDK
 //!   polls, reconnects and keeps the protocol, and hands each event on.
@@ -49,11 +49,14 @@ pub struct Session {
     publisher: DevicePublisher,
     notices: PluginNotices,
     manifest: Mutex<Option<(String, Value)>>,
+    /// What a failed connection left unsent, for the next one. Fed by
+    /// [`Session::after_poll`] only.
+    unsent: Mutex<crate::unsent::Unsent>,
 }
 
 impl Session {
-    /// Use homeCore's protocol on the service's own session. Pass every
-    /// event of its event loop to [`observe`](Self::observe).
+    /// Use homeCore's protocol on the service's own session. After every
+    /// poll of its event loop, call [`after_poll`](Self::after_poll).
     ///
     /// Set `TCP_NODELAY` on that event loop
     /// (`rumqttc::NetworkOptions::set_tcp_nodelay`): without it, messages
@@ -78,6 +81,7 @@ impl Session {
             },
             notices,
             manifest: Mutex::new(None),
+            unsent: Mutex::new(Default::default()),
         }
     }
 
@@ -86,6 +90,7 @@ impl Session {
             publisher,
             notices,
             manifest: Mutex::new(None),
+            unsent: Mutex::new(Default::default()),
         }
     }
 
@@ -158,8 +163,60 @@ impl Session {
         );
     }
 
-    /// Follow one event of the session's event loop. `pending` is the event
-    /// loop's `pending` queue as the event left it.
+    /// Follow one poll of the session's event loop: call it after every
+    /// `eventloop.poll().await`, with what the poll returned, before doing
+    /// anything else with the event.
+    ///
+    /// This is [`observe`](Self::observe) plus the re-send: the publishes a
+    /// failed connection took with it (sent and not acknowledged, or still
+    /// queued) are held and sent again, oldest first, once the broker has
+    /// accepted the next connection. `observe` cannot do that, since it is
+    /// given the event loop's queue only to read: a service that drove its
+    /// own loop lost a device's state or a command's result at every
+    /// network hiccup, where a plugin the SDK runs did not.
+    ///
+    /// After a failed poll, returns how long to wait before polling again
+    /// (longer after a refused login); a service that polls again at once
+    /// reconnects in a tight loop.
+    ///
+    /// ```no_run
+    /// # async fn run(session: plugin_sdk_rs::Session, mut eventloop: rumqttc::EventLoop) {
+    /// loop {
+    ///     let event = eventloop.poll().await;
+    ///     let wait = session.after_poll(&event, &mut eventloop);
+    ///     // ... the service's own handling of `event` ...
+    ///     if let Some(wait) = wait {
+    ///         tokio::time::sleep(wait).await;
+    ///     }
+    /// }
+    /// # }
+    /// ```
+    pub fn after_poll(
+        &self,
+        event: &Result<Event, ConnectionError>,
+        eventloop: &mut rumqttc::EventLoop,
+    ) -> Option<Duration> {
+        self.unsent
+            .lock()
+            .unwrap()
+            .after_poll(self.plugin_id(), event, eventloop);
+        self.observe(event, &eventloop.pending)
+    }
+
+    /// How many messages are held for a connection that is not there, and
+    /// so are lost if the service stops now.
+    pub(crate) fn stranded(&self) -> usize {
+        self.unsent.lock().unwrap().stranded()
+    }
+
+    /// Follow one event of the session's event loop, without the re-send.
+    /// `pending` is the event loop's `pending` queue as the event left it.
+    ///
+    /// **Call [`after_poll`](Self::after_poll) instead**, which does this
+    /// and also sends again what a failed connection left unsent. This one
+    /// can only read the queue, so with it those messages are lost when the
+    /// connection fails. It stays for services written against it; never
+    /// call both for the same event.
     ///
     /// After a failed poll, returns how long to wait before polling again
     /// (longer after a refused login); a service that polls again at once
@@ -203,7 +260,13 @@ impl Session {
 
     /// Mark this session's devices and the plugin offline, then disconnect.
     /// Keep polling the event loop until it reports the DISCONNECT sent.
+    ///
+    /// Messages a failed connection left unsent go out first when the
+    /// session is connected (with [`after_poll`](Self::after_poll)): rumqttc
+    /// sends them ahead of the goodbye. With no connection there is nobody
+    /// to send them to; how many are given up is logged.
     pub async fn goodbye(&self) {
+        self.say_stranded("is stopping");
         stopping::goodbye(
             self.publisher.client.clone(),
             self.plugin_id().to_string(),
@@ -211,6 +274,22 @@ impl Session {
             None,
         )
         .await;
+    }
+}
+
+impl Session {
+    /// Say how many held messages a stop with no connection gives up. They
+    /// used to go without a word.
+    fn say_stranded(&self, why: &str) {
+        let stranded = self.stranded();
+        if stranded > 0 {
+            warn!(
+                plugin_id = %self.plugin_id(),
+                abandoned = stranded,
+                "Plugin {} {why} while not connected to the broker, with {stranded} messages its last connection failed with still waiting to be sent again. They are given up: homeCore does not get them, and the plugin reports its devices' state afresh when it next starts",
+                self.plugin_id()
+            );
+        }
     }
 }
 
@@ -225,7 +304,7 @@ pub fn command_of(publish: &rumqttc::Publish) -> Option<(String, Value)> {
         crate::not_a_device_topic(&publish.topic);
         return None;
     };
-    if t.kind != "cmd" {
+    if t.kind != "cmd" || replayed_command(publish) {
         return None;
     }
     match serde_json::from_slice(&publish.payload) {
@@ -240,6 +319,26 @@ pub fn command_of(publish: &rumqttc::Publish) -> Option<(String, Value)> {
             None
         }
     }
+}
+
+/// Whether a message on a command topic is one the broker kept and sent
+/// again because this plugin subscribed, at start or after a reconnect. Says
+/// so with a warning.
+///
+/// A command is for now: homeCore never keeps one. But a rule's MQTT step, or
+/// any other client, can publish one retained, and it was then run again at
+/// every reconnect and every start of the plugin: a garage door that toggled
+/// each time. The broker marks only that replay as retained, never a command
+/// as it is sent, so nothing live is dropped.
+pub(crate) fn replayed_command(publish: &rumqttc::Publish) -> bool {
+    if publish.retain {
+        warn!(
+            topic = %publish.topic,
+            "Not running the command on {}: it is a retained message, kept by the broker and sent again because this plugin subscribed, not a command sent now. Whoever published it retained should clear the topic (an empty retained message) and send commands unretained",
+            publish.topic
+        );
+    }
+    publish.retain
 }
 
 /// A session the SDK drives: see
@@ -265,6 +364,8 @@ impl MqttDriver {
         let task = tokio::spawn(async move {
             loop {
                 let event = eventloop.poll().await;
+                // First: it also sends again what a failed connection left.
+                let wait = s.after_poll(&event, &mut eventloop);
                 match &event {
                     Ok(Event::Incoming(Packet::ConnAck(_))) => {
                         online.send_replace(true);
@@ -274,7 +375,6 @@ impl MqttDriver {
                     }
                     _ => {}
                 }
-                let wait = s.observe(&event, &eventloop.pending);
                 let disconnecting = matches!(event, Ok(Event::Outgoing(Outgoing::Disconnect)));
                 on_event(event);
                 if disconnecting {
@@ -323,6 +423,16 @@ impl MqttDriver {
             if finished.is_ok() {
                 return;
             }
+            // It used to end here without a word.
+            let waiting = self.session.unsent.lock().unwrap().waiting();
+            warn!(
+                plugin_id = %self.session.plugin_id(),
+                unsent = waiting,
+                "Plugin {} could not finish marking its devices offline and disconnecting within 1.8 s of being asked to stop; ending its session anyway. Devices not yet marked keep their last availability, and {waiting} messages held from a failed connection were not sent again",
+                self.session.plugin_id()
+            );
+        } else {
+            self.session.say_stranded("was asked to stop");
         }
         self.task.abort();
         let _ = (&mut self.task).await;
@@ -462,6 +572,49 @@ mod tests {
         );
     }
 
+    /// A service that polls its own event loop called `observe`, which is
+    /// given the loop's queue only to read: the publishes a failed
+    /// connection took with it were emptied by rumqttc on the next connect
+    /// and never reached homeCore. `after_poll` takes them out when the poll
+    /// fails and puts them back once the broker has accepted the connection.
+    #[tokio::test]
+    async fn a_service_driving_its_own_loop_gets_its_unsent_messages_sent_again() {
+        let (session, _rx) = captured("plugin.example");
+        let mut opts = rumqttc::MqttOptions::new("plugin.example", "127.0.0.1", 1);
+        opts.set_clean_session(true);
+        let mut eventloop = rumqttc::EventLoop::new(opts, 8);
+        let mut state =
+            rumqttc::Publish::new("homecore/devices/example/tv/state", QoS::AtLeastOnce, "{}");
+        state.retain = true;
+        state.pkid = 4;
+        eventloop.pending.push_back(Request::Publish(state));
+
+        let failed = Err(ConnectionError::MqttState(
+            rumqttc::StateError::AwaitPingResp,
+        ));
+        assert_eq!(
+            session.after_poll(&failed, &mut eventloop),
+            Some(Duration::from_secs(2)),
+            "it still says how long to wait"
+        );
+        assert!(eventloop.pending.is_empty(), "taken out of rumqttc's reach");
+        assert_eq!(session.stranded(), 1);
+
+        // rumqttc empties `pending` as the new session starts; then:
+        let connack = Ok(Event::Incoming(Packet::ConnAck(ConnAck {
+            session_present: false,
+            code: ConnectReturnCode::Success,
+        })));
+        assert_eq!(session.after_poll(&connack, &mut eventloop), None);
+        assert!(
+            matches!(eventloop.pending.front(), Some(Request::Publish(p))
+                if p.topic == "homecore/devices/example/tv/state" && p.pkid == 0),
+            "{:?}",
+            eventloop.pending
+        );
+        assert_eq!(session.stranded(), 0, "connected: sent before any goodbye");
+    }
+
     #[test]
     fn a_command_is_read_from_its_topic() {
         let publish = |topic: &str, payload: &[u8]| {
@@ -491,5 +644,22 @@ mod tests {
             command_of(&publish("homecore/devices/roku.tv/cmd", br#"{"on":true}"#)),
             None
         );
+    }
+
+    /// A command published retained (by a rule's MQTT step, say) came back
+    /// from the broker at every subscribe, so it ran again each time the
+    /// plugin reconnected or started.
+    #[test]
+    fn a_retained_command_replayed_at_subscribe_is_not_run() {
+        let mut publish = rumqttc::Publish::new(
+            "homecore/devices/garage/door/cmd",
+            QoS::AtLeastOnce,
+            br#"{"action":"toggle"}"#.to_vec(),
+        );
+        assert!(!replayed_command(&publish));
+        assert!(command_of(&publish).is_some(), "sent now: run");
+        publish.retain = true;
+        assert!(replayed_command(&publish));
+        assert_eq!(command_of(&publish), None, "kept and sent again: not run");
     }
 }

@@ -427,6 +427,7 @@ pub(crate) mod tests {
                     alert_id: "a1".into(),
                     device_id: "light.kitchen".into(),
                     alert: None,
+                    reason: None,
                 },
             ),
             ("GET /automations", AUTOMATIONS, rule_removed()),

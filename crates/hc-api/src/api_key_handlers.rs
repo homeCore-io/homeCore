@@ -509,6 +509,31 @@ pub async fn rotate_api_key(
     if !is_admin && !is_self {
         return err(StatusCode::FORBIDDEN, "not authorised to rotate this key");
     }
+    // Rotating hands the caller the key's new secret, so it is a way to hold
+    // whatever the key holds. A person rotating their own key gains nothing;
+    // anyone else (an API key, or a caller with `api_keys:admin` rotating
+    // someone else's key) may only rotate a key that holds no more than they
+    // do. Without this, a key narrowed to `api_keys:admin` could rotate an
+    // admin's full key and read its token from the answer.
+    let own_as_person = actor.is_user() && is_self;
+    if !actor.is_local_admin() && !own_as_person {
+        let beyond: Vec<&String> = rec
+            .scopes
+            .iter()
+            .filter(|sc| !claims.scopes.contains(sc))
+            .collect();
+        if !beyond.is_empty() {
+            tracing::warn!(
+                key = %rec.label, key_id = %id, caller = %claims.sub,
+                "{} asked to rotate API key {:?}, which holds {} permissions the caller does not; refused with 403. Its owner or an admin signed in as a person can rotate it",
+                claims.sub, rec.label, beyond.len()
+            );
+            return err(
+                StatusCode::FORBIDDEN,
+                "this key holds permissions you don't; its owner or an admin has to rotate it",
+            );
+        }
+    }
     // A revoked key stays revoked. Rotating it would hand its owner a working
     // key that an admin took away; they can make a new one instead.
     if rec.is_revoked() {
@@ -741,6 +766,37 @@ mod expiry_tests {
         let (st, _) = call(&app, "PATCH", &path, &admin, patch).await;
         assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
         let (st, _) = call(&app, "PATCH", &path, &admin, json!({"expires_in_days": 7})).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    /// Rotating a key answers with its new secret. A key narrowed to
+    /// `api_keys:admin` rotated an admin's full key and held everything.
+    #[tokio::test]
+    async fn rotating_a_key_never_hands_over_more_than_the_caller_holds() {
+        let (app, admin) = app_and_admin().await;
+        let full =
+            json!({"label": "full", "scopes": ["api_keys:admin", "devices:read", "devices:write"]});
+        let (st, full) = call(&app, "POST", "/auth/api-keys", &admin, full).await;
+        assert_eq!(st, StatusCode::CREATED);
+        let narrow = json!({"label": "narrow", "scopes": ["api_keys:admin"]});
+        let (st, narrow) = call(&app, "POST", "/auth/api-keys", &admin, narrow).await;
+        assert_eq!(st, StatusCode::CREATED);
+        let narrow_token = narrow["token"].as_str().unwrap();
+
+        let stronger = format!("/auth/api-keys/{}/rotate", full["id"].as_str().unwrap());
+        let (st, body) = call(&app, "POST", &stronger, narrow_token, json!(null)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.get("token").is_none());
+        // The stronger key's secret is unchanged.
+        let old = full["token"].as_str().unwrap();
+        let (st, _) = call(&app, "GET", "/auth/api-keys", old, json!(null)).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Its owner, signed in, still rotates it; and the narrow key rotates itself.
+        let (st, _) = call(&app, "POST", &stronger, &admin, json!(null)).await;
+        assert_eq!(st, StatusCode::OK);
+        let own = format!("/auth/api-keys/{}/rotate", narrow["id"].as_str().unwrap());
+        let (st, _) = call(&app, "POST", &own, narrow_token, json!(null)).await;
         assert_eq!(st, StatusCode::OK);
     }
 }

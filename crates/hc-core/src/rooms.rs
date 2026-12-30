@@ -398,18 +398,38 @@ pub async fn rename(
 
 /// Move every device pointing at `from` (by any of its slugs) onto `slug`.
 async fn repoint(store: &StateStore, from: &Area, slug: &str) -> Result<()> {
-    for mut device in store.list_devices().await? {
-        let (in_area, in_override) = points_at(&device, from);
+    set_room_fields(store, from, Some(slug)).await
+}
+
+/// Point every device in `room` (by either of its room fields) at `slug`, or
+/// at no room.
+///
+/// Each device is changed as it stands in the store at that moment. This used
+/// to list the devices, then write each copy back whole: with a few hundred
+/// devices the last copies were seconds old by the time they were written, and
+/// a state report made meanwhile was undone, so renaming a room could show a
+/// lamp in it on again after it had gone off.
+async fn set_room_fields(store: &StateStore, room: &Area, slug: Option<&str>) -> Result<()> {
+    for device in store.list_devices_shared() {
+        let (in_area, in_override) = points_at(&device, room);
         if !in_area && !in_override {
             continue;
         }
-        if in_area {
-            device.area = Some(slug.to_string());
-        }
-        if in_override {
-            device.area_override = Some(slug.to_string());
-        }
-        store.upsert_device(&device).await?;
+        let room = room.clone();
+        let slug = slug.map(str::to_string);
+        // Decided again on the record being changed: it may have left the
+        // room since the list was read.
+        store
+            .update_device(&device.device_id, move |device| {
+                let (in_area, in_override) = points_at(device, &room);
+                if in_area {
+                    device.area = slug.clone();
+                }
+                if in_override {
+                    device.area_override = slug.clone();
+                }
+            })
+            .await?;
     }
     Ok(())
 }
@@ -422,19 +442,7 @@ async fn repoint(store: &StateStore, from: &Area, slug: &str) -> Result<()> {
 pub async fn delete(store: &StateStore, bus: Option<&EventBus>, id: Uuid) -> Result<(), RoomError> {
     let _held = ROOMS.lock().await;
     let room = store.get_area(id).await?.ok_or(RoomError::NotFound)?;
-    for mut device in store.list_devices().await? {
-        let (in_area, in_override) = points_at(&device, &room);
-        if !in_area && !in_override {
-            continue;
-        }
-        if in_area {
-            device.area = None;
-        }
-        if in_override {
-            device.area_override = None;
-        }
-        store.upsert_device(&device).await?;
-    }
+    set_room_fields(store, &room, None).await?;
     store.delete_area(id).await?;
     if let Some(bus) = bus {
         let _ = bus.publish(Event::RoomRemoved {
@@ -503,24 +511,34 @@ pub async fn set_devices(
     let room = store.get_area(id).await?.ok_or(RoomError::NotFound)?;
     let wanted: HashSet<&str> = device_ids.iter().map(String::as_str).collect();
 
-    for mut device in store.list_devices().await? {
-        let in_room = device
+    let in_room = |device: &DeviceState, room: &Area| {
+        device
             .effective_area()
             .map(slug)
-            .is_some_and(|s| room.answers_to(&s));
+            .is_some_and(|s| room.answers_to(&s))
+    };
+    for device in store.list_devices_shared() {
         let want = wanted.contains(device.device_id.as_str());
-        if want && !in_room {
-            device.area_override = Some(room.slug.clone());
-        } else if !want && in_room {
-            let (in_area, _) = points_at(&device, &room);
-            device.area_override = None;
-            if in_area {
-                device.area = None;
-            }
-        } else {
+        if want == in_room(&device, &room) {
             continue;
         }
-        store.upsert_device(&device).await?;
+        let room = room.clone();
+        // Changed as the device stands in the store, not as it was listed: a
+        // copy written back whole undid a state report made meanwhile.
+        store
+            .update_device(&device.device_id, move |device| {
+                let is_in = in_room(device, &room);
+                if want && !is_in {
+                    device.area_override = Some(room.slug.clone());
+                } else if !want && is_in {
+                    let (in_area, _) = points_at(device, &room);
+                    device.area_override = None;
+                    if in_area {
+                        device.area = None;
+                    }
+                }
+            })
+            .await?;
     }
     Ok(announce(store, bus, id).await?)
 }
