@@ -68,6 +68,36 @@ pub struct PluginManifest {
     /// plugin may open these and no others under `/dev`.
     #[serde(default)]
     pub devices: Vec<String>,
+    /// Files and folders it keeps beside its settings that are caches: what
+    /// it fetches or makes again (`.weather-files`). No backup carries them.
+    #[serde(default)]
+    pub cache: Vec<String>,
+}
+
+/// Refuse a package whose `cache` names anything but files or folders right
+/// beside its settings: one plain name each, never its settings file.
+pub fn check_cache(id: &str, cache: &[String]) -> Result<()> {
+    if cache.len() > MAX_ASKS {
+        bail!(
+            "plugin.toml: `cache` names {} files; at most {MAX_ASKS}",
+            cache.len()
+        );
+    }
+    let plain = |n: &str| {
+        !n.is_empty()
+            && n != "."
+            && n != ".."
+            && n.len() <= 255
+            && !n.contains(['/', '\\', '\0'])
+            && !n.ends_with(".toml")
+    };
+    if let Some(bad) = cache.iter().find(|n| !plain(n)) {
+        bail!(
+            "plugin.toml: `cache` entry {bad:?} is not the name of a file or folder beside \
+             {id}'s settings: one name, no path, and not a settings file"
+        );
+    }
+    Ok(())
 }
 
 /// The most ports or devices one package may ask for: more is a mistake or
@@ -512,6 +542,7 @@ pub fn install_from_archive(
     }
     crate::topic_access::check_branches(&manifest.topics)?;
     check_asks(&manifest.listen, &manifest.devices)?;
+    check_cache(&manifest.id, &manifest.cache)?;
     if let Some(listed) = &origin.listed_asks {
         check_asks_listed(listed, &manifest.listen, &manifest.devices)?;
     }
@@ -638,7 +669,15 @@ pub fn install_from_archive(
             ports
         },
         devices: manifest.devices.clone(),
+        cache: manifest.cache.clone(),
     };
+    // Its logs folder is there from the start: a contained plugin cannot
+    // make folders outside the ones it is given.
+    if config_store.in_own_folder(&record.id) {
+        let logs = plugin_data_dir(&ctx.plugins_dir, &record.id).join("logs");
+        std::fs::create_dir_all(&logs)
+            .with_context(|| format!("making the plugin's logs folder {}", logs.display()))?;
+    }
 
     Ok(InstallOutcome { record, reinstall })
 }
@@ -970,6 +1009,46 @@ mod tests {
         }
         tar.into_inner().unwrap().finish().unwrap();
         archive
+    }
+
+    /// A package names the files beside its settings that are caches, and
+    /// its installed record keeps the list (no backup carries them). A name
+    /// that is a path, or a settings file, is refused.
+    #[test]
+    fn a_package_names_its_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(dir.path());
+        let manifest = |cache: &str| {
+            format!(
+                "id = \"plugin.shelly\"\nversion = \"0.1.0\"\nbinary = \"hc-demo\"\n\
+                 cache = {cache}\n"
+            )
+        };
+        let archive = archive_with(dir.path(), &manifest(r#"[".shelly-files", "tiles.db"]"#));
+        let got =
+            install_from_archive(&archive, &ctx, &InstallOrigin::local(), &admit_any).unwrap();
+        assert_eq!(got.record.cache, vec![".shelly-files", "tiles.db"]);
+        let none = archive_with(
+            dir.path(),
+            "id = \"plugin.shelly\"\nversion = \"0.1.1\"\nbinary = \"hc-demo\"\n",
+        );
+        let got = install_from_archive(&none, &ctx, &InstallOrigin::local(), &admit_any).unwrap();
+        assert!(got.record.cache.is_empty());
+        for bad in [
+            r#"["../x"]"#,
+            r#"["a/b"]"#,
+            r#"[""]"#,
+            r#"["."]"#,
+            r#"["plugin.shelly.toml"]"#,
+        ] {
+            let archive = archive_with(dir.path(), &manifest(bad));
+            let err =
+                match install_from_archive(&archive, &ctx, &InstallOrigin::local(), &admit_any) {
+                    Ok(_) => panic!("installed with cache = {bad}"),
+                    Err(e) => e.to_string(),
+                };
+            assert!(err.contains("`cache` entry"), "{bad}: {err}");
+        }
     }
 
     /// A manifest's id, version and binary become paths under the install
@@ -1610,6 +1689,8 @@ mod tests {
             !ctx.config_plugins_dir.exists(),
             "something was written to the shared settings folder"
         );
+        // Its logs folder is there before it first runs.
+        assert!(folder.join("data/logs").is_dir());
         // What it then keeps: its device list, files, logs.
         std::fs::write(
             folder.join("data/config/.published-device-ids.plugin.demo.json"),

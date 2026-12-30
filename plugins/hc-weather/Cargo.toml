@@ -15,6 +15,9 @@ name = "Weather"
 category = "Weather"
 # One per homeCore: one Weather plugin serves every place it is given.
 single_instance = true
+# What it keeps beside its settings that it fetches again: no backup carries
+# these.
+cache = [".weather-files"]
 
 [[bin]]
 name = "hc-weather"

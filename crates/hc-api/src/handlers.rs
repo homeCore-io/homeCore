@@ -6761,7 +6761,7 @@ pub async fn install_plugin(
                 .join("logs"),
             plugins_dir: ctx.plugins_dir.clone(),
         };
-        match crate::plugin_layout::migrate_plugin(&layout, &mp, &record.id) {
+        match crate::plugin_layout::migrate_plugin(&layout, &mp, &[], &record.id) {
             crate::plugin_layout::Outcome::Failed(why) => {
                 tracing::error!(
                     plugin_id = %record.id,
@@ -7500,6 +7500,23 @@ async fn restart_on_runtime(
 /// so the change holds from now.
 /// Log and audit a change of a plugin's containment, and show it on the
 /// plugin's record.
+/// The answer to a change of containment alone. `containment` is what is in
+/// force for the run that last started, so right after turning it on it is
+/// still null: `containment_pending` says that this is "not started again
+/// yet", not "not contained".
+fn contained_answer(
+    id: &str,
+    contained: bool,
+    containment: Option<crate::Containment>,
+) -> serde_json::Value {
+    json!({
+        "plugin_id": id,
+        "contained": contained,
+        "containment": containment,
+        "containment_pending": contained && containment.is_none(),
+    })
+}
+
 async fn note_contained_change(
     s: &AppState,
     claims: &hc_auth::Claims,
@@ -7739,11 +7756,11 @@ pub async fn patch_plugin(
             let rec = map.get(&id);
             return (
                 StatusCode::OK,
-                Json(json!({
-                    "plugin_id": id,
-                    "contained": rec.is_some_and(|r| r.contained),
-                    "containment": rec.and_then(|r| r.containment),
-                })),
+                Json(contained_answer(
+                    &id,
+                    rec.is_some_and(|r| r.contained),
+                    rec.and_then(|r| r.containment),
+                )),
             )
                 .into_response();
         }
@@ -14495,6 +14512,29 @@ mod containment_tests {
         )
         .await;
         assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    /// Right after containment is turned on the plugin has not started again,
+    /// so what is in force is not known: the answer says so, where a bare
+    /// `containment: null` read as "not contained".
+    #[test]
+    fn the_answer_to_turning_containment_on_says_when_it_is_pending() {
+        let pending = contained_answer("plugin.shelly", true, None);
+        assert_eq!(pending["contained"], true);
+        assert_eq!(pending["containment"], serde_json::Value::Null);
+        assert_eq!(pending["containment_pending"], true);
+        let in_force = contained_answer(
+            "plugin.shelly",
+            true,
+            Some(crate::Containment {
+                files: true,
+                listening: true,
+            }),
+        );
+        assert_eq!(in_force["containment_pending"], false);
+        assert_eq!(in_force["containment"]["files"], true);
+        let off = contained_answer("plugin.shelly", false, None);
+        assert_eq!(off["containment_pending"], false);
     }
 
     /// A plugin placed on a plugin runtime is contained by its runtime: the

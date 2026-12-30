@@ -20,9 +20,16 @@
 //!   name, `config/plugins/<id>.toml`, so an archive reads the same whichever
 //!   layout the house it came from had, and goes back to wherever the plugin
 //!   keeps its settings on the house it is restored to.
-//! - `plugin-data/<plugin_id>/…` — what an installed plugin keeps beside its
-//!   settings in its own folder (`plugins/<id>/data/config/`): its device
-//!   list and the files it saved. Not its program, logs or temporary files.
+//!   `config/plugins/containment.json` (which plugins run contained) too.
+//! - `plugin-data/<plugin_id>/…` — what an installed plugin keeps in its own
+//!   data folder (`plugins/<id>/data/`): its device list and the files it
+//!   saved, beside its settings or anywhere else there. Not its program, its
+//!   logs (`logs/`), its temporary files (`tmp/`) or what its package named
+//!   as a cache (`cache` in `plugin.toml`): it fetches those again.
+//! - `plugin-beside/<plugin_id>/…` — the same for a plugin with no folder of
+//!   its own, from beside its settings: one listed in homecore.toml by hand,
+//!   and one installed before plugins had folders and not moved yet. Only
+//!   the files that are that plugin's by name (`plugin_layout::files_beside`).
 //! - `plugins/<plugin_id>/config.toml` — the config of a plugin listed in
 //!   homecore.toml that still keeps it outside the central folder. Plugin
 //!   IDs are used as the archive key so a backup taken on host A can restore
@@ -657,8 +664,34 @@ fn build_zip_to<W: Write + Seek>(paths: &BackupPaths, out: W) -> anyhow::Result<
     // list missed every plugin installed since, every plugin placed on a
     // runtime, and `managed.toml` (which plugins are installed at all).
     if let Some(store) = &paths.plugins_store {
-        // Each installed plugin's settings, from its own folder, and what it
-        // keeps beside them.
+        use crate::plugin_layout::{caches, files_beside, Who};
+        // Which plugins are installed says whose files are whose, and what
+        // each keeps as a cache.
+        let records = crate::managed_plugins::read_records(store.dir()).unwrap_or_else(|e| {
+            warn!(
+                error = %e,
+                "The list of installed plugins can't be used for this backup: {e}. Plugins' \
+                 settings and their own folders are carried all the same, caches included; \
+                 files of plugins still in the shared folder are told apart by name alone"
+            );
+            Vec::new()
+        });
+        let who_is = |id: &str| -> (Who, Vec<String>) {
+            match records.iter().find(|r| r.id == id) {
+                Some(rec) => {
+                    let who = Who::of(rec);
+                    let skip = caches(&rec.cache, &who);
+                    (who, skip)
+                }
+                None => {
+                    let who = Who::by_hand(id, "");
+                    let skip = caches(&[], &who);
+                    (who, skip)
+                }
+            }
+        };
+        // Each installed plugin's settings, from its own folder, and all it
+        // keeps in its data folder but its logs, temporary files and caches.
         let mut own: Vec<String> = Vec::new();
         for (id, path) in store
             .all()
@@ -673,15 +706,94 @@ fn build_zip_to<W: Write + Seek>(paths: &BackupPaths, out: W) -> anyhow::Result<
                 &format!("{CENTRAL_PLUGINS}{id}.toml"),
                 opts,
             )?;
-            if let Some(dir) = path.parent() {
+            if let Some(data) = path.parent().and_then(Path::parent) {
+                let (_, skip) = who_is(&id);
                 let mut kept = Vec::new();
-                plugin_data_files(dir, Path::new(""), &id, &mut kept)?;
+                carried_under(
+                    data,
+                    Path::new(""),
+                    &|rel, name| !data_entry_ok(&id, &skip, rel, name),
+                    &mut kept,
+                )?;
                 kept.sort();
                 for (file, rel) in kept {
                     add_file_opt(&mut zip, &file, &format!("{PLUGIN_DATA}{id}/{rel}"), opts)?;
                 }
             }
             own.push(format!("{id}.toml"));
+        }
+        // Which plugins run contained, kept apart from the list.
+        add_file_opt(
+            &mut zip,
+            &store.dir().join(crate::managed_plugins::CONTAINMENT_FILE),
+            &format!(
+                "{CENTRAL_PLUGINS}{}",
+                crate::managed_plugins::CONTAINMENT_FILE
+            ),
+            opts,
+        )?;
+        // What a plugin that is not in a folder of its own keeps beside its
+        // settings, among other plugins' files: its device list, its files
+        // folders. One installed before plugins had folders and not moved
+        // yet (the backup before that move is this one), and one declared by
+        // hand, in the shared folder or wherever its config is.
+        let mut ids: Vec<String> = toml_files(store.dir())?
+            .into_iter()
+            .filter_map(|(_, name)| name.strip_suffix(".toml").map(str::to_string))
+            .chain(paths.plugin_configs.iter().map(|p| p.id.clone()))
+            .chain(records.iter().map(|r| r.id.clone()))
+            .filter(|id| id != "managed")
+            .collect();
+        ids.sort();
+        ids.dedup();
+        let everyone: Vec<(Who, Vec<String>)> = ids.iter().map(|id| who_is(id)).collect();
+        for (who, skip) in &everyone {
+            let id = who.id.as_str();
+            if store.in_own_folder(id) || !beside_id_ok(id) {
+                continue;
+            }
+            let dir = if store.shared_path_for(id).is_file() {
+                store.dir().to_path_buf()
+            } else {
+                match paths
+                    .plugin_configs
+                    .iter()
+                    .find(|p| p.id == id && p.path.is_file())
+                    .and_then(|p| p.path.parent())
+                {
+                    Some(dir) => dir.to_path_buf(),
+                    None => continue,
+                }
+            };
+            let others: Vec<Who> = everyone
+                .iter()
+                .filter(|(o, _)| o.id != id)
+                .map(|(o, _)| o.clone())
+                .collect();
+            let names = files_beside(&dir, who, &others)
+                .map_err(|e| anyhow::anyhow!("failed to list {}: {e}", dir.display()))?;
+            for name in names {
+                if skip.contains(&name) || !beside_name_ok(&name) {
+                    continue;
+                }
+                let path = dir.join(&name);
+                if path.is_dir() {
+                    let mut kept = Vec::new();
+                    carried_under(&path, Path::new(""), &|_, n| !data_name_ok(n), &mut kept)?;
+                    kept.sort();
+                    for (file, rel) in kept {
+                        let as_name = format!("{PLUGIN_BESIDE}{id}/{name}/{rel}");
+                        add_file_opt(&mut zip, &file, &as_name, opts)?;
+                    }
+                } else {
+                    add_file_opt(
+                        &mut zip,
+                        &path,
+                        &format!("{PLUGIN_BESIDE}{id}/{name}"),
+                        opts,
+                    )?;
+                }
+            }
         }
         for (path, name) in toml_files(store.dir())? {
             // One left behind by a plugin that has since moved to its own
@@ -742,9 +854,43 @@ const CONFIG_DIR_FILES: [&str; 3] = ["modes.toml", "mode_definitions.json", "glu
 const GROUPS_FILE: &str = "groups.json";
 /// Archive folder of the central plugin config folder's files.
 const CENTRAL_PLUGINS: &str = "config/plugins/";
-/// Archive folder of what installed plugins keep beside their settings:
-/// `plugin-data/<plugin_id>/<path under data/config>`.
+/// Archive folder of what installed plugins keep in their own folders:
+/// `plugin-data/<plugin_id>/<path under plugins/<plugin_id>/data>`.
 const PLUGIN_DATA: &str = "plugin-data/";
+/// Archive folder of what a plugin with no folder of its own keeps beside
+/// its settings: `plugin-beside/<plugin_id>/<name beside the settings>…`.
+const PLUGIN_BESIDE: &str = "plugin-beside/";
+
+/// Whether a plugin id can name a folder of the archive and of the house.
+fn beside_id_ok(id: &str) -> bool {
+    toml_name_ok(&format!("{id}.toml"))
+        && crate::plugin_config_store::slug(id) == id
+        && id != "managed"
+}
+
+/// Whether `name`, beside a plugin's settings in a folder it shares, is
+/// something a backup carries for it and a restore puts back: never a
+/// settings file (each is carried under its own plugin), the list of
+/// installed plugins or the containment choices.
+fn beside_name_ok(name: &str) -> bool {
+    data_name_ok(name)
+        && !name.ends_with(".toml")
+        && !name.starts_with("managed.toml")
+        && name != crate::managed_plugins::CONTAINMENT_FILE
+        && name != crate::plugin_layout::BACKED_UP
+}
+
+/// Whether the entry `name` in the folder `rel` of a plugin's data folder is
+/// carried: not its logs, its temporary files, the marker of a move, its
+/// settings file (carried under its own name) or what it named as a cache.
+fn data_entry_ok(id: &str, caches: &[String], rel: &Path, name: &str) -> bool {
+    let top = rel.as_os_str().is_empty();
+    let beside_settings = rel == Path::new(crate::plugin_config_store::CONFIG_DIR_NAME);
+    data_name_ok(name)
+        && !(top && (name == "tmp" || name == "logs" || name == crate::plugin_layout::MARKER))
+        && !(beside_settings && name == format!("{id}.toml"))
+        && !((top || beside_settings) && caches.iter().any(|c| c == name))
+}
 
 /// One name of a path a backup carries from a plugin's folder: nothing that
 /// could leave the folder on the way back.
@@ -756,14 +902,14 @@ fn data_name_ok(name: &str) -> bool {
         && !name.contains(['/', '\\', '\0'])
 }
 
-/// The files under a plugin's settings folder that a backup carries, as
-/// (path, name under the folder with `/`): everything but the settings file
-/// (carried under its own name), locks, and files being written. Links are
+/// The files under `dir` that a backup carries, as (path, name under the
+/// folder with `/`): everything but what `skip` (given the folder within
+/// `dir` and the name) leaves out, locks, and files being written. Links are
 /// not followed.
-fn plugin_data_files(
+fn carried_under(
     dir: &Path,
     rel: &Path,
-    id: &str,
+    skip: &dyn Fn(&Path, &str) -> bool,
     out: &mut Vec<(PathBuf, String)>,
 ) -> anyhow::Result<()> {
     let here = dir.join(rel);
@@ -774,9 +920,8 @@ fn plugin_data_files(
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        let top = rel.as_os_str().is_empty();
         if !data_name_ok(&name)
-            || (top && name == format!("{id}.toml"))
+            || skip(rel, &name)
             || name.ends_with(".lock")
             || name.ends_with(".takeover")
             || name.ends_with(".moving")
@@ -789,7 +934,7 @@ fn plugin_data_files(
             .map_err(|e| anyhow::anyhow!("failed to look at {}: {e}", entry.path().display()))?;
         let rel_here = rel.join(&name);
         if kind.is_dir() {
-            plugin_data_files(dir, &rel_here, id, out)?;
+            carried_under(dir, &rel_here, skip, out)?;
         } else if kind.is_file() {
             let as_name = rel_here
                 .components()
@@ -1477,6 +1622,9 @@ fn destination(paths: &BackupPaths, name: &Path) -> Option<PathBuf> {
         _ if name_str.starts_with(CENTRAL_PLUGINS) => {
             let file = name_str.strip_prefix(CENTRAL_PLUGINS)?;
             let store = paths.plugins_store.as_ref()?;
+            if file == crate::managed_plugins::CONTAINMENT_FILE {
+                return Some(store.dir().join(file));
+            }
             if !toml_name_ok(file) {
                 return None;
             }
@@ -1489,19 +1637,49 @@ fn destination(paths: &BackupPaths, name: &Path) -> Option<PathBuf> {
                 _ => Some(store.dir().join(file)),
             }
         }
-        // What an installed plugin kept beside its settings goes back into
-        // its own folder. Every name is checked: nothing leaves that folder.
+        // What an installed plugin kept in its data folder goes back into
+        // it. Every name is checked: nothing leaves that folder, and nothing
+        // lands on its settings, its logs or its temporary files.
         _ if name_str.starts_with(PLUGIN_DATA) => {
             let rest = name_str.strip_prefix(PLUGIN_DATA)?;
             let (id, rel) = rest.split_once('/')?;
             let store = paths.plugins_store.as_ref()?;
-            let dir = store.own_path_for(id)?.parent()?.to_path_buf();
-            let ok = toml_name_ok(&format!("{id}.toml"))
-                && crate::plugin_config_store::slug(id) == id
-                && id != "managed"
-                && rel.split('/').all(data_name_ok)
-                && rel != format!("{id}.toml");
+            let dir = store.own_path_for(id)?.parent()?.parent()?.to_path_buf();
+            let mut at = PathBuf::new();
+            let ok = beside_id_ok(id)
+                && rel.split('/').all(|part| {
+                    let ok = data_entry_ok(id, &[], &at, part);
+                    at.push(part);
+                    ok
+                });
             ok.then(|| rel.split('/').fold(dir, |p, part| p.join(part)))
+        }
+        // What a plugin with no folder of its own kept beside its settings
+        // goes back beside them, wherever they are on this host: its own
+        // folder if it has one here, the folder of the config homecore.toml
+        // names for it, else the shared folder.
+        _ if name_str.starts_with(PLUGIN_BESIDE) => {
+            let rest = name_str.strip_prefix(PLUGIN_BESIDE)?;
+            let (id, rel) = rest.split_once('/')?;
+            let store = paths.plugins_store.as_ref()?;
+            let top = rel.split('/').next()?;
+            if !beside_id_ok(id) || !beside_name_ok(top) || !rel.split('/').all(data_name_ok) {
+                return None;
+            }
+            let dir = if store.in_own_folder(id) {
+                store.path_for(id).parent()?.to_path_buf()
+            } else if store.shared_path_for(id).is_file() {
+                store.dir().to_path_buf()
+            } else {
+                paths
+                    .plugin_configs
+                    .iter()
+                    .find(|p| p.id == id)
+                    .and_then(|p| p.path.parent())
+                    .unwrap_or(store.dir())
+                    .to_path_buf()
+            };
+            Some(rel.split('/').fold(dir, |p, part| p.join(part)))
         }
         _ if name_str.starts_with(PROFILES) => {
             let file = name_str.strip_prefix(PROFILES)?;
@@ -1809,7 +1987,8 @@ fn write_staged<R: Read>(file: &mut R, name: &str, tmp: &Path, dest: &Path) -> a
     if existing.is_none()
         && (name.starts_with("config/")
             || name.starts_with("plugins/")
-            || name.starts_with(PLUGIN_DATA))
+            || name.starts_with(PLUGIN_DATA)
+            || name.starts_with(PLUGIN_BESIDE))
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
@@ -3694,9 +3873,11 @@ mod tests {
     }
 
     /// A backup of a house on the new layout carries each installed plugin's
-    /// settings under the name they always had, and what it keeps beside
-    /// them; not its program, logs, locks or temporary files. Restored on a
-    /// fresh host and moved, the plugin has all of it again.
+    /// settings under the name they always had, and all it keeps in its
+    /// data folder, beside its settings or not; not its program, logs,
+    /// locks, temporary files or caches. Restored on a fresh host and moved,
+    /// the plugin has all of it again. (Files written straight into the data
+    /// folder used to be in no backup, and caches in every one.)
     #[test]
     fn a_backup_carries_each_plugin_s_folder_and_brings_it_back() {
         use crate::plugin_layout::{self, tests as layout};
@@ -3708,6 +3889,23 @@ mod tests {
         fs::write(weather.join("config/.plugin.weather.toml.tmp.1.2"), b"half").unwrap();
         fs::create_dir_all(weather.join("tmp")).unwrap();
         fs::write(weather.join("tmp/scratch"), b"tmp").unwrap();
+        // Written where `HOMECORE_PLUGIN_DATA` points, not beside the settings.
+        fs::create_dir_all(weather.join("saved/deep")).unwrap();
+        fs::write(weather.join("saved/deep/thing.bin"), b"kept").unwrap();
+        fs::write(weather.join("notes.json"), b"{}").unwrap();
+        // A cache its package named, there and beside its settings; and one
+        // the built-in list knows (`.weather-files`, `.roku-files`).
+        let managed = house.managed();
+        let mut hue = managed.record("plugin.hue").unwrap();
+        hue.cache = vec!["thumbs".into()];
+        managed.install(hue).unwrap();
+        let hue_data = house.home.join("plugins/plugin.hue/data");
+        fs::create_dir_all(hue_data.join("thumbs")).unwrap();
+        fs::write(hue_data.join("thumbs/1.png"), b"cache").unwrap();
+        fs::create_dir_all(hue_data.join("config/thumbs")).unwrap();
+        fs::write(hue_data.join("config/thumbs/2.png"), b"cache").unwrap();
+        fs::create_dir_all(hue_data.join("scenes/thumbs")).unwrap();
+        fs::write(hue_data.join("scenes/thumbs/3.png"), b"not a cache there").unwrap();
         let mut src = make_paths(&house.home, vec![]);
         src.plugins_store = Some(house.store());
         let bytes = build_zip(&src).unwrap();
@@ -3717,10 +3915,17 @@ mod tests {
             "config/plugins/plugin.zwave-2.toml",
             "config/plugins/plugin.byhand.toml",
             "config/plugins/managed.toml",
-            "plugin-data/plugin.weather/.weather-files/radar/1.png",
-            "plugin-data/plugin.weather/.weather-places.json",
-            "plugin-data/plugin.weather/.published-device-ids.plugin.weather.json",
-            "plugin-data/plugin.zwave-2/.zwave-code-names.zwave-2.json",
+            "config/plugins/containment.json",
+            "plugin-data/plugin.weather/config/.weather-places.json",
+            "plugin-data/plugin.weather/config/.published-device-ids.plugin.weather.json",
+            "plugin-data/plugin.weather/saved/deep/thing.bin",
+            "plugin-data/plugin.weather/notes.json",
+            "plugin-data/plugin.zwave-2/config/.zwave-code-names.zwave-2.json",
+            "plugin-data/plugin.wled/config/backups/strip.json",
+            "plugin-data/plugin.reolink/config/reolink-files/porch.jpg",
+            "plugin-data/plugin.hue/scenes/thumbs/3.png",
+            // One listed by hand keeps its files beside its settings.
+            "plugin-beside/plugin.byhand/.published-device-ids.plugin.byhand.json",
         ] {
             assert!(names.contains(&name.to_string()), "{name}: {names:?}");
         }
@@ -3730,7 +3935,14 @@ mod tests {
                 || n.contains(".tmp.")
                 || n.contains("scratch")
                 || n.contains("index.js")
-                || n == "plugin-data/plugin.weather/plugin.weather.toml"),
+                || n.contains("/logs/")
+                || n.contains("/tmp/")
+                || n.contains(".weather-files")
+                || n.contains(".roku-files")
+                || n.contains("thumbs/1.png")
+                || n.contains("thumbs/2.png")
+                || n.contains(crate::plugin_layout::MARKER)
+                || n == "plugin-data/plugin.weather/config/plugin.weather.toml"),
             "{names:?}"
         );
         assert_eq!(
@@ -3770,8 +3982,164 @@ mod tests {
                 );
             }
             let mut expected = under(&was, &prefix);
-            expected.retain(|n, _| !n.contains(".lock") && !n.contains(".tmp."));
+            expected.retain(|n, _| {
+                !n.contains(".lock")
+                    && !n.contains(".tmp.")
+                    && !n.starts_with(".weather-files")
+                    && !n.starts_with(".roku-files")
+                    && !n.starts_with("thumbs")
+            });
             assert_eq!(under(&now, &prefix), expected, "{id}");
+        }
+        let weather = home.join("plugins/plugin.weather/data");
+        assert_eq!(
+            fs::read(weather.join("saved/deep/thing.bin")).unwrap(),
+            b"kept"
+        );
+        assert_eq!(fs::read(weather.join("notes.json")).unwrap(), b"{}");
+        assert!(home.join("config/plugins/containment.json").is_file());
+        assert!(home
+            .join("config/plugins/.published-device-ids.plugin.byhand.json")
+            .is_file());
+    }
+
+    /// The backup made before plugins are moved into their own folders
+    /// carries what that move moves: each plugin's device list and its own
+    /// files and folders from the shared folder, not only its settings (it
+    /// held the settings alone, yet was the way back). Caches stay out.
+    /// Restored, the house is as it was, and moves again.
+    #[test]
+    fn the_backup_before_the_move_carries_what_the_move_moves() {
+        use crate::plugin_layout::{self, tests as layout};
+        let old = layout::old_house();
+        let was = old.files();
+        let mut src = make_paths(&old.home, vec![]);
+        src.plugins_store = Some(old.store());
+        let bytes = build_zip(&src).unwrap();
+        let names = zip_names(&bytes);
+        for name in [
+            "config/plugins/plugin.weather.toml",
+            "plugin-beside/plugin.weather/.weather-places.json",
+            "plugin-beside/plugin.weather/.published-device-ids.plugin.weather.json",
+            "plugin-beside/plugin.wled/backups/strip.json",
+            "plugin-beside/plugin.reolink/reolink-files/porch.jpg",
+            "plugin-beside/plugin.zwave/.zwave-code-names.json",
+            "plugin-beside/plugin.zwave-2/.zwave-code-names.zwave-2.json",
+            "plugin-beside/plugin.sonos/.sonos-speakers.plugin.sonos.json",
+            "plugin-beside/plugin.byhand/.published-device-ids.plugin.byhand.json",
+        ] {
+            assert!(names.contains(&name.to_string()), "{name}: {names:?}");
+        }
+        assert!(
+            !names.iter().any(|n| n.contains(".weather-files")
+                || n.contains(".roku-files")
+                || n.contains(".lock")
+                || n.contains("notes.txt")
+                || n.starts_with(PLUGIN_DATA)),
+            "{names:?}"
+        );
+        // Each file is carried for one plugin only.
+        let mut seen = std::collections::BTreeSet::new();
+        for n in names.iter().filter(|n| n.starts_with(PLUGIN_BESIDE)) {
+            let file = n.splitn(3, '/').nth(2).unwrap().to_string();
+            assert!(seen.insert(file), "{n} is carried twice");
+        }
+
+        // Put back on an empty host, every one of those files is where it
+        // was, with the same bytes.
+        let dst = tempdir().unwrap();
+        let home = dst.path().canonicalize().unwrap();
+        let mut paths = make_paths(&home, vec![]);
+        paths.plugins_store = Some(crate::PluginConfigStore::for_home(&home));
+        let plan = plan_restore(&paths, &bytes).unwrap();
+        assert!(
+            !plan.skipped.iter().any(|n| n.starts_with(PLUGIN_BESIDE)),
+            "{:?}",
+            plan.skipped
+        );
+        extract_restore(&paths, &bytes).unwrap();
+        for (name, bytes) in under(&was, "config/plugins/") {
+            if name.contains(".lock")
+                || name.starts_with(".weather-files")
+                || name.starts_with(".roku-files")
+                || name == "notes.txt"
+            {
+                continue;
+            }
+            assert_eq!(
+                fs::read(home.join("config/plugins").join(&name)).ok(),
+                Some(bytes),
+                "{name}"
+            );
+        }
+        let managed = crate::ManagedPluginStore::load(home.join("config/plugins"));
+        let summary = plugin_layout::migrate_all(&plugin_layout::Layout::of_home(&home), &managed);
+        assert!(summary.failed.is_empty(), "{summary:?}");
+        assert_eq!(
+            fs::read(home.join("plugins/plugin.wled/data/config/backups/strip.json")).unwrap(),
+            b"wled"
+        );
+    }
+
+    /// A plugin declared by hand whose config is somewhere of its own: the
+    /// device list beside that config is carried, and put back beside the
+    /// config this host names for it. It was in no backup.
+    #[test]
+    fn the_files_beside_a_hand_declared_plugin_s_config_are_carried() {
+        let src_dir = tempdir().unwrap();
+        let theirs = src_dir.path().join("opt/hc-own");
+        fs::create_dir_all(&theirs).unwrap();
+        fs::write(theirs.join("config.toml"), "by hand").unwrap();
+        fs::write(
+            theirs.join(".published-device-ids.plugin.own.json"),
+            "[\"a\"]",
+        )
+        .unwrap();
+        fs::write(theirs.join(".published-device-ids.plugin.other.json"), "x").unwrap();
+        fs::write(theirs.join("README.md"), "not the plugin's").unwrap();
+        let entry = |dir: &Path| PluginConfigEntry {
+            id: "plugin.own".into(),
+            path: dir.join("config.toml"),
+        };
+        let mut src = make_paths(src_dir.path(), vec![entry(&theirs)]);
+        src.plugins_store = Some(crate::PluginConfigStore::for_home(src_dir.path()));
+        let bytes = build_zip(&src).unwrap();
+        let names = zip_names(&bytes);
+        assert!(names.contains(&"plugins/plugin.own/config.toml".to_string()));
+        assert_eq!(
+            names
+                .iter()
+                .filter(|n| n.starts_with(PLUGIN_BESIDE))
+                .collect::<Vec<_>>(),
+            vec!["plugin-beside/plugin.own/.published-device-ids.plugin.own.json"],
+        );
+
+        let dst = tempdir().unwrap();
+        let there = dst.path().join("elsewhere");
+        let mut paths = make_paths(dst.path(), vec![entry(&there)]);
+        paths.plugins_store = Some(crate::PluginConfigStore::for_home(dst.path()));
+        extract_restore(&paths, &bytes).unwrap();
+        assert_eq!(fs::read(there.join("config.toml")).unwrap(), b"by hand");
+        assert_eq!(
+            fs::read(there.join(".published-device-ids.plugin.own.json")).unwrap(),
+            b"[\"a\"]"
+        );
+
+        // Nothing in such an entry can land on a settings file, the list of
+        // installed plugins, or outside the folder.
+        for bad in [
+            "plugin-beside/plugin.own/config.toml",
+            "plugin-beside/plugin.own/plugin.hue.toml",
+            "plugin-beside/plugin.own/managed.toml",
+            "plugin-beside/plugin.own/containment.json",
+            "plugin-beside/plugin.own/../x",
+            "plugin-beside/plugin.own/a/../../x",
+            "plugin-beside/managed/x",
+            "plugin-beside/../x/y",
+            "plugin-beside/plugin.own/",
+            "plugin-beside/plugin.own",
+        ] {
+            assert_eq!(destination(&paths, Path::new(bad)), None, "{bad}");
         }
     }
 
@@ -3782,13 +4150,23 @@ mod tests {
         let dir = tempdir().unwrap();
         let mut paths = make_paths(dir.path(), vec![]);
         paths.plugins_store = Some(crate::PluginConfigStore::for_home(dir.path()));
-        let inside = dir.path().join("plugins/plugin.a/data/config");
+        let inside = dir.path().join("plugins/plugin.a/data");
         assert_eq!(
-            destination(&paths, Path::new("plugin-data/plugin.a/.files/x.png")),
-            Some(inside.join(".files/x.png"))
+            destination(
+                &paths,
+                Path::new("plugin-data/plugin.a/config/.files/x.png")
+            ),
+            Some(inside.join("config/.files/x.png"))
+        );
+        assert_eq!(
+            destination(&paths, Path::new("plugin-data/plugin.a/saved/x.bin")),
+            Some(inside.join("saved/x.bin"))
         );
         for bad in [
-            "plugin-data/plugin.a/plugin.a.toml",
+            "plugin-data/plugin.a/config/plugin.a.toml",
+            "plugin-data/plugin.a/logs/hc-a.log",
+            "plugin-data/plugin.a/tmp/x",
+            "plugin-data/plugin.a/.moving-in.json",
             "plugin-data/plugin.a/../x",
             "plugin-data/plugin.a/a/../../../x",
             "plugin-data/../x/y",

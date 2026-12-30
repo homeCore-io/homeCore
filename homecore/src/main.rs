@@ -1237,13 +1237,21 @@ async fn main() -> Result<()> {
     // cannot be moved keeps running on its old files and says so.
     let plugin_home = base_dir.canonicalize().unwrap_or_else(|_| base_dir.clone());
     let plugin_layout = hc_api::plugin_layout::Layout::of_home(&plugin_home);
-    let plugins_not_moved: Vec<(String, String)> = if hc_api::plugin_layout::needed(
-        &plugin_layout,
-        &managed_plugins,
-    ) {
-        // A backup first, so the house as it was can be put back (and an
-        // older homeCore run on it). Without the history: this leaves it
-        // alone, and copying it takes minutes on a large house.
+    // The containment choices are kept in two files; settle them once, and
+    // say which plugins stay contained against what the list says.
+    managed_plugins.reconcile_containment();
+    let plugins_not_moved: Vec<(String, hc_types::PluginNotice)> = {
+        // Plugins declared by hand keep their files where they are, and an
+        // installed plugin's move must not take theirs.
+        let by_hand: Vec<hc_api::plugin_layout::Who> = config
+            .plugins
+            .iter()
+            .filter(|p| managed_plugins.record(&p.id).is_none())
+            .map(|p| hc_api::plugin_layout::Who::by_hand(&p.id, &p.binary))
+            .collect();
+        // A backup first, so the house as it was can be put back. Without
+        // the history: the move leaves it alone, and copying it takes
+        // minutes on a large house.
         let kept_dir = {
             let d = PathBuf::from(&config.backup.dir);
             if d.is_absolute() {
@@ -1252,10 +1260,7 @@ async fn main() -> Result<()> {
                 base_dir.join(d)
             }
         };
-        let before = kept_dir.join(format!(
-            "homecore-backup-before-plugin-folders-{}.zip",
-            chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
-        ));
+        let configs = hc_api::PluginConfigStore::for_home(&base_dir);
         let backup_paths = hc_api::backup::BackupPaths {
             state_db_path: PathBuf::from(&config.storage.state_db_path),
             state_db: Some(store.state_db()),
@@ -1264,32 +1269,41 @@ async fn main() -> Result<()> {
             config_path: config_path.clone(),
             config_dir: base_dir.join("config"),
             rules_dir: PathBuf::from(&config.rules.dir),
-            plugin_configs: Vec::new(),
-            plugins_store: Some(hc_api::PluginConfigStore::for_home(&base_dir)),
+            plugin_configs: config
+                .plugins
+                .iter()
+                .map(|p| hc_api::backup::PluginConfigEntry {
+                    id: p.id.clone(),
+                    path: if configs.exists(&p.id) {
+                        configs.path_for(&p.id)
+                    } else {
+                        PathBuf::from(&p.config)
+                    },
+                })
+                .collect(),
+            plugins_store: Some(configs),
             profiles_dir: Some(PathBuf::from(&config.profiles.dir)),
             calendars_dir: Some(PathBuf::from(&config.calendars.dir)),
             kept: None,
         };
-        match std::fs::create_dir_all(&kept_dir)
-            .map_err(anyhow::Error::from)
-            .and_then(|()| hc_api::backup::write_backup_file(&backup_paths, &before))
-        {
-            Ok(bytes) => info!(
-                file = %before.display(),
-                bytes,
-                "Made a backup of the house's settings ({}, without the history) before                      moving each installed plugin's files into its own folder",
-                before.display()
-            ),
-            Err(e) => warn!(
-                file = %before.display(),
-                error = %format!("{e:#}"),
-                "Could not make a backup at {} before moving each installed plugin's files                      into its own folder ({e:#}). The move goes ahead: it copies and checks                      every file before removing the old one",
-                before.display()
-            ),
-        }
-        hc_api::plugin_layout::migrate_all(&plugin_layout, &managed_plugins).failed
-    } else {
-        Vec::new()
+        let make_backup = |file: &std::path::Path| -> Result<u64, String> {
+            std::fs::create_dir_all(&kept_dir)
+                .map_err(|e| format!("could not make {} ({e})", kept_dir.display()))?;
+            hc_api::backup::write_backup_file(&backup_paths, file).map_err(|e| format!("{e:#}"))
+        };
+        hc_api::plugin_layout::migrate_at_start(
+            &plugin_layout,
+            &managed_plugins,
+            hc_api::plugin_layout::AtStart {
+                by_hand: &by_hand,
+                backup_file: kept_dir.join(format!(
+                    "homecore-backup-before-plugin-folders-{}.zip",
+                    chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
+                )),
+                make_backup: &make_backup,
+            },
+        )
+        .notices()
     };
 
     // Every installed plugin can log in to the broker: one whose config has
@@ -1603,8 +1617,9 @@ async fn main() -> Result<()> {
                     }
                     // One whose files could not be moved into its own folder
                     // at this start says so on its page.
-                    if let Some((_, why)) = plugins_not_moved.iter().find(|(id, _)| *id == p.id) {
-                        pr.notices.push(hc_api::plugin_layout::Summary::notice(why));
+                    if let Some((_, notice)) = plugins_not_moved.iter().find(|(id, _)| *id == p.id)
+                    {
+                        pr.notices.push(notice.clone());
                     }
                 }
             }

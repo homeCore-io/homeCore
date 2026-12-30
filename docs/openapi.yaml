@@ -3879,7 +3879,11 @@ paths:
         that cannot be contained there is not started, and the runtime's own
         record carries a `cannot_contain.<plugin_id>` notice. 409 for a
         plugin set up in `homecore.toml` by hand. Sent alone, the answer is
-        `{plugin_id, contained, containment}`.
+        `{plugin_id, contained, containment, containment_pending}`.
+        `containment` is what is in force for the run that last started, so
+        it is still `null` right after turning containment on;
+        `containment_pending: true` says the plugin has not started again
+        yet. Read the plugin again for what is in force.
 
         Requires the `plugins:write` scope.
       tags: [plugins]
@@ -10854,10 +10858,18 @@ paths:
           `managed.toml`. An installed plugin's settings are in its own
           folder (`plugins/<id>/data/config/<id>.toml`, since core 0.3.25)
           and are carried under this same name, so an archive restores onto
-          a house of either layout
-        - `plugin-data/<plugin_id>/…` — what an installed plugin keeps
-          beside its settings (its device list, saved files). Since core
-          0.3.25; an older homeCore skips these on restore
+          a house of either layout. `config/plugins/containment.json` (which
+          plugins run contained) too
+        - `plugin-data/<plugin_id>/…` — an installed plugin's data folder
+          (`plugins/<id>/data/`): its device list and saved files, beside its
+          settings or elsewhere in it. Not its `logs/`, its `tmp/`, or the
+          files its package names as caches (`cache` in `plugin.toml`).
+          Since core 0.3.25; an older homeCore skips these on restore
+        - `plugin-beside/<plugin_id>/…` — for a plugin with no folder of its
+          own (listed in homecore.toml by hand, or installed before 0.3.25
+          and not moved yet), the files beside its settings that are its by
+          name, without caches. Restored beside that plugin's settings on
+          this host. Since core 0.3.25; an older homeCore skips these
         - `plugins/<plugin_id>/config.toml` for a plugin listed in
           homecore.toml that keeps its config elsewhere (optional per plugin)
         - `calendars/*` — the calendars rules check
@@ -13033,7 +13045,9 @@ components:
             not be contained), and `folder_not_moved` (since core 0.3.25:
             its settings and files could not be moved into its own folder
             at this start; it runs on its old files and the move is tried
-            again at the next start).
+            again at the next start. Also, as a warning, when it runs from
+            its own folder but settings or files of its left in the shared
+            folder could not be taken in or removed).
           items:
             $ref: "#/components/schemas/PluginNotice"
         health:

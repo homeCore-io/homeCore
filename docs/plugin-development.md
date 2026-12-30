@@ -1112,30 +1112,58 @@ beside them) and `config/logs/`.
   again at the next start. A start interrupted in the middle is finished or
   undone by the next one.
 - **A backup is made first**: `homecore-backup-before-plugin-folders-<time>.zip`
-  in the backups folder, without the history. It appears in the list of kept
-  backups and counts toward how many are kept.
+  in the backups folder, without the history. It holds each plugin's settings
+  and what the move is about to move with them (device lists, saved files),
+  not caches or logs. It is made once for the move: a later start that only
+  tries again the plugins that failed makes no other. The log says what it is
+  doing before it starts, and its size and time when done. It appears in the
+  list of kept backups and counts toward how many are kept.
 - **What is moved**: `<id>.toml`; files named for the plugin
   (`.published-device-ids.<id>.json`); the files and folders official plugins
   keep under their own names (`.weather-files`, `reolink-files`, WLED's
   `backups`, …); and its logs (`hc-<name>.log` and the dated ones).
 - **What is not**: `managed.toml`; the settings of a plugin listed in
   homecore.toml by hand, or placed on a plugin runtime (homeCore keeps only
-  the settings file of those, still in `config/plugins/`); and any file that
-  cannot be told to be one installed plugin's. Those stay where they are.
+  the settings file of those, still in `config/plugins/`); any file that
+  cannot be told to be one installed plugin's; and a log that a plugin listed
+  by hand writes to as well, because it runs the same program. Those stay
+  where they are.
+- **Something in the way**: a file where `plugins/<id>/data` (or its `config`
+  or `logs`) should be a folder fails that plugin's move, and its page names
+  the file. Move or delete it and restart homeCore.
 - **Backups** carry each plugin's settings under the same name as before
   (`config/plugins/<id>.toml`), so a backup from either layout restores onto
   either: restored settings go where the plugin keeps them, and a start
-  moves what is still in the shared folder. A backup now also carries what a
-  plugin keeps beside its settings (`plugin-data/<id>/…`), not its program,
-  logs or temporary files.
+  moves what is still in the shared folder. A backup also carries the rest of
+  a plugin's `data/` folder (`plugin-data/<id>/…`): the files beside its
+  settings and anything else it wrote there. Not its program, `logs/`, `tmp/`
+  or its caches (§10, "Caches"). For a plugin with no folder of its own
+  (listed by hand, or not moved yet) it carries the files beside its settings
+  that are that plugin's by name (`plugin-beside/<id>/…`).
 - **Uninstalling** removes the plugin's folder whole. With "keep settings"
   only `data/config/<id>.toml` stays, and installing it again adopts it.
-- **Going back to a homeCore before 0.3.25**: restore the backup made before
-  the move, with the older homeCore. Or by hand, with homeCore stopped: for
-  each plugin move `plugins/<id>/data/config/*` back to `config/plugins/` and
-  `plugins/<id>/data/logs/*` to `config/logs/`, then set each `config =` in
-  `config/plugins/managed.toml` back to `config/plugins/<id>.toml` (the older
-  homeCore starts each plugin with the path written there).
+- **Going back to a homeCore before 0.3.25**: start the older homeCore on
+  the same home folder. It copies each plugin's settings file back into
+  `config/plugins/` itself, so every plugin starts with its settings and
+  broker password. What does **not** come back by itself is everything else in
+  `plugins/<id>/data/`: device lists, saved files (WLED's `backups`, Reolink's
+  snapshots, weather places) and logs. Plugins make their device list again;
+  to keep the rest, stop homeCore and move `plugins/<id>/data/config/*`
+  (except `<id>.toml`) back to `config/plugins/` and `plugins/<id>/data/logs/*`
+  to `config/logs/`. The older homeCore also drops `contained` from
+  `managed.toml`, and runs every plugin uncontained while it is in charge.
+  Restoring the backup made before the move, with the older homeCore, brings
+  the settings back as they were then; that version restores settings files
+  only, not the `plugin-beside/` entries.
+- **Coming back to 0.3.25 or later after that**: nothing is lost. A plugin
+  that was contained is contained again (the choice is also kept in
+  `config/plugins/containment.json`, which the older version leaves alone;
+  when it and `managed.toml` disagree the plugin runs contained, and the log
+  says so). Settings changed while the older version ran are newer than the
+  copy in the plugin's folder, so they and the plugin's other files in the
+  shared folders are taken into its folder again, with a warning in the log
+  naming the plugin. A shared copy that is older than the plugin's own is
+  removed as a leftover, with a line in the log.
 
 ### Running contained
 
@@ -1145,7 +1173,9 @@ uploads) runs **contained** unless an admin turns that off for it
 plugins are not contained unless an admin turns it on. Containment is Linux's
 Landlock, put on the plugin's process before its program runs; whatever the
 plugin starts is under the same rules. Turning it on or off moves nothing: a
-plugin's files are in its own folder either way.
+plugin's files are in its own folder either way. The answer to the `PATCH`
+carries `containment_pending: true` until the plugin has started again and
+`containment` says what is in force.
 
 - **What it can reach**: its own folder `plugins/<id>/data/` to read and
   change (settings, the device list and files beside them, logs, `tmp/`), the
@@ -1250,6 +1280,15 @@ plugin's files are in its own folder either way.
   `[package.metadata.homecore]` (Rust), `[tool.homecore]` (Python) or
   `"homecore"` in `package.json` (Node), carried into `plugin.toml` by the
   release workflows and `build-*-artifact.sh`.
+- **Caches**: name the files and folders the plugin keeps in its data folder
+  (beside its settings or at the top of `HOMECORE_PLUGIN_DATA`) that it
+  fetches or makes again, such as downloaded map tiles or icons:
+  `cache = [".weather-files"]` in the same place. One plain name each, no
+  paths. No backup carries them (scheduled, by hand, or the one before a
+  move), so a house's backups stay small. Do not name anything the user made
+  or that cannot be fetched again (WLED's `backups` and Reolink's snapshots
+  are not caches). For a second copy of a package homeCore applies the same
+  names with the copy's mark (`.weather-files.weather-2`). Since core 0.3.25.
 - **An engine beside it** (plugins on a runtime): a program the plugin starts
   itself that is too large, or too tied to one CPU, to ship inside it, such
   as Zigbee2MQTT for the Zigbee plugin. Name it under `"homecore"` in

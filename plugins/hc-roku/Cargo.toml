@@ -16,6 +16,9 @@ category = "Media"
 # One per homeCore: one Roku plugin finds every Roku on the network, and a
 # second would add each of them again.
 single_instance = true
+# What it keeps beside its settings that it fetches again: no backup carries
+# these.
+cache = [".roku-files"]
 
 [[bin]]
 name = "hc-roku"
