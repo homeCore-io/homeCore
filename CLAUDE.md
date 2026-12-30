@@ -575,6 +575,12 @@ whose files already passed on `develop` (`.github/scripts/ci-scope.sh`; the
 run's summary says which and why). So `main` is usually green within a
 minute of the merge. `gh workflow run ci.yml --ref develop` checks everything.
 
+**The server is compiled on `main`, before the tag.** The merge that bumps
+`homecore/Cargo.toml` starts a Release run on `main` whose `prebuild` job
+compiles `homecore` and `hc-cli` and stores them for that commit (about
+sixteen minutes). Wait for it, then tag: the tag run reuses that build and
+only packs and publishes. Tag sooner and it compiles again, as it used to.
+
 `gh workflow run release.yml --ref develop` builds the whole pipeline without
 creating a Release, if you want to prove it before choosing a version.
 
